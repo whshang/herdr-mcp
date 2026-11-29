@@ -1449,17 +1449,23 @@ pub(crate) fn stored_bootstrap_credential(
     expected_device: &str,
 ) -> Result<EnrolledCredential, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
-    if config
+    // An absent or partial local binding is the resumable hole left by a failed
+    // first-Worker enrollment; only a *conflicting* device or origin must refuse.
+    let device_conflict = config
+        .edge_device_id
+        .as_deref()
+        .is_some_and(|local| local != expected_device);
+    let device_id = crate::config::normalize_device_id(expected_device)?;
+    let config_origin = config
         .edge_public_origin
         .as_deref()
         .map(normalize_edge_origin)
-        .transpose()?
-        != Some(normalize_edge_origin(expected_origin)?)
-        || config.edge_device_id.as_deref() != Some(expected_device)
-    {
-        return Err("bootstrap journal does not match the local device and origin".to_owned());
+        .transpose()?;
+    let expected = normalize_edge_origin(expected_origin)?;
+    let origin_conflict = config_origin.is_some_and(|local| local != expected);
+    if device_conflict || origin_conflict {
+        return Err("bootstrap journal conflicts with the local device and origin".to_owned());
     }
-    let device_id = crate::config::normalize_device_id(expected_device)?;
     let account = current_account()?;
     let service = format!("herdr-edge-link-{device_id}");
     let device_secret = crate::credential_store::load(&service, &account).map_err(|_| {
@@ -1474,26 +1480,12 @@ pub(crate) fn stored_bootstrap_credential(
     })
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub(crate) fn resume_bootstrap_activation(
-    paths: &RuntimePaths,
-    device_id: &str,
-) -> Result<(), String> {
-    let service = format!("herdr-edge-link-{device_id}");
-    activate_connected_runtime_after_pairing(paths, false, device_id, &service)
-}
-
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub(crate) fn stored_bootstrap_credential(
     _: &RuntimePaths,
     _: &str,
     _: &str,
 ) -> Result<EnrolledCredential, String> {
-    Err("bootstrap recovery is unsupported on this platform".to_owned())
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-pub(crate) fn resume_bootstrap_activation(_: &RuntimePaths, _: &str) -> Result<(), String> {
     Err("bootstrap recovery is unsupported on this platform".to_owned())
 }
 
@@ -3137,6 +3129,14 @@ where
         }
     };
     let keychain_service = format!("herdr-edge-link-{device_id}");
+    // Bootstrap enrollment must never destroy its own recovery state: the
+    // credential and journal are what the resume path completes from. Only the
+    // pair flow compensates failed post-store stages with revoke+delete.
+    let bootstrap_preservation_error = |stage: &str, error: &str, device_id: &str| -> String {
+        format!(
+            "first-Worker device {device_id} enrollment is incomplete at {stage}: {error}; credential was preserved and no remote mutation was attempted; retry worker bootstrap on this device"
+        )
+    };
     if let Err(error) = store_secret(&keychain_service, &account, &enrolled.device_secret) {
         if recovered_existing {
             return Err(format!(
@@ -3166,6 +3166,13 @@ where
                     "local config unavailable after credential recovery for existing device {device_id}; the device was not revoked and the recovered credential was preserved: {error}"
                 ));
             }
+            if preserve_bootstrap_binding {
+                return Err(bootstrap_preservation_error(
+                    "config load failed",
+                    &error,
+                    &device_id,
+                ));
+            }
             let (revoked, deleted) = compensate_after_store(
                 edge_origin,
                 &device_id,
@@ -3187,6 +3194,13 @@ where
                 "config origin update failed after credential recovery for existing device {device_id}; the device was not revoked and the recovered credential was preserved: {error}"
             ));
         }
+        if preserve_bootstrap_binding {
+            return Err(bootstrap_preservation_error(
+                "config set origin failed",
+                &error,
+                &device_id,
+            ));
+        }
         let (revoked, deleted) = compensate_after_store(
             edge_origin,
             &device_id,
@@ -3206,6 +3220,13 @@ where
                 "config device update failed after credential recovery for existing device {device_id}; the device was not revoked and the recovered credential was preserved: {error}"
             ));
         }
+        if preserve_bootstrap_binding {
+            return Err(bootstrap_preservation_error(
+                "config set device failed",
+                &error,
+                &device_id,
+            ));
+        }
         let (revoked, deleted) = compensate_after_store(
             edge_origin,
             &device_id,
@@ -3223,6 +3244,13 @@ where
         if recovered_existing {
             return Err(format!(
                 "config write failed after credential recovery for existing device {device_id}; the device was not revoked and the recovered credential was preserved: {error}"
+            ));
+        }
+        if preserve_bootstrap_binding {
+            return Err(bootstrap_preservation_error(
+                "config update failed",
+                &error,
+                &device_id,
             ));
         }
         let (revoked, deleted) = compensate_after_store(

@@ -340,7 +340,12 @@ export class DeviceRegistryDO {
       : null;
     if (workerContext === null) return json({ ok: false, code: "bad_request" }, 400);
     if (body.require_empty_fleet === true) {
-      if ((await this.cachedDevices()).size > 0) return json({ ok: false, code: "first_fleet_not_empty" }, 409);
+      // A terminal `revoked` row is audit history, not a live fleet: first-device
+      // bootstrap compensations can leave one behind, and counting it would brick
+      // first-fleet enrollment forever. `active`/`suspended` rows still refuse.
+      const liveDevices = [...(await this.cachedDevices()).values()]
+        .filter((device) => device.authorization !== "revoked");
+      if (liveDevices.length > 0) return json({ ok: false, code: "first_fleet_not_empty" }, 409);
     }
     const recoverDeviceId = body.recover_device_id === undefined
       ? null

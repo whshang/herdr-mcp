@@ -2902,3 +2902,57 @@ test("user legacy owner with a registry device id still cannot widen device scop
   assert.equal(deny.status, 403,
     "suspended-target deny is a device-scope write and stays credential-only");
 });
+
+test("user can retry first-fleet enrollment after a revoked compensation rollback | Given the registry holds only a terminal revoked device row | When first-fleet pairing with require_empty_fleet is requested | Then pairing creation succeeds and the revoked history is preserved", async () => {
+  const h = makeEnv();
+  const rolledBack = await pair(h.env, "activation-orphan");
+  const revoke = await worker.fetch(
+    post("/devices/revoke-self", { workstation_id: rolledBack.workstation_id }, rolledBack.device_secret),
+    h.env,
+  );
+  assert.equal(revoke.status, 200, "the rollback revocation itself succeeds");
+  assert.equal(
+    h.storage.map.get(`device:${rolledBack.device_id}`).authorization,
+    "revoked",
+    "the compensation left a terminal revoked row",
+  );
+
+  const create = await worker.fetch(
+    post("/devices/pairings", { ttl_seconds: 60, require_empty_fleet: true, name: "retry-device" }, "owner-secret"),
+    h.env,
+  );
+  assert.equal(create.status, 200, "a terminal revoked row must not brick first-fleet enrollment");
+  const session = await create.json();
+  assert.ok(session.pairing_id, "the retry pairing is created");
+
+  const consume = await worker.fetch(
+    post("/devices/pairings/consume", { pairing_id: session.pairing_id, code: session.code, name: "retry-device" }),
+    h.env,
+  );
+  assert.equal(consume.status, 200);
+  const enrolled = await consume.json();
+  assert.notEqual(enrolled.device_id, rolledBack.device_id, "the retry enrolls a fresh device identity");
+  assert.equal(
+    h.storage.map.get(`device:${rolledBack.device_id}`).authorization,
+    "revoked",
+    "the revoked row remains as inert audit history",
+  );
+});
+
+test("user is refused first-fleet pairing while a live device exists | Given the registry holds an active or suspended device | When first-fleet pairing with require_empty_fleet is requested | Then it is refused with first_fleet_not_empty", async () => {
+  const h = makeEnv();
+  const active = await pair(h.env, "real-device");
+
+  for (const state of ["active", "suspended"]) {
+    const record = h.storage.map.get(`device:${active.device_id}`);
+    await registryDevicePut(h, { ...record, authorization: state });
+    const create = await worker.fetch(
+      post("/devices/pairings", { ttl_seconds: 60, require_empty_fleet: true, name: "intruder" }, "owner-secret"),
+      h.env,
+    );
+    assert.equal(create.status, 409, `${state} live device must keep first-fleet enrollment refused`);
+    assert.equal((await create.json()).code, "first_fleet_not_empty");
+    const pairingRows = [...h.storage.map.keys()].filter((key) => key.startsWith("pairing:"));
+    assert.equal(pairingRows.length, 0, "no pairing session was created");
+  }
+});
