@@ -41,6 +41,14 @@ const HC_SECRET_PATH_SYMLINK_HOPS: usize = 16;
 /// Raw-byte bound `hc 0.1.20` enforces on `file.write` ("base64, at most 8 MB raw").
 pub const HC_FILE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
+/// Bounded limits for explicit read-only `herdr_mcp.core.terminals.*` methods (#768).
+pub const HC_TERMINALS_LIST_MAX_ITEMS: usize = 100;
+const HC_TERMINALS_LIST_MAX_LABELS: usize = 32;
+pub const HC_TERMINAL_READ_DEFAULT_LINES: u64 = 120;
+pub const HC_TERMINAL_READ_MAX_LINES: u64 = 2000;
+pub const HC_TERMINAL_READ_DEFAULT_MAX_BYTES: usize = 32 * 1024;
+pub const HC_TERMINAL_READ_MAX_BYTES: usize = 256 * 1024;
+
 /// `terminal.wait` is a bounded check-in for an automated caller; a wait may
 /// never hold a tool call open for the `hc` default of 180 s.
 pub const HC_TERMINAL_WAIT_MAX_SECS: f64 = 20.0;
@@ -3087,6 +3095,566 @@ pub(crate) fn herdr_core_error_json(
         }
     }
     payload
+}
+
+fn explicit_core_error_json(
+    code: &str,
+    kind: Option<&str>,
+    operation: &str,
+    message: impl Into<String>,
+    delivery_state: &str,
+) -> Value {
+    let mut payload = json!({
+        "ok": false,
+        "code": code,
+        "operation": operation,
+        "runtime": "herdr-core",
+        "runtime_backend": "herdr-core",
+        "terminal_ownership": "not_asserted",
+        "message": message.into(),
+        "retryable": false,
+        "fallback_allowed": false,
+        "delivery_state": delivery_state,
+    });
+    if let Some(object) = payload.as_object_mut() {
+        if let Some(kind) = kind {
+            object.insert("kind".to_owned(), json!(kind));
+        }
+        if code == "runtime_capability_unsupported" {
+            object.insert("required_capability".to_owned(), json!("herdr_core_method"));
+            object.insert("failure_phase".to_owned(), json!("backend_capability"));
+        }
+    }
+    payload
+}
+
+fn explicit_core_session_error(operation: &str, failure: &HcSessionFailure) -> Value {
+    explicit_core_error_json(
+        &failure.error.code,
+        failure.error.kind.as_deref(),
+        operation,
+        failure.error.message.clone(),
+        hc_delivery_state(&failure.error, failure.phase),
+    )
+}
+
+fn validate_explicit_core_params_object<'a>(
+    params: &'a Value,
+    operation: &str,
+    allowed_keys: &[&str],
+) -> Result<&'a Map<String, Value>, Value> {
+    let Some(object) = params.as_object() else {
+        return Err(explicit_core_error_json(
+            "invalid_params",
+            Some("invalid_params"),
+            operation,
+            format!("{operation} params must be a JSON object"),
+            "not_delivered",
+        ));
+    };
+    for key in object.keys() {
+        if !allowed_keys.contains(&key.as_str()) {
+            return Err(explicit_core_error_json(
+                "invalid_params",
+                Some("invalid_params"),
+                operation,
+                format!("{operation} does not accept parameter '{key}'"),
+                "not_delivered",
+            ));
+        }
+    }
+    Ok(object)
+}
+
+fn validate_explicit_core_terminal_arg<'a>(
+    object: &'a Map<String, Value>,
+    operation: &str,
+) -> Result<&'a str, Value> {
+    let Some(raw) = object.get("terminal").and_then(Value::as_str) else {
+        return Err(explicit_core_error_json(
+            "invalid_params",
+            Some("invalid_params"),
+            operation,
+            format!("{operation} requires a non-empty string 'terminal'"),
+            "not_delivered",
+        ));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(explicit_core_error_json(
+            "invalid_params",
+            Some("invalid_params"),
+            operation,
+            format!(
+                "{operation} 'terminal' must be 1..=128 non-whitespace, control-free characters"
+            ),
+            "not_delivered",
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn truncate_tail_utf8(text: &str, max_bytes: usize) -> (&str, bool, usize) {
+    if text.len() <= max_bytes {
+        return (text, false, 0);
+    }
+    let mut start = text.len().saturating_sub(max_bytes);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    (&text[start..], true, start)
+}
+
+fn resolve_explicit_core_client(
+    selection: &RuntimeBackendSelection,
+    admitted_core_client: Option<&HerdrCoreClient>,
+    operation: &str,
+) -> Result<HerdrCoreClient, Value> {
+    if let Some(client) = admitted_core_client {
+        return Ok(client.clone());
+    }
+    let socket = match selection.herdr_core_socket.clone() {
+        Some(path) => path,
+        None => {
+            let env = EnvOverrides::from_process().map_err(|error| {
+                explicit_core_error_json(
+                    "herdr_core_socket_unconfigured",
+                    None,
+                    operation,
+                    error,
+                    "not_delivered",
+                )
+            })?;
+            resolve_herdr_core_socket_path(None, &env).map_err(|error| {
+                explicit_core_error_json(
+                    "herdr_core_socket_unconfigured",
+                    None,
+                    operation,
+                    error,
+                    "not_delivered",
+                )
+            })?
+        }
+    };
+    Ok(HerdrCoreClient::new(socket))
+}
+
+/// Explicit read-only `herdr_mcp.core.*` observation namespace (#768 Option B).
+///
+/// Works from both default TUI instances and `herdr-core` instances without
+/// silent fallback: every call targets `herdr-core` directly through
+/// `HerdrCoreClient` (with #941 outbound peer UID + pre-hello OS peer PID +
+/// gen-1 `hello` negotiation; Windows fails closed with
+/// `herdr_core_windows_ipc_unverified`) and explicitly tags responses with
+/// `runtime: "herdr-core"` and `terminal_ownership: "not_asserted"`.
+pub fn herdr_core_explicit_readonly_call(
+    selection: &RuntimeBackendSelection,
+    admitted_core_client: Option<&HerdrCoreClient>,
+    method: &str,
+    params: &Value,
+) -> Value {
+    match method {
+        crate::progressive_skills::CORE_STATUS_METHOD => {
+            if let Err(err) = validate_explicit_core_params_object(params, method, &[]) {
+                return err;
+            }
+            let client = match resolve_explicit_core_client(selection, admitted_core_client, method)
+            {
+                Ok(client) => client,
+                Err(err) => return err,
+            };
+            let call_timeout = client.timeout;
+            match client.with_negotiated_session_budget_with_phase(
+                call_timeout,
+                false,
+                |hello, peer_pid, stream| {
+                    let capabilities = RuntimeCapabilities::from_herdr_core_methods(&hello.methods);
+                    if !capabilities.server_status {
+                        return Err(HcSessionFailure::pre_business(HerdrCoreError {
+                            code: "runtime_capability_unsupported".to_owned(),
+                            kind: None,
+                            message: "herdr-core hello did not advertise server.status".to_owned(),
+                        }));
+                    }
+                    let status = rpc_call_line(
+                        stream,
+                        &client.socket_path,
+                        "server.status",
+                        json!({}),
+                        call_timeout,
+                    )
+                    .map_err(HcSessionFailure::business_transport)?;
+                    let mut c = client.clone();
+                    c.admitted_peer_pid = peer_pid;
+                    let target_ref = c.advisory_target_ref(hello.core_id.as_deref());
+                    let mut methods_vec: Vec<String> = hello.methods.iter().cloned().collect();
+                    methods_vec.sort();
+                    Ok(json!({
+                        "ok": true,
+                        "runtime": "herdr-core",
+                        "runtime_backend": "herdr-core",
+                        "terminal_ownership": "not_asserted",
+                        "fallback_allowed": false,
+                        "core": {
+                            "core_id": hello.core_id,
+                            "core_name": hello.core_name,
+                            "version": hello.version,
+                            "protocol_generation": hello.generation,
+                            "target_ref": target_ref,
+                            "socket_path": client.socket_path().to_string_lossy(),
+                        },
+                        "pid": status.get("pid").cloned().unwrap_or(Value::Null),
+                        "uptime_ms": status.get("uptime_ms").cloned().unwrap_or(Value::Null),
+                        "live_terminals": status.get("live").and_then(Value::as_u64).unwrap_or(0),
+                        "finished_terminals": status.get("finished").and_then(Value::as_u64).unwrap_or(0),
+                        "terminal_counts_scope": "global, not visibility-filtered",
+                        "methods_count": methods_vec.len(),
+                        "features": hello.features,
+                        "capabilities": capabilities.as_json(),
+                    }))
+                },
+            ) {
+                Ok(result) => result,
+                Err(failure) => explicit_core_session_error(method, &failure),
+            }
+        }
+        crate::progressive_skills::CORE_TERMINALS_LIST_METHOD => {
+            let object = match validate_explicit_core_params_object(
+                params,
+                method,
+                &["all", "labels", "limit"],
+            ) {
+                Ok(object) => object,
+                Err(err) => return err,
+            };
+            let all = match object.get("all") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(value)) => Some(*value),
+                Some(_) => {
+                    return explicit_core_error_json(
+                        "invalid_params",
+                        Some("invalid_params"),
+                        method,
+                        "herdr_mcp.core.terminals.list 'all' must be a boolean",
+                        "not_delivered",
+                    );
+                }
+            };
+            let labels = match object.get("labels") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(map)) => {
+                    if map.len() > HC_TERMINALS_LIST_MAX_LABELS {
+                        return explicit_core_error_json(
+                            "invalid_params",
+                            Some("invalid_params"),
+                            method,
+                            format!(
+                                "herdr_mcp.core.terminals.list 'labels' accepts at most {HC_TERMINALS_LIST_MAX_LABELS} entries"
+                            ),
+                            "not_delivered",
+                        );
+                    }
+                    let mut validated = Map::new();
+                    for (key, value) in map {
+                        let Some(val_str) = value.as_str() else {
+                            return explicit_core_error_json(
+                                "invalid_params",
+                                Some("invalid_params"),
+                                method,
+                                "herdr_mcp.core.terminals.list 'labels' values must be strings",
+                                "not_delivered",
+                            );
+                        };
+                        if key.trim().is_empty()
+                            || key.len() > 128
+                            || val_str.len() > 256
+                            || key.chars().any(char::is_control)
+                            || val_str.chars().any(char::is_control)
+                        {
+                            return explicit_core_error_json(
+                                "invalid_params",
+                                Some("invalid_params"),
+                                method,
+                                "herdr_mcp.core.terminals.list 'labels' keys/values must be bounded and control-free",
+                                "not_delivered",
+                            );
+                        }
+                        validated.insert(key.clone(), json!(val_str));
+                    }
+                    Some(validated)
+                }
+                Some(_) => {
+                    return explicit_core_error_json(
+                        "invalid_params",
+                        Some("invalid_params"),
+                        method,
+                        "herdr_mcp.core.terminals.list 'labels' must be an object of string pairs",
+                        "not_delivered",
+                    );
+                }
+            };
+            let limit = match object.get("limit") {
+                None | Some(Value::Null) => HC_TERMINALS_LIST_MAX_ITEMS,
+                Some(value) => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) if (1..=HC_TERMINALS_LIST_MAX_ITEMS).contains(&n) => n,
+                    _ => {
+                        return explicit_core_error_json(
+                            "invalid_params",
+                            Some("invalid_params"),
+                            method,
+                            format!(
+                                "herdr_mcp.core.terminals.list 'limit' must be an integer in 1..={HC_TERMINALS_LIST_MAX_ITEMS}"
+                            ),
+                            "not_delivered",
+                        );
+                    }
+                },
+            };
+
+            let client = match resolve_explicit_core_client(selection, admitted_core_client, method)
+            {
+                Ok(client) => client,
+                Err(err) => return err,
+            };
+            let call_timeout = client.timeout;
+            match client.with_negotiated_session_budget_with_phase(
+                call_timeout,
+                false,
+                |hello, peer_pid, stream| {
+                    hc_require_method(&hello, "terminal.list")
+                        .map_err(HcSessionFailure::pre_business)?;
+                    let mut rpc_params = Map::new();
+                    if let Some(all) = all {
+                        rpc_params.insert("all".to_owned(), json!(all));
+                    }
+                    if let Some(labels) = labels {
+                        rpc_params.insert("labels".to_owned(), Value::Object(labels));
+                    }
+                    let raw = rpc_call_line(
+                        stream,
+                        &client.socket_path,
+                        "terminal.list",
+                        Value::Object(rpc_params),
+                        call_timeout,
+                    )
+                    .map_err(HcSessionFailure::business_transport)?;
+                    let mut c = client.clone();
+                    c.admitted_peer_pid = peer_pid;
+                    let target_ref = c.advisory_target_ref(hello.core_id.as_deref());
+                    let all_terminals = raw
+                        .get("terminals")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let total_count = all_terminals.len();
+                    let truncated = total_count > limit;
+                    let returned: Vec<Value> = all_terminals.into_iter().take(limit).collect();
+                    let returned_count = returned.len();
+                    Ok(json!({
+                        "ok": true,
+                        "runtime": "herdr-core",
+                        "runtime_backend": "herdr-core",
+                        "terminal_ownership": "not_asserted",
+                        "fallback_allowed": false,
+                        "core": {
+                            "core_id": hello.core_id,
+                            "core_name": hello.core_name,
+                            "version": hello.version,
+                            "protocol_generation": hello.generation,
+                            "target_ref": target_ref,
+                        },
+                        "terminals": returned,
+                        "returned_count": returned_count,
+                        "total_count": total_count,
+                        "limit": limit,
+                        "truncated": truncated,
+                        "hidden_finished": raw.get("hidden_finished").and_then(Value::as_u64).unwrap_or(0),
+                        "machines": raw.get("machines").cloned().unwrap_or_else(|| json!([])),
+                    }))
+                },
+            ) {
+                Ok(result) => result,
+                Err(failure) => explicit_core_session_error(method, &failure),
+            }
+        }
+        crate::progressive_skills::CORE_TERMINALS_GET_METHOD => {
+            let object = match validate_explicit_core_params_object(params, method, &["terminal"]) {
+                Ok(object) => object,
+                Err(err) => return err,
+            };
+            let terminal = match validate_explicit_core_terminal_arg(object, method) {
+                Ok(terminal) => terminal,
+                Err(err) => return err,
+            };
+            let client = match resolve_explicit_core_client(selection, admitted_core_client, method)
+            {
+                Ok(client) => client,
+                Err(err) => return err,
+            };
+            let call_timeout = client.timeout;
+            match client.with_negotiated_session_budget_with_phase(
+                call_timeout,
+                false,
+                |hello, peer_pid, stream| {
+                    hc_require_method(&hello, "terminal.get")
+                        .map_err(HcSessionFailure::pre_business)?;
+                    let raw = rpc_call_line(
+                        stream,
+                        &client.socket_path,
+                        "terminal.get",
+                        json!({"terminal": terminal}),
+                        call_timeout,
+                    )
+                    .map_err(HcSessionFailure::business_transport)?;
+                    let mut c = client.clone();
+                    c.admitted_peer_pid = peer_pid;
+                    let target_ref = c.advisory_target_ref(hello.core_id.as_deref());
+                    Ok(json!({
+                        "ok": true,
+                        "runtime": "herdr-core",
+                        "runtime_backend": "herdr-core",
+                        "terminal_ownership": "not_asserted",
+                        "fallback_allowed": false,
+                        "core": {
+                            "core_id": hello.core_id,
+                            "core_name": hello.core_name,
+                            "version": hello.version,
+                            "protocol_generation": hello.generation,
+                            "target_ref": target_ref,
+                        },
+                        "terminal": raw,
+                    }))
+                },
+            ) {
+                Ok(result) => result,
+                Err(failure) => explicit_core_session_error(method, &failure),
+            }
+        }
+        crate::progressive_skills::CORE_TERMINALS_READ_METHOD => {
+            let object = match validate_explicit_core_params_object(
+                params,
+                method,
+                &["terminal", "lines", "max_bytes"],
+            ) {
+                Ok(object) => object,
+                Err(err) => return err,
+            };
+            let terminal = match validate_explicit_core_terminal_arg(object, method) {
+                Ok(terminal) => terminal,
+                Err(err) => return err,
+            };
+            let lines = match object.get("lines") {
+                None | Some(Value::Null) => HC_TERMINAL_READ_DEFAULT_LINES,
+                Some(value) => match value.as_u64() {
+                    Some(n) if (1..=HC_TERMINAL_READ_MAX_LINES).contains(&n) => n,
+                    _ => {
+                        return explicit_core_error_json(
+                            "invalid_params",
+                            Some("invalid_params"),
+                            method,
+                            format!(
+                                "herdr_mcp.core.terminals.read 'lines' must be an integer in 1..={HC_TERMINAL_READ_MAX_LINES}"
+                            ),
+                            "not_delivered",
+                        );
+                    }
+                },
+            };
+            let max_bytes = match object.get("max_bytes") {
+                None | Some(Value::Null) => HC_TERMINAL_READ_DEFAULT_MAX_BYTES,
+                Some(value) => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) if (1..=HC_TERMINAL_READ_MAX_BYTES).contains(&n) => n,
+                    _ => {
+                        return explicit_core_error_json(
+                            "invalid_params",
+                            Some("invalid_params"),
+                            method,
+                            format!(
+                                "herdr_mcp.core.terminals.read 'max_bytes' must be an integer in 1..={HC_TERMINAL_READ_MAX_BYTES}"
+                            ),
+                            "not_delivered",
+                        );
+                    }
+                },
+            };
+
+            let client = match resolve_explicit_core_client(selection, admitted_core_client, method)
+            {
+                Ok(client) => client,
+                Err(err) => return err,
+            };
+            let call_timeout = client.timeout;
+            match client.with_negotiated_session_budget_with_phase(
+                call_timeout,
+                false,
+                |hello, peer_pid, stream| {
+                    hc_require_method(&hello, "terminal.read")
+                        .map_err(HcSessionFailure::pre_business)?;
+                    let raw = rpc_call_line(
+                        stream,
+                        &client.socket_path,
+                        "terminal.read",
+                        json!({
+                            "terminal": terminal,
+                            "lines": lines,
+                        }),
+                        call_timeout,
+                    )
+                    .map_err(HcSessionFailure::business_transport)?;
+                    let mut c = client.clone();
+                    c.admitted_peer_pid = peer_pid;
+                    let target_ref = c.advisory_target_ref(hello.core_id.as_deref());
+                    let raw_text = raw.get("text").and_then(Value::as_str).unwrap_or("");
+                    let raw_complete = raw.get("complete").and_then(Value::as_bool).unwrap_or(false);
+                    let (bounded_text, truncated, dropped_bytes) =
+                        truncate_tail_utf8(raw_text, max_bytes);
+                    // Never claim `complete: true` when we truncated bytes.
+                    let complete = raw_complete && !truncated;
+                    Ok(json!({
+                        "ok": true,
+                        "runtime": "herdr-core",
+                        "runtime_backend": "herdr-core",
+                        "terminal_ownership": "not_asserted",
+                        "fallback_allowed": false,
+                        "core": {
+                            "core_id": hello.core_id,
+                            "core_name": hello.core_name,
+                            "version": hello.version,
+                            "protocol_generation": hello.generation,
+                            "target_ref": target_ref,
+                        },
+                        "terminal": terminal,
+                        "text": bounded_text,
+                        "lines_requested": lines,
+                        "max_bytes": max_bytes,
+                        "total_bytes": raw_text.len(),
+                        "returned_bytes": bounded_text.len(),
+                        "truncated": truncated,
+                        "truncated_bytes": dropped_bytes,
+                        "truncation_edge": if truncated { json!("head_dropped") } else { Value::Null },
+                        "complete": complete,
+                        "how": raw.get("how").and_then(Value::as_str).unwrap_or("screen"),
+                        "why": raw.get("why").cloned().unwrap_or(Value::Null),
+                    }))
+                },
+            ) {
+                Ok(result) => result,
+                Err(failure) => explicit_core_session_error(method, &failure),
+            }
+        }
+        other => explicit_core_error_json(
+            "herdr_core_method_prohibited",
+            None,
+            other,
+            format!("unsupported explicit Core read-only method '{other}'"),
+            "not_delivered",
+        ),
+    }
 }
 
 pub fn inspect_herdr_core(selection: &RuntimeBackendSelection) -> Value {
@@ -6190,5 +6758,270 @@ mod tests {
         );
 
         handle.join().unwrap();
+    }
+
+    /// #768 Option B: single-instance explicit read-only `herdr_mcp.core.*`
+    /// methods work from a default TUI selection (without falling back to TUI),
+    /// enforce strict parameter & byte/line/item bounds, report
+    /// `runtime: "herdr-core"` + `terminal_ownership: "not_asserted"`, and fail
+    /// closed when Core is unreachable.
+    #[cfg(unix)]
+    #[test]
+    fn explicit_core_readonly_methods_support_single_instance_coexistence_bounds_and_fail_closed() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let socket_path = PathBuf::from(format!(
+            "/private/tmp/hc-optb-{}-{}.sock",
+            std::process::id(),
+            nonce % 1_000_000
+        ));
+        let _guard = crate::test_env::TempUnixSocketGuard::file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let hello_req: Value = serde_json::from_str(&line).unwrap();
+                let hello_reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": hello_req["id"],
+                    "result": {
+                        "generation": 1,
+                        "version": "0.1.22-test",
+                        "core": {"id": "core-optb", "name": "optb"},
+                        "framed": false,
+                        "methods": [
+                            "hello",
+                            "server.status",
+                            "terminal.list",
+                            "terminal.get",
+                            "terminal.read"
+                        ],
+                        "features": ["framed"]
+                    }
+                });
+                writeln!(stream, "{hello_reply}").unwrap();
+                stream.flush().unwrap();
+
+                line.clear();
+                let _ = reader.read_line(&mut line);
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let method = req["method"].as_str().unwrap();
+                let result = match method {
+                    "server.status" => json!({
+                        "live": 3,
+                        "finished": 1,
+                        "pid": 4242,
+                        "uptime_ms": 9999
+                    }),
+                    "terminal.list" => {
+                        assert_eq!(req["params"]["all"], json!(true));
+                        assert_eq!(req["params"]["labels"]["role"], json!("worker"));
+                        json!({
+                            "terminals": [
+                                {"address": "t1", "state": "live", "cwd": "/tmp"},
+                                {"address": "t2", "state": "live", "cwd": "/tmp"},
+                                {"address": "t3", "state": "finished", "cwd": "/tmp"}
+                            ],
+                            "hidden_finished": 0,
+                            "machines": []
+                        })
+                    }
+                    "terminal.get" => {
+                        assert_eq!(req["params"]["terminal"], json!("t16"));
+                        json!({
+                            "address": "t16",
+                            "state": "live",
+                            "cwd": "/repo",
+                            "argv": ["zsh"],
+                            "labels": {},
+                            "created_ms": 1,
+                            "screen": "exact",
+                            "cols": 120,
+                            "rows": 40
+                        })
+                    }
+                    "terminal.read" => {
+                        assert_eq!(req["params"]["terminal"], json!("t16"));
+                        assert_eq!(req["params"]["lines"], json!(25));
+                        json!({
+                            "text": "prefix-中文-tail-output-1234567890",
+                            "complete": true,
+                            "how": "history",
+                            "why": null
+                        })
+                    }
+                    other => panic!("unexpected rpc method: {other}"),
+                };
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": result,
+                });
+                writeln!(stream, "{reply}").unwrap();
+                stream.flush().unwrap();
+                // Wait for the client to close the connection (matching real `hc`)
+                // so macOS does not return EINVAL on setsockopt after peer close.
+                line.clear();
+                let _ = reader.read_line(&mut line);
+            }
+        });
+
+        // Default TUI backend selection, with explicit herdr_core_socket configured.
+        let tui_selection = RuntimeBackendSelection {
+            backend: RuntimeBackend::Tui,
+            source: "default",
+            herdr_core_socket: Some(socket_path.clone()),
+        };
+
+        // 1. status
+        let status = herdr_core_explicit_readonly_call(
+            &tui_selection,
+            None,
+            crate::progressive_skills::CORE_STATUS_METHOD,
+            &json!({}),
+        );
+        assert_eq!(status["ok"], json!(true), "{status}");
+        assert_eq!(status["runtime"], json!("herdr-core"));
+        assert_eq!(status["terminal_ownership"], json!("not_asserted"));
+        assert_eq!(status["fallback_allowed"], json!(false));
+        assert_eq!(status["live_terminals"], json!(3));
+
+        // 2. terminals.list with all, labels, and limit=2 (truncating 3 -> 2)
+        let list = herdr_core_explicit_readonly_call(
+            &tui_selection,
+            None,
+            crate::progressive_skills::CORE_TERMINALS_LIST_METHOD,
+            &json!({"all": true, "labels": {"role": "worker"}, "limit": 2}),
+        );
+        assert_eq!(list["ok"], json!(true), "{list}");
+        assert_eq!(list["runtime"], json!("herdr-core"));
+        assert_eq!(list["terminal_ownership"], json!("not_asserted"));
+        assert_eq!(list["returned_count"], json!(2));
+        assert_eq!(list["total_count"], json!(3));
+        assert_eq!(list["truncated"], json!(true));
+
+        // 3. terminals.get
+        let get = herdr_core_explicit_readonly_call(
+            &tui_selection,
+            None,
+            crate::progressive_skills::CORE_TERMINALS_GET_METHOD,
+            &json!({"terminal": "t16"}),
+        );
+        assert_eq!(get["ok"], json!(true), "{get}");
+        assert_eq!(get["terminal"]["address"], json!("t16"));
+        assert_eq!(get["terminal_ownership"], json!("not_asserted"));
+
+        // 4. terminals.read with tight max_bytes -> honest UTF-8 tail truncation & complete=false
+        let read_trunc = herdr_core_explicit_readonly_call(
+            &tui_selection,
+            None,
+            crate::progressive_skills::CORE_TERMINALS_READ_METHOD,
+            &json!({"terminal": "t16", "lines": 25, "max_bytes": 16}),
+        );
+        assert_eq!(read_trunc["ok"], json!(true), "{read_trunc}");
+        assert_eq!(read_trunc["runtime"], json!("herdr-core"));
+        assert_eq!(read_trunc["terminal_ownership"], json!("not_asserted"));
+        assert_eq!(read_trunc["truncated"], json!(true));
+        assert_eq!(read_trunc["complete"], json!(false));
+        assert_eq!(read_trunc["truncation_edge"], json!("head_dropped"));
+        assert!(read_trunc["returned_bytes"].as_u64().unwrap() <= 16);
+        assert!(read_trunc["text"].as_str().unwrap().ends_with("1234567890"));
+
+        // 5. Same call works when reusing an admitted Core client on a Core backend.
+        let core_client = HerdrCoreClient::new(&socket_path);
+        let core_selection = RuntimeBackendSelection {
+            backend: RuntimeBackend::HerdrCore,
+            source: "config",
+            herdr_core_socket: Some(socket_path.clone()),
+        };
+        let status_core = herdr_core_explicit_readonly_call(
+            &core_selection,
+            Some(&core_client),
+            crate::progressive_skills::CORE_STATUS_METHOD,
+            &json!({}),
+        );
+        assert_eq!(status_core["ok"], json!(true), "{status_core}");
+
+        handle.join().unwrap();
+
+        // 6. Parameter validation fails closed before touching any socket.
+        for (method, bad_params) in [
+            (
+                crate::progressive_skills::CORE_STATUS_METHOD,
+                json!({"unexpected": 1}),
+            ),
+            (
+                crate::progressive_skills::CORE_TERMINALS_LIST_METHOD,
+                json!({"limit": 0}),
+            ),
+            (
+                crate::progressive_skills::CORE_TERMINALS_LIST_METHOD,
+                json!({"limit": 101}),
+            ),
+            (
+                crate::progressive_skills::CORE_TERMINALS_GET_METHOD,
+                json!({}),
+            ),
+            (
+                crate::progressive_skills::CORE_TERMINALS_GET_METHOD,
+                json!({"terminal": "   "}),
+            ),
+            (
+                crate::progressive_skills::CORE_TERMINALS_READ_METHOD,
+                json!({"terminal": "t16", "lines": 0}),
+            ),
+            (
+                crate::progressive_skills::CORE_TERMINALS_READ_METHOD,
+                json!({"terminal": "t16", "lines": 2001}),
+            ),
+            (
+                crate::progressive_skills::CORE_TERMINALS_READ_METHOD,
+                json!({"terminal": "t16", "max_bytes": 0}),
+            ),
+            (
+                crate::progressive_skills::CORE_TERMINALS_READ_METHOD,
+                json!({"terminal": "t16", "max_bytes": 262145}),
+            ),
+        ] {
+            let err = herdr_core_explicit_readonly_call(&tui_selection, None, method, &bad_params);
+            assert_eq!(err["ok"], json!(false), "{method} {bad_params}: {err}");
+            assert_eq!(err["code"], json!("invalid_params"), "{err}");
+            assert_eq!(err["runtime"], json!("herdr-core"));
+            assert_eq!(err["terminal_ownership"], json!("not_asserted"));
+            assert_eq!(err["delivery_state"], json!("not_delivered"));
+            assert_eq!(err["fallback_allowed"], json!(false));
+        }
+
+        // 7. Unreachable Core socket fails closed with zero fallback to TUI.
+        let absent_selection = RuntimeBackendSelection {
+            backend: RuntimeBackend::Tui,
+            source: "default",
+            herdr_core_socket: Some(PathBuf::from(format!(
+                "/private/tmp/hc-optb-absent-{}-{}.sock",
+                std::process::id(),
+                nonce % 1_000_000
+            ))),
+        };
+        let unreachable = herdr_core_explicit_readonly_call(
+            &absent_selection,
+            None,
+            crate::progressive_skills::CORE_STATUS_METHOD,
+            &json!({}),
+        );
+        assert_eq!(unreachable["ok"], json!(false), "{unreachable}");
+        assert_eq!(unreachable["code"], json!("herdr_core_unreachable"));
+        assert_eq!(unreachable["runtime"], json!("herdr-core"));
+        assert_eq!(unreachable["terminal_ownership"], json!("not_asserted"));
+        assert_eq!(unreachable["delivery_state"], json!("not_delivered"));
+        assert_eq!(unreachable["fallback_allowed"], json!(false));
     }
 }

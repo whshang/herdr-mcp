@@ -1167,6 +1167,10 @@ mod tests {
             "herdr agent list",
             "herdr agent read <pane_id>",
             "herdr --help",
+            "herdr_mcp.core.status",
+            "herdr_mcp.core.terminals.list",
+            "herdr_mcp.core.terminals.get",
+            "herdr_mcp.core.terminals.read",
         ] {
             assert!(
                 runtime_ref.contains(required),

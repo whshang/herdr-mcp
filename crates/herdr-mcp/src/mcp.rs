@@ -2194,6 +2194,19 @@ fn admitted_tool_output(
                 work_pickup_call(context.state_store, &params, Some(snapshot.as_ref()))
             } else if method == WORKSTATION_PREFLIGHT_METHOD {
                 workstation_preflight_call(context, &params, route.selection(), herdr_core)
+            } else if matches!(
+                method,
+                crate::progressive_skills::CORE_STATUS_METHOD
+                    | crate::progressive_skills::CORE_TERMINALS_LIST_METHOD
+                    | crate::progressive_skills::CORE_TERMINALS_GET_METHOD
+                    | crate::progressive_skills::CORE_TERMINALS_READ_METHOD
+            ) {
+                crate::runtime_adapter::herdr_core_explicit_readonly_call(
+                    route.selection(),
+                    herdr_core,
+                    method,
+                    &params,
+                )
             } else if method == crate::progressive_skills::REQUEST_STATUS_METHOD {
                 request_status_call(context, &params)
             } else if matches!(
