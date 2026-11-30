@@ -7022,8 +7022,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let socket_path = PathBuf::from(format!(
-            "/private/tmp/hc-optb-{}-{}.sock",
+        let tmp_root = std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
+        let socket_path = tmp_root.join(format!(
+            "hc-optb-{}-{}.sock",
             std::process::id(),
             nonce % 1_000_000
         ));
@@ -7252,8 +7253,8 @@ mod tests {
         let absent_selection = RuntimeBackendSelection {
             backend: RuntimeBackend::Tui,
             source: "default",
-            herdr_core_socket: Some(PathBuf::from(format!(
-                "/private/tmp/hc-optb-absent-{}-{}.sock",
+            herdr_core_socket: Some(tmp_root.join(format!(
+                "hc-optb-absent-{}-{}.sock",
                 std::process::id(),
                 nonce % 1_000_000
             ))),
@@ -7287,8 +7288,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let socket_path = PathBuf::from(format!(
-            "/private/tmp/hc-send-{}-{}.sock",
+        let tmp_root = std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
+        let socket_path = tmp_root.join(format!(
+            "hc-send-{}-{}.sock",
             std::process::id(),
             nonce % 1_000_000
         ));
@@ -7527,8 +7529,8 @@ mod tests {
         let absent_selection = RuntimeBackendSelection {
             backend: RuntimeBackend::Tui,
             source: "default",
-            herdr_core_socket: Some(PathBuf::from(format!(
-                "/private/tmp/hc-send-absent-{}-{}.sock",
+            herdr_core_socket: Some(tmp_root.join(format!(
+                "hc-send-absent-{}-{}.sock",
                 std::process::id(),
                 nonce % 1_000_000
             ))),
