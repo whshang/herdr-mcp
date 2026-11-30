@@ -351,9 +351,7 @@ pub fn print_status(
     let selected_backend = runtime_backend_json["selected"]
         .as_str()
         .unwrap_or("invalid");
-    let backend_source = runtime_backend_json["source"]
-        .as_str()
-        .unwrap_or("unknown");
+    let backend_source = runtime_backend_json["source"].as_str().unwrap_or("unknown");
     let backend_admission = runtime_backend_json["process_admission"]
         .as_str()
         .unwrap_or("not_observed");
@@ -561,7 +559,11 @@ fn print_status_verbose(paths: &RuntimePaths, config: &Config, language: crate::
     {
         println!(
             "{}: ok={} version={} live={} finished={}",
-            language.text("herdr core session", "Herdr Core 会话", "Herdr Core セッション"),
+            language.text(
+                "herdr core session",
+                "Herdr Core 会话",
+                "Herdr Core セッション"
+            ),
             session["ok"].as_bool().unwrap_or(false),
             session["version"].as_str().unwrap_or("unknown"),
             session["live_terminals"]
@@ -872,7 +874,11 @@ pub fn print_doctor(
     );
     if core_backend_selected {
         print_check(
-            language.text("herdr-core session", "herdr-core 会话", "herdr-core セッション"),
+            language.text(
+                "herdr-core session",
+                "herdr-core 会话",
+                "herdr-core セッション",
+            ),
             core_session_healthy,
         );
     }
@@ -3421,29 +3427,35 @@ mod tests {
         unsafe {
             std::env::remove_var("HERDR_MCP_RUNTIME_BACKEND");
         }
-        let mut tui_cfg = Config::default();
-        tui_cfg.runtime_backend = crate::runtime_adapter::RuntimeBackend::Tui;
+        let tui_cfg = Config {
+            runtime_backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            ..Default::default()
+        };
 
         let matched = crate::runtime_adapter::doctor_report_json_with_admission(
             &tui_cfg,
-            Some(&crate::runtime_adapter::RuntimeProcessAdmissionObservation {
-                admitted_backend: Some("tui".to_owned()),
-                admitted_socket: None,
-                health_reported_drift: false,
-                drift_message: None,
-            }),
+            Some(
+                &crate::runtime_adapter::RuntimeProcessAdmissionObservation {
+                    admitted_backend: Some("tui".to_owned()),
+                    admitted_socket: None,
+                    health_reported_drift: false,
+                    drift_message: None,
+                },
+            ),
         );
         assert_eq!(matched["process_admission"], json!("matched"));
         assert_eq!(matched["admitted_backend"], json!("tui"));
 
         let drifted = crate::runtime_adapter::doctor_report_json_with_admission(
             &tui_cfg,
-            Some(&crate::runtime_adapter::RuntimeProcessAdmissionObservation {
-                admitted_backend: Some("herdr-core".to_owned()),
-                admitted_socket: Some("/tmp/hc.sock".to_owned()),
-                health_reported_drift: false,
-                drift_message: None,
-            }),
+            Some(
+                &crate::runtime_adapter::RuntimeProcessAdmissionObservation {
+                    admitted_backend: Some("herdr-core".to_owned()),
+                    admitted_socket: Some("/tmp/hc.sock".to_owned()),
+                    health_reported_drift: false,
+                    drift_message: None,
+                },
+            ),
         );
         assert_eq!(drifted["process_admission"], json!("drifted"));
         assert_eq!(drifted["admitted_backend"], json!("herdr-core"));

@@ -1468,7 +1468,9 @@ impl HerdrCoreClient {
         self.with_negotiated_session_budget_with_phase(
             call_timeout,
             false,
-            |hello, _peer_pid, stream| op(hello, stream).map_err(HcSessionFailure::business_transport),
+            |hello, _peer_pid, stream| {
+                op(hello, stream).map_err(HcSessionFailure::business_transport)
+            },
         )
         .map_err(|failure| failure.error)
     }
@@ -1477,11 +1479,7 @@ impl HerdrCoreClient {
         &self,
         call_timeout: Duration,
         hello_is_operation: bool,
-        op: impl FnOnce(
-            HerdrCoreHello,
-            Option<i32>,
-            &mut HcSocketStream,
-        ) -> Result<T, HcSessionFailure>,
+        op: impl FnOnce(HerdrCoreHello, Option<i32>, &mut HcSocketStream) -> Result<T, HcSessionFailure>,
     ) -> Result<T, HcSessionFailure> {
         // The pathname fingerprint is advisory and can be replaced between
         // this stat and connect. Compare it before attempting connect; the
@@ -1506,9 +1504,8 @@ impl HerdrCoreClient {
         // every Unix connection — including unconditional first admission — so
         // an unverified peer never receives `hello` (#768 open question 4).
         #[cfg(unix)]
-        let peer_pid = Some(
-            hc_peer_pid(&stream, &self.socket_path).map_err(HcSessionFailure::pre_business)?,
-        );
+        let peer_pid =
+            Some(hc_peer_pid(&stream, &self.socket_path).map_err(HcSessionFailure::pre_business)?);
         #[cfg(not(unix))]
         let peer_pid: Option<i32> = None;
 
@@ -6080,7 +6077,11 @@ mod tests {
         // 2. herdr_inspect server.status EOF after write → unknown + herdr_core_rpc phase
         let inspect_eof = inspect_herdr_core_with_client(&selection, &client);
         assert_eq!(inspect_eof["ok"], json!(false), "{inspect_eof}");
-        assert_eq!(inspect_eof["code"], json!("unexpected_eof"), "{inspect_eof}");
+        assert_eq!(
+            inspect_eof["code"],
+            json!("unexpected_eof"),
+            "{inspect_eof}"
+        );
         assert_eq!(
             inspect_eof["delivery_state"],
             json!("unknown"),
@@ -6095,7 +6096,11 @@ mod tests {
         // 3. herdr_methods hello EOF after write → unknown (hello itself is the RPC)
         let methods_eof = herdr_core_methods(&client, "");
         assert_eq!(methods_eof["ok"], json!(false), "{methods_eof}");
-        assert_eq!(methods_eof["code"], json!("unexpected_eof"), "{methods_eof}");
+        assert_eq!(
+            methods_eof["code"],
+            json!("unexpected_eof"),
+            "{methods_eof}"
+        );
         assert_eq!(
             methods_eof["delivery_state"],
             json!("unknown"),
@@ -6104,11 +6109,7 @@ mod tests {
 
         // 4. herdr_inspect hello EOF before server.status is sent → not_delivered + handshake phase
         let inspect_hello_eof = inspect_herdr_core_with_client(&selection, &client);
-        assert_eq!(
-            inspect_hello_eof["ok"],
-            json!(false),
-            "{inspect_hello_eof}"
-        );
+        assert_eq!(inspect_hello_eof["ok"], json!(false), "{inspect_hello_eof}");
         assert_eq!(
             inspect_hello_eof["code"],
             json!("unexpected_eof"),

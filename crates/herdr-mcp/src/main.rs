@@ -541,7 +541,10 @@ mod candidate_startup_tests {
             |admitted| {
                 assert!(reaped.get());
                 assert_eq!(admitted.backend, runtime_adapter::RuntimeBackend::HerdrCore);
-                assert_eq!(admitted.herdr_core_socket.as_deref(), Some(socket.as_path()));
+                assert_eq!(
+                    admitted.herdr_core_socket.as_deref(),
+                    Some(socket.as_path())
+                );
                 Ok(7)
             },
         );
@@ -564,7 +567,11 @@ mod candidate_startup_tests {
                 Ok(())
             },
         );
-        assert!(result.unwrap_err().contains("herdr_core_windows_ipc_unverified"));
+        assert!(
+            result
+                .unwrap_err()
+                .contains("herdr_core_windows_ipc_unverified")
+        );
         assert!(!reaped.get());
         assert!(!served.get());
     }

@@ -236,8 +236,9 @@ fn post_mcp_request(
         }
         other => panic!("unknown entrypoint: {other}"),
     };
-    let parsed: Value = serde_json::from_str(&raw_body)
-        .unwrap_or_else(|err| panic!("invalid JSON body ({entrypoint}, status {status}): {err}: {raw_body}"));
+    let parsed: Value = serde_json::from_str(&raw_body).unwrap_or_else(|err| {
+        panic!("invalid JSON body ({entrypoint}, status {status}): {err}: {raw_body}")
+    });
     (status, parsed)
 }
 
@@ -246,8 +247,7 @@ fn decode_tool_result(envelope: &Value) -> Value {
         .pointer("/result/content/0/text")
         .and_then(Value::as_str)
         .unwrap_or_else(|| panic!("missing MCP tool text payload: {envelope}"));
-    serde_json::from_str(text)
-        .unwrap_or_else(|err| panic!("invalid tool JSON text: {err}: {text}"))
+    serde_json::from_str(text).unwrap_or_else(|err| panic!("invalid tool JSON text: {err}: {text}"))
 }
 
 /// #768 Phase 2 slice 2 exit proof:
@@ -260,7 +260,7 @@ fn decode_tool_result(envelope: &Value) -> Value {
 ///   three MCP entrypoints (`invalid_runtime_backend`).
 #[test]
 fn core_candidate_process_starts_isolated_serves_readonly_across_three_entrypoints_and_fails_closed_on_drift()
-{
+ {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -428,7 +428,9 @@ fn core_candidate_process_starts_isolated_serves_readonly_across_three_entrypoin
             && let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port))
         {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-            let req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+            let req = format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
             if stream.write_all(req.as_bytes()).is_ok() {
                 let mut raw = Vec::new();
                 if stream.read_to_end(&mut raw).is_ok() && !raw.is_empty() {
@@ -592,8 +594,16 @@ fn core_candidate_process_starts_isolated_serves_readonly_across_three_entrypoin
             assert_eq!(st, 200, "{entrypoint}/{tool}: {env}");
             let res = decode_tool_result(&env);
             assert_eq!(res["ok"], json!(false), "{entrypoint}/{tool}: {res}");
-            assert_eq!(res["code"], json!(expected_code), "{entrypoint}/{tool}: {res}");
-            assert_eq!(res["fallback_allowed"], json!(false), "{entrypoint}/{tool}: {res}");
+            assert_eq!(
+                res["code"],
+                json!(expected_code),
+                "{entrypoint}/{tool}: {res}"
+            );
+            assert_eq!(
+                res["fallback_allowed"],
+                json!(false),
+                "{entrypoint}/{tool}: {res}"
+            );
             assert_eq!(
                 res["delivery_state"],
                 json!("not_delivered"),
@@ -639,7 +649,8 @@ fn core_candidate_process_starts_isolated_serves_readonly_across_three_entrypoin
     // Runtime config drift: switching config.json from `herdr-core` to `tui`
     // while running must fail closed on /health (503) and all 3 MCP entrypoints (409).
     fs::write(&config_file, r#"{"runtime":{"backend":"tui"}}"#).unwrap();
-    let health_req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let health_req =
+        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     let (drift_health_status, drift_health_body) = send_raw_http_over_tcp(port, &health_req);
     assert_eq!(drift_health_status, 503, "{drift_health_body}");
     let drift_health: Value = serde_json::from_str(&drift_health_body).unwrap();

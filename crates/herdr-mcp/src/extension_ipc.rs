@@ -139,10 +139,7 @@ fn verify_extension_ipc_peer_uid(stream: &tokio::net::UnixStream) -> Result<(), 
 }
 
 #[cfg(unix)]
-async fn reject_unverified_peer_uid(
-    stream: tokio::net::UnixStream,
-    error: PeerUidCheckError,
-) {
+async fn reject_unverified_peer_uid(stream: tokio::net::UnixStream, error: PeerUidCheckError) {
     let code = match error {
         PeerUidCheckError::Unverified => "extension_ipc_peer_uid_unverified",
         PeerUidCheckError::Mismatch => "extension_ipc_peer_uid_mismatch",
