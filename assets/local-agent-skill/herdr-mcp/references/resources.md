@@ -19,4 +19,4 @@ When the current task created a resource and its result is captured and verified
 
 Never close or archive pre-existing user resources or another task's resources based only on idle appearance. Preserve dirty, unmerged, working, blocked, unknown, or ownership-unclear resources and report them instead.
 
-For native Herdr pane/workspace/agent syntax, use the installed Herdr Skill/reference and current `herdr --help`; this Herdr-MCP Skill does not duplicate Herdr's native control manual.
+For runtime detection (`HC_TERMINAL_ID` vs `HERDR_ENV=1`) and native pane/terminal reading, read `references/herdr-runtime.md` and defer to the installed binaries (`hc --skill` and `herdr-app --skill` for Herdr app / `herdr-core`; `herdr --help` for legacy Herdr TUI). This Herdr-MCP Skill does not duplicate either native control manual.

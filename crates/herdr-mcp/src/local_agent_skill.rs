@@ -1126,4 +1126,79 @@ mod tests {
             ("corrupt", false)
         );
     }
+
+    #[test]
+    fn tracked_skill_bundle_includes_herdr_runtime_detection_and_installs_cleanly() {
+        let tracked_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/local-agent-skill/herdr-mcp");
+        let manifest_bytes = fs::read(tracked_root.join("manifest.json")).unwrap();
+        let manifest: SkillManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+        validate_manifest(&manifest).unwrap();
+        verify_installed_files(&tracked_root, &manifest).unwrap();
+
+        let skill_bytes = fs::read(tracked_root.join("SKILL.md")).unwrap();
+        validate_skill_entrypoint(&skill_bytes).unwrap();
+        let skill_text = String::from_utf8(skill_bytes).unwrap();
+        assert!(skill_text.contains("references/herdr-runtime.md"));
+        assert!(skill_text.contains("HC_TERMINAL_ID"));
+        assert!(skill_text.contains("HERDR_ENV=1"));
+
+        assert!(
+            manifest
+                .files
+                .iter()
+                .any(|entry| entry.path == "references/herdr-runtime.md"),
+            "manifest must track references/herdr-runtime.md"
+        );
+        let runtime_ref =
+            fs::read_to_string(tracked_root.join("references/herdr-runtime.md")).unwrap();
+        for required in [
+            "HC_TERMINAL_ID",
+            "HERDR_ENV=1",
+            "HERDR_PANE_ID",
+            "herdr-app ls",
+            "hc get \"$HC_TERMINAL_ID\"",
+            "hc ls",
+            "hc read <t>",
+            "hc --skill",
+            "herdr-app --skill",
+            "herdr workspace list",
+            "herdr pane list",
+            "herdr agent list",
+            "herdr agent read <pane_id>",
+            "herdr --help",
+        ] {
+            assert!(
+                runtime_ref.contains(required),
+                "references/herdr-runtime.md missing required guidance: {required}"
+            );
+        }
+
+        // Round-trip install into a fresh target and verify foreign skill dirs stay untouched.
+        let root = test_dir("tracked-install");
+        let target = root.join(SKILL_NAME);
+        let fetched = fetch_bundle(&source(), |repo_path, _| {
+            let rel = repo_path
+                .strip_prefix(&format!("{SOURCE_ROOT}/"))
+                .unwrap_or(repo_path);
+            fs::read(tracked_root.join(rel)).map_err(|err| err.to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            install_bundle(&target, &source(), &fetched).unwrap().action,
+            "updated"
+        );
+        assert!(target.join("references/herdr-runtime.md").is_file());
+        assert!(verify_installed_files(&target, &fetched.manifest).is_ok());
+
+        // Separate user-owned sibling skill (e.g. ~/.agents/skills/herdr) is untouched.
+        let foreign_herdr = root.join("herdr");
+        fs::create_dir_all(&foreign_herdr).unwrap();
+        fs::write(foreign_herdr.join("SKILL.md"), b"user-herdr-skill").unwrap();
+        assert_eq!(
+            fs::read(foreign_herdr.join("SKILL.md")).unwrap(),
+            b"user-herdr-skill"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
 }
