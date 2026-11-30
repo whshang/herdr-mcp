@@ -262,9 +262,10 @@ struct AppState {
 }
 
 /// #768 Phase 2 slice 2b: the TUI-dependent background workers a candidate
-/// builds. A `herdr-core` candidate constructs and starts none of them; the
-/// admission fence in `candidate_startup` stays in place until this isolation is
-/// proven, so this plan is the single place that decides it.
+/// builds. A `herdr-core` candidate constructs and starts none of them; Unix
+/// `herdr-core` candidates are admitted in `candidate_startup` using this
+/// isolated plan (non-Unix platforms and unresolved socket selections remain
+/// refused).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CandidateWorkerPlan {
     /// Long-lived TUI snapshot/event-cursor worker (`EventCache::start`).

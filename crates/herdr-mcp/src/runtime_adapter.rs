@@ -2845,8 +2845,8 @@ pub fn herdr_core_prompt(_client: &HerdrCoreClient, _args: &Value) -> Value {
     herdr_core_prompt_refusal()
 }
 
-/// Rejection for an `expected_core_target` on any method other than the
-/// read-only `server.status` route (#944/#946).
+/// Rejection for an `expected_core_target` on any method other than
+/// `server.status` or `herdr_mcp.core.terminals.send` (#944/#946/#768).
 ///
 /// Shared with the pre-admission check in `mcp::tool_call` so the public result
 /// cannot drift depending on which phase catches the request, and so the same
@@ -2855,7 +2855,7 @@ pub fn herdr_core_expected_target_unsupported() -> Value {
     json!({
         "ok": false,
         "code": "invalid_params",
-        "message": "expected_core_target is only supported for read-only server.status",
+        "message": "expected_core_target is only supported for read-only server.status and herdr_mcp.core.terminals.send",
         "delivery_state": "not_delivered",
         "fallback_allowed": false,
         "retryable": false,

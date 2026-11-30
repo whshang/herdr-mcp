@@ -693,3 +693,245 @@ fn core_candidate_process_starts_isolated_serves_readonly_across_three_entrypoin
     drop(child_guard);
     core_thread.join().unwrap();
 }
+
+/// #768 Grok P0 regression: a `herdr_mcp.core.terminals.send` call carrying
+/// `client_request_id` that hits a post-write EOF returns `delivery_state: "unknown"`
+/// and settles as a durable `unknown` tombstone in `state.db`. A second call
+/// with the same `client_request_id` MUST be intercepted (`inspect_before_retry`,
+/// ZERO replay of `terminal.send` on the Core socket) and `herdr_mcp.request.status`
+/// MUST surface that `unknown` record.
+#[test]
+fn core_terminal_send_post_write_eof_persists_unknown_tombstone_and_blocks_replay() {
+    use std::sync::atomic::AtomicU64;
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let pid = std::process::id();
+    let root = std::env::temp_dir().join(format!("h768-send-ledger-{pid}-{nonce}"));
+    let sock_dir = fs::canonicalize("/tmp")
+        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+        .join(format!("h768s-{pid}-{}", nonce % 1_000_000));
+    fs::create_dir_all(&sock_dir).unwrap();
+    let core_socket = sock_dir.join("c.sock");
+    let ext_socket = sock_dir.join("e.sock");
+    let _cleanup = FileCleanup(vec![root.clone(), sock_dir.clone()]);
+
+    for dir in ["home", "config", "state", "xdg", "runtime"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let config_file = root.join("config/config.json");
+    fs::write(
+        &config_file,
+        json!({
+            "runtime": {
+                "backend": "tui",
+                "herdr_core_socket": core_socket.to_string_lossy(),
+            },
+            "edge": {
+                "device_id": "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let core_listener = UnixListener::bind(&core_socket).unwrap();
+    core_listener.set_nonblocking(true).unwrap();
+    let stop_core = Arc::new(AtomicBool::new(false));
+    let send_count = Arc::new(AtomicU64::new(0));
+    let stop_core_thread = stop_core.clone();
+    let send_count_thread = send_count.clone();
+    let core_thread = thread::spawn(move || {
+        while !stop_core_thread.load(Ordering::Relaxed) {
+            match core_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let Ok(hello_req) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let hello_reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": hello_req["id"],
+                        "result": {
+                            "generation": 1,
+                            "version": "0.1.22-fixture",
+                            "core": {"id": "core-ledger-test", "name": "fixture"},
+                            "framed": false,
+                            "methods": ["hello", "server.status", "terminal.send"],
+                            "features": ["framed"]
+                        }
+                    });
+                    if writeln!(stream, "{hello_reply}").is_err() || stream.flush().is_err() {
+                        continue;
+                    }
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    if req["method"].as_str() == Some("terminal.send") {
+                        send_count_thread.fetch_add(1, Ordering::Relaxed);
+                        // Drop immediately after receiving `terminal.send` to simulate
+                        // a post-write transport EOF.
+                        drop(reader);
+                        drop(stream);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let port = free_loopback_port();
+    let token = "test-send-ledger-token";
+    let child = Command::new(env!("CARGO_BIN_EXE_herdr-mcp"))
+        .args(["candidate", "--port", &port.to_string()])
+        .current_dir(root.join("home"))
+        .env_clear()
+        .env("HOME", root.join("home"))
+        .env("USERPROFILE", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("xdg"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_RUNTIME_DIR", root.join("runtime"))
+        .env("TMPDIR", root.join("runtime"))
+        .env("HERDR_MCP_CONFIG_DIR", root.join("config"))
+        .env("HERDR_MCP_STATE_DIR", root.join("state"))
+        .env("HERDR_MCP_DEV_STATE_DIR", root.join("state"))
+        .env("HERDR_EXTENSION_IPC_SOCKET", &ext_socket)
+        .env("HERDR_MCP_TOKEN", token)
+        .env("HERDR_MCP_CHILD_REGISTRY", "0")
+        .env("HERDR_MCP_LANG", "en")
+        .env("LANG", "C")
+        .env("PATH", "/usr/bin:/bin")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn candidate");
+    let mut child_guard = ChildGuard(Some(child));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child_guard.0.as_mut().unwrap().try_wait().unwrap() {
+            let mut stderr = String::new();
+            let _ = child_guard
+                .0
+                .as_mut()
+                .unwrap()
+                .stderr
+                .as_mut()
+                .unwrap()
+                .read_to_string(&mut stderr);
+            panic!("candidate exited early ({status}): {stderr}");
+        }
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let req = format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            if stream.write_all(req.as_bytes()).is_ok() {
+                let mut raw = Vec::new();
+                if stream.read_to_end(&mut raw).is_ok() && !raw.is_empty() {
+                    let (st, _) = parse_http_response(&raw);
+                    if st == 200 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for /health");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let req_key = "core-send-eof-no-replay-key-1";
+    let send_body = json!({
+        "jsonrpc": "2.0",
+        "id": "send-1",
+        "method": "tools/call",
+        "params": {
+            "name": "herdr_call",
+            "arguments": {
+                "method": "herdr_mcp.core.terminals.send",
+                "params": {"terminal": "t16", "text": "must not replay"},
+                "client_request_id": req_key,
+            }
+        }
+    });
+
+    // 1. First attempt: hits post-write EOF -> delivery_state="unknown" & inspect_before_retry
+    let (st1, env1) = post_mcp_request(port, &ext_socket, "http", token, &send_body);
+    assert_eq!(st1, 200, "{env1}");
+    let res1 = decode_tool_result(&env1);
+    assert_eq!(res1["ok"], json!(false), "{res1}");
+    assert_eq!(res1["code"], json!("unexpected_eof"), "{res1}");
+    assert_eq!(res1["delivery_state"], json!("unknown"), "{res1}");
+    assert_eq!(
+        res1["safe_retry_mode"],
+        json!("inspect_before_retry"),
+        "{res1}"
+    );
+    assert_eq!(send_count.load(Ordering::Relaxed), 1);
+
+    // 2. Second attempt with the SAME client_request_id: MUST be intercepted by
+    // the durable unknown tombstone and MUST NOT replay terminal.send.
+    let (st2, env2) = post_mcp_request(port, &ext_socket, "http", token, &send_body);
+    assert_eq!(st2, 200, "{env2}");
+    let res2 = decode_tool_result(&env2);
+    assert_eq!(res2["ok"], json!(false), "{res2}");
+    assert_eq!(
+        res2["safe_retry_mode"],
+        json!("inspect_before_retry"),
+        "{res2}"
+    );
+    assert_eq!(
+        send_count.load(Ordering::Relaxed),
+        1,
+        "durable unknown tombstone must block terminal.send replay on same client_request_id: {res2}"
+    );
+
+    // 3. herdr_mcp.request.status MUST surface that durable unknown record.
+    let (st3, env3) = post_mcp_request(
+        port,
+        &ext_socket,
+        "http",
+        token,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "status-1",
+            "method": "tools/call",
+            "params": {
+                "name": "herdr_call",
+                "arguments": {
+                    "method": "herdr_mcp.request.status",
+                    "params": {"client_request_id": req_key},
+                }
+            }
+        }),
+    );
+    assert_eq!(st3, 200, "{env3}");
+    let res3 = decode_tool_result(&env3);
+    assert_eq!(res3["ok"], json!(true), "{res3}");
+    assert_eq!(res3["found"], json!(true), "{res3}");
+    assert_eq!(res3["state"], json!("unknown"), "{res3}");
+    assert_eq!(
+        res3["safe_retry_mode"],
+        json!("inspect_before_retry"),
+        "{res3}"
+    );
+
+    stop_core.store(true, Ordering::Relaxed);
+    drop(child_guard);
+    core_thread.join().unwrap();
+}

@@ -171,7 +171,7 @@ pub fn classify_result_state(result: &Value) -> RequestLedgerState {
             }
             return RequestLedgerState::NotDelivered;
         }
-        Some("delivery_unknown") => return RequestLedgerState::Unknown,
+        Some("delivery_unknown") | Some("unknown") => return RequestLedgerState::Unknown,
         _ => {}
     }
     // A timeout/cancel mid-flight is exactly the "maybe applied" class; the
@@ -914,5 +914,41 @@ mod tests {
         let status = ledger.status("edge-req-7", "scope-a", 2);
         assert_eq!(status["found"], true);
         assert_eq!(status["client_request_id"], "c1");
+    }
+
+    #[test]
+    fn classify_result_state_treats_core_unknown_as_unknown_and_not_delivered_as_not_delivered() {
+        // Post-write Core transport failures emit delivery_state="unknown" and
+        // MUST settle as Unknown (never Rejected) so the durable ledger keeps a
+        // non-replayable tombstone.
+        for code in ["unexpected_eof", "timeout", "herdr_core_socket_error"] {
+            assert_eq!(
+                classify_result_state(&json!({
+                    "ok": false,
+                    "code": code,
+                    "delivery_state": "unknown",
+                })),
+                RequestLedgerState::Unknown,
+                "{code}"
+            );
+        }
+        // Pre-write Core refusals emit delivery_state="not_delivered" and MUST
+        // stay NotDelivered so the durable ledger releases the reservation.
+        for code in [
+            "herdr_core_unreachable",
+            "human_boundary_blocked",
+            "herdr_core_target_changed",
+            "invalid_params",
+        ] {
+            assert_eq!(
+                classify_result_state(&json!({
+                    "ok": false,
+                    "code": code,
+                    "delivery_state": "not_delivered",
+                })),
+                RequestLedgerState::NotDelivered,
+                "{code}"
+            );
+        }
     }
 }

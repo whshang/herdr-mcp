@@ -1334,7 +1334,12 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "params": {
                 "properties": {
                     "terminal": {"type": "string", "minLength": 1, "maxLength": 128},
-                    "text": {"type": "string", "minLength": 1, "maxLength": 65536},
+                    "text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 65536,
+                        "description": "Message text to paste and submit (non-empty, NUL-free, max 64 KiB UTF-8 bytes)."
+                    },
                     "force": {"type": ["boolean", "null"], "enum": [false, null]},
                     "if": {"type": ["string", "null"], "enum": ["idle", "working", null]},
                     "wait": {"type": ["boolean", "null"], "enum": [false, null]},
