@@ -2222,7 +2222,7 @@ mod tests {
             ],
         );
         drop(registry);
-        fs::remove_dir_all(base).unwrap();
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]
@@ -2401,7 +2401,7 @@ mod tests {
             "exec session persistence did not quiesce before teardown"
         );
         drop(registry);
-        fs::remove_dir_all(&base).unwrap();
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]
