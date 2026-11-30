@@ -3147,22 +3147,83 @@ pub fn inspect_herdr_core_with_client(
     }
 }
 
+/// Read-only process admission state observed from the local runtime's
+/// `GET /health` endpoint (#768).
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct RuntimeProcessAdmissionObservation {
+    pub admitted_backend: Option<String>,
+    pub admitted_socket: Option<String>,
+    pub health_reported_drift: bool,
+    pub drift_message: Option<String>,
+}
+
+#[allow(dead_code)]
 pub fn doctor_report_json(config: &Config) -> Value {
+    doctor_report_json_with_admission(config, None)
+}
+
+pub fn doctor_report_json_with_admission(
+    config: &Config,
+    observation: Option<&RuntimeProcessAdmissionObservation>,
+) -> Value {
     match resolve_backend_selection(config) {
         Ok(selection) => {
             let mut base = selection.summary_json();
+            let configured_socket = selection
+                .herdr_core_socket
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned());
+            let (admission_state, selection_scope, drift_message) = match observation {
+                Some(obs) if obs.health_reported_drift => (
+                    "drifted",
+                    "observed via /health (503 invalid_runtime_backend); restart the runtime service to apply the configured backend",
+                    obs.drift_message.clone().or_else(|| {
+                        Some("running process reported runtime backend drift on /health".to_owned())
+                    }),
+                ),
+                Some(obs) if obs.admitted_backend.is_some() => {
+                    let backend_matches =
+                        obs.admitted_backend.as_deref() == Some(selection.backend.as_str());
+                    let socket_matches = selection.backend != RuntimeBackend::HerdrCore
+                        || obs.admitted_socket == configured_socket;
+                    if backend_matches && socket_matches {
+                        (
+                            "matched",
+                            "observed via /health; running process admitted backend matches current configuration",
+                            None,
+                        )
+                    } else {
+                        (
+                            "drifted",
+                            "observed via /health; running process admitted backend differs from current configuration — restart the runtime service",
+                            Some(format!(
+                                "configured backend '{}' does not match running process admitted backend '{}'",
+                                selection.backend.as_str(),
+                                obs.admitted_backend.as_deref().unwrap_or("unknown"),
+                            )),
+                        )
+                    }
+                }
+                _ => (
+                    "not_observed",
+                    "configured; a running runtime serves only the backend it admitted at startup and refuses drift with invalid_runtime_backend",
+                    None,
+                ),
+            };
             if let Some(object) = base.as_object_mut() {
-                // #768: doctor/status are standalone diagnostics with no
-                // process-bound admission, so they can only report the
-                // configured selection. A running candidate keeps the backend
-                // it admitted at startup and refuses drift with
-                // `invalid_runtime_backend`; refusing this diagnostic probe on
-                // that basis would need a new IPC surface and is not claimed.
-                object.insert(
-                    "selection_scope".to_owned(),
-                    json!("configured; a running runtime serves only the backend it admitted at startup and refuses drift with invalid_runtime_backend"),
-                );
-                object.insert("process_admission".to_owned(), json!("not_observed"));
+                object.insert("selection_scope".to_owned(), json!(selection_scope));
+                object.insert("process_admission".to_owned(), json!(admission_state));
+                if let Some(obs) = observation {
+                    if let Some(admitted) = &obs.admitted_backend {
+                        object.insert("admitted_backend".to_owned(), json!(admitted));
+                    }
+                    if let Some(socket) = &obs.admitted_socket {
+                        object.insert("admitted_herdr_core_socket".to_owned(), json!(socket));
+                    }
+                }
+                if let Some(message) = drift_message {
+                    object.insert("drift_message".to_owned(), json!(message));
+                }
             }
             if selection.backend == RuntimeBackend::HerdrCore
                 && let Some(socket_path) = selection.herdr_core_socket.as_deref()
@@ -3184,6 +3245,7 @@ pub fn doctor_report_json(config: &Config) -> Value {
             "selected": "invalid",
             "source": "env",
             "fallback_allowed": false,
+            "process_admission": "not_observed",
             "error": error,
         }),
     }

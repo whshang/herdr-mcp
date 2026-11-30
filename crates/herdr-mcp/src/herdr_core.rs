@@ -192,9 +192,9 @@ pub(crate) fn warning_line(probe: &HerdrCoreProbe, language: Locale) -> String {
         "herdr-core / Herdr app を検出",
     );
     let supports = language.text(
-        "herdr-mcp v1.1 supports only the Herdr TUI (https://herdr.dev/tui/docs/); agents started in the app are not visible to herdr-mcp",
-        "herdr-mcp v1.1 仅支持 Herdr TUI（https://herdr.dev/tui/docs/）；在 app 中启动的 Agent 对 herdr-mcp 不可见",
-        "herdr-mcp v1.1 は Herdr TUI のみをサポート（https://herdr.dev/tui/docs/）。app で起動した Agent は herdr-mcp から見えません",
+        "active backend is Herdr TUI (https://herdr.dev/tui/docs/); agents started in the app are not visible to herdr-mcp — switch explicitly via runtime.backend or HERDR_MCP_RUNTIME_BACKEND (read-only Core preview, no silent fallback)",
+        "当前后端为 Herdr TUI（https://herdr.dev/tui/docs/）；在 app 中启动的 Agent 对 herdr-mcp 不可见 — 如需切换请显式配置 runtime.backend 或 HERDR_MCP_RUNTIME_BACKEND（只读 Core 预览，零静默回退）",
+        "現在のバックエンドは Herdr TUI（https://herdr.dev/tui/docs/）です。app で起動した Agent は herdr-mcp から見えません — 切り替える場合は runtime.backend または HERDR_MCP_RUNTIME_BACKEND を明示設定してください（読み取り専用 Core プレビュー・自動フォールバックなし）",
     );
     match &probe.version {
         Some(version) => {

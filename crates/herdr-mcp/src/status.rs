@@ -345,6 +345,20 @@ pub fn print_status(
         scheduler.as_str()
     };
 
+    let admission = probe_runtime_admission(config.runtime_port);
+    let runtime_backend_json =
+        crate::runtime_adapter::doctor_report_json_with_admission(config, admission.as_ref());
+    let selected_backend = runtime_backend_json["selected"]
+        .as_str()
+        .unwrap_or("invalid");
+    let backend_source = runtime_backend_json["source"]
+        .as_str()
+        .unwrap_or("unknown");
+    let backend_admission = runtime_backend_json["process_admission"]
+        .as_str()
+        .unwrap_or("not_observed");
+    let herdr_core = crate::herdr_core::probe();
+
     println!(
         "Herdr MCP {} · {}",
         crate::runtime_meta::runtime_version(),
@@ -361,17 +375,75 @@ pub fn print_status(
         config.runtime_port
     );
     println!(
-        "Herdr: {} · CLI {} · server {}",
-        if report.herdr_transport_reachable {
-            "OK"
-        } else {
-            "FAIL"
-        },
-        native_runtime["cli_version"].as_str().unwrap_or("unknown"),
-        native_runtime["server_version"]
-            .as_str()
-            .unwrap_or("unknown")
+        "{}: {} · source={} · admission={}",
+        language.text("Backend", "后端", "バックエンド"),
+        selected_backend,
+        backend_source,
+        backend_admission
     );
+    if selected_backend == "herdr-core" {
+        let session_ok = runtime_backend_json
+            .pointer("/herdr_core_session/ok")
+            .and_then(Value::as_bool)
+            == Some(true);
+        let core_version = runtime_backend_json
+            .pointer("/herdr_core_session/version")
+            .and_then(Value::as_str)
+            .or(herdr_core.version.as_deref())
+            .unwrap_or("unknown");
+        let live = runtime_backend_json
+            .pointer("/herdr_core_session/live_terminals")
+            .and_then(Value::as_u64);
+        let finished = runtime_backend_json
+            .pointer("/herdr_core_session/finished_terminals")
+            .and_then(Value::as_u64);
+        if let (Some(live), Some(finished)) = (live, finished) {
+            println!(
+                "Herdr Core: {} · {} · terminals live={} finished={} (read-only preview)",
+                if session_ok { "OK" } else { "FAIL" },
+                core_version,
+                live,
+                finished
+            );
+        } else {
+            let reason = runtime_backend_json
+                .pointer("/herdr_core_session/code")
+                .and_then(Value::as_str)
+                .unwrap_or("unreachable");
+            println!(
+                "Herdr Core: {} · {} · {}",
+                if session_ok { "OK" } else { "FAIL" },
+                core_version,
+                reason
+            );
+        }
+    } else {
+        println!(
+            "Herdr: {} · CLI {} · server {}",
+            if report.herdr_transport_reachable {
+                "OK"
+            } else {
+                "FAIL"
+            },
+            native_runtime["cli_version"].as_str().unwrap_or("unknown"),
+            native_runtime["server_version"]
+                .as_str()
+                .unwrap_or("unknown")
+        );
+        if selected_backend == "tui" && herdr_core.present {
+            println!("{}", crate::herdr_core::warning_line(&herdr_core, language));
+        }
+    }
+    if backend_admission == "drifted" {
+        println!(
+            "WARN runtime_backend_drift: {}",
+            language.text(
+                "running process admitted a different backend/socket than current config — restart the service to apply changes",
+                "运行中进程已准入的后端/socket 与当前配置不一致 — 请重启服务使配置生效",
+                "実行中プロセスが承認したバックエンド/socket が現在の設定と一致しません — サービスを再起動してください",
+            )
+        );
+    }
     println!(
         "{}: {} · {scheduler}",
         language.text("Updates", "更新", "更新"),
@@ -473,11 +545,37 @@ fn print_status_verbose(paths: &RuntimePaths, config: &Config, language: crate::
         language.text("tcc broker", "TCC broker", "TCC broker"),
         crate::tcc_broker::status_line(&paths.config_dir)
     );
+    let admission = probe_runtime_admission(config.runtime_port);
+    let runtime_backend_json =
+        crate::runtime_adapter::doctor_report_json_with_admission(config, admission.as_ref());
     println!(
-        "{}: {}",
+        "{}: {} (admission={})",
         language.text("runtime backend", "运行时后端", "ランタイムバックエンド"),
-        crate::runtime_adapter::status_line(config)
+        crate::runtime_adapter::status_line(config),
+        runtime_backend_json["process_admission"]
+            .as_str()
+            .unwrap_or("not_observed"),
     );
+    if runtime_backend_json["selected"].as_str() == Some("herdr-core")
+        && let Some(session) = runtime_backend_json.get("herdr_core_session")
+    {
+        println!(
+            "{}: ok={} version={} live={} finished={}",
+            language.text("herdr core session", "Herdr Core 会话", "Herdr Core セッション"),
+            session["ok"].as_bool().unwrap_or(false),
+            session["version"].as_str().unwrap_or("unknown"),
+            session["live_terminals"]
+                .as_u64()
+                .map(|value| value.to_string())
+                .as_deref()
+                .unwrap_or("unknown"),
+            session["finished_terminals"]
+                .as_u64()
+                .map(|value| value.to_string())
+                .as_deref()
+                .unwrap_or("unknown"),
+        );
+    }
     println!(
         "{}: {}",
         language.text("update channel", "更新通道", "更新チャネル"),
@@ -619,31 +717,73 @@ pub fn print_doctor(
             std::println!("{} {label}", if pass { "PASS" } else { "FAIL" });
         }
     };
+    let print_tui_check = |label: &str, pass: bool, core_selected: bool| {
+        if verbose {
+            if core_selected {
+                std::println!("SKIP {label} (not_applicable on herdr-core)");
+            } else {
+                std::println!("{} {label}", if pass { "PASS" } else { "FAIL" });
+            }
+        }
+    };
 
     let report = collect(paths, config);
     let runtime_healthy = matches!(report.runtime, RuntimeHealth::Healthy(_));
-    let methods_result = native_tools::methods("");
+    let admission = probe_runtime_admission(config.runtime_port);
+    let runtime_backend_json =
+        crate::runtime_adapter::doctor_report_json_with_admission(config, admission.as_ref());
+    let selected_backend = runtime_backend_json["selected"]
+        .as_str()
+        .unwrap_or("invalid");
+    let tui_backend_selected = selected_backend == "tui";
+    let core_backend_selected = selected_backend == "herdr-core";
+    let admission_drifted = runtime_backend_json["process_admission"].as_str() == Some("drifted");
+    let core_session_healthy = runtime_backend_json
+        .pointer("/herdr_core_session/ok")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let methods_result = if tui_backend_selected {
+        native_tools::methods("")
+    } else {
+        json!({"ok": true, "skipped": "herdr-core"})
+    };
     // `native_tools::methods` can still return the local progressive-method
     // registry when live Herdr schema reflection is unavailable. Doctor must
     // prove the live schema itself rather than letting that local fallback
     // mask a broken Herdr executable lookup.
-    let schema_healthy = crate::schema::list_methods("").is_ok();
-    let native_call_result = paths
-        .herdr_socket
-        .as_ref()
-        .map(|socket| native_tools::call(&HerdrClient::new(socket), "ping", json!({})))
-        .unwrap_or_else(|| json!({"ok": false}));
+    let schema_healthy = if tui_backend_selected {
+        crate::schema::list_methods("").is_ok()
+    } else {
+        false
+    };
+    let native_call_result = if tui_backend_selected {
+        paths
+            .herdr_socket
+            .as_ref()
+            .map(|socket| native_tools::call(&HerdrClient::new(socket), "ping", json!({})))
+            .unwrap_or_else(|| json!({"ok": false}))
+    } else {
+        json!({"ok": false})
+    };
     let native_call_healthy = native_call_result["ok"].as_bool() == Some(true);
-    let snapshot_result = match paths.herdr_socket.as_ref() {
-        Some(socket) => snapshot::fetch(&HerdrClient::new(socket)),
-        None => Err("Herdr local transport is unavailable".to_owned()),
+    let snapshot_result = if tui_backend_selected {
+        match paths.herdr_socket.as_ref() {
+            Some(socket) => snapshot::fetch(&HerdrClient::new(socket)),
+            None => Err("Herdr local transport is unavailable".to_owned()),
+        }
+    } else {
+        Err("not_applicable on herdr-core".to_owned())
     };
     let snapshot_healthy = snapshot_result.is_ok();
-    let inspect_result = paths
-        .herdr_socket
-        .as_ref()
-        .map(|socket| native_tools::inspect(&HerdrClient::new(socket), None, None))
-        .unwrap_or_else(|| json!({"ok": false}));
+    let inspect_result = if tui_backend_selected {
+        paths
+            .herdr_socket
+            .as_ref()
+            .map(|socket| native_tools::inspect(&HerdrClient::new(socket), None, None))
+            .unwrap_or_else(|| json!({"ok": false}))
+    } else {
+        json!({"ok": false})
+    };
     let inspect_healthy = inspect_result["ok"].as_bool() == Some(true);
     let cli_probe = herdr_native::probe_cli();
     let server_version = paths
@@ -662,7 +802,23 @@ pub fn print_doctor(
         .unwrap_or_default();
     let native_runtime =
         herdr_native::project_runtime(&cli_probe, server_version.as_deref(), pane_count);
-    let event_cache = probe_event_cache(paths);
+    let event_cache = if tui_backend_selected {
+        probe_event_cache(paths)
+    } else {
+        EventCacheProbe {
+            healthy: false,
+            mode: "not_applicable",
+            cursor: 0,
+            digest_events: 0,
+            agents: 0,
+            workspaces: 0,
+            snapshot_panes: 0,
+            stream_events: 0,
+            last_event_at: None,
+            needs_reconcile: false,
+            error: None,
+        }
+    };
     let documents_permission = macos_privacy::probe_documents_permission(&paths.config_dir);
     let code_identity = macos_privacy::probe_code_identity();
     let authenticated_local_mcp = probe_authenticated_local_mcp(config.runtime_port);
@@ -714,49 +870,61 @@ pub fn print_doctor(
         language.text("runtime endpoint", "运行端点", "ランタイムエンドポイント"),
         runtime_healthy,
     );
-    print_check(
+    if core_backend_selected {
+        print_check(
+            language.text("herdr-core session", "herdr-core 会话", "herdr-core セッション"),
+            core_session_healthy,
+        );
+    }
+    print_tui_check(
         language.text(
             "Herdr local transport",
             "Herdr 本地传输",
             "Herdr ローカル通信",
         ),
         report.herdr_transport_reachable,
+        core_backend_selected,
     );
-    print_check(
+    print_tui_check(
         language.text("Herdr API schema", "Herdr API schema", "Herdr API schema"),
         schema_healthy,
+        core_backend_selected,
     );
-    print_check(
+    print_tui_check(
         language.text(
             "validated Herdr RPC",
             "已验证 Herdr RPC",
             "検証済み Herdr RPC",
         ),
         native_call_healthy,
+        core_backend_selected,
     );
-    print_check(
+    print_tui_check(
         language.text(
             "Herdr snapshot state",
             "Herdr 快照状态",
             "Herdr スナップショット状態",
         ),
         snapshot_healthy,
+        core_backend_selected,
     );
-    print_check(
+    print_tui_check(
         language.text(
             "Herdr inspect projection",
             "Herdr inspect 投影",
             "Herdr inspect 投影",
         ),
         inspect_healthy,
+        core_backend_selected,
     );
-    print_check(
+    print_tui_check(
         language.text(
             "Herdr event cache",
             "Herdr 事件缓存",
             "Herdr イベントキャッシュ",
         ),
         event_cache.healthy,
+        core_backend_selected,
     );
     let macos_permissions = crate::macos_permissions::collect_status();
     println!("{}", documents_permission.doctor_line());
@@ -889,17 +1057,20 @@ pub fn print_doctor(
         local_agent_skill.0,
     );
     println!("LAYER local-agent-skill {}", local_agent_skill.1);
-    let runtime_backend_json = crate::runtime_adapter::doctor_report_json(config);
-    let tui_backend_selected = runtime_backend_json["selected"].as_str() == Some("tui");
+    let admission_state = runtime_backend_json["process_admission"]
+        .as_str()
+        .unwrap_or("not_observed");
+    let admission_scope = if admission_state == "not_observed" {
+        "configured"
+    } else {
+        "observed"
+    };
     println!(
-        "LAYER runtime-backend selected={} source={} fallback=disabled scope=configured admission={}",
-        runtime_backend_json["selected"]
-            .as_str()
-            .unwrap_or("invalid"),
+        "LAYER runtime-backend selected={} source={} fallback=disabled scope={} admission={}",
+        selected_backend,
         runtime_backend_json["source"].as_str().unwrap_or("unknown"),
-        runtime_backend_json["process_admission"]
-            .as_str()
-            .unwrap_or("not_observed"),
+        admission_scope,
+        admission_state,
     );
     if tui_backend_selected && herdr_core.present {
         println!("{}", crate::herdr_core::warning_line(&herdr_core, language));
@@ -929,19 +1100,26 @@ pub fn print_doctor(
         authenticated_local_mcp.detail
     );
     println!("LAYER authenticated-remote-mcp not_probed reason=no-connector-oauth-credential");
-    let service_health = windows_service_healthy
-        && runtime_healthy
-        && report.herdr_transport_reachable
-        && schema_healthy
-        && native_call_healthy
-        && snapshot_healthy
-        && inspect_healthy
-        && event_cache.healthy
-        && documents_permission.doctor_pass()
+    let permissions_healthy = documents_permission.doctor_pass()
         && macos_permissions
             .as_ref()
             .map(crate::macos_permissions::report_doctor_pass)
             .unwrap_or(true);
+    let tui_layers_healthy = report.herdr_transport_reachable
+        && schema_healthy
+        && native_call_healthy
+        && snapshot_healthy
+        && inspect_healthy
+        && event_cache.healthy;
+    let service_health = compute_doctor_service_health(
+        selected_backend,
+        windows_service_healthy,
+        runtime_healthy,
+        admission_drifted,
+        tui_layers_healthy,
+        core_session_healthy,
+        permissions_healthy,
+    );
     let readiness = overall_readiness(service_health, authenticated_local_mcp.state, &remote);
     println!(
         "READINESS service_health={} authenticated_local_mcp={} authenticated_remote_mcp=not_probed overall={}",
@@ -1183,13 +1361,24 @@ pub fn print_doctor(
                 local_agent_skill.1
             ));
         }
+        if admission_drifted {
+            attention.push(
+                language
+                    .text(
+                        "running process admitted a different runtime backend/socket than current config — restart the service to apply changes",
+                        "运行中进程已准入的运行时后端/socket 与当前配置不一致 — 请重启服务使配置生效",
+                        "実行中プロセスが承認したランタイムバックエンド/socket が現在の設定と一致しません — サービスを再起動してください",
+                    )
+                    .to_owned(),
+            );
+        }
         if tui_backend_selected && herdr_core.present {
             attention.push(
                 language
                     .text(
-                        "herdr-core / Herdr app detected; herdr-mcp v1.1 supports only the Herdr TUI (https://herdr.dev/tui/docs/) — agents started in the app are not visible to herdr-mcp",
-                        "检测到 herdr-core / Herdr app；herdr-mcp v1.1 仅支持 Herdr TUI（https://herdr.dev/tui/docs/）— 在 app 中启动的 Agent 对 herdr-mcp 不可见",
-                        "herdr-core / Herdr app を検出。herdr-mcp v1.1 は Herdr TUI のみをサポート（https://herdr.dev/tui/docs/）— app で起動した Agent は herdr-mcp から見えません",
+                        "herdr-core / Herdr app detected; active backend is Herdr TUI (https://herdr.dev/tui/docs/) — agents started in the app are not visible to herdr-mcp (switch explicitly via runtime.backend or HERDR_MCP_RUNTIME_BACKEND, read-only Core preview, no silent fallback)",
+                        "检测到 herdr-core / Herdr app；当前后端为 Herdr TUI（https://herdr.dev/tui/docs/）— 在 app 中启动的 Agent 对 herdr-mcp 不可见（如需切换请显式配置 runtime.backend 或 HERDR_MCP_RUNTIME_BACKEND，只读 Core 预览，零静默回退）",
+                        "herdr-core / Herdr app を検出。現在のバックエンドは Herdr TUI（https://herdr.dev/tui/docs/）— app で起動した Agent は herdr-mcp から見えません（切り替える場合は runtime.backend または HERDR_MCP_RUNTIME_BACKEND を明示設定してください）",
                     )
                     .to_owned(),
             );
@@ -2259,6 +2448,93 @@ fn event_cache_doctor_pass(health: &EventCacheHealth, since_ok: bool) -> bool {
     health.doctor_pass() && since_ok
 }
 
+fn compute_doctor_service_health(
+    selected_backend: &str,
+    windows_service_healthy: bool,
+    runtime_healthy: bool,
+    admission_drifted: bool,
+    tui_layers_healthy: bool,
+    core_session_healthy: bool,
+    permissions_healthy: bool,
+) -> bool {
+    if !windows_service_healthy || !runtime_healthy || admission_drifted || !permissions_healthy {
+        return false;
+    }
+    match selected_backend {
+        "tui" => tui_layers_healthy,
+        // Under explicit `herdr-core`, TUI transport/snapshot/event-cache are
+        // not applicable; readiness requires the configured Core session probe.
+        "herdr-core" => core_session_healthy,
+        // Invalid backend selection fails closed.
+        _ => false,
+    }
+}
+
+fn probe_runtime_admission(
+    port: u16,
+) -> Option<crate::runtime_adapter::RuntimeProcessAdmissionObservation> {
+    const MAX_HEALTH_BYTES: usize = 16 * 1024;
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
+    let request = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    let mut limited = stream.take(MAX_HEALTH_BYTES as u64);
+    let _ = limited.read_to_end(&mut raw);
+    let response = String::from_utf8_lossy(&raw);
+    let (head, body) = response.split_once("\r\n\r\n")?;
+    let status = parse_http_status(head)?;
+    parse_health_admission_response(status, body)
+}
+
+fn parse_health_admission_response(
+    status: u16,
+    body: &str,
+) -> Option<crate::runtime_adapter::RuntimeProcessAdmissionObservation> {
+    let payload: Value = serde_json::from_str(body.trim()).ok()?;
+    if status == 503
+        && payload.get("code").and_then(Value::as_str)
+            == Some(crate::runtime_adapter::INVALID_RUNTIME_BACKEND_CODE)
+    {
+        return Some(crate::runtime_adapter::RuntimeProcessAdmissionObservation {
+            admitted_backend: payload
+                .pointer("/admitted_runtime_backend/selected")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            admitted_socket: payload
+                .pointer("/admitted_runtime_backend/herdr_core_socket")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            health_reported_drift: true,
+            drift_message: payload
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        });
+    }
+    if status == 200 {
+        let admitted_backend = payload
+            .pointer("/runtime_backend/selected")
+            .and_then(Value::as_str)
+            .map(str::to_owned)?;
+        let admitted_socket = payload
+            .pointer("/runtime_backend/herdr_core_socket")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        return Some(crate::runtime_adapter::RuntimeProcessAdmissionObservation {
+            admitted_backend: Some(admitted_backend),
+            admitted_socket,
+            health_reported_drift: false,
+            drift_message: None,
+        });
+    }
+    None
+}
+
 fn probe_runtime(port: u16) -> RuntimeHealth {
     let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(500)) else {
@@ -3101,5 +3377,133 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn health_admission_parser_distinguishes_matched_legacy_and_drift() {
+        let tui_ok = parse_health_admission_response(
+            200,
+            r#"{"ok":true,"runtime_backend":{"selected":"tui","source":"default","fallback_allowed":false,"herdr_core_socket":null,"process_admission":"admitted"}}"#,
+        )
+        .unwrap();
+        assert_eq!(tui_ok.admitted_backend.as_deref(), Some("tui"));
+        assert_eq!(tui_ok.admitted_socket, None);
+        assert!(!tui_ok.health_reported_drift);
+
+        let core_ok = parse_health_admission_response(
+            200,
+            r#"{"ok":true,"runtime_backend":{"selected":"herdr-core","source":"config","fallback_allowed":false,"herdr_core_socket":"/tmp/hc.sock","process_admission":"admitted"}}"#,
+        )
+        .unwrap();
+        assert_eq!(core_ok.admitted_backend.as_deref(), Some("herdr-core"));
+        assert_eq!(core_ok.admitted_socket.as_deref(), Some("/tmp/hc.sock"));
+        assert!(!core_ok.health_reported_drift);
+
+        // Older runtimes without `runtime_backend` in /health stay `None` (not_observed).
+        assert_eq!(parse_health_admission_response(200, r#"{"ok":true}"#), None);
+
+        // Drift 503 captures admitted backend + message.
+        let drift = parse_health_admission_response(
+            503,
+            r#"{"ok":false,"code":"invalid_runtime_backend","message":"backend changed","admitted_runtime_backend":{"selected":"herdr-core","herdr_core_socket":"/tmp/old.sock"}}"#,
+        )
+        .unwrap();
+        assert!(drift.health_reported_drift);
+        assert_eq!(drift.admitted_backend.as_deref(), Some("herdr-core"));
+        assert_eq!(drift.admitted_socket.as_deref(), Some("/tmp/old.sock"));
+        assert_eq!(drift.drift_message.as_deref(), Some("backend changed"));
+    }
+
+    #[test]
+    fn doctor_backend_report_reconciles_configured_and_observed_admission() {
+        let _guard = crate::test_env::lock();
+        let prev_backend = std::env::var_os("HERDR_MCP_RUNTIME_BACKEND");
+        unsafe {
+            std::env::remove_var("HERDR_MCP_RUNTIME_BACKEND");
+        }
+        let mut tui_cfg = Config::default();
+        tui_cfg.runtime_backend = crate::runtime_adapter::RuntimeBackend::Tui;
+
+        let matched = crate::runtime_adapter::doctor_report_json_with_admission(
+            &tui_cfg,
+            Some(&crate::runtime_adapter::RuntimeProcessAdmissionObservation {
+                admitted_backend: Some("tui".to_owned()),
+                admitted_socket: None,
+                health_reported_drift: false,
+                drift_message: None,
+            }),
+        );
+        assert_eq!(matched["process_admission"], json!("matched"));
+        assert_eq!(matched["admitted_backend"], json!("tui"));
+
+        let drifted = crate::runtime_adapter::doctor_report_json_with_admission(
+            &tui_cfg,
+            Some(&crate::runtime_adapter::RuntimeProcessAdmissionObservation {
+                admitted_backend: Some("herdr-core".to_owned()),
+                admitted_socket: Some("/tmp/hc.sock".to_owned()),
+                health_reported_drift: false,
+                drift_message: None,
+            }),
+        );
+        assert_eq!(drifted["process_admission"], json!("drifted"));
+        assert_eq!(drifted["admitted_backend"], json!("herdr-core"));
+        assert!(drifted["drift_message"].as_str().is_some());
+
+        let not_observed =
+            crate::runtime_adapter::doctor_report_json_with_admission(&tui_cfg, None);
+        assert_eq!(not_observed["process_admission"], json!("not_observed"));
+
+        unsafe {
+            match prev_backend {
+                Some(v) => std::env::set_var("HERDR_MCP_RUNTIME_BACKEND", v),
+                None => std::env::remove_var("HERDR_MCP_RUNTIME_BACKEND"),
+            }
+        }
+    }
+
+    #[test]
+    fn doctor_service_health_does_not_false_fail_core_backend_for_absent_tui() {
+        // TUI selected: requires TUI layers.
+        assert!(compute_doctor_service_health(
+            "tui", true, true, false, true, false, true
+        ));
+        assert!(!compute_doctor_service_health(
+            "tui", true, true, false, false, true, true
+        ));
+
+        // Core selected: passes with healthy Core session even when TUI is absent.
+        assert!(compute_doctor_service_health(
+            "herdr-core",
+            true,
+            true,
+            false,
+            false,
+            true,
+            true
+        ));
+        // Core selected: fails when Core session is unreachable.
+        assert!(!compute_doctor_service_health(
+            "herdr-core",
+            true,
+            true,
+            false,
+            true,
+            false,
+            true
+        ));
+        // Drift always fails service_health on either backend.
+        assert!(!compute_doctor_service_health(
+            "herdr-core",
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+        ));
+        // Invalid backend selection fails closed.
+        assert!(!compute_doctor_service_health(
+            "invalid", true, true, false, true, true, true
+        ));
     }
 }
