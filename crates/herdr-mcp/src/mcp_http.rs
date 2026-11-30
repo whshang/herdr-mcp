@@ -353,11 +353,15 @@ pub fn serve_candidate(
     let local_device_id =
         crate::config::Config::load_for_instance(&paths.config_file, &paths.instance)?
             .edge_device_id;
-    let socket = paths
-        .herdr_socket
-        .ok_or_else(|| "candidate runtime requires a Herdr local transport".to_owned())?;
-    let client = HerdrClient::new(socket);
     let worker_plan = CandidateWorkerPlan::for_backend(runtime_backend.backend);
+    let client = if runtime_backend.backend == crate::runtime_adapter::RuntimeBackend::HerdrCore {
+        HerdrClient::detached()
+    } else {
+        let socket = paths
+            .herdr_socket
+            .ok_or_else(|| "candidate runtime requires a Herdr local transport".to_owned())?;
+        HerdrClient::new(socket)
+    };
     let exec_state_dir = env::var_os("HERDR_MCP_STATE_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| paths.dev_state_dir.join("candidate"));
@@ -3048,12 +3052,19 @@ fn iso_from_ms(value: u64) -> String {
 async fn health(State(state): State<AppState>) -> Response {
     // #768 Phase 2 slice 2a: a Core-admitted candidate has no TUI event cache,
     // so it reports an explicit `not_applicable` scope instead of the TUI
-    // diagnostics. TUI health output is unchanged.
+    // diagnostics. TUI health output is unchanged, and both backends expose
+    // their process-admitted backend identity so `status`/`doctor` can observe
+    // live admission without guessing from config alone.
     let mut payload = if admitted_backend_is_core(&state) {
         runtime_meta::health_fields_for_core(Some(&state.exec))
     } else {
         runtime_meta::health_fields(&state.cache, Some(&state.exec))
     };
+    let mut backend_summary = state.runtime_backend.summary_json();
+    if let Some(object) = backend_summary.as_object_mut() {
+        object.insert("process_admission".to_owned(), json!("admitted"));
+    }
+    payload.insert("runtime_backend".to_owned(), backend_summary);
     payload.insert("ok".to_owned(), json!(true));
     let payload = Value::Object(payload);
     json_response(StatusCode::OK, &payload)

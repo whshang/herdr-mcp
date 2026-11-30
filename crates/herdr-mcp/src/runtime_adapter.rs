@@ -792,6 +792,7 @@ impl HerdrCoreClient {
         })
     }
 
+    #[allow(dead_code)]
     pub fn inspect_terminals(&self) -> Result<Value, HerdrCoreError> {
         self.inspect_terminals_with_phase()
             .map_err(|failure| failure.error)
