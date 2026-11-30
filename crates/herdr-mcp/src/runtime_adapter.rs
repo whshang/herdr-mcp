@@ -599,6 +599,44 @@ impl WaitResult {
     }
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum HcFailurePhase {
+    /// Failed before any business RPC frame left this process (connect, OS peer
+    /// UID/PID check, pre-hello target check, `hello` handshake, capability check,
+    /// or request encoding).
+    PreBusinessRpc,
+    /// Failed during or after writing the RPC frame onto the socket. Even for
+    /// read-only RPCs, a transport failure after write cannot be reported as
+    /// `not_delivered` (#768 open question 5).
+    BusinessRpcTransport,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct HcSessionFailure {
+    error: HerdrCoreError,
+    phase: HcFailurePhase,
+}
+
+impl HcSessionFailure {
+    fn pre_business(error: HerdrCoreError) -> Self {
+        Self {
+            error,
+            phase: HcFailurePhase::PreBusinessRpc,
+        }
+    }
+
+    fn business_transport(error: HerdrCoreError) -> Self {
+        let phase = if error.code == "encode_error"
+            || HC_PREFLIGHT_ERROR_CODES.contains(&error.code.as_str())
+        {
+            HcFailurePhase::PreBusinessRpc
+        } else {
+            HcFailurePhase::BusinessRpcTransport
+        };
+        Self { error, phase }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HerdrCoreClient {
     socket_path: PathBuf,
@@ -688,24 +726,30 @@ impl HerdrCoreClient {
         self.with_negotiated_session(|hello, _stream| Ok(hello))
     }
 
+    fn handshake_with_phase(&self) -> Result<HerdrCoreHello, HcSessionFailure> {
+        self.with_negotiated_session_budget_with_phase(
+            self.timeout,
+            true,
+            |hello, _peer_pid, _stream| Ok(hello),
+        )
+    }
+
     fn admit_public_tool(&mut self, tool_name: &str) -> Result<(), Value> {
+        // OS peer UID and peer PID are verified before `hello` is written,
+        // including on unconditional first admission (#768 open question 4).
         let (hello, peer_pid) = self
-            .with_negotiated_session(|hello, stream| {
-                #[cfg(unix)]
-                {
-                    Ok((hello, Some(hc_peer_pid(stream, &self.socket_path)?)))
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = stream;
-                    Ok((hello, None))
-                }
-            })
-            .map_err(|error| {
+            .with_negotiated_session_budget_with_phase(
+                self.timeout,
+                false,
+                |hello, peer_pid, _stream| Ok((hello, peer_pid)),
+            )
+            .map_err(|failure| {
+                // Admission never sends a business RPC; even if `hello` timed out
+                // or failed to parse, the public tool itself was not delivered.
                 json!({
                     "ok": false,
-                    "code": error.code,
-                    "message": error.message,
+                    "code": failure.error.code,
+                    "message": failure.error.message,
                     "runtime_backend": self.backend().as_str(),
                     "fallback_allowed": false,
                     "retryable": false,
@@ -749,47 +793,62 @@ impl HerdrCoreClient {
     }
 
     pub fn inspect_terminals(&self) -> Result<Value, HerdrCoreError> {
+        self.inspect_terminals_with_phase()
+            .map_err(|failure| failure.error)
+    }
+
+    fn inspect_terminals_with_phase(&self) -> Result<Value, HcSessionFailure> {
         let call_timeout = self.timeout;
-        self.with_negotiated_session(|hello, stream| {
-            let capabilities = RuntimeCapabilities::from_herdr_core_methods(&hello.methods);
-            if !capabilities.server_status {
-                return Err(HerdrCoreError {
-                    code: "runtime_capability_unsupported".to_owned(),
-                    kind: None,
-                    message:
-                        "herdr-core did not advertise server.status in hello.methods"
+        self.with_negotiated_session_budget_with_phase(
+            call_timeout,
+            false,
+            |hello, _peer_pid, stream| {
+                let capabilities = RuntimeCapabilities::from_herdr_core_methods(&hello.methods);
+                if !capabilities.server_status {
+                    return Err(HcSessionFailure::pre_business(HerdrCoreError {
+                        code: "runtime_capability_unsupported".to_owned(),
+                        kind: None,
+                        message: "herdr-core did not advertise server.status in hello.methods"
                             .to_owned(),
-                });
-            }
-            let status = rpc_call_line(stream, &self.socket_path, "server.status", json!({}), call_timeout)?;
-            let mut methods_vec: Vec<String> = hello.methods.iter().cloned().collect();
-            methods_vec.sort();
-            Ok(json!({
-                "ok": true,
-                "herdr_core": {
-                    "version": hello.version,
-                    "protocol_generation": hello.generation,
-                    "core_id": hello.core_id,
-                    "core_name": hello.core_name,
-                    "methods_count": methods_vec.len(),
-                    "methods": methods_vec,
-                    "features": hello.features,
-                    "live_terminals": status.get("live").and_then(Value::as_u64).unwrap_or(0),
-                    "finished_terminals": status.get("finished").and_then(Value::as_u64).unwrap_or(0),
-                    "terminal_counts_scope": "global, not visibility-filtered",
-                    "capabilities": capabilities.as_json(),
-                    "capabilities_scope": "advertised herdr-core methods, not public tool availability",
-                    "public_tools_policy_blocked": herdr_core_policy_blocked_tools(),
-                    "public_tools_policy_scope": "policy blocks only; other tools may be unavailable and herdr_call is method-restricted",
-                },
-                "terminals": [],
-                "terminal_details": "unavailable_without_ownership",
-                "workspaces": [],
-                "tabs": [],
-                "panes": [],
-                "agents": [],
-            }))
-        })
+                    }));
+                }
+                let status = rpc_call_line(
+                    stream,
+                    &self.socket_path,
+                    "server.status",
+                    json!({}),
+                    call_timeout,
+                )
+                .map_err(HcSessionFailure::business_transport)?;
+                let mut methods_vec: Vec<String> = hello.methods.iter().cloned().collect();
+                methods_vec.sort();
+                Ok(json!({
+                    "ok": true,
+                    "herdr_core": {
+                        "version": hello.version,
+                        "protocol_generation": hello.generation,
+                        "core_id": hello.core_id,
+                        "core_name": hello.core_name,
+                        "methods_count": methods_vec.len(),
+                        "methods": methods_vec,
+                        "features": hello.features,
+                        "live_terminals": status.get("live").and_then(Value::as_u64).unwrap_or(0),
+                        "finished_terminals": status.get("finished").and_then(Value::as_u64).unwrap_or(0),
+                        "terminal_counts_scope": "global, not visibility-filtered",
+                        "capabilities": capabilities.as_json(),
+                        "capabilities_scope": "advertised herdr-core methods, not public tool availability",
+                        "public_tools_policy_blocked": herdr_core_policy_blocked_tools(),
+                        "public_tools_policy_scope": "policy blocks only; other tools may be unavailable and herdr_call is method-restricted",
+                    },
+                    "terminals": [],
+                    "terminal_details": "unavailable_without_ownership",
+                    "workspaces": [],
+                    "tabs": [],
+                    "panes": [],
+                    "agents": [],
+                }))
+            },
+        )
     }
 
     #[allow(dead_code)]
@@ -1341,6 +1400,15 @@ impl HerdrCoreClient {
         method: &str,
         params: Value,
     ) -> Result<Value, HerdrCoreError> {
+        self.call_allowed_method_with_phase(method, params)
+            .map_err(|failure| failure.error)
+    }
+
+    fn call_allowed_method_with_phase(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, HcSessionFailure> {
         let method = method.trim();
         if let Some(message) = hc_forwarding_refusal(method) {
             // `terminal.send` keeps its dedicated human-boundary code: with
@@ -1349,29 +1417,34 @@ impl HerdrCoreClient {
             if method.eq_ignore_ascii_case("terminal.send")
                 && params.get("force").and_then(Value::as_bool) == Some(true)
             {
-                return Err(HerdrCoreError {
+                return Err(HcSessionFailure::pre_business(HerdrCoreError {
                     code: "human_boundary_prohibited".to_owned(),
                     kind: None,
                     message: "terminal.send force=true is prohibited (human boundary)".to_owned(),
-                });
+                }));
             }
-            return Err(HerdrCoreError {
+            return Err(HcSessionFailure::pre_business(HerdrCoreError {
                 code: "herdr_core_method_prohibited".to_owned(),
                 kind: None,
                 message,
-            });
+            }));
         }
         let call_timeout = self.timeout;
-        self.with_negotiated_session(|hello, stream| {
-            if !hello.methods.contains(method) {
-                return Err(HerdrCoreError {
-                    code: "runtime_capability_unsupported".to_owned(),
-                    kind: None,
-                    message: format!("herdr-core hello.methods did not advertise '{method}'"),
-                });
-            }
-            rpc_call_line(stream, &self.socket_path, method, params, call_timeout)
-        })
+        self.with_negotiated_session_budget_with_phase(
+            call_timeout,
+            false,
+            |hello, _peer_pid, stream| {
+                if !hello.methods.contains(method) {
+                    return Err(HcSessionFailure::pre_business(HerdrCoreError {
+                        code: "runtime_capability_unsupported".to_owned(),
+                        kind: None,
+                        message: format!("herdr-core hello.methods did not advertise '{method}'"),
+                    }));
+                }
+                rpc_call_line(stream, &self.socket_path, method, params, call_timeout)
+                    .map_err(HcSessionFailure::business_transport)
+            },
+        )
     }
 
     fn with_negotiated_session<T>(
@@ -1391,44 +1464,73 @@ impl HerdrCoreClient {
         call_timeout: Duration,
         op: impl FnOnce(HerdrCoreHello, &mut HcSocketStream) -> Result<T, HerdrCoreError>,
     ) -> Result<T, HerdrCoreError> {
+        self.with_negotiated_session_budget_with_phase(
+            call_timeout,
+            false,
+            |hello, _peer_pid, stream| op(hello, stream).map_err(HcSessionFailure::business_transport),
+        )
+        .map_err(|failure| failure.error)
+    }
+
+    fn with_negotiated_session_budget_with_phase<T>(
+        &self,
+        call_timeout: Duration,
+        hello_is_operation: bool,
+        op: impl FnOnce(
+            HerdrCoreHello,
+            Option<i32>,
+            &mut HcSocketStream,
+        ) -> Result<T, HcSessionFailure>,
+    ) -> Result<T, HcSessionFailure> {
         // The pathname fingerprint is advisory and can be replaced between
         // this stat and connect. Compare it before attempting connect; the
         // kernel peer PID can only be checked on the connected socket.
         #[cfg(unix)]
         let expected_peer_pid = if let Some((pid, dev, ino)) = self.pre_hello_expected_target {
             if self.listener_node_fingerprint() != Some((dev, ino)) {
-                return Err(HerdrCoreError {
+                return Err(HcSessionFailure::pre_business(HerdrCoreError {
                     code: "herdr_core_target_changed".to_owned(),
                     kind: Some("core_target_changed".to_owned()),
                     message: "the configured Core listener socket node changed before connect"
                         .to_owned(),
-                });
+                }));
             }
             Some(pid)
         } else {
             None
         };
-        let mut stream = connect_hc_socket(&self.socket_path, call_timeout)?;
+        let mut stream = connect_hc_socket(&self.socket_path, call_timeout)
+            .map_err(HcSessionFailure::pre_business)?;
+        // Query and verify OS peer PID before writing the first `hello` byte on
+        // every Unix connection — including unconditional first admission — so
+        // an unverified peer never receives `hello` (#768 open question 4).
+        #[cfg(unix)]
+        let peer_pid = Some(
+            hc_peer_pid(&stream, &self.socket_path).map_err(HcSessionFailure::pre_business)?,
+        );
+        #[cfg(not(unix))]
+        let peer_pid: Option<i32> = None;
+
         #[cfg(unix)]
         if let Some(expected_pid) = expected_peer_pid
-            && hc_peer_pid(&stream, &self.socket_path)? != expected_pid.get()
+            && peer_pid != Some(expected_pid.get())
         {
-            return Err(HerdrCoreError {
+            return Err(HcSessionFailure::pre_business(HerdrCoreError {
                 code: "herdr_core_target_changed".to_owned(),
                 kind: Some("core_target_changed".to_owned()),
                 message: "the connected Core peer PID differs from the expected target before admission hello".to_owned(),
-            });
+            }));
         }
         #[cfg(unix)]
         if let Some(admitted_pid) = self.admitted_peer_pid
-            && hc_peer_pid(&stream, &self.socket_path)? != admitted_pid
+            && peer_pid != Some(admitted_pid)
         {
-            return Err(HerdrCoreError {
+            return Err(HcSessionFailure::pre_business(HerdrCoreError {
                 code: "herdr_core_target_changed".to_owned(),
                 kind: Some("core_target_changed".to_owned()),
                 message: "the OS-verified Core peer process changed after public tool admission"
                     .to_owned(),
-            });
+            }));
         }
         let hello_raw = rpc_call_line(
             &mut stream,
@@ -1444,20 +1546,33 @@ impl HerdrCoreClient {
                 }
             }),
             call_timeout,
-        )?;
-        let hello = parse_hello_result(&hello_raw)?;
+        )
+        .map_err(|error| {
+            if hello_is_operation {
+                HcSessionFailure::business_transport(error)
+            } else {
+                HcSessionFailure::pre_business(error)
+            }
+        })?;
+        let hello = parse_hello_result(&hello_raw).map_err(|error| {
+            if hello_is_operation {
+                HcSessionFailure::business_transport(error)
+            } else {
+                HcSessionFailure::pre_business(error)
+            }
+        })?;
         if let Some(admitted) = &self.admitted_hello
             && (admitted.generation != hello.generation
                 || admitted.version != hello.version
                 || admitted.core_id != hello.core_id)
         {
-            return Err(HerdrCoreError {
+            return Err(HcSessionFailure::pre_business(HerdrCoreError {
                 code: "herdr_core_identity_changed".to_owned(),
                 kind: Some("core_identity_changed".to_owned()),
                 message: "herdr-core hello identity changed after public tool admission; refusing to use a different Core connection".to_owned(),
-            });
+            }));
         }
-        op(hello, &mut stream)
+        op(hello, peer_pid, &mut stream)
     }
 }
 
@@ -2613,10 +2728,14 @@ pub fn herdr_core_local_method_refusal(method: &str) -> Option<(&'static str, &'
 /// `hello.methods` plus the herdr-mcp local method registry, filtered by
 /// `query` (case-insensitive substring, matching the TUI inventory).
 pub fn herdr_core_methods(client: &HerdrCoreClient, query: &str) -> Value {
-    let hello = match client.handshake() {
+    let hello = match client.handshake_with_phase() {
         Ok(hello) => hello,
-        Err(error) => {
-            return herdr_core_error_json(&error, "herdr_methods", "not_delivered");
+        Err(failure) => {
+            return herdr_core_error_json(
+                &failure.error,
+                "herdr_methods",
+                hc_delivery_state(&failure.error, failure.phase),
+            );
         }
     };
     let needle = query.trim().to_ascii_lowercase();
@@ -2799,14 +2918,18 @@ pub fn herdr_core_call(client: &HerdrCoreClient, method: &str, params: Value) ->
             "retryable": false,
         });
     }
-    match client.call_allowed_method(method, params) {
+    match client.call_allowed_method_with_phase(method, params) {
         Ok(result) => json!({
             "ok": true,
             "runtime_backend": "herdr-core",
             "method": method,
             "result": result,
         }),
-        Err(error) => herdr_core_error_json(&error, method, hc_delivery_state(&error, true)),
+        Err(failure) => herdr_core_error_json(
+            &failure.error,
+            method,
+            hc_delivery_state(&failure.error, failure.phase),
+        ),
     }
 }
 
@@ -2904,12 +3027,20 @@ fn hc_invalid_params_value(message: impl Into<String>) -> Value {
     })
 }
 
-/// Error codes refused before anything is delivered to `hc`.
+/// Error codes refused before an RPC frame is written to `hc`.
 const HC_PREFLIGHT_ERROR_CODES: &[&str] = &[
     "invalid_params",
+    "encode_error",
     "runtime_capability_unsupported",
     "herdr_core_identity_changed",
     "herdr_core_target_changed",
+    "herdr_core_unreachable",
+    "herdr_core_socket_unconfigured",
+    "herdr_core_windows_ipc_unverified",
+    "herdr_core_peer_uid_unverified",
+    "herdr_core_peer_uid_mismatch",
+    "herdr_core_peer_pid_unverified",
+    "unsupported_generation",
     "readonly_mode",
     "secret_path_denied",
     "herdr_core_path_ambiguous",
@@ -2920,12 +3051,15 @@ const HC_PREFLIGHT_ERROR_CODES: &[&str] = &[
     "human_boundary_blocked",
 ];
 
-fn hc_delivery_state(error: &HerdrCoreError, mutating: bool) -> &'static str {
-    if !mutating || HC_PREFLIGHT_ERROR_CODES.contains(&error.code.as_str()) {
+fn hc_delivery_state(error: &HerdrCoreError, phase: HcFailurePhase) -> &'static str {
+    if phase == HcFailurePhase::PreBusinessRpc
+        || HC_PREFLIGHT_ERROR_CODES.contains(&error.code.as_str())
+    {
         "not_delivered"
     } else {
-        // A transport failure after the request left this process may already
-        // have been applied; never claim `not_delivered`.
+        // A transport or framing failure after the RPC frame left this process
+        // may already have been received by Core, whether read-only or mutating;
+        // never mislabel it `not_delivered` (#768 open question 5).
         "unknown"
     }
 }
@@ -2976,7 +3110,7 @@ pub fn inspect_herdr_core_with_client(
     selection: &RuntimeBackendSelection,
     client: &HerdrCoreClient,
 ) -> Value {
-    match client.inspect_terminals() {
+    match client.inspect_terminals_with_phase() {
         Ok(mut output) => {
             if let Some(obj) = output.as_object_mut() {
                 obj.insert("runtime_backend".to_owned(), selection.summary_json());
@@ -2990,18 +3124,25 @@ pub fn inspect_herdr_core_with_client(
             }
             output
         }
-        Err(error) => json!({
-            "ok": false,
-            "code": error.code,
-            "kind": error.kind,
-            "message": error.message,
-            "runtime_backend": selection.summary_json(),
-            "fallback_allowed": false,
-            "retryable": false,
-            "delivery_state": "not_delivered",
-            "context": "herdr_inspect",
-            "failure_phase": "herdr_core_handshake",
-        }),
+        Err(failure) => {
+            let delivery_state = hc_delivery_state(&failure.error, failure.phase);
+            let failure_phase = match failure.phase {
+                HcFailurePhase::PreBusinessRpc => "herdr_core_handshake",
+                HcFailurePhase::BusinessRpcTransport => "herdr_core_rpc",
+            };
+            json!({
+                "ok": false,
+                "code": failure.error.code,
+                "kind": failure.error.kind,
+                "message": failure.error.message,
+                "runtime_backend": selection.summary_json(),
+                "fallback_allowed": false,
+                "retryable": false,
+                "delivery_state": delivery_state,
+                "context": "herdr_inspect",
+                "failure_phase": failure_phase,
+            })
+        }
     }
 }
 
@@ -5798,5 +5939,192 @@ mod tests {
             core_public_route("herdr_fs_write").map(|route| route.kind),
             Some(CorePublicRouteKind::PolicyBlockedParity)
         );
+    }
+
+    /// #768 open question 5: a transport failure after a read-only RPC frame was
+    /// written onto the socket must report `delivery_state: "unknown"`, never
+    /// `"not_delivered"`; failures before the business RPC leaves this process
+    /// stay `"not_delivered"`.
+    #[cfg(unix)]
+    #[test]
+    fn readonly_post_write_transport_failure_reports_unknown_while_preflight_stays_not_delivered() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let socket_path =
+            PathBuf::from(format!("/tmp/hc-del-{}-{}.sock", std::process::id(), nonce));
+        let _guard = crate::test_env::TempUnixSocketGuard::file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        // Connection 1 (herdr_call server.status): answer hello, read server.status,
+        // then drop connection without replying → business RPC left this process.
+        // Connection 2 (inspect_herdr_core_with_client): same after hello.
+        // Connection 3 (herdr_methods): read hello and drop without replying → hello left.
+        // Connection 4 (inspect_herdr_core_with_client): read hello and drop without
+        // replying → server.status never left this process → not_delivered.
+        let handle = std::thread::spawn(move || {
+            for idx in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].clone();
+                if idx >= 2 {
+                    // Drop immediately after receiving `hello`.
+                    drop(stream);
+                    continue;
+                }
+                let hello_reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "generation": 1,
+                        "version": "0.1.22-test",
+                        "core": {"id": "core-delivery", "name": "test"},
+                        "framed": false,
+                        "methods": ["hello", "server.status"],
+                        "features": []
+                    }
+                });
+                writeln!(stream, "{hello_reply}").unwrap();
+                stream.flush().unwrap();
+                line.clear();
+                let _ = reader.read_line(&mut line);
+                // Business RPC arrived on the socket; close without replying.
+                drop(stream);
+            }
+        });
+
+        let client = HerdrCoreClient::new(&socket_path);
+        let selection = RuntimeBackendSelection {
+            backend: RuntimeBackend::HerdrCore,
+            source: "test",
+            herdr_core_socket: Some(socket_path.clone()),
+        };
+
+        // 1. herdr_call server.status EOF after write → unknown
+        let call_eof = herdr_core_call(&client, "server.status", json!({}));
+        assert_eq!(call_eof["ok"], json!(false), "{call_eof}");
+        assert_eq!(call_eof["code"], json!("unexpected_eof"), "{call_eof}");
+        assert_eq!(call_eof["delivery_state"], json!("unknown"), "{call_eof}");
+        assert_eq!(call_eof["fallback_allowed"], json!(false));
+
+        // 2. herdr_inspect server.status EOF after write → unknown + herdr_core_rpc phase
+        let inspect_eof = inspect_herdr_core_with_client(&selection, &client);
+        assert_eq!(inspect_eof["ok"], json!(false), "{inspect_eof}");
+        assert_eq!(inspect_eof["code"], json!("unexpected_eof"), "{inspect_eof}");
+        assert_eq!(
+            inspect_eof["delivery_state"],
+            json!("unknown"),
+            "{inspect_eof}"
+        );
+        assert_eq!(
+            inspect_eof["failure_phase"],
+            json!("herdr_core_rpc"),
+            "{inspect_eof}"
+        );
+
+        // 3. herdr_methods hello EOF after write → unknown (hello itself is the RPC)
+        let methods_eof = herdr_core_methods(&client, "");
+        assert_eq!(methods_eof["ok"], json!(false), "{methods_eof}");
+        assert_eq!(methods_eof["code"], json!("unexpected_eof"), "{methods_eof}");
+        assert_eq!(
+            methods_eof["delivery_state"],
+            json!("unknown"),
+            "{methods_eof}"
+        );
+
+        // 4. herdr_inspect hello EOF before server.status is sent → not_delivered + handshake phase
+        let inspect_hello_eof = inspect_herdr_core_with_client(&selection, &client);
+        assert_eq!(
+            inspect_hello_eof["ok"],
+            json!(false),
+            "{inspect_hello_eof}"
+        );
+        assert_eq!(
+            inspect_hello_eof["code"],
+            json!("unexpected_eof"),
+            "{inspect_hello_eof}"
+        );
+        assert_eq!(
+            inspect_hello_eof["delivery_state"],
+            json!("not_delivered"),
+            "{inspect_hello_eof}"
+        );
+        assert_eq!(
+            inspect_hello_eof["failure_phase"],
+            json!("herdr_core_handshake"),
+            "{inspect_hello_eof}"
+        );
+
+        handle.join().unwrap();
+
+        // 5. Unreachable socket before connect → always not_delivered
+        let absent = HerdrCoreClient::new(format!(
+            "/tmp/hc-del-absent-{}-{}.sock",
+            std::process::id(),
+            nonce
+        ));
+        let call_absent = herdr_core_call(&absent, "server.status", json!({}));
+        assert_eq!(call_absent["code"], json!("herdr_core_unreachable"));
+        assert_eq!(call_absent["delivery_state"], json!("not_delivered"));
+        let methods_absent = herdr_core_methods(&absent, "");
+        assert_eq!(methods_absent["code"], json!("herdr_core_unreachable"));
+        assert_eq!(methods_absent["delivery_state"], json!("not_delivered"));
+    }
+
+    /// #768 open question 4: unconditional first admission captures and checks
+    /// the OS peer PID before `hello` is written.
+    #[cfg(unix)]
+    #[test]
+    fn unconditional_first_admission_records_pre_hello_peer_pid() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let socket_path =
+            PathBuf::from(format!("/tmp/hc-pid-{}-{}.sock", std::process::id(), nonce));
+        let _guard = crate::test_env::TempUnixSocketGuard::file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {
+                    "generation": 1,
+                    "version": "0.1.22-test",
+                    "core": {"id": "core-pid", "name": "test"},
+                    "framed": false,
+                    "methods": ["hello", "server.status"],
+                    "features": []
+                }
+            });
+            writeln!(stream, "{reply}").unwrap();
+            stream.flush().unwrap();
+        });
+
+        let mut client = HerdrCoreClient::new(&socket_path);
+        assert!(client.pre_hello_expected_target.is_none());
+        assert!(client.admitted_peer_pid.is_none());
+        client.admit_public_tool("herdr_methods").unwrap();
+        assert_eq!(
+            client.admitted_peer_pid,
+            Some(i32::try_from(std::process::id()).unwrap())
+        );
+
+        handle.join().unwrap();
     }
 }
