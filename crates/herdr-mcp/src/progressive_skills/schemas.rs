@@ -15,12 +15,12 @@ use super::{
     BROWSER_SESSION_CREATE_METHOD, BROWSER_SESSION_INSPECT_METHOD, BROWSER_SESSION_OPEN_METHOD,
     BROWSER_SPACE_CREATE_METHOD, BROWSER_SPACE_INSPECT_METHOD, BROWSER_SPACE_OPEN_METHOD,
     CLEANUP_PREVIEW_METHOD, CORE_STATUS_METHOD, CORE_TERMINALS_GET_METHOD,
-    CORE_TERMINALS_LIST_METHOD, CORE_TERMINALS_READ_METHOD, DOUBAO_IMAGE_GENERATE_METHOD,
-    DOUBAO_IMAGE_STATUS_METHOD, EXEC_WAIT_METHOD, GITHUB_STATUS_METHOD, LOCAL_DESCRIBE_METHOD,
-    LOCAL_LIST_METHOD, LOCAL_LOAD_METHOD, ORCHESTRATION_LEASE_ACQUIRE_METHOD,
-    ORCHESTRATION_LEASE_LIST_METHOD, ORCHESTRATION_LEASE_RELEASE_METHOD,
-    ORCHESTRATION_LEASE_RENEW_METHOD, PLANNING_ADVISE_METHOD, REQUEST_STATUS_METHOD,
-    TEXT_READ_METHOD, TEXT_WRITE_METHOD, VALIDATION_ADVISE_METHOD,
+    CORE_TERMINALS_LIST_METHOD, CORE_TERMINALS_READ_METHOD, CORE_TERMINALS_SEND_METHOD,
+    DOUBAO_IMAGE_GENERATE_METHOD, DOUBAO_IMAGE_STATUS_METHOD, EXEC_WAIT_METHOD,
+    GITHUB_STATUS_METHOD, LOCAL_DESCRIBE_METHOD, LOCAL_LIST_METHOD, LOCAL_LOAD_METHOD,
+    ORCHESTRATION_LEASE_ACQUIRE_METHOD, ORCHESTRATION_LEASE_LIST_METHOD,
+    ORCHESTRATION_LEASE_RELEASE_METHOD, ORCHESTRATION_LEASE_RENEW_METHOD, PLANNING_ADVISE_METHOD,
+    REQUEST_STATUS_METHOD, TEXT_READ_METHOD, TEXT_WRITE_METHOD, VALIDATION_ADVISE_METHOD,
     WORK_MEMORY_APPEND_EVIDENCE_METHOD, WORK_MEMORY_APPEND_TURN_METHOD, WORK_MEMORY_BIND_METHOD,
     WORK_MEMORY_CHECKPOINT_PUT_METHOD, WORK_MEMORY_RESUME_METHOD, WORK_MEMORY_SEARCH_METHOD,
     WORK_PICKUP_METHOD, WORKSTATION_PREFLIGHT_METHOD, X_SEARCH_POSTS_METHOD, X_THREAD_READ_METHOD,
@@ -1325,6 +1325,25 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                 "empty": false
             }
         }),
+        json!({
+            "method": CORE_TERMINALS_SEND_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "write",
+            "description": "Explicit controlled message send to a herdr-core (Herdr app / hc) terminal (asynchronous, max 64 KiB, NUL-free, force hard-locked false, wait=true rejected). Supports optional if ('idle'|'working') and expected_core_target pre-handshake check, maps blocked to human_boundary_blocked, and integrates with herdr_call client_request_id durable write-intent idempotency. Reports runtime='herdr-core' and terminal_ownership='not_asserted'; never falls back to Herdr TUI.",
+            "params": {
+                "properties": {
+                    "terminal": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "text": {"type": "string", "minLength": 1, "maxLength": 65536},
+                    "force": {"type": ["boolean", "null"], "enum": [false, null]},
+                    "if": {"type": ["string", "null"], "enum": ["idle", "working", null]},
+                    "wait": {"type": ["boolean", "null"], "enum": [false, null]},
+                    "expected_core_target": {"type": ["string", "null"], "maxLength": 256}
+                },
+                "required": ["terminal", "text"],
+                "empty": false
+            }
+        }),
     ];
     let query = query.trim().to_ascii_lowercase();
     if query.is_empty() {
@@ -1399,5 +1418,12 @@ mod tests {
             assert_eq!(schema["access"], json!("read_only"), "{schema}");
             assert_eq!(schema["source"], json!("herdr_mcp_local"), "{schema}");
         }
+        let send_schema = method_schema(CORE_TERMINALS_SEND_METHOD);
+        assert_eq!(send_schema["access"], json!("write"), "{send_schema}");
+        assert_eq!(
+            send_schema["source"],
+            json!("herdr_mcp_local"),
+            "{send_schema}"
+        );
     }
 }

@@ -258,6 +258,10 @@ pub fn is_read_only_client_request_method(method: &str) -> bool {
             | crate::prompt::AGENT_TASK_INBOX_METHOD
             | crate::prompt::decision_gates::STATUS
             | skills::TEXT_READ_METHOD
+            | skills::CORE_STATUS_METHOD
+            | skills::CORE_TERMINALS_LIST_METHOD
+            | skills::CORE_TERMINALS_GET_METHOD
+            | skills::CORE_TERMINALS_READ_METHOD
     )
 }
 

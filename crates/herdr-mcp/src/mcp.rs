@@ -1275,11 +1275,15 @@ fn normalize_herdr_call_params(raw: Option<&Value>) -> Result<Value, Value> {
 
 /// `herdr_call` treats the method case-insensitively but only after trimming,
 /// exactly like the forwarding layer (`herdr_core_call`).
-fn herdr_call_is_server_status(arguments: &Value) -> bool {
+fn herdr_call_accepts_expected_core_target(arguments: &Value) -> bool {
     arguments
         .get("method")
         .and_then(Value::as_str)
-        .is_some_and(|method| method.trim().eq_ignore_ascii_case("server.status"))
+        .is_some_and(|method| {
+            let trimmed = method.trim();
+            trimmed.eq_ignore_ascii_case("server.status")
+                || trimmed == crate::progressive_skills::CORE_TERMINALS_SEND_METHOD
+        })
 }
 
 fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, String> {
@@ -1369,11 +1373,11 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
     if let Some(params) = herdr_call_params.as_ref()
         && let Some(value) = params.get("expected_core_target")
     {
-        // A conditional Core target is only meaningful for the read-only
-        // `server.status` route. Reject every other method here, before any
-        // backend is admitted, with the same public result the post-admission
-        // check returns (the kind of `params` shape cannot change it).
-        if !herdr_call_is_server_status(&arguments) {
+        // A conditional Core target is only meaningful for read-only
+        // `server.status` and explicit `herdr_mcp.core.terminals.send`. Reject
+        // every other method here, before any backend is admitted, with the
+        // same public result the post-admission check returns.
+        if !herdr_call_accepts_expected_core_target(&arguments) {
             return Ok(tool_result(
                 crate::runtime_adapter::herdr_core_expected_target_unsupported(),
                 true,
@@ -2200,6 +2204,7 @@ fn admitted_tool_output(
                     | crate::progressive_skills::CORE_TERMINALS_LIST_METHOD
                     | crate::progressive_skills::CORE_TERMINALS_GET_METHOD
                     | crate::progressive_skills::CORE_TERMINALS_READ_METHOD
+                    | crate::progressive_skills::CORE_TERMINALS_SEND_METHOD
             ) {
                 crate::runtime_adapter::herdr_core_explicit_readonly_call(
                     route.selection(),

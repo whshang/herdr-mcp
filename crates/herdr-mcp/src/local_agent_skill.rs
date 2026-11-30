@@ -1171,6 +1171,7 @@ mod tests {
             "herdr_mcp.core.terminals.list",
             "herdr_mcp.core.terminals.get",
             "herdr_mcp.core.terminals.read",
+            "herdr_mcp.core.terminals.send",
         ] {
             assert!(
                 runtime_ref.contains(required),

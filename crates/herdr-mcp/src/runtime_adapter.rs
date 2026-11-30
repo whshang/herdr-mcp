@@ -48,6 +48,8 @@ pub const HC_TERMINAL_READ_DEFAULT_LINES: u64 = 120;
 pub const HC_TERMINAL_READ_MAX_LINES: u64 = 2000;
 pub const HC_TERMINAL_READ_DEFAULT_MAX_BYTES: usize = 32 * 1024;
 pub const HC_TERMINAL_READ_MAX_BYTES: usize = 256 * 1024;
+/// Maximum payload size for `herdr_mcp.core.terminals.send` (64 KiB, NUL-free).
+pub const HC_TERMINAL_SEND_MAX_BYTES: usize = 64 * 1024;
 
 /// `terminal.wait` is a bounded check-in for an automated caller; a wait may
 /// never hold a tool call open for the `hc` default of 180 s.
@@ -3647,6 +3649,251 @@ pub fn herdr_core_explicit_readonly_call(
                 Err(failure) => explicit_core_session_error(method, &failure),
             }
         }
+        crate::progressive_skills::CORE_TERMINALS_SEND_METHOD => {
+            let object = match validate_explicit_core_params_object(
+                params,
+                method,
+                &[
+                    "terminal",
+                    "text",
+                    "force",
+                    "if",
+                    "wait",
+                    "expected_core_target",
+                ],
+            ) {
+                Ok(object) => object,
+                Err(err) => return err,
+            };
+            let terminal = match validate_explicit_core_terminal_arg(object, method) {
+                Ok(terminal) => terminal,
+                Err(err) => return err,
+            };
+            let Some(text) = object.get("text").and_then(Value::as_str) else {
+                return explicit_core_error_json(
+                    "invalid_params",
+                    Some("invalid_params"),
+                    method,
+                    "herdr_mcp.core.terminals.send requires a non-empty string 'text'",
+                    "not_delivered",
+                );
+            };
+            if text.trim().is_empty() {
+                return explicit_core_error_json(
+                    "invalid_params",
+                    Some("invalid_params"),
+                    method,
+                    "herdr_mcp.core.terminals.send 'text' must not be empty",
+                    "not_delivered",
+                );
+            }
+            if text.len() > HC_TERMINAL_SEND_MAX_BYTES {
+                return explicit_core_error_json(
+                    "invalid_params",
+                    Some("invalid_params"),
+                    method,
+                    format!(
+                        "herdr_mcp.core.terminals.send 'text' exceeds the {HC_TERMINAL_SEND_MAX_BYTES}-byte limit"
+                    ),
+                    "not_delivered",
+                );
+            }
+            if text.contains('\0') {
+                return explicit_core_error_json(
+                    "invalid_params",
+                    Some("invalid_params"),
+                    method,
+                    "herdr_mcp.core.terminals.send 'text' must not contain NUL bytes",
+                    "not_delivered",
+                );
+            }
+            match object.get("force") {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                Some(Value::Bool(true)) => {
+                    return explicit_core_error_json(
+                        "invalid_params",
+                        Some("human_boundary_prohibited"),
+                        method,
+                        "force=true is prohibited: herdr_mcp.core.terminals.send never bypasses blocked human boundaries",
+                        "not_delivered",
+                    );
+                }
+                Some(_) => {
+                    return explicit_core_error_json(
+                        "invalid_params",
+                        Some("invalid_params"),
+                        method,
+                        "herdr_mcp.core.terminals.send 'force' must be false or omitted",
+                        "not_delivered",
+                    );
+                }
+            }
+            match object.get("wait") {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                Some(Value::Bool(true)) => {
+                    return explicit_core_error_json(
+                        "invalid_params",
+                        Some("invalid_params"),
+                        method,
+                        "wait=true is unsupported on herdr_mcp.core.terminals.send; send asynchronously and observe with herdr_mcp.core.terminals.get or .read",
+                        "not_delivered",
+                    );
+                }
+                Some(_) => {
+                    return explicit_core_error_json(
+                        "invalid_params",
+                        Some("invalid_params"),
+                        method,
+                        "herdr_mcp.core.terminals.send 'wait' must be false or omitted",
+                        "not_delivered",
+                    );
+                }
+            }
+            let if_state = match object.get("if") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if matches!(s.as_str(), "idle" | "working") => {
+                    Some(s.as_str())
+                }
+                Some(_) => {
+                    return explicit_core_error_json(
+                        "invalid_params",
+                        Some("invalid_params"),
+                        method,
+                        "herdr_mcp.core.terminals.send 'if' only supports 'idle' or 'working'",
+                        "not_delivered",
+                    );
+                }
+            };
+            let expected_target = match object.get("expected_core_target") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => {
+                    let parsed = match hc_expected_unix_target(raw) {
+                        Some(parsed) => parsed,
+                        None => {
+                            return explicit_core_error_json(
+                                "invalid_params",
+                                Some("invalid_params"),
+                                method,
+                                "expected_core_target must be unix:<pid>:<dev>:<ino>:<core_id>",
+                                "not_delivered",
+                            );
+                        }
+                    };
+                    Some((raw.as_str(), parsed))
+                }
+                Some(_) => {
+                    return explicit_core_error_json(
+                        "invalid_params",
+                        Some("invalid_params"),
+                        method,
+                        "expected_core_target must be a non-empty string",
+                        "not_delivered",
+                    );
+                }
+            };
+            if let Err(err) = hc_mutation_guard(method) {
+                return explicit_core_error_json(
+                    &err.code,
+                    err.kind.as_deref(),
+                    method,
+                    err.message,
+                    "not_delivered",
+                );
+            }
+
+            let mut client =
+                match resolve_explicit_core_client(selection, admitted_core_client, method) {
+                    Ok(client) => client,
+                    Err(err) => return err,
+                };
+            if let Some((_, parsed_target)) = expected_target {
+                client.pre_hello_expected_target = Some(parsed_target);
+            }
+            let call_timeout = client.timeout;
+            match client.with_negotiated_session_budget_with_phase(
+                call_timeout,
+                false,
+                |hello, peer_pid, stream| {
+                    hc_require_method(&hello, "terminal.send")
+                        .map_err(HcSessionFailure::pre_business)?;
+                    let mut c = client.clone();
+                    c.admitted_peer_pid = peer_pid;
+                    let target_ref = c.advisory_target_ref(hello.core_id.as_deref());
+                    if let Some((expected_raw, _)) = expected_target
+                        && target_ref.as_deref() != Some(expected_raw)
+                    {
+                        return Err(HcSessionFailure::pre_business(HerdrCoreError {
+                            code: "herdr_core_target_changed".to_owned(),
+                            kind: Some("core_target_changed".to_owned()),
+                            message: "the Core listener target differs from expected_core_target; terminal.send was not delivered".to_owned(),
+                        }));
+                    }
+                    let mut rpc_params = Map::new();
+                    rpc_params.insert("terminal".to_owned(), json!(terminal));
+                    rpc_params.insert("text".to_owned(), json!(text));
+                    // Hard-locked false: human boundaries (`blocked`) are never bypassed.
+                    rpc_params.insert("force".to_owned(), json!(false));
+                    rpc_params.insert("wait".to_owned(), json!(false));
+                    if let Some(if_state) = if_state {
+                        rpc_params.insert("if".to_owned(), json!(if_state));
+                    }
+                    let raw = rpc_call_line(
+                        stream,
+                        &client.socket_path,
+                        "terminal.send",
+                        Value::Object(rpc_params),
+                        call_timeout,
+                    )
+                    .map_err(|mut err| {
+                        // Map `hc` structured pre-delivery domain refusals accurately:
+                        // `blocked` maps to `human_boundary_blocked` (not delivered).
+                        // `status_mismatch`/`not_found`/`finished`/`invalid_params`
+                        // are explicit Core rejections before typing (not delivered).
+                        // Transport/timeout/EOF/parse errors stay BusinessRpcTransport
+                        // (`delivery_state: "unknown"`).
+                        if err.kind.as_deref() == Some("blocked") {
+                            err.code = "human_boundary_blocked".to_owned();
+                            return HcSessionFailure::pre_business(err);
+                        }
+                        if matches!(
+                            err.kind.as_deref(),
+                            Some(
+                                "status_mismatch"
+                                    | "not_found"
+                                    | "finished"
+                                    | "invalid_params"
+                                    | "machine_unknown"
+                            )
+                        ) {
+                            return HcSessionFailure::pre_business(err);
+                        }
+                        HcSessionFailure::business_transport(err)
+                    })?;
+                    Ok(json!({
+                        "ok": true,
+                        "runtime": "herdr-core",
+                        "runtime_backend": "herdr-core",
+                        "terminal_ownership": "not_asserted",
+                        "fallback_allowed": false,
+                        "delivery_state": "submitted",
+                        "core": {
+                            "core_id": hello.core_id,
+                            "core_name": hello.core_name,
+                            "version": hello.version,
+                            "protocol_generation": hello.generation,
+                            "target_ref": target_ref,
+                        },
+                        "terminal": terminal,
+                        "turn": raw.get("turn").cloned().unwrap_or(Value::Null),
+                        "started": raw.get("started").cloned().unwrap_or(Value::Null),
+                        "status": raw.get("status").cloned().unwrap_or(Value::Null),
+                    }))
+                },
+            ) {
+                Ok(result) => result,
+                Err(failure) => explicit_core_session_error(method, &failure),
+            }
+        }
         other => explicit_core_error_json(
             "herdr_core_method_prohibited",
             None,
@@ -7021,6 +7268,278 @@ mod tests {
         assert_eq!(unreachable["code"], json!("herdr_core_unreachable"));
         assert_eq!(unreachable["runtime"], json!("herdr-core"));
         assert_eq!(unreachable["terminal_ownership"], json!("not_asserted"));
+        assert_eq!(unreachable["delivery_state"], json!("not_delivered"));
+        assert_eq!(unreachable["fallback_allowed"], json!(false));
+    }
+
+    /// #768 bidirectional messaging: `herdr_mcp.core.terminals.send` enforces
+    /// strict parameter/size/NUL/force/wait guards, pre-handshake
+    /// `expected_core_target` checks, `blocked -> human_boundary_blocked`,
+    /// honest post-write `delivery_state: "unknown"`, write-intent ledger
+    /// classification, and zero silent TUI fallback.
+    #[cfg(unix)]
+    #[test]
+    fn explicit_core_terminal_send_enforces_human_boundary_target_check_and_honest_delivery() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let socket_path = PathBuf::from(format!(
+            "/private/tmp/hc-send-{}-{}.sock",
+            std::process::id(),
+            nonce % 1_000_000
+        ));
+        let _guard = crate::test_env::TempUnixSocketGuard::file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        let sent_count = Arc::new(AtomicU64::new(0));
+        let sent_count_thread = sent_count.clone();
+        // Connections:
+        // 0: status (to obtain live target_ref)
+        // 1: send (success with matching expected_core_target & if="idle")
+        // 2: send (Core returns blocked -> human_boundary_blocked / not_delivered)
+        // 3: send (Core returns status_mismatch -> herdr_core_status_mismatch / not_delivered)
+        // 4: send with wrong core_id in expected_core_target -> hello only, client aborts before send!
+        // 5: send where Core drops connection after receiving terminal.send -> delivery_state=unknown
+        let handle = std::thread::spawn(move || {
+            for idx in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let hello_req: Value = serde_json::from_str(&line).unwrap();
+                let hello_reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": hello_req["id"],
+                    "result": {
+                        "generation": 1,
+                        "version": "0.1.22-test",
+                        "core": {"id": "core-send-id", "name": "send-test"},
+                        "framed": false,
+                        "methods": ["hello", "server.status", "terminal.send"],
+                        "features": ["framed"]
+                    }
+                });
+                writeln!(stream, "{hello_reply}").unwrap();
+                stream.flush().unwrap();
+
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap_or(0);
+                if n == 0 {
+                    // Client rejected post-hello core_id mismatch before sending terminal.send.
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let method = req["method"].as_str().unwrap();
+                if method == "terminal.send" {
+                    sent_count_thread.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(req["params"]["force"], json!(false));
+                    assert_eq!(req["params"]["wait"], json!(false));
+                }
+                if idx == 5 {
+                    // Drop immediately after receiving terminal.send without replying.
+                    drop(stream);
+                    continue;
+                }
+                let reply = match idx {
+                    0 => json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {"live": 1, "finished": 0, "pid": 1234, "uptime_ms": 50}
+                    }),
+                    1 => {
+                        assert_eq!(req["params"]["terminal"], json!("t16"));
+                        assert_eq!(req["params"]["text"], json!("hello from tui"));
+                        assert_eq!(req["params"]["if"], json!("idle"));
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {"turn": 7, "started": true, "status": "idle"}
+                        })
+                    }
+                    2 => json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "error": {"code": -32000, "message": "blocked", "data": {"kind": "blocked"}}
+                    }),
+                    3 => json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "error": {"code": -32000, "message": "status_mismatch", "data": {"kind": "status_mismatch"}}
+                    }),
+                    _ => unreachable!("idx={idx}"),
+                };
+                writeln!(stream, "{reply}").unwrap();
+                stream.flush().unwrap();
+                line.clear();
+                let _ = reader.read_line(&mut line);
+            }
+        });
+
+        let tui_selection = RuntimeBackendSelection {
+            backend: RuntimeBackend::Tui,
+            source: "default",
+            herdr_core_socket: Some(socket_path.clone()),
+        };
+
+        // Ledger write-intent classification: send is write-intent; the 4 read methods are read-only.
+        assert!(
+            !crate::durable_request_ledger::is_read_only_client_request_method(
+                crate::progressive_skills::CORE_TERMINALS_SEND_METHOD
+            )
+        );
+        assert!(
+            crate::durable_request_ledger::is_read_only_client_request_method(
+                crate::progressive_skills::CORE_TERMINALS_READ_METHOD
+            )
+        );
+
+        // 0. Obtain live target_ref
+        let status = herdr_core_explicit_readonly_call(
+            &tui_selection,
+            None,
+            crate::progressive_skills::CORE_STATUS_METHOD,
+            &json!({}),
+        );
+        assert_eq!(status["ok"], json!(true), "{status}");
+        let target_ref = status["core"]["target_ref"].as_str().unwrap().to_owned();
+
+        // 1. Successful send with matching expected_core_target and if="idle"
+        let ok_send = herdr_core_explicit_readonly_call(
+            &tui_selection,
+            None,
+            crate::progressive_skills::CORE_TERMINALS_SEND_METHOD,
+            &json!({
+                "terminal": "t16",
+                "text": "hello from tui",
+                "if": "idle",
+                "expected_core_target": target_ref,
+            }),
+        );
+        assert_eq!(ok_send["ok"], json!(true), "{ok_send}");
+        assert_eq!(ok_send["runtime"], json!("herdr-core"));
+        assert_eq!(ok_send["terminal_ownership"], json!("not_asserted"));
+        assert_eq!(ok_send["fallback_allowed"], json!(false));
+        assert_eq!(ok_send["delivery_state"], json!("submitted"));
+        assert_eq!(ok_send["turn"], json!(7));
+
+        // 2. Blocked human boundary -> human_boundary_blocked / not_delivered
+        let blocked = herdr_core_explicit_readonly_call(
+            &tui_selection,
+            None,
+            crate::progressive_skills::CORE_TERMINALS_SEND_METHOD,
+            &json!({"terminal": "t16", "text": "ping"}),
+        );
+        assert_eq!(blocked["ok"], json!(false), "{blocked}");
+        assert_eq!(blocked["code"], json!("human_boundary_blocked"));
+        assert_eq!(blocked["delivery_state"], json!("not_delivered"));
+        assert_eq!(blocked["fallback_allowed"], json!(false));
+
+        // 3. status_mismatch -> herdr_core_status_mismatch / not_delivered
+        let mismatch = herdr_core_explicit_readonly_call(
+            &tui_selection,
+            None,
+            crate::progressive_skills::CORE_TERMINALS_SEND_METHOD,
+            &json!({"terminal": "t16", "text": "ping", "if": "idle"}),
+        );
+        assert_eq!(mismatch["ok"], json!(false), "{mismatch}");
+        assert_eq!(mismatch["code"], json!("herdr_core_status_mismatch"));
+        assert_eq!(mismatch["delivery_state"], json!("not_delivered"));
+
+        // 4. Stale core_id in expected_core_target -> rejected before terminal.send
+        let wrong_core_id = target_ref.replace("core-send-id", "other-core-id");
+        let stale_core = herdr_core_explicit_readonly_call(
+            &tui_selection,
+            None,
+            crate::progressive_skills::CORE_TERMINALS_SEND_METHOD,
+            &json!({
+                "terminal": "t16",
+                "text": "should not send",
+                "expected_core_target": wrong_core_id,
+            }),
+        );
+        assert_eq!(stale_core["ok"], json!(false), "{stale_core}");
+        assert_eq!(stale_core["code"], json!("herdr_core_target_changed"));
+        assert_eq!(stale_core["delivery_state"], json!("not_delivered"));
+
+        // 5. Post-write EOF -> delivery_state MUST be "unknown"
+        let post_write_eof = herdr_core_explicit_readonly_call(
+            &tui_selection,
+            None,
+            crate::progressive_skills::CORE_TERMINALS_SEND_METHOD,
+            &json!({"terminal": "t16", "text": "sent then dropped"}),
+        );
+        assert_eq!(post_write_eof["ok"], json!(false), "{post_write_eof}");
+        assert_eq!(post_write_eof["code"], json!("unexpected_eof"));
+        assert_eq!(post_write_eof["delivery_state"], json!("unknown"));
+        assert_eq!(post_write_eof["fallback_allowed"], json!(false));
+
+        handle.join().unwrap();
+        // Connections 1, 2, 3, 5 sent terminal.send; connection 4 aborted before send.
+        assert_eq!(sent_count.load(Ordering::Relaxed), 4);
+
+        // Pre-connect stale dev/ino target -> rejected before connect
+        let stale_dev = format!("unix:{}:999999:999999:core-send-id", std::process::id());
+        let pre_connect_stale = herdr_core_explicit_readonly_call(
+            &tui_selection,
+            None,
+            crate::progressive_skills::CORE_TERMINALS_SEND_METHOD,
+            &json!({
+                "terminal": "t16",
+                "text": "no connect",
+                "expected_core_target": stale_dev,
+            }),
+        );
+        assert_eq!(
+            pre_connect_stale["code"],
+            json!("herdr_core_target_changed")
+        );
+        assert_eq!(pre_connect_stale["delivery_state"], json!("not_delivered"));
+
+        // Strict parameter guards (all fail closed before socket with not_delivered)
+        let oversized = "x".repeat(HC_TERMINAL_SEND_MAX_BYTES + 1);
+        for bad in [
+            json!({"terminal": "t16", "text": "hi", "force": true}),
+            json!({"terminal": "t16", "text": "hi", "wait": true}),
+            json!({"terminal": "t16", "text": "   "}),
+            json!({"terminal": "t16", "text": "bad\0nul"}),
+            json!({"terminal": "t16", "text": oversized}),
+            json!({"terminal": "t16", "text": "hi", "if": "blocked"}),
+            json!({"terminal": "t16", "text": "hi", "expected_core_target": "bogus"}),
+            json!({"terminal": "", "text": "hi"}),
+        ] {
+            let err = herdr_core_explicit_readonly_call(
+                &tui_selection,
+                None,
+                crate::progressive_skills::CORE_TERMINALS_SEND_METHOD,
+                &bad,
+            );
+            assert_eq!(err["ok"], json!(false), "{bad}: {err}");
+            assert_eq!(err["code"], json!("invalid_params"), "{bad}: {err}");
+            assert_eq!(err["delivery_state"], json!("not_delivered"));
+            assert_eq!(err["fallback_allowed"], json!(false));
+        }
+
+        // Core unreachable -> fail closed, zero TUI fallback
+        let absent_selection = RuntimeBackendSelection {
+            backend: RuntimeBackend::Tui,
+            source: "default",
+            herdr_core_socket: Some(PathBuf::from(format!(
+                "/private/tmp/hc-send-absent-{}-{}.sock",
+                std::process::id(),
+                nonce % 1_000_000
+            ))),
+        };
+        let unreachable = herdr_core_explicit_readonly_call(
+            &absent_selection,
+            None,
+            crate::progressive_skills::CORE_TERMINALS_SEND_METHOD,
+            &json!({"terminal": "t16", "text": "hi"}),
+        );
+        assert_eq!(unreachable["code"], json!("herdr_core_unreachable"));
         assert_eq!(unreachable["delivery_state"], json!("not_delivered"));
         assert_eq!(unreachable["fallback_allowed"], json!(false));
     }

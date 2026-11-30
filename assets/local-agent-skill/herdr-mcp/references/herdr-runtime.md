@@ -65,13 +65,14 @@ For raw pane output instead of recognized-agent output, use `herdr pane read <pa
 
 Neither `HC_TERMINAL_ID` nor `HERDR_ENV` disables standalone `herdr-mcp continuity`, `memory`, `webchat`, or `browser-page` commands when their own runtime/bridge requirements are satisfied.
 
-### Explicit read-only `herdr-core` observation via `herdr_call`
+### Explicit `herdr-core` observation & controlled messaging via `herdr_call`
 
-From any `herdr-mcp` instance (both default TUI instances and `herdr-core` instances), callers can explicitly observe the local `herdr-core` runtime through four read-only namespaced methods via `herdr_call` (zero silent fallback to TUI; `runtime: "herdr-core"`, `terminal_ownership: "not_asserted"`):
+From any `herdr-mcp` instance (both default TUI instances and `herdr-core` instances), callers can explicitly interact with the local `herdr-core` runtime through five namespaced methods via `herdr_call` (zero silent fallback to TUI; `runtime: "herdr-core"`, `terminal_ownership: "not_asserted"`):
 
-- `herdr_mcp.core.status` — negotiated `herdr-core` status, version, capabilities, and global terminal counts.
-- `herdr_mcp.core.terminals.list` — bounded terminal list (optional `all`, `labels`, `limit` up to 100).
-- `herdr_mcp.core.terminals.get` — single terminal metadata (`terminal` required).
-- `herdr_mcp.core.terminals.read` — bounded screen/history read (`terminal` required; `lines` default 120, max 2000; `max_bytes` default 32768, max 262144; honest truncation markers).
+- `herdr_mcp.core.status` — read-only negotiated `herdr-core` status, version, capabilities, and global terminal counts.
+- `herdr_mcp.core.terminals.list` — read-only bounded terminal list (optional `all`, `labels`, `limit` up to 100).
+- `herdr_mcp.core.terminals.get` — read-only single terminal metadata (`terminal` required).
+- `herdr_mcp.core.terminals.read` — read-only bounded screen/history read (`terminal` required; `lines` default 120, max 2000; `max_bytes` default 32768, max 262144; honest truncation markers).
+- `herdr_mcp.core.terminals.send` — controlled asynchronous message send (`terminal` and `text` required, max 64 KiB, NUL-free, `force` hard-locked `false`, `wait=true` rejected; optional `if` in `'idle'|'working'` and `expected_core_target` pre-handshake verification; `blocked` maps to `human_boundary_blocked`; honors `HERDR_MCP_READONLY=1` and `herdr_call` `client_request_id` durable write-intent idempotency).
 
-These methods are strictly read-only; no `herdr-core` mutations (`terminal.send`, `terminal.kill`, file writes, or exec) are exposed through this surface.
+No other `herdr-core` write operations (`terminal.kill`, `terminal.run`, file writes, or `machine.exec`) are exposed through this surface.
