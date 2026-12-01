@@ -1,8 +1,16 @@
 # Changelog
 
-## Unreleased (post-v1.2.1)
+## Unreleased (post-v1.3.0)
 
-（暂无内容——下一个 1.2.x/1.3 周期开始累计）
+（暂无内容——下一个 1.3.x 周期开始累计）
+
+## v1.3.0 — 2026-12-01
+
+1.3.0 正式版发布说明见 [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md)（升级路径、Edge Worker 升级顺序、兼容性与已知问题以该文件为准）；本节汇总 `v1.2.1..v1.3.0` 合入的全部 7 项变更。
+
+- **跨运行时派发、受控 Core 拉起与回收（#1109 / #1110，关闭 #1108，遗留转 #1111）：** 新增 `tui:` / `core:` 显式寻址（兼容裸 TUI pane/agent/`@kind:idle` 角色，跨运行时错配 fail-closed 不回退），`core:<terminal>` 支持作为派发目标（经 `core.terminals.send`、`expected_core_target` 与持久化账本）与 `--parent`（统一 inbox/status/ack/report 与预算通知），派发校验拒绝 `core:<t>` + `on_budget=interrupt`（#1109）；新增 `--spawn-kind core:<template>` 模板校验拉起（原子携带首条任务、硬锁 `wait=false`/`outlive_parent=true`、`spawn-cwd` 白名单、受管活终端上限、`herdr_mcp_managed`/`herdr_mcp_task_id` 标签）与受管终态终端回收 `herdr-mcp agent reclaim <task-id>`（#1110）。
+- **`herdr-core` 候选就绪、受管 `herdr` skill 与回环 `/mcp` 免鉴权（#1106 / #1107）：** 加固 `extension.sock` 对端 UID 与预握手 OS peer PID 校验、`delivery_state="unknown"` 墓碑、隔离 Unix `herdr-core` 候选启动、`/health` 后端准入观测与 Core 模式 `doctor`，经 `herdr_call` 暴露显式 `herdr_mcp.core.{status,terminals.list,terminals.get,terminals.read,terminals.send}` 并内置 `herdr-runtime.md`（#1106）；新增受管 `herdr` skill（自动备份既有目录至 `~/.config/herdr-mcp/backups/` 并同步 Agent 软链，跳过指向受管根的目录软链为 `covered_by_dir_link`）与本地回环无 token `POST /mcp` 免鉴权发现（`/health` 暴露 `mcp.url` 与 `mcp.local_auth="loopback_open"`，#1107）。
+- **直连架构、持久化写幂等与 Edge 设备凭据回落（#1096 / #1097 / #1099，#1094）：** 新增直连设计文档 `docs/design/1094-direct-connect.md` 与 Loopback vs Edge 交错采样基线脚本 `scripts/perf/direct-connect-baseline.sh`（#1096）；`herdr_fs_write`/`edit`/`patch` 与 `herdr_prompt` 支持未声明参数 `client_request_id` 持久化去重（24h 摘要窗口、同 key 冲突拒绝、无持久 caller scope 拒绝，不改冻结契约，#1097）；Edge `POST /mcp` 增加受限 `device:<id>` 设备凭据回落（禁用 takeover 与高危管理方法、路由绑定本机）并透传 `client_request_id`（#1099）。
 
 ## v1.2.1 — 2026-11-20
 
