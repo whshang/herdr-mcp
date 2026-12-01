@@ -3493,10 +3493,12 @@ impl PromptRegistry {
             Some("idle" | "done") => {
                 let completed = if let Some(completion_seq) = snapshot.completion_seq {
                     // Authoritative `completion_seq`: exceeding baseline completes directly
-                    // even if the sweeper missed a brief `working` window.
-                    let exceeded = task
-                        .remote_tui_baseline_seq
-                        .is_none_or(|baseline| completion_seq > baseline);
+                    // even if the sweeper missed a brief `working` window. Without a
+                    // baseline there is nothing to exceed, so require `working` first.
+                    let exceeded = match task.remote_tui_baseline_seq {
+                        Some(baseline) => completion_seq > baseline,
+                        None => task.core_working_observed,
+                    };
                     exceeded.then_some((completion_seq, "completion_seq"))
                 } else if let Some(state_seq) = snapshot.state_change_seq {
                     // Fallback `state_change_seq` (when `completion_seq` is absent): MUST have
@@ -21740,6 +21742,53 @@ exit 2
             json!("state_change_seq")
         );
         assert_eq!(st_jitter_done["task"]["terminal_seq"], json!(103));
+
+        // 5b. No baseline seq at dispatch (neither field reported) must not let a later
+        //     `completion_seq` complete the task before `working` is observed.
+        fs::write(
+            &state_file,
+            r#"{"id":"cli:agent:get","result":{"agent":{"pane_id":"w3:p3","agent":"pi","agent_status":"idle","workspace_id":"w3"}}}"#,
+        )
+        .unwrap();
+        let disp_nobase = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "tui:w3:p3",
+                "machine": "macbookair",
+                "text": "check missing baseline guard",
+                "idempotency_key": "remote-nobase-1",
+            }),
+        );
+        assert_eq!(disp_nobase["ok"], json!(true));
+        let tid_nobase = disp_nobase["task_id"].as_str().unwrap().to_owned();
+        assert_eq!(disp_nobase["task"]["remote_tui_baseline_seq"], Value::Null);
+        fs::write(
+            &state_file,
+            r#"{"id":"cli:agent:get","result":{"agent":{"pane_id":"w3:p3","agent":"pi","agent_status":"idle","completion_seq":7,"workspace_id":"w3"}}}"#,
+        )
+        .unwrap();
+        registry.sweep_core_tasks();
+        assert_eq!(
+            registry.task_status(&tid_nobase)["task"]["lifecycle"],
+            json!("running")
+        );
+        fs::write(
+            &state_file,
+            r#"{"id":"cli:agent:get","result":{"agent":{"pane_id":"w3:p3","agent":"pi","agent_status":"working","completion_seq":7,"workspace_id":"w3"}}}"#,
+        )
+        .unwrap();
+        registry.sweep_core_tasks();
+        fs::write(
+            &state_file,
+            r#"{"id":"cli:agent:get","result":{"agent":{"pane_id":"w3:p3","agent":"pi","agent_status":"idle","completion_seq":8,"workspace_id":"w3"}}}"#,
+        )
+        .unwrap();
+        registry.sweep_core_tasks();
+        assert_eq!(
+            registry.task_status(&tid_nobase)["task"]["lifecycle"],
+            json!("completed")
+        );
 
         // 6. Leading-dash saved machine label: direct leading '-' fails closed; resolving by id
         //    forwards `--machine=-dashbox` as a single option argument.
