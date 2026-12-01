@@ -1493,12 +1493,52 @@ pub(crate) fn stored_bootstrap_credential(
     Err("bootstrap recovery is unsupported on this platform".to_owned())
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn adopt_bootstrap_enrollment(
+/// A failed first-Worker adopt. `device_revoked` is true only when the
+/// compensation revoke targeted this enrollment's device and Edge confirmed it,
+/// so the caller may release the journal binding; anything else stays bound.
+#[derive(Debug)]
+pub(crate) struct BootstrapAdoptFailure {
+    pub(crate) message: String,
+    pub(crate) device_revoked: bool,
+}
+
+/// Wraps a revoke function so a confirmed revoke of `device_id` is recorded.
+/// A revoke of another identity, `Ok(false)` or a transport error is not proof.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn recording_revoke<'a, R>(
+    device_id: String,
+    revoked: &'a std::cell::Cell<bool>,
+    revoke: R,
+) -> impl Fn(&str, &str, &str) -> Result<bool, String> + 'a
+where
+    R: Fn(&str, &str, &str) -> Result<bool, String> + 'a,
+{
+    move |origin, target, credential| {
+        let outcome = revoke(origin, target, credential);
+        if target == device_id && matches!(outcome, Ok(true)) {
+            revoked.set(true);
+        }
+        outcome
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn adopt_bootstrap_enrollment_with<L>(
     paths: &RuntimePaths,
     edge_origin: &str,
     enrolled: EnrolledCredential,
-) -> Result<ExitCode, String> {
+    reconcile_restore: L,
+) -> Result<ExitCode, BootstrapAdoptFailure>
+where
+    L: Fn(&RuntimePaths) -> Result<(), String>,
+{
+    let revoked = std::cell::Cell::new(false);
+    let device_id = crate::config::normalize_device_id(&enrolled.device_id).map_err(|message| {
+        BootstrapAdoptFailure {
+            message,
+            device_revoked: false,
+        }
+    })?;
     connect_macos_inner(
         paths,
         edge_origin,
@@ -1508,13 +1548,28 @@ pub(crate) fn adopt_bootstrap_enrollment(
         crate::credential_store::store,
         Config::load_for_instance,
         write_config_atomic,
-        revoke_self,
+        recording_revoke(device_id, &revoked, revoke_self),
         crate::credential_store::delete,
         activate_connected_runtime_after_pairing,
-        |_paths| crate::linux_service_manager::reconcile_link(),
+        reconcile_restore,
         move |_, _, _, _| Ok(enrolled.clone()),
         true,
     )
+    .map_err(|message| BootstrapAdoptFailure {
+        message,
+        device_revoked: revoked.get(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn adopt_bootstrap_enrollment(
+    paths: &RuntimePaths,
+    edge_origin: &str,
+    enrolled: EnrolledCredential,
+) -> Result<ExitCode, BootstrapAdoptFailure> {
+    adopt_bootstrap_enrollment_with(paths, edge_origin, enrolled, |_paths| {
+        crate::linux_service_manager::reconcile_link()
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -1522,23 +1577,10 @@ pub(crate) fn adopt_bootstrap_enrollment(
     paths: &RuntimePaths,
     edge_origin: &str,
     enrolled: EnrolledCredential,
-) -> Result<ExitCode, String> {
-    connect_macos_inner(
-        paths,
-        edge_origin,
-        "bootstrap-enrollment",
-        "000000",
-        None,
-        crate::credential_store::store,
-        Config::load_for_instance,
-        write_config_atomic,
-        revoke_self,
-        crate::credential_store::delete,
-        activate_connected_runtime_after_pairing,
-        |_paths| crate::windows_service_manager::reconcile_link(),
-        move |_, _, _, _| Ok(enrolled.clone()),
-        true,
-    )
+) -> Result<ExitCode, BootstrapAdoptFailure> {
+    adopt_bootstrap_enrollment_with(paths, edge_origin, enrolled, |_paths| {
+        crate::windows_service_manager::reconcile_link()
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -1546,22 +1588,12 @@ pub(crate) fn adopt_bootstrap_enrollment(
     paths: &RuntimePaths,
     edge_origin: &str,
     enrolled: EnrolledCredential,
-) -> Result<ExitCode, String> {
-    connect_macos_inner(
+) -> Result<ExitCode, BootstrapAdoptFailure> {
+    adopt_bootstrap_enrollment_with(
         paths,
         edge_origin,
-        "bootstrap-enrollment",
-        "000000",
-        None,
-        crate::credential_store::store,
-        Config::load_for_instance,
-        write_config_atomic,
-        revoke_self,
-        crate::credential_store::delete,
-        activate_connected_runtime_after_pairing,
+        enrolled,
         crate::link::reconcile_after_service_generation_change,
-        move |_, _, _, _| Ok(enrolled.clone()),
-        true,
     )
 }
 
@@ -1570,8 +1602,11 @@ pub(crate) fn adopt_bootstrap_enrollment(
     _paths: &RuntimePaths,
     _edge_origin: &str,
     _enrolled: EnrolledCredential,
-) -> Result<ExitCode, String> {
-    Err("first-Worker enrollment activation is unsupported on this platform".to_owned())
+) -> Result<ExitCode, BootstrapAdoptFailure> {
+    Err(BootstrapAdoptFailure {
+        message: "first-Worker enrollment activation is unsupported on this platform".to_owned(),
+        device_revoked: false,
+    })
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -5494,6 +5529,70 @@ mod tests {
         assert_eq!(revoked.get(), 1);
         assert!(error.contains("revoked=true"), "{error}");
         assert!(!error.contains(SECRET));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fresh_bootstrap_store_failure_records_only_confirmed_self_revoke() {
+        use std::cell::Cell;
+        const DEVICE: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        const SECRET: &str =
+            "devsec_ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        let dir = env::temp_dir().join(format!(
+            "herdr-bootstrap-revoke-record-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let paths = RuntimePaths {
+            config_dir: dir.clone(),
+            config_file: dir.join("config.json"),
+            dev_state_dir: dir.join("dev"),
+            herdr_socket: None,
+            instance: InstanceId::default_instance(),
+        };
+        let adopt = |outcome: fn() -> Result<bool, String>| {
+            let revoked = Cell::new(false);
+            let result = connect_macos_inner(
+                &paths,
+                "https://edge.example",
+                "bootstrap-enrollment",
+                "000000",
+                None,
+                |_, _, _| Err("keychain locked".into()),
+                |_, _| Ok(Config::default()),
+                |_, _| panic!("config must not be written"),
+                recording_revoke(DEVICE.to_owned(), &revoked, move |_, _, _| outcome()),
+                |_, _| panic!("nothing was stored"),
+                |_, _, _, _| panic!("activation must not run"),
+                |_| panic!("no previous Link"),
+                |_, _, _, _| {
+                    Ok(EnrolledCredential {
+                        device_id: DEVICE.into(),
+                        workstation_id: DEVICE.into(),
+                        device_secret: SECRET.into(),
+                        recovered_existing: false,
+                        credential_persisted: false,
+                    })
+                },
+                true,
+            );
+            assert!(result.is_err());
+            revoked.get()
+        };
+        assert!(adopt(|| Ok(true)));
+        assert!(!adopt(|| Ok(false)));
+        assert!(!adopt(|| Err("network".into())));
+
+        let revoked = Cell::new(false);
+        let other = recording_revoke(DEVICE.to_owned(), &revoked, |_, _, _| Ok(true));
+        other(
+            "https://edge.example",
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAW",
+            SECRET,
+        )
+        .unwrap();
+        assert!(!revoked.get(), "revoking another identity is not proof");
         let _ = fs::remove_dir_all(dir);
     }
 
