@@ -14,6 +14,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub struct HerdrClient {
     socket_path: PathBuf,
     timeout: Duration,
+    detached: bool,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -35,6 +36,18 @@ impl HerdrClient {
         Self {
             socket_path: socket_path.into(),
             timeout: DEFAULT_RPC_TIMEOUT,
+            detached: false,
+        }
+    }
+
+    /// Inert TUI client used when a candidate process admits a non-TUI backend
+    /// (such as `herdr-core`). It stores no TUI socket path and fails closed
+    /// in-process without attempting any OS socket connection (#768 slice 2).
+    pub fn detached() -> Self {
+        Self {
+            socket_path: PathBuf::new(),
+            timeout: DEFAULT_RPC_TIMEOUT,
+            detached: true,
         }
     }
 
@@ -43,6 +56,7 @@ impl HerdrClient {
         Self {
             socket_path: socket_path.into(),
             timeout,
+            detached: false,
         }
     }
 
@@ -51,6 +65,9 @@ impl HerdrClient {
     }
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value, HerdrError> {
+        if self.detached {
+            return Err(Self::detached_error());
+        }
         call_socket(&self.socket_path, self.timeout, method, params)
     }
 
@@ -60,12 +77,22 @@ impl HerdrClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, HerdrError> {
+        if self.detached {
+            return Err(Self::detached_error());
+        }
         call_socket(
             &self.socket_path,
             timeout.min(MAX_RPC_TIMEOUT),
             method,
             params,
         )
+    }
+
+    fn detached_error() -> HerdrError {
+        HerdrError {
+            code: "tui_client_detached".to_owned(),
+            message: "Herdr TUI client is detached on a non-TUI runtime backend; refusing any TUI socket call".to_owned(),
+        }
     }
 
     pub(crate) fn socket_path(&self) -> &Path {
@@ -308,5 +335,15 @@ mod tests {
         assert_eq!(error.message, "nope");
         server.join().unwrap();
         std::fs::remove_file(socket).unwrap();
+    }
+
+    #[test]
+    fn detached_tui_client_fails_closed_without_socket_access() {
+        let client = HerdrClient::detached();
+        assert!(client.socket_path().as_os_str().is_empty());
+        let ping_err = client.ping().unwrap_err();
+        assert_eq!(ping_err.code, "tui_client_detached");
+        let call_err = client.call("ping", json!({})).unwrap_err();
+        assert_eq!(call_err.code, "tui_client_detached");
     }
 }

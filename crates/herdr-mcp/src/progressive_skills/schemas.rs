@@ -14,9 +14,11 @@ use super::{
     BROWSER_SESSION_ARCHIVE_METHOD, BROWSER_SESSION_ARCHIVE_STATUS_METHOD,
     BROWSER_SESSION_CREATE_METHOD, BROWSER_SESSION_INSPECT_METHOD, BROWSER_SESSION_OPEN_METHOD,
     BROWSER_SPACE_CREATE_METHOD, BROWSER_SPACE_INSPECT_METHOD, BROWSER_SPACE_OPEN_METHOD,
-    CLEANUP_PREVIEW_METHOD, DOUBAO_IMAGE_GENERATE_METHOD, DOUBAO_IMAGE_STATUS_METHOD,
-    EXEC_WAIT_METHOD, GITHUB_STATUS_METHOD, LOCAL_DESCRIBE_METHOD, LOCAL_LIST_METHOD,
-    LOCAL_LOAD_METHOD, ORCHESTRATION_LEASE_ACQUIRE_METHOD, ORCHESTRATION_LEASE_LIST_METHOD,
+    CLEANUP_PREVIEW_METHOD, CORE_STATUS_METHOD, CORE_TERMINALS_GET_METHOD,
+    CORE_TERMINALS_LIST_METHOD, CORE_TERMINALS_READ_METHOD, CORE_TERMINALS_SEND_METHOD,
+    DOUBAO_IMAGE_GENERATE_METHOD, DOUBAO_IMAGE_STATUS_METHOD, EXEC_WAIT_METHOD,
+    GITHUB_STATUS_METHOD, LOCAL_DESCRIBE_METHOD, LOCAL_LIST_METHOD, LOCAL_LOAD_METHOD,
+    ORCHESTRATION_LEASE_ACQUIRE_METHOD, ORCHESTRATION_LEASE_LIST_METHOD,
     ORCHESTRATION_LEASE_RELEASE_METHOD, ORCHESTRATION_LEASE_RENEW_METHOD, PLANNING_ADVISE_METHOD,
     REQUEST_STATUS_METHOD, TEXT_READ_METHOD, TEXT_WRITE_METHOD, VALIDATION_ADVISE_METHOD,
     WORK_MEMORY_APPEND_EVIDENCE_METHOD, WORK_MEMORY_APPEND_TURN_METHOD, WORK_MEMORY_BIND_METHOD,
@@ -1262,6 +1264,91 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                 "empty": true
             }
         }),
+        json!({
+            "method": CORE_STATUS_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Explicit read-only status probe of the local herdr-core (Herdr app / hc) runtime. Never falls back to Herdr TUI; works from both TUI and herdr-core instances.",
+            "params": {
+                "properties": {},
+                "required": [],
+                "empty": true
+            }
+        }),
+        json!({
+            "method": CORE_TERMINALS_LIST_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Explicit read-only terminal list from the local herdr-core (Herdr app / hc) runtime (bounded to at most 100 entries). Reports runtime='herdr-core' and terminal_ownership='not_asserted'; never falls back to Herdr TUI.",
+            "params": {
+                "properties": {
+                    "all": {"type": ["boolean", "null"]},
+                    "labels": {
+                        "type": ["object", "null"],
+                        "additionalProperties": {"type": "string"}
+                    },
+                    "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 100}
+                },
+                "required": [],
+                "empty": true
+            }
+        }),
+        json!({
+            "method": CORE_TERMINALS_GET_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Explicit read-only single terminal lookup from the local herdr-core (Herdr app / hc) runtime. Reports runtime='herdr-core' and terminal_ownership='not_asserted'; never falls back to Herdr TUI.",
+            "params": {
+                "properties": {
+                    "terminal": {"type": "string", "minLength": 1, "maxLength": 128}
+                },
+                "required": ["terminal"],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": CORE_TERMINALS_READ_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Explicit read-only terminal screen/history read from the local herdr-core (Herdr app / hc) runtime with strict line (1..=2000, default 120) and byte (1..=262144, default 32768) bounds and honest truncation markers. Reports runtime='herdr-core' and terminal_ownership='not_asserted'; never falls back to Herdr TUI.",
+            "params": {
+                "properties": {
+                    "terminal": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "lines": {"type": ["integer", "null"], "minimum": 1, "maximum": 2000},
+                    "max_bytes": {"type": ["integer", "null"], "minimum": 1, "maximum": 262144}
+                },
+                "required": ["terminal"],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": CORE_TERMINALS_SEND_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "write",
+            "description": "Explicit controlled message send to a herdr-core (Herdr app / hc) terminal (asynchronous, max 64 KiB, NUL-free, force hard-locked false, wait=true rejected). Supports optional if ('idle'|'working') and expected_core_target pre-handshake check, maps blocked to human_boundary_blocked, and integrates with herdr_call client_request_id durable write-intent idempotency. Reports runtime='herdr-core' and terminal_ownership='not_asserted'; never falls back to Herdr TUI.",
+            "params": {
+                "properties": {
+                    "terminal": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 65536,
+                        "description": "Message text to paste and submit (non-empty, NUL-free, max 64 KiB UTF-8 bytes)."
+                    },
+                    "force": {"type": ["boolean", "null"], "enum": [false, null]},
+                    "if": {"type": ["string", "null"], "enum": ["idle", "working", null]},
+                    "wait": {"type": ["boolean", "null"], "enum": [false, null]},
+                    "expected_core_target": {"type": ["string", "null"], "maxLength": 256}
+                },
+                "required": ["terminal", "text"],
+                "empty": false
+            }
+        }),
     ];
     let query = query.trim().to_ascii_lowercase();
     if query.is_empty() {
@@ -1322,5 +1409,26 @@ mod tests {
                 "inbox view enum is missing {expected}: {inbox}"
             );
         }
+    }
+
+    #[test]
+    fn explicit_core_readonly_methods_are_advertised_with_read_only_access() {
+        for method in [
+            CORE_STATUS_METHOD,
+            CORE_TERMINALS_LIST_METHOD,
+            CORE_TERMINALS_GET_METHOD,
+            CORE_TERMINALS_READ_METHOD,
+        ] {
+            let schema = method_schema(method);
+            assert_eq!(schema["access"], json!("read_only"), "{schema}");
+            assert_eq!(schema["source"], json!("herdr_mcp_local"), "{schema}");
+        }
+        let send_schema = method_schema(CORE_TERMINALS_SEND_METHOD);
+        assert_eq!(send_schema["access"], json!("write"), "{send_schema}");
+        assert_eq!(
+            send_schema["source"],
+            json!("herdr_mcp_local"),
+            "{send_schema}"
+        );
     }
 }
