@@ -1255,6 +1255,35 @@ fn enrollment_step(journal: &BootstrapJournal) -> EnrollmentStep {
     }
 }
 
+/// After a fresh first pairing fails to adopt, release the journal binding only
+/// when Edge confirmed the unheld device was revoked: nobody can ever hold its
+/// secret, and revoked rows no longer count as fleet, so the rerun can pair
+/// again. Any unconfirmed revoke keeps the binding and stays fail-closed.
+fn release_revoked_fresh_binding(
+    journal: &mut BootstrapJournal,
+    failure: &crate::worker::BootstrapAdoptFailure,
+) -> bool {
+    if !failure.device_revoked || journal.phase >= Phase::DeviceEnrolled {
+        return false;
+    }
+    journal.canonical_device_id = None;
+    true
+}
+
+fn fresh_adopt_failure_message(
+    failure: crate::worker::BootstrapAdoptFailure,
+    released: bool,
+) -> String {
+    if released {
+        format!(
+            "{}; the unheld device was revoked and the bootstrap journal binding was released, so rerun worker bootstrap to pair again",
+            failure.message
+        )
+    } else {
+        failure.message
+    }
+}
+
 fn validate_local_bootstrap_binding(
     journal: Option<&BootstrapJournal>,
     config: &crate::config::Config,
@@ -1614,7 +1643,8 @@ fn run_inner(
                         paths,
                         &edge_origin,
                         enrolled.clone(),
-                    )?;
+                    )
+                    .map_err(|failure| failure.message)?;
                     if code != ExitCode::SUCCESS {
                         return Err(
                             "local canonical-device activation did not complete successfully"
@@ -1645,7 +1675,8 @@ fn run_inner(
                     paths,
                     &edge_origin,
                     enrolled.clone(),
-                )?;
+                )
+                .map_err(|failure| failure.message)?;
                 if code != ExitCode::SUCCESS {
                     return Err(
                         "local canonical-device activation did not complete successfully"
@@ -1709,8 +1740,20 @@ fn run_inner(
             // the process fails, an incomplete binding is never treated as an empty fleet.
             journal.canonical_device_id = Some(enrolled.device_id.clone());
             write_journal(&journal_path, &journal)?;
-            let code =
-                crate::worker::adopt_bootstrap_enrollment(paths, &edge_origin, enrolled.clone())?;
+            let code = match crate::worker::adopt_bootstrap_enrollment(
+                paths,
+                &edge_origin,
+                enrolled.clone(),
+            ) {
+                Ok(code) => code,
+                Err(failure) => {
+                    let released = release_revoked_fresh_binding(&mut journal, &failure);
+                    if released {
+                        write_journal(&journal_path, &journal)?;
+                    }
+                    return Err(fresh_adopt_failure_message(failure, released));
+                }
+            };
             if code != ExitCode::SUCCESS {
                 return Err(
                     "local canonical-device activation did not complete successfully".to_owned(),
@@ -5263,6 +5306,46 @@ mod tests {
         assert_eq!(enrollment_step(&bound), EnrollmentStep::ResumeEnrollment);
         let enrolled = journal_at(Phase::DeviceEnrolled, Some(device));
         assert_eq!(enrollment_step(&enrolled), EnrollmentStep::VerifyEnrolled);
+    }
+
+    #[test]
+    fn confirmed_revoke_releases_fresh_binding_for_a_new_pairing() {
+        let device = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let failure = |device_revoked| crate::worker::BootstrapAdoptFailure {
+            message: "cannot persist the new device credential".into(),
+            device_revoked,
+        };
+        let config = crate::config::Config::default();
+
+        let mut journal = journal_at(Phase::SecretsProvisioned, Some(device));
+        assert!(release_revoked_fresh_binding(&mut journal, &failure(true)));
+        assert_eq!(journal.canonical_device_id, None);
+        assert_eq!(journal.phase, Phase::SecretsProvisioned);
+        assert_eq!(enrollment_step(&journal), EnrollmentStep::FreshPairing);
+        assert!(validate_local_bootstrap_binding(Some(&journal), &config, Locale::En).is_ok());
+        let message = fresh_adopt_failure_message(failure(true), true);
+        assert!(message.contains("rerun worker bootstrap"), "{message}");
+
+        // Revoke unconfirmed or unknown: the binding stays and the rerun resumes
+        // the same device, which still fails closed on the missing credential.
+        let mut unproven = journal_at(Phase::SecretsProvisioned, Some(device));
+        assert!(!release_revoked_fresh_binding(
+            &mut unproven,
+            &failure(false)
+        ));
+        assert_eq!(unproven.canonical_device_id.as_deref(), Some(device));
+        assert_eq!(enrollment_step(&unproven), EnrollmentStep::ResumeEnrollment);
+        assert_eq!(
+            fresh_adopt_failure_message(failure(false), false),
+            "cannot persist the new device credential"
+        );
+
+        let mut enrolled = journal_at(Phase::DeviceEnrolled, Some(device));
+        assert!(!release_revoked_fresh_binding(
+            &mut enrolled,
+            &failure(true)
+        ));
+        assert_eq!(enrolled.canonical_device_id.as_deref(), Some(device));
     }
 
     #[test]
