@@ -258,7 +258,7 @@ Returns the non-secret enrolled-device inventory (`device_id`, label, online/run
 
 ```bash
 herdr-mcp agent dispatch <target> "<task>" --parent <parent> --idempotency-key <key> [--inject-task-identity]
-herdr-mcp agent dispatch --spawn-kind core:<template> --spawn-cwd <abs-cwd> "<task>" --parent <parent> --idempotency-key <key> [--inject-task-identity]
+herdr-mcp agent dispatch --spawn-kind core:<template> --spawn-cwd <abs-cwd> [--spawn-keep] "<task>" --parent <parent> --idempotency-key <key> [--inject-task-identity]
 herdr-mcp agent status <task-id>
 herdr-mcp agent inbox [--parent <parent>]
 herdr-mcp agent ack <task-id>
@@ -268,15 +268,21 @@ herdr-mcp agent report --task-id <id> --dispatch-id <id> --kind worker_done --su
 
 - **Explicit cross-runtime addressing**:
   - `tui:<pane_id|agent>` (e.g. `tui:w1:p1`, `tui:reviewer`) — Herdr TUI target or parent. Legacy bare TUI pane IDs (`w1:p1`) and agent names remain supported for backwards compatibility.
-  - `core:<terminal>` (e.g. `core:t16`, `core:review`) — Herdr app / `herdr-core` target or parent.
-  - Unknown schemes (e.g. `app:t16`, `ssh:box`) and cross-runtime format mismatches (e.g. `core:w1:p1`, `tui:machine/t7`, bare `machine/t7`) are rejected fail-closed (`not_delivered`, `fallback_allowed: false`). Cross-machine routing uses independent `machine` / `device_id` fields.
-- **Controlled `core:<template>` spawn & managed reclaim**:
+  - `core:<terminal>` or remote `core:<machine>/<terminal>` (e.g. `core:t16`, `core:macbookair/t7`) — Herdr app / `herdr-core` target or parent (local or connected remote machine).
+  - Unknown schemes (e.g. `app:t16`, `ssh:box`) and cross-runtime format mismatches (e.g. `core:w1:p1`, `core:/t1`, `tui:machine/t7`, bare `machine/t7`) are rejected fail-closed (`not_delivered`, `fallback_allowed: false`).
+- **OSC 7501 status-driven observation & Core parent idle-gating**:
+  - Dispatching to `core:<t>` or `core:<machine>/<t>` records baseline `turn` and `status` before sending; the bounded background sweep reconciles active Core tasks via `terminal.get` (never from screen text) and stops once terminal.
+  - When `reported=true`: `turn > core_baseline_turn` with `status.state ∈ {idle, done}` completes the task (`status_source=osc7501`); `blocked` keeps the task running and surfaces `kind`/`msg`/`progress` in `core_status`; `error` or terminal `finished` fails the task with its reason. Explicit `herdr-mcp agent report --kind worker_done` always takes priority (`status_source=worker_done`).
+  - When `reported=false` (program never emitted OSC 7501), completion falls back to explicit `agent report` only (`status_source=report_only`).
+  - `agent status` includes the latest `core_status` snapshot (`state`, `kind`, `msg`, `progress`, `app`, `turn`, `status_ms`, `keep`).
+  - Passing `--parent core:<t>` delivers completion and budget notifications only when the parent's 7501 state is `idle`/`done` or `reported=false`; while the parent is busy, notifications stay `pending` and are retried by the sweep exactly once when idle.
+- **Controlled `core:<template>` spawn, OSC 7577 `keep`, & managed reclaim**:
   - `--spawn-kind core:<template>` (or MCP `spawn.kind: "core:<template>"`) is **templates-only**: it validates `<template>` via `templates.list`, enforces an absolute `--spawn-cwd` inside `HERDR_MCP_WRITE_ROOTS` (default: `$HOME`), enforces a live managed terminal cap (`HERDR_MCP_CORE_MAX_MANAGED_TERMINALS`, default 4), forbids arbitrary `argv`/`env`/`line`/`on`, hard-locks `wait=false`, sets `no_parent`/`outlive_parent` and `herdr_mcp_managed=true` + `herdr_mcp_task_id` labels, and delivers the first task atomically with `terminal.run` (if `first_message.sent=false`, records `not_delivered`/`unknown` and never re-sends; same `idempotency_key` never spawns a second terminal).
+  - Optional `--spawn-keep` / `spawn.keep: true` (OSC 7577 resume/keep) probes `herdr-core` `hello` / `rpc.discover` capability before spawning; unsupported servers fail closed with `runtime_capability_unsupported` instead of silently dropping `keep`. Supported spawns expose `keep` in both the dispatch result and `core_status.keep`.
   - `herdr-mcp agent reclaim <task-id>` (or `herdr_mcp.agent.task.reclaim`) reclaims ONLY terminal tasks whose `herdr-core` terminal was spawned by this runtime and still carries matching `herdr_mcp_managed=true` + `herdr_mcp_task_id` labels; unmanaged user terminals are unconditionally refused. Generic `terminal.kill` is not exposed.
 - **Unified receipt chain**: `dispatch`, `status`, `inbox`, `ack`, and `report` share one durable ledger and state machine across both runtimes:
   - Dispatching to `core:<t>` delivers via `herdr_mcp.core.terminals.send` (`force=false`, optional `expected_core_target`, durable idempotency, zero fallback to TUI).
-  - Passing `--parent core:<t>` routes both TUI and Core worker receipts (`heartbeat` / `worker_done`) into the unified inbox (`--parent core:<t>`) and wakes the Core parent without touching TUI.
-  - Workers running inside Herdr app claim and report their task with `herdr-mcp agent report --task-id <id> --dispatch-id <id> --kind worker_done` (or `--kind heartbeat`), including when task identity was injected via `--inject-task-identity`.
+  - Workers running inside Herdr app can still claim and report explicitly with `herdr-mcp agent report --task-id <id> --dispatch-id <id> --kind worker_done` (or `--kind heartbeat`), including when task identity was injected via `--inject-task-identity`.
 
 ### 4. Explicit `herdr-core` observation & messaging via `herdr_call`
 

@@ -327,6 +327,10 @@ fn candidate_workers(
     } else {
         PromptRegistry::with_store_only(state_store.clone())
     };
+    // #1113 F1 & #1111: Core OSC 7501 observation and Core parent idle-gated
+    // notification retries run independently of the TUI tracker in both
+    // `tui` and `herdr-core` backends (bounded, non-reentrant, no-op when idle).
+    prompt.start_core_sweeper();
     if plan.work_compactor
         && let Ok(store) = state_store.lock()
     {

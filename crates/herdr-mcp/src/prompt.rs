@@ -240,6 +240,94 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Bounded OSC 7501 / 7577 status snapshot observed from `herdr-core`'s
+/// `terminal.get` or `terminal.run` response (#1113 F1). Never derived from
+/// terminal screen text.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct CoreStatusSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    msg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    progress: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reported: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i64>,
+}
+
+impl CoreStatusSnapshot {
+    fn from_terminal_json(raw: &Value) -> Self {
+        let status = raw.get("status").and_then(Value::as_object);
+        let status_str = |key: &str| {
+            status
+                .and_then(|obj| obj.get(key))
+                .and_then(Value::as_str)
+                .map(|s| truncate_chars(s, 512))
+        };
+        Self {
+            terminal_state: raw
+                .get("state")
+                .and_then(Value::as_str)
+                .map(|s| truncate_chars(s, 64)),
+            state: status_str("state"),
+            kind: status_str("kind"),
+            msg: status_str("msg"),
+            progress: status
+                .and_then(|obj| obj.get("progress"))
+                .and_then(Value::as_u64),
+            app: status_str("app"),
+            turn: raw.get("turn").and_then(Value::as_u64),
+            status_ms: raw.get("status_ms").and_then(Value::as_u64),
+            reported: raw.get("reported").and_then(Value::as_bool),
+            keep: raw.get("keep").and_then(Value::as_bool),
+            reason: raw
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(|s| truncate_chars(s, 256)),
+            exit_code: raw.get("exit_code").and_then(Value::as_i64),
+        }
+    }
+
+    fn is_idle_or_done(&self) -> bool {
+        matches!(self.state.as_deref(), Some("idle" | "done"))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CoreTaskInit {
+    managed_terminal: Option<String>,
+    baseline_turn: Option<u64>,
+    status: Option<CoreStatusSnapshot>,
+    working_observed: bool,
+    require_working_before_done: bool,
+}
+
+enum CoreParentReadiness {
+    Ready,
+    Busy,
+    Unavailable(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct PromptTaskRecord {
     schema_version: u32,
@@ -362,6 +450,26 @@ struct PromptTaskRecord {
     /// tasks dispatched to pre-existing unmanaged Core terminals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     managed_core_terminal: Option<String>,
+    /// #1113 F1: baseline `turn` captured from `herdr-core` at dispatch time
+    /// so OSC 7501 completion only fires once `turn > core_baseline_turn`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    core_baseline_turn: Option<u64>,
+    /// #1113 F1: latest structured OSC 7501 / 7577 snapshot from `herdr-core`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    core_status: Option<CoreStatusSnapshot>,
+    /// #1113 F1: provenance of task completion/status observation
+    /// (`osc7501`, `report_only`, or `worker_done`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status_source: Option<String>,
+    /// #1113 F1: true once OSC 7501 `status.state == "working"` (or
+    /// `terminal.send`/`terminal.run` `started == true`) has been observed
+    /// after dispatch, preventing a stale prior-turn `error` from failing this task.
+    #[serde(default, skip_serializing_if = "is_false")]
+    core_working_observed: bool,
+    /// #1113 F1: set when a `done`-state dispatch observed `send_turn != pre_get_turn`,
+    /// requiring `core_working_observed` before OSC 7501 `idle|done` may complete.
+    #[serde(default, skip_serializing_if = "is_false")]
+    core_require_working_before_done: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     audit: Option<Value>,
     #[serde(skip)]
@@ -495,6 +603,15 @@ impl PromptTaskRecord {
             if let Some(terminal) = &self.managed_core_terminal {
                 object.insert("managed_core_terminal".to_owned(), json!(terminal));
             }
+            if let Some(baseline_turn) = self.core_baseline_turn {
+                object.insert("core_baseline_turn".to_owned(), json!(baseline_turn));
+            }
+            if let Some(core_status) = &self.core_status {
+                object.insert("core_status".to_owned(), json!(core_status));
+            }
+            if let Some(status_source) = &self.status_source {
+                object.insert("status_source".to_owned(), json!(status_source));
+            }
             if let Some(audit) = &self.audit {
                 object.insert("audit".to_owned(), json!(audit));
             }
@@ -579,6 +696,14 @@ struct PromptRegistryInner {
     /// dispatch test that already scripted create/start/prompt would see the S5
     /// early-exit probe consume a scripted reply. Production never sets it.
     spawn_early_exit_watch_disabled: AtomicBool,
+    /// Anti-reentrancy guard for the periodic `herdr-core` OSC 7501 / parent
+    /// notification sweep (#1113 F1, #1111).
+    core_sweep_in_flight: AtomicBool,
+    /// Ensures `start_core_sweeper` spawns at most one background thread.
+    core_sweeper_started: AtomicBool,
+    /// Process-start timestamp (ms) used to detect stale `in_flight` parent
+    /// notifications left behind by a prior crashed/restarted process.
+    process_started_at_ms: u64,
     #[cfg(test)]
     clock: Option<Arc<AtomicU64>>,
     #[cfg(test)]
@@ -654,11 +779,68 @@ impl PromptRegistry {
         selection
     }
 
+    fn get_core_terminal(&self, terminal: &str, expected_core_target: Option<&Value>) -> Value {
+        let selection = self.core_selection();
+        let mut params = serde_json::Map::new();
+        params.insert("terminal".to_owned(), json!(terminal));
+        if let Some(expected) = expected_core_target {
+            params.insert("expected_core_target".to_owned(), expected.clone());
+        }
+        crate::runtime_adapter::herdr_core_explicit_readonly_call(
+            &selection,
+            None,
+            crate::progressive_skills::CORE_TERMINALS_GET_METHOD,
+            &Value::Object(params),
+        )
+    }
+
+    /// #1111: a `core:<terminal>` parent may receive completion or budget
+    /// notifications only when its OSC 7501 `status.state` is `idle`/`done`,
+    /// or when the program never reported 7501 (`reported == false`). If busy
+    /// (`working`/`blocked`/`error`) or Core is temporarily unreachable, hold
+    /// the notification `pending` so the bounded sweep retries when idle.
+    fn check_core_parent_readiness(&self, core_terminal: &str) -> CoreParentReadiness {
+        let result = self.get_core_terminal(core_terminal, None);
+        if result.get("ok").and_then(Value::as_bool) != Some(true) {
+            let err = result
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| result.get("code").and_then(Value::as_str))
+                .unwrap_or("herdr-core parent status check failed")
+                .to_owned();
+            return CoreParentReadiness::Unavailable(err);
+        }
+        let Some(raw) = result.get("terminal") else {
+            return CoreParentReadiness::Unavailable(
+                "herdr-core terminal.get missing terminal object".to_owned(),
+            );
+        };
+        let snapshot = CoreStatusSnapshot::from_terminal_json(raw);
+        if snapshot.terminal_state.as_deref() == Some("finished") {
+            return CoreParentReadiness::Busy;
+        }
+        if snapshot.reported == Some(false) || snapshot.is_idle_or_done() {
+            CoreParentReadiness::Ready
+        } else {
+            CoreParentReadiness::Busy
+        }
+    }
+
     fn send_to_core_terminal(
         &self,
         terminal: &str,
         text: &str,
         expected_core_target: Option<&Value>,
+    ) -> Value {
+        self.send_to_core_terminal_with_if(terminal, text, expected_core_target, None)
+    }
+
+    fn send_to_core_terminal_with_if(
+        &self,
+        terminal: &str,
+        text: &str,
+        expected_core_target: Option<&Value>,
+        if_state: Option<&str>,
     ) -> Value {
         let selection = self.core_selection();
         let mut params = serde_json::Map::new();
@@ -666,6 +848,9 @@ impl PromptRegistry {
         params.insert("text".to_owned(), json!(text));
         params.insert("force".to_owned(), json!(false));
         params.insert("wait".to_owned(), json!(false));
+        if let Some(if_state) = if_state {
+            params.insert("if".to_owned(), json!(if_state));
+        }
         if let Some(expected) = expected_core_target {
             params.insert("expected_core_target".to_owned(), expected.clone());
         }
@@ -720,6 +905,9 @@ impl PromptRegistry {
                 role_dispatches: Mutex::new(()),
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
+                core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -744,6 +932,9 @@ impl PromptRegistry {
                 role_dispatches: Mutex::new(()),
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
+                core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -775,6 +966,9 @@ impl PromptRegistry {
                 role_dispatches: Mutex::new(()),
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
+                core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -964,17 +1158,18 @@ impl PromptRegistry {
             .unwrap_or(0)
     }
 
+    #[cfg(test)]
     fn register_task(
         &self,
         input: RegisterTaskInput<'_>,
     ) -> Result<Option<PromptTaskRecord>, String> {
-        self.register_task_with_managed_core(input, None)
+        self.register_task_with_core_init(input, CoreTaskInit::default())
     }
 
-    fn register_task_with_managed_core(
+    fn register_task_with_core_init(
         &self,
         input: RegisterTaskInput<'_>,
-        managed_core_terminal: Option<String>,
+        core_init: CoreTaskInit,
     ) -> Result<Option<PromptTaskRecord>, String> {
         let RegisterTaskInput {
             task_id,
@@ -1113,7 +1308,20 @@ impl PromptRegistry {
             steering_state: None,
             superseded_by: None,
             foreground_blocker,
-            managed_core_terminal,
+            managed_core_terminal: core_init.managed_terminal,
+            core_baseline_turn: core_init.baseline_turn,
+            status_source: if is_core_target {
+                match core_init.status.as_ref().and_then(|s| s.reported) {
+                    Some(true) => Some("osc7501".to_owned()),
+                    Some(false) => Some("report_only".to_owned()),
+                    None => None,
+                }
+            } else {
+                None
+            },
+            core_status: core_init.status,
+            core_working_observed: core_init.working_observed,
+            core_require_working_before_done: core_init.require_working_before_done,
             audit,
         };
         if record.lifecycle == PromptTaskLifecycle::DeliveryUncertain {
@@ -1126,6 +1334,9 @@ impl PromptRegistry {
         record.request_id = request_id.map(str::to_owned);
         self.persist_task_with_supersede(&record, Some(fingerprint))?;
         drop(guard);
+        if is_core_target {
+            return Ok(Some(record));
+        }
         let reconciled = self.reconcile_task(task_id)?;
         Ok(reconciled.or(Some(record)))
     }
@@ -1263,6 +1474,7 @@ impl PromptRegistry {
             if newly_completed {
                 task.lifecycle = PromptTaskLifecycle::Completed;
                 task.terminal_status = Some("worker_done".to_owned());
+                task.status_source = Some("worker_done".to_owned());
                 task.terminal_at_ms = Some(now);
                 task.terminal_cursor = None;
                 task.awaiting_children = None;
@@ -2371,6 +2583,44 @@ impl PromptRegistry {
             });
     }
 
+    /// #1113 F1 & #1111: independent background sweeper for `herdr-core` tasks
+    /// and Core parent notifications. Runs in both `tui` and `herdr-core`
+    /// backends without touching the TUI socket, and performs no Core RPCs when
+    /// no active Core tasks or pending/stale-in-flight notifications exist.
+    pub(crate) fn start_core_sweeper(&self) {
+        if self.inner.store.is_none() {
+            return;
+        }
+        if self
+            .inner
+            .core_sweeper_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        let _ = thread::Builder::new()
+            .name("herdr-mcp-core-task-sweeper".to_owned())
+            .spawn(move || {
+                // Reconcile any stale `in_flight` notifications from a prior process once at boot.
+                if let Some(inner) = weak.upgrade() {
+                    let registry = PromptRegistry { inner };
+                    registry.reconcile_stale_in_flight_notifications();
+                } else {
+                    return;
+                }
+                loop {
+                    thread::sleep(Duration::from_secs(2));
+                    let Some(inner) = weak.upgrade() else {
+                        return;
+                    };
+                    let registry = PromptRegistry { inner };
+                    registry.sweep_core_tasks();
+                }
+            });
+    }
+
     /// #332 B-1 review P1: repair leftover supersession gaps. A pre-atomic
     /// runtime (or a DB fault) could commit a new steering row without the
     /// `superseded` marks on the older unacknowledged records it replaced.
@@ -2472,6 +2722,95 @@ impl PromptRegistry {
         for task in tasks {
             if task.lifecycle == PromptTaskLifecycle::AwaitingActivity {
                 let _ = self.reconcile_task(&task.task_id);
+            }
+        }
+    }
+
+    /// #1113 F1 & #1111: bounded, non-reentrant sweep for `herdr-core` tasks:
+    /// 1. Poll OSC 7501 status for active (non-terminal) `core:` tasks; stops
+    ///    observing each task as soon as it becomes terminal.
+    /// 2. Retry pending terminal notifications for `core:` parents once the
+    ///    parent's 7501 status becomes `idle`/`done` (or `reported == false`).
+    fn sweep_core_tasks(&self) {
+        if self
+            .inner
+            .core_sweep_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        struct CoreSweepGuard<'a>(&'a AtomicBool);
+        impl Drop for CoreSweepGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = CoreSweepGuard(&self.inner.core_sweep_in_flight);
+
+        self.reconcile_stale_in_flight_notifications();
+
+        if let Ok(active_tasks) = self.list_active_tasks() {
+            for task in active_tasks {
+                if !task.is_terminal() && task.target.starts_with("core:") {
+                    let _ = self.reconcile_task(&task.task_id);
+                }
+            }
+        }
+        if let Ok(terminal_tasks) = self.list_terminal_tasks() {
+            for task in terminal_tasks {
+                if task.notification_state == "pending"
+                    && task
+                        .parent_target
+                        .as_deref()
+                        .is_some_and(|parent| parent.starts_with("core:"))
+                {
+                    self.maybe_notify_parent(&task);
+                }
+            }
+        }
+    }
+
+    /// Finalize terminal parent notifications left `in_flight` by a prior
+    /// process crash/restart as `uncertain`, matching budget interrupt recovery
+    /// semantics (never silently stuck in `in_flight`, never blindly re-sent).
+    fn reconcile_stale_in_flight_notifications(&self) {
+        let Ok(terminal_tasks) = self.list_terminal_tasks() else {
+            return;
+        };
+        let started_at = self.inner.process_started_at_ms;
+        if started_at == 0 {
+            return;
+        }
+        let stale_ids: Vec<String> = terminal_tasks
+            .into_iter()
+            .filter(|task| {
+                task.notification_state == "in_flight"
+                    && task.notification_at_ms.unwrap_or(0) < started_at
+            })
+            .map(|task| task.task_id)
+            .collect();
+        if stale_ids.is_empty() {
+            return;
+        }
+        let Ok(_guard) = self.inner.task_mutations.lock() else {
+            return;
+        };
+        let now = self.now_ms();
+        for task_id in stale_ids {
+            let Ok(Some(mut task)) = self.load_task(&task_id) else {
+                continue;
+            };
+            if task.notification_state == "in_flight"
+                && task.notification_at_ms.unwrap_or(0) < started_at
+            {
+                task.notification_state = "uncertain".to_owned();
+                task.notification_error = Some(
+                    "process restarted while parent notification was in_flight; delivery outcome unknown"
+                        .to_owned(),
+                );
+                task.updated_at_ms = now;
+                let _ = self.save_task(&task, None);
             }
         }
     }
@@ -2598,26 +2937,39 @@ impl PromptRegistry {
                 task.task_id, task.target
             );
             if let Some(core_terminal) = parent_target.strip_prefix("core:") {
-                // #1108: route budget notifications for a `core:<terminal>` parent
-                // through `herdr_mcp.core.terminals.send` (zero fallback to TUI).
-                let send_result = self.send_to_core_terminal(core_terminal, &text, None);
-                if send_result.get("ok").and_then(Value::as_bool) == Some(true) {
-                    notification_state = "delivered".to_owned();
-                } else {
-                    let definitely_not_delivered =
-                        send_result.get("delivery_state").and_then(Value::as_str)
-                            == Some("not_delivered");
-                    notification_state = if definitely_not_delivered {
-                        "pending".to_owned()
-                    } else {
-                        "uncertain".to_owned()
-                    };
-                    let error_message = send_result
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .or_else(|| send_result.get("code").and_then(Value::as_str))
-                        .unwrap_or("herdr-core budget notification failed");
-                    notification_error = Some(truncate_chars(error_message, 512));
+                // #1111: hold Core parent budget notifications pending while the
+                // parent reports a non-idle OSC 7501 state; sweep retries when idle.
+                match self.check_core_parent_readiness(core_terminal) {
+                    CoreParentReadiness::Ready => {
+                        // #1108: route budget notifications for a `core:<terminal>` parent
+                        // through `herdr_mcp.core.terminals.send` (zero fallback to TUI).
+                        let send_result = self.send_to_core_terminal(core_terminal, &text, None);
+                        if send_result.get("ok").and_then(Value::as_bool) == Some(true) {
+                            notification_state = "delivered".to_owned();
+                        } else {
+                            let definitely_not_delivered =
+                                send_result.get("delivery_state").and_then(Value::as_str)
+                                    == Some("not_delivered");
+                            notification_state = if definitely_not_delivered {
+                                "pending".to_owned()
+                            } else {
+                                "uncertain".to_owned()
+                            };
+                            let error_message = send_result
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .or_else(|| send_result.get("code").and_then(Value::as_str))
+                                .unwrap_or("herdr-core budget notification failed");
+                            notification_error = Some(truncate_chars(error_message, 512));
+                        }
+                    }
+                    CoreParentReadiness::Busy => {
+                        return;
+                    }
+                    CoreParentReadiness::Unavailable(err) => {
+                        notification_state = "pending".to_owned();
+                        notification_error = Some(truncate_chars(&err, 512));
+                    }
                 }
             } else if let Some(client) = tui_client {
                 match client.call_with_timeout(
@@ -2747,7 +3099,15 @@ impl PromptRegistry {
             return;
         }
         let core_parent_terminal = parent_target.strip_prefix("core:");
-        let tui_client = if core_parent_terminal.is_some() {
+        let tui_client = if let Some(core_terminal) = core_parent_terminal {
+            // #1111: deliver Core parent completion notifications only when the
+            // parent's OSC 7501 state is `idle`/`done` or `reported == false`.
+            if !matches!(
+                self.check_core_parent_readiness(core_terminal),
+                CoreParentReadiness::Ready
+            ) {
+                return;
+            }
             None
         } else {
             let Some(client) = self.inner.client.as_ref() else {
@@ -2927,6 +3287,7 @@ impl PromptRegistry {
         if let Some(done_at) = task.worker_done_at_ms {
             task.lifecycle = PromptTaskLifecycle::Completed;
             task.terminal_status = Some("worker_done".to_owned());
+            task.status_source = Some("worker_done".to_owned());
             task.terminal_at_ms = Some(done_at);
             task.terminal_cursor = None;
             task.awaiting_children = None;
@@ -2936,10 +3297,20 @@ impl PromptRegistry {
             self.maybe_notify_parent_locked(&task);
             return self.load_task(task_id);
         }
-        // #1108: Core tasks are driven by explicit `herdr-mcp agent report`
-        // (heartbeat / worker_done) rather than TUI EventCache cursors; never
-        // reconcile them against TUI boot epochs or activity-start timeouts.
-        if task.target.starts_with("core:") {
+        // #1113 F1: Core tasks (`core:<t>` and `core:<machine>/<t>`) reconcile
+        // against structured OSC 7501 `terminal.get` status/turn (never TUI
+        // EventCache cursors and never screen text inference).
+        if let Some(core_terminal) = task.target.strip_prefix("core:").map(str::to_owned) {
+            let changed = self.reconcile_core_task_locked(&mut task, &core_terminal);
+            if changed {
+                self.save_task(&task, None)?;
+                if task.is_terminal() {
+                    self.maybe_notify_parent_locked(&task);
+                    if let Some(reloaded) = self.load_task(task_id)? {
+                        task = reloaded;
+                    }
+                }
+            }
             return Ok(Some(task));
         }
         let mut changed = false;
@@ -2999,6 +3370,167 @@ impl PromptRegistry {
             }
         }
         Ok(Some(task))
+    }
+
+    /// #1113 F1: reconcile one active `core:<t>` or `core:<machine>/<t>` task
+    /// against `herdr-core`'s structured OSC 7501 `terminal.get` status/turn.
+    ///
+    /// Rules:
+    /// - Never inspects terminal screen text.
+    /// - Transient Core RPC errors leave the task unchanged for the next sweep.
+    /// - Terminal `state == "finished"` → `Failed` with reason (`core_terminal_finished`).
+    /// - `reported == false` (while terminal is live) → `status_source = "report_only"`,
+    ///   never infers completion/failure from status or turn.
+    /// - `reported == true` → `status_source = "osc7501"`:
+    ///   - `status.state == "error"` → `Failed` (`osc7501_error`, reason from `msg`).
+    ///   - `status.state == "blocked"` → keeps non-terminal (`Running`), exposes
+    ///     `kind`/`msg` in `core_status`.
+    ///   - `status.state ∈ {"idle", "done"}` AND `turn > core_baseline_turn` →
+    ///     `Completed` (`osc7501_done`).
+    fn reconcile_core_task_locked(&self, task: &mut PromptTaskRecord, core_terminal: &str) -> bool {
+        let get_result = self.get_core_terminal(core_terminal, None);
+        if get_result.get("ok").and_then(Value::as_bool) != Some(true) {
+            return false;
+        }
+        let Some(raw) = get_result.get("terminal") else {
+            return false;
+        };
+        let snapshot = CoreStatusSnapshot::from_terminal_json(raw);
+        let now = self.now_ms();
+        let mut changed = task.core_status.as_ref() != Some(&snapshot);
+        task.core_status = Some(snapshot.clone());
+
+        if snapshot.terminal_state.as_deref() == Some("finished") {
+            let reason = match (snapshot.reason.as_deref(), snapshot.exit_code) {
+                (Some(r), Some(code)) => format!("core terminal finished ({r}, exit_code={code})"),
+                (Some(r), None) => format!("core terminal finished ({r})"),
+                (None, Some(code)) => format!("core terminal finished (exit_code={code})"),
+                (None, None) => "core terminal finished".to_owned(),
+            };
+            task.lifecycle = PromptTaskLifecycle::Failed;
+            task.terminal_status = Some("core_terminal_finished".to_owned());
+            if snapshot.reported == Some(true) {
+                task.status_source = Some("osc7501".to_owned());
+            } else if task.status_source.is_none() {
+                task.status_source = Some("report_only".to_owned());
+            }
+            task.terminal_at_ms = Some(now);
+            task.terminal_cursor = None;
+            task.awaiting_children = None;
+            task.notification_state = "pending".to_owned();
+            task.notification_error = Some(truncate_chars(&reason, 512));
+            task.updated_at_ms = now;
+            update_steering(task);
+            return true;
+        }
+
+        if snapshot.reported != Some(true) {
+            if task.status_source.as_deref() != Some("report_only") {
+                task.status_source = Some("report_only".to_owned());
+                changed = true;
+            }
+            if changed {
+                task.updated_at_ms = now;
+            }
+            return changed;
+        }
+
+        if task.status_source.as_deref() != Some("osc7501") {
+            task.status_source = Some("osc7501".to_owned());
+            changed = true;
+        }
+
+        match snapshot.state.as_deref() {
+            Some("error") => {
+                // Only fail on OSC 7501 `error` once we have post-dispatch
+                // evidence (turn advanced past baseline or `working` observed),
+                // preventing a stale prior-turn `error` from failing this task.
+                let post_dispatch_error = task.core_working_observed
+                    || task
+                        .core_baseline_turn
+                        .is_some_and(|baseline| snapshot.turn.unwrap_or(0) > baseline);
+                if post_dispatch_error {
+                    let reason = snapshot
+                        .msg
+                        .as_deref()
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or("core terminal reported OSC 7501 error");
+                    task.lifecycle = PromptTaskLifecycle::Failed;
+                    task.terminal_status = Some("osc7501_error".to_owned());
+                    task.terminal_at_ms = Some(now);
+                    task.terminal_cursor = None;
+                    task.awaiting_children = None;
+                    task.notification_state = "pending".to_owned();
+                    task.notification_error = Some(truncate_chars(reason, 512));
+                    task.updated_at_ms = now;
+                    update_steering(task);
+                    true
+                } else {
+                    if changed {
+                        task.updated_at_ms = now;
+                    }
+                    changed
+                }
+            }
+            Some("blocked") => {
+                if task.lifecycle == PromptTaskLifecycle::AwaitingActivity {
+                    task.lifecycle = PromptTaskLifecycle::Running;
+                    task.activity_observed = true;
+                    update_steering(task);
+                    changed = true;
+                }
+                if changed {
+                    task.updated_at_ms = now;
+                }
+                changed
+            }
+            Some("working") => {
+                if !task.core_working_observed {
+                    task.core_working_observed = true;
+                    changed = true;
+                }
+                if task.lifecycle == PromptTaskLifecycle::AwaitingActivity {
+                    task.lifecycle = PromptTaskLifecycle::Running;
+                    task.activity_observed = true;
+                    update_steering(task);
+                    changed = true;
+                }
+                if changed {
+                    task.updated_at_ms = now;
+                }
+                changed
+            }
+            Some("idle" | "done") => {
+                let working_gate_ok =
+                    !task.core_require_working_before_done || task.core_working_observed;
+                if working_gate_ok
+                    && let Some(baseline_turn) = task.core_baseline_turn
+                    && snapshot.turn.unwrap_or(0) > baseline_turn
+                {
+                    task.lifecycle = PromptTaskLifecycle::Completed;
+                    task.terminal_status = Some("osc7501_done".to_owned());
+                    task.status_source = Some("osc7501".to_owned());
+                    task.terminal_at_ms = Some(now);
+                    task.terminal_cursor = None;
+                    task.awaiting_children = None;
+                    task.notification_state = "pending".to_owned();
+                    task.updated_at_ms = now;
+                    update_steering(task);
+                    true
+                } else {
+                    if changed {
+                        task.updated_at_ms = now;
+                    }
+                    changed
+                }
+            }
+            _ => {
+                if changed {
+                    task.updated_at_ms = now;
+                }
+                changed
+            }
+        }
     }
 
     /// Applies one ordered cache window to a task record that is neither
@@ -3304,6 +3836,12 @@ const KNOWN_TASK_KEYS: &[&str] = &[
     "steering_state",
     "superseded_by",
     "foreground_blocker",
+    "managed_core_terminal",
+    "core_baseline_turn",
+    "core_status",
+    "status_source",
+    "core_working_observed",
+    "core_require_working_before_done",
     "audit",
 ];
 
@@ -4801,7 +5339,14 @@ impl RuntimeTarget {
             }
             if rest.contains(':') {
                 return Err(runtime_target_invalid(
-                    "core: target must be a herdr-core terminal address (e.g. core:t16), not a TUI pane ID",
+                    "core: target must be a herdr-core terminal address (e.g. core:t16 or core:macbookair/t4), not a TUI pane ID",
+                ));
+            }
+            if let Some((machine, term)) = rest.split_once('/')
+                && (machine.is_empty() || term.is_empty() || term.contains('/'))
+            {
+                return Err(runtime_target_invalid(
+                    "core:<machine>/<terminal> target must have non-empty machine and terminal segments separated by a single '/'",
                 ));
             }
             return Ok(Self::Core {
@@ -5817,6 +6362,7 @@ pub fn run_with_parent_session(
                 cwd: spawn_cwd.to_owned(),
                 task_id: task_id.to_owned(),
                 name: core_spawn_req.name.clone(),
+                keep: core_spawn_req.keep,
                 expected_core_target: args.get("expected_core_target").cloned(),
             },
         );
@@ -5852,6 +6398,12 @@ pub fn run_with_parent_session(
             .to_owned();
         let canonical_core_target = format!("core:{address}");
         let start_cursor = registry.current_task_cursor();
+        let keep_value = core_spawn.get("keep").cloned().unwrap_or(Value::Null);
+        let initial_snapshot = core_spawn
+            .get("terminal_snapshot")
+            .filter(|v| v.is_object())
+            .map(CoreStatusSnapshot::from_terminal_json);
+        let baseline_turn = Some(initial_snapshot.as_ref().and_then(|s| s.turn).unwrap_or(0));
         let (submitted, mut result) = if ok {
             (
                 Some(true),
@@ -5861,6 +6413,7 @@ pub fn run_with_parent_session(
                     "terminal": address,
                     "runtime": "herdr-core",
                     "terminal_ownership": "herdr_mcp_managed",
+                    "keep": keep_value,
                     "submitted": true,
                     "delivery_state": "delivered",
                     "fallback_allowed": false,
@@ -5895,6 +6448,7 @@ pub fn run_with_parent_session(
                     "terminal": address,
                     "runtime": "herdr-core",
                     "terminal_ownership": "herdr_mcp_managed",
+                    "keep": keep_value,
                     "submitted": Value::Null,
                     "delivery_state": delivery_state,
                     "delivery_uncertain": true,
@@ -5906,7 +6460,7 @@ pub fn run_with_parent_session(
                 }),
             )
         };
-        match registry.register_task_with_managed_core(
+        match registry.register_task_with_core_init(
             RegisterTaskInput {
                 task_id,
                 target: &canonical_core_target,
@@ -5926,7 +6480,16 @@ pub fn run_with_parent_session(
                 foreground_blocker: None,
                 audit: None,
             },
-            Some(address),
+            CoreTaskInit {
+                managed_terminal: Some(address),
+                baseline_turn,
+                status: initial_snapshot,
+                working_observed: core_spawn
+                    .pointer("/first_message/started")
+                    .and_then(Value::as_bool)
+                    == Some(true),
+                require_working_before_done: false,
+            },
         ) {
             Ok(Some(task)) => {
                 if let Some(object) = result.as_object_mut() {
@@ -6272,60 +6835,172 @@ pub fn run_with_parent_session(
             "\n[herdr-task task_id={task_id} dispatch_id={dispatch_id}]\nReport completion exactly once: herdr-mcp agent report --task-id {task_id} --dispatch-id {dispatch_id} --kind worker_done. For long tasks, report --kind heartbeat periodically."
         ));
     }
+    let mut core_dispatch_init: Option<CoreTaskInit> = None;
     let mut result = if let Some(core_terminal) = core_target_terminal.as_deref() {
-        // #1108: route `core:<terminal>` targets strictly through the explicit
-        // `herdr_mcp.core.terminals.send` surface (force=false, wait=false,
-        // expected_core_target & HERDR_MCP_READONLY enforced; zero TUI fallback).
-        let core_send = registry.send_to_core_terminal(
-            core_terminal,
-            &dispatch_text,
-            args.get("expected_core_target"),
-        );
-        let ok = core_send.get("ok").and_then(Value::as_bool) == Some(true);
-        if ok {
-            json!({
-                "ok": true,
-                "target": target,
-                "terminal": core_terminal,
-                "runtime": "herdr-core",
-                "submitted": true,
-                "delivery_state": "delivered",
-                "fallback_allowed": false,
-                "dispatch_id": task_id,
-                "core_send": core_send,
-            })
+        // #1113 F1: inspect target OSC 7501 state before sending.
+        // For `reported=true` targets, require idle/done and send atomically
+        // with `if="idle"` so a previous turn finishing cannot be misread as
+        // `osc7501_done` for this dispatch. `reported=false` targets keep
+        // unconditional send (`status_source=report_only`).
+        let baseline_get =
+            registry.get_core_terminal(core_terminal, args.get("expected_core_target"));
+        let pre_snapshot = if baseline_get.get("ok").and_then(Value::as_bool) == Some(true) {
+            baseline_get
+                .get("terminal")
+                .map(CoreStatusSnapshot::from_terminal_json)
         } else {
-            let delivery_state = core_send
-                .get("delivery_state")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let submitted = if delivery_state == "not_delivered" {
-                Value::Bool(false)
-            } else {
-                Value::Null
-            };
-            let code = core_send
-                .get("code")
-                .and_then(Value::as_str)
-                .unwrap_or("herdr_core_send_failed");
-            let message = core_send
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("herdr-core terminal dispatch failed");
-            json!({
-                "ok": false,
-                "code": code,
-                "message": message,
-                "target": target,
-                "terminal": core_terminal,
-                "runtime": "herdr-core",
-                "submitted": submitted,
-                "delivery_state": delivery_state,
-                "fallback_allowed": false,
-                "retryable": false,
-                "dispatch_id": task_id,
-                "core_send": core_send,
-            })
+            None
+        };
+        match pre_snapshot {
+            None => {
+                // Pre-send baseline `terminal.get` failed: never send blindly
+                // without a known baseline turn or `reported` state (not_delivered).
+                let code = baseline_get
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("herdr_core_terminal_get_failed");
+                let message = baseline_get
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("herdr-core terminal.get baseline check failed before dispatch");
+                json!({
+                    "ok": false,
+                    "code": code,
+                    "message": message,
+                    "target": target,
+                    "terminal": core_terminal,
+                    "runtime": "herdr-core",
+                    "submitted": false,
+                    "delivery_state": "not_delivered",
+                    "fallback_allowed": false,
+                    "retryable": false,
+                    "dispatch_id": task_id,
+                    "core_get": baseline_get,
+                })
+            }
+            Some(pre_snapshot) => {
+                let target_reports_7501 = pre_snapshot.reported == Some(true);
+                if target_reports_7501
+                    && pre_snapshot.terminal_state.as_deref() != Some("finished")
+                    && !pre_snapshot.is_idle_or_done()
+                {
+                    let busy_state = pre_snapshot.state.as_deref().unwrap_or("unknown");
+                    json!({
+                        "ok": false,
+                        "code": "target_busy",
+                        "message": format!(
+                            "core target '{core_terminal}' is not idle (status.state={busy_state}); wait for it to finish before dispatching"
+                        ),
+                        "target": target,
+                        "terminal": core_terminal,
+                        "runtime": "herdr-core",
+                        "submitted": false,
+                        "delivery_state": "not_delivered",
+                        "fallback_allowed": false,
+                        "retryable": true,
+                        "dispatch_id": task_id,
+                        "core_status": pre_snapshot,
+                    })
+                } else {
+                    // #1108 / #1113 F1: route `core:<terminal>` targets strictly through
+                    // `herdr_mcp.core.terminals.send` (force=false, wait=false,
+                    // expected_core_target & HERDR_MCP_READONLY enforced; zero TUI fallback).
+                    // `hc`'s `if` parameter is `IdleOrWorking` (exact match on `idle` or `working`):
+                    // - `state == "idle"` -> pass `if="idle"` atomically.
+                    // - `state == "done"` -> omit `if` (`hc` has no `if="done"`), send directly,
+                    //   anchor baseline to `send_turn`, and if `send_turn != pre_get_turn`,
+                    //   require `core_working_observed` before OSC 7501 completion.
+                    let is_done_state =
+                        target_reports_7501 && pre_snapshot.state.as_deref() == Some("done");
+                    let if_state =
+                        if target_reports_7501 && pre_snapshot.state.as_deref() == Some("idle") {
+                            Some("idle")
+                        } else {
+                            None
+                        };
+                    let core_send = registry.send_to_core_terminal_with_if(
+                        core_terminal,
+                        &dispatch_text,
+                        args.get("expected_core_target"),
+                        if_state,
+                    );
+                    let ok = core_send.get("ok").and_then(Value::as_bool) == Some(true);
+                    if ok {
+                        // Anchor `baseline_turn` to the exact turn returned by `terminal.send`,
+                        // falling back to the pre-send snapshot turn.
+                        let send_turn = core_send.get("turn").and_then(Value::as_u64);
+                        let require_working_before_done =
+                            is_done_state && send_turn.is_some() && send_turn != pre_snapshot.turn;
+                        let baseline_turn = Some(send_turn.or(pre_snapshot.turn).unwrap_or(0));
+                        let mut init_snapshot = pre_snapshot;
+                        if let Some(turn) = send_turn {
+                            init_snapshot.turn = Some(turn);
+                        }
+                        core_dispatch_init = Some(CoreTaskInit {
+                            managed_terminal: None,
+                            baseline_turn,
+                            status: Some(init_snapshot),
+                            working_observed: core_send.get("started").and_then(Value::as_bool)
+                                == Some(true),
+                            require_working_before_done,
+                        });
+                        json!({
+                            "ok": true,
+                            "target": target,
+                            "terminal": core_terminal,
+                            "runtime": "herdr-core",
+                            "submitted": true,
+                            "delivery_state": "delivered",
+                            "fallback_allowed": false,
+                            "dispatch_id": task_id,
+                            "core_send": core_send,
+                        })
+                    } else {
+                        let delivery_state = core_send
+                            .get("delivery_state")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let submitted = if delivery_state == "not_delivered" {
+                            Value::Bool(false)
+                        } else {
+                            Value::Null
+                        };
+                        let raw_code = core_send
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .unwrap_or("herdr_core_send_failed");
+                        let raw_kind = core_send.get("kind").and_then(Value::as_str);
+                        let is_busy_refusal = target_reports_7501
+                            && delivery_state == "not_delivered"
+                            && (raw_kind == Some("status_mismatch")
+                                || raw_code == "status_mismatch"
+                                || raw_code.contains("status_mismatch"));
+                        let (code, retryable) = if is_busy_refusal {
+                            ("target_busy", true)
+                        } else {
+                            (raw_code, false)
+                        };
+                        let message = core_send
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("herdr-core terminal dispatch failed");
+                        json!({
+                            "ok": false,
+                            "code": code,
+                            "message": message,
+                            "target": target,
+                            "terminal": core_terminal,
+                            "runtime": "herdr-core",
+                            "submitted": submitted,
+                            "delivery_state": delivery_state,
+                            "fallback_allowed": false,
+                            "retryable": retryable,
+                            "dispatch_id": task_id,
+                            "core_send": core_send,
+                        })
+                    }
+                }
+            }
         }
     } else {
         // Native Herdr 0.9.x wait is lifecycle/status based and cannot identify the
@@ -6467,25 +7142,28 @@ pub fn run_with_parent_session(
             None
         }
     };
-    match registry.register_task(RegisterTaskInput {
-        task_id,
-        target,
-        requested_target,
-        fingerprint: &fingerprint,
-        idempotency_key,
-        before: before.as_ref(),
-        after: after.as_ref(),
-        submitted,
-        start_cursor,
-        parent_target,
-        parent_session_ref,
-        stall_after_ms,
-        max_runtime_ms,
-        on_budget,
-        request_id,
-        foreground_blocker,
-        audit: dispatch_audit.clone(),
-    }) {
+    match registry.register_task_with_core_init(
+        RegisterTaskInput {
+            task_id,
+            target,
+            requested_target,
+            fingerprint: &fingerprint,
+            idempotency_key,
+            before: before.as_ref(),
+            after: after.as_ref(),
+            submitted,
+            start_cursor,
+            parent_target,
+            parent_session_ref,
+            stall_after_ms,
+            max_runtime_ms,
+            on_budget,
+            request_id,
+            foreground_blocker,
+            audit: dispatch_audit.clone(),
+        },
+        core_dispatch_init.unwrap_or_default(),
+    ) {
         Ok(Some(task)) => {
             if let Some(object) = result.as_object_mut() {
                 object.insert("task_tracking".to_owned(), json!(true));
@@ -6615,6 +7293,8 @@ struct SpawnRequest {
     /// means either no model was requested or the live schema cannot carry
     /// one — the latter refuses during parse, before any pane is created.
     model_deliverable: Option<ModelDelivery>,
+    /// #1113 F1 (OSC 7577): optional `keep` flag for `core:<template>` spawns.
+    keep: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -6663,6 +7343,9 @@ impl SpawnRequest {
         // requested, so stored keys from older runtimes still replay.
         if let Some(model) = &self.model {
             spec.push_str(&format!("\nmodel={model}"));
+        }
+        if let Some(keep) = self.keep {
+            spec.push_str(&format!("\nkeep={keep}"));
         }
         request_fingerprint(&spec, text)
     }
@@ -7025,6 +7708,7 @@ fn parse_spawn(args: &Value) -> Result<Option<SpawnRequest>, Value> {
                 | "direction"
                 | "startup_timeout_ms"
                 | "model"
+                | "keep"
         ) {
             return Err(spawn_invalid(&format!(
                 "spawn.{key} is not a supported spawn field"
@@ -7125,6 +7809,16 @@ fn parse_spawn(args: &Value) -> Result<Option<SpawnRequest>, Value> {
             "spawn.model is not supported for core:<template>; templates own their command and model",
         ));
     }
+    let keep = match object.get("keep") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => return Err(spawn_invalid("spawn.keep must be a boolean")),
+    };
+    if !is_core_spawn && keep.is_some() {
+        return Err(spawn_invalid(
+            "spawn.keep (OSC 7577) is only supported for core:<template> spawns",
+        ));
+    }
     Ok(Some(SpawnRequest {
         kind,
         name,
@@ -7137,6 +7831,7 @@ fn parse_spawn(args: &Value) -> Result<Option<SpawnRequest>, Value> {
         startup_timeout_ms,
         model,
         model_deliverable: None,
+        keep,
     }))
 }
 
@@ -11971,6 +12666,9 @@ mod tests {
                 role_dispatches: Mutex::new(()),
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
+                core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -12672,6 +13370,9 @@ mod tests {
                 role_dispatches: Mutex::new(()),
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
+                core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -12848,6 +13549,11 @@ mod tests {
             superseded_by: None,
             foreground_blocker: None,
             managed_core_terminal: None,
+            core_baseline_turn: None,
+            core_status: None,
+            status_source: None,
+            core_working_observed: false,
+            core_require_working_before_done: false,
             audit: None,
         }
     }
@@ -14394,6 +15100,9 @@ mod tests {
                 role_dispatches: Mutex::new(()),
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
+                core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -14544,6 +15253,11 @@ mod tests {
             superseded_by: None,
             foreground_blocker: None,
             managed_core_terminal: None,
+            core_baseline_turn: None,
+            core_status: None,
+            status_source: None,
+            core_working_observed: false,
+            core_require_working_before_done: false,
             audit: None,
         }
     }
@@ -15550,6 +16264,9 @@ mod tests {
                 role_dispatches: Mutex::new(()),
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
+                core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -15738,6 +16455,9 @@ mod tests {
                 role_dispatches: Mutex::new(()),
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
+                core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -16911,6 +17631,9 @@ mod tests {
                 role_dispatches: Mutex::new(()),
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
+                core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -18034,6 +18757,28 @@ mod tests {
                             writeln!(stream, "{reply}").unwrap();
                             stream.flush().unwrap();
                         }
+                        "terminal.get" => {
+                            let params = req.get("params").cloned().unwrap_or(json!({}));
+                            let terminal = params["terminal"].as_str().unwrap_or("").to_owned();
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "address": terminal,
+                                    "state": "live",
+                                    "reported": true,
+                                    "status": {
+                                        "state": "idle",
+                                        "app": "pi"
+                                    },
+                                    "turn": 0,
+                                    "status_ms": 1_700_000_000_000u64,
+                                    "keep": false
+                                }
+                            });
+                            writeln!(stream, "{reply}").unwrap();
+                            stream.flush().unwrap();
+                        }
                         "terminal.send" => {
                             let params = req.get("params").cloned().unwrap_or(json!({}));
                             let terminal = params["terminal"].as_str().unwrap_or("").to_owned();
@@ -18090,8 +18835,8 @@ mod tests {
         let _env_guard = crate::test_env::lock();
         let core_sock = portable_tmp_socket("core-full");
         let _core_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
-        // 2 connections: 1 for dispatch terminal.send + 1 for core parent notification on worker_done
-        let (core_sends, core_server) = spawn_mock_herdr_core_for_prompt(&core_sock, 2, false);
+        // 6 connections: dispatch (get + send + attach_task_observation get) + replay (attach_task_observation get) + core parent notify (get + send)
+        let (core_sends, core_server) = spawn_mock_herdr_core_for_prompt(&core_sock, 6, false);
 
         let tui_sock = temp_socket();
         let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
@@ -18220,8 +18965,8 @@ mod tests {
         let _env_guard = crate::test_env::lock();
         let core_sock = portable_tmp_socket("core-parent");
         let _core_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
-        // 1 connection for core parent notification when TUI worker reports worker_done
-        let (core_sends, core_server) = spawn_mock_herdr_core_for_prompt(&core_sock, 1, false);
+        // 2 connections: core parent readiness check (terminal.get) + notification (terminal.send)
+        let (core_sends, core_server) = spawn_mock_herdr_core_for_prompt(&core_sock, 2, false);
 
         // Mock TUI server: answers agent.get (2x: guard + after) and agent.prompt (1x) for w1:p2
         let tui_sock = temp_socket();
@@ -18401,7 +19146,7 @@ mod tests {
         // 2. Post-write EOF -> delivery_state=unknown, DeliveryUncertain task, same key does not replay.
         let eof_sock = portable_tmp_socket("eof");
         let _eof_guard = crate::test_env::TempUnixSocketGuard::file(&eof_sock);
-        let (eof_sends, eof_server) = spawn_mock_herdr_core_for_prompt(&eof_sock, 1, true);
+        let (eof_sends, eof_server) = spawn_mock_herdr_core_for_prompt(&eof_sock, 2, true);
         registry.set_core_socket_for_test(eof_sock);
 
         let eof_args = json!({
@@ -18467,7 +19212,7 @@ mod tests {
         // 1. Live mock Core socket -> budget event delivered to core:t2q without touching TUI.
         let core_sock = portable_tmp_socket("budget-ok");
         let _core_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
-        let (core_sends, core_server) = spawn_mock_herdr_core_for_prompt(&core_sock, 1, false);
+        let (core_sends, core_server) = spawn_mock_herdr_core_for_prompt(&core_sock, 2, false);
 
         let dir = env::temp_dir().join(format!("herdr-p1108-budget-{}", now_ms()));
         fs::create_dir_all(&dir).unwrap();
@@ -18534,7 +19279,7 @@ mod tests {
         // 3. Post-write EOF (unknown) -> notification_state becomes uncertain.
         let eof_sock = portable_tmp_socket("budget-eof");
         let _eof_guard = crate::test_env::TempUnixSocketGuard::file(&eof_sock);
-        let (_eof_sends, eof_server) = spawn_mock_herdr_core_for_prompt(&eof_sock, 1, true);
+        let (_eof_sends, eof_server) = spawn_mock_herdr_core_for_prompt(&eof_sock, 2, true);
         registry.set_core_socket_for_test(eof_sock);
         let mut task_eof = escalation_task(
             "p1108-budget-eof",
@@ -19044,5 +19789,1218 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Stateful mock `herdr-core` Unix socket server for #1113 F1 (OSC 7501/7577)
+    /// and #1111 (core parent idle-gating) unit tests.
+    #[cfg(unix)]
+    struct StatefulMockCore {
+        terminals: Arc<Mutex<HashMap<String, Value>>>,
+        calls: Arc<Mutex<Vec<(String, Value)>>>,
+        stop: Arc<AtomicBool>,
+        sock_path: PathBuf,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(unix)]
+    impl StatefulMockCore {
+        fn start(
+            label: &str,
+            hello_methods: Vec<&'static str>,
+            hello_features: Vec<&'static str>,
+            discover_run_params: Option<Value>,
+            templates: Value,
+        ) -> Self {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixListener;
+
+            let sock_path = portable_tmp_socket(label);
+            let _ = fs::remove_file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+
+            let terminals: Arc<Mutex<HashMap<String, Value>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+
+            let terminals_bg = Arc::clone(&terminals);
+            let calls_bg = Arc::clone(&calls);
+            let stop_bg = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    let stream = match listener.accept() {
+                        Ok((s, _)) => s,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    let mut stream = stream;
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        let req: Value = serde_json::from_str(line.trim()).unwrap();
+                        let id = req.get("id").cloned().unwrap_or(json!(1));
+                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        let params = req.get("params").cloned().unwrap_or(json!({}));
+                        if method != "hello" {
+                            calls_bg
+                                .lock()
+                                .unwrap()
+                                .push((method.to_owned(), params.clone()));
+                        }
+                        let result = match method {
+                            "hello" => json!({
+                                "generation": 1,
+                                "protocol": 1,
+                                "version": "0.1.23",
+                                "core_id": "core_stateful_test",
+                                "methods": hello_methods,
+                                "features": hello_features,
+                            }),
+                            "rpc.discover" => json!({
+                                "methods": [
+                                    {
+                                        "name": "terminal.run",
+                                        "params": discover_run_params.clone().unwrap_or_else(|| json!([]))
+                                    }
+                                ]
+                            }),
+                            "templates.list" => json!({"templates": templates}),
+                            "terminal.list" => json!({"terminals": []}),
+                            "terminal.get" => {
+                                let addr = params["terminal"].as_str().unwrap_or("");
+                                terminals_bg
+                                    .lock()
+                                    .unwrap()
+                                    .get(addr)
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        json!({
+                                            "address": addr,
+                                            "state": "live",
+                                            "reported": false,
+                                            "status": Value::Null,
+                                            "turn": 0,
+                                            "keep": false
+                                        })
+                                    })
+                            }
+                            "terminal.send" => {
+                                let addr = params["terminal"].as_str().unwrap_or("");
+                                let term_snap = terminals_bg.lock().unwrap().get(addr).cloned();
+                                let if_cond = params.get("if").and_then(Value::as_str);
+                                if let Some(expected_state) = if_cond
+                                    && let Some(t) = term_snap.as_ref()
+                                {
+                                    // Match `hc`'s strict `IdleOrWorking` semantics: exact equality
+                                    // on `idle` or `working`; `done`/`blocked`/`error` fail `status_mismatch`.
+                                    let st = t
+                                        .pointer("/status/state")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let valid_cond = matches!(expected_state, "idle" | "working");
+                                    if !valid_cond || st != expected_state {
+                                        let reply = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": {
+                                                "code": -32000,
+                                                "message": format!("terminal {addr} is {st}, expected {expected_state}"),
+                                                "data": {"kind": "status_mismatch"}
+                                            }
+                                        });
+                                        let _ = writeln!(stream, "{reply}");
+                                        let _ = stream.flush();
+                                        continue;
+                                    }
+                                }
+                                let turn = term_snap
+                                    .as_ref()
+                                    .and_then(|t| t.get("turn"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                json!({
+                                    "terminal": addr,
+                                    "delivered": true,
+                                    "turn": turn,
+                                })
+                            }
+                            "terminal.run" => {
+                                let keep =
+                                    params.get("keep").and_then(Value::as_bool).unwrap_or(false);
+                                let term = json!({
+                                    "address": "t77",
+                                    "state": "live",
+                                    "reported": true,
+                                    "status": {"state": "working", "app": "pi"},
+                                    "turn": 0,
+                                    "status_ms": 1_700_000_000_001u64,
+                                    "keep": keep,
+                                    "first_message": {"sent": true, "started": true}
+                                });
+                                terminals_bg
+                                    .lock()
+                                    .unwrap()
+                                    .insert("t77".to_owned(), term.clone());
+                                term
+                            }
+                            _ => {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {"code": -32601, "message": "method not found"}
+                                });
+                                let _ = writeln!(stream, "{reply}");
+                                let _ = stream.flush();
+                                continue;
+                            }
+                        };
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": result,
+                        });
+                        if writeln!(stream, "{reply}").is_err() {
+                            break;
+                        }
+                        let _ = stream.flush();
+                    }
+                }
+            });
+
+            Self {
+                terminals,
+                calls,
+                stop,
+                sock_path,
+                handle: Some(handle),
+            }
+        }
+
+        fn set_terminal(&self, addr: &str, value: Value) {
+            self.terminals
+                .lock()
+                .unwrap()
+                .insert(addr.to_owned(), value);
+        }
+
+        fn call_count(&self, method: &str, terminal: Option<&str>) -> usize {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, p)| {
+                    m == method
+                        && terminal
+                            .map(|t| p.get("terminal").and_then(Value::as_str) == Some(t))
+                            .unwrap_or(true)
+                })
+                .count()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for StatefulMockCore {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            let _ = fs::remove_file(&self.sock_path);
+        }
+    }
+
+    #[test]
+    fn core_remote_address_validation_accepts_machine_slash_terminal_and_rejects_malformed() {
+        assert_eq!(
+            RuntimeTarget::parse("core:macbookair/t7", true).unwrap(),
+            RuntimeTarget::Core {
+                terminal: "macbookair/t7".to_owned()
+            }
+        );
+        for bad in ["core:/t1", "core:macbookair/", "core:a/b/c", "core:w1:p1"] {
+            let err = RuntimeTarget::parse(bad, true).unwrap_err();
+            assert_eq!(
+                err["code"],
+                json!("invalid_params"),
+                "expected reject for {bad}"
+            );
+            assert_eq!(err["delivery_state"], json!("not_delivered"));
+            assert_eq!(err["fallback_allowed"], json!(false));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_osc7501_completion_blocked_error_finished_and_unreported_fallback() {
+        let _env_guard = crate::test_env::lock();
+        let mock = StatefulMockCore::start(
+            "7501-states",
+            vec!["server.status", "terminal.get", "terminal.send"],
+            vec!["status"],
+            None,
+            json!([]),
+        );
+
+        let tui_sock = temp_socket();
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let _tui_listener = refused_spawn_server(&tui_sock);
+        let tui_client = HerdrClient::new(&tui_sock);
+
+        let dir = env::temp_dir().join(format!("herdr-1113-7501-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open_in_dir(&dir, "state").unwrap()));
+        let registry = PromptRegistry::with_store_only(store);
+        registry.set_core_socket_for_test(mock.sock_path.clone());
+
+        // 1. Remote target `core:macbookair/t7`: baseline turn=5, idle -> blocked -> done (turn=6).
+        mock.set_terminal(
+            "macbookair/t7",
+            json!({
+                "address": "macbookair/t7",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "done", "app": "pi"},
+                "turn": 5,
+                "status_ms": 1_700_000_000_000u64,
+                "keep": true
+            }),
+        );
+        let d1 = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:macbookair/t7",
+                "text": "check remote repo",
+                "idempotency_key": "k-1113-remote-1",
+            }),
+        );
+        assert_eq!(d1["ok"], json!(true));
+        let task1 = d1["task_id"].as_str().unwrap().to_owned();
+        assert_eq!(d1["task"]["core_baseline_turn"], json!(5));
+        assert_eq!(d1["task"]["status_source"], json!("osc7501"));
+        assert_eq!(d1["task"]["core_status"]["keep"], json!(true));
+
+        // Same turn=5 + done must NOT prematurely complete.
+        registry.sweep_core_tasks();
+        let st1_same = registry.task_status(&task1);
+        assert_eq!(st1_same["task"]["lifecycle"], json!("running"));
+
+        // Blocked exposes kind/msg/progress without failing the task.
+        mock.set_terminal(
+            "macbookair/t7",
+            json!({
+                "address": "macbookair/t7",
+                "state": "live",
+                "reported": true,
+                "status": {
+                    "state": "blocked",
+                    "kind": "permission",
+                    "msg": "approve git push",
+                    "progress": 50,
+                    "app": "pi"
+                },
+                "turn": 5,
+                "status_ms": 1_700_000_005_000u64,
+                "keep": true
+            }),
+        );
+        registry.sweep_core_tasks();
+        let st1_blocked = registry.task_status(&task1);
+        assert_eq!(st1_blocked["task"]["lifecycle"], json!("running"));
+        assert_eq!(
+            st1_blocked["task"]["core_status"]["state"],
+            json!("blocked")
+        );
+        assert_eq!(
+            st1_blocked["task"]["core_status"]["kind"],
+            json!("permission")
+        );
+        assert_eq!(
+            st1_blocked["task"]["core_status"]["msg"],
+            json!("approve git push")
+        );
+        assert_eq!(st1_blocked["task"]["core_status"]["progress"], json!(50));
+        assert_eq!(st1_blocked["task"]["core_status"]["app"], json!("pi"));
+
+        // Turn advances to 6 + idle -> completed with status_source=osc7501.
+        mock.set_terminal(
+            "macbookair/t7",
+            json!({
+                "address": "macbookair/t7",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "idle", "app": "pi"},
+                "turn": 6,
+                "status_ms": 1_700_000_010_000u64,
+                "keep": true
+            }),
+        );
+        registry.sweep_core_tasks();
+        let st1_done = registry.task_status(&task1);
+        assert_eq!(st1_done["task"]["lifecycle"], json!("completed"));
+        assert_eq!(st1_done["task"]["status_source"], json!("osc7501"));
+        assert_eq!(st1_done["task"]["core_status"]["turn"], json!(6));
+
+        // Once terminal, subsequent sweeps must stop polling this terminal.
+        let gets_after_done = mock.call_count("terminal.get", Some("macbookair/t7"));
+        registry.sweep_core_tasks();
+        assert_eq!(
+            mock.call_count("terminal.get", Some("macbookair/t7")),
+            gets_after_done
+        );
+
+        // 2. OSC 7501 error -> failed with reason.
+        mock.set_terminal(
+            "t51",
+            json!({
+                "address": "t51",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "idle", "app": "pi"},
+                "turn": 1
+            }),
+        );
+        let d2 = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t51",
+                "text": "will error",
+                "idempotency_key": "k-1113-err-1",
+            }),
+        );
+        let task2 = d2["task_id"].as_str().unwrap().to_owned();
+        mock.set_terminal(
+            "t51",
+            json!({
+                "address": "t51",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "error", "msg": "upstream rate limit", "app": "pi"},
+                "turn": 2
+            }),
+        );
+        registry.sweep_core_tasks();
+        let st2 = registry.task_status(&task2);
+        assert_eq!(st2["task"]["lifecycle"], json!("failed"));
+        assert_eq!(st2["task"]["status_source"], json!("osc7501"));
+        assert_eq!(
+            st2["task"]["notification_error"],
+            json!("upstream rate limit")
+        );
+
+        // 3. Terminal state == finished -> failed with exit reason.
+        mock.set_terminal(
+            "t52",
+            json!({
+                "address": "t52",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "idle", "app": "pi"},
+                "turn": 0
+            }),
+        );
+        let d3 = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t52",
+                "text": "process exits",
+                "idempotency_key": "k-1113-fin-1",
+            }),
+        );
+        let task3 = d3["task_id"].as_str().unwrap().to_owned();
+        mock.set_terminal(
+            "t52",
+            json!({
+                "address": "t52",
+                "state": "finished",
+                "reported": true,
+                "status": Value::Null,
+                "reason": "exited",
+                "exit_code": 1,
+                "turn": 0
+            }),
+        );
+        registry.sweep_core_tasks();
+        let st3 = registry.task_status(&task3);
+        assert_eq!(st3["task"]["lifecycle"], json!("failed"));
+        assert!(
+            st3["task"]["notification_error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("exit_code=1")
+        );
+
+        // 4. Program never reported 7501 (`reported=false`) -> stays running as `report_only`
+        // until explicit `agent report --kind worker_done` arrives.
+        mock.set_terminal(
+            "macbookair/t4",
+            json!({
+                "address": "macbookair/t4",
+                "state": "live",
+                "reported": false,
+                "status": Value::Null,
+                "turn": 0
+            }),
+        );
+        let d4 = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:macbookair/t4",
+                "text": "shell task",
+                "idempotency_key": "k-1113-unrep-1",
+            }),
+        );
+        let task4 = d4["task_id"].as_str().unwrap().to_owned();
+        let dispatch4 = d4["dispatch_id"].as_str().unwrap().to_owned();
+        mock.set_terminal(
+            "macbookair/t4",
+            json!({
+                "address": "macbookair/t4",
+                "state": "live",
+                "reported": false,
+                "status": {"state": "done"},
+                "turn": 99
+            }),
+        );
+        registry.sweep_core_tasks();
+        let st4 = registry.task_status(&task4);
+        assert_eq!(st4["task"]["lifecycle"], json!("running"));
+        assert_eq!(st4["task"]["status_source"], json!("report_only"));
+
+        let rep4 = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({
+                "task_id": task4,
+                "dispatch_id": dispatch4,
+                "kind": "worker_done",
+                "summary": "explicit report wins"
+            }),
+            None,
+        );
+        assert_eq!(rep4["ok"], json!(true));
+        assert_eq!(rep4["task"]["lifecycle"], json!("completed"));
+        assert_eq!(rep4["task"]["status_source"], json!("worker_done"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_parent_notification_waits_for_7501_idle_and_delivers_exactly_once() {
+        let _env_guard = crate::test_env::lock();
+        let mock = StatefulMockCore::start(
+            "1111-parent-idle",
+            vec!["server.status", "terminal.get", "terminal.send"],
+            vec!["status"],
+            None,
+            json!([]),
+        );
+
+        let tui_sock = temp_socket();
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let _tui_listener = refused_spawn_server(&tui_sock);
+        let tui_client = HerdrClient::new(&tui_sock);
+
+        let dir = env::temp_dir().join(format!("herdr-1111-parent-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open_in_dir(&dir, "state").unwrap()));
+        let registry = PromptRegistry::with_store_only(store);
+        registry.set_core_socket_for_test(mock.sock_path.clone());
+
+        // Parent core:t2q is busy (`working`), worker core:t60 is idle at turn=0.
+        mock.set_terminal(
+            "t2q",
+            json!({
+                "address": "t2q",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "working", "app": "claude-code"},
+                "turn": 12
+            }),
+        );
+        mock.set_terminal(
+            "t60",
+            json!({
+                "address": "t60",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "idle", "app": "pi"},
+                "turn": 0
+            }),
+        );
+
+        let dispatched = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t60",
+                "parent_target": "core:t2q",
+                "text": "finish quickly",
+                "idempotency_key": "k-1111-busy-1",
+            }),
+        );
+        assert_eq!(dispatched["ok"], json!(true));
+        let task_id = dispatched["task_id"].as_str().unwrap().to_owned();
+
+        // Worker completes via OSC 7501 while parent t2q is still working.
+        mock.set_terminal(
+            "t60",
+            json!({
+                "address": "t60",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "done", "app": "pi"},
+                "turn": 1
+            }),
+        );
+        registry.sweep_core_tasks();
+        let st_busy = registry.task_status(&task_id);
+        assert_eq!(st_busy["task"]["lifecycle"], json!("completed"));
+        assert_eq!(st_busy["task"]["notification_state"], json!("pending"));
+        assert_eq!(mock.call_count("terminal.send", Some("t2q")), 0);
+
+        // Second sweep while still busy: still pending, still 0 sends.
+        registry.sweep_core_tasks();
+        assert_eq!(mock.call_count("terminal.send", Some("t2q")), 0);
+
+        // Parent transitions to idle -> sweep delivers exactly once.
+        mock.set_terminal(
+            "t2q",
+            json!({
+                "address": "t2q",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "idle", "app": "claude-code"},
+                "turn": 13
+            }),
+        );
+        registry.sweep_core_tasks();
+        let st_delivered = registry.task_status(&task_id);
+        assert_eq!(
+            st_delivered["task"]["notification_state"],
+            json!("delivered")
+        );
+        assert_eq!(mock.call_count("terminal.send", Some("t2q")), 1);
+
+        // Another sweep must NOT re-deliver.
+        registry.sweep_core_tasks();
+        assert_eq!(mock.call_count("terminal.send", Some("t2q")), 1);
+
+        // Unreported parent (`reported=false`) receives notification immediately without waiting.
+        mock.set_terminal(
+            "t2u",
+            json!({
+                "address": "t2u",
+                "state": "live",
+                "reported": false,
+                "status": Value::Null,
+                "turn": 0
+            }),
+        );
+        mock.set_terminal(
+            "t61",
+            json!({
+                "address": "t61",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "idle", "app": "pi"},
+                "turn": 0
+            }),
+        );
+        let d2 = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t61",
+                "parent_target": "core:t2u",
+                "text": "notify unreported parent",
+                "idempotency_key": "k-1111-unrep-parent",
+            }),
+        );
+        let task2 = d2["task_id"].as_str().unwrap().to_owned();
+        mock.set_terminal(
+            "t61",
+            json!({
+                "address": "t61",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "done", "app": "pi"},
+                "turn": 1
+            }),
+        );
+        registry.sweep_core_tasks();
+        assert_eq!(
+            registry.task_status(&task2)["task"]["notification_state"],
+            json!("delivered")
+        );
+        assert_eq!(mock.call_count("terminal.send", Some("t2u")), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_spawn_keep_capability_probe_forwards_when_supported_and_refuses_when_unsupported() {
+        let _env_guard = crate::test_env::lock();
+        let root = env::temp_dir().join(format!("herdr-1113-keep-{}", now_ms()));
+        let allowed_cwd = root.join("proj");
+        fs::create_dir_all(&allowed_cwd).unwrap();
+        let canonical_root = fs::canonicalize(&root).unwrap();
+        let canonical_cwd = fs::canonicalize(&allowed_cwd).unwrap();
+        let prev_roots = env::var("HERDR_MCP_WRITE_ROOTS").ok();
+        unsafe {
+            env::set_var(
+                "HERDR_MCP_WRITE_ROOTS",
+                canonical_root.to_string_lossy().as_ref(),
+            );
+        }
+
+        let tui_sock = temp_socket();
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let _tui_listener = refused_spawn_server(&tui_sock);
+        let tui_client = HerdrClient::new(&tui_sock);
+
+        let store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let registry = PromptRegistry::with_store_only(store);
+
+        // 1. TUI spawn rejects `spawn.keep`.
+        let tui_reject = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "spawn": {
+                    "kind": "pi",
+                    "cwd": canonical_cwd.to_string_lossy(),
+                    "keep": true
+                },
+                "text": "tui keep invalid",
+                "idempotency_key": "k-keep-tui-invalid",
+            }),
+        );
+        assert_eq!(tui_reject["ok"], json!(false));
+        assert_eq!(tui_reject["code"], json!("invalid_params"));
+
+        // 2. Core server WITHOUT `keep` in rpc.discover (and no terminal.keep) -> runtime_capability_unsupported.
+        let mock_no_keep = StatefulMockCore::start(
+            "7577-unsupported",
+            vec![
+                "templates.list",
+                "terminal.list",
+                "terminal.run",
+                "rpc.discover",
+            ],
+            vec!["status"],
+            Some(json!([{"name": "argv"}, {"name": "cwd"}])),
+            json!([{"name": "pi-lite"}]),
+        );
+        registry.set_core_socket_for_test(mock_no_keep.sock_path.clone());
+        let refused = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "spawn": {
+                    "kind": "core:pi-lite",
+                    "cwd": canonical_cwd.to_string_lossy(),
+                    "keep": true
+                },
+                "text": "needs keep",
+                "idempotency_key": "k-keep-unsupported",
+            }),
+        );
+        assert_eq!(refused["ok"], json!(false));
+        assert_eq!(refused["code"], json!("runtime_capability_unsupported"));
+        assert_eq!(refused["delivery_state"], json!("not_delivered"));
+        assert_eq!(mock_no_keep.call_count("terminal.run", None), 0);
+
+        // 3. Core server WITH `keep` in rpc.discover -> passes keep=true and exposes keep in result & core_status.
+        let mock_with_keep = StatefulMockCore::start(
+            "7577-supported",
+            vec![
+                "templates.list",
+                "terminal.list",
+                "terminal.run",
+                "terminal.get",
+                "rpc.discover",
+            ],
+            vec!["status"],
+            Some(json!([{"name": "argv"}, {"name": "cwd"}, {"name": "keep"}])),
+            json!([{"name": "pi-lite"}]),
+        );
+        registry.set_core_socket_for_test(mock_with_keep.sock_path.clone());
+        let ok_res = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "spawn": {
+                    "kind": "core:pi-lite",
+                    "cwd": canonical_cwd.to_string_lossy(),
+                    "keep": true
+                },
+                "text": "spawn with keep",
+                "idempotency_key": "k-keep-supported",
+            }),
+        );
+        assert_eq!(ok_res["ok"], json!(true), "spawn failed: {ok_res}");
+        assert_eq!(ok_res["keep"], json!(true));
+        assert_eq!(ok_res["task"]["core_status"]["keep"], json!(true));
+        let run_call = mock_with_keep
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == "terminal.run")
+            .cloned()
+            .expect("terminal.run must be called");
+        assert_eq!(run_call.1["keep"], json!(true));
+
+        // 4. `hello` advertising `terminal.keep` and `resume`/`osc7577` features WITHOUT `rpc.discover`
+        // must still be rejected with `runtime_capability_unsupported` (strict schema-only probe).
+        let mock_hello_only = StatefulMockCore::start(
+            "7577-hello-only-no-discover",
+            vec![
+                "templates.list",
+                "terminal.list",
+                "terminal.run",
+                "terminal.keep",
+            ],
+            vec!["status", "resume", "osc7577", "keep"],
+            None,
+            json!([{"name": "pi-lite"}]),
+        );
+        registry.set_core_socket_for_test(mock_hello_only.sock_path.clone());
+        let refused_no_disc = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "spawn": {
+                    "kind": "core:pi-lite",
+                    "cwd": canonical_cwd.to_string_lossy(),
+                    "keep": true
+                },
+                "text": "needs discover keep",
+                "idempotency_key": "k-keep-no-discover",
+            }),
+        );
+        assert_eq!(refused_no_disc["ok"], json!(false));
+        assert_eq!(
+            refused_no_disc["code"],
+            json!("runtime_capability_unsupported")
+        );
+        assert_eq!(refused_no_disc["delivery_state"], json!("not_delivered"));
+        assert_eq!(mock_hello_only.call_count("terminal.run", None), 0);
+
+        unsafe {
+            match prev_roots {
+                Some(v) => env::set_var("HERDR_MCP_WRITE_ROOTS", v),
+                None => env::remove_var("HERDR_MCP_WRITE_ROOTS"),
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_dispatch_refuses_busy_reported_target_and_uses_atomic_if_idle_baseline() {
+        let _env_guard = crate::test_env::lock();
+        let mock = StatefulMockCore::start(
+            "1115-if-idle",
+            vec!["server.status", "terminal.get", "terminal.send"],
+            vec!["status"],
+            None,
+            json!([]),
+        );
+
+        let tui_sock = temp_socket();
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let tui_listener = refused_spawn_server(&tui_sock);
+        let tui_client = HerdrClient::new(&tui_sock);
+
+        let dir = env::temp_dir().join(format!("herdr-1115-busy-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open_in_dir(&dir, "state").unwrap()));
+        let registry = PromptRegistry::with_store_only(store);
+        registry.set_core_socket_for_test(mock.sock_path.clone());
+
+        // 1. Target `reported=true` and `working` -> rejected with target_busy / not_delivered / retryable=true, 0 terminal.send calls.
+        mock.set_terminal(
+            "t70",
+            json!({
+                "address": "t70",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "working", "app": "pi"},
+                "turn": 4
+            }),
+        );
+        let busy_res = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t70",
+                "text": "do not interrupt working turn",
+                "idempotency_key": "k-1115-busy-1",
+            }),
+        );
+        assert_eq!(busy_res["ok"], json!(false));
+        assert_eq!(busy_res["code"], json!("target_busy"));
+        assert_eq!(busy_res["delivery_state"], json!("not_delivered"));
+        assert_eq!(busy_res["retryable"], json!(true));
+        assert_eq!(busy_res["fallback_allowed"], json!(false));
+        assert_eq!(busy_res["submitted"], json!(false));
+        assert_eq!(mock.call_count("terminal.send", Some("t70")), 0);
+
+        // 2. Target transitions to `idle` (turn=5) -> dispatch passes `if="idle"`, anchors baseline_turn=5,
+        // and leftover turn=5 done/idle never triggers false osc7501_done until turn advances to 6.
+        mock.set_terminal(
+            "t70",
+            json!({
+                "address": "t70",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "idle", "app": "pi"},
+                "turn": 5
+            }),
+        );
+        let idle_res = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t70",
+                "text": "now idle",
+                "idempotency_key": "k-1115-idle-1",
+            }),
+        );
+        assert_eq!(
+            idle_res["ok"],
+            json!(true),
+            "idle dispatch failed: {idle_res}"
+        );
+        let tid = idle_res["task_id"].as_str().unwrap().to_owned();
+        assert_eq!(idle_res["task"]["core_baseline_turn"], json!(5));
+        let send_call = mock
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, p)| m == "terminal.send" && p["terminal"] == "t70")
+            .cloned()
+            .expect("terminal.send must be called for idle target");
+        assert_eq!(send_call.1["if"], json!("idle"));
+
+        // Leftover turn=5 + done must NOT complete.
+        mock.set_terminal(
+            "t70",
+            json!({
+                "address": "t70",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "done", "app": "pi"},
+                "turn": 5
+            }),
+        );
+        registry.sweep_core_tasks();
+        assert_eq!(
+            registry.task_status(&tid)["task"]["lifecycle"],
+            json!("running")
+        );
+
+        // Next turn=6 + done completes cleanly.
+        mock.set_terminal(
+            "t70",
+            json!({
+                "address": "t70",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "done", "app": "pi"},
+                "turn": 6
+            }),
+        );
+        registry.sweep_core_tasks();
+        let done_st = registry.task_status(&tid);
+        assert_eq!(done_st["task"]["lifecycle"], json!("completed"));
+        assert_eq!(done_st["task"]["status_source"], json!("osc7501"));
+
+        // 3. `reported=false` target sends without `if="idle"` and stays `report_only`.
+        mock.set_terminal(
+            "t71",
+            json!({
+                "address": "t71",
+                "state": "live",
+                "reported": false,
+                "status": Value::Null,
+                "turn": 0
+            }),
+        );
+        let unrep_res = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t71",
+                "text": "plain shell",
+                "idempotency_key": "k-1115-unrep-1",
+            }),
+        );
+        assert_eq!(unrep_res["ok"], json!(true));
+        assert_eq!(unrep_res["task"]["status_source"], json!("report_only"));
+        let unrep_send = mock
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, p)| m == "terminal.send" && p["terminal"] == "t71")
+            .cloned()
+            .expect("terminal.send must be called for reported=false target");
+        assert!(unrep_send.1.get("if").is_none());
+
+        // 4. Pre-send `terminal.get` failure refuses with `not_delivered` and never calls `terminal.send`.
+        let mock_no_get = StatefulMockCore::start(
+            "1115-get-fail",
+            vec!["server.status", "terminal.send"],
+            vec!["status"],
+            None,
+            json!([]),
+        );
+        registry.set_core_socket_for_test(mock_no_get.sock_path.clone());
+        let get_fail_res = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t72",
+                "text": "cannot get baseline",
+                "idempotency_key": "k-1115-get-fail-1",
+            }),
+        );
+        assert_eq!(get_fail_res["ok"], json!(false));
+        assert_eq!(get_fail_res["delivery_state"], json!("not_delivered"));
+        assert_eq!(get_fail_res["submitted"], json!(false));
+        assert_eq!(get_fail_res["fallback_allowed"], json!(false));
+        assert_eq!(mock_no_get.call_count("terminal.send", None), 0);
+
+        // 5. Stale prior-turn `error` at `turn == baseline` without observed `working` does NOT fail task;
+        // once `working` is observed, `error` DOES fail task.
+        registry.set_core_socket_for_test(mock.sock_path.clone());
+        mock.set_terminal(
+            "t73",
+            json!({
+                "address": "t73",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "idle", "app": "pi"},
+                "turn": 3
+            }),
+        );
+        let err_disp = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t73",
+                "text": "check error gating",
+                "idempotency_key": "k-1115-err-gate-1",
+            }),
+        );
+        assert_eq!(err_disp["ok"], json!(true));
+        let tid_err = err_disp["task_id"].as_str().unwrap().to_owned();
+        // Same turn=3 + error before working was observed -> stays running.
+        mock.set_terminal(
+            "t73",
+            json!({
+                "address": "t73",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "error", "msg": "stale prior error", "app": "pi"},
+                "turn": 3
+            }),
+        );
+        registry.sweep_core_tasks();
+        assert_eq!(
+            registry.task_status(&tid_err)["task"]["lifecycle"],
+            json!("running")
+        );
+        // Now observe working, then error -> fails with new error reason.
+        mock.set_terminal(
+            "t73",
+            json!({
+                "address": "t73",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "working", "app": "pi"},
+                "turn": 3
+            }),
+        );
+        registry.sweep_core_tasks();
+        mock.set_terminal(
+            "t73",
+            json!({
+                "address": "t73",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "error", "msg": "real turn error", "app": "pi"},
+                "turn": 3
+            }),
+        );
+        registry.sweep_core_tasks();
+        let st_err = registry.task_status(&tid_err);
+        assert_eq!(st_err["task"]["lifecycle"], json!("failed"));
+        assert_eq!(
+            st_err["task"]["notification_error"],
+            json!("real turn error")
+        );
+
+        // 6. Stale `in_flight` parent notification from before restart recovers to `uncertain` (never stuck, 0 sends).
+        let mut stale_task = escalation_task(
+            "p1115-stale-inflight",
+            "core:t74",
+            PromptTaskLifecycle::Completed,
+            100,
+        );
+        stale_task.parent_target = Some("core:t2q".to_owned());
+        stale_task.notification_state = "in_flight".to_owned();
+        stale_task.notification_at_ms = Some(100);
+        stale_task.notification_attempts = 1;
+        registry.save_task(&stale_task, None).unwrap();
+        let sends_before = mock.call_count("terminal.send", Some("t2q"));
+        registry.reconcile_stale_in_flight_notifications();
+        let recovered = registry.load_task("p1115-stale-inflight").unwrap().unwrap();
+        assert_eq!(recovered.notification_state, "uncertain");
+        assert!(recovered.notification_error.is_some());
+        assert_eq!(mock.call_count("terminal.send", Some("t2q")), sends_before);
+
+        // 7. Target in `done` state (common after an earlier `osc7501_done` turn):
+        //    - Dispatches WITHOUT `if` (since `hc` only accepts exact `idle|working` and rejects `done` on `if="idle"`).
+        //    - Completes cleanly via 7501 once turn advances past baseline.
+        //    - Direct `if="idle"` send against `done` is rejected as `status_mismatch` by the strict mock.
+        mock.set_terminal(
+            "t75",
+            json!({
+                "address": "t75",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "done", "app": "pi"},
+                "turn": 7
+            }),
+        );
+        let strict_if_check =
+            registry.send_to_core_terminal_with_if("t75", "probe", None, Some("idle"));
+        assert_eq!(strict_if_check["ok"], json!(false));
+        assert_eq!(strict_if_check["kind"], json!("status_mismatch"));
+
+        let done_disp = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t75",
+                "text": "second consecutive task after done",
+                "idempotency_key": "k-1115-done-seq-1",
+            }),
+        );
+        assert_eq!(
+            done_disp["ok"],
+            json!(true),
+            "dispatch to done target failed: {done_disp}"
+        );
+        let tid_done = done_disp["task_id"].as_str().unwrap().to_owned();
+        assert_eq!(done_disp["task"]["core_baseline_turn"], json!(7));
+        let done_send_call = mock
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(m, p)| m == "terminal.send" && p["terminal"] == "t75")
+            .cloned()
+            .expect("terminal.send must be called for done target");
+        assert!(
+            done_send_call.1.get("if").is_none(),
+            "done-state dispatch must omit `if`"
+        );
+        mock.set_terminal(
+            "t75",
+            json!({
+                "address": "t75",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "done", "app": "pi"},
+                "turn": 8
+            }),
+        );
+        registry.sweep_core_tasks();
+        let st_done = registry.task_status(&tid_done);
+        assert_eq!(st_done["task"]["lifecycle"], json!("completed"));
+        assert_eq!(st_done["task"]["status_source"], json!("osc7501"));
+
+        // 8. When `core_require_working_before_done` is set (send_turn != pre_get_turn on a `done` target),
+        //    `turn > baseline` alone must NOT complete until `working` is observed.
+        let mut gated_task = escalation_task(
+            "p1115-done-turn-drift",
+            "core:t75",
+            PromptTaskLifecycle::Running,
+            100,
+        );
+        gated_task.core_baseline_turn = Some(8);
+        gated_task.core_require_working_before_done = true;
+        gated_task.core_working_observed = false;
+        registry.save_task(&gated_task, None).unwrap();
+        mock.set_terminal(
+            "t75",
+            json!({
+                "address": "t75",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "done", "app": "pi"},
+                "turn": 9
+            }),
+        );
+        registry.sweep_core_tasks();
+        assert_eq!(
+            registry.task_status("p1115-done-turn-drift")["task"]["lifecycle"],
+            json!("running"),
+            "must not complete before working is observed when send_turn drifted"
+        );
+        mock.set_terminal(
+            "t75",
+            json!({
+                "address": "t75",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "working", "app": "pi"},
+                "turn": 9
+            }),
+        );
+        registry.sweep_core_tasks();
+        mock.set_terminal(
+            "t75",
+            json!({
+                "address": "t75",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "done", "app": "pi"},
+                "turn": 10
+            }),
+        );
+        registry.sweep_core_tasks();
+        assert_eq!(
+            registry.task_status("p1115-done-turn-drift")["task"]["lifecycle"],
+            json!("completed")
+        );
+
+        // TUI socket was never touched.
+        assert_eq!(
+            tui_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

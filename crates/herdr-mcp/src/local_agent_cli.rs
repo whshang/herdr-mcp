@@ -136,6 +136,9 @@ pub(crate) fn run_agent(command: AgentCommand) -> Result<ExitCode, String> {
                     spawn_params.insert("startup_timeout_ms".to_owned(), json!(value));
                 }
                 insert_optional(&mut spawn_params, "model", spawn.model);
+                if let Some(keep) = spawn.keep {
+                    spawn_params.insert("keep".to_owned(), json!(keep));
+                }
                 params.insert("spawn".to_owned(), Value::Object(spawn_params));
             }
             if let Some(value) = max_concurrent {
