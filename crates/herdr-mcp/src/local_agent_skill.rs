@@ -1183,6 +1183,7 @@ fn sync_skill_symlinks(
     skill_names: &[&str],
     link_dirs: &[&str],
 ) -> Result<Vec<SymlinkOutcome>, String> {
+    let canonical_managed_root = fs::canonicalize(managed_root).ok();
     let mut outcomes = Vec::new();
     for rel_dir in link_dirs {
         let dir = home.join(rel_dir);
@@ -1193,10 +1194,27 @@ fn sync_skill_symlinks(
         if !dir_meta.is_dir() {
             continue;
         }
+        let canonical_dir = fs::canonicalize(&dir).ok();
+        // If the agent skills directory itself resolves to managed_root
+        // (e.g. ~/.claude/skills -> ~/.agents/skills), every managed skill is
+        // already visible there; never mutate or delete anything inside it.
+        if canonical_managed_root.is_some() && canonical_dir == canonical_managed_root {
+            for &skill_name in skill_names {
+                outcomes.push(SymlinkOutcome {
+                    skill: skill_name.to_owned(),
+                    link_path: dir.join(skill_name),
+                    target_path: managed_root.join(skill_name),
+                    action: "covered_by_dir_link",
+                    backup_path: None,
+                });
+            }
+            continue;
+        }
         let slug = rel_dir.trim_start_matches('.').replace(['/', '\\'], "-");
         for &skill_name in skill_names {
             let link_path = dir.join(skill_name);
             let target_path = managed_root.join(skill_name);
+            let canonical_target = fs::canonicalize(&target_path).ok();
             match fs::symlink_metadata(&link_path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     create_symlink(&target_path, &link_path)?;
@@ -1215,7 +1233,11 @@ fn sync_skill_symlinks(
                     ));
                 }
                 Ok(meta) if meta.file_type().is_symlink() => {
-                    if fs::read_link(&link_path).ok().as_deref() == Some(target_path.as_path()) {
+                    let resolves_to_same_target = canonical_target.is_some()
+                        && fs::canonicalize(&link_path).ok() == canonical_target;
+                    let exact_raw_match =
+                        fs::read_link(&link_path).ok().as_deref() == Some(target_path.as_path());
+                    if resolves_to_same_target || exact_raw_match {
                         outcomes.push(SymlinkOutcome {
                             skill: skill_name.to_owned(),
                             link_path,
@@ -1235,6 +1257,28 @@ fn sync_skill_symlinks(
                     }
                 }
                 Ok(_) => {
+                    let canonical_link = fs::canonicalize(&link_path).ok();
+                    if canonical_target.is_some() && canonical_link == canonical_target {
+                        outcomes.push(SymlinkOutcome {
+                            skill: skill_name.to_owned(),
+                            link_path,
+                            target_path,
+                            action: "unchanged",
+                            backup_path: None,
+                        });
+                        continue;
+                    }
+                    // Hard safety fence: never back up or delete anything under managed_root.
+                    if let (Some(canon_root), Some(canon_link)) =
+                        (canonical_managed_root.as_ref(), canonical_link.as_ref())
+                        && canon_link.starts_with(canon_root)
+                    {
+                        return Err(format!(
+                            "refusing to back up or delete managed Skill path {} via {}",
+                            canon_link.display(),
+                            link_path.display()
+                        ));
+                    }
                     let backup = backup_existing_path(
                         &link_path,
                         backups_dir,
@@ -1267,6 +1311,7 @@ fn inspect_skill_symlinks(
     skill_names: &[&str],
     link_dirs: &[&str],
 ) -> Vec<Value> {
+    let canonical_managed_root = fs::canonicalize(managed_root).ok();
     let mut entries = Vec::new();
     for rel_dir in link_dirs {
         let dir = home.join(rel_dir);
@@ -1276,14 +1321,35 @@ fn inspect_skill_symlinks(
         if !dir_meta.is_dir() {
             continue;
         }
+        let canonical_dir = fs::canonicalize(&dir).ok();
+        if canonical_managed_root.is_some() && canonical_dir == canonical_managed_root {
+            let dir_target = fs::read_link(&dir)
+                .ok()
+                .map(|path| path.display().to_string());
+            for &skill_name in skill_names {
+                entries.push(json!({
+                    "skill": skill_name,
+                    "link_path": dir.join(skill_name),
+                    "expected_target": managed_root.join(skill_name),
+                    "current_target": dir_target,
+                    "state": "covered_by_dir_link",
+                }));
+            }
+            continue;
+        }
         for &skill_name in skill_names {
             let link_path = dir.join(skill_name);
             let target_path = managed_root.join(skill_name);
+            let canonical_target = fs::canonicalize(&target_path).ok();
             let (state, current_target) = match fs::symlink_metadata(&link_path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => ("missing", None),
                 Err(_) => ("unreadable", None),
                 Ok(meta) if meta.file_type().is_symlink() => match fs::read_link(&link_path) {
-                    Ok(observed) if observed == target_path => {
+                    Ok(observed)
+                        if observed == target_path
+                            || (canonical_target.is_some()
+                                && fs::canonicalize(&link_path).ok() == canonical_target) =>
+                    {
                         ("linked", Some(observed.display().to_string()))
                     }
                     Ok(observed) => ("points_elsewhere", Some(observed.display().to_string())),
@@ -1970,6 +2036,111 @@ mod tests {
             fs::read(home.join(".agents/skills/herdr").join(INSTALLED_MARKER)).unwrap(),
             prior_herdr_marker
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sync_skips_dir_symlinks_to_managed_root_and_preserves_relative_skill_symlinks() {
+        let root = test_dir("dir-symlink-to-managed-root");
+        let home = root.join("home");
+        let backups = root.join("backups");
+        let managed_root = home.join(".agents/skills");
+        fs::create_dir_all(&managed_root).unwrap();
+
+        // 1. ~/.claude/skills -> absolute symlink to ~/.agents/skills (ai.sh layout).
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        create_symlink(&managed_root, &home.join(".claude/skills")).unwrap();
+
+        // 2. ~/.pi/agent/skills -> relative symlink to ~/.agents/skills.
+        fs::create_dir_all(home.join(".pi/agent")).unwrap();
+        create_symlink(
+            Path::new("../../.agents/skills"),
+            &home.join(".pi/agent/skills"),
+        )
+        .unwrap();
+
+        // 3. ~/.codex/skills is a real dir with an existing relative symlink for herdr.
+        let codex_skills = home.join(".codex/skills");
+        fs::create_dir_all(&codex_skills).unwrap();
+        let relative_herdr = PathBuf::from("../../.agents/skills/herdr");
+        create_symlink(&relative_herdr, &codex_skills.join("herdr")).unwrap();
+
+        let repo_root = repo_assets_root();
+        let src = source();
+
+        for pass in 1..=2 {
+            let result = sync_all_with(&home, &backups, &src, "test", |repo_path, _| {
+                fs::read(repo_root.join(repo_path)).map_err(|err| err.to_string())
+            })
+            .unwrap();
+
+            // Managed skills must stay real directories with intact SKILL.md (never self-looped).
+            for skill in ["herdr-mcp", "herdr"] {
+                let skill_dir = managed_root.join(skill);
+                let meta = fs::symlink_metadata(&skill_dir).unwrap();
+                assert!(
+                    meta.file_type().is_dir() && !meta.file_type().is_symlink(),
+                    "pass {pass}: {skill} under managed_root must remain a real directory"
+                );
+                assert!(
+                    skill_dir.join("SKILL.md").is_file(),
+                    "pass {pass}: {skill}/SKILL.md must remain intact"
+                );
+            }
+
+            // No backups must ever be created for managed_root or covered dir symlinks.
+            assert!(
+                !backups.exists() || fs::read_dir(&backups).unwrap().count() == 0,
+                "pass {pass}: no backups should be created"
+            );
+            assert!(
+                result.get("backups").is_none(),
+                "pass {pass}: sync result must not report backups"
+            );
+
+            let symlinks = result["symlinks"].as_array().unwrap();
+            for covered_dir in [home.join(".claude/skills"), home.join(".pi/agent/skills")] {
+                for skill in ["herdr-mcp", "herdr"] {
+                    let entry = symlinks
+                        .iter()
+                        .find(|item| item["link_path"] == json!(covered_dir.join(skill)))
+                        .expect("covered dir symlink entry must be reported");
+                    assert_eq!(entry["action"], json!("covered_by_dir_link"));
+                }
+            }
+
+            // Existing relative symlink in ~/.codex/skills/herdr must stay untouched.
+            let codex_herdr = symlinks
+                .iter()
+                .find(|item| item["link_path"] == json!(codex_skills.join("herdr")))
+                .unwrap();
+            assert_eq!(codex_herdr["action"], json!("unchanged"));
+            assert_eq!(
+                fs::read_link(codex_skills.join("herdr")).unwrap(),
+                relative_herdr
+            );
+
+            // status must report covered_by_dir_link for both dir-symlinked agent dirs
+            // and linked for the relative symlink in ~/.codex/skills/herdr.
+            let status = status_json_for_home(&home, &Ok(src.clone()));
+            assert_eq!(status["current"], json!(true));
+            let status_links = status["symlinks"].as_array().unwrap();
+            for covered_dir in [home.join(".claude/skills"), home.join(".pi/agent/skills")] {
+                for skill in ["herdr-mcp", "herdr"] {
+                    let entry = status_links
+                        .iter()
+                        .find(|item| item["link_path"] == json!(covered_dir.join(skill)))
+                        .unwrap();
+                    assert_eq!(entry["state"], json!("covered_by_dir_link"));
+                }
+            }
+            let status_codex_herdr = status_links
+                .iter()
+                .find(|item| item["link_path"] == json!(codex_skills.join("herdr")))
+                .unwrap();
+            assert_eq!(status_codex_herdr["state"], json!("linked"));
+        }
 
         let _ = fs::remove_dir_all(root);
     }
