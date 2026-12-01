@@ -34,6 +34,9 @@ function normalizedNativeFailure(message) {
 }
 
 const NATIVE_CONTROL_IDLE_MS = 30_000;
+// `true` once the host answered the capability probe, `false` once it did not
+// (old host), `null` while unknown. Cached for the service-worker lifetime.
+let nativeArtifactRequestIdSupport = null;
 let nativeControlPort = null;
 let nativeControlIdleTimer = null;
 let nativeControlSequence = 0;
@@ -56,20 +59,43 @@ function scheduleNativeControlIdleClose(port) {
   }, NATIVE_CONTROL_IDLE_MS);
 }
 
-function settleNativeControlPending(value) {
+function settleNativeControlPending(code) {
   const pending = [...nativeControlPending.values()];
   nativeControlPending.clear();
   for (const entry of pending) {
     clearTimeout(entry.timer);
-    entry.resolve(value);
+    entry.resolve(entry.sideEffect ? nativeUnknownDeliveryFailure() : normalizedNativeFailure(code));
   }
+}
+
+/**
+ * A request that already reached the host may still execute there, so the
+ * browser must not report it as "definitely not executed" and must not retry it
+ * blindly. Reads stay safely retryable because they cannot mutate anything.
+ */
+function nativeUnknownDeliveryFailure() {
+  return {
+    ok: false,
+    error: "native-host-delivery-unknown",
+    delivery_state: "unknown",
+    retryable: false,
+  };
+}
+
+function nativeMessageHasSideEffects(message) {
+  if (!message || typeof message !== "object") return false;
+  if (message.type === "artifact_capture") return true;
+  if (message.type === "request_batch") return true;
+  if (message.type !== "request") return false;
+  const method = String(message.method || "GET").toUpperCase();
+  return method !== "GET" && method !== "HEAD";
 }
 
 function nativeControlDisconnected(port, message = "native-host-empty-response") {
   if (nativeControlPort !== port) return;
   nativeControlPort = null;
   clearNativeControlIdleTimer();
-  settleNativeControlPending(normalizedNativeFailure(message));
+  settleNativeControlPending(message);
 }
 
 function nativeControlPortForRequests() {
@@ -106,6 +132,49 @@ function nativeControlPortForRequests() {
   return port;
 }
 
+/**
+ * Ask the host once whether it accepts the control envelope `request_id` on
+ * `artifact_capture`. An old host rejects that field as unknown
+ * (`artifact_capture_unknown_field`), so the answer decides between the reused
+ * control port and the legacy single-shot call. The probe carries no
+ * `request_id` itself and no extension or user state, and the capability is
+ * cached for the service-worker lifetime. Capability, not a version guess.
+ */
+async function nativeArtifactRequestIdSupported(timeoutMs = 2_000) {
+  if (nativeArtifactRequestIdSupport !== null) return nativeArtifactRequestIdSupport;
+  // No `connectNative` is an environment fact, not a host answer: do not cache
+  // it, so a later environment that does have the port still probes once.
+  if (!globalThis.chrome?.runtime?.connectNative) return false;
+  let port;
+  try {
+    port = chrome.runtime.connectNative(HERDR_NATIVE_HOST);
+  } catch (_) {
+    nativeArtifactRequestIdSupport = false;
+    return false;
+  }
+  const boundedTimeout = Math.max(500, Math.min(Number(timeoutMs) || 2_000, 5_000));
+  const response = await new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(null), boundedTimeout);
+    try {
+      port.onMessage.addListener((value) => finish(value && typeof value === "object" ? value : null));
+      port.onDisconnect.addListener(() => finish(null));
+      port.postMessage({ type: "native_host_capabilities" });
+    } catch (_) {
+      finish(null);
+    }
+  });
+  try { port.disconnect(); } catch (_) {}
+  nativeArtifactRequestIdSupport = response?.capabilities?.artifact_capture_request_id === true;
+  return nativeArtifactRequestIdSupport;
+}
+
 function nativePortMessage(message, timeoutMs = 30_000) {
   if (!globalThis.chrome?.runtime?.connectNative) return Promise.resolve(null);
   let port;
@@ -116,12 +185,14 @@ function nativePortMessage(message, timeoutMs = 30_000) {
   }
   if (!port) return Promise.resolve(null);
   const requestId = `native-${++nativeControlSequence}`;
+  const sideEffect = nativeMessageHasSideEffects(message);
   const boundedTimeout = Math.max(1_000, Math.min(Number(timeoutMs) || 30_000, 60_000));
   return new Promise((resolve) => {
     clearNativeControlIdleTimer();
-    const timer = setTimeout(() => {
+    const entry = { requestId, resolve, timer: null, sideEffect };
+    entry.timer = setTimeout(() => {
       if (!nativeControlPending.delete(requestId)) return;
-      resolve({ ok: false, error: "native-host-timeout" });
+      resolve(sideEffect ? nativeUnknownDeliveryFailure() : { ok: false, error: "native-host-timeout" });
       nativeControlLegacyResponseSafe = false;
       if (nativeControlPending.size === 0 && nativeControlPort === port) {
         nativeControlDisconnected(port, "native-host-timeout");
@@ -129,12 +200,12 @@ function nativePortMessage(message, timeoutMs = 30_000) {
       }
     }, boundedTimeout);
     if (nativeControlPending.size > 0) nativeControlLegacyResponseSafe = false;
-    nativeControlPending.set(requestId, { requestId, resolve, timer });
+    nativeControlPending.set(requestId, entry);
     try {
       port.postMessage({ ...message, request_id: requestId });
     } catch (error) {
       nativeControlPending.delete(requestId);
-      clearTimeout(timer);
+      clearTimeout(entry.timer);
       nativeControlDisconnected(port, error?.message || error || "native-host-error");
       try { port.disconnect(); } catch (_) {}
       resolve(normalizedNativeFailure(error?.message || error || "native-host-error"));
@@ -165,7 +236,8 @@ function legacyNativeMessage(message) {
   });
 }
 
-async function nativeMessage(message, timeoutMs = 30_000) {
+async function nativeMessage(message, timeoutMs = 30_000, options = {}) {
+  if (options.allowRequestId === false) return legacyNativeMessage(message);
   const response = await nativePortMessage(message, timeoutMs);
   return response ?? legacyNativeMessage(message);
 }
@@ -236,7 +308,9 @@ export async function captureImageArtifactNative(artifact) {
     bytes_b64: artifact.bytes_b64,
   };
   if (artifact.sha256 != null) strict.sha256 = artifact.sha256;
-  return nativeMessage({ type: "artifact_capture", ...strict }, 60_000);
+  return nativeMessage({ type: "artifact_capture", ...strict }, 60_000, {
+    allowRequestId: await nativeArtifactRequestIdSupported(),
+  });
 }
 
 // ChatGPT generated-image capture keeps its existing public helper and wire shape.
@@ -426,6 +500,7 @@ export function resetLocalAuth() {
   // Rebuilding the event stream must not cancel control requests that may
   // already have reached the runtime. Close only an idle control port.
   if (nativeControlPending.size > 0) return;
+  nativeArtifactRequestIdSupport = null;
   clearNativeControlIdleTimer();
   const port = nativeControlPort;
   nativeControlPort = null;

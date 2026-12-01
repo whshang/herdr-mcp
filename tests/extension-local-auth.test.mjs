@@ -701,3 +701,181 @@ test("generated-image capture forwards only the strict non-secret artifact shape
     globalThis.chrome = oldChrome;
   }
 });
+
+test("user keeps native artifacts on the reused control port | Given a host that advertises artifact_capture request_id support | When an image artifact is captured | Then one correlated control message carries it", async () => {
+  const oldChrome = globalThis.chrome;
+  const probeMessages = [];
+  const controlMessages = [];
+  globalThis.chrome = {
+    runtime: {
+      lastError: null,
+      connectNative() {
+        let messageListener = null;
+        return {
+          onMessage: { addListener(fn) { messageListener = fn; } },
+          onDisconnect: { addListener() {} },
+          disconnect() {},
+          postMessage(message) {
+            if (message?.type === "native_host_capabilities") {
+              probeMessages.push(message);
+              messageListener?.({
+                ok: true,
+                type: "native_host_capabilities",
+                capabilities: { control_reuse: true, artifact_capture_request_id: true },
+              });
+              return;
+            }
+            controlMessages.push(message);
+            messageListener?.({
+              request_id: message.request_id,
+              ok: true,
+              type: "artifact_capture",
+              artifact: { artifact_id: "0123456789abcdef0123456789abcdef" },
+            });
+          },
+        };
+      },
+    },
+  };
+  try {
+    const result = await captureImageArtifactNative({
+      source_id: "bp_" + "a".repeat(64),
+      artifact_key: "screenshot_1_deadbeef",
+      mime: "image/jpeg",
+      bytes_b64: "/9j/4AAQSkZJRg==",
+    });
+    assert.equal(result.ok, true, `unexpected result: ${JSON.stringify(result)}`);
+    assert.equal(result.artifact.artifact_id, "0123456789abcdef0123456789abcdef");
+    assert.equal(probeMessages.length, 1);
+    assert.equal(probeMessages[0].type, "native_host_capabilities");
+    assert.equal(probeMessages[0].request_id, undefined);
+    assert.equal(controlMessages.length, 1);
+    assert.equal(controlMessages[0].type, "artifact_capture");
+    assert.match(controlMessages[0].request_id, /^native-\d+$/);
+    assert.equal(controlMessages[0].conversation_id, "bp_" + "a".repeat(64));
+    assert.equal(JSON.stringify(controlMessages[0]).includes("cookie"), false);
+
+    // A second capture reuses the cached capability instead of probing again.
+    const second = await captureImageArtifactNative({
+      source_id: "bp_" + "a".repeat(64),
+      artifact_key: "screenshot_2_deadbeef",
+      mime: "image/jpeg",
+      bytes_b64: "/9j/4AAQSkZJRg==",
+    });
+    assert.equal(second.ok, true);
+    assert.equal(probeMessages.length, 1);
+    assert.equal(controlMessages.length, 2);
+  } finally {
+    resetLocalAuth();
+    globalThis.chrome = oldChrome;
+  }
+});
+
+test("user still captures artifacts against an old host | Given a host that rejects the capability probe | When an image artifact is captured | Then the legacy single-shot call carries no request_id", async () => {
+  const oldChrome = globalThis.chrome;
+  const probeMessages = [];
+  const legacyMessages = [];
+  globalThis.chrome = {
+    runtime: {
+      lastError: null,
+      connectNative() {
+        let messageListener = null;
+        return {
+          onMessage: { addListener(fn) { messageListener = fn; } },
+          onDisconnect: { addListener() {} },
+          disconnect() {},
+          postMessage(message) {
+            // An old host has no capability message type: it refuses it and the
+            // extension must stop adding the envelope id for artifact capture.
+            probeMessages.push(message);
+            messageListener?.({ ok: false, error: "unsupported_message" });
+          },
+        };
+      },
+      sendNativeMessage(host, message, callback) {
+        assert.equal(host, HERDR_NATIVE_HOST);
+        legacyMessages.push(message);
+        callback({ ok: true, artifact_id: "0123456789abcdef0123456789abcdef" });
+      },
+    },
+  };
+  try {
+    const result = await captureImageArtifactNative({
+      source_id: "bp_" + "a".repeat(64),
+      artifact_key: "screenshot_1_deadbeef",
+      mime: "image/jpeg",
+      bytes_b64: "/9j/4AAQSkZJRg==",
+    });
+    assert.equal(result.ok, true);
+    assert.equal(probeMessages.length, 1);
+    assert.equal(probeMessages[0].request_id, undefined);
+    assert.equal(legacyMessages.length, 1);
+    assert.equal(legacyMessages[0].type, "artifact_capture");
+    assert.equal(legacyMessages[0].request_id, undefined);
+  } finally {
+    resetLocalAuth();
+    globalThis.chrome = oldChrome;
+  }
+});
+
+test("user is told when a mutating call may already have run | Given a POST is in flight on the control port | When the port disconnects | Then the failure is marked delivery-unknown instead of not-executed", async () => {
+  const oldChrome = globalThis.chrome;
+  const disconnectListeners = [];
+  const messages = [];
+  globalThis.chrome = {
+    runtime: {
+      lastError: null,
+      connectNative() {
+        return {
+          onMessage: { addListener() {} },
+          onDisconnect: { addListener(fn) { disconnectListeners.push(fn); } },
+          disconnect() {},
+          postMessage(message) { messages.push(message); },
+        };
+      },
+    },
+  };
+  try {
+    const pending = localHerdrFetch("http://127.0.0.1:8772/extension/browser/actuation", {
+      method: "POST",
+      body: JSON.stringify({ operation: "click" }),
+      nativeTimeoutMs: 5_000,
+    });
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].method, "POST");
+    for (const fn of disconnectListeners) fn();
+    // `native-host-delivery-unknown` is the only code a caller may not retry: the
+    // host may already have executed the mutation.
+    await assert.rejects(pending, /native-host-delivery-unknown/);
+    await assert.rejects(pending, (error) => !/native-host-empty-response/.test(String(error?.message)));
+  } finally {
+    resetLocalAuth();
+    globalThis.chrome = oldChrome;
+  }
+});
+
+test("user can still retry an interrupted read | Given a read is in flight on the control port | When the port disconnects | Then the failure keeps the retryable not-executed code", async () => {
+  const oldChrome = globalThis.chrome;
+  const disconnectListeners = [];
+  globalThis.chrome = {
+    runtime: {
+      lastError: null,
+      connectNative() {
+        return {
+          onMessage: { addListener() {} },
+          onDisconnect: { addListener(fn) { disconnectListeners.push(fn); } },
+          disconnect() {},
+          postMessage() {},
+        };
+      },
+    },
+  };
+  try {
+    const pending = localHerdrFetch("http://127.0.0.1:8772/push/state");
+    for (const fn of disconnectListeners) fn();
+    await assert.rejects(pending, /native-host-empty-response/);
+  } finally {
+    resetLocalAuth();
+    globalThis.chrome = oldChrome;
+  }
+});
