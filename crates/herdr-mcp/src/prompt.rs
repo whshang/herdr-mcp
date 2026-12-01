@@ -573,6 +573,8 @@ struct PromptRegistryInner {
     spawn_early_exit_watch_disabled: AtomicBool,
     #[cfg(test)]
     clock: Option<Arc<AtomicU64>>,
+    #[cfg(test)]
+    core_socket_override: Mutex<Option<PathBuf>>,
     records: Mutex<HashMap<String, PromptRecord>>,
     handoff_injected_panes: Mutex<HashSet<String>>,
     store: Option<Arc<Mutex<StateStore>>>,
@@ -619,6 +621,49 @@ impl PromptRegistry {
         Self::default()
     }
 
+    /// Test-only: pin an isolated mock `herdr-core` Unix socket path on this
+    /// registry so parallel cross-runtime dispatch tests never touch process env.
+    #[cfg(test)]
+    pub(crate) fn set_core_socket_for_test(&self, socket: PathBuf) {
+        if let Ok(mut guard) = self.inner.core_socket_override.lock() {
+            *guard = Some(socket);
+        }
+    }
+
+    fn send_to_core_terminal(
+        &self,
+        terminal: &str,
+        text: &str,
+        expected_core_target: Option<&Value>,
+    ) -> Value {
+        #[allow(unused_mut)]
+        let mut selection = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "default",
+            herdr_core_socket: None,
+        };
+        #[cfg(test)]
+        if let Ok(guard) = self.inner.core_socket_override.lock()
+            && let Some(socket) = guard.as_ref()
+        {
+            selection.herdr_core_socket = Some(socket.clone());
+        }
+        let mut params = serde_json::Map::new();
+        params.insert("terminal".to_owned(), json!(terminal));
+        params.insert("text".to_owned(), json!(text));
+        params.insert("force".to_owned(), json!(false));
+        params.insert("wait".to_owned(), json!(false));
+        if let Some(expected) = expected_core_target {
+            params.insert("expected_core_target".to_owned(), expected.clone());
+        }
+        crate::runtime_adapter::herdr_core_explicit_readonly_call(
+            &selection,
+            None,
+            crate::progressive_skills::CORE_TERMINALS_SEND_METHOD,
+            &Value::Object(params),
+        )
+    }
+
     /// Disable the S5 post-readiness early-exit watch for this registry.
     ///
     /// Test-only: a scripted Herdr fake answers one fixed sequence regardless of
@@ -641,6 +686,8 @@ impl PromptRegistry {
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 #[cfg(test)]
                 clock: None,
+                #[cfg(test)]
+                core_socket_override: Mutex::new(None),
                 records: Mutex::new(HashMap::new()),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
@@ -663,6 +710,8 @@ impl PromptRegistry {
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 #[cfg(test)]
                 clock: None,
+                #[cfg(test)]
+                core_socket_override: Mutex::new(None),
                 records: Mutex::new(HashMap::new()),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
@@ -692,6 +741,8 @@ impl PromptRegistry {
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 #[cfg(test)]
                 clock: None,
+                #[cfg(test)]
+                core_socket_override: Mutex::new(None),
                 records: Mutex::new(HashMap::new()),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
@@ -927,14 +978,17 @@ impl PromptRegistry {
             .and_then(|pane_id| self.workspace_for_pane(pane_id));
         let baseline_status = before.and_then(|state| state.agent_status.clone());
         let baseline_seq = before.and_then(|state| state.state_change_seq);
-        let mut lifecycle = if baseline_status.as_deref() == Some("working") {
+        let is_core_target = target.starts_with("core:");
+        let mut lifecycle = if is_core_target && submitted == Some(true) {
+            PromptTaskLifecycle::Running
+        } else if baseline_status.as_deref() == Some("working") {
             PromptTaskLifecycle::AwaitingPriorSettle
         } else if submitted.is_none() {
             PromptTaskLifecycle::DeliveryUncertain
         } else {
             PromptTaskLifecycle::AwaitingActivity
         };
-        let mut activity_observed = false;
+        let mut activity_observed = is_core_target && submitted == Some(true);
         // This is the Runtime-owned turn envelope for this submission. It is
         // stable immediately, while exact_native_turn remains false until Herdr
         // exposes a native prompt-turn identity.
@@ -2414,12 +2468,10 @@ impl PromptRegistry {
     }
 
     fn deliver_budget_event(&self, task_id: &str, event: &str, now: u64, interrupt: bool) {
-        let Some(client) = self.inner.client.as_ref() else {
-            return;
-        };
         let Ok(Some(task)) = self.load_task(task_id) else {
             return;
         };
+        let tui_client = self.inner.client.as_ref();
         let mut notification_state = "not_attempted".to_owned();
         let mut notification_error: Option<String> = None;
         if let Some(parent_target) = task.parent_target.as_deref() {
@@ -2427,27 +2479,53 @@ impl PromptRegistry {
                 "Herdr child-task budget event: {event} for task {} (child {}). The task is still running; this is a notification, not a completion. Inspect it with agent status/inbox before deciding to wait, interrupt, or re-dispatch.",
                 task.task_id, task.target
             );
-            match client.call_with_timeout(
-                "agent.prompt",
-                json!({"target": parent_target, "text": text}),
-                Duration::from_secs(10),
-            ) {
-                Ok(_) => notification_state = "delivered".to_owned(),
-                Err(error) => {
-                    notification_state = if definitely_not_delivered(&error) {
-                        "not_delivered".to_owned()
+            if let Some(core_terminal) = parent_target.strip_prefix("core:") {
+                // #1108: route budget notifications for a `core:<terminal>` parent
+                // through `herdr_mcp.core.terminals.send` (zero fallback to TUI).
+                let send_result = self.send_to_core_terminal(core_terminal, &text, None);
+                if send_result.get("ok").and_then(Value::as_bool) == Some(true) {
+                    notification_state = "delivered".to_owned();
+                } else {
+                    let definitely_not_delivered =
+                        send_result.get("delivery_state").and_then(Value::as_str)
+                            == Some("not_delivered");
+                    notification_state = if definitely_not_delivered {
+                        "pending".to_owned()
                     } else {
                         "uncertain".to_owned()
                     };
-                    notification_error = Some(truncate_chars(&error.message, 512));
+                    let error_message = send_result
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .or_else(|| send_result.get("code").and_then(Value::as_str))
+                        .unwrap_or("herdr-core budget notification failed");
+                    notification_error = Some(truncate_chars(error_message, 512));
                 }
+            } else if let Some(client) = tui_client {
+                match client.call_with_timeout(
+                    "agent.prompt",
+                    json!({"target": parent_target, "text": text}),
+                    Duration::from_secs(10),
+                ) {
+                    Ok(_) => notification_state = "delivered".to_owned(),
+                    Err(error) => {
+                        notification_state = if definitely_not_delivered(&error) {
+                            "not_delivered".to_owned()
+                        } else {
+                            "uncertain".to_owned()
+                        };
+                        notification_error = Some(truncate_chars(&error.message, 512));
+                    }
+                }
+            } else {
+                return;
             }
         }
         // A recovered sweep passes `interrupt=false`: never replay a C-c whose
         // first delivery crashed between persist and send. The row's `pending`
         // interrupt is finalized as `uncertain` below (S5 review P2-1).
         let interrupt_state = if interrupt {
-            Some(self.interrupt_task_pane(client, &task))
+            tui_client.map(|client| self.interrupt_task_pane(client, &task))
         } else {
             None
         };
@@ -2550,15 +2628,21 @@ impl PromptRegistry {
         if !trigger.is_terminal() || trigger.notification_state != "pending" {
             return;
         }
-        let Some(client) = self.inner.client.as_ref() else {
-            return;
+        let core_parent_terminal = parent_target.strip_prefix("core:");
+        let tui_client = if core_parent_terminal.is_some() {
+            None
+        } else {
+            let Some(client) = self.inner.client.as_ref() else {
+                return;
+            };
+            let Some(parent_state) = agent_state_of(client, parent_target) else {
+                return;
+            };
+            if !matches!(parent_state.agent_status.as_deref(), Some("idle" | "done")) {
+                return;
+            }
+            Some(client)
         };
-        let Some(parent_state) = agent_state_of(client, parent_target) else {
-            return;
-        };
-        if !matches!(parent_state.agent_status.as_deref(), Some("idle" | "done")) {
-            return;
-        }
 
         let Ok(all_tasks) = self.list_tasks(512) else {
             return;
@@ -2631,6 +2715,46 @@ impl PromptRegistry {
         );
         let text = lines.join("\n");
 
+        if let Some(core_terminal) = core_parent_terminal {
+            // #1108: notify a `core:<terminal>` parent via the explicit Core
+            // send surface (force=false, wait=false, zero fallback to TUI).
+            let send_result = self.send_to_core_terminal(core_terminal, &text, None);
+            let finished_at = now_ms();
+            if send_result.get("ok").and_then(Value::as_bool) == Some(true) {
+                for task in &mut pending {
+                    task.notification_state = "delivered".to_owned();
+                    task.notification_at_ms = Some(finished_at);
+                    task.notification_error = None;
+                    task.updated_at_ms = finished_at;
+                    let _ = self.save_task(task, None);
+                }
+            } else {
+                let definitely_not_delivered =
+                    send_result.get("delivery_state").and_then(Value::as_str)
+                        == Some("not_delivered");
+                let error_message = send_result
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| send_result.get("code").and_then(Value::as_str))
+                    .unwrap_or("herdr-core parent notification failed");
+                for task in &mut pending {
+                    task.notification_state = if definitely_not_delivered {
+                        "pending".to_owned()
+                    } else {
+                        "uncertain".to_owned()
+                    };
+                    task.notification_at_ms = Some(finished_at);
+                    task.notification_error = Some(truncate_chars(error_message, 512));
+                    task.updated_at_ms = finished_at;
+                    let _ = self.save_task(task, None);
+                }
+            }
+            return;
+        }
+
+        let Some(client) = tui_client else {
+            return;
+        };
         let outcome = client.call_with_timeout(
             "agent.prompt",
             json!({"target": parent_target, "text": text}),
@@ -2693,6 +2817,12 @@ impl PromptRegistry {
             self.save_task(&task, None)?;
             self.maybe_notify_parent_locked(&task);
             return self.load_task(task_id);
+        }
+        // #1108: Core tasks are driven by explicit `herdr-mcp agent report`
+        // (heartbeat / worker_done) rather than TUI EventCache cursors; never
+        // reconcile them against TUI boot epochs or activity-start timeouts.
+        if task.target.starts_with("core:") {
+            return Ok(Some(task));
         }
         let mut changed = false;
         if task.lifecycle == PromptTaskLifecycle::AwaitingActivity
@@ -4439,6 +4569,180 @@ fn annotate_idempotency_persistence(mut result: Value, persistence_error: Value)
     result
 }
 
+/// Explicit cross-runtime target addressing (#1108):
+/// - `tui:<pane_id|agent_name|role>` -> Herdr TUI (normalized to `<id>` in ledger)
+/// - `core:<terminal>` -> Herdr app / `herdr-core` (canonical ledger key `core:<terminal>`)
+/// - Bare legacy TUI pane ID (`w1:p1`) or agent name (`reviewer`) / role (`@idle`) -> Herdr TUI
+///
+/// Any unknown scheme (e.g. `app:t1`, `ssh:box`), cross-runtime format mismatch
+/// (e.g. `core:w1:p1`, `tui:machine/t7`, bare `machine/t7`), or malformed ID is
+/// rejected fail-closed with `not_delivered` and `fallback_allowed: false`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RuntimeTarget {
+    Tui { id: String, explicit: bool },
+    Core { terminal: String },
+}
+
+fn runtime_target_invalid(message: impl Into<String>) -> Value {
+    json!({
+        "ok": false,
+        "code": "invalid_params",
+        "message": message.into(),
+        "delivery_state": "not_delivered",
+        "fallback_allowed": false,
+        "retryable": false,
+    })
+}
+
+fn is_legacy_tui_pane_id(raw: &str) -> bool {
+    let Some((workspace, pane)) = raw.split_once(':') else {
+        return false;
+    };
+    if pane.contains(':') {
+        return false;
+    }
+    let Some(w_digits) = workspace.strip_prefix('w') else {
+        return false;
+    };
+    let Some(p_digits) = pane.strip_prefix('p') else {
+        return false;
+    };
+    !w_digits.is_empty()
+        && w_digits.bytes().all(|b| b.is_ascii_digit())
+        && !p_digits.is_empty()
+        && p_digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+impl RuntimeTarget {
+    pub(crate) fn parse(raw: &str, allow_role: bool) -> Result<Self, Value> {
+        if raw.is_empty() || raw.len() > 256 {
+            return Err(runtime_target_invalid(
+                "target must be a non-empty string up to 256 bytes",
+            ));
+        }
+        if raw != raw.trim()
+            || raw.chars().any(char::is_control)
+            || raw.contains(char::is_whitespace)
+        {
+            return Err(runtime_target_invalid(
+                "target must not contain whitespace or control characters",
+            ));
+        }
+        if let Some(rest) = raw.strip_prefix("tui:") {
+            if rest.is_empty() {
+                return Err(runtime_target_invalid(
+                    "tui: target must include a non-empty pane ID, agent name, or role",
+                ));
+            }
+            if rest.starts_with("tui:") || rest.starts_with("core:") {
+                return Err(runtime_target_invalid(
+                    "target must not repeat a runtime scheme prefix",
+                ));
+            }
+            if rest.contains('/') {
+                return Err(runtime_target_invalid(
+                    "tui: target must not use herdr-core machine/terminal '/' format",
+                ));
+            }
+            if rest.starts_with('@') {
+                if !allow_role {
+                    return Err(runtime_target_invalid(
+                        "role selector target is not valid in this position",
+                    ));
+                }
+                return Ok(Self::Tui {
+                    id: rest.to_owned(),
+                    explicit: true,
+                });
+            }
+            if rest.contains(':') && !is_legacy_tui_pane_id(rest) {
+                return Err(runtime_target_invalid(
+                    "tui: target with ':' must be a valid TUI pane ID (e.g. tui:w1:p1)",
+                ));
+            }
+            return Ok(Self::Tui {
+                id: rest.to_owned(),
+                explicit: true,
+            });
+        }
+        if let Some(rest) = raw.strip_prefix("core:") {
+            if rest.is_empty() || rest.len() > 128 {
+                return Err(runtime_target_invalid(
+                    "core: target must include a non-empty terminal address up to 128 bytes",
+                ));
+            }
+            if rest.starts_with("core:") || rest.starts_with("tui:") {
+                return Err(runtime_target_invalid(
+                    "target must not repeat a runtime scheme prefix",
+                ));
+            }
+            if rest.starts_with('@') {
+                return Err(runtime_target_invalid(
+                    "role selector is not supported for core: targets",
+                ));
+            }
+            if rest.contains(':') {
+                return Err(runtime_target_invalid(
+                    "core: target must be a herdr-core terminal address (e.g. core:t16), not a TUI pane ID",
+                ));
+            }
+            return Ok(Self::Core {
+                terminal: rest.to_owned(),
+            });
+        }
+        if raw.starts_with('@') {
+            if !allow_role {
+                return Err(runtime_target_invalid(
+                    "role selector target is not valid in this position",
+                ));
+            }
+            return Ok(Self::Tui {
+                id: raw.to_owned(),
+                explicit: false,
+            });
+        }
+        if raw.contains(':') {
+            if is_legacy_tui_pane_id(raw) {
+                return Ok(Self::Tui {
+                    id: raw.to_owned(),
+                    explicit: false,
+                });
+            }
+            return Err(runtime_target_invalid(
+                "invalid target runtime scheme; expected tui:<pane_id|agent> or core:<terminal>",
+            ));
+        }
+        if raw.contains('/') {
+            return Err(runtime_target_invalid(
+                "bare target containing '/' is ambiguous; use explicit core:<terminal> or independent machine/device_id fields",
+            ));
+        }
+        if !allow_role && raw.starts_with('@') {
+            return Err(runtime_target_invalid(
+                "role selector target is not valid in this position",
+            ));
+        }
+        Ok(Self::Tui {
+            id: raw.to_owned(),
+            explicit: false,
+        })
+    }
+
+    pub(crate) fn canonical_key(&self) -> String {
+        match self {
+            Self::Tui { id, .. } => id.clone(),
+            Self::Core { terminal } => format!("core:{terminal}"),
+        }
+    }
+
+    pub(crate) fn core_terminal(&self) -> Option<&str> {
+        match self {
+            Self::Core { terminal } => Some(terminal.as_str()),
+            Self::Tui { .. } => None,
+        }
+    }
+}
+
 pub const AGENT_TASK_DISPATCH_METHOD: &str = "herdr_mcp.agent.task.dispatch";
 pub const AGENT_TASK_REPORT_METHOD: &str = "herdr_mcp.agent.task.report";
 pub const AGENT_TASK_STATUS_METHOD: &str = "herdr_mcp.agent.task.status";
@@ -4467,27 +4771,43 @@ pub fn task_call_with_parent_session(
                 let Some(key) = key_value.as_str() else {
                     return invalid("idempotency_key must be a string");
                 };
-                let Some(target) = params.get("target").and_then(Value::as_str) else {
+                let Some(raw_target) = params.get("target").and_then(Value::as_str) else {
                     return invalid("target is required for idempotency lookup");
                 };
-                if key.is_empty() || key.len() > 256 || target.is_empty() || target.len() > 256 {
+                if key.is_empty()
+                    || key.len() > 256
+                    || raw_target.is_empty()
+                    || raw_target.len() > 256
+                {
                     return invalid("invalid idempotency_key or target length");
                 }
                 if params.get("task_id").is_some() {
                     return invalid("choose task_id or idempotency_key, not both");
                 }
-                return registry.task_status_by_idempotency(key, target, caller_parent_session_ref);
+                let parsed_target = match RuntimeTarget::parse(raw_target, true) {
+                    Ok(parsed) => parsed,
+                    Err(error) => return error,
+                };
+                let canonical_target = parsed_target.canonical_key();
+                return registry.task_status_by_idempotency(
+                    key,
+                    &canonical_target,
+                    caller_parent_session_ref,
+                );
             }
             if params.get("task_id").is_none()
                 && let Some(target_value) = params.get("target")
             {
-                let Some(target) = target_value.as_str() else {
+                let Some(raw_target) = target_value.as_str() else {
                     return invalid("target must be a string");
                 };
-                if target.is_empty() || target.len() > 256 {
-                    return invalid("target must be a non-empty string up to 256 bytes");
-                }
-                return registry.task_status_by_target(target, caller_parent_session_ref);
+                let parsed_target = match RuntimeTarget::parse(raw_target, true) {
+                    Ok(parsed) => parsed,
+                    Err(error) => return error,
+                };
+                let canonical_target = parsed_target.canonical_key();
+                return registry
+                    .task_status_by_target(&canonical_target, caller_parent_session_ref);
             }
             let Some(task_id) = params.get("task_id").and_then(Value::as_str) else {
                 return invalid("task_id is required");
@@ -4503,7 +4823,15 @@ pub fn task_call_with_parent_session(
         }
         AGENT_TASK_INBOX_METHOD => {
             let workspace_id = params.get("workspace_id").and_then(Value::as_str);
-            let parent_target = params.get("parent_target").and_then(Value::as_str);
+            let normalized_parent_target = match params.get("parent_target") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => match RuntimeTarget::parse(raw, false) {
+                    Ok(parsed) => Some(parsed.canonical_key()),
+                    Err(error) => return error,
+                },
+                Some(_) => return invalid("parent_target must be a string"),
+            };
+            let parent_target = normalized_parent_target.as_deref();
             let parent_session_ref = caller_parent_session_ref
                 .or_else(|| params.get("parent_session_ref").and_then(Value::as_str));
             let include_acknowledged = params
@@ -4613,14 +4941,21 @@ pub fn task_call_with_parent_session(
                 if params.get("before_ms").is_some() && before_ms.is_none() {
                     return invalid("before_ms must be an integer");
                 }
+                let normalized_target = match target {
+                    None => None,
+                    Some(raw) => match RuntimeTarget::parse(raw, true) {
+                        Ok(parsed) => Some(parsed.canonical_key()),
+                        Err(error) => return error,
+                    },
+                };
                 if workspace_id.is_some()
-                    || target.is_some()
+                    || normalized_target.is_some()
                     || before_ms.is_some()
                     || caller_parent_session_ref.is_some()
                 {
                     return registry.task_ack_scoped(
                         workspace_id,
-                        target,
+                        normalized_target.as_deref(),
                         before_ms,
                         caller_parent_session_ref,
                     );
@@ -4677,7 +5012,11 @@ fn delegation_guard(
     parent_target: &str,
 ) -> Option<Value> {
     let target_pane = target_state.and_then(|state| state.pane_id.as_deref());
-    let parent_pane = agent_state_of(client, parent_target).and_then(|state| state.pane_id);
+    let parent_pane = if parent_target.starts_with("core:") {
+        None
+    } else {
+        agent_state_of(client, parent_target).and_then(|state| state.pane_id)
+    };
     let same_target = parent_target == target
         || parent_pane
             .as_deref()
@@ -5113,21 +5452,33 @@ pub fn run_with_parent_session(
         Ok(spawn) => spawn,
         Err(error) => return error,
     };
-    let target = match &spawn {
+    let parsed_target = match &spawn {
         Some(_) => {
             if args.get("target").is_some() {
                 return spawn_invalid(
                     "target and spawn are mutually exclusive: use spawn to create a new agent, or target to reuse an existing one",
                 );
             }
-            ""
+            None
         }
         None => match required_str(args, "target") {
             Ok("") => return invalid("target must not be empty"),
-            Ok(value) => value,
+            Ok(value) => match RuntimeTarget::parse(value, true) {
+                Ok(parsed) => Some(parsed),
+                Err(error) => return error,
+            },
             Err(error) => return error,
         },
     };
+    let core_target_terminal = parsed_target
+        .as_ref()
+        .and_then(RuntimeTarget::core_terminal)
+        .map(str::to_owned);
+    let canonical_target_owned = parsed_target
+        .as_ref()
+        .map(RuntimeTarget::canonical_key)
+        .unwrap_or_default();
+    let target = canonical_target_owned.as_str();
     // S4: an explicit repair redispatch names the terminal receipt it repairs.
     // The per-receipt budget is spent before any socket call, so an exhausted
     // budget is `not_delivered` by construction (nothing was submitted).
@@ -5149,9 +5500,13 @@ pub fn run_with_parent_session(
             "repair_of cannot be combined with spawn: a repair redispatches to an existing target",
         );
     }
-    let role = match role_targets::RoleTarget::parse(target) {
-        Ok(role) => role,
-        Err(error) => return error,
+    let role = if core_target_terminal.is_some() {
+        None
+    } else {
+        match role_targets::RoleTarget::parse(target) {
+            Ok(role) => role,
+            Err(error) => return error,
+        }
     };
     let workspace_id = match optional_str(args, "workspace_id") {
         Ok(value) => value,
@@ -5208,10 +5563,15 @@ pub fn run_with_parent_session(
             "idempotency_key is required with spawn: a replay must never create a second pane, tab or agent",
         );
     }
-    let parent_target = match optional_str(args, "parent_target") {
-        Ok(value) => value,
+    let parsed_parent_target = match optional_str(args, "parent_target") {
+        Ok(Some(raw)) => match RuntimeTarget::parse(raw, false) {
+            Ok(parsed) => Some(parsed.canonical_key()),
+            Err(error) => return error,
+        },
+        Ok(None) => None,
         Err(error) => return error,
     };
+    let parent_target = parsed_parent_target.as_deref();
     let stall_after_ms = match args.get("stall_after_ms") {
         None => None,
         Some(value) => match value.as_u64() {
@@ -5239,6 +5599,11 @@ pub fn run_with_parent_session(
     };
     if on_budget.is_some() && max_runtime_ms.is_none() && stall_after_ms.is_none() {
         return invalid("on_budget requires max_runtime_ms or stall_after_ms");
+    }
+    if core_target_terminal.is_some() && on_budget == Some("interrupt") {
+        return runtime_target_invalid(
+            "on_budget=\"interrupt\" is not supported for core:<terminal> targets; use on_budget=\"notify\" or omit on_budget",
+        );
     }
     let inject_task_identity = match args.get("inject_task_identity") {
         None => false,
@@ -5391,11 +5756,12 @@ pub fn run_with_parent_session(
     } else {
         None
     };
-    let guard_observation = if role.is_none() && !target.is_empty() {
-        parent_target.and_then(|_| agent_state_of(client, target))
-    } else {
-        None
-    };
+    let guard_observation =
+        if role.is_none() && !target.is_empty() && core_target_terminal.is_none() {
+            parent_target.and_then(|_| agent_state_of(client, target))
+        } else {
+            None
+        };
     if role.is_none()
         // A spawn has no pane yet; its delegation guard runs after the pane
         // and agent exist (see below).
@@ -5498,14 +5864,18 @@ pub fn run_with_parent_session(
     };
     let target = dispatched_target.as_str();
     let start_cursor = registry.current_task_cursor();
-    let before = match &spawn_outcome {
-        Some(outcome) => outcome.before.clone(),
-        None => resolution
-            .as_ref()
-            .map(|resolved| resolved.before.clone())
-            .or(guard_observation),
-    }
-    .or_else(|| agent_state_of(client, target));
+    let before = if core_target_terminal.is_some() {
+        None
+    } else {
+        match &spawn_outcome {
+            Some(outcome) => outcome.before.clone(),
+            None => resolution
+                .as_ref()
+                .map(|resolved| resolved.before.clone())
+                .or(guard_observation),
+        }
+        .or_else(|| agent_state_of(client, target))
+    };
     let pane_id = before
         .as_ref()
         .and_then(|state| state.pane_id.as_deref())
@@ -5575,31 +5945,88 @@ pub fn run_with_parent_session(
             "\n[herdr-task task_id={task_id} dispatch_id={dispatch_id}]\nReport completion exactly once: herdr-mcp agent report --task-id {task_id} --dispatch-id {dispatch_id} --kind worker_done. For long tasks, report --kind heartbeat periodically."
         ));
     }
-    // Native Herdr 0.9.x wait is lifecycle/status based and cannot identify the
-    // prompt turn. Submit exactly once without native wait, then wait on the
-    // Runtime-owned task ledger below.
-    let params = json!({
-        "target": target,
-        "text": dispatch_text,
-    });
+    let mut result = if let Some(core_terminal) = core_target_terminal.as_deref() {
+        // #1108: route `core:<terminal>` targets strictly through the explicit
+        // `herdr_mcp.core.terminals.send` surface (force=false, wait=false,
+        // expected_core_target & HERDR_MCP_READONLY enforced; zero TUI fallback).
+        let core_send = registry.send_to_core_terminal(
+            core_terminal,
+            &dispatch_text,
+            args.get("expected_core_target"),
+        );
+        let ok = core_send.get("ok").and_then(Value::as_bool) == Some(true);
+        if ok {
+            json!({
+                "ok": true,
+                "target": target,
+                "terminal": core_terminal,
+                "runtime": "herdr-core",
+                "submitted": true,
+                "delivery_state": "delivered",
+                "fallback_allowed": false,
+                "dispatch_id": task_id,
+                "core_send": core_send,
+            })
+        } else {
+            let delivery_state = core_send
+                .get("delivery_state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let submitted = if delivery_state == "not_delivered" {
+                Value::Bool(false)
+            } else {
+                Value::Null
+            };
+            let code = core_send
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("herdr_core_send_failed");
+            let message = core_send
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("herdr-core terminal dispatch failed");
+            json!({
+                "ok": false,
+                "code": code,
+                "message": message,
+                "target": target,
+                "terminal": core_terminal,
+                "runtime": "herdr-core",
+                "submitted": submitted,
+                "delivery_state": delivery_state,
+                "fallback_allowed": false,
+                "retryable": false,
+                "dispatch_id": task_id,
+                "core_send": core_send,
+            })
+        }
+    } else {
+        // Native Herdr 0.9.x wait is lifecycle/status based and cannot identify the
+        // prompt turn. Submit exactly once without native wait, then wait on the
+        // Runtime-owned task ledger below.
+        let params = json!({
+            "target": target,
+            "text": dispatch_text,
+        });
 
-    // A spawn dispatch submits its prompt with only what is left of the chain
-    // the caller is waiting for; every other dispatch keeps the default budget.
-    let prompt_budget = spawn_outcome.as_ref().map_or_else(
-        || Duration::from_millis(DEFAULT_CALL_TIMEOUT_MS),
-        |outcome| outcome.prompt_timeout,
-    );
-    let mut result = match client.call_with_timeout("agent.prompt", params, prompt_budget) {
-        Ok(response) => prompt_success(
-            client,
-            target,
-            before.as_ref(),
-            false,
-            response,
-            idempotency_key.is_none(),
-            task_id,
-        ),
-        Err(error) => prompt_failure(client, target, before.as_ref(), false, error, task_id),
+        // A spawn dispatch submits its prompt with only what is left of the chain
+        // the caller is waiting for; every other dispatch keeps the default budget.
+        let prompt_budget = spawn_outcome.as_ref().map_or_else(
+            || Duration::from_millis(DEFAULT_CALL_TIMEOUT_MS),
+            |outcome| outcome.prompt_timeout,
+        );
+        match client.call_with_timeout("agent.prompt", params, prompt_budget) {
+            Ok(response) => prompt_success(
+                client,
+                target,
+                before.as_ref(),
+                false,
+                response,
+                idempotency_key.is_none(),
+                task_id,
+            ),
+            Err(error) => prompt_failure(client, target, before.as_ref(), false, error, task_id),
+        }
     };
     if let Some(audit) = dispatch_audit.as_mut() {
         let root = audit
@@ -5700,6 +6127,7 @@ pub fn run_with_parent_session(
             && !seq_advanced
             && !agent_busy_before
             && spawn_outcome.is_none()
+            && core_target_terminal.is_none()
         {
             let agent_kind = after
                 .as_ref()
@@ -11186,6 +11614,8 @@ mod tests {
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 #[cfg(test)]
                 clock: None,
+                #[cfg(test)]
+                core_socket_override: Mutex::new(None),
                 records: Mutex::new(HashMap::new()),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
@@ -11885,6 +12315,8 @@ mod tests {
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 #[cfg(test)]
                 clock: None,
+                #[cfg(test)]
+                core_socket_override: Mutex::new(None),
                 records: Mutex::new(HashMap::new()),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(Arc::clone(&store)),
@@ -13604,6 +14036,8 @@ mod tests {
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 #[cfg(test)]
                 clock: None,
+                #[cfg(test)]
+                core_socket_override: Mutex::new(None),
                 records: Mutex::new(HashMap::new()),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
@@ -14757,6 +15191,8 @@ mod tests {
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 #[cfg(test)]
                 clock: None,
+                #[cfg(test)]
+                core_socket_override: Mutex::new(None),
                 records: Mutex::new(HashMap::new()),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
@@ -14943,6 +15379,8 @@ mod tests {
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 #[cfg(test)]
                 clock: None,
+                #[cfg(test)]
+                core_socket_override: Mutex::new(None),
                 records: Mutex::new(HashMap::new()),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
@@ -16114,6 +16552,8 @@ mod tests {
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 #[cfg(test)]
                 clock: None,
+                #[cfg(test)]
+                core_socket_override: Mutex::new(None),
                 records: Mutex::new(HashMap::new()),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
@@ -17088,5 +17528,677 @@ mod tests {
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn cross_runtime_target_parsing_accepts_explicit_and_legacy_tui_and_rejects_mismatches() {
+        // Valid explicit TUI targets
+        assert_eq!(
+            RuntimeTarget::parse("tui:w1:p1", true).unwrap(),
+            RuntimeTarget::Tui {
+                id: "w1:p1".to_owned(),
+                explicit: true,
+            }
+        );
+        assert_eq!(
+            RuntimeTarget::parse("tui:w1:p1", true)
+                .unwrap()
+                .canonical_key(),
+            "w1:p1"
+        );
+        assert_eq!(
+            RuntimeTarget::parse("tui:reviewer", true)
+                .unwrap()
+                .canonical_key(),
+            "reviewer"
+        );
+        assert_eq!(
+            RuntimeTarget::parse("tui:@idle", true)
+                .unwrap()
+                .canonical_key(),
+            "@idle"
+        );
+
+        // Valid legacy bare TUI targets (backwards compatible)
+        assert_eq!(
+            RuntimeTarget::parse("w1:p1", true).unwrap().canonical_key(),
+            "w1:p1"
+        );
+        assert_eq!(
+            RuntimeTarget::parse("reviewer", true)
+                .unwrap()
+                .canonical_key(),
+            "reviewer"
+        );
+        assert_eq!(
+            RuntimeTarget::parse("@idle", true).unwrap().canonical_key(),
+            "@idle"
+        );
+
+        // Valid explicit Core targets
+        assert_eq!(
+            RuntimeTarget::parse("core:t16", true).unwrap(),
+            RuntimeTarget::Core {
+                terminal: "t16".to_owned(),
+            }
+        );
+        assert_eq!(
+            RuntimeTarget::parse("core:t16", true)
+                .unwrap()
+                .canonical_key(),
+            "core:t16"
+        );
+        assert_eq!(
+            RuntimeTarget::parse("core:macbookair/t7", true)
+                .unwrap()
+                .canonical_key(),
+            "core:macbookair/t7"
+        );
+
+        // Invalid schemes, cross-runtime format mismatches, and disallowed roles
+        for (raw, allow_role) in [
+            ("", true),
+            ("  w1:p1  ", true),
+            ("tui:", true),
+            ("core:", true),
+            ("tui:core:t16", true),
+            ("core:tui:w1:p1", true),
+            ("core:core:t16", true),
+            ("core:w1:p1", true),
+            ("tui:macbookair/t7", true),
+            ("macbookair/t7", true),
+            ("app:t16", true),
+            ("ssh:box", true),
+            ("herdr:w1:p1", true),
+            (":p1", true),
+            ("w1:t1", true),
+            ("core:@idle", true),
+            ("tui:@idle", false),
+            ("@idle", false),
+        ] {
+            let err = RuntimeTarget::parse(raw, allow_role).expect_err(&format!(
+                "expected rejection for raw={raw:?} allow_role={allow_role}"
+            ));
+            assert_eq!(err["ok"], json!(false));
+            assert_eq!(err["code"], json!("invalid_params"));
+            assert_eq!(err["delivery_state"], json!("not_delivered"));
+            assert_eq!(err["fallback_allowed"], json!(false));
+        }
+    }
+
+    #[cfg(unix)]
+    type RecordedCoreSends = Arc<Mutex<Vec<(String, String, Value)>>>;
+
+    #[cfg(unix)]
+    fn spawn_mock_herdr_core_for_prompt(
+        socket_path: &std::path::Path,
+        max_conns: usize,
+        drop_after_send: bool,
+    ) -> (RecordedCoreSends, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let _ = fs::remove_file(socket_path);
+        let listener = UnixListener::bind(socket_path).unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..max_conns {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap();
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "hello" => {
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "generation": 1,
+                                    "protocol": 1,
+                                    "version": "0.1.22",
+                                    "core_id": "core_prompt_test",
+                                    "methods": ["server.status", "terminal.list", "terminal.get", "terminal.read", "terminal.send"]
+                                }
+                            });
+                            writeln!(stream, "{reply}").unwrap();
+                            stream.flush().unwrap();
+                        }
+                        "terminal.send" => {
+                            let params = req.get("params").cloned().unwrap_or(json!({}));
+                            let terminal = params["terminal"].as_str().unwrap_or("").to_owned();
+                            let text = params["text"].as_str().unwrap_or("").to_owned();
+                            recorded_bg
+                                .lock()
+                                .unwrap()
+                                .push((terminal.clone(), text, params));
+                            if drop_after_send {
+                                drop(stream);
+                                break;
+                            }
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "terminal": terminal,
+                                    "delivered": true,
+                                    "turn": 1
+                                }
+                            });
+                            writeln!(stream, "{reply}").unwrap();
+                            stream.flush().unwrap();
+                        }
+                        _ => {
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": -32601, "message": "method not found"}
+                            });
+                            writeln!(stream, "{reply}").unwrap();
+                            stream.flush().unwrap();
+                        }
+                    }
+                }
+            }
+        });
+        (recorded, handle)
+    }
+
+    #[cfg(unix)]
+    fn portable_tmp_socket(label: &str) -> PathBuf {
+        let base = fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
+        base.join(format!(
+            "hc-p1108-{label}-{}-{}.sock",
+            std::process::id(),
+            now_ms()
+        ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_target_dispatch_inject_identity_report_heartbeat_done_and_unified_inbox_ack() {
+        let _env_guard = crate::test_env::lock();
+        let core_sock = portable_tmp_socket("core-full");
+        let _core_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        // 2 connections: 1 for dispatch terminal.send + 1 for core parent notification on worker_done
+        let (core_sends, core_server) = spawn_mock_herdr_core_for_prompt(&core_sock, 2, false);
+
+        let tui_sock = temp_socket();
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let tui_listener = refused_spawn_server(&tui_sock);
+        let tui_client = HerdrClient::new(&tui_sock);
+
+        let dir = env::temp_dir().join(format!("herdr-p1108-core-full-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open_in_dir(&dir, "state").unwrap()));
+        let registry = PromptRegistry::with_store_only(store);
+        registry.set_core_socket_for_test(core_sock.clone());
+
+        let args = json!({
+            "target": "core:t16",
+            "parent_target": "core:t2q",
+            "text": "Inspect the module and report back.",
+            "idempotency_key": "k-core-full-1",
+            "inject_task_identity": true,
+        });
+        let dispatched = run(&tui_client, &registry, &args);
+        assert_eq!(
+            dispatched["ok"],
+            json!(true),
+            "dispatch failed: {dispatched}"
+        );
+        assert_eq!(dispatched["runtime"], json!("herdr-core"));
+        assert_eq!(dispatched["delivery_state"], json!("delivered"));
+        assert_eq!(dispatched["fallback_allowed"], json!(false));
+        assert_eq!(dispatched["target"], json!("core:t16"));
+        let task_id = dispatched["task_id"].as_str().unwrap().to_owned();
+        let dispatch_id = dispatched["dispatch_id"].as_str().unwrap().to_owned();
+        assert_eq!(dispatched["task"]["lifecycle"], json!("running"));
+
+        // Replaying the same idempotency_key returns stored replay without a second send.
+        let replayed = run(&tui_client, &registry, &args);
+        assert_eq!(replayed["ok"], json!(true));
+        assert_eq!(replayed["task_id"], json!(task_id));
+        {
+            let sends = core_sends.lock().unwrap();
+            assert_eq!(sends.len(), 1);
+            assert_eq!(sends[0].0, "t16");
+            assert!(sends[0].1.contains(&format!(
+                "[herdr-task task_id={task_id} dispatch_id={dispatch_id}]"
+            )));
+            assert!(sends[0].1.contains("herdr-mcp agent report"));
+            assert_eq!(sends[0].2["force"], json!(false));
+        }
+
+        // Worker in Herdr App reports heartbeat, then worker_done.
+        let hb = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({"task_id": task_id, "dispatch_id": dispatch_id, "kind": "heartbeat"}),
+            None,
+        );
+        assert_eq!(hb["ok"], json!(true));
+        assert!(hb["task"]["last_heartbeat_at_ms"].is_u64());
+
+        let done = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({
+                "task_id": task_id,
+                "dispatch_id": dispatch_id,
+                "kind": "worker_done",
+                "summary": "core worker finished"
+            }),
+            None,
+        );
+        assert_eq!(done["ok"], json!(true));
+        assert_eq!(done["task"]["lifecycle"], json!("completed"));
+        assert_eq!(
+            done["task"]["worker_done_summary"],
+            json!("core worker finished")
+        );
+
+        // Unified inbox for core:t2q contains the completed task.
+        let inbox = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_INBOX_METHOD,
+            &json!({"parent_target": "core:t2q"}),
+            None,
+        );
+        assert_eq!(inbox["ok"], json!(true));
+        let tasks = inbox["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["task_id"], json!(task_id));
+        assert_eq!(tasks[0]["notification_state"], json!("delivered"));
+
+        // Status by core target and ack both work on the shared ledger.
+        let status = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_STATUS_METHOD,
+            &json!({"target": "core:t16"}),
+            None,
+        );
+        assert_eq!(status["ok"], json!(true));
+        assert_eq!(status["task"]["task_id"], json!(task_id));
+
+        let ack = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_ACK_METHOD,
+            &json!({"task_id": task_id}),
+            None,
+        );
+        assert_eq!(ack["ok"], json!(true));
+
+        core_server.join().unwrap();
+        {
+            let sends = core_sends.lock().unwrap();
+            assert_eq!(sends.len(), 2);
+            assert_eq!(sends[1].0, "t2q");
+            assert!(sends[1].1.contains(&task_id));
+        }
+        // TUI socket was never touched.
+        assert_eq!(
+            tui_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_parent_receives_tui_worker_report_and_notification_without_tui_parent_fallback() {
+        let _env_guard = crate::test_env::lock();
+        let core_sock = portable_tmp_socket("core-parent");
+        let _core_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        // 1 connection for core parent notification when TUI worker reports worker_done
+        let (core_sends, core_server) = spawn_mock_herdr_core_for_prompt(&core_sock, 1, false);
+
+        // Mock TUI server: answers agent.get (2x: guard + after) and agent.prompt (1x) for w1:p2
+        let tui_sock = temp_socket();
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let _ = fs::remove_file(&tui_sock);
+        let tui_listener = std::os::unix::net::UnixListener::bind(&tui_sock).unwrap();
+        let tui_calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let tui_calls_bg = Arc::clone(&tui_calls);
+        let tui_server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            // Handle up to 4 TUI requests (agent.get before, agent.prompt, agent.get after, optional process_info)
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = tui_listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(line.trim()).unwrap();
+                let id = req.get("id").cloned().unwrap_or(json!(1));
+                let method = req
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let params = req.get("params").cloned().unwrap_or(json!({}));
+                tui_calls_bg.lock().unwrap().push((method.clone(), params));
+                let reply = match method.as_str() {
+                    "agent.get" => json!({
+                        "id": id,
+                        "ok": true,
+                        "result": {
+                            "agent": {
+                                "pane_id": "w1:p2",
+                                "name": "tui-worker",
+                                "kind": "codex",
+                                "status": "idle",
+                                "state_change_seq": 10
+                            }
+                        }
+                    }),
+                    "agent.prompt" => json!({
+                        "id": id,
+                        "ok": true,
+                        "result": {
+                            "submitted": true,
+                            "pane_id": "w1:p2",
+                            "agent": {
+                                "pane_id": "w1:p2",
+                                "name": "tui-worker",
+                                "kind": "codex",
+                                "status": "working",
+                                "state_change_seq": 11
+                            }
+                        }
+                    }),
+                    _ => json!({"id": id, "ok": true, "result": {}}),
+                };
+                writeln!(stream, "{reply}").unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let tui_client = HerdrClient::new(&tui_sock);
+        let dir = env::temp_dir().join(format!("herdr-p1108-core-parent-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open_in_dir(&dir, "state").unwrap()));
+        let registry = PromptRegistry::with_store_only(store);
+        registry.set_core_socket_for_test(core_sock.clone());
+
+        let dispatched = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "tui:w1:p2",
+                "parent_target": "core:t2q",
+                "text": "Run TUI check",
+                "idempotency_key": "k-tui-to-core-parent-1",
+                "inject_task_identity": true,
+            }),
+        );
+        assert_eq!(
+            dispatched["ok"],
+            json!(true),
+            "dispatch failed: {dispatched}"
+        );
+        let task_id = dispatched["task_id"].as_str().unwrap().to_owned();
+        let dispatch_id = dispatched["dispatch_id"].as_str().unwrap().to_owned();
+
+        // TUI worker reports worker_done -> core:t2q parent receives inbox entry + Core notification.
+        let done = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({
+                "task_id": task_id,
+                "dispatch_id": dispatch_id,
+                "kind": "worker_done",
+                "summary": "tui worker done"
+            }),
+            None,
+        );
+        assert_eq!(done["ok"], json!(true));
+        assert_eq!(done["task"]["lifecycle"], json!("completed"));
+
+        let inbox = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_INBOX_METHOD,
+            &json!({"parent_target": "core:t2q"}),
+            None,
+        );
+        let tasks = inbox["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["target"], json!("w1:p2"));
+        assert_eq!(tasks[0]["parent_target"], json!("core:t2q"));
+        assert_eq!(tasks[0]["notification_state"], json!("delivered"));
+
+        core_server.join().unwrap();
+        let sends = core_sends.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].0, "t2q");
+        assert!(sends[0].1.contains(&task_id));
+
+        // Verify TUI prompt used stripped "w1:p2" and TUI never received a call for "core:t2q".
+        let tui_recorded = tui_calls.lock().unwrap();
+        assert!(
+            tui_recorded
+                .iter()
+                .any(|(m, p)| m == "agent.prompt" && p["target"] == "w1:p2")
+        );
+        assert!(!tui_recorded.iter().any(|(_, p)| p["target"] == "core:t2q"));
+        drop(tui_recorded);
+        drop(tui_server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_dispatch_failure_does_not_fallback_to_tui_and_honors_delivery_state() {
+        let _env_guard = crate::test_env::lock();
+        let tui_sock = temp_socket();
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let tui_listener = refused_spawn_server(&tui_sock);
+        let tui_client = HerdrClient::new(&tui_sock);
+
+        let dir = env::temp_dir().join(format!("herdr-p1108-core-fail-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open_in_dir(&dir, "state").unwrap()));
+        let registry = PromptRegistry::with_store_only(store);
+
+        // 1. Pre-write failure (missing Core socket) -> not_delivered, zero TUI fallback.
+        let missing_sock = portable_tmp_socket("missing");
+        let _ = fs::remove_file(&missing_sock);
+        registry.set_core_socket_for_test(missing_sock);
+
+        let pre_fail = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t99",
+                "text": "should fail closed",
+                "idempotency_key": "k-core-prefail-1",
+            }),
+        );
+        assert_eq!(pre_fail["ok"], json!(false));
+        assert_eq!(pre_fail["runtime"], json!("herdr-core"));
+        assert_eq!(pre_fail["delivery_state"], json!("not_delivered"));
+        assert_eq!(pre_fail["fallback_allowed"], json!(false));
+        assert_eq!(pre_fail["submitted"], json!(false));
+        assert_eq!(
+            tui_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "Core dispatch failure must never fall back to TUI"
+        );
+
+        // 2. Post-write EOF -> delivery_state=unknown, DeliveryUncertain task, same key does not replay.
+        let eof_sock = portable_tmp_socket("eof");
+        let _eof_guard = crate::test_env::TempUnixSocketGuard::file(&eof_sock);
+        let (eof_sends, eof_server) = spawn_mock_herdr_core_for_prompt(&eof_sock, 1, true);
+        registry.set_core_socket_for_test(eof_sock);
+
+        let eof_args = json!({
+            "target": "core:t88",
+            "text": "post-write disconnect",
+            "idempotency_key": "k-core-eof-1",
+        });
+        let post_fail = run(&tui_client, &registry, &eof_args);
+        assert_eq!(post_fail["ok"], json!(false));
+        assert_eq!(post_fail["runtime"], json!("herdr-core"));
+        assert_eq!(post_fail["delivery_state"], json!("unknown"));
+        assert_eq!(post_fail["fallback_allowed"], json!(false));
+        assert!(post_fail["submitted"].is_null());
+        assert_eq!(post_fail["task"]["lifecycle"], json!("delivery_uncertain"));
+
+        // Retry with same idempotency_key must replay the unknown outcome without re-sending.
+        let retry = run(&tui_client, &registry, &eof_args);
+        assert_eq!(retry["ok"], json!(false));
+        assert_eq!(retry["delivery_state"], json!("unknown"));
+        eof_server.join().unwrap();
+        assert_eq!(eof_sends.lock().unwrap().len(), 1);
+        assert_eq!(
+            tui_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_target_rejects_on_budget_interrupt_before_mutation() {
+        let tui_sock = temp_socket();
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let tui_listener = refused_spawn_server(&tui_sock);
+        let tui_client = HerdrClient::new(&tui_sock);
+        let registry = PromptRegistry::new();
+
+        let refused = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t16",
+                "text": "bounded work",
+                "max_runtime_ms": 60_000,
+                "on_budget": "interrupt",
+                "idempotency_key": "k-core-interrupt-refuse",
+            }),
+        );
+        assert_eq!(refused["ok"], json!(false));
+        assert_eq!(refused["code"], json!("invalid_params"));
+        assert_eq!(refused["delivery_state"], json!("not_delivered"));
+        assert_eq!(refused["fallback_allowed"], json!(false));
+        assert_eq!(
+            tui_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deliver_budget_event_routes_core_parent_to_core_send_and_honors_failure_states() {
+        let _env_guard = crate::test_env::lock();
+
+        // 1. Live mock Core socket -> budget event delivered to core:t2q without touching TUI.
+        let core_sock = portable_tmp_socket("budget-ok");
+        let _core_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let (core_sends, core_server) = spawn_mock_herdr_core_for_prompt(&core_sock, 1, false);
+
+        let dir = env::temp_dir().join(format!("herdr-p1108-budget-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open_in_dir(&dir, "state").unwrap()));
+        let registry = PromptRegistry::with_store_only(store);
+        registry.set_core_socket_for_test(core_sock);
+
+        let mut task = escalation_task(
+            "p1108-budget-ok",
+            "core:t16",
+            PromptTaskLifecycle::Running,
+            100,
+        );
+        task.parent_target = Some("core:t2q".to_owned());
+        task.budget_events.push(json!({
+            "event": "agent_stalled",
+            "at_ms": 200,
+            "notification_state": "pending",
+            "interrupt_state": "not_requested",
+        }));
+        registry.save_task(&task, None).unwrap();
+
+        registry.deliver_budget_event("p1108-budget-ok", "agent_stalled", 200, false);
+        core_server.join().unwrap();
+        let saved = registry.load_task("p1108-budget-ok").unwrap().unwrap();
+        assert_eq!(
+            saved.budget_events[0]["notification_state"],
+            json!("delivered")
+        );
+        {
+            let sends = core_sends.lock().unwrap();
+            assert_eq!(sends.len(), 1);
+            assert_eq!(sends[0].0, "t2q");
+            assert!(sends[0].1.contains("agent_stalled"));
+        }
+
+        // 2. Missing Core socket (not_delivered) -> notification_state stays pending.
+        let missing_sock = portable_tmp_socket("budget-missing");
+        let _ = fs::remove_file(&missing_sock);
+        registry.set_core_socket_for_test(missing_sock);
+        let mut task_nd = escalation_task(
+            "p1108-budget-nd",
+            "core:t16",
+            PromptTaskLifecycle::Running,
+            100,
+        );
+        task_nd.parent_target = Some("core:t2q".to_owned());
+        task_nd.budget_events.push(json!({
+            "event": "agent_budget_exceeded",
+            "at_ms": 300,
+            "notification_state": "pending",
+            "interrupt_state": "not_requested",
+        }));
+        registry.save_task(&task_nd, None).unwrap();
+
+        registry.deliver_budget_event("p1108-budget-nd", "agent_budget_exceeded", 300, false);
+        let saved_nd = registry.load_task("p1108-budget-nd").unwrap().unwrap();
+        assert_eq!(
+            saved_nd.budget_events[0]["notification_state"],
+            json!("pending")
+        );
+        assert!(saved_nd.budget_events[0]["notification_error"].is_string());
+
+        // 3. Post-write EOF (unknown) -> notification_state becomes uncertain.
+        let eof_sock = portable_tmp_socket("budget-eof");
+        let _eof_guard = crate::test_env::TempUnixSocketGuard::file(&eof_sock);
+        let (_eof_sends, eof_server) = spawn_mock_herdr_core_for_prompt(&eof_sock, 1, true);
+        registry.set_core_socket_for_test(eof_sock);
+        let mut task_eof = escalation_task(
+            "p1108-budget-eof",
+            "core:t16",
+            PromptTaskLifecycle::Running,
+            100,
+        );
+        task_eof.parent_target = Some("core:t2q".to_owned());
+        task_eof.budget_events.push(json!({
+            "event": "agent_stalled",
+            "at_ms": 400,
+            "notification_state": "pending",
+            "interrupt_state": "not_requested",
+        }));
+        registry.save_task(&task_eof, None).unwrap();
+
+        registry.deliver_budget_event("p1108-budget-eof", "agent_stalled", 400, false);
+        eof_server.join().unwrap();
+        let saved_eof = registry.load_task("p1108-budget-eof").unwrap().unwrap();
+        assert_eq!(
+            saved_eof.budget_events[0]["notification_state"],
+            json!("uncertain")
+        );
+        assert!(saved_eof.budget_events[0]["notification_error"].is_string());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

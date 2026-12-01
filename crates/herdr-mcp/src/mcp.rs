@@ -1276,14 +1276,28 @@ fn normalize_herdr_call_params(raw: Option<&Value>) -> Result<Value, Value> {
 /// `herdr_call` treats the method case-insensitively but only after trimming,
 /// exactly like the forwarding layer (`herdr_core_call`).
 fn herdr_call_accepts_expected_core_target(arguments: &Value) -> bool {
-    arguments
-        .get("method")
-        .and_then(Value::as_str)
-        .is_some_and(|method| {
-            let trimmed = method.trim();
-            trimmed.eq_ignore_ascii_case("server.status")
-                || trimmed == crate::progressive_skills::CORE_TERMINALS_SEND_METHOD
-        })
+    let Some(method) = arguments.get("method").and_then(Value::as_str) else {
+        return false;
+    };
+    let trimmed = method.trim();
+    if trimmed.eq_ignore_ascii_case("server.status")
+        || trimmed == crate::progressive_skills::CORE_TERMINALS_SEND_METHOD
+    {
+        return true;
+    }
+    if trimmed == crate::prompt::AGENT_TASK_DISPATCH_METHOD {
+        let params = match arguments.get("params") {
+            Some(Value::Object(map)) => Some(Value::Object(map.clone())),
+            Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).ok(),
+            _ => None,
+        };
+        return params
+            .as_ref()
+            .and_then(|value| value.get("target"))
+            .and_then(Value::as_str)
+            .is_some_and(|target| target.starts_with("core:"));
+    }
+    false
 }
 
 fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, String> {
