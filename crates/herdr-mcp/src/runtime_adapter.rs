@@ -3926,7 +3926,41 @@ pub struct CoreTemplateSpawnInput {
     pub cwd: String,
     pub task_id: String,
     pub name: Option<String>,
+    pub keep: Option<bool>,
     pub expected_core_target: Option<Value>,
+}
+
+/// Probe whether the connected `herdr-core` server advertises `terminal.run`'s
+/// `keep` (OSC 7577) parameter via OpenRPC `rpc.discover` schema or `hello`
+/// methods/features. Returns `false` when unsupported so callers fail closed
+/// with `runtime_capability_unsupported` instead of silently dropping `keep`.
+fn probe_core_keep_capability(
+    hello: &HerdrCoreHello,
+    stream: &mut HcSocketStream,
+    socket_path: &Path,
+    timeout: Duration,
+) -> bool {
+    if hello.methods.iter().any(|m| m == "rpc.discover")
+        && let Ok(doc) = rpc_call_line(stream, socket_path, "rpc.discover", json!({}), timeout)
+        && let Some(methods) = doc.get("methods").and_then(Value::as_array)
+        && let Some(run_method) = methods
+            .iter()
+            .find(|m| m.get("name").and_then(Value::as_str) == Some("terminal.run"))
+    {
+        return run_method
+            .get("params")
+            .and_then(Value::as_array)
+            .is_some_and(|params| {
+                params
+                    .iter()
+                    .any(|p| p.get("name").and_then(Value::as_str) == Some("keep"))
+            });
+    }
+    hello.methods.iter().any(|m| m == "terminal.keep")
+        || hello
+            .features
+            .iter()
+            .any(|f| matches!(f.as_str(), "keep" | "osc7577" | "resume"))
 }
 
 pub fn core_template_name_is_valid(value: &str) -> bool {
@@ -4196,6 +4230,19 @@ pub fn herdr_core_spawn_template_terminal(
                     .map_err(HcSessionFailure::pre_business)?;
             }
 
+            // 0. If caller explicitly requested `keep` (OSC 7577), verify the
+            // server advertises `terminal.run` keep capability via hello/schema
+            // before touching templates or spawning; never silently drop it.
+            if input.keep.is_some()
+                && !probe_core_keep_capability(&hello, stream, &client.socket_path, client.timeout)
+            {
+                return Err(HcSessionFailure::pre_business(HerdrCoreError {
+                    code: "runtime_capability_unsupported".to_owned(),
+                    kind: Some("runtime_capability_unsupported".to_owned()),
+                    message: "herdr-core server does not advertise terminal.run keep (OSC 7577) support".to_owned(),
+                }));
+            }
+
             // 1. Verify template exists and is usable via `templates.list`.
             let templates_raw = rpc_call_line(
                 stream,
@@ -4301,6 +4348,9 @@ pub fn herdr_core_spawn_template_terminal(
             run_params.insert("outlive_parent".to_owned(), json!(true));
             run_params.insert("no_notify".to_owned(), json!(true));
             run_params.insert("wait".to_owned(), json!(false));
+            if let Some(keep) = input.keep {
+                run_params.insert("keep".to_owned(), json!(keep));
+            }
             if let Some(name) = input.name.as_deref() {
                 run_params.insert("name".to_owned(), json!(name));
             }
@@ -4357,6 +4407,7 @@ pub fn herdr_core_spawn_template_terminal(
                 "protocol_generation": hello.generation,
                 "target_ref": target_ref,
             });
+            let keep_value = raw.get("keep").cloned().unwrap_or(Value::Null);
             if !first_sent {
                 let reason = first_message
                     .get("reason")
@@ -4384,7 +4435,9 @@ pub fn herdr_core_spawn_template_terminal(
                     "terminal": address,
                     "template": input.template,
                     "cwd": canonical_cwd.to_string_lossy(),
+                    "keep": keep_value,
                     "first_message": first_message,
+                    "terminal_snapshot": raw,
                     "core": core_info,
                 }));
             }
@@ -4401,7 +4454,9 @@ pub fn herdr_core_spawn_template_terminal(
                 "name": raw.get("name").cloned().unwrap_or(Value::Null),
                 "template": input.template,
                 "cwd": canonical_cwd.to_string_lossy(),
+                "keep": keep_value,
                 "first_message": first_message,
+                "terminal_snapshot": raw,
                 "core": core_info,
             }))
         },
