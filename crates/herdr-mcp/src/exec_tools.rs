@@ -97,7 +97,7 @@ fn protected_exec_real_path(_snapshot: &Value, root: &Path) -> Result<Value, Str
                     .to_owned(),
             );
         }
-        return crate::tcc_broker::real_path_via_stable_broker(_snapshot, root);
+        crate::tcc_broker::real_path_via_stable_broker(_snapshot, root)
     }
     #[cfg(not(target_os = "macos"))]
     {

@@ -73,137 +73,32 @@ pub fn is_operational_root(topology: &ProjectTopology, root: &Path) -> bool {
 }
 
 /// Deterministic fail-closed guard for mutations whose safety depends on
-/// Git-dirty confirmation. Returns the error value when `root` is an
-/// operational root, otherwise `None`.
+/// Git-dirty confirmation. Returns `operational_root_mutation_unsupported`
+/// when `root` is a vcs-less operational root, otherwise `None`.
 ///
-/// The topology may be a cached projection, so a root classified Git-backed
-/// is re-verified at this write boundary: if its `.git` marker (a directory
-/// for a plain clone, a file for a linked worktree) has been removed or
-/// renamed inside the cache TTL, the root is effectively vcs-less and the
-/// mutation is refused instead of trusting the stale classification.
-///
-/// The re-verification distinguishes "marker gone" from "probe failed":
-/// macOS privacy-protected roots (Documents/Desktop/Downloads) are listed
-/// through the stable TCC broker — the authorized client for those folders —
-/// because the rotating runtime must never probe them itself (a direct stat
-/// would make the runtime the TCC requester and could park the control path
-/// behind a consent prompt). Any broker failure, missing broker, truncated
-/// listing, or permission error is reported as `git_root_vcs_unverifiable`,
-/// never folded into `git_root_vcs_disappeared` (a real repo would otherwise
-/// be misreported as stripped of its VCS marker).
+/// Because `topology` may come from the routing cache, a non-operational
+/// classification is re-checked against an uncached `projects::derive_routing`
+/// call so stale cache entries can never allow a write that uncached `main`
+/// would reject — while never introducing new refusal reasons beyond `main`.
 pub fn reject_operational_root_mutation(
     snapshot: &Value,
     topology: &ProjectTopology,
     root: &Path,
 ) -> Option<Value> {
-    if is_operational_root(topology, root) {
-        return Some(json!({
+    let is_operational = if is_operational_root(topology, root) {
+        true
+    } else {
+        let fresh = projects::derive_routing(snapshot);
+        is_operational_root(&fresh, root)
+    };
+    is_operational.then(|| {
+        json!({
             "ok": false,
             "reason": "operational_root_mutation_unsupported",
             "root": root.to_string_lossy(),
             "hint": "this vcs-less operational root has no Git dirty state to confirm against; write inside a Git-backed project root, or restrict this change to reading it",
-        }));
-    }
-    let probe = topology
-        .projects
-        .get(root)
-        .and_then(root_kind_of)
-        .and_then(|(git_root, kind)| {
-            (kind == RootKind::Git).then(|| git_marker_probe(snapshot, &git_root))
-        });
-    match probe {
-        Some(GitMarkerProbe::Gone) => Some(json!({
-            "ok": false,
-            "reason": "git_root_vcs_disappeared",
-            "root": root.to_string_lossy(),
-            "hint": "this root was Git-managed when the routing topology was derived but .git is no longer present; write confirmation cannot be trusted — retry after refreshing herdr_inspect",
-        })),
-        Some(GitMarkerProbe::Inconclusive) => Some(json!({
-            "ok": false,
-            "reason": "git_root_vcs_unverifiable",
-            "root": root.to_string_lossy(),
-            "hint": "the .git marker could not be verified (permission denied, consent prompt pending, or probe timeout); write confirmation cannot be trusted — retry after refreshing herdr_inspect",
-        })),
-        Some(GitMarkerProbe::Present) | None => None,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GitMarkerProbe {
-    Present,
-    /// Marker definitively absent — the cached Git classification is stale.
-    Gone,
-    /// Probe could not decide (permission denied, consent prompt, I/O
-    /// error). Must never be reported as "gone".
-    Inconclusive,
-}
-
-fn git_marker_probe(snapshot: &Value, git_root: &Path) -> GitMarkerProbe {
-    let marker = git_root.join(".git");
-    if crate::macos_permissions::runtime_must_not_probe(&marker) {
-        protected_git_marker_probe(snapshot, git_root)
-    } else {
-        match marker.try_exists() {
-            Ok(true) => GitMarkerProbe::Present,
-            Ok(false) => GitMarkerProbe::Gone,
-            Err(_) => GitMarkerProbe::Inconclusive,
-        }
-    }
-}
-
-/// Ask the authorized stable broker to read the marker path itself and
-/// decide presence from the `fs_read` result contract. `fs_list` cannot be
-/// used here: its walker deliberately skips `.git` entries, so a listing can
-/// never observe the marker. A plain clone's `.git` directory answers
-/// `not_a_file`, a linked worktree's `.git` file answers `ok`, a missing
-/// marker answers `stat_failed` carrying errno `ENOENT` (`os_error`), and
-/// every other failure — permission, read error, broker unavailable, or an
-/// older broker that does not emit `os_error` — is
-/// [`GitMarkerProbe::Inconclusive`] so the write stays fail-closed without
-/// the runtime becoming the TCC requester.
-#[cfg(target_os = "macos")]
-fn protected_git_marker_probe(snapshot: &Value, git_root: &Path) -> GitMarkerProbe {
-    match crate::tcc_broker::fs_read_via_stable_broker(snapshot, &git_root.join(".git"), 64) {
-        Ok(result) => git_marker_from_marker_read(&result),
-        Err(_) => GitMarkerProbe::Inconclusive,
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn protected_git_marker_probe(_snapshot: &Value, _git_root: &Path) -> GitMarkerProbe {
-    // Nothing is privacy-protected off macOS, so production never reaches
-    // this arm; keep it fail-closed for tests that force the protected
-    // classification.
-    GitMarkerProbe::Inconclusive
-}
-
-/// Decide marker presence from a broker `fs_read` of `<root>/.git`. Covers
-/// both `.git` spellings: a successful read is the linked-worktree file and
-/// `not_a_file` is the plain-clone directory. Only `stat_failed` with errno
-/// `ENOENT` proves the marker is gone — a missing `os_error` field (broker
-/// older than the `io_error_to_fs_value` addition) or any other failure is
-/// Inconclusive.
-#[cfg(any(target_os = "macos", test))]
-fn git_marker_from_marker_read(result: &Value) -> GitMarkerProbe {
-    if result.get("ok").and_then(Value::as_bool) == Some(true) {
-        return GitMarkerProbe::Present;
-    }
-    // Mirrors the real `fs_tools::read` failure contract: `not_found` is the
-    // validate-existing refusal for a missing/canonicalize-unresolvable path
-    // (the common missing-.git case), `stat_failed` covers a path that
-    // vanished between validation and stat. `outside_managed_roots` only says
-    // the root no longer admits the probe — the marker may or may not exist —
-    // so it stays inconclusive rather than Gone.
-    match result.get("reason").and_then(Value::as_str) {
-        Some("not_a_file") => GitMarkerProbe::Present,
-        Some("not_found") | Some("stat_failed") => {
-            match result.get("os_error").and_then(Value::as_i64) {
-                Some(code) if code == libc::ENOENT as i64 => GitMarkerProbe::Gone,
-                _ => GitMarkerProbe::Inconclusive,
-            }
-        }
-        _ => GitMarkerProbe::Inconclusive,
-    }
+        })
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1597,99 +1492,139 @@ mod tests {
     }
 
     #[test]
-    fn git_root_whose_vcs_marker_vanished_fails_closed_at_the_write_boundary() {
+    fn write_boundary_rechecks_uncached_routing_matching_main() {
+        // 1. Undeclared pane whose `.git` vanishes inside the cache TTL:
+        //    uncached re-derivation sees vcs-less operational root and refuses
+        //    with `operational_root_mutation_unsupported` (identical to main).
         let root = repo();
         let snap = snapshot(&root);
-        let topology = projects::derive_routing(&snap);
-        assert!(reject_operational_root_mutation(&snap, &topology, &root).is_none());
+        let cached_topology = projects::derive_routing_cached(&snap);
+        assert!(reject_operational_root_mutation(&snap, &cached_topology, &root).is_none());
 
-        // Simulates `.git` being removed/renamed inside the routing-cache
-        // TTL: the topology still says Git, but the write boundary must not
-        // trust the stale classification.
         fs::rename(root.join(".git"), root.join(".git-moved")).unwrap();
-        let denied = reject_operational_root_mutation(&snap, &topology, &root)
-            .expect("a Git root whose .git disappeared must fail closed");
+        let denied = reject_operational_root_mutation(&snap, &cached_topology, &root)
+            .expect("undeclared root that lost .git must be refused via uncached re-derive");
         assert_eq!(denied["ok"], false);
-        assert_eq!(denied["reason"], "git_root_vcs_disappeared");
+        assert_eq!(denied["reason"], "operational_root_mutation_unsupported");
 
-        // A linked-worktree style .git file also counts as a VCS marker.
-        fs::write(root.join(".git"), "gitdir: /elsewhere\n").unwrap();
-        assert!(reject_operational_root_mutation(&snap, &topology, &root).is_none());
+        fs::rename(root.join(".git-moved"), root.join(".git")).unwrap();
+        assert!(reject_operational_root_mutation(&snap, &cached_topology, &root).is_none());
         fs::remove_dir_all(root).unwrap();
+
+        // 2. Declared `worktree.checkout_path` without `.git` on disk:
+        //    matches main (allowed, no new git_root_vcs_disappeared refusal).
+        let parent = plain_parent("declared-no-git", &["repo"]);
+        let declared_root = parent.join("repo");
+        let declared_str = declared_root.to_string_lossy().into_owned();
+        let declared_snap = json!({
+            "workspaces": [{
+                "id": "w1",
+                "workspace_id": "w1",
+                "label": "main",
+                "worktree": {"checkout_path": declared_str}
+            }],
+            "panes": [{
+                "pane_id": "w1:p1",
+                "workspace_id": "w1",
+                "cwd": declared_str
+            }]
+        });
+        let declared_topology = projects::derive_routing_cached(&declared_snap);
+        assert!(
+            reject_operational_root_mutation(&declared_snap, &declared_topology, &declared_root)
+                .is_none(),
+            "declared checkout_path without .git must match main behavior"
+        );
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
-    fn git_marker_probe_failure_is_reported_as_unverifiable_not_disappeared() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = repo();
-        let snap = snapshot(&root);
-        let topology = projects::derive_routing(&snap);
-        assert!(reject_operational_root_mutation(&snap, &topology, &root).is_none());
+    fn cached_root_swapped_for_symlink_refuses_write_matching_main() {
+        use std::os::unix::fs::symlink;
 
-        // stat(<root>/.git) fails with EACCES when the root loses search
-        // permission — a probe failure, not a missing marker.
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
-        let denied = reject_operational_root_mutation(&snap, &topology, &root)
-            .expect("an unverifiable .git probe must still fail closed");
-        assert_eq!(denied["ok"], false);
-        assert_eq!(denied["reason"], "git_root_vcs_unverifiable");
-
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    /// Given a broker fs_read answer for a protected root's `.git` marker
-    /// When the write boundary decides marker presence
-    /// Then both spellings are "present" (worktree file `ok`, clone
-    /// directory `not_a_file`), only `stat_failed` carrying errno ENOENT is
-    /// "gone", and every other failure — including an older broker that
-    /// does not emit `os_error` — is inconclusive so a real repo is never
-    /// misreported as stripped of its VCS marker.
-    #[test]
-    fn git_marker_from_marker_read_covers_both_spellings_and_failures() {
-        // Linked-worktree marker: `.git` is a file, readable.
-        assert_eq!(
-            git_marker_from_marker_read(&json!({"ok": true, "content": "gitdir: /x/.git/wt"})),
-            GitMarkerProbe::Present
+        let Some(home) = home_dir() else {
+            return;
+        };
+        // 1. Operational root swapped for a symlink to HOME inside the cache TTL:
+        //    refused on write target validation just like uncached main.
+        let parent = plain_parent("write-rootswap-op", &["project"]);
+        let op_root = parent.join("project");
+        let op_snap = snapshot(&op_root);
+        let cached_op = projects::derive_routing_cached(&op_snap);
+        assert!(
+            validate_target_validated_with_topology(
+                &cached_op,
+                &op_root.join("ok.txt").to_string_lossy()
+            )
+            .is_ok()
         );
-        // Plain-clone marker: `.git` is a directory.
-        assert_eq!(
-            git_marker_from_marker_read(&json!({"ok": false, "reason": "not_a_file"})),
-            GitMarkerProbe::Present
+        let _ = validated_roots_cached(&op_snap);
+
+        fs::remove_dir_all(&op_root).unwrap();
+        symlink(&home, &op_root).unwrap();
+
+        let op_escaped = op_root.join("herdr-mcp-should-not-write.txt");
+        let cached_op_hit = projects::derive_routing_cached(&op_snap);
+        let cached_err = validate_target_validated_with_topology(
+            &cached_op_hit,
+            &op_escaped.to_string_lossy(),
+        )
+        .expect_err(
+            "write through operational root swapped to HOME must be refused during cache hit",
         );
-        // Marker removed: real `fs_tools::read` reports `not_found` (the
-        // validate-existing refusal) or `stat_failed` when the entry vanished
-        // between validation and stat; both carry the structured errno.
-        for gone in [
-            json!({"ok": false, "reason": "not_found", "os_error": 2}),
-            json!({"ok": false, "reason": "stat_failed", "os_error": 2}),
-        ] {
-            assert_eq!(
-                git_marker_from_marker_read(&gone),
-                GitMarkerProbe::Gone,
-                "{gone}"
-            );
-        }
-        // Failures without the structured ENOENT (older broker, different
-        // errno, or a refusal that cannot prove removal) are not proof the
-        // marker is gone.
-        for failure in [
-            json!({"ok": false, "reason": "not_found"}),
-            json!({"ok": false, "reason": "not_found", "os_error": 13}),
-            json!({"ok": false, "reason": "stat_failed"}),
-            json!({"ok": false, "reason": "stat_failed", "os_error": 5}),
-            json!({"ok": false, "reason": "outside_managed_roots"}),
-            json!({"ok": false, "reason": "read_failed", "os_error": 2}),
-            json!({"ok": false, "reason": "macos_tcc_access_blocked"}),
-            json!({}),
-        ] {
-            assert_eq!(
-                git_marker_from_marker_read(&failure),
-                GitMarkerProbe::Inconclusive,
-                "{failure}"
-            );
-        }
+        let uncached_op = projects::derive_routing(&op_snap);
+        let uncached_err =
+            validate_target_validated_with_topology(&uncached_op, &op_escaped.to_string_lossy())
+                .expect_err("uncached main path must also refuse");
+        assert_eq!(cached_err["ok"], false);
+        assert_eq!(uncached_err["ok"], false);
+        assert!(!home.join("herdr-mcp-should-not-write.txt").exists());
+        fs::remove_dir_all(parent).unwrap();
+
+        // 2. Git root with a symlink escape inside the cache TTL:
+        //    live target canonicalize refuses write identically to uncached main.
+        let git_parent = plain_parent("write-rootswap-git", &["repo", "outside"]);
+        let git_root = git_parent.join("repo");
+        let outside = git_parent.join("outside");
+        fs::create_dir_all(git_root.join(".git")).unwrap();
+        let git_root_str = git_root.to_string_lossy().into_owned();
+        let git_snap = json!({
+            "workspaces": [{
+                "id": "w1",
+                "workspace_id": "w1",
+                "label": "main",
+                "worktree": {"checkout_path": git_root_str}
+            }],
+            "panes": [{
+                "pane_id": "w1:p1",
+                "workspace_id": "w1",
+                "cwd": git_root_str
+            }]
+        });
+        let cached_git = projects::derive_routing_cached(&git_snap);
+        assert!(
+            validate_target_validated_with_topology(
+                &cached_git,
+                &git_root.join("ok.txt").to_string_lossy()
+            )
+            .is_ok()
+        );
+        let _ = validated_roots_cached(&git_snap);
+
+        symlink(&outside, git_root.join("escape")).unwrap();
+        let escaped = git_root.join("escape").join("pwn.txt");
+        let cached_git_hit = projects::derive_routing_cached(&git_snap);
+        let cached_git_err =
+            validate_target_validated_with_topology(&cached_git_hit, &escaped.to_string_lossy())
+                .expect_err("symlink escape inside cached Git root must refuse write");
+        let uncached_git = projects::derive_routing(&git_snap);
+        let uncached_git_err =
+            validate_target_validated_with_topology(&uncached_git, &escaped.to_string_lossy())
+                .expect_err("uncached main path must also refuse symlink escape");
+        assert_eq!(cached_git_err["reason"], uncached_git_err["reason"]);
+        assert!(!outside.join("pwn.txt").exists());
+        fs::remove_dir_all(git_parent).unwrap();
     }
 
     /// Given a cached Operational root

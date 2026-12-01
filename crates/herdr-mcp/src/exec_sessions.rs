@@ -189,6 +189,7 @@ struct SessionStatus {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 enum SessionBackend {
     Native {
         child: Mutex<Child>,
