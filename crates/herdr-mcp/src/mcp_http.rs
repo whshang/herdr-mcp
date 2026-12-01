@@ -25,8 +25,9 @@ use crate::state_store::{
 use actuation::BrowserActuationBroker;
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{Query, Request, State};
-use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use axum::extract::{ConnectInfo, FromRequestParts, Query, Request, State};
+use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -246,6 +247,7 @@ struct AppState {
     activity: McpActivityRegistry,
     bearer_token: Arc<[u8]>,
     trusted_extension_ipc: bool,
+    listen_port: u16,
     runtime_generation: Option<String>,
     local_device_id: Option<String>,
     browser_actuation: BrowserActuationBroker,
@@ -383,6 +385,11 @@ pub fn serve_candidate(
         .build()
         .map_err(|error| format!("cannot build candidate Tokio runtime: {error}"))?;
     runtime.block_on(async move {
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .map_err(|error| format!("cannot bind candidate runtime to {address}: {error}"))?;
+        let bound_address = listener.local_addr().unwrap_or(address);
         let state = AppState {
             client,
             cache,
@@ -394,6 +401,7 @@ pub fn serve_candidate(
             activity: McpActivityRegistry::default(),
             bearer_token: Arc::<[u8]>::from(token.into_bytes()),
             trusted_extension_ipc: false,
+            listen_port: bound_address.port(),
             runtime_generation: env::var("HERDR_MCP_RUNTIME_GENERATION")
                 .ok()
                 .filter(|value| !value.is_empty()),
@@ -405,10 +413,6 @@ pub fn serve_candidate(
             admitted_config,
         };
         let app = candidate_router(state.clone());
-        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-        let listener = tokio::net::TcpListener::bind(address)
-            .await
-            .map_err(|error| format!("cannot bind candidate runtime to {address}: {error}"))?;
 
         #[cfg(unix)]
         let extension_ipc = if let Some(socket_path) = env::var_os("HERDR_EXTENSION_IPC_SOCKET") {
@@ -436,12 +440,15 @@ pub fn serve_candidate(
         }
 
         println!(
-            "herdr-mcp candidate {} listening on http://{address}/mcp",
+            "herdr-mcp candidate {} listening on http://{bound_address}/mcp",
             env!("CARGO_PKG_VERSION")
         );
-        let tcp_result = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await;
+        let tcp_result = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
 
         #[cfg(unix)]
         if let Some((task, guard)) = extension_ipc {
@@ -3066,13 +3073,24 @@ async fn health(State(state): State<AppState>) -> Response {
         object.insert("process_admission".to_owned(), json!("admitted"));
     }
     payload.insert("runtime_backend".to_owned(), backend_summary);
+    payload.insert(
+        "mcp".to_owned(),
+        json!({
+            "url": format!("http://127.0.0.1:{}/mcp", state.listen_port),
+            "local_auth": "loopback_open",
+        }),
+    );
     payload.insert("ok".to_owned(), json!(true));
     let payload = Value::Object(payload);
     json_response(StatusCode::OK, &payload)
 }
 
-async fn get_mcp(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !request_authorized(&state, &headers) {
+async fn get_mcp(
+    State(state): State<AppState>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    if !mcp_request_authorized(&state, &headers, peer_addr) {
         return json_response(
             StatusCode::UNAUTHORIZED,
             &json!({
@@ -3106,8 +3124,12 @@ async fn get_mcp(State(state): State<AppState>, headers: HeaderMap) -> Response 
     )
 }
 
-async fn delete_mcp(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !request_authorized(&state, &headers) {
+async fn delete_mcp(
+    State(state): State<AppState>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    if !mcp_request_authorized(&state, &headers, peer_addr) {
         return json_response(
             StatusCode::UNAUTHORIZED,
             &json!({
@@ -3144,9 +3166,14 @@ async fn delete_mcp(State(state): State<AppState>, headers: HeaderMap) -> Respon
     }
 }
 
-async fn post_mcp(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn post_mcp(
+    State(state): State<AppState>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let started_at_ms = epoch_ms();
-    if !request_authorized(&state, &headers) {
+    if !mcp_request_authorized(&state, &headers, peer_addr) {
         return json_response(
             StatusCode::UNAUTHORIZED,
             &json!({
@@ -3958,8 +3985,132 @@ fn valid_browser_grant_provider(value: &str) -> bool {
         })
 }
 
+struct OptionalPeerAddr(Option<SocketAddr>);
+
+impl<S> FromRequestParts<S> for OptionalPeerAddr
+where
+    S: Send + Sync,
+{
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| *addr);
+        Ok(Self(peer))
+    }
+}
+
 fn request_authorized(state: &AppState, headers: &HeaderMap) -> bool {
     state.trusted_extension_ipc || authorized(headers, &state.bearer_token)
+}
+
+/// Authorization gate for `/mcp` (`POST`/`GET`/`DELETE`).
+///
+/// - Trusted Unix extension IPC is always authorized.
+/// - If an `Authorization` header is present, exact bearer validation applies
+///   unchanged (valid token succeeds, invalid/malformed token returns 401).
+/// - If no `Authorization` header is present, unauthenticated access is allowed
+///   ONLY for direct loopback peers (`127.0.0.1` / `::1`) whose `Host` header
+///   names loopback on this server's listening port (`127.0.0.1:<port>`,
+///   `localhost:<port>`, or `[::1]:<port>`) and whose `Origin` header is either
+///   absent or loopback (preventing DNS-rebinding and cross-site browser CSRF).
+fn mcp_request_authorized(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+) -> bool {
+    if state.trusted_extension_ipc {
+        return true;
+    }
+    if headers.contains_key(AUTHORIZATION) {
+        return authorized(headers, &state.bearer_token);
+    }
+    loopback_mcp_unauthenticated_allowed(state.listen_port, headers, peer_addr)
+}
+
+fn loopback_mcp_unauthenticated_allowed(
+    listen_port: u16,
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+) -> bool {
+    let Some(peer) = peer_addr else {
+        return false;
+    };
+    if !peer.ip().to_canonical().is_loopback() {
+        return false;
+    }
+    if !is_loopback_host_header(headers, listen_port) {
+        return false;
+    }
+    is_absent_or_loopback_origin_header(headers)
+}
+
+fn is_loopback_host_header(headers: &HeaderMap, listen_port: u16) -> bool {
+    let mut values = headers.get_all(HOST).iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = first.to_str() else {
+        return false;
+    };
+    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    let (host, port_str) = if let Some(rest) = raw.strip_prefix('[') {
+        let Some((ipv6, suffix)) = rest.split_once("]:") else {
+            return false;
+        };
+        if ipv6 != "::1" {
+            return false;
+        }
+        (ipv6, suffix)
+    } else {
+        let Some((host, port_str)) = raw.rsplit_once(':') else {
+            return false;
+        };
+        if !(host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")) {
+            return false;
+        }
+        (host, port_str)
+    };
+    let _ = host;
+    let Ok(port) = port_str.parse::<u16>() else {
+        return false;
+    };
+    port != 0 && (listen_port == 0 || port == listen_port)
+}
+
+fn is_absent_or_loopback_origin_header(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(ORIGIN).iter();
+    let Some(first) = values.next() else {
+        return true;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = first.to_str() else {
+        return false;
+    };
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 fn authorized(headers: &HeaderMap, token: &[u8]) -> bool {
@@ -4409,6 +4560,7 @@ mod tests {
             activity: McpActivityRegistry::default(),
             bearer_token: Arc::<[u8]>::from(b"test-token".to_vec()),
             trusted_extension_ipc: false,
+            listen_port: 8772,
             runtime_generation: Some("rust-caller-grant-proof".to_owned()),
             local_device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
             browser_actuation: BrowserActuationBroker::default(),
@@ -7664,6 +7816,198 @@ mod tests {
         assert!(authorized(&headers, b"secret"));
         assert!(!authorized(&headers, b"other"));
         assert!(!authorized(&HeaderMap::new(), b"secret"));
+    }
+
+    #[tokio::test]
+    async fn loopback_mcp_allows_unauthenticated_local_callers_and_rejects_non_loopback_host_or_origin()
+     {
+        let root = test_root("loopback-mcp-auth");
+        let state = test_state(&root);
+        let app = candidate_router(state);
+
+        let tools_list = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        })
+        .to_string();
+        let loopback_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321);
+        let ipv6_loopback_peer = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 54322);
+        let lan_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 54323);
+
+        let build_req = |peer: Option<SocketAddr>,
+                         host: Option<&str>,
+                         origin: Option<&str>,
+                         auth: Option<&str>| {
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(CONTENT_TYPE, "application/json");
+            if let Some(host) = host {
+                builder = builder.header(HOST, host);
+            }
+            if let Some(origin) = origin {
+                builder = builder.header(ORIGIN, origin);
+            }
+            if let Some(auth) = auth {
+                builder = builder.header(AUTHORIZATION, auth);
+            }
+            let mut req = builder.body(Body::from(tools_list.clone())).unwrap();
+            if let Some(peer) = peer {
+                req.extensions_mut().insert(ConnectInfo(peer));
+            }
+            req
+        };
+
+        // 1. Loopback peer + loopback Host (127.0.0.1 / localhost / [::1]) + no Origin -> 200.
+        for (peer, host) in [
+            (loopback_peer, "127.0.0.1:8772"),
+            (loopback_peer, "localhost:8772"),
+            (ipv6_loopback_peer, "[::1]:8772"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(build_req(Some(peer), Some(host), None, None))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "expected 200 for loopback {peer} with Host={host}"
+            );
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            assert!(parsed["result"]["tools"].is_array());
+        }
+
+        // 2. Loopback peer + loopback Host + loopback Origin -> 200.
+        for origin in ["http://localhost:3000", "http://127.0.0.1:8772"] {
+            let resp = app
+                .clone()
+                .oneshot(build_req(
+                    Some(loopback_peer),
+                    Some("127.0.0.1:8772"),
+                    Some(origin),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "expected 200 for loopback Origin={origin}"
+            );
+        }
+
+        // 3. Non-loopback Host or mismatched port or missing Host without token -> 401.
+        for bad_host in [
+            None,
+            Some("evil.example:8772"),
+            Some("192.168.1.10:8772"),
+            Some("127.0.0.1.evil.example:8772"),
+            Some("127.0.0.1:9999"),
+            Some("localhost"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(build_req(Some(loopback_peer), bad_host, None, None))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for bad Host={bad_host:?}"
+            );
+        }
+
+        // 4. Cross-site or invalid Origin without token -> 401.
+        for bad_origin in [
+            "https://evil.example",
+            "http://evil.localhost.example:3000",
+            "null",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(build_req(
+                    Some(loopback_peer),
+                    Some("127.0.0.1:8772"),
+                    Some(bad_origin),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for cross-site Origin={bad_origin}"
+            );
+        }
+
+        // 5. Non-loopback peer without token -> 401 even with loopback Host.
+        let resp = app
+            .clone()
+            .oneshot(build_req(
+                Some(lan_peer),
+                Some("127.0.0.1:8772"),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 6. With token: valid bearer token -> 200, wrong bearer token -> 401 (unchanged).
+        let resp = app
+            .clone()
+            .oneshot(build_req(
+                Some(lan_peer),
+                Some("evil.example:8772"),
+                Some("https://evil.example"),
+                Some("Bearer test-token"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(build_req(
+                Some(loopback_peer),
+                Some("127.0.0.1:8772"),
+                None,
+                Some("Bearer wrong-token"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 7. /health exposes mcp endpoint URL and local_auth=loopback_open.
+        let health_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+        let health_body = axum::body::to_bytes(health_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let health_json: Value = serde_json::from_slice(&health_body).unwrap();
+        assert_eq!(
+            health_json["mcp"]["url"],
+            json!("http://127.0.0.1:8772/mcp")
+        );
+        assert_eq!(health_json["mcp"]["local_auth"], json!("loopback_open"));
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
