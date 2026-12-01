@@ -319,6 +319,7 @@ struct CoreTaskInit {
     baseline_turn: Option<u64>,
     status: Option<CoreStatusSnapshot>,
     working_observed: bool,
+    require_working_before_done: bool,
 }
 
 enum CoreParentReadiness {
@@ -465,6 +466,10 @@ struct PromptTaskRecord {
     /// after dispatch, preventing a stale prior-turn `error` from failing this task.
     #[serde(default, skip_serializing_if = "is_false")]
     core_working_observed: bool,
+    /// #1113 F1: set when a `done`-state dispatch observed `send_turn != pre_get_turn`,
+    /// requiring `core_working_observed` before OSC 7501 `idle|done` may complete.
+    #[serde(default, skip_serializing_if = "is_false")]
+    core_require_working_before_done: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     audit: Option<Value>,
     #[serde(skip)]
@@ -1316,6 +1321,7 @@ impl PromptRegistry {
             },
             core_status: core_init.status,
             core_working_observed: core_init.working_observed,
+            core_require_working_before_done: core_init.require_working_before_done,
             audit,
         };
         if record.lifecycle == PromptTaskLifecycle::DeliveryUncertain {
@@ -3495,7 +3501,10 @@ impl PromptRegistry {
                 changed
             }
             Some("idle" | "done") => {
-                if let Some(baseline_turn) = task.core_baseline_turn
+                let working_gate_ok =
+                    !task.core_require_working_before_done || task.core_working_observed;
+                if working_gate_ok
+                    && let Some(baseline_turn) = task.core_baseline_turn
                     && snapshot.turn.unwrap_or(0) > baseline_turn
                 {
                     task.lifecycle = PromptTaskLifecycle::Completed;
@@ -3832,6 +3841,7 @@ const KNOWN_TASK_KEYS: &[&str] = &[
     "core_status",
     "status_source",
     "core_working_observed",
+    "core_require_working_before_done",
     "audit",
 ];
 
@@ -6478,6 +6488,7 @@ pub fn run_with_parent_session(
                     .pointer("/first_message/started")
                     .and_then(Value::as_bool)
                     == Some(true),
+                require_working_before_done: false,
             },
         ) {
             Ok(Some(task)) => {
@@ -6894,11 +6905,19 @@ pub fn run_with_parent_session(
                     // #1108 / #1113 F1: route `core:<terminal>` targets strictly through
                     // `herdr_mcp.core.terminals.send` (force=false, wait=false,
                     // expected_core_target & HERDR_MCP_READONLY enforced; zero TUI fallback).
-                    let if_state = if target_reports_7501 {
-                        Some("idle")
-                    } else {
-                        None
-                    };
+                    // `hc`'s `if` parameter is `IdleOrWorking` (exact match on `idle` or `working`):
+                    // - `state == "idle"` -> pass `if="idle"` atomically.
+                    // - `state == "done"` -> omit `if` (`hc` has no `if="done"`), send directly,
+                    //   anchor baseline to `send_turn`, and if `send_turn != pre_get_turn`,
+                    //   require `core_working_observed` before OSC 7501 completion.
+                    let is_done_state =
+                        target_reports_7501 && pre_snapshot.state.as_deref() == Some("done");
+                    let if_state =
+                        if target_reports_7501 && pre_snapshot.state.as_deref() == Some("idle") {
+                            Some("idle")
+                        } else {
+                            None
+                        };
                     let core_send = registry.send_to_core_terminal_with_if(
                         core_terminal,
                         &dispatch_text,
@@ -6907,9 +6926,11 @@ pub fn run_with_parent_session(
                     );
                     let ok = core_send.get("ok").and_then(Value::as_bool) == Some(true);
                     if ok {
-                        // Anchor `baseline_turn` to the exact turn returned by `terminal.send`
-                        // (atomic with `if="idle"`), falling back to the pre-send snapshot turn.
+                        // Anchor `baseline_turn` to the exact turn returned by `terminal.send`,
+                        // falling back to the pre-send snapshot turn.
                         let send_turn = core_send.get("turn").and_then(Value::as_u64);
+                        let require_working_before_done =
+                            is_done_state && send_turn.is_some() && send_turn != pre_snapshot.turn;
                         let baseline_turn = Some(send_turn.or(pre_snapshot.turn).unwrap_or(0));
                         let mut init_snapshot = pre_snapshot;
                         if let Some(turn) = send_turn {
@@ -6921,6 +6942,7 @@ pub fn run_with_parent_session(
                             status: Some(init_snapshot),
                             working_observed: core_send.get("started").and_then(Value::as_bool)
                                 == Some(true),
+                            require_working_before_done,
                         });
                         json!({
                             "ok": true,
@@ -13531,6 +13553,7 @@ mod tests {
             core_status: None,
             status_source: None,
             core_working_observed: false,
+            core_require_working_before_done: false,
             audit: None,
         }
     }
@@ -15234,6 +15257,7 @@ mod tests {
             core_status: None,
             status_source: None,
             core_working_observed: false,
+            core_require_working_before_done: false,
             audit: None,
         }
     }
@@ -19873,22 +19897,23 @@ mod tests {
                                 let addr = params["terminal"].as_str().unwrap_or("");
                                 let term_snap = terminals_bg.lock().unwrap().get(addr).cloned();
                                 let if_cond = params.get("if").and_then(Value::as_str);
-                                if if_cond == Some("idle")
+                                if let Some(expected_state) = if_cond
                                     && let Some(t) = term_snap.as_ref()
                                 {
+                                    // Match `hc`'s strict `IdleOrWorking` semantics: exact equality
+                                    // on `idle` or `working`; `done`/`blocked`/`error` fail `status_mismatch`.
                                     let st = t
                                         .pointer("/status/state")
                                         .and_then(Value::as_str)
                                         .unwrap_or("");
-                                    if t.get("reported").and_then(Value::as_bool) == Some(true)
-                                        && !matches!(st, "idle" | "done")
-                                    {
+                                    let valid_cond = matches!(expected_state, "idle" | "working");
+                                    if !valid_cond || st != expected_state {
                                         let reply = json!({
                                             "jsonrpc": "2.0",
                                             "id": id,
                                             "error": {
                                                 "code": -32000,
-                                                "message": format!("terminal {addr} is {st}, expected idle"),
+                                                "message": format!("terminal {addr} is {st}, expected {expected_state}"),
                                                 "data": {"kind": "status_mismatch"}
                                             }
                                         });
@@ -20852,6 +20877,124 @@ mod tests {
         assert_eq!(recovered.notification_state, "uncertain");
         assert!(recovered.notification_error.is_some());
         assert_eq!(mock.call_count("terminal.send", Some("t2q")), sends_before);
+
+        // 7. Target in `done` state (common after an earlier `osc7501_done` turn):
+        //    - Dispatches WITHOUT `if` (since `hc` only accepts exact `idle|working` and rejects `done` on `if="idle"`).
+        //    - Completes cleanly via 7501 once turn advances past baseline.
+        //    - Direct `if="idle"` send against `done` is rejected as `status_mismatch` by the strict mock.
+        mock.set_terminal(
+            "t75",
+            json!({
+                "address": "t75",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "done", "app": "pi"},
+                "turn": 7
+            }),
+        );
+        let strict_if_check =
+            registry.send_to_core_terminal_with_if("t75", "probe", None, Some("idle"));
+        assert_eq!(strict_if_check["ok"], json!(false));
+        assert_eq!(strict_if_check["kind"], json!("status_mismatch"));
+
+        let done_disp = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t75",
+                "text": "second consecutive task after done",
+                "idempotency_key": "k-1115-done-seq-1",
+            }),
+        );
+        assert_eq!(
+            done_disp["ok"],
+            json!(true),
+            "dispatch to done target failed: {done_disp}"
+        );
+        let tid_done = done_disp["task_id"].as_str().unwrap().to_owned();
+        assert_eq!(done_disp["task"]["core_baseline_turn"], json!(7));
+        let done_send_call = mock
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(m, p)| m == "terminal.send" && p["terminal"] == "t75")
+            .cloned()
+            .expect("terminal.send must be called for done target");
+        assert!(
+            done_send_call.1.get("if").is_none(),
+            "done-state dispatch must omit `if`"
+        );
+        mock.set_terminal(
+            "t75",
+            json!({
+                "address": "t75",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "done", "app": "pi"},
+                "turn": 8
+            }),
+        );
+        registry.sweep_core_tasks();
+        let st_done = registry.task_status(&tid_done);
+        assert_eq!(st_done["task"]["lifecycle"], json!("completed"));
+        assert_eq!(st_done["task"]["status_source"], json!("osc7501"));
+
+        // 8. When `core_require_working_before_done` is set (send_turn != pre_get_turn on a `done` target),
+        //    `turn > baseline` alone must NOT complete until `working` is observed.
+        let mut gated_task = escalation_task(
+            "p1115-done-turn-drift",
+            "core:t75",
+            PromptTaskLifecycle::Running,
+            100,
+        );
+        gated_task.core_baseline_turn = Some(8);
+        gated_task.core_require_working_before_done = true;
+        gated_task.core_working_observed = false;
+        registry.save_task(&gated_task, None).unwrap();
+        mock.set_terminal(
+            "t75",
+            json!({
+                "address": "t75",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "done", "app": "pi"},
+                "turn": 9
+            }),
+        );
+        registry.sweep_core_tasks();
+        assert_eq!(
+            registry.task_status("p1115-done-turn-drift")["task"]["lifecycle"],
+            json!("running"),
+            "must not complete before working is observed when send_turn drifted"
+        );
+        mock.set_terminal(
+            "t75",
+            json!({
+                "address": "t75",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "working", "app": "pi"},
+                "turn": 9
+            }),
+        );
+        registry.sweep_core_tasks();
+        mock.set_terminal(
+            "t75",
+            json!({
+                "address": "t75",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "done", "app": "pi"},
+                "turn": 10
+            }),
+        );
+        registry.sweep_core_tasks();
+        assert_eq!(
+            registry.task_status("p1115-done-turn-drift")["task"]["lifecycle"],
+            json!("completed")
+        );
 
         // TUI socket was never touched.
         assert_eq!(
