@@ -289,6 +289,32 @@ mod tests {
         );
         assert!(clean_path_helper.is_empty(), "{clean_path_helper:?}");
 
+        // Two sockets bound in one fixture with only one guard used to pass:
+        // the audit only asked whether the body mentioned a guard at all.
+        let half_guarded = audit_source(
+            "half-guarded.rs",
+            "mod tests {\n    #[test]\n    fn fixture() {\n        let a = std::env::temp_dir().join(format!(\"herdr-a-{}.sock\", 1));\n        let _ga = crate::test_env::TempUnixSocketGuard::file(&a);\n        let b = std::env::temp_dir().join(format!(\"herdr-b-{}.sock\", 2));\n        UnixListener::bind(&a).unwrap();\n        UnixListener::bind(&b).unwrap();\n    }\n}\n",
+        );
+        assert_eq!(half_guarded.len(), 1, "{half_guarded:?}");
+
+        // Both sockets guarded -> clean.
+        let both_guarded = audit_source(
+            "both-guarded.rs",
+            "mod tests {\n    #[test]\n    fn fixture() {\n        let a = std::env::temp_dir().join(format!(\"herdr-c-{}.sock\", 1));\n        let _ga = crate::test_env::TempUnixSocketGuard::file(&a);\n        let b = std::env::temp_dir().join(format!(\"herdr-d-{}.sock\", 2));\n        let _gb = crate::test_env::TempUnixSocketGuard::file(&b);\n        UnixListener::bind(&a).unwrap();\n        UnixListener::bind(&b).unwrap();\n    }\n}\n",
+        );
+        assert!(both_guarded.is_empty(), "{both_guarded:?}");
+
+        // A helper that owns the guard makes its caller clean even though the
+        // caller only passes the path.
+        let guarded_binder_helper = audit_source(
+            "guarded-binder.rs",
+            "mod tests {\n    fn spawn_fixture(path: &std::path::Path) -> crate::test_env::TempUnixSocketGuard {\n        let g = crate::test_env::TempUnixSocketGuard::file(path);\n        std::os::unix::net::UnixListener::bind(path).unwrap();\n        g\n    }\n\n    #[test]\n    fn fixture() {\n        let s = PathBuf::from(format!(\"/tmp/herdr-gb-{}.sock\", 1));\n        let _g = spawn_fixture(&s);\n    }\n}\n",
+        );
+        assert!(
+            guarded_binder_helper.is_empty(),
+            "{guarded_binder_helper:?}"
+        );
+
         // The opt-out must not silence a function that really binds.
         let marker_with_bind = audit_source(
             "marker-and-bind.rs",
@@ -387,7 +413,21 @@ mod tests {
             if !binds_here || !constructs_here {
                 continue;
             }
-            if body.contains("TempUnixSocketGuard") {
+            // Stronger than "the body mentions a guard somewhere": a fixture
+            // that binds two sockets and guards only one used to pass. Every
+            // socket this body binds through a direct `UnixListener::bind(&x)`
+            // or through a binder helper that does not clean up itself must
+            // appear in its own `TempUnixSocketGuard::file/dir(&x)` call.
+            let bound = bound_socket_targets(body, &binders);
+            let guarded = guarded_socket_targets(body);
+            let unguarded_targets: Vec<&String> = bound
+                .iter()
+                .filter(|target| !guarded.contains(*target))
+                .collect();
+            if !bound.is_empty() && unguarded_targets.is_empty() {
+                continue;
+            }
+            if body.contains("TempUnixSocketGuard") && bound.is_empty() {
                 continue;
             }
             // A caller whose socket is created and cleaned by a guarded helper
@@ -407,6 +447,66 @@ mod tests {
 
     fn binds_unix_listener(body: &str) -> bool {
         body.contains("UnixListener::bind")
+    }
+
+    /// Socket variables this body binds: the `&target` argument of every direct
+    /// `UnixListener::bind(...)` plus the same argument of every binder helper
+    /// called here, unless that helper owns the guard itself.
+    fn bound_socket_targets(body: &str, binders: &[&str]) -> Vec<String> {
+        let mut targets = Vec::new();
+        for line in body.lines() {
+            if let Some(target) = line
+                .split("UnixListener::bind(")
+                .nth(1)
+                .and_then(leading_socket_target)
+            {
+                targets.push(target);
+            }
+            for binder in binders {
+                let needle = format!("{binder}(");
+                let mut rest = line;
+                while let Some(position) = rest.find(&needle) {
+                    let after = &rest[position + needle.len()..];
+                    if let Some(target) = leading_socket_target(after) {
+                        targets.push(target);
+                    }
+                    rest = after;
+                }
+            }
+        }
+        targets.sort();
+        targets.dedup();
+        targets
+    }
+
+    /// Socket variables this body hands to `TempUnixSocketGuard::file/dir`.
+    fn guarded_socket_targets(body: &str) -> Vec<String> {
+        let mut targets = Vec::new();
+        for line in body.lines() {
+            for marker in ["TempUnixSocketGuard::file(", "TempUnixSocketGuard::dir("] {
+                if let Some(target) = line.split(marker).nth(1).and_then(leading_socket_target) {
+                    targets.push(target);
+                }
+            }
+        }
+        targets
+    }
+
+    /// The first `&identifier` (or bare `identifier`) inside a call's argument
+    /// list. Returns `None` for shapes the audit cannot attribute, so an
+    /// unparsable argument never becomes a false accusation.
+    fn leading_socket_target(after_open_paren: &str) -> Option<String> {
+        let argument = after_open_paren.trim_start();
+        let argument = argument.strip_prefix("&").unwrap_or(argument).trim_start();
+        let argument = argument
+            .strip_prefix("mut ")
+            .unwrap_or(argument)
+            .trim_start();
+        let name: String = argument
+            .chars()
+            .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+            .collect();
+        if name.is_empty() { None } else { Some(name) }
     }
 
     /// A socket path this fixture creates: a `/tmp/…sock` construction (not a
