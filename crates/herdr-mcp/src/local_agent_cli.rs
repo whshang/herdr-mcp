@@ -216,6 +216,11 @@ pub(crate) fn run_agent(command: AgentCommand) -> Result<ExitCode, String> {
             json!({"task_id": task_id}),
             None,
         )?),
+        AgentCommand::Reclaim { task_id } => print_private_result(call_private(
+            crate::prompt::AGENT_TASK_RECLAIM_METHOD,
+            json!({"task_id": task_id}),
+            None,
+        )?),
     }
 }
 

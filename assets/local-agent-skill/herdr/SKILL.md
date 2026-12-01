@@ -258,9 +258,11 @@ Returns the non-secret enrolled-device inventory (`device_id`, label, online/run
 
 ```bash
 herdr-mcp agent dispatch <target> "<task>" --parent <parent> --idempotency-key <key> [--inject-task-identity]
+herdr-mcp agent dispatch --spawn-kind core:<template> --spawn-cwd <abs-cwd> "<task>" --parent <parent> --idempotency-key <key> [--inject-task-identity]
 herdr-mcp agent status <task-id>
 herdr-mcp agent inbox [--parent <parent>]
 herdr-mcp agent ack <task-id>
+herdr-mcp agent reclaim <task-id>
 herdr-mcp agent report --task-id <id> --dispatch-id <id> --kind worker_done --summary "<summary>"
 ```
 
@@ -268,6 +270,9 @@ herdr-mcp agent report --task-id <id> --dispatch-id <id> --kind worker_done --su
   - `tui:<pane_id|agent>` (e.g. `tui:w1:p1`, `tui:reviewer`) — Herdr TUI target or parent. Legacy bare TUI pane IDs (`w1:p1`) and agent names remain supported for backwards compatibility.
   - `core:<terminal>` (e.g. `core:t16`, `core:review`) — Herdr app / `herdr-core` target or parent.
   - Unknown schemes (e.g. `app:t16`, `ssh:box`) and cross-runtime format mismatches (e.g. `core:w1:p1`, `tui:machine/t7`, bare `machine/t7`) are rejected fail-closed (`not_delivered`, `fallback_allowed: false`). Cross-machine routing uses independent `machine` / `device_id` fields.
+- **Controlled `core:<template>` spawn & managed reclaim**:
+  - `--spawn-kind core:<template>` (or MCP `spawn.kind: "core:<template>"`) is **templates-only**: it validates `<template>` via `templates.list`, enforces an absolute `--spawn-cwd` inside `HERDR_MCP_WRITE_ROOTS` (default: `$HOME`), enforces a live managed terminal cap (`HERDR_MCP_CORE_MAX_MANAGED_TERMINALS`, default 4), forbids arbitrary `argv`/`env`/`line`/`on`, hard-locks `wait=false`, sets `no_parent`/`outlive_parent` and `herdr_mcp_managed=true` + `herdr_mcp_task_id` labels, and delivers the first task atomically with `terminal.run` (if `first_message.sent=false`, records `not_delivered`/`unknown` and never re-sends; same `idempotency_key` never spawns a second terminal).
+  - `herdr-mcp agent reclaim <task-id>` (or `herdr_mcp.agent.task.reclaim`) reclaims ONLY terminal tasks whose `herdr-core` terminal was spawned by this runtime and still carries matching `herdr_mcp_managed=true` + `herdr_mcp_task_id` labels; unmanaged user terminals are unconditionally refused. Generic `terminal.kill` is not exposed.
 - **Unified receipt chain**: `dispatch`, `status`, `inbox`, `ack`, and `report` share one durable ledger and state machine across both runtimes:
   - Dispatching to `core:<t>` delivers via `herdr_mcp.core.terminals.send` (`force=false`, optional `expected_core_target`, durable idempotency, zero fallback to TUI).
   - Passing `--parent core:<t>` routes both TUI and Core worker receipts (`heartbeat` / `worker_done`) into the unified inbox (`--parent core:<t>`) and wakes the Core parent without touching TUI.

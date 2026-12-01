@@ -357,6 +357,11 @@ struct PromptTaskRecord {
     /// older runtimes ignore the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     foreground_blocker: Option<Value>,
+    /// #1108 slice 2: `herdr-core` terminal address owned by this runtime when
+    /// created via `--spawn-kind core:<template>`. Absent for TUI tasks and
+    /// tasks dispatched to pre-existing unmanaged Core terminals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed_core_terminal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     audit: Option<Value>,
     #[serde(skip)]
@@ -486,6 +491,9 @@ impl PromptTaskRecord {
             // the task reports its own outcome.
             if let Some(blocker) = &self.foreground_blocker {
                 object.insert("foreground_blocker".to_owned(), json!(blocker));
+            }
+            if let Some(terminal) = &self.managed_core_terminal {
+                object.insert("managed_core_terminal".to_owned(), json!(terminal));
             }
             if let Some(audit) = &self.audit {
                 object.insert("audit".to_owned(), json!(audit));
@@ -630,12 +638,7 @@ impl PromptRegistry {
         }
     }
 
-    fn send_to_core_terminal(
-        &self,
-        terminal: &str,
-        text: &str,
-        expected_core_target: Option<&Value>,
-    ) -> Value {
+    fn core_selection(&self) -> crate::runtime_adapter::RuntimeBackendSelection {
         #[allow(unused_mut)]
         let mut selection = crate::runtime_adapter::RuntimeBackendSelection {
             backend: crate::runtime_adapter::RuntimeBackend::Tui,
@@ -648,6 +651,16 @@ impl PromptRegistry {
         {
             selection.herdr_core_socket = Some(socket.clone());
         }
+        selection
+    }
+
+    fn send_to_core_terminal(
+        &self,
+        terminal: &str,
+        text: &str,
+        expected_core_target: Option<&Value>,
+    ) -> Value {
+        let selection = self.core_selection();
         let mut params = serde_json::Map::new();
         params.insert("terminal".to_owned(), json!(terminal));
         params.insert("text".to_owned(), json!(text));
@@ -661,6 +674,29 @@ impl PromptRegistry {
             None,
             crate::progressive_skills::CORE_TERMINALS_SEND_METHOD,
             &Value::Object(params),
+        )
+    }
+
+    fn spawn_core_template_terminal(
+        &self,
+        input: &crate::runtime_adapter::CoreTemplateSpawnInput,
+    ) -> Value {
+        let selection = self.core_selection();
+        crate::runtime_adapter::herdr_core_spawn_template_terminal(&selection, input)
+    }
+
+    fn reclaim_core_managed_terminal(
+        &self,
+        terminal: &str,
+        expected_task_id: Option<&str>,
+        expected_core_target: Option<&Value>,
+    ) -> Value {
+        let selection = self.core_selection();
+        crate::runtime_adapter::herdr_core_reclaim_managed_terminal(
+            &selection,
+            terminal,
+            expected_task_id,
+            expected_core_target,
         )
     }
 
@@ -932,6 +968,14 @@ impl PromptRegistry {
         &self,
         input: RegisterTaskInput<'_>,
     ) -> Result<Option<PromptTaskRecord>, String> {
+        self.register_task_with_managed_core(input, None)
+    }
+
+    fn register_task_with_managed_core(
+        &self,
+        input: RegisterTaskInput<'_>,
+        managed_core_terminal: Option<String>,
+    ) -> Result<Option<PromptTaskRecord>, String> {
         let RegisterTaskInput {
             task_id,
             target,
@@ -1069,6 +1113,7 @@ impl PromptRegistry {
             steering_state: None,
             superseded_by: None,
             foreground_blocker,
+            managed_core_terminal,
             audit,
         };
         if record.lifecycle == PromptTaskLifecycle::DeliveryUncertain {
@@ -2083,6 +2128,79 @@ impl PromptRegistry {
                 "message": error,
             }),
         }
+    }
+
+    /// Reclaim a terminal that this runtime created via `--spawn-kind core:<template>`.
+    /// Refuses any task not owned by this runtime as a managed Core terminal, any
+    /// still-active non-terminal task, and (inside `runtime_adapter`) any live Core
+    /// terminal missing `herdr_mcp_managed=true` or matching `herdr_mcp_task_id`.
+    pub fn task_reclaim(
+        &self,
+        task_id: &str,
+        caller_parent_session_ref: Option<&str>,
+        expected_core_target: Option<&Value>,
+    ) -> Value {
+        let task = match self.load_task(task_id) {
+            Ok(Some(task)) => task,
+            Ok(None) => {
+                return json!({
+                    "ok": false,
+                    "code": "task_not_found",
+                    "task_id": task_id,
+                    "delivery_state": "not_delivered",
+                    "fallback_allowed": false,
+                });
+            }
+            Err(error) => {
+                return json!({
+                    "ok": false,
+                    "code": "agent_task_store_unavailable",
+                    "message": error,
+                    "delivery_state": "not_delivered",
+                    "fallback_allowed": false,
+                });
+            }
+        };
+        if let Some(session_ref) = caller_parent_session_ref
+            && task.parent_session_ref.as_deref() != Some(session_ref)
+        {
+            return json!({
+                "ok": false,
+                "code": "task_not_found",
+                "task_id": task_id,
+                "delivery_state": "not_delivered",
+                "fallback_allowed": false,
+            });
+        }
+        let Some(terminal) = task.managed_core_terminal.as_deref() else {
+            return json!({
+                "ok": false,
+                "code": "terminal_not_managed",
+                "message": "refusing to reclaim: task does not own a herdr-mcp managed herdr-core terminal",
+                "task_id": task_id,
+                "target": task.target,
+                "delivery_state": "not_delivered",
+                "fallback_allowed": false,
+            });
+        };
+        if !task.is_terminal() {
+            return json!({
+                "ok": false,
+                "code": "agent_task_active",
+                "message": "refusing to reclaim a running managed terminal; wait for completion or terminal state first",
+                "task_id": task_id,
+                "terminal": terminal,
+                "lifecycle": task.lifecycle.as_str(),
+                "delivery_state": "not_delivered",
+                "fallback_allowed": false,
+            });
+        }
+        let mut reclaimed =
+            self.reclaim_core_managed_terminal(terminal, Some(task_id), expected_core_target);
+        if let Some(obj) = reclaimed.as_object_mut() {
+            obj.insert("task_id".to_owned(), json!(task_id));
+        }
+        reclaimed
     }
 
     pub fn task_ack(&self, task_id: &str) -> Value {
@@ -4748,6 +4866,7 @@ pub const AGENT_TASK_REPORT_METHOD: &str = "herdr_mcp.agent.task.report";
 pub const AGENT_TASK_STATUS_METHOD: &str = "herdr_mcp.agent.task.status";
 pub const AGENT_TASK_INBOX_METHOD: &str = "herdr_mcp.agent.task.inbox";
 pub const AGENT_TASK_ACK_METHOD: &str = "herdr_mcp.agent.task.ack";
+pub const AGENT_TASK_RECLAIM_METHOD: &str = "herdr_mcp.agent.task.reclaim";
 
 pub fn task_call_with_parent_session(
     registry: &PromptRegistry,
@@ -4972,6 +5091,16 @@ pub fn task_call_with_parent_session(
             } else {
                 registry.task_ack(task_id)
             }
+        }
+        AGENT_TASK_RECLAIM_METHOD => {
+            let Some(task_id) = params.get("task_id").and_then(Value::as_str) else {
+                return invalid("task_id is required");
+            };
+            if task_id.is_empty() || task_id.len() > 128 {
+                return invalid("task_id must be a non-empty string up to 128 bytes");
+            }
+            let expected_core_target = params.get("expected_core_target");
+            registry.task_reclaim(task_id, caller_parent_session_ref, expected_core_target)
         }
         _ => json!({
             "ok": false,
@@ -5600,9 +5729,10 @@ pub fn run_with_parent_session(
     if on_budget.is_some() && max_runtime_ms.is_none() && stall_after_ms.is_none() {
         return invalid("on_budget requires max_runtime_ms or stall_after_ms");
     }
-    if core_target_terminal.is_some() && on_budget == Some("interrupt") {
+    let is_core_spawn = spawn.as_ref().is_some_and(|s| s.kind.starts_with("core:"));
+    if (core_target_terminal.is_some() || is_core_spawn) && on_budget == Some("interrupt") {
         return runtime_target_invalid(
-            "on_budget=\"interrupt\" is not supported for core:<terminal> targets; use on_budget=\"notify\" or omit on_budget",
+            "on_budget=\"interrupt\" is not supported for core:<terminal> targets or core:<template> spawns; use on_budget=\"notify\" or omit on_budget",
         );
     }
     let inject_task_identity = match args.get("inject_task_identity") {
@@ -5646,6 +5776,203 @@ pub fn run_with_parent_session(
                 None => return result,
             },
         }
+    }
+
+    // #1108 slice 2: controlled `--spawn-kind core:<template>` dispatch.
+    // Templates-only, cwd allowlist + live managed cap + managed labels +
+    // atomic first message with `terminal.run` (zero fallback to TUI).
+    if let Some(core_spawn_req) = spawn.as_ref()
+        && let Some(core_template) = core_spawn_req.kind.strip_prefix("core:")
+    {
+        if let Some(parent_target) = parent_target
+            && let Some(rejection) = delegation_guard(client, registry, "", None, parent_target)
+        {
+            return finish_spawn_failure(
+                registry,
+                idempotency_key,
+                &fingerprint,
+                task_id,
+                rejection,
+            );
+        }
+        let Some(spawn_cwd) = core_spawn_req.cwd.as_deref() else {
+            return finish_spawn_failure(
+                registry,
+                idempotency_key,
+                &fingerprint,
+                task_id,
+                spawn_invalid("spawn.cwd is required for core:<template>"),
+            );
+        };
+        let mut dispatch_text = text.to_owned();
+        if inject_task_identity {
+            dispatch_text.push_str(&format!(
+                "\n[herdr-task task_id={task_id} dispatch_id={dispatch_id}]\nReport completion exactly once: herdr-mcp agent report --task-id {task_id} --dispatch-id {dispatch_id} --kind worker_done. For long tasks, report --kind heartbeat periodically."
+            ));
+        }
+        let core_spawn = registry.spawn_core_template_terminal(
+            &crate::runtime_adapter::CoreTemplateSpawnInput {
+                template: core_template.to_owned(),
+                task_text: dispatch_text,
+                cwd: spawn_cwd.to_owned(),
+                task_id: task_id.to_owned(),
+                name: core_spawn_req.name.clone(),
+                expected_core_target: args.get("expected_core_target").cloned(),
+            },
+        );
+        let ok = core_spawn.get("ok").and_then(Value::as_bool) == Some(true);
+        let spawned = core_spawn.get("spawned").and_then(Value::as_bool) == Some(true);
+        if !ok && !spawned {
+            let delivery_state = core_spawn
+                .get("delivery_state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            let mut failure = core_spawn;
+            if let Some(obj) = failure.as_object_mut() {
+                obj.insert("failed_step".to_owned(), json!("core_spawn"));
+                obj.insert(
+                    "submitted".to_owned(),
+                    if delivery_state == "not_delivered" {
+                        Value::Bool(false)
+                    } else {
+                        Value::Null
+                    },
+                );
+                if delivery_state != "not_delivered" {
+                    obj.insert("delivery_uncertain".to_owned(), json!(true));
+                }
+            }
+            return finish_spawn_failure(registry, idempotency_key, &fingerprint, task_id, failure);
+        }
+        let address = core_spawn
+            .get("terminal")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let canonical_core_target = format!("core:{address}");
+        let start_cursor = registry.current_task_cursor();
+        let (submitted, mut result) = if ok {
+            (
+                Some(true),
+                json!({
+                    "ok": true,
+                    "target": canonical_core_target,
+                    "terminal": address,
+                    "runtime": "herdr-core",
+                    "terminal_ownership": "herdr_mcp_managed",
+                    "submitted": true,
+                    "delivery_state": "delivered",
+                    "fallback_allowed": false,
+                    "dispatch_id": task_id,
+                    "task_id": task_id,
+                    "spawn": core_spawn,
+                }),
+            )
+        } else {
+            // Terminal was spawned, but `first_message.sent` was false: never
+            // re-send and never spawn a second terminal on same-key retry.
+            let delivery_state = core_spawn
+                .get("delivery_state")
+                .and_then(Value::as_str)
+                .unwrap_or("not_delivered");
+            let code = core_spawn
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("core_first_message_not_sent");
+            let message = core_spawn
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("managed core terminal started, but first_message was not sent");
+            (
+                None,
+                json!({
+                    "ok": false,
+                    "code": code,
+                    "message": message,
+                    "failed_step": "first_message",
+                    "target": canonical_core_target,
+                    "terminal": address,
+                    "runtime": "herdr-core",
+                    "terminal_ownership": "herdr_mcp_managed",
+                    "submitted": Value::Null,
+                    "delivery_state": delivery_state,
+                    "delivery_uncertain": true,
+                    "fallback_allowed": false,
+                    "retryable": false,
+                    "dispatch_id": task_id,
+                    "task_id": task_id,
+                    "spawn": core_spawn,
+                }),
+            )
+        };
+        match registry.register_task_with_managed_core(
+            RegisterTaskInput {
+                task_id,
+                target: &canonical_core_target,
+                requested_target: None,
+                fingerprint: &fingerprint,
+                idempotency_key,
+                before: None,
+                after: None,
+                submitted,
+                start_cursor,
+                parent_target,
+                parent_session_ref,
+                stall_after_ms,
+                max_runtime_ms,
+                on_budget,
+                request_id,
+                foreground_blocker: None,
+                audit: None,
+            },
+            Some(address),
+        ) {
+            Ok(Some(task)) => {
+                if let Some(object) = result.as_object_mut() {
+                    object.insert("task_tracking".to_owned(), json!(true));
+                    object.insert("turn_id".to_owned(), json!(task.turn_id));
+                    object.insert("task".to_owned(), task.public_json_at(registry.now_ms()));
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if let Some(object) = result.as_object_mut() {
+                    object.insert("task_tracking".to_owned(), json!(false));
+                    object.insert(
+                        "task_persistence".to_owned(),
+                        json!({
+                            "ok": false,
+                            "code": "agent_task_store_unavailable",
+                            "message": error,
+                        }),
+                    );
+                }
+            }
+        }
+        attach_task_observation(registry, &mut result, task_id, None);
+        if let Some(op_id) = operation_id
+            && let Some(object) = result.as_object_mut()
+        {
+            object.insert("op_id".to_owned(), json!(op_id));
+        }
+        if let Some(key) = idempotency_key {
+            match registry.settle(key, &fingerprint, &result) {
+                Err(persist_error) => {
+                    return annotate_idempotency_persistence(result, persist_error);
+                }
+                Ok(true) if registry.inner.store.is_some() => {
+                    if let Some(object) = result.as_object_mut() {
+                        object.insert("idempotency_persisted".to_owned(), json!(true));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if ok && let Some(wait) = wait.as_ref() {
+            apply_task_wait(registry, &mut result, task_id, wait);
+        }
+        return result;
     }
     // S5 review P1-2: model admission runs only after the durable record was
     // consulted. A replay of an already-recorded outcome returns above and
@@ -6705,14 +7032,24 @@ fn parse_spawn(args: &Value) -> Result<Option<SpawnRequest>, Value> {
         }
     }
     let kind = match object.get("kind").and_then(Value::as_str) {
+        Some(kind) if kind.starts_with("core:") => {
+            let template = &kind["core:".len()..];
+            if !crate::runtime_adapter::core_template_name_is_valid(template) {
+                return Err(spawn_invalid(
+                    "spawn.kind core:<template> must use a valid template name matching [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}",
+                ));
+            }
+            kind.to_owned()
+        }
         Some(kind) if spawn_kind_is_valid(kind) => kind.to_owned(),
         Some(_) => {
             return Err(spawn_invalid(
-                "spawn.kind must match [a-z][a-z0-9_-]{0,63} (as agent.start kind)",
+                "spawn.kind must match [a-z][a-z0-9_-]{0,63} (TUI agent kind) or core:<template>",
             ));
         }
         None => return Err(spawn_invalid("spawn.kind is required")),
     };
+    let is_core_spawn = kind.starts_with("core:");
     let name = match object.get("name") {
         None | Some(Value::Null) => None,
         Some(Value::String(name)) if spawn_name_is_valid(name) => Some(name.clone()),
@@ -6723,6 +7060,18 @@ fn parse_spawn(args: &Value) -> Result<Option<SpawnRequest>, Value> {
     let workspace = spawn_optional_string(object, "workspace_id", 256)?;
     let cwd = spawn_optional_string(object, "cwd", 1024)?;
     let worktree = parse_spawn_worktree(object)?;
+    if is_core_spawn {
+        if workspace.is_some() || worktree.is_some() {
+            return Err(spawn_invalid(
+                "spawn.workspace_id and spawn.worktree are not supported for core:<template>; pass an absolute spawn.cwd inside allowed roots",
+            ));
+        }
+        if cwd.is_none() {
+            return Err(spawn_invalid(
+                "spawn.cwd is required for core:<template> and must be an absolute directory inside allowed roots",
+            ));
+        }
+    }
     if worktree.is_some() && cwd.is_some() {
         return Err(spawn_invalid(
             "spawn.worktree and spawn.cwd are mutually exclusive",
@@ -6740,12 +7089,17 @@ fn parse_spawn(args: &Value) -> Result<Option<SpawnRequest>, Value> {
         Some(direction) if direction == "right" || direction == "down" => Some(direction),
         Some(_) => return Err(spawn_invalid("spawn.direction must be right or down")),
     };
+    if is_core_spawn && (tab_label.is_some() || split_from.is_some() || direction.is_some()) {
+        return Err(spawn_invalid(
+            "spawn.tab_label, spawn.split_from, and spawn.direction are TUI-only and not supported for core:<template>",
+        ));
+    }
     if direction.is_some() && split_from.is_none() {
         return Err(spawn_invalid(
             "spawn.direction requires spawn.split_from: a new tab needs no split direction",
         ));
     }
-    if workspace.is_none() && cwd.is_none() {
+    if !is_core_spawn && workspace.is_none() && cwd.is_none() {
         return Err(spawn_invalid(
             "spawn requires workspace_id, or a cwd inside exactly one workspace",
         ));
@@ -6766,6 +7120,11 @@ fn parse_spawn(args: &Value) -> Result<Option<SpawnRequest>, Value> {
     // here only preserves the raw alias so a replay whose key already owns a
     // durable result never touches the live model list or schema.
     let model = spawn_optional_string(object, "model", 256)?;
+    if is_core_spawn && model.is_some() {
+        return Err(spawn_invalid(
+            "spawn.model is not supported for core:<template>; templates own their command and model",
+        ));
+    }
     Ok(Some(SpawnRequest {
         kind,
         name,
@@ -12488,6 +12847,7 @@ mod tests {
             steering_state: None,
             superseded_by: None,
             foreground_blocker: None,
+            managed_core_terminal: None,
             audit: None,
         }
     }
@@ -14183,6 +14543,7 @@ mod tests {
             steering_state: None,
             superseded_by: None,
             foreground_blocker: None,
+            managed_core_terminal: None,
             audit: None,
         }
     }
@@ -18200,5 +18561,488 @@ mod tests {
         assert!(saved_eof.budget_events[0]["notification_error"].is_string());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    struct MockCoreSpawnBehavior {
+        templates: Value,
+        live_terminals: Value,
+        run_address: String,
+        first_message: Value,
+        terminal_get_labels: Value,
+    }
+
+    #[cfg(unix)]
+    type RecordedCoreCalls = Arc<Mutex<Vec<(String, Value)>>>;
+
+    #[cfg(unix)]
+    fn spawn_mock_herdr_core_for_slice2(
+        socket_path: &std::path::Path,
+        max_conns: usize,
+        behavior: MockCoreSpawnBehavior,
+    ) -> (RecordedCoreCalls, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let _ = fs::remove_file(socket_path);
+        let listener = UnixListener::bind(socket_path).unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..max_conns {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap();
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    let params = req.get("params").cloned().unwrap_or(json!({}));
+                    if method != "hello" {
+                        recorded_bg
+                            .lock()
+                            .unwrap()
+                            .push((method.to_owned(), params.clone()));
+                    }
+                    let reply = match method {
+                        "hello" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "generation": 1,
+                                "protocol": 1,
+                                "version": "0.1.22",
+                                "core_id": "core_slice2_test",
+                                "methods": [
+                                    "server.status",
+                                    "templates.list",
+                                    "terminal.list",
+                                    "terminal.get",
+                                    "terminal.run",
+                                    "terminal.send",
+                                    "terminal.kill",
+                                    "terminal.rm"
+                                ]
+                            }
+                        }),
+                        "templates.list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "templates": behavior.templates }
+                        }),
+                        "terminal.list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "terminals": behavior.live_terminals }
+                        }),
+                        "terminal.run" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "address": behavior.run_address,
+                                "name": params.get("name").cloned().unwrap_or(Value::Null),
+                                "argv": params.get("argv").cloned().unwrap_or(json!([])),
+                                "cwd": params.get("cwd").cloned().unwrap_or(json!("")),
+                                "labels": params.get("labels").cloned().unwrap_or(json!({})),
+                                "state": "live",
+                                "created_ms": 1796100000000u64,
+                                "screen": "exact",
+                                "cols": 80,
+                                "rows": 24,
+                                "first_message": behavior.first_message
+                            }
+                        }),
+                        "terminal.get" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "address": params.get("terminal").cloned().unwrap_or(json!("")),
+                                "state": "live",
+                                "labels": behavior.terminal_get_labels
+                            }
+                        }),
+                        "terminal.kill" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "address": params.get("terminal").cloned().unwrap_or(json!("")),
+                                "state": "finished"
+                            }
+                        }),
+                        "terminal.rm" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "removed": true }
+                        }),
+                        _ => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32601, "message": "method not found"}
+                        }),
+                    };
+                    writeln!(stream, "{reply}").unwrap();
+                    stream.flush().unwrap();
+                }
+            }
+        });
+        (recorded, handle)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_spawn_enforces_template_cwd_cap_idempotency_and_reclaim_guardrails() {
+        let _env_guard = crate::test_env::lock();
+        let prev_roots = env::var_os("HERDR_MCP_WRITE_ROOTS");
+        let prev_cap = env::var_os("HERDR_MCP_CORE_MAX_MANAGED_TERMINALS");
+
+        let root = env::temp_dir().join(format!("herdr-p1108-s2-{}", now_ms()));
+        let allowed_dir = root.join("allowed");
+        let outside_dir = root.join("outside");
+        fs::create_dir_all(&allowed_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        unsafe {
+            env::set_var("HERDR_MCP_WRITE_ROOTS", &allowed_dir);
+            env::set_var("HERDR_MCP_CORE_MAX_MANAGED_TERMINALS", "2");
+        }
+
+        let tui_sock = temp_socket();
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let tui_listener = refused_spawn_server(&tui_sock);
+        let tui_client = HerdrClient::new(&tui_sock);
+
+        let store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let registry = PromptRegistry::with_store_only(store);
+
+        // 1. Disallowed fields (argv/env/line/on) and non-whitelisted/relative cwd rejected before socket.
+        for bad_spawn in [
+            json!({"kind": "core:reviewer", "cwd": allowed_dir, "argv": ["sh"]}),
+            json!({"kind": "core:reviewer", "cwd": allowed_dir, "env": {"A": "1"}}),
+            json!({"kind": "core:reviewer", "cwd": allowed_dir, "line": "echo hi"}),
+            json!({"kind": "core:reviewer", "cwd": allowed_dir, "on": "macbookair"}),
+            json!({"kind": "core:reviewer", "cwd": "relative/path"}),
+        ] {
+            let res = run(
+                &tui_client,
+                &registry,
+                &json!({"spawn": bad_spawn, "text": "work", "idempotency_key": "k-bad-field"}),
+            );
+            assert_eq!(res["ok"], json!(false));
+            assert_eq!(res["code"], json!("invalid_params"));
+        }
+
+        let outside_res = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "spawn": {"kind": "core:reviewer", "cwd": outside_dir},
+                "text": "work",
+                "idempotency_key": "k-outside-cwd"
+            }),
+        );
+        assert_eq!(outside_res["ok"], json!(false));
+        assert_eq!(outside_res["code"], json!("root_not_whitelisted"));
+        assert_eq!(outside_res["delivery_state"], json!("not_delivered"));
+
+        // 2. Missing template rejected before terminal.run.
+        let sock_missing_tpl = portable_tmp_socket("s2-notpl");
+        let _g1 = crate::test_env::TempUnixSocketGuard::file(&sock_missing_tpl);
+        let (calls1, srv1) = spawn_mock_herdr_core_for_slice2(
+            &sock_missing_tpl,
+            1,
+            MockCoreSpawnBehavior {
+                templates: json!([{"name": "reviewer", "description": "rev", "command": "pi", "error": null}]),
+                live_terminals: json!([]),
+                run_address: "t40".to_owned(),
+                first_message: json!({"sent": true}),
+                terminal_get_labels: json!({}),
+            },
+        );
+        registry.set_core_socket_for_test(sock_missing_tpl);
+        let no_tpl = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "spawn": {"kind": "core:nonexistent", "cwd": allowed_dir},
+                "text": "review",
+                "idempotency_key": "k-no-tpl"
+            }),
+        );
+        srv1.join().unwrap();
+        assert_eq!(no_tpl["ok"], json!(false));
+        assert_eq!(no_tpl["code"], json!("template_not_found"));
+        assert_eq!(no_tpl["delivery_state"], json!("not_delivered"));
+        assert!(
+            !calls1
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| m == "terminal.run")
+        );
+
+        // 3. Managed terminal cap exceeded rejected before terminal.run.
+        let sock_cap = portable_tmp_socket("s2-cap");
+        let _g2 = crate::test_env::TempUnixSocketGuard::file(&sock_cap);
+        let (calls2, srv2) = spawn_mock_herdr_core_for_slice2(
+            &sock_cap,
+            1,
+            MockCoreSpawnBehavior {
+                templates: json!([{"name": "reviewer", "description": "rev", "command": "pi", "error": null}]),
+                live_terminals: json!([
+                    {"address": "t1", "state": "live", "labels": {"herdr_mcp_managed": "true"}},
+                    {"address": "t2", "state": "live", "labels": {"herdr_mcp_managed": "true"}}
+                ]),
+                run_address: "t41".to_owned(),
+                first_message: json!({"sent": true}),
+                terminal_get_labels: json!({}),
+            },
+        );
+        registry.set_core_socket_for_test(sock_cap);
+        let capped = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "spawn": {"kind": "core:reviewer", "cwd": allowed_dir},
+                "text": "review",
+                "idempotency_key": "k-capped"
+            }),
+        );
+        srv2.join().unwrap();
+        assert_eq!(capped["ok"], json!(false));
+        assert_eq!(
+            capped["code"],
+            json!("core_managed_terminal_limit_exceeded")
+        );
+        assert_eq!(capped["delivery_state"], json!("not_delivered"));
+        assert!(
+            !calls2
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| m == "terminal.run")
+        );
+
+        // 4. Successful template spawn + idempotent replay (no second spawn) + worker_done + managed reclaim.
+        let sock_ok = portable_tmp_socket("s2-ok");
+        let _g3 = crate::test_env::TempUnixSocketGuard::file(&sock_ok);
+        let ok_args = json!({
+            "spawn": {"kind": "core:reviewer", "cwd": allowed_dir, "name": "rev-1"},
+            "text": "Review src/main.rs",
+            "idempotency_key": "k-core-spawn-ok-1",
+            "inject_task_identity": true
+        });
+        // Compute expected task_id dynamically by running spawn first, then verify reclaim with matching label.
+        let (calls3, srv3) = spawn_mock_herdr_core_for_slice2(
+            &sock_ok,
+            1,
+            MockCoreSpawnBehavior {
+                templates: json!([{"name": "reviewer", "description": "rev", "command": "pi", "error": null}]),
+                live_terminals: json!([]),
+                run_address: "t42".to_owned(),
+                first_message: json!({"sent": true, "started": true, "turn": 1}),
+                terminal_get_labels: json!({}),
+            },
+        );
+        registry.set_core_socket_for_test(sock_ok.clone());
+        let spawned = run(&tui_client, &registry, &ok_args);
+        srv3.join().unwrap();
+        assert_eq!(spawned["ok"], json!(true), "spawn failed: {spawned}");
+        assert_eq!(spawned["target"], json!("core:t42"));
+        assert_eq!(spawned["terminal"], json!("t42"));
+        assert_eq!(spawned["delivery_state"], json!("delivered"));
+        assert_eq!(spawned["terminal_ownership"], json!("herdr_mcp_managed"));
+        assert_eq!(spawned["task"]["managed_core_terminal"], json!("t42"));
+        let task_id = spawned["task_id"].as_str().unwrap().to_owned();
+        let dispatch_id = spawned["dispatch_id"].as_str().unwrap().to_owned();
+
+        // Verify terminal.run payload enforced guardrails.
+        {
+            let recorded = calls3.lock().unwrap();
+            let run_call = recorded.iter().find(|(m, _)| m == "terminal.run").unwrap();
+            assert_eq!(run_call.1["wait"], json!(false));
+            assert_eq!(run_call.1["no_parent"], json!(true));
+            assert_eq!(run_call.1["outlive_parent"], json!(true));
+            assert_eq!(run_call.1["no_notify"], json!(true));
+            assert_eq!(run_call.1["labels"]["herdr_mcp_managed"], json!("true"));
+            assert_eq!(run_call.1["labels"]["herdr_mcp_task_id"], json!(task_id));
+            assert!(run_call.1.get("env").is_none());
+            assert!(run_call.1.get("line").is_none());
+            assert!(run_call.1.get("on").is_none());
+            assert_eq!(run_call.1["argv"][0], json!("reviewer"));
+            assert!(
+                run_call.1["argv"][1]
+                    .as_str()
+                    .unwrap()
+                    .contains("[herdr-task")
+            );
+        }
+
+        // Same idempotency_key replay must return cached outcome without hitting socket.
+        let replayed = run(&tui_client, &registry, &ok_args);
+        assert_eq!(replayed["ok"], json!(true));
+        assert_eq!(replayed["task_id"], json!(task_id));
+
+        // Reclaim refuses while task is still running.
+        let active_reclaim = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_RECLAIM_METHOD,
+            &json!({"task_id": task_id}),
+            None,
+        );
+        assert_eq!(active_reclaim["ok"], json!(false));
+        assert_eq!(active_reclaim["code"], json!("agent_task_active"));
+
+        // Report worker_done -> now reclaim succeeds when live labels match.
+        let done = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({"task_id": task_id, "dispatch_id": dispatch_id, "kind": "worker_done"}),
+            None,
+        );
+        assert_eq!(done["ok"], json!(true));
+
+        let sock_reclaim = portable_tmp_socket("s2-reclaim");
+        let _g4 = crate::test_env::TempUnixSocketGuard::file(&sock_reclaim);
+        let (calls4, srv4) = spawn_mock_herdr_core_for_slice2(
+            &sock_reclaim,
+            1,
+            MockCoreSpawnBehavior {
+                templates: json!([]),
+                live_terminals: json!([]),
+                run_address: "t42".to_owned(),
+                first_message: json!({"sent": true}),
+                terminal_get_labels: json!({
+                    "herdr_mcp_managed": "true",
+                    "herdr_mcp_task_id": task_id,
+                }),
+            },
+        );
+        registry.set_core_socket_for_test(sock_reclaim);
+        let reclaimed = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_RECLAIM_METHOD,
+            &json!({"task_id": task_id}),
+            None,
+        );
+        srv4.join().unwrap();
+        assert_eq!(reclaimed["ok"], json!(true), "reclaim failed: {reclaimed}");
+        assert_eq!(reclaimed["reclaimed"], json!(true));
+        assert_eq!(reclaimed["killed"], json!(true));
+        assert_eq!(reclaimed["removed"], json!(true));
+        assert!(
+            calls4
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| m == "terminal.kill")
+        );
+        assert!(
+            calls4
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| m == "terminal.rm")
+        );
+
+        // 5. first_message.sent == false -> not_delivered + delivery_uncertain, no terminal.send, replay does not re-spawn.
+        let sock_fm = portable_tmp_socket("s2-fm-false");
+        let _g5 = crate::test_env::TempUnixSocketGuard::file(&sock_fm);
+        let (calls5, srv5) = spawn_mock_herdr_core_for_slice2(
+            &sock_fm,
+            1,
+            MockCoreSpawnBehavior {
+                templates: json!([{"name": "reviewer", "description": "rev", "command": "pi", "error": null}]),
+                live_terminals: json!([]),
+                run_address: "t55".to_owned(),
+                first_message: json!({"sent": false, "reason": "agent_blocked"}),
+                terminal_get_labels: json!({}),
+            },
+        );
+        registry.set_core_socket_for_test(sock_fm);
+        let fm_args = json!({
+            "spawn": {"kind": "core:reviewer", "cwd": allowed_dir},
+            "text": "Review blocked",
+            "idempotency_key": "k-core-fm-false"
+        });
+        let fm_res = run(&tui_client, &registry, &fm_args);
+        srv5.join().unwrap();
+        assert_eq!(fm_res["ok"], json!(false));
+        assert_eq!(fm_res["code"], json!("core_first_message_not_sent"));
+        assert_eq!(fm_res["delivery_state"], json!("not_delivered"));
+        assert_eq!(fm_res["delivery_uncertain"], json!(true));
+        assert_eq!(fm_res["terminal"], json!("t55"));
+        assert!(
+            !calls5
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| m == "terminal.send")
+        );
+        // Replay returns stored refusal without spawning a second terminal.
+        let fm_replay = run(&tui_client, &registry, &fm_args);
+        assert_eq!(fm_replay["code"], json!("core_first_message_not_sent"));
+        assert_eq!(fm_replay["terminal"], json!("t55"));
+
+        // 6. Reclaim refuses unmanaged terminal (both Core-label check and ledger-ownership check).
+        let sock_unmanaged = portable_tmp_socket("s2-unmanaged");
+        let _g6 = crate::test_env::TempUnixSocketGuard::file(&sock_unmanaged);
+        let (calls6, srv6) = spawn_mock_herdr_core_for_slice2(
+            &sock_unmanaged,
+            1,
+            MockCoreSpawnBehavior {
+                templates: json!([]),
+                live_terminals: json!([]),
+                run_address: "t99".to_owned(),
+                first_message: json!({"sent": true}),
+                terminal_get_labels: json!({"user_owned": "true"}),
+            },
+        );
+        let sel = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "default",
+            herdr_core_socket: Some(sock_unmanaged),
+        };
+        let refused_reclaim =
+            crate::runtime_adapter::herdr_core_reclaim_managed_terminal(&sel, "t99", None, None);
+        srv6.join().unwrap();
+        assert_eq!(refused_reclaim["ok"], json!(false));
+        assert_eq!(refused_reclaim["code"], json!("terminal_not_managed"));
+        assert!(
+            !calls6
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| m == "terminal.kill")
+        );
+        assert!(
+            !calls6
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| m == "terminal.rm")
+        );
+
+        // TUI socket was never touched across all Core spawn/reclaim flows.
+        assert_eq!(
+            tui_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        unsafe {
+            match prev_roots {
+                Some(v) => env::set_var("HERDR_MCP_WRITE_ROOTS", v),
+                None => env::remove_var("HERDR_MCP_WRITE_ROOTS"),
+            }
+            match prev_cap {
+                Some(v) => env::set_var("HERDR_MCP_CORE_MAX_MANAGED_TERMINALS", v),
+                None => env::remove_var("HERDR_MCP_CORE_MAX_MANAGED_TERMINALS"),
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }
