@@ -112,6 +112,7 @@ pub(crate) fn run_agent(command: AgentCommand) -> Result<ExitCode, String> {
             on_budget,
             max_concurrent,
             workspace_id,
+            machine,
             parent_session_ref,
             wait,
             timeout_ms,
@@ -146,6 +147,9 @@ pub(crate) fn run_agent(command: AgentCommand) -> Result<ExitCode, String> {
             }
             if let Some(value) = workspace_id {
                 params.insert("workspace_id".to_owned(), json!(value));
+            }
+            if let Some(value) = machine {
+                params.insert("machine".to_owned(), json!(value));
             }
             if let Some(value) = stall_after_ms {
                 params.insert("stall_after_ms".to_owned(), json!(value));

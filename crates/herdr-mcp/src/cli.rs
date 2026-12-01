@@ -336,6 +336,7 @@ pub enum AgentCommand {
         on_budget: Option<String>,
         max_concurrent: Option<u64>,
         workspace_id: Option<String>,
+        machine: Option<String>,
         parent_session_ref: Option<String>,
         wait: bool,
         timeout_ms: u64,
@@ -1007,7 +1008,7 @@ fn parse_agent(args: &[String]) -> Result<Command, String> {
             // Two call shapes share one method name: reuse an existing agent
             // (`target`) or spawn one from `--spawn-*` facts. A spawn dispatch
             // has no target, so the first positional is the task text.
-            const USAGE: &str = "agent dispatch (<target> | --target <target>) <text> --parent <target> --idempotency-key <key> [--inject-task-identity] [--parent-session-ref REF] [--stall-after-ms N] [--max-runtime-ms N] [--on-budget notify|interrupt] [--max-concurrent 1..16] [--workspace-id ID] [--wait] [--timeout-ms N] | agent dispatch --spawn-kind KIND [--spawn-workspace W] [--spawn-cwd P] [--spawn-name N] [--spawn-model ALIAS] [--spawn-keep] [--spawn-tab-label L] [--spawn-split-from PANE] [--spawn-direction right|down] [--spawn-startup-timeout-ms N] <text> --idempotency-key <key> [--parent <target>] [--inject-task-identity] [--stall-after-ms N] [--max-runtime-ms N] [--on-budget notify|interrupt] [--wait] [--timeout-ms N]";
+            const USAGE: &str = "agent dispatch (<target> | --target <target>) <text> --parent <target> --idempotency-key <key> [--machine <label-or-id>] [--inject-task-identity] [--parent-session-ref REF] [--stall-after-ms N] [--max-runtime-ms N] [--on-budget notify|interrupt] [--max-concurrent 1..16] [--workspace-id ID] [--wait] [--timeout-ms N] | agent dispatch --spawn-kind KIND [--spawn-workspace W] [--spawn-cwd P] [--spawn-name N] [--spawn-model ALIAS] [--spawn-keep] [--spawn-tab-label L] [--spawn-split-from PANE] [--spawn-direction right|down] [--spawn-startup-timeout-ms N] <text> --idempotency-key <key> [--parent <target>] [--inject-task-identity] [--stall-after-ms N] [--max-runtime-ms N] [--on-budget notify|interrupt] [--wait] [--timeout-ms N]";
             let mut target = None;
             let mut positionals: Vec<String> = Vec::new();
             let mut inject_task_identity = false;
@@ -1016,6 +1017,7 @@ fn parse_agent(args: &[String]) -> Result<Command, String> {
             let mut on_budget = None;
             let mut max_concurrent = None;
             let mut workspace_id = None;
+            let mut machine = None;
             let mut parent_session_ref = None;
             let mut parent_target = None;
             let mut idempotency_key = None;
@@ -1055,6 +1057,10 @@ fn parse_agent(args: &[String]) -> Result<Command, String> {
                     }
                     "--workspace-id" => {
                         workspace_id = Some(dispatch_flag_value(args, index, flag)?);
+                        index += 2;
+                    }
+                    "--machine" => {
+                        machine = Some(dispatch_flag_value(args, index, flag)?);
                         index += 2;
                     }
                     "--stall-after-ms" => {
@@ -1262,6 +1268,7 @@ fn parse_agent(args: &[String]) -> Result<Command, String> {
                 on_budget,
                 max_concurrent,
                 workspace_id,
+                machine,
                 parent_session_ref,
                 wait,
                 timeout_ms,
@@ -3684,6 +3691,7 @@ mod tests {
                     on_budget: None,
                     max_concurrent: None,
                     workspace_id: None,
+                    machine: None,
                     parent_session_ref: enabled.then(|| "br_session".to_owned()),
                     wait: false,
                     timeout_ms: 25_000,
@@ -3785,6 +3793,7 @@ mod tests {
                 on_budget: None,
                 max_concurrent: None,
                 workspace_id: None,
+                machine: None,
                 parent_session_ref: None,
                 wait: false,
                 timeout_ms: 25_000,

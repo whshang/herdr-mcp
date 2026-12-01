@@ -7,7 +7,531 @@ use std::process::Command;
 use std::time::Duration;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const REMOTE_CMD_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OUTPUT: usize = 32 * 1024;
+const REMOTE_MAX_OUTPUT: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedSavedMachine {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) session: Option<String>,
+}
+
+impl ResolvedSavedMachine {
+    pub(crate) fn public_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "label": self.label,
+            "session": self.session,
+        })
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct RemoteTuiAgentSnapshot {
+    pub(crate) machine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) completion_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) state_change_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) revision: Option<u64>,
+}
+
+impl RemoteTuiAgentSnapshot {
+    pub(crate) fn seq(&self) -> Option<u64> {
+        self.completion_seq.or(self.state_change_seq)
+    }
+
+    pub(crate) fn is_idle_or_done(&self) -> bool {
+        matches!(self.agent_status.as_deref(), Some("idle" | "done"))
+    }
+}
+
+pub(crate) fn validate_machine_arg(raw: &str) -> Result<&str, Value> {
+    if raw.is_empty() || raw.len() > 128 {
+        return Err(remote_tui_error(
+            "invalid_params",
+            "machine must be a non-empty saved machine label or id up to 128 bytes",
+            "not_delivered",
+            false,
+            None,
+        ));
+    }
+    if raw != raw.trim()
+        || raw.starts_with('-')
+        || raw.chars().any(char::is_control)
+        || raw.contains(char::is_whitespace)
+        || raw.contains('/')
+        || raw.contains(':')
+    {
+        return Err(remote_tui_error(
+            "invalid_params",
+            "machine must not contain whitespace, control chars, '/', ':', or leading '-'",
+            "not_delivered",
+            false,
+            None,
+        ));
+    }
+    Ok(raw)
+}
+
+fn remote_tui_error(
+    code: &str,
+    message: impl Into<String>,
+    delivery_state: &str,
+    retryable: bool,
+    machine: Option<&str>,
+) -> Value {
+    let mut obj = json!({
+        "ok": false,
+        "code": code,
+        "message": message.into(),
+        "runtime": "herdr-tui",
+        "delivery_state": delivery_state,
+        "fallback_allowed": false,
+        "retryable": retryable,
+    });
+    if let Some(m) = machine
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("machine".to_owned(), json!(m));
+    }
+    obj
+}
+
+fn resolve_herdr_binary(machine: &str) -> Result<PathBuf, Value> {
+    discover_binary().ok_or_else(|| {
+        remote_tui_error(
+            "herdr_cli_unavailable",
+            "herdr CLI binary not found; cannot forward remote TUI command without local fallback",
+            "not_delivered",
+            false,
+            Some(machine),
+        )
+    })
+}
+
+pub(crate) fn resolve_saved_machine(
+    requested: &str,
+) -> Result<(PathBuf, ResolvedSavedMachine), Value> {
+    let requested = validate_machine_arg(requested)?;
+    let binary = resolve_herdr_binary(requested)?;
+    let mut cmd = Command::new(&binary);
+    cmd.args(["machine", "list", "--json"]);
+    let output = child_process::run_bounded_output(&mut cmd, PROBE_TIMEOUT, MAX_OUTPUT)
+        .map_err(|err| {
+            remote_tui_error(
+                "herdr_machine_list_failed",
+                format!("failed to run `herdr machine list --json`: {err}"),
+                "not_delivered",
+                true,
+                Some(requested),
+            )
+        })?
+        .ok_or_else(|| {
+            remote_tui_error(
+                "herdr_machine_list_timeout",
+                "timed out running `herdr machine list --json`",
+                "not_delivered",
+                true,
+                Some(requested),
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(remote_tui_error(
+            "herdr_machine_list_failed",
+            if stderr.is_empty() {
+                "herdr machine list --json failed".to_owned()
+            } else {
+                format!("herdr machine list --json failed: {stderr}")
+            },
+            "not_delivered",
+            false,
+            Some(requested),
+        ));
+    }
+    let entries: Vec<Value> = serde_json::from_slice(&output.stdout).map_err(|err| {
+        remote_tui_error(
+            "herdr_machine_list_invalid",
+            format!("invalid JSON from `herdr machine list --json`: {err}"),
+            "not_delivered",
+            false,
+            Some(requested),
+        )
+    })?;
+    let matched = entries.into_iter().find(|entry| {
+        entry.get("label").and_then(Value::as_str) == Some(requested)
+            || entry.get("id").and_then(Value::as_str) == Some(requested)
+    });
+    let Some(entry) = matched else {
+        return Err(remote_tui_error(
+            "machine_not_found",
+            format!("saved Herdr machine '{requested}' was not found; refusing local fallback"),
+            "not_delivered",
+            false,
+            Some(requested),
+        ));
+    };
+    if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return Err(remote_tui_error(
+            "machine_disabled",
+            format!("saved Herdr machine '{requested}' is disabled; refusing local fallback"),
+            "not_delivered",
+            false,
+            Some(requested),
+        ));
+    }
+    let id = entry
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(requested)
+        .to_owned();
+    let label = entry
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or(requested)
+        .to_owned();
+    let session = entry
+        .get("session")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok((binary, ResolvedSavedMachine { id, label, session }))
+}
+
+fn run_remote_herdr_cli(
+    binary: &Path,
+    machine: &ResolvedSavedMachine,
+    sub_args: &[&str],
+    mutating: bool,
+) -> Result<(String, bool), Value> {
+    let mut cmd = Command::new(binary);
+    cmd.arg("--machine").arg(&machine.label).args(sub_args);
+    let output = child_process::run_bounded_output(&mut cmd, REMOTE_CMD_TIMEOUT, REMOTE_MAX_OUTPUT)
+        .map_err(|err| {
+            remote_tui_error(
+                "remote_tui_exec_failed",
+                format!("failed to execute herdr --machine {}: {err}", machine.label),
+                "not_delivered",
+                true,
+                Some(&machine.label),
+            )
+        })?
+        .ok_or_else(|| {
+            remote_tui_error(
+                "remote_tui_timeout",
+                format!(
+                    "herdr --machine {} timed out after {}s",
+                    machine.label,
+                    REMOTE_CMD_TIMEOUT.as_secs()
+                ),
+                if mutating { "unknown" } else { "not_delivered" },
+                !mutating,
+                Some(&machine.label),
+            )
+        })?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim()
+        } else {
+            "remote herdr command failed"
+        };
+        let lower = detail.to_ascii_lowercase();
+        let (code, delivery_state, retryable) = if lower.contains("agent_blocked") {
+            ("agent_blocked", "not_delivered", true)
+        } else if lower.contains("not_found") || lower.contains("not found") {
+            ("remote_target_not_found", "not_delivered", false)
+        } else if lower.contains("connection")
+            || lower.contains("timed out")
+            || lower.contains("ssh:")
+            || lower.contains("unreachable")
+        {
+            (
+                "remote_tui_unreachable",
+                if mutating && !lower.contains("connect to host") {
+                    "unknown"
+                } else {
+                    "not_delivered"
+                },
+                true,
+            )
+        } else {
+            (
+                "remote_tui_command_failed",
+                if mutating { "unknown" } else { "not_delivered" },
+                false,
+            )
+        };
+        return Err(remote_tui_error(
+            code,
+            format!("herdr --machine {} failed: {detail}", machine.label),
+            delivery_state,
+            retryable,
+            Some(&machine.label),
+        ));
+    }
+    Ok((stdout, output.truncated))
+}
+
+fn parse_remote_agent_snapshot(machine_label: &str, value: &Value) -> RemoteTuiAgentSnapshot {
+    RemoteTuiAgentSnapshot {
+        machine: machine_label.to_owned(),
+        pane_id: value
+            .get("pane_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        workspace_id: value
+            .get("workspace_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        name: value.get("name").and_then(Value::as_str).map(str::to_owned),
+        agent: value
+            .get("agent")
+            .or_else(|| value.get("kind"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        agent_status: value
+            .get("agent_status")
+            .or_else(|| value.get("status"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        completion_seq: value.get("completion_seq").and_then(Value::as_u64),
+        state_change_seq: value.get("state_change_seq").and_then(Value::as_u64),
+        revision: value.get("revision").and_then(Value::as_u64),
+    }
+}
+
+pub(crate) fn remote_agent_list(requested_machine: &str) -> Value {
+    let (binary, machine) = match resolve_saved_machine(requested_machine) {
+        Ok(pair) => pair,
+        Err(err) => return err,
+    };
+    let (stdout, _) = match run_remote_herdr_cli(&binary, &machine, &["agent", "list"], false) {
+        Ok(out) => out,
+        Err(err) => return err,
+    };
+    let parsed: Value = match serde_json::from_str(stdout.trim()) {
+        Ok(v) => v,
+        Err(err) => {
+            return remote_tui_error(
+                "remote_tui_invalid_response",
+                format!("invalid JSON from remote `agent list`: {err}"),
+                "not_delivered",
+                false,
+                Some(&machine.label),
+            );
+        }
+    };
+    let agents = parsed
+        .pointer("/result/agents")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    json!({
+        "ok": true,
+        "runtime": "herdr-tui",
+        "fallback_allowed": false,
+        "machine": machine.public_json(),
+        "agents": agents,
+    })
+}
+
+pub(crate) fn remote_agent_get(
+    requested_machine: &str,
+    target: &str,
+) -> Result<(ResolvedSavedMachine, RemoteTuiAgentSnapshot, Value), Value> {
+    let clean_target = target.strip_prefix("tui:").unwrap_or(target);
+    if clean_target.is_empty()
+        || clean_target.starts_with('-')
+        || clean_target.starts_with("core:")
+        || clean_target.contains('/')
+        || clean_target.chars().any(char::is_control)
+        || clean_target.contains(char::is_whitespace)
+    {
+        return Err(remote_tui_error(
+            "invalid_params",
+            "remote TUI target must be a valid pane ID or agent name (e.g. tui:w1:p1)",
+            "not_delivered",
+            false,
+            Some(requested_machine),
+        ));
+    }
+    let (binary, machine) = resolve_saved_machine(requested_machine)?;
+    let (stdout, _) =
+        run_remote_herdr_cli(&binary, &machine, &["agent", "get", clean_target], false)?;
+    let parsed: Value = serde_json::from_str(stdout.trim()).map_err(|err| {
+        remote_tui_error(
+            "remote_tui_invalid_response",
+            format!("invalid JSON from remote `agent get`: {err}"),
+            "not_delivered",
+            false,
+            Some(&machine.label),
+        )
+    })?;
+    let agent = parsed
+        .pointer("/result/agent")
+        .or_else(|| parsed.get("agent"))
+        .cloned()
+        .ok_or_else(|| {
+            remote_tui_error(
+                "remote_tui_invalid_response",
+                "remote `agent get` response missing result.agent",
+                "not_delivered",
+                false,
+                Some(&machine.label),
+            )
+        })?;
+    let snapshot = parse_remote_agent_snapshot(&machine.label, &agent);
+    Ok((machine, snapshot, agent))
+}
+
+pub(crate) fn remote_agent_get_json(requested_machine: &str, target: &str) -> Value {
+    match remote_agent_get(requested_machine, target) {
+        Ok((machine, snapshot, agent)) => json!({
+            "ok": true,
+            "runtime": "herdr-tui",
+            "fallback_allowed": false,
+            "machine": machine.public_json(),
+            "agent": agent,
+            "snapshot": snapshot,
+        }),
+        Err(err) => err,
+    }
+}
+
+pub(crate) fn remote_pane_read(
+    requested_machine: &str,
+    pane_id: &str,
+    lines: Option<u64>,
+    source: Option<&str>,
+) -> Value {
+    let clean_pane = pane_id.strip_prefix("tui:").unwrap_or(pane_id);
+    if clean_pane.is_empty()
+        || clean_pane.starts_with('-')
+        || clean_pane.starts_with("core:")
+        || clean_pane.contains('/')
+        || clean_pane.chars().any(char::is_control)
+        || clean_pane.contains(char::is_whitespace)
+    {
+        return remote_tui_error(
+            "invalid_params",
+            "remote pane.read pane_id must be a valid TUI pane ID (e.g. w1:p1 or tui:w1:p1)",
+            "not_delivered",
+            false,
+            Some(requested_machine),
+        );
+    }
+    if let Some(src) = source
+        && !matches!(src, "visible" | "recent" | "recent-unwrapped" | "detection")
+    {
+        return remote_tui_error(
+            "invalid_params",
+            "pane.read source must be visible, recent, recent-unwrapped, or detection",
+            "not_delivered",
+            false,
+            Some(requested_machine),
+        );
+    }
+    let (binary, machine) = match resolve_saved_machine(requested_machine) {
+        Ok(pair) => pair,
+        Err(err) => return err,
+    };
+    let mut owned_args: Vec<String> = vec!["pane".to_owned(), "read".to_owned()];
+    if let Some(n) = lines {
+        owned_args.push("--lines".to_owned());
+        owned_args.push(n.clamp(1, 2000).to_string());
+    }
+    if let Some(src) = source {
+        owned_args.push("--source".to_owned());
+        owned_args.push(src.to_owned());
+    }
+    owned_args.push(clean_pane.to_owned());
+    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    let (stdout, truncated) = match run_remote_herdr_cli(&binary, &machine, &arg_refs, false) {
+        Ok(out) => out,
+        Err(err) => return err,
+    };
+    json!({
+        "ok": true,
+        "runtime": "herdr-tui",
+        "fallback_allowed": false,
+        "machine": machine.public_json(),
+        "pane_id": clean_pane,
+        "content": stdout,
+        "truncated": truncated,
+    })
+}
+
+pub(crate) fn remote_agent_prompt(requested_machine: &str, target: &str, text: &str) -> Value {
+    let clean_target = target.strip_prefix("tui:").unwrap_or(target);
+    if clean_target.is_empty()
+        || clean_target.starts_with('-')
+        || clean_target.starts_with("core:")
+        || clean_target.contains('/')
+        || clean_target.chars().any(char::is_control)
+        || clean_target.contains(char::is_whitespace)
+    {
+        return remote_tui_error(
+            "invalid_params",
+            "remote TUI prompt target must be a valid pane ID or agent name",
+            "not_delivered",
+            false,
+            Some(requested_machine),
+        );
+    }
+    if text.trim().is_empty() || text.contains('\0') {
+        return remote_tui_error(
+            "invalid_params",
+            "remote TUI prompt text must be non-empty and NUL-free",
+            "not_delivered",
+            false,
+            Some(requested_machine),
+        );
+    }
+    let (binary, machine) = match resolve_saved_machine(requested_machine) {
+        Ok(pair) => pair,
+        Err(err) => return err,
+    };
+    let (stdout, _) = match run_remote_herdr_cli(
+        &binary,
+        &machine,
+        &["agent", "prompt", clean_target, text],
+        true,
+    ) {
+        Ok(out) => out,
+        Err(err) => return err,
+    };
+    let parsed = serde_json::from_str::<Value>(stdout.trim()).unwrap_or_else(|_| json!({}));
+    let after_snapshot = parsed
+        .pointer("/result/agent")
+        .or_else(|| parsed.get("agent"))
+        .map(|agent| parse_remote_agent_snapshot(&machine.label, agent));
+    json!({
+        "ok": true,
+        "runtime": "herdr-tui",
+        "delivery_state": "delivered",
+        "fallback_allowed": false,
+        "machine": machine.public_json(),
+        "target": clean_target,
+        "after": after_snapshot,
+        "raw": parsed,
+    })
+}
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HerdrCliProbe {

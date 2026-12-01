@@ -320,6 +320,9 @@ struct CoreTaskInit {
     status: Option<CoreStatusSnapshot>,
     working_observed: bool,
     require_working_before_done: bool,
+    remote_machine: Option<String>,
+    remote_tui_baseline_seq: Option<u64>,
+    remote_tui_status: Option<crate::herdr_native::RemoteTuiAgentSnapshot>,
 }
 
 enum CoreParentReadiness {
@@ -470,6 +473,17 @@ struct PromptTaskRecord {
     /// requiring `core_working_observed` before OSC 7501 `idle|done` may complete.
     #[serde(default, skip_serializing_if = "is_false")]
     core_require_working_before_done: bool,
+    /// #1113 F2: saved Herdr SSH machine label when this task targets a remote
+    /// TUI pane via `herdr --machine <m>`. Never shares local `pane_id` or `EventCache`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_machine: Option<String>,
+    /// #1113 F2: baseline `completion_seq` (or `state_change_seq`) captured from
+    /// remote `agent get` before dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_tui_baseline_seq: Option<u64>,
+    /// #1113 F2: latest structured remote TUI `agent get` snapshot (never screen text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_tui_status: Option<crate::herdr_native::RemoteTuiAgentSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     audit: Option<Value>,
     #[serde(skip)]
@@ -611,6 +625,15 @@ impl PromptTaskRecord {
             }
             if let Some(status_source) = &self.status_source {
                 object.insert("status_source".to_owned(), json!(status_source));
+            }
+            if let Some(machine) = &self.remote_machine {
+                object.insert("machine".to_owned(), json!(machine));
+            }
+            if let Some(baseline_seq) = self.remote_tui_baseline_seq {
+                object.insert("remote_tui_baseline_seq".to_owned(), json!(baseline_seq));
+            }
+            if let Some(remote_status) = &self.remote_tui_status {
+                object.insert("remote_tui_status".to_owned(), json!(remote_status));
             }
             if let Some(audit) = &self.audit {
                 object.insert("audit".to_owned(), json!(audit));
@@ -1218,7 +1241,10 @@ impl PromptRegistry {
         let baseline_status = before.and_then(|state| state.agent_status.clone());
         let baseline_seq = before.and_then(|state| state.state_change_seq);
         let is_core_target = target.starts_with("core:");
-        let mut lifecycle = if is_core_target && submitted == Some(true) {
+        let is_remote_tui = core_init.remote_machine.is_some();
+        let pane_id = if is_remote_tui { None } else { pane_id };
+        let workspace_id = if is_remote_tui { None } else { workspace_id };
+        let mut lifecycle = if (is_core_target || is_remote_tui) && submitted == Some(true) {
             PromptTaskLifecycle::Running
         } else if baseline_status.as_deref() == Some("working") {
             PromptTaskLifecycle::AwaitingPriorSettle
@@ -1227,7 +1253,7 @@ impl PromptRegistry {
         } else {
             PromptTaskLifecycle::AwaitingActivity
         };
-        let mut activity_observed = is_core_target && submitted == Some(true);
+        let mut activity_observed = (is_core_target || is_remote_tui) && submitted == Some(true);
         // This is the Runtime-owned turn envelope for this submission. It is
         // stable immediately, while exact_native_turn remains false until Herdr
         // exposes a native prompt-turn identity.
@@ -1291,11 +1317,14 @@ impl PromptRegistry {
             awaiting_children: None,
             parent_target: parent_target.map(str::to_owned),
             parent_session_ref: parent_session_ref.map(str::to_owned),
-            boot_epoch: self
-                .inner
-                .cache
-                .as_ref()
-                .map(|cache| cache.boot_id().to_owned()),
+            boot_epoch: if is_remote_tui {
+                None
+            } else {
+                self.inner
+                    .cache
+                    .as_ref()
+                    .map(|cache| cache.boot_id().to_owned())
+            },
             notification_state: "pending".to_owned(),
             notification_attempts: 0,
             notification_at_ms: None,
@@ -1316,12 +1345,17 @@ impl PromptRegistry {
                     Some(false) => Some("report_only".to_owned()),
                     None => None,
                 }
+            } else if is_remote_tui {
+                Some("remote_tui_status".to_owned())
             } else {
                 None
             },
             core_status: core_init.status,
             core_working_observed: core_init.working_observed,
             core_require_working_before_done: core_init.require_working_before_done,
+            remote_machine: core_init.remote_machine,
+            remote_tui_baseline_seq: core_init.remote_tui_baseline_seq,
+            remote_tui_status: core_init.remote_tui_status,
             audit,
         };
         if record.lifecycle == PromptTaskLifecycle::DeliveryUncertain {
@@ -1334,7 +1368,7 @@ impl PromptRegistry {
         record.request_id = request_id.map(str::to_owned);
         self.persist_task_with_supersede(&record, Some(fingerprint))?;
         drop(guard);
-        if is_core_target {
+        if is_core_target || is_remote_tui {
             return Ok(Some(record));
         }
         let reconciled = self.reconcile_task(task_id)?;
@@ -1351,6 +1385,7 @@ impl PromptRegistry {
         let mut priors = Vec::new();
         for prior in self.list_active_tasks()? {
             if prior.task_id == task.task_id
+                || prior.remote_machine != task.remote_machine
                 || !task_matches_target(&prior, &task.target, task.pane_id.as_deref())
             {
                 continue;
@@ -2649,6 +2684,7 @@ impl PromptRegistry {
                 .iter()
                 .filter(|candidate| {
                     candidate.task_id != prior.task_id
+                        && candidate.remote_machine == prior.remote_machine
                         && task_matches_target(
                             prior,
                             &candidate.target,
@@ -2752,7 +2788,9 @@ impl PromptRegistry {
 
         if let Ok(active_tasks) = self.list_active_tasks() {
             for task in active_tasks {
-                if !task.is_terminal() && task.target.starts_with("core:") {
+                if !task.is_terminal()
+                    && (task.target.starts_with("core:") || task.remote_machine.is_some())
+                {
                     let _ = self.reconcile_task(&task.task_id);
                 }
             }
@@ -3297,6 +3335,22 @@ impl PromptRegistry {
             self.maybe_notify_parent_locked(&task);
             return self.load_task(task_id);
         }
+        // #1113 F2: Remote TUI tasks (`machine` set) reconcile strictly via
+        // `herdr --machine <m> agent get` structured `agent_status`/`completion_seq`
+        // (never local EventCache, never local HerdrClient, never screen text).
+        if let Some(machine) = task.remote_machine.clone() {
+            let changed = self.reconcile_remote_tui_task_locked(&mut task, &machine);
+            if changed {
+                self.save_task(&task, None)?;
+                if task.is_terminal() {
+                    self.maybe_notify_parent_locked(&task);
+                    if let Some(reloaded) = self.load_task(task_id)? {
+                        task = reloaded;
+                    }
+                }
+            }
+            return Ok(Some(task));
+        }
         // #1113 F1: Core tasks (`core:<t>` and `core:<machine>/<t>`) reconcile
         // against structured OSC 7501 `terminal.get` status/turn (never TUI
         // EventCache cursors and never screen text inference).
@@ -3370,6 +3424,83 @@ impl PromptRegistry {
             }
         }
         Ok(Some(task))
+    }
+
+    /// #1113 F2: reconcile one active remote TUI task (`remote_machine` set)
+    /// against `herdr --machine <m> agent get` structured fields
+    /// (`agent_status`, `completion_seq`, `state_change_seq`).
+    ///
+    /// Never touches local `EventCache`, never touches local `HerdrClient`,
+    /// and never infers status from terminal screen text.
+    fn reconcile_remote_tui_task_locked(&self, task: &mut PromptTaskRecord, machine: &str) -> bool {
+        let Ok((_, snapshot, _)) = crate::herdr_native::remote_agent_get(machine, &task.target)
+        else {
+            return false;
+        };
+        let now = self.now_ms();
+        let mut changed = task.remote_tui_status.as_ref() != Some(&snapshot);
+        task.remote_tui_status = Some(snapshot.clone());
+        if task.status_source.as_deref() != Some("remote_tui_status") {
+            task.status_source = Some("remote_tui_status".to_owned());
+            changed = true;
+        }
+        match snapshot.agent_status.as_deref() {
+            Some("working") => {
+                if !task.core_working_observed {
+                    task.core_working_observed = true;
+                    changed = true;
+                }
+                if task.lifecycle == PromptTaskLifecycle::AwaitingActivity {
+                    task.lifecycle = PromptTaskLifecycle::Running;
+                    task.activity_observed = true;
+                    update_steering(task);
+                    changed = true;
+                }
+                if changed {
+                    task.updated_at_ms = now;
+                }
+                changed
+            }
+            Some("blocked") => {
+                if task.lifecycle == PromptTaskLifecycle::AwaitingActivity {
+                    task.lifecycle = PromptTaskLifecycle::Running;
+                    task.activity_observed = true;
+                    update_steering(task);
+                    changed = true;
+                }
+                if changed {
+                    task.updated_at_ms = now;
+                }
+                changed
+            }
+            Some("idle" | "done") => {
+                if let Some(baseline_seq) = task.remote_tui_baseline_seq
+                    && snapshot.seq().is_some_and(|seq| seq > baseline_seq)
+                {
+                    task.lifecycle = PromptTaskLifecycle::Completed;
+                    task.terminal_status = Some("remote_tui_done".to_owned());
+                    task.status_source = Some("remote_tui_status".to_owned());
+                    task.terminal_cursor = snapshot.seq();
+                    task.terminal_at_ms = Some(now);
+                    task.awaiting_children = None;
+                    task.notification_state = "pending".to_owned();
+                    task.updated_at_ms = now;
+                    update_steering(task);
+                    true
+                } else {
+                    if changed {
+                        task.updated_at_ms = now;
+                    }
+                    changed
+                }
+            }
+            _ => {
+                if changed {
+                    task.updated_at_ms = now;
+                }
+                changed
+            }
+        }
     }
 
     /// #1113 F1: reconcile one active `core:<t>` or `core:<machine>/<t>` task
@@ -3842,6 +3973,9 @@ const KNOWN_TASK_KEYS: &[&str] = &[
     "status_source",
     "core_working_observed",
     "core_require_working_before_done",
+    "remote_machine",
+    "remote_tui_baseline_seq",
+    "remote_tui_status",
     "audit",
 ];
 
@@ -5257,16 +5391,18 @@ fn is_legacy_tui_pane_id(raw: &str) -> bool {
     if pane.contains(':') {
         return false;
     }
-    let Some(w_digits) = workspace.strip_prefix('w') else {
+    let Some(w_id) = workspace.strip_prefix('w') else {
         return false;
     };
-    let Some(p_digits) = pane.strip_prefix('p') else {
+    let Some(p_id) = pane.strip_prefix('p') else {
         return false;
     };
-    !w_digits.is_empty()
-        && w_digits.bytes().all(|b| b.is_ascii_digit())
-        && !p_digits.is_empty()
-        && p_digits.bytes().all(|b| b.is_ascii_digit())
+    !w_id.is_empty()
+        && w_id.len() <= 16
+        && w_id.bytes().all(|b| b.is_ascii_alphanumeric())
+        && !p_id.is_empty()
+        && p_id.len() <= 16
+        && p_id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 impl RuntimeTarget {
@@ -6186,6 +6322,29 @@ pub fn run_with_parent_session(
         Ok(value) => value,
         Err(error) => return error,
     };
+    let remote_machine = match optional_str(args, "machine") {
+        Ok(Some(raw)) => match crate::herdr_native::validate_machine_arg(raw) {
+            Ok(valid) => Some(valid),
+            Err(error) => return error,
+        },
+        Ok(None) => None,
+        Err(error) => return error,
+    };
+    if remote_machine.is_some() {
+        if core_target_terminal.is_some() {
+            return runtime_target_invalid(
+                "machine is for remote TUI (tui:<pane>) targets only; remote herdr-core targets use core:<machine>/<terminal>",
+            );
+        }
+        if spawn.is_some() {
+            return spawn_invalid("machine cannot be combined with spawn");
+        }
+        if role.is_some() {
+            return runtime_target_invalid(
+                "machine requires an explicit remote TUI pane ID or agent name (e.g. tui:w1:p1), not a role selector",
+            );
+        }
+    }
     if spawn.is_some() && workspace_id.is_some() {
         return spawn_invalid(
             "workspace_id is not applicable with spawn; pass spawn.workspace_id instead",
@@ -6275,9 +6434,11 @@ pub fn run_with_parent_session(
         return invalid("on_budget requires max_runtime_ms or stall_after_ms");
     }
     let is_core_spawn = spawn.as_ref().is_some_and(|s| s.kind.starts_with("core:"));
-    if (core_target_terminal.is_some() || is_core_spawn) && on_budget == Some("interrupt") {
+    if (core_target_terminal.is_some() || is_core_spawn || remote_machine.is_some())
+        && on_budget == Some("interrupt")
+    {
         return runtime_target_invalid(
-            "on_budget=\"interrupt\" is not supported for core:<terminal> targets or core:<template> spawns; use on_budget=\"notify\" or omit on_budget",
+            "on_budget=\"interrupt\" is not supported for core:<terminal>, core:<template> spawns, or remote TUI machine targets; use on_budget=\"notify\" or omit on_budget",
         );
     }
     let inject_task_identity = match args.get("inject_task_identity") {
@@ -6292,9 +6453,12 @@ pub fn run_with_parent_session(
     // Observation preferences such as wait are not part of mutation identity.
     // The same target/text intent must keep the same task under one idempotency key.
     // A spawn fingerprints its canonical spawn intent, never the pane it creates.
-    let base_fingerprint = match &spawn {
-        Some(spawn) => spawn.request_fingerprint(text),
-        None => request_fingerprint(target, text),
+    let base_fingerprint = match (&spawn, remote_machine) {
+        (Some(spawn), _) => spawn.request_fingerprint(text),
+        (None, Some(machine)) => {
+            request_fingerprint(&format!("machine={machine}\ntarget={target}"), text)
+        }
+        (None, None) => request_fingerprint(target, text),
     };
     let audit_identity = format!("readonly={readonly}\nowned_paths={owned_paths:?}");
     let fingerprint = stable_digest(&[
@@ -6489,6 +6653,7 @@ pub fn run_with_parent_session(
                     .and_then(Value::as_bool)
                     == Some(true),
                 require_working_before_done: false,
+                ..CoreTaskInit::default()
             },
         ) {
             Ok(Some(task)) => {
@@ -6514,6 +6679,218 @@ pub fn run_with_parent_session(
             }
         }
         attach_task_observation(registry, &mut result, task_id, None);
+        if let Some(op_id) = operation_id
+            && let Some(object) = result.as_object_mut()
+        {
+            object.insert("op_id".to_owned(), json!(op_id));
+        }
+        if let Some(key) = idempotency_key {
+            match registry.settle(key, &fingerprint, &result) {
+                Err(persist_error) => {
+                    return annotate_idempotency_persistence(result, persist_error);
+                }
+                Ok(true) if registry.inner.store.is_some() => {
+                    if let Some(object) = result.as_object_mut() {
+                        object.insert("idempotency_persisted".to_owned(), json!(true));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if ok && let Some(wait) = wait.as_ref() {
+            apply_task_wait(registry, &mut result, task_id, wait);
+        }
+        return result;
+    }
+
+    // #1113 F2: remote TUI dispatch (`tui:<pane>` + independent `machine` field)
+    // via native `herdr --machine <m> agent prompt` and structured `agent get`
+    // (`agent_status`/`completion_seq`) observation. Never touches local
+    // EventCache or local HerdrClient, and never falls back to local TUI or Core.
+    if let Some(requested_machine) = remote_machine {
+        if let Some(parent_target) = parent_target
+            && let Some(mut rejection) = delegation_guard(client, registry, "", None, parent_target)
+        {
+            insert_dispatch_id(&mut rejection, task_id);
+            insert_task_id(&mut rejection, task_id);
+            return rejection;
+        }
+        if let Some(key) = idempotency_key {
+            match reserve_dispatch(registry, key, &fingerprint, task_id, wait.as_ref()) {
+                DispatchReservation::Reserved(op_id) => operation_id = op_id,
+                DispatchReservation::Known(result) => return result,
+            }
+        }
+        let mut dispatch_text = text.to_owned();
+        if inject_task_identity {
+            dispatch_text.push_str(&format!(
+                "\n[herdr-task task_id={task_id} dispatch_id={dispatch_id}]\nReport completion exactly once: herdr-mcp agent report --task-id {task_id} --dispatch-id {dispatch_id} --kind worker_done. For long tasks, report --kind heartbeat periodically."
+            ));
+        }
+        let (resolved_machine, pre_snapshot) =
+            match crate::herdr_native::remote_agent_get(requested_machine, target) {
+                Ok((machine, snapshot, _)) => (machine, snapshot),
+                Err(mut err) => {
+                    if let Some(obj) = err.as_object_mut() {
+                        obj.insert("target".to_owned(), json!(format!("tui:{target}")));
+                        obj.insert("submitted".to_owned(), json!(false));
+                        obj.insert("dispatch_id".to_owned(), json!(task_id));
+                    }
+                    if let Some(key) = idempotency_key
+                        && let Err(persist_error) = registry.settle(key, &fingerprint, &err)
+                    {
+                        return annotate_idempotency_persistence(err, persist_error);
+                    }
+                    return err;
+                }
+            };
+        if !pre_snapshot.is_idle_or_done() {
+            let status_str = pre_snapshot.agent_status.as_deref().unwrap_or("unknown");
+            let code = if status_str == "blocked" {
+                "agent_blocked"
+            } else {
+                "target_busy"
+            };
+            let mut busy = json!({
+                "ok": false,
+                "code": code,
+                "message": format!(
+                    "remote TUI target '{target}' on machine '{}' is not idle/done (agent_status={status_str})",
+                    resolved_machine.label
+                ),
+                "target": format!("tui:{target}"),
+                "machine": resolved_machine.public_json(),
+                "runtime": "herdr-tui",
+                "submitted": false,
+                "delivery_state": "not_delivered",
+                "fallback_allowed": false,
+                "retryable": true,
+                "dispatch_id": task_id,
+                "remote_tui_status": pre_snapshot,
+            });
+            if let Some(op_id) = operation_id
+                && let Some(obj) = busy.as_object_mut()
+            {
+                obj.insert("op_id".to_owned(), json!(op_id));
+            }
+            if let Some(key) = idempotency_key
+                && let Err(persist_error) = registry.settle(key, &fingerprint, &busy)
+            {
+                return annotate_idempotency_persistence(busy, persist_error);
+            }
+            return busy;
+        }
+        let remote_pane_ref = pre_snapshot.pane_id.as_deref().unwrap_or(target).to_owned();
+        let canonical_remote_target = format!("tui:{remote_pane_ref}");
+        let remote_send = crate::herdr_native::remote_agent_prompt(
+            &resolved_machine.label,
+            &remote_pane_ref,
+            &dispatch_text,
+        );
+        let ok = remote_send.get("ok").and_then(Value::as_bool) == Some(true);
+        let (submitted, mut result) = if ok {
+            (
+                Some(true),
+                json!({
+                    "ok": true,
+                    "target": canonical_remote_target,
+                    "machine": resolved_machine.public_json(),
+                    "runtime": "herdr-tui",
+                    "submitted": true,
+                    "delivery_state": "delivered",
+                    "fallback_allowed": false,
+                    "dispatch_id": task_id,
+                    "task_id": task_id,
+                    "remote_send": remote_send,
+                }),
+            )
+        } else {
+            let delivery_state = remote_send
+                .get("delivery_state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let submitted = if delivery_state == "not_delivered" {
+                Some(false)
+            } else {
+                None
+            };
+            let mut failed = remote_send;
+            if let Some(obj) = failed.as_object_mut() {
+                obj.insert("target".to_owned(), json!(canonical_remote_target));
+                obj.insert(
+                    "submitted".to_owned(),
+                    match submitted {
+                        Some(v) => Value::Bool(v),
+                        None => Value::Null,
+                    },
+                );
+                obj.insert("dispatch_id".to_owned(), json!(task_id));
+                obj.insert("task_id".to_owned(), json!(task_id));
+            }
+            (submitted, failed)
+        };
+        let baseline_seq = pre_snapshot.seq();
+        let after_snapshot = result
+            .pointer("/remote_send/after")
+            .and_then(|v| {
+                serde_json::from_value::<crate::herdr_native::RemoteTuiAgentSnapshot>(v.clone())
+                    .ok()
+            })
+            .unwrap_or(pre_snapshot);
+        let start_cursor = registry.current_task_cursor();
+        match registry.register_task_with_core_init(
+            RegisterTaskInput {
+                task_id,
+                target: &canonical_remote_target,
+                requested_target: None,
+                fingerprint: &fingerprint,
+                idempotency_key,
+                before: None,
+                after: None,
+                submitted,
+                start_cursor,
+                parent_target,
+                parent_session_ref,
+                stall_after_ms,
+                max_runtime_ms,
+                on_budget,
+                request_id,
+                foreground_blocker: None,
+                audit: None,
+            },
+            CoreTaskInit {
+                managed_terminal: None,
+                baseline_turn: None,
+                status: None,
+                working_observed: after_snapshot.agent_status.as_deref() == Some("working"),
+                require_working_before_done: false,
+                remote_machine: Some(resolved_machine.label.clone()),
+                remote_tui_baseline_seq: baseline_seq,
+                remote_tui_status: Some(after_snapshot),
+            },
+        ) {
+            Ok(Some(task)) => {
+                if let Some(object) = result.as_object_mut() {
+                    object.insert("task_tracking".to_owned(), json!(true));
+                    object.insert("turn_id".to_owned(), json!(task.turn_id));
+                    object.insert("task".to_owned(), task.public_json_at(registry.now_ms()));
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if let Some(object) = result.as_object_mut() {
+                    object.insert("task_tracking".to_owned(), json!(false));
+                    object.insert(
+                        "task_persistence".to_owned(),
+                        json!({
+                            "ok": false,
+                            "code": "agent_task_store_unavailable",
+                            "message": error,
+                        }),
+                    );
+                }
+            }
+        }
         if let Some(op_id) = operation_id
             && let Some(object) = result.as_object_mut()
         {
@@ -6943,6 +7320,7 @@ pub fn run_with_parent_session(
                             working_observed: core_send.get("started").and_then(Value::as_bool)
                                 == Some(true),
                             require_working_before_done,
+                            ..CoreTaskInit::default()
                         });
                         json!({
                             "ok": true,
@@ -13554,6 +13932,9 @@ mod tests {
             status_source: None,
             core_working_observed: false,
             core_require_working_before_done: false,
+            remote_machine: None,
+            remote_tui_baseline_seq: None,
+            remote_tui_status: None,
             audit: None,
         }
     }
@@ -15258,6 +15639,9 @@ mod tests {
             status_source: None,
             core_working_observed: false,
             core_require_working_before_done: false,
+            remote_machine: None,
+            remote_tui_baseline_seq: None,
+            remote_tui_status: None,
             audit: None,
         }
     }
@@ -21002,5 +21386,250 @@ mod tests {
             std::io::ErrorKind::WouldBlock
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_tui_machine_read_dispatch_structured_completion_and_fail_closed_isolation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_guard = crate::test_env::lock();
+        let root = env::temp_dir().join(format!("herdr-1113-f2-{}", now_ms()));
+        fs::create_dir_all(&root).unwrap();
+
+        let state_file = root.join("remote-agent-state.json");
+        let log_file = root.join("herdr-calls.log");
+        let fake_herdr = root.join("fake-herdr");
+
+        // Fake `herdr` CLI supporting `machine list --json` and `--machine <m> agent list|get|prompt` / `pane read`.
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+echo "$@" >> "{log}"
+if [ "$1" = "machine" ] && [ "$2" = "list" ]; then
+  cat <<'JSON'
+[
+  {{"id":"m-air-1","label":"macbookair","target":"macbookair","session":"default","enabled":true}},
+  {{"id":"m-off-2","label":"offlinebox","target":"offlinebox","session":"default","enabled":true}},
+  {{"id":"m-dis-3","label":"disabledbox","target":"disabledbox","session":"default","enabled":false}}
+]
+JSON
+  exit 0
+fi
+if [ "$1" = "--machine" ]; then
+  MACHINE="$2"
+  shift 2
+  if [ "$MACHINE" = "offlinebox" ]; then
+    echo "Error: machine 'offlinebox' (session default): remote SSH connection failed: ssh: connect to host 10.0.0.2 port 22: Operation timed out" >&2
+    exit 1
+  fi
+  if [ "$1" = "agent" ] && [ "$2" = "list" ]; then
+    echo '{{"id":"cli:agent:list","result":{{"agents":[{{"pane_id":"w1:p1","agent":"pi","agent_status":"idle","completion_seq":10,"state_change_seq":10,"workspace_id":"w1"}}],"type":"agent_list"}}}}'
+    exit 0
+  fi
+  if [ "$1" = "pane" ] && [ "$2" = "read" ]; then
+    echo "REMOTE_PANE_OUTPUT_LINE_1"
+    exit 0
+  fi
+  if [ "$1" = "agent" ] && [ "$2" = "get" ]; then
+    cat "{state}"
+    exit 0
+  fi
+  if [ "$1" = "agent" ] && [ "$2" = "prompt" ]; then
+    echo '{{"id":"cli:agent:prompt","result":{{"submitted":true,"agent":{{"pane_id":"w1:p1","agent":"pi","agent_status":"working","completion_seq":10,"state_change_seq":10,"workspace_id":"w1"}}}}}}'
+    exit 0
+  fi
+fi
+echo "unexpected args: $@" >&2
+exit 2
+"#,
+            log = log_file.display(),
+            state = state_file.display(),
+        );
+        fs::write(&fake_herdr, script).unwrap();
+        let mut perms = fs::metadata(&fake_herdr).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_herdr, perms).unwrap();
+
+        let prev_bin = env::var("HERDR_BIN").ok();
+        unsafe {
+            env::set_var("HERDR_BIN", &fake_herdr);
+        }
+
+        let tui_sock = temp_socket();
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let tui_listener = refused_spawn_server(&tui_sock);
+        let tui_client = HerdrClient::new(&tui_sock);
+
+        let store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let registry = PromptRegistry::with_store_only(store);
+
+        // 1. Validation rejections (flag injection, core+machine, on_budget=interrupt+machine).
+        let bad_flag = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "tui:w1:p1",
+                "machine": "--evil",
+                "text": "nope",
+                "idempotency_key": "k-f2-bad-flag",
+            }),
+        );
+        assert_eq!(bad_flag["ok"], json!(false));
+        assert_eq!(bad_flag["code"], json!("invalid_params"));
+
+        let core_with_machine = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t16",
+                "machine": "macbookair",
+                "text": "nope",
+                "idempotency_key": "k-f2-core-machine",
+            }),
+        );
+        assert_eq!(core_with_machine["ok"], json!(false));
+        assert_eq!(core_with_machine["code"], json!("invalid_params"));
+
+        // 2. Unknown, disabled, and unreachable machines fail closed with zero local fallback.
+        let unknown = crate::herdr_native::remote_agent_list("no-such-box");
+        assert_eq!(unknown["ok"], json!(false));
+        assert_eq!(unknown["code"], json!("machine_not_found"));
+        assert_eq!(unknown["fallback_allowed"], json!(false));
+
+        let disabled = crate::herdr_native::remote_agent_list("disabledbox");
+        assert_eq!(disabled["ok"], json!(false));
+        assert_eq!(disabled["code"], json!("machine_disabled"));
+        assert_eq!(disabled["fallback_allowed"], json!(false));
+
+        let offline = crate::herdr_native::remote_agent_list("offlinebox");
+        assert_eq!(offline["ok"], json!(false));
+        assert_eq!(offline["code"], json!("remote_tui_unreachable"));
+        assert_eq!(offline["fallback_allowed"], json!(false));
+
+        // 3. Remote read (`agent.list` and `pane.read`) succeed without touching local TUI socket.
+        let list_ok = crate::herdr_native::remote_agent_list("macbookair");
+        assert_eq!(list_ok["ok"], json!(true));
+        assert_eq!(list_ok["machine"]["label"], json!("macbookair"));
+        assert_eq!(list_ok["agents"][0]["pane_id"], json!("w1:p1"));
+
+        let read_ok =
+            crate::herdr_native::remote_pane_read("macbookair", "tui:w1:p1", Some(20), None);
+        assert_eq!(read_ok["ok"], json!(true));
+        assert_eq!(read_ok["pane_id"], json!("w1:p1"));
+        assert!(
+            read_ok["content"]
+                .as_str()
+                .unwrap()
+                .contains("REMOTE_PANE_OUTPUT_LINE_1")
+        );
+
+        // 4. Busy remote target -> refused with target_busy / not_delivered / retryable=true.
+        fs::write(
+            &state_file,
+            r#"{"id":"cli:agent:get","result":{"agent":{"pane_id":"w1:p1","agent":"pi","agent_status":"working","completion_seq":10,"state_change_seq":10,"workspace_id":"w1"}}}"#,
+        )
+        .unwrap();
+        let busy = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "tui:w1:p1",
+                "machine": "macbookair",
+                "text": "busy check",
+                "idempotency_key": "k-f2-busy-1",
+            }),
+        );
+        assert_eq!(busy["ok"], json!(false));
+        assert_eq!(busy["code"], json!("target_busy"));
+        assert_eq!(busy["delivery_state"], json!("not_delivered"));
+        assert_eq!(busy["retryable"], json!(true));
+        assert_eq!(busy["fallback_allowed"], json!(false));
+
+        // 5. Idle remote target (completion_seq=10) -> dispatches via `herdr --machine macbookair`,
+        //    isolates `pane_id=None`, tracks `blocked` without failing, and completes on `completion_seq=11` + `done`.
+        fs::write(
+            &state_file,
+            r#"{"id":"cli:agent:get","result":{"agent":{"pane_id":"w1:p1","agent":"pi","agent_status":"idle","completion_seq":10,"state_change_seq":10,"workspace_id":"w1"}}}"#,
+        )
+        .unwrap();
+        let disp = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "tui:w1:p1",
+                "machine": "m-air-1",
+                "text": "remote task",
+                "idempotency_key": "k-f2-ok-1",
+            }),
+        );
+        assert_eq!(disp["ok"], json!(true), "remote dispatch failed: {disp}");
+        assert_eq!(disp["delivery_state"], json!("delivered"));
+        assert_eq!(disp["machine"]["label"], json!("macbookair"));
+        assert_eq!(disp["task"]["machine"], json!("macbookair"));
+        assert_eq!(disp["task"]["remote_tui_baseline_seq"], json!(10));
+        assert_eq!(disp["task"]["status_source"], json!("remote_tui_status"));
+        assert!(
+            disp["task"]["pane_id"].is_null(),
+            "remote task must not occupy local pane_id"
+        );
+        let tid = disp["task_id"].as_str().unwrap().to_owned();
+
+        // Same seq=10 + idle must NOT prematurely complete.
+        registry.sweep_core_tasks();
+        assert_eq!(
+            registry.task_status(&tid)["task"]["lifecycle"],
+            json!("running")
+        );
+
+        // Blocked stays running and surfaces structured status.
+        fs::write(
+            &state_file,
+            r#"{"id":"cli:agent:get","result":{"agent":{"pane_id":"w1:p1","agent":"pi","agent_status":"blocked","completion_seq":10,"state_change_seq":10,"workspace_id":"w1"}}}"#,
+        )
+        .unwrap();
+        registry.sweep_core_tasks();
+        let st_blk = registry.task_status(&tid);
+        assert_eq!(st_blk["task"]["lifecycle"], json!("running"));
+        assert_eq!(
+            st_blk["task"]["remote_tui_status"]["agent_status"],
+            json!("blocked")
+        );
+
+        // seq advances to 11 + done -> completed with status_source=remote_tui_status.
+        fs::write(
+            &state_file,
+            r#"{"id":"cli:agent:get","result":{"agent":{"pane_id":"w1:p1","agent":"pi","agent_status":"done","completion_seq":11,"state_change_seq":11,"workspace_id":"w1"}}}"#,
+        )
+        .unwrap();
+        registry.sweep_core_tasks();
+        let st_done = registry.task_status(&tid);
+        assert_eq!(st_done["task"]["lifecycle"], json!("completed"));
+        assert_eq!(st_done["task"]["terminal_status"], json!("remote_tui_done"));
+        assert_eq!(st_done["task"]["status_source"], json!("remote_tui_status"));
+        assert_eq!(
+            st_done["task"]["remote_tui_status"]["completion_seq"],
+            json!(11)
+        );
+
+        // Alphanumeric Herdr TUI 0.9.x pane IDs (e.g. w14W:p1, w0Z:pF) are accepted.
+        assert!(is_legacy_tui_pane_id("w14W:p1"));
+        assert!(is_legacy_tui_pane_id("w0Z:pF"));
+        assert!(!is_legacy_tui_pane_id("w14W:p1:extra"));
+        assert!(!is_legacy_tui_pane_id("w14W:x1"));
+
+        // Local TUI socket was NEVER touched during any remote TUI read/dispatch/observe.
+        assert_eq!(
+            tui_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        unsafe {
+            match prev_bin {
+                Some(v) => env::set_var("HERDR_BIN", v),
+                None => env::remove_var("HERDR_BIN"),
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }
