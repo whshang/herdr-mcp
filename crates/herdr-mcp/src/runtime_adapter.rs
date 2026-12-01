@@ -3931,36 +3931,39 @@ pub struct CoreTemplateSpawnInput {
 }
 
 /// Probe whether the connected `herdr-core` server advertises `terminal.run`'s
-/// `keep` (OSC 7577) parameter via OpenRPC `rpc.discover` schema or `hello`
-/// methods/features. Returns `false` when unsupported so callers fail closed
-/// with `runtime_capability_unsupported` instead of silently dropping `keep`.
+/// `keep` (OSC 7577) parameter strictly via OpenRPC `rpc.discover` schema.
+/// `terminal.keep` or `hello.features` alone do not prove `terminal.run` accepts
+/// `keep`; when `rpc.discover` is unavailable or omits `keep` on `terminal.run`,
+/// callers fail closed with `runtime_capability_unsupported`.
 fn probe_core_keep_capability(
     hello: &HerdrCoreHello,
     stream: &mut HcSocketStream,
     socket_path: &Path,
     timeout: Duration,
 ) -> bool {
-    if hello.methods.iter().any(|m| m == "rpc.discover")
-        && let Ok(doc) = rpc_call_line(stream, socket_path, "rpc.discover", json!({}), timeout)
-        && let Some(methods) = doc.get("methods").and_then(Value::as_array)
-        && let Some(run_method) = methods
-            .iter()
-            .find(|m| m.get("name").and_then(Value::as_str) == Some("terminal.run"))
-    {
-        return run_method
-            .get("params")
-            .and_then(Value::as_array)
-            .is_some_and(|params| {
-                params
-                    .iter()
-                    .any(|p| p.get("name").and_then(Value::as_str) == Some("keep"))
-            });
+    if !hello.methods.iter().any(|m| m == "rpc.discover") {
+        return false;
     }
-    hello.methods.iter().any(|m| m == "terminal.keep")
-        || hello
-            .features
-            .iter()
-            .any(|f| matches!(f.as_str(), "keep" | "osc7577" | "resume"))
+    let Ok(doc) = rpc_call_line(stream, socket_path, "rpc.discover", json!({}), timeout) else {
+        return false;
+    };
+    let Some(methods) = doc.get("methods").and_then(Value::as_array) else {
+        return false;
+    };
+    let Some(run_method) = methods
+        .iter()
+        .find(|m| m.get("name").and_then(Value::as_str) == Some("terminal.run"))
+    else {
+        return false;
+    };
+    run_method
+        .get("params")
+        .and_then(Value::as_array)
+        .is_some_and(|params| {
+            params
+                .iter()
+                .any(|p| p.get("name").and_then(Value::as_str) == Some("keep"))
+        })
 }
 
 pub fn core_template_name_is_valid(value: &str) -> bool {

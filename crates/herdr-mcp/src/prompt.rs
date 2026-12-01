@@ -240,6 +240,10 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Bounded OSC 7501 / 7577 status snapshot observed from `herdr-core`'s
 /// `terminal.get` or `terminal.run` response (#1113 F1). Never derived from
 /// terminal screen text.
@@ -314,6 +318,7 @@ struct CoreTaskInit {
     managed_terminal: Option<String>,
     baseline_turn: Option<u64>,
     status: Option<CoreStatusSnapshot>,
+    working_observed: bool,
 }
 
 enum CoreParentReadiness {
@@ -455,6 +460,11 @@ struct PromptTaskRecord {
     /// (`osc7501`, `report_only`, or `worker_done`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     status_source: Option<String>,
+    /// #1113 F1: true once OSC 7501 `status.state == "working"` (or
+    /// `terminal.send`/`terminal.run` `started == true`) has been observed
+    /// after dispatch, preventing a stale prior-turn `error` from failing this task.
+    #[serde(default, skip_serializing_if = "is_false")]
+    core_working_observed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     audit: Option<Value>,
     #[serde(skip)]
@@ -684,6 +694,11 @@ struct PromptRegistryInner {
     /// Anti-reentrancy guard for the periodic `herdr-core` OSC 7501 / parent
     /// notification sweep (#1113 F1, #1111).
     core_sweep_in_flight: AtomicBool,
+    /// Ensures `start_core_sweeper` spawns at most one background thread.
+    core_sweeper_started: AtomicBool,
+    /// Process-start timestamp (ms) used to detect stale `in_flight` parent
+    /// notifications left behind by a prior crashed/restarted process.
+    process_started_at_ms: u64,
     #[cfg(test)]
     clock: Option<Arc<AtomicU64>>,
     #[cfg(test)]
@@ -812,12 +827,25 @@ impl PromptRegistry {
         text: &str,
         expected_core_target: Option<&Value>,
     ) -> Value {
+        self.send_to_core_terminal_with_if(terminal, text, expected_core_target, None)
+    }
+
+    fn send_to_core_terminal_with_if(
+        &self,
+        terminal: &str,
+        text: &str,
+        expected_core_target: Option<&Value>,
+        if_state: Option<&str>,
+    ) -> Value {
         let selection = self.core_selection();
         let mut params = serde_json::Map::new();
         params.insert("terminal".to_owned(), json!(terminal));
         params.insert("text".to_owned(), json!(text));
         params.insert("force".to_owned(), json!(false));
         params.insert("wait".to_owned(), json!(false));
+        if let Some(if_state) = if_state {
+            params.insert("if".to_owned(), json!(if_state));
+        }
         if let Some(expected) = expected_core_target {
             params.insert("expected_core_target".to_owned(), expected.clone());
         }
@@ -873,6 +901,8 @@ impl PromptRegistry {
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -898,6 +928,8 @@ impl PromptRegistry {
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -930,6 +962,8 @@ impl PromptRegistry {
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -1281,6 +1315,7 @@ impl PromptRegistry {
                 None
             },
             core_status: core_init.status,
+            core_working_observed: core_init.working_observed,
             audit,
         };
         if record.lifecycle == PromptTaskLifecycle::DeliveryUncertain {
@@ -2516,7 +2551,6 @@ impl PromptRegistry {
             .name("herdr-mcp-agent-task-tracker".to_owned())
             .spawn(move || {
                 let mut last_timeout_scan = std::time::Instant::now();
-                let mut last_core_sweep = std::time::Instant::now();
                 loop {
                     match cursor.has_changed() {
                         Ok(true) => {
@@ -2539,14 +2573,44 @@ impl PromptRegistry {
                         registry.sweep_task_budgets();
                         last_timeout_scan = std::time::Instant::now();
                     }
-                    if last_core_sweep.elapsed() >= Duration::from_secs(2) {
-                        let Some(inner) = weak.upgrade() else {
-                            return;
-                        };
-                        let registry = PromptRegistry { inner };
-                        registry.sweep_core_tasks();
-                        last_core_sweep = std::time::Instant::now();
-                    }
+                }
+            });
+    }
+
+    /// #1113 F1 & #1111: independent background sweeper for `herdr-core` tasks
+    /// and Core parent notifications. Runs in both `tui` and `herdr-core`
+    /// backends without touching the TUI socket, and performs no Core RPCs when
+    /// no active Core tasks or pending/stale-in-flight notifications exist.
+    pub(crate) fn start_core_sweeper(&self) {
+        if self.inner.store.is_none() {
+            return;
+        }
+        if self
+            .inner
+            .core_sweeper_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        let _ = thread::Builder::new()
+            .name("herdr-mcp-core-task-sweeper".to_owned())
+            .spawn(move || {
+                // Reconcile any stale `in_flight` notifications from a prior process once at boot.
+                if let Some(inner) = weak.upgrade() {
+                    let registry = PromptRegistry { inner };
+                    registry.reconcile_stale_in_flight_notifications();
+                } else {
+                    return;
+                }
+                loop {
+                    thread::sleep(Duration::from_secs(2));
+                    let Some(inner) = weak.upgrade() else {
+                        return;
+                    };
+                    let registry = PromptRegistry { inner };
+                    registry.sweep_core_tasks();
                 }
             });
     }
@@ -2678,6 +2742,8 @@ impl PromptRegistry {
         }
         let _guard = CoreSweepGuard(&self.inner.core_sweep_in_flight);
 
+        self.reconcile_stale_in_flight_notifications();
+
         if let Ok(active_tasks) = self.list_active_tasks() {
             for task in active_tasks {
                 if !task.is_terminal() && task.target.starts_with("core:") {
@@ -2695,6 +2761,50 @@ impl PromptRegistry {
                 {
                     self.maybe_notify_parent(&task);
                 }
+            }
+        }
+    }
+
+    /// Finalize terminal parent notifications left `in_flight` by a prior
+    /// process crash/restart as `uncertain`, matching budget interrupt recovery
+    /// semantics (never silently stuck in `in_flight`, never blindly re-sent).
+    fn reconcile_stale_in_flight_notifications(&self) {
+        let Ok(terminal_tasks) = self.list_terminal_tasks() else {
+            return;
+        };
+        let started_at = self.inner.process_started_at_ms;
+        if started_at == 0 {
+            return;
+        }
+        let stale_ids: Vec<String> = terminal_tasks
+            .into_iter()
+            .filter(|task| {
+                task.notification_state == "in_flight"
+                    && task.notification_at_ms.unwrap_or(0) < started_at
+            })
+            .map(|task| task.task_id)
+            .collect();
+        if stale_ids.is_empty() {
+            return;
+        }
+        let Ok(_guard) = self.inner.task_mutations.lock() else {
+            return;
+        };
+        let now = self.now_ms();
+        for task_id in stale_ids {
+            let Ok(Some(mut task)) = self.load_task(&task_id) else {
+                continue;
+            };
+            if task.notification_state == "in_flight"
+                && task.notification_at_ms.unwrap_or(0) < started_at
+            {
+                task.notification_state = "uncertain".to_owned();
+                task.notification_error = Some(
+                    "process restarted while parent notification was in_flight; delivery outcome unknown"
+                        .to_owned(),
+                );
+                task.updated_at_ms = now;
+                let _ = self.save_task(&task, None);
             }
         }
     }
@@ -3326,21 +3436,35 @@ impl PromptRegistry {
 
         match snapshot.state.as_deref() {
             Some("error") => {
-                let reason = snapshot
-                    .msg
-                    .as_deref()
-                    .filter(|m| !m.is_empty())
-                    .unwrap_or("core terminal reported OSC 7501 error");
-                task.lifecycle = PromptTaskLifecycle::Failed;
-                task.terminal_status = Some("osc7501_error".to_owned());
-                task.terminal_at_ms = Some(now);
-                task.terminal_cursor = None;
-                task.awaiting_children = None;
-                task.notification_state = "pending".to_owned();
-                task.notification_error = Some(truncate_chars(reason, 512));
-                task.updated_at_ms = now;
-                update_steering(task);
-                true
+                // Only fail on OSC 7501 `error` once we have post-dispatch
+                // evidence (turn advanced past baseline or `working` observed),
+                // preventing a stale prior-turn `error` from failing this task.
+                let post_dispatch_error = task.core_working_observed
+                    || task
+                        .core_baseline_turn
+                        .is_some_and(|baseline| snapshot.turn.unwrap_or(0) > baseline);
+                if post_dispatch_error {
+                    let reason = snapshot
+                        .msg
+                        .as_deref()
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or("core terminal reported OSC 7501 error");
+                    task.lifecycle = PromptTaskLifecycle::Failed;
+                    task.terminal_status = Some("osc7501_error".to_owned());
+                    task.terminal_at_ms = Some(now);
+                    task.terminal_cursor = None;
+                    task.awaiting_children = None;
+                    task.notification_state = "pending".to_owned();
+                    task.notification_error = Some(truncate_chars(reason, 512));
+                    task.updated_at_ms = now;
+                    update_steering(task);
+                    true
+                } else {
+                    if changed {
+                        task.updated_at_ms = now;
+                    }
+                    changed
+                }
             }
             Some("blocked") => {
                 if task.lifecycle == PromptTaskLifecycle::AwaitingActivity {
@@ -3355,6 +3479,10 @@ impl PromptRegistry {
                 changed
             }
             Some("working") => {
+                if !task.core_working_observed {
+                    task.core_working_observed = true;
+                    changed = true;
+                }
                 if task.lifecycle == PromptTaskLifecycle::AwaitingActivity {
                     task.lifecycle = PromptTaskLifecycle::Running;
                     task.activity_observed = true;
@@ -3367,8 +3495,9 @@ impl PromptRegistry {
                 changed
             }
             Some("idle" | "done") => {
-                let baseline_turn = task.core_baseline_turn.unwrap_or(0);
-                if snapshot.turn.unwrap_or(0) > baseline_turn {
+                if let Some(baseline_turn) = task.core_baseline_turn
+                    && snapshot.turn.unwrap_or(0) > baseline_turn
+                {
                     task.lifecycle = PromptTaskLifecycle::Completed;
                     task.terminal_status = Some("osc7501_done".to_owned());
                     task.status_source = Some("osc7501".to_owned());
@@ -3702,6 +3831,7 @@ const KNOWN_TASK_KEYS: &[&str] = &[
     "core_baseline_turn",
     "core_status",
     "status_source",
+    "core_working_observed",
     "audit",
 ];
 
@@ -6344,6 +6474,10 @@ pub fn run_with_parent_session(
                 managed_terminal: Some(address),
                 baseline_turn,
                 status: initial_snapshot,
+                working_observed: core_spawn
+                    .pointer("/first_message/started")
+                    .and_then(Value::as_bool)
+                    == Some(true),
             },
         ) {
             Ok(Some(task)) => {
@@ -6692,74 +6826,159 @@ pub fn run_with_parent_session(
     }
     let mut core_dispatch_init: Option<CoreTaskInit> = None;
     let mut result = if let Some(core_terminal) = core_target_terminal.as_deref() {
-        // #1113 F1: capture pre-send OSC 7501 baseline turn/status before
-        // sending so completion only fires once `turn` exceeds this baseline.
+        // #1113 F1: inspect target OSC 7501 state before sending.
+        // For `reported=true` targets, require idle/done and send atomically
+        // with `if="idle"` so a previous turn finishing cannot be misread as
+        // `osc7501_done` for this dispatch. `reported=false` targets keep
+        // unconditional send (`status_source=report_only`).
         let baseline_get =
             registry.get_core_terminal(core_terminal, args.get("expected_core_target"));
-        if baseline_get.get("ok").and_then(Value::as_bool) == Some(true)
-            && let Some(raw) = baseline_get.get("terminal")
-        {
-            let snapshot = CoreStatusSnapshot::from_terminal_json(raw);
-            let baseline_turn = Some(snapshot.turn.unwrap_or(0));
-            core_dispatch_init = Some(CoreTaskInit {
-                managed_terminal: None,
-                baseline_turn,
-                status: Some(snapshot),
-            });
-        }
-        // #1108: route `core:<terminal>` targets strictly through the explicit
-        // `herdr_mcp.core.terminals.send` surface (force=false, wait=false,
-        // expected_core_target & HERDR_MCP_READONLY enforced; zero TUI fallback).
-        let core_send = registry.send_to_core_terminal(
-            core_terminal,
-            &dispatch_text,
-            args.get("expected_core_target"),
-        );
-        let ok = core_send.get("ok").and_then(Value::as_bool) == Some(true);
-        if ok {
-            json!({
-                "ok": true,
-                "target": target,
-                "terminal": core_terminal,
-                "runtime": "herdr-core",
-                "submitted": true,
-                "delivery_state": "delivered",
-                "fallback_allowed": false,
-                "dispatch_id": task_id,
-                "core_send": core_send,
-            })
+        let pre_snapshot = if baseline_get.get("ok").and_then(Value::as_bool) == Some(true) {
+            baseline_get
+                .get("terminal")
+                .map(CoreStatusSnapshot::from_terminal_json)
         } else {
-            let delivery_state = core_send
-                .get("delivery_state")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let submitted = if delivery_state == "not_delivered" {
-                Value::Bool(false)
-            } else {
-                Value::Null
-            };
-            let code = core_send
-                .get("code")
-                .and_then(Value::as_str)
-                .unwrap_or("herdr_core_send_failed");
-            let message = core_send
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("herdr-core terminal dispatch failed");
-            json!({
-                "ok": false,
-                "code": code,
-                "message": message,
-                "target": target,
-                "terminal": core_terminal,
-                "runtime": "herdr-core",
-                "submitted": submitted,
-                "delivery_state": delivery_state,
-                "fallback_allowed": false,
-                "retryable": false,
-                "dispatch_id": task_id,
-                "core_send": core_send,
-            })
+            None
+        };
+        match pre_snapshot {
+            None => {
+                // Pre-send baseline `terminal.get` failed: never send blindly
+                // without a known baseline turn or `reported` state (not_delivered).
+                let code = baseline_get
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("herdr_core_terminal_get_failed");
+                let message = baseline_get
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("herdr-core terminal.get baseline check failed before dispatch");
+                json!({
+                    "ok": false,
+                    "code": code,
+                    "message": message,
+                    "target": target,
+                    "terminal": core_terminal,
+                    "runtime": "herdr-core",
+                    "submitted": false,
+                    "delivery_state": "not_delivered",
+                    "fallback_allowed": false,
+                    "retryable": false,
+                    "dispatch_id": task_id,
+                    "core_get": baseline_get,
+                })
+            }
+            Some(pre_snapshot) => {
+                let target_reports_7501 = pre_snapshot.reported == Some(true);
+                if target_reports_7501
+                    && pre_snapshot.terminal_state.as_deref() != Some("finished")
+                    && !pre_snapshot.is_idle_or_done()
+                {
+                    let busy_state = pre_snapshot.state.as_deref().unwrap_or("unknown");
+                    json!({
+                        "ok": false,
+                        "code": "target_busy",
+                        "message": format!(
+                            "core target '{core_terminal}' is not idle (status.state={busy_state}); wait for it to finish before dispatching"
+                        ),
+                        "target": target,
+                        "terminal": core_terminal,
+                        "runtime": "herdr-core",
+                        "submitted": false,
+                        "delivery_state": "not_delivered",
+                        "fallback_allowed": false,
+                        "retryable": true,
+                        "dispatch_id": task_id,
+                        "core_status": pre_snapshot,
+                    })
+                } else {
+                    // #1108 / #1113 F1: route `core:<terminal>` targets strictly through
+                    // `herdr_mcp.core.terminals.send` (force=false, wait=false,
+                    // expected_core_target & HERDR_MCP_READONLY enforced; zero TUI fallback).
+                    let if_state = if target_reports_7501 {
+                        Some("idle")
+                    } else {
+                        None
+                    };
+                    let core_send = registry.send_to_core_terminal_with_if(
+                        core_terminal,
+                        &dispatch_text,
+                        args.get("expected_core_target"),
+                        if_state,
+                    );
+                    let ok = core_send.get("ok").and_then(Value::as_bool) == Some(true);
+                    if ok {
+                        // Anchor `baseline_turn` to the exact turn returned by `terminal.send`
+                        // (atomic with `if="idle"`), falling back to the pre-send snapshot turn.
+                        let send_turn = core_send.get("turn").and_then(Value::as_u64);
+                        let baseline_turn = Some(send_turn.or(pre_snapshot.turn).unwrap_or(0));
+                        let mut init_snapshot = pre_snapshot;
+                        if let Some(turn) = send_turn {
+                            init_snapshot.turn = Some(turn);
+                        }
+                        core_dispatch_init = Some(CoreTaskInit {
+                            managed_terminal: None,
+                            baseline_turn,
+                            status: Some(init_snapshot),
+                            working_observed: core_send.get("started").and_then(Value::as_bool)
+                                == Some(true),
+                        });
+                        json!({
+                            "ok": true,
+                            "target": target,
+                            "terminal": core_terminal,
+                            "runtime": "herdr-core",
+                            "submitted": true,
+                            "delivery_state": "delivered",
+                            "fallback_allowed": false,
+                            "dispatch_id": task_id,
+                            "core_send": core_send,
+                        })
+                    } else {
+                        let delivery_state = core_send
+                            .get("delivery_state")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let submitted = if delivery_state == "not_delivered" {
+                            Value::Bool(false)
+                        } else {
+                            Value::Null
+                        };
+                        let raw_code = core_send
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .unwrap_or("herdr_core_send_failed");
+                        let raw_kind = core_send.get("kind").and_then(Value::as_str);
+                        let is_busy_refusal = target_reports_7501
+                            && delivery_state == "not_delivered"
+                            && (raw_kind == Some("status_mismatch")
+                                || raw_code == "status_mismatch"
+                                || raw_code.contains("status_mismatch"));
+                        let (code, retryable) = if is_busy_refusal {
+                            ("target_busy", true)
+                        } else {
+                            (raw_code, false)
+                        };
+                        let message = core_send
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("herdr-core terminal dispatch failed");
+                        json!({
+                            "ok": false,
+                            "code": code,
+                            "message": message,
+                            "target": target,
+                            "terminal": core_terminal,
+                            "runtime": "herdr-core",
+                            "submitted": submitted,
+                            "delivery_state": delivery_state,
+                            "fallback_allowed": false,
+                            "retryable": retryable,
+                            "dispatch_id": task_id,
+                            "core_send": core_send,
+                        })
+                    }
+                }
+            }
         }
     } else {
         // Native Herdr 0.9.x wait is lifecycle/status based and cannot identify the
@@ -12426,6 +12645,8 @@ mod tests {
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -13128,6 +13349,8 @@ mod tests {
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -13307,6 +13530,7 @@ mod tests {
             core_baseline_turn: None,
             core_status: None,
             status_source: None,
+            core_working_observed: false,
             audit: None,
         }
     }
@@ -14854,6 +15078,8 @@ mod tests {
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -15007,6 +15233,7 @@ mod tests {
             core_baseline_turn: None,
             core_status: None,
             status_source: None,
+            core_working_observed: false,
             audit: None,
         }
     }
@@ -16014,6 +16241,8 @@ mod tests {
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -16203,6 +16432,8 @@ mod tests {
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -17377,6 +17608,8 @@ mod tests {
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
                 core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
                 #[cfg(test)]
@@ -19636,10 +19869,45 @@ mod tests {
                                         })
                                     })
                             }
-                            "terminal.send" => json!({
-                                "terminal": params["terminal"],
-                                "delivered": true,
-                            }),
+                            "terminal.send" => {
+                                let addr = params["terminal"].as_str().unwrap_or("");
+                                let term_snap = terminals_bg.lock().unwrap().get(addr).cloned();
+                                let if_cond = params.get("if").and_then(Value::as_str);
+                                if if_cond == Some("idle")
+                                    && let Some(t) = term_snap.as_ref()
+                                {
+                                    let st = t
+                                        .pointer("/status/state")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if t.get("reported").and_then(Value::as_bool) == Some(true)
+                                        && !matches!(st, "idle" | "done")
+                                    {
+                                        let reply = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": {
+                                                "code": -32000,
+                                                "message": format!("terminal {addr} is {st}, expected idle"),
+                                                "data": {"kind": "status_mismatch"}
+                                            }
+                                        });
+                                        let _ = writeln!(stream, "{reply}");
+                                        let _ = stream.flush();
+                                        continue;
+                                    }
+                                }
+                                let turn = term_snap
+                                    .as_ref()
+                                    .and_then(|t| t.get("turn"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                json!({
+                                    "terminal": addr,
+                                    "delivered": true,
+                                    "turn": turn,
+                                })
+                            }
                             "terminal.run" => {
                                 let keep =
                                     params.get("keep").and_then(Value::as_bool).unwrap_or(false);
@@ -19912,7 +20180,7 @@ mod tests {
                 "address": "t52",
                 "state": "live",
                 "reported": true,
-                "status": {"state": "working", "app": "pi"},
+                "status": {"state": "idle", "app": "pi"},
                 "turn": 0
             }),
         );
@@ -20273,6 +20541,42 @@ mod tests {
             .expect("terminal.run must be called");
         assert_eq!(run_call.1["keep"], json!(true));
 
+        // 4. `hello` advertising `terminal.keep` and `resume`/`osc7577` features WITHOUT `rpc.discover`
+        // must still be rejected with `runtime_capability_unsupported` (strict schema-only probe).
+        let mock_hello_only = StatefulMockCore::start(
+            "7577-hello-only-no-discover",
+            vec![
+                "templates.list",
+                "terminal.list",
+                "terminal.run",
+                "terminal.keep",
+            ],
+            vec!["status", "resume", "osc7577", "keep"],
+            None,
+            json!([{"name": "pi-lite"}]),
+        );
+        registry.set_core_socket_for_test(mock_hello_only.sock_path.clone());
+        let refused_no_disc = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "spawn": {
+                    "kind": "core:pi-lite",
+                    "cwd": canonical_cwd.to_string_lossy(),
+                    "keep": true
+                },
+                "text": "needs discover keep",
+                "idempotency_key": "k-keep-no-discover",
+            }),
+        );
+        assert_eq!(refused_no_disc["ok"], json!(false));
+        assert_eq!(
+            refused_no_disc["code"],
+            json!("runtime_capability_unsupported")
+        );
+        assert_eq!(refused_no_disc["delivery_state"], json!("not_delivered"));
+        assert_eq!(mock_hello_only.call_count("terminal.run", None), 0);
+
         unsafe {
             match prev_roots {
                 Some(v) => env::set_var("HERDR_MCP_WRITE_ROOTS", v),
@@ -20280,5 +20584,280 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_dispatch_refuses_busy_reported_target_and_uses_atomic_if_idle_baseline() {
+        let _env_guard = crate::test_env::lock();
+        let mock = StatefulMockCore::start(
+            "1115-if-idle",
+            vec!["server.status", "terminal.get", "terminal.send"],
+            vec!["status"],
+            None,
+            json!([]),
+        );
+
+        let tui_sock = temp_socket();
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let tui_listener = refused_spawn_server(&tui_sock);
+        let tui_client = HerdrClient::new(&tui_sock);
+
+        let dir = env::temp_dir().join(format!("herdr-1115-busy-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open_in_dir(&dir, "state").unwrap()));
+        let registry = PromptRegistry::with_store_only(store);
+        registry.set_core_socket_for_test(mock.sock_path.clone());
+
+        // 1. Target `reported=true` and `working` -> rejected with target_busy / not_delivered / retryable=true, 0 terminal.send calls.
+        mock.set_terminal(
+            "t70",
+            json!({
+                "address": "t70",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "working", "app": "pi"},
+                "turn": 4
+            }),
+        );
+        let busy_res = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t70",
+                "text": "do not interrupt working turn",
+                "idempotency_key": "k-1115-busy-1",
+            }),
+        );
+        assert_eq!(busy_res["ok"], json!(false));
+        assert_eq!(busy_res["code"], json!("target_busy"));
+        assert_eq!(busy_res["delivery_state"], json!("not_delivered"));
+        assert_eq!(busy_res["retryable"], json!(true));
+        assert_eq!(busy_res["fallback_allowed"], json!(false));
+        assert_eq!(busy_res["submitted"], json!(false));
+        assert_eq!(mock.call_count("terminal.send", Some("t70")), 0);
+
+        // 2. Target transitions to `idle` (turn=5) -> dispatch passes `if="idle"`, anchors baseline_turn=5,
+        // and leftover turn=5 done/idle never triggers false osc7501_done until turn advances to 6.
+        mock.set_terminal(
+            "t70",
+            json!({
+                "address": "t70",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "idle", "app": "pi"},
+                "turn": 5
+            }),
+        );
+        let idle_res = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t70",
+                "text": "now idle",
+                "idempotency_key": "k-1115-idle-1",
+            }),
+        );
+        assert_eq!(
+            idle_res["ok"],
+            json!(true),
+            "idle dispatch failed: {idle_res}"
+        );
+        let tid = idle_res["task_id"].as_str().unwrap().to_owned();
+        assert_eq!(idle_res["task"]["core_baseline_turn"], json!(5));
+        let send_call = mock
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, p)| m == "terminal.send" && p["terminal"] == "t70")
+            .cloned()
+            .expect("terminal.send must be called for idle target");
+        assert_eq!(send_call.1["if"], json!("idle"));
+
+        // Leftover turn=5 + done must NOT complete.
+        mock.set_terminal(
+            "t70",
+            json!({
+                "address": "t70",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "done", "app": "pi"},
+                "turn": 5
+            }),
+        );
+        registry.sweep_core_tasks();
+        assert_eq!(
+            registry.task_status(&tid)["task"]["lifecycle"],
+            json!("running")
+        );
+
+        // Next turn=6 + done completes cleanly.
+        mock.set_terminal(
+            "t70",
+            json!({
+                "address": "t70",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "done", "app": "pi"},
+                "turn": 6
+            }),
+        );
+        registry.sweep_core_tasks();
+        let done_st = registry.task_status(&tid);
+        assert_eq!(done_st["task"]["lifecycle"], json!("completed"));
+        assert_eq!(done_st["task"]["status_source"], json!("osc7501"));
+
+        // 3. `reported=false` target sends without `if="idle"` and stays `report_only`.
+        mock.set_terminal(
+            "t71",
+            json!({
+                "address": "t71",
+                "state": "live",
+                "reported": false,
+                "status": Value::Null,
+                "turn": 0
+            }),
+        );
+        let unrep_res = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t71",
+                "text": "plain shell",
+                "idempotency_key": "k-1115-unrep-1",
+            }),
+        );
+        assert_eq!(unrep_res["ok"], json!(true));
+        assert_eq!(unrep_res["task"]["status_source"], json!("report_only"));
+        let unrep_send = mock
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, p)| m == "terminal.send" && p["terminal"] == "t71")
+            .cloned()
+            .expect("terminal.send must be called for reported=false target");
+        assert!(unrep_send.1.get("if").is_none());
+
+        // 4. Pre-send `terminal.get` failure refuses with `not_delivered` and never calls `terminal.send`.
+        let mock_no_get = StatefulMockCore::start(
+            "1115-get-fail",
+            vec!["server.status", "terminal.send"],
+            vec!["status"],
+            None,
+            json!([]),
+        );
+        registry.set_core_socket_for_test(mock_no_get.sock_path.clone());
+        let get_fail_res = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t72",
+                "text": "cannot get baseline",
+                "idempotency_key": "k-1115-get-fail-1",
+            }),
+        );
+        assert_eq!(get_fail_res["ok"], json!(false));
+        assert_eq!(get_fail_res["delivery_state"], json!("not_delivered"));
+        assert_eq!(get_fail_res["submitted"], json!(false));
+        assert_eq!(get_fail_res["fallback_allowed"], json!(false));
+        assert_eq!(mock_no_get.call_count("terminal.send", None), 0);
+
+        // 5. Stale prior-turn `error` at `turn == baseline` without observed `working` does NOT fail task;
+        // once `working` is observed, `error` DOES fail task.
+        registry.set_core_socket_for_test(mock.sock_path.clone());
+        mock.set_terminal(
+            "t73",
+            json!({
+                "address": "t73",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "idle", "app": "pi"},
+                "turn": 3
+            }),
+        );
+        let err_disp = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t73",
+                "text": "check error gating",
+                "idempotency_key": "k-1115-err-gate-1",
+            }),
+        );
+        assert_eq!(err_disp["ok"], json!(true));
+        let tid_err = err_disp["task_id"].as_str().unwrap().to_owned();
+        // Same turn=3 + error before working was observed -> stays running.
+        mock.set_terminal(
+            "t73",
+            json!({
+                "address": "t73",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "error", "msg": "stale prior error", "app": "pi"},
+                "turn": 3
+            }),
+        );
+        registry.sweep_core_tasks();
+        assert_eq!(
+            registry.task_status(&tid_err)["task"]["lifecycle"],
+            json!("running")
+        );
+        // Now observe working, then error -> fails with new error reason.
+        mock.set_terminal(
+            "t73",
+            json!({
+                "address": "t73",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "working", "app": "pi"},
+                "turn": 3
+            }),
+        );
+        registry.sweep_core_tasks();
+        mock.set_terminal(
+            "t73",
+            json!({
+                "address": "t73",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "error", "msg": "real turn error", "app": "pi"},
+                "turn": 3
+            }),
+        );
+        registry.sweep_core_tasks();
+        let st_err = registry.task_status(&tid_err);
+        assert_eq!(st_err["task"]["lifecycle"], json!("failed"));
+        assert_eq!(
+            st_err["task"]["notification_error"],
+            json!("real turn error")
+        );
+
+        // 6. Stale `in_flight` parent notification from before restart recovers to `uncertain` (never stuck, 0 sends).
+        let mut stale_task = escalation_task(
+            "p1115-stale-inflight",
+            "core:t74",
+            PromptTaskLifecycle::Completed,
+            100,
+        );
+        stale_task.parent_target = Some("core:t2q".to_owned());
+        stale_task.notification_state = "in_flight".to_owned();
+        stale_task.notification_at_ms = Some(100);
+        stale_task.notification_attempts = 1;
+        registry.save_task(&stale_task, None).unwrap();
+        let sends_before = mock.call_count("terminal.send", Some("t2q"));
+        registry.reconcile_stale_in_flight_notifications();
+        let recovered = registry.load_task("p1115-stale-inflight").unwrap().unwrap();
+        assert_eq!(recovered.notification_state, "uncertain");
+        assert!(recovered.notification_error.is_some());
+        assert_eq!(mock.call_count("terminal.send", Some("t2q")), sends_before);
+
+        // TUI socket was never touched.
+        assert_eq!(
+            tui_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
