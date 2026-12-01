@@ -149,7 +149,7 @@ async function nativeArtifactRequestIdSupported(timeoutMs = 2_000) {
   try {
     port = chrome.runtime.connectNative(HERDR_NATIVE_HOST);
   } catch (_) {
-    nativeArtifactRequestIdSupport = false;
+    // A thrown connect is an environment failure, not a host answer.
     return false;
   }
   const boundedTimeout = Math.max(500, Math.min(Number(timeoutMs) || 2_000, 5_000));
@@ -171,8 +171,22 @@ async function nativeArtifactRequestIdSupported(timeoutMs = 2_000) {
     }
   });
   try { port.disconnect(); } catch (_) {}
-  nativeArtifactRequestIdSupport = response?.capabilities?.artifact_capture_request_id === true;
-  return nativeArtifactRequestIdSupport;
+  // Only a definite host answer may be cached. A cold-start host can outlive the
+  // probe budget, and a dropped/disconnected probe must not pin this service
+  // worker to the single-shot path for its whole lifetime; the next capture
+  // probes again instead.
+  if (!response) return false;
+  if (response.capabilities?.artifact_capture_request_id === true) {
+    nativeArtifactRequestIdSupport = true;
+    return true;
+  }
+  const answeredWithCapabilities = !!response.capabilities && typeof response.capabilities === "object";
+  const refusedTheType = response.ok === false && response.error === "unsupported_message";
+  if (answeredWithCapabilities || refusedTheType) {
+    nativeArtifactRequestIdSupport = false;
+    return false;
+  }
+  return false;
 }
 
 function nativePortMessage(message, timeoutMs = 30_000) {

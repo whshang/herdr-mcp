@@ -879,3 +879,80 @@ test("user can still retry an interrupted read | Given a read is in flight on th
     globalThis.chrome = oldChrome;
   }
 });
+
+test("user keeps the reused port after a cold-start probe timeout | Given the first capability probe times out | When the next capture runs | Then it probes again instead of staying on the single-shot path", async () => {
+  const oldChrome = globalThis.chrome;
+  const probes = [];
+  const controlMessages = [];
+  const legacyMessages = [];
+  globalThis.chrome = {
+    runtime: {
+      lastError: null,
+      connectNative() {
+        let messageListener = null;
+        return {
+          onMessage: { addListener(fn) { messageListener = fn; } },
+          onDisconnect: { addListener() {} },
+          disconnect() {},
+          postMessage(message) {
+            if (message?.type === "native_host_capabilities") {
+              probes.push(message);
+              // A cold host can take longer than the probe budget: drop the first
+              // answer so the probe times out.
+              if (probes.length === 1) return;
+              messageListener?.({
+                ok: true,
+                type: "native_host_capabilities",
+                capabilities: { control_reuse: true, artifact_capture_request_id: true },
+              });
+              return;
+            }
+            controlMessages.push(message);
+            messageListener?.({
+              request_id: message.request_id,
+              ok: true,
+              type: "artifact_capture",
+              artifact: { artifact_id: "0123456789abcdef0123456789abcdef" },
+            });
+          },
+        };
+      },
+      sendNativeMessage(host, message, callback) {
+        assert.equal(host, HERDR_NATIVE_HOST);
+        legacyMessages.push(message);
+        callback({ ok: true, artifact_id: "0123456789abcdef0123456789abcdef" });
+      },
+    },
+  };
+  try {
+    const first = await captureImageArtifactNative({
+      source_id: "bp_" + "a".repeat(64),
+      artifact_key: "screenshot_1_deadbeef",
+      mime: "image/jpeg",
+      bytes_b64: "/9j/4AAQSkZJRg==",
+    });
+    assert.equal(first.ok, true);
+    // This call fell back to the legacy single-shot path, without caching that
+    // verdict: the probe timed out rather than the host refusing the type.
+    assert.equal(probes.length, 1);
+    assert.equal(legacyMessages.length, 1);
+    assert.equal(legacyMessages[0].request_id, undefined);
+    assert.equal(controlMessages.length, 0);
+
+    const second = await captureImageArtifactNative({
+      source_id: "bp_" + "a".repeat(64),
+      artifact_key: "screenshot_2_deadbeef",
+      mime: "image/jpeg",
+      bytes_b64: "/9j/4AAQSkZJRg==",
+    });
+    assert.equal(second.ok, true);
+    assert.equal(probes.length, 2);
+    assert.equal(legacyMessages.length, 1);
+    assert.equal(controlMessages.length, 1);
+    assert.equal(controlMessages[0].type, "artifact_capture");
+    assert.match(controlMessages[0].request_id, /^native-\d+$/);
+  } finally {
+    resetLocalAuth();
+    globalThis.chrome = oldChrome;
+  }
+});

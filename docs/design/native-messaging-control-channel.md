@@ -35,8 +35,9 @@ and **no** `request_id`, and caches the answer:
 | Probe answer | Meaning | Extension behavior |
 | --- | --- | --- |
 | `{"ok": true, "capabilities": {"artifact_capture_request_id": true, …}}` | New host | Artifact capture travels on the reused control port with a `request_id` |
-| any error frame (`unsupported_message`) | Old host | Artifact capture uses the legacy `sendNativeMessage` call with no `request_id` |
-| no answer within the bounded probe timeout | Unknown/old | Same as an error frame |
+| any error frame (`unsupported_message`) | Old host | Artifact capture uses the legacy `sendNativeMessage` call with no `request_id`, and the negative answer is cached |
+| capabilities frame without `artifact_capture_request_id` | Host that has the type but not the field | Same as an old host |
+| no answer within the bounded probe timeout, a disconnect, or a thrown `connectNative` | No answer, not a verdict | This call falls back to the legacy single-shot call, but **nothing is cached**: the next capture probes again, so a cold host that outlived one probe budget is not pinned to the slow path for the rest of the service-worker lifetime |
 
 Compatibility is decided by the advertised capability, never by a version comparison, and the
 probe carries no extension or user state.
