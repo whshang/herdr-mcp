@@ -3952,6 +3952,9 @@ function selfArchiveHarness(overrides = {}) {
     verifyGate: null,
     menuGate: null,
     clicks: [],
+    // Counts every provider readback the extracted handlers perform, so a test
+    // can prove a rejected capability gate never reached the provider.
+    readbacks: 0,
     ...ctxOverrides,
   };
   const storage = sharedStorage instanceof Map ? sharedStorage : new Map();
@@ -3986,7 +3989,16 @@ function selfArchiveHarness(overrides = {}) {
     "acceptance canonicalization helpers must remain extractable");
   const acceptanceSource = wakeSource.slice(acceptanceStart, acceptanceEnd);
   const api = new Function("ctx", "sessionStorage", "setTimeout", "Date", `
-    const ADAPTER = { name: "chatgpt", ...(ctx.adapter || {}) };
+    const ADAPTER = {
+      name: "chatgpt",
+      capabilities: { sessionArchive: true, sessionArchiveStatus: true },
+      ...(ctx.adapter || {}),
+    };
+    // Mirrors the host helper (wake.js adapterSupports) that the extracted
+    // archive handlers now call instead of a provider-name check.
+    const adapterSupports = (capability) => (typeof ADAPTER.supportsCapability === "function"
+      ? ADAPTER.supportsCapability(capability)
+      : ADAPTER.capabilities?.[String(capability || "")] === true);
     const chatGptConversationId = () => ctx.conversationId;
     const isTurnInProgress = () => ctx.turnInProgress;
     const fetch = ctx.fetch || (() => { throw new Error("unexpected fetch"); });
@@ -4005,6 +4017,7 @@ function selfArchiveHarness(overrides = {}) {
         : null;
     };
     const fetchChatGptConversation = async () => {
+      ctx.readbacks = (ctx.readbacks || 0) + 1;
       if (ctx.verifyGate && ctx.clicks.length > 0) await ctx.verifyGate;
       if (ctx.readbackStatus) {
         return { ok: false, status: ctx.readbackStatus, error: "conversation-http", reason: "http-" + ctx.readbackStatus };
@@ -4015,6 +4028,7 @@ function selfArchiveHarness(overrides = {}) {
     };
     const fetchChatGptConversationDetail = async () => ctx.detail || { ok: false };
     const fetchChatGptArchivedConversationList = async () => ({
+      ...(ctx.readbacks = (ctx.readbacks || 0) + 1, {}),
       ok: true,
       items: ctx.archiveListContains
         ? [{ id: ctx.conversationId, is_archived: true }]
@@ -4024,6 +4038,13 @@ function selfArchiveHarness(overrides = {}) {
     const browserRejectedEvidence = (evidence, reason) => ({
       ...evidence,
       rejected: true,
+      result: { error: reason },
+    });
+    // Mirrors wake.js browserUnavailableEvidence: a capability gate reports the
+    // resource as unavailable instead of rejecting an attempted mutation.
+    const browserUnavailableEvidence = (evidence, reason) => ({
+      ...evidence,
+      resource_available: false,
       result: { error: reason },
     });
     let registeredBrowserSessionRef = ctx.sessionRef;
@@ -4041,6 +4062,83 @@ function selfArchiveHarness(overrides = {}) {
   `)(ctx, sessionStorage, () => 0, dateShim);
   return { ctx, api, storage, writeState };
 }
+
+test("user cannot archive through a provider without the archive capability | Given a capability-absent adapter shaped like Claude | When archive and archive-status are requested | Then both fail closed with the provider-unavailable codes and no click, readback or pending intent happens", async () => {
+  const { ctx, api, storage } = selfArchiveHarness({
+    // Claude/Grok declare browserActuation + stopGeneration only; neither
+    // sessionArchive nor sessionArchiveStatus.
+    adapter: {
+      name: "claude",
+      capabilities: { browserActuation: true, stopGeneration: true },
+    },
+  });
+  const params = { session_ref: ctx.sessionRef, expected_generation: 7, idempotency_key: "archive-cap-1" };
+
+  const archive = await api.performChatGptSessionArchive(
+    { operation: "herdr_mcp.browser_session.archive", expected_generation: 7, params },
+    { observed_generation: 7 },
+  );
+  assert.equal(archive.result?.error, "browser_archive_provider_unavailable");
+  assert.equal(archive.resource_available, false);
+  assert.equal(archive.command_accepted, undefined, "a gated archive must not be accepted");
+  assert.equal(archive.lifecycle_observed, undefined);
+
+  const status = await api.performChatGptSessionArchiveStatus(
+    { operation: "herdr_mcp.browser_session.archive_status", expected_generation: 7, params },
+    { observed_generation: 7 },
+  );
+  assert.equal(status.result?.error, "browser_archive_status_provider_unavailable");
+  assert.equal(status.resource_available, false);
+
+  // The gate runs before any provider work: no click, no readback, no queued intent.
+  assert.deepEqual(ctx.clicks, []);
+  assert.equal(ctx.readbacks, 0);
+  assert.equal(storage.size, 0, "a gated archive must not enqueue a pending intent");
+});
+
+test("user archives through any adapter that declares the archive capability | Given a non-ChatGPT adapter that opts into sessionArchive | When archive is requested | Then the gate passes and the call is accepted instead of refused by provider name", async () => {
+  const { ctx, api } = selfArchiveHarness({
+    adapter: {
+      name: "claude",
+      capabilities: { browserActuation: true, sessionArchive: true, sessionArchiveStatus: true },
+    },
+  });
+  const params = { session_ref: ctx.sessionRef, expected_generation: 7, idempotency_key: "archive-cap-3" };
+  const archive = await api.performChatGptSessionArchive(
+    { operation: "herdr_mcp.browser_session.archive", expected_generation: 7, params },
+    { observed_generation: 7 },
+  );
+  assert.notEqual(archive.result?.error, "browser_archive_provider_unavailable");
+  assert.equal(archive.command_accepted, true);
+
+  const status = await api.performChatGptSessionArchiveStatus(
+    { operation: "herdr_mcp.browser_session.archive_status", expected_generation: 7, params },
+    { observed_generation: 7 },
+  );
+  assert.notEqual(status.result?.error, "browser_archive_status_provider_unavailable");
+});
+
+test("user keeps archive on the provider that declares the capability | Given the ChatGPT adapter declares sessionArchive and sessionArchiveStatus | When archive runs through the capability gate | Then the deferred intent is still accepted and the archive-status read still reaches the provider", async () => {
+  const { ctx, api } = selfArchiveHarness({});
+  const params = { session_ref: ctx.sessionRef, expected_generation: 7, idempotency_key: "archive-cap-2" };
+  const archive = await api.performChatGptSessionArchive(
+    { operation: "herdr_mcp.browser_session.archive", expected_generation: 7, params },
+    { observed_generation: 7 },
+  );
+  // Capability present: the call is accepted (the assistant's own turn is active,
+  // so the click itself is deferred exactly as before this change).
+  assert.equal(archive.result?.error, undefined, JSON.stringify(archive));
+  assert.equal(archive.command_accepted, true);
+  assert.equal(archive.stable_resource_ref_observed, true);
+
+  const status = await api.performChatGptSessionArchiveStatus(
+    { operation: "herdr_mcp.browser_session.archive_status", expected_generation: 7, params },
+    { observed_generation: 7 },
+  );
+  assert.equal(status.result?.error, undefined, JSON.stringify(status));
+  assert.equal(status.lifecycle_observed, true);
+  assert.ok(ctx.readbacks > 0, "the capable provider path still reads the conversation back");
+});
 
 test("user archive status reads provider state without clicking Archive | Given an active then archived conversation | When status is read | Then state changes and click count stays zero", async () => {
   const { ctx, api } = selfArchiveHarness();

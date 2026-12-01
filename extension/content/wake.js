@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "0.1.255";
+const H2W_CONTENT_VERSION = "0.1.256";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -2464,7 +2464,9 @@ function normalizeHerdrMentionAlias(value) {
   }
 
   async function performChatGptSessionArchive(command, evidence) {
-    if (ADAPTER.name !== "chatgpt") {
+    // Capability gate, not a provider-name gate: the adapter that declares
+    // `sessionArchive` owns the implementation below.
+    if (!adapterSupports("sessionArchive")) {
       return browserUnavailableEvidence(evidence, "browser_archive_provider_unavailable");
     }
     const params = command?.params && typeof command.params === "object" ? command.params : {};
@@ -2526,7 +2528,7 @@ function normalizeHerdrMentionAlias(value) {
   }
 
   async function performChatGptSessionArchiveStatus(command, evidence) {
-    if (ADAPTER.name !== "chatgpt") {
+    if (!adapterSupports("sessionArchiveStatus")) {
       return browserUnavailableEvidence(evidence, "browser_archive_status_provider_unavailable");
     }
     const params = command?.params && typeof command.params === "object" ? command.params : {};
