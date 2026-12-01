@@ -2476,6 +2476,58 @@ fn admitted_tool_output(
                     enrich_agent_task_parent_session_device_id(context, &mut result);
                     result
                 }
+            } else if matches!(method, "agent.list" | "agent.get" | "pane.read")
+                && params.get("machine").is_some_and(|v| !v.is_null())
+            {
+                // #1113 F2: remote TUI read/list via `herdr --machine <m> <cmd>`.
+                // Strictly isolated from local EventCache and local HerdrClient;
+                // never falls back to local TUI or herdr-core.
+                match params.get("machine").and_then(Value::as_str) {
+                    Some(machine) => match method {
+                        "agent.list" => crate::herdr_native::remote_agent_list(machine),
+                        "agent.get" => match params.get("target").and_then(Value::as_str) {
+                            Some(target) => {
+                                crate::herdr_native::remote_agent_get_json(machine, target)
+                            }
+                            None => json!({
+                                "ok": false,
+                                "code": "invalid_params",
+                                "message": "remote agent.get requires a string 'target' (e.g. tui:w1:p1)",
+                                "delivery_state": "not_delivered",
+                                "fallback_allowed": false,
+                            }),
+                        },
+                        "pane.read" => {
+                            let pane = params
+                                .get("pane_id")
+                                .or_else(|| params.get("target"))
+                                .and_then(Value::as_str);
+                            match pane {
+                                Some(pane_id) => crate::herdr_native::remote_pane_read(
+                                    machine,
+                                    pane_id,
+                                    params.get("lines").and_then(Value::as_u64),
+                                    params.get("source").and_then(Value::as_str),
+                                ),
+                                None => json!({
+                                    "ok": false,
+                                    "code": "invalid_params",
+                                    "message": "remote pane.read requires a string 'pane_id' (e.g. tui:w1:p1)",
+                                    "delivery_state": "not_delivered",
+                                    "fallback_allowed": false,
+                                }),
+                            }
+                        }
+                        _ => unreachable!(),
+                    },
+                    None => json!({
+                        "ok": false,
+                        "code": "invalid_params",
+                        "message": "machine must be a non-empty string saved machine label or id",
+                        "delivery_state": "not_delivered",
+                        "fallback_allowed": false,
+                    }),
+                }
             } else if method == pane_width::SPLIT_METHOD {
                 if let Some(client) = herdr_core {
                     // `pane.split` is a TUI graph mutation and is refused by the

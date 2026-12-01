@@ -257,7 +257,7 @@ Returns the non-secret enrolled-device inventory (`device_id`, label, online/run
 ### 3. Dispatch work and check receipts (cross-runtime TUI & `herdr-core`)
 
 ```bash
-herdr-mcp agent dispatch <target> "<task>" --parent <parent> --idempotency-key <key> [--inject-task-identity]
+herdr-mcp agent dispatch <target> "<task>" --parent <parent> --idempotency-key <key> [--machine <label-or-id>] [--inject-task-identity]
 herdr-mcp agent dispatch --spawn-kind core:<template> --spawn-cwd <abs-cwd> [--spawn-keep] "<task>" --parent <parent> --idempotency-key <key> [--inject-task-identity]
 herdr-mcp agent status <task-id>
 herdr-mcp agent inbox [--parent <parent>]
@@ -268,6 +268,7 @@ herdr-mcp agent report --task-id <id> --dispatch-id <id> --kind worker_done --su
 
 - **Explicit cross-runtime addressing**:
   - `tui:<pane_id|agent>` (e.g. `tui:w1:p1`, `tui:reviewer`) — Herdr TUI target or parent. Legacy bare TUI pane IDs (`w1:p1`) and agent names remain supported for backwards compatibility.
+  - **Remote TUI via `--machine <label-or-id>` (MCP `machine`)**: combine `tui:<pane_id|agent>` with independent `machine` (a saved machine label or id from `herdr machine list --json`) to read (`agent.list`, `agent.get`, `pane.read` via `herdr_call` with `machine`) or dispatch/observe (`agent dispatch --machine <m> tui:<pane>`) via native `herdr --machine <m> <cmd>`. Unknown/disabled/unreachable machines fail closed (`not_delivered`, `fallback_allowed: false`) and never fall back to local TUI or `herdr-core`; remote pane IDs never mix with local `EventCache`; completion is tracked via structured remote `agent_status` / `completion_seq` (`status_source=remote_tui_status`, never screen text).
   - `core:<terminal>` or remote `core:<machine>/<terminal>` (e.g. `core:t16`, `core:macbookair/t7`) — Herdr app / `herdr-core` target or parent (local or connected remote machine).
   - Unknown schemes (e.g. `app:t16`, `ssh:box`) and cross-runtime format mismatches (e.g. `core:w1:p1`, `core:/t1`, `tui:machine/t7`, bare `machine/t7`) are rejected fail-closed (`not_delivered`, `fallback_allowed: false`).
 - **OSC 7501 status-driven observation & Core parent idle-gating**:
