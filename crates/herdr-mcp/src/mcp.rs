@@ -1285,17 +1285,26 @@ fn herdr_call_accepts_expected_core_target(arguments: &Value) -> bool {
     {
         return true;
     }
+    if trimmed == crate::prompt::AGENT_TASK_RECLAIM_METHOD {
+        return true;
+    }
     if trimmed == crate::prompt::AGENT_TASK_DISPATCH_METHOD {
         let params = match arguments.get("params") {
             Some(Value::Object(map)) => Some(Value::Object(map.clone())),
             Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).ok(),
             _ => None,
         };
-        return params
+        let is_core_target = params
             .as_ref()
             .and_then(|value| value.get("target"))
             .and_then(Value::as_str)
             .is_some_and(|target| target.starts_with("core:"));
+        let is_core_spawn = params
+            .as_ref()
+            .and_then(|value| value.pointer("/spawn/kind"))
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.starts_with("core:"));
+        return is_core_target || is_core_spawn;
     }
     false
 }

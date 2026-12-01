@@ -18,6 +18,8 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,6 +52,14 @@ pub const HC_TERMINAL_READ_DEFAULT_MAX_BYTES: usize = 32 * 1024;
 pub const HC_TERMINAL_READ_MAX_BYTES: usize = 256 * 1024;
 /// Maximum payload size for `herdr_mcp.core.terminals.send` (64 KiB, NUL-free).
 pub const HC_TERMINAL_SEND_MAX_BYTES: usize = 64 * 1024;
+/// Managed ownership labels attached to terminals spawned via `--spawn-kind core:<template>` (#1108).
+pub const CORE_MANAGED_LABEL_KEY: &str = "herdr_mcp_managed";
+pub const CORE_MANAGED_LABEL_VALUE: &str = "true";
+pub const CORE_TASK_ID_LABEL_KEY: &str = "herdr_mcp_task_id";
+/// Default and hard cap for concurrent live managed `herdr-core` terminals.
+pub const CORE_MAX_MANAGED_LIVE_TERMINALS_DEFAULT: usize = 4;
+pub const CORE_MAX_MANAGED_LIVE_TERMINALS_CAP: usize = 32;
+const HC_TEMPLATE_RUN_TIMEOUT_SECS: u64 = 75;
 
 /// `terminal.wait` is a bounded check-in for an automated caller; a wait may
 /// never hold a tool call open for the `hc` default of 180 s.
@@ -3901,6 +3911,654 @@ pub fn herdr_core_explicit_readonly_call(
             format!("unsupported explicit Core read-only method '{other}'"),
             "not_delivered",
         ),
+    }
+}
+
+/// Controlled `herdr-core` template spawn parameters (#1108 slice 2).
+///
+/// Templates-only: arbitrary `argv`, `env`, `line`, and remote `on` are never
+/// accepted. The first task message is sent atomically with `terminal.run`
+/// (`wait=false`, `no_parent=true`, `outlive_parent=true`, `no_notify=true`).
+#[derive(Debug, Clone)]
+pub struct CoreTemplateSpawnInput {
+    pub template: String,
+    pub task_text: String,
+    pub cwd: String,
+    pub task_id: String,
+    pub name: Option<String>,
+    pub expected_core_target: Option<Value>,
+}
+
+pub fn core_template_name_is_valid(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value.bytes().enumerate().all(|(idx, byte)| {
+            if idx == 0 {
+                byte.is_ascii_alphanumeric()
+            } else {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+            }
+        })
+}
+
+fn core_terminal_name_is_valid(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+}
+
+pub fn resolve_core_max_managed_terminals() -> usize {
+    env::var("HERDR_MCP_CORE_MAX_MANAGED_TERMINALS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .map(|value| value.clamp(1, CORE_MAX_MANAGED_LIVE_TERMINALS_CAP))
+        .unwrap_or(CORE_MAX_MANAGED_LIVE_TERMINALS_DEFAULT)
+}
+
+/// Validate `spawn.cwd` for `herdr-core` template spawns:
+/// must be an existing canonical absolute directory inside `HERDR_MCP_WRITE_ROOTS`
+/// when configured, or inside `$HOME` (`$USERPROFILE`) by default.
+pub fn validate_core_spawn_cwd(raw_cwd: &str) -> Result<PathBuf, Value> {
+    let method = "herdr_mcp.agent.task.dispatch";
+    if raw_cwd.is_empty()
+        || raw_cwd.len() > 1024
+        || raw_cwd.contains('\0')
+        || raw_cwd.chars().any(char::is_control)
+    {
+        return Err(explicit_core_error_json(
+            "invalid_params",
+            Some("invalid_params"),
+            method,
+            "spawn.cwd must be a valid non-empty path up to 1024 bytes without control characters",
+            "not_delivered",
+        ));
+    }
+    let path = Path::new(raw_cwd);
+    if !path.is_absolute() {
+        return Err(explicit_core_error_json(
+            "invalid_params",
+            Some("invalid_params"),
+            method,
+            "spawn.cwd for core:<template> must be an absolute path",
+            "not_delivered",
+        ));
+    }
+    let canonical = fs::canonicalize(path).map_err(|error| {
+        explicit_core_error_json(
+            "invalid_params",
+            Some("invalid_params"),
+            method,
+            format!("spawn.cwd '{raw_cwd}' must resolve to an existing directory: {error}"),
+            "not_delivered",
+        )
+    })?;
+    if !canonical.is_dir() {
+        return Err(explicit_core_error_json(
+            "invalid_params",
+            Some("invalid_params"),
+            method,
+            format!("spawn.cwd '{raw_cwd}' is not a directory"),
+            "not_delivered",
+        ));
+    }
+
+    let allowed_roots: Vec<PathBuf> = match env::var("HERDR_MCP_WRITE_ROOTS") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let mut roots = Vec::new();
+            for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let canon_root = fs::canonicalize(Path::new(entry)).map_err(|_| {
+                    explicit_core_error_json(
+                        "invalid_write_roots",
+                        Some("invalid_write_roots"),
+                        method,
+                        "HERDR_MCP_WRITE_ROOTS entries must resolve to existing directories",
+                        "not_delivered",
+                    )
+                })?;
+                if !canon_root.is_dir() {
+                    return Err(explicit_core_error_json(
+                        "invalid_write_roots",
+                        Some("invalid_write_roots"),
+                        method,
+                        "HERDR_MCP_WRITE_ROOTS entries must resolve to existing directories",
+                        "not_delivered",
+                    ));
+                }
+                roots.push(canon_root);
+            }
+            if roots.is_empty() {
+                return Err(explicit_core_error_json(
+                    "invalid_write_roots",
+                    Some("invalid_write_roots"),
+                    method,
+                    "HERDR_MCP_WRITE_ROOTS must contain at least one valid directory",
+                    "not_delivered",
+                ));
+            }
+            roots
+        }
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(explicit_core_error_json(
+                "invalid_write_roots",
+                Some("invalid_write_roots"),
+                method,
+                "HERDR_MCP_WRITE_ROOTS must be valid UTF-8",
+                "not_delivered",
+            ));
+        }
+        _ => {
+            let home_raw = env::var_os("HOME")
+                .or_else(|| env::var_os("USERPROFILE"))
+                .ok_or_else(|| {
+                    explicit_core_error_json(
+                        "root_not_whitelisted",
+                        Some("root_not_whitelisted"),
+                        method,
+                        "cannot determine $HOME to validate spawn.cwd allowlist",
+                        "not_delivered",
+                    )
+                })?;
+            let canon_home = fs::canonicalize(PathBuf::from(home_raw)).map_err(|error| {
+                explicit_core_error_json(
+                    "root_not_whitelisted",
+                    Some("root_not_whitelisted"),
+                    method,
+                    format!("cannot canonicalize $HOME for spawn.cwd allowlist: {error}"),
+                    "not_delivered",
+                )
+            })?;
+            vec![canon_home]
+        }
+    };
+
+    if !allowed_roots
+        .iter()
+        .any(|root| crate::fs_security::path_within(root, &canonical))
+    {
+        return Err(explicit_core_error_json(
+            "root_not_whitelisted",
+            Some("root_not_whitelisted"),
+            method,
+            format!(
+                "spawn.cwd '{}' is outside the allowed workspace roots (HERDR_MCP_WRITE_ROOTS or $HOME)",
+                canonical.display()
+            ),
+            "not_delivered",
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Spawn a managed `herdr-core` terminal from an existing template with its
+/// initial task message (#1108 slice 2). Shared by local `agent dispatch` and
+/// remote/Edge `herdr_call` so both surfaces enforce the exact same guardrails.
+pub fn herdr_core_spawn_template_terminal(
+    selection: &RuntimeBackendSelection,
+    input: &CoreTemplateSpawnInput,
+) -> Value {
+    let method = "herdr_mcp.agent.task.dispatch";
+    if let Err(mut readonly_err) = crate::mutation::check_global("herdr_core_spawn") {
+        if let Some(obj) = readonly_err.as_object_mut() {
+            obj.insert("runtime".to_owned(), json!("herdr-core"));
+            obj.insert("runtime_backend".to_owned(), json!("herdr-core"));
+            obj.insert("terminal_ownership".to_owned(), json!("not_asserted"));
+            obj.insert("delivery_state".to_owned(), json!("not_delivered"));
+            obj.insert("fallback_allowed".to_owned(), json!(false));
+        }
+        return readonly_err;
+    }
+    if !core_template_name_is_valid(&input.template) {
+        return explicit_core_error_json(
+            "invalid_params",
+            Some("invalid_params"),
+            method,
+            "core:<template> template name must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}",
+            "not_delivered",
+        );
+    }
+    if input.task_text.trim().is_empty()
+        || input.task_text.len() > HC_TERMINAL_SEND_MAX_BYTES
+        || input.task_text.contains('\0')
+    {
+        return explicit_core_error_json(
+            "invalid_params",
+            Some("invalid_params"),
+            method,
+            format!(
+                "dispatch text for core:<template> must be non-empty, NUL-free, and at most {HC_TERMINAL_SEND_MAX_BYTES} bytes"
+            ),
+            "not_delivered",
+        );
+    }
+    if let Some(name) = input.name.as_deref()
+        && !core_terminal_name_is_valid(name)
+    {
+        return explicit_core_error_json(
+            "invalid_params",
+            Some("invalid_params"),
+            method,
+            "spawn.name for core:<template> must match [a-z0-9_-]{1,32}",
+            "not_delivered",
+        );
+    }
+    let canonical_cwd = match validate_core_spawn_cwd(&input.cwd) {
+        Ok(path) => path,
+        Err(err) => return err,
+    };
+    let expected_target = match input.expected_core_target.as_ref() {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => match hc_expected_unix_target(raw) {
+            Some(parsed) => Some(parsed),
+            None => {
+                return explicit_core_error_json(
+                    "invalid_params",
+                    Some("invalid_params"),
+                    method,
+                    "expected_core_target must be unix:<pid>:<dev>:<ino>:<core_id>",
+                    "not_delivered",
+                );
+            }
+        },
+        Some(_) => {
+            return explicit_core_error_json(
+                "invalid_params",
+                Some("invalid_params"),
+                method,
+                "expected_core_target must be a string",
+                "not_delivered",
+            );
+        }
+    };
+
+    let mut client = match resolve_explicit_core_client(selection, None, method) {
+        Ok(client) => client,
+        Err(err) => return err,
+    };
+    if let Some(parsed_target) = expected_target {
+        client.pre_hello_expected_target = Some(parsed_target);
+    }
+    let max_managed = resolve_core_max_managed_terminals();
+    let run_timeout = client
+        .timeout
+        .max(Duration::from_secs(HC_TEMPLATE_RUN_TIMEOUT_SECS));
+
+    match client.with_negotiated_session_budget_with_phase(
+        run_timeout,
+        false,
+        |hello, peer_pid, stream| {
+            let mut c = client.clone();
+            c.admitted_peer_pid = peer_pid;
+            let target_ref = c.admitted_target_ref();
+            for required_method in ["templates.list", "terminal.list", "terminal.run"] {
+                hc_require_method(&hello, required_method)
+                    .map_err(HcSessionFailure::pre_business)?;
+            }
+
+            // 1. Verify template exists and is usable via `templates.list`.
+            let templates_raw = rpc_call_line(
+                stream,
+                &client.socket_path,
+                "templates.list",
+                json!({}),
+                client.timeout,
+            )
+            .map_err(HcSessionFailure::pre_business)?;
+            let matched_template = templates_raw
+                .get("templates")
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    items.iter().find(|item| {
+                        item.get("name").and_then(Value::as_str) == Some(input.template.as_str())
+                    })
+                });
+            match matched_template {
+                None => {
+                    return Err(HcSessionFailure::pre_business(HerdrCoreError {
+                        code: "template_not_found".to_owned(),
+                        kind: Some("template_not_found".to_owned()),
+                        message: format!(
+                            "herdr-core template '{}' was not found in templates.list",
+                            input.template
+                        ),
+                    }));
+                }
+                Some(entry)
+                    if entry
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty()) =>
+                {
+                    let detail = entry["error"].as_str().unwrap_or("invalid template");
+                    return Err(HcSessionFailure::pre_business(HerdrCoreError {
+                        code: "invalid_template".to_owned(),
+                        kind: Some("invalid_template".to_owned()),
+                        message: format!(
+                            "herdr-core template '{}' is unusable: {detail}",
+                            input.template
+                        ),
+                    }));
+                }
+                Some(_) => {}
+            }
+
+            // 2. Enforce concurrent live managed terminal cap before spawning.
+            let list_raw = rpc_call_line(
+                stream,
+                &client.socket_path,
+                "terminal.list",
+                json!({
+                    "all": false,
+                    "labels": { CORE_MANAGED_LABEL_KEY: CORE_MANAGED_LABEL_VALUE },
+                }),
+                client.timeout,
+            )
+            .map_err(HcSessionFailure::pre_business)?;
+            let live_managed_count = list_raw
+                .get("terminals")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter(|item| {
+                            item.get("state").and_then(Value::as_str) == Some("live")
+                                && item
+                                    .pointer(&format!("/labels/{CORE_MANAGED_LABEL_KEY}"))
+                                    .and_then(Value::as_str)
+                                    == Some(CORE_MANAGED_LABEL_VALUE)
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            if live_managed_count >= max_managed {
+                return Err(HcSessionFailure::pre_business(HerdrCoreError {
+                    code: "core_managed_terminal_limit_exceeded".to_owned(),
+                    kind: Some("core_managed_terminal_limit_exceeded".to_owned()),
+                    message: format!(
+                        "live herdr-mcp managed core terminals ({live_managed_count}) reached cap ({max_managed}); reclaim finished terminals before spawning another"
+                    ),
+                }));
+            }
+
+            // 3. Spawn template terminal with first task message; hard-lock
+            // wait=false, no_parent=true, outlive_parent=true, no_notify=true;
+            // never pass env/line/on.
+            let mut run_params = serde_json::Map::new();
+            run_params.insert("argv".to_owned(), json!([input.template, input.task_text]));
+            run_params.insert(
+                "cwd".to_owned(),
+                json!(canonical_cwd.to_string_lossy().as_ref()),
+            );
+            run_params.insert(
+                "labels".to_owned(),
+                json!({
+                    CORE_MANAGED_LABEL_KEY: CORE_MANAGED_LABEL_VALUE,
+                    CORE_TASK_ID_LABEL_KEY: input.task_id,
+                }),
+            );
+            run_params.insert("no_parent".to_owned(), json!(true));
+            run_params.insert("outlive_parent".to_owned(), json!(true));
+            run_params.insert("no_notify".to_owned(), json!(true));
+            run_params.insert("wait".to_owned(), json!(false));
+            if let Some(name) = input.name.as_deref() {
+                run_params.insert("name".to_owned(), json!(name));
+            }
+
+            let raw = rpc_call_line(
+                stream,
+                &client.socket_path,
+                "terminal.run",
+                Value::Object(run_params),
+                run_timeout,
+            )
+            .map_err(|err| {
+                // Pre-spawn rejections returned explicitly by herdr-core (e.g.
+                // name_taken, invalid_params, invalid_template, not_found) are
+                // provably not_delivered; transport/EOF/timeout after write is unknown.
+                if matches!(
+                    err.kind.as_deref(),
+                    Some(
+                        "invalid_params"
+                            | "name_taken"
+                            | "invalid_template"
+                            | "not_found"
+                            | "config"
+                            | "spawn_failed"
+                    )
+                ) {
+                    return HcSessionFailure::pre_business(err);
+                }
+                HcSessionFailure::business_transport(err)
+            })?;
+
+            let address = raw
+                .get("address")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    HcSessionFailure::business_transport(HerdrCoreError {
+                        code: "parse_error".to_owned(),
+                        kind: None,
+                        message: "herdr-core terminal.run response missing terminal address"
+                            .to_owned(),
+                    })
+                })?;
+
+            let first_message = raw.get("first_message").cloned().unwrap_or(Value::Null);
+            let first_sent = first_message
+                .get("sent")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let core_info = json!({
+                "core_id": hello.core_id,
+                "core_name": hello.core_name,
+                "version": hello.version,
+                "protocol_generation": hello.generation,
+                "target_ref": target_ref,
+            });
+            if !first_sent {
+                let reason = first_message
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("first_message_not_sent");
+                let delivery_state = if reason.contains("timeout") || reason.contains("uncertain") {
+                    "unknown"
+                } else {
+                    "not_delivered"
+                };
+                return Ok(json!({
+                    "ok": false,
+                    "code": "core_first_message_not_sent",
+                    "message": format!(
+                        "managed terminal '{address}' started from template '{}', but first_message was not sent ({reason}); do not blindly re-send",
+                        input.template
+                    ),
+                    "runtime": "herdr-core",
+                    "runtime_backend": "herdr-core",
+                    "terminal_ownership": "herdr_mcp_managed",
+                    "fallback_allowed": false,
+                    "retryable": false,
+                    "spawned": true,
+                    "delivery_state": delivery_state,
+                    "terminal": address,
+                    "template": input.template,
+                    "cwd": canonical_cwd.to_string_lossy(),
+                    "first_message": first_message,
+                    "core": core_info,
+                }));
+            }
+
+            Ok(json!({
+                "ok": true,
+                "runtime": "herdr-core",
+                "runtime_backend": "herdr-core",
+                "terminal_ownership": "herdr_mcp_managed",
+                "fallback_allowed": false,
+                "spawned": true,
+                "delivery_state": "delivered",
+                "terminal": address,
+                "name": raw.get("name").cloned().unwrap_or(Value::Null),
+                "template": input.template,
+                "cwd": canonical_cwd.to_string_lossy(),
+                "first_message": first_message,
+                "core": core_info,
+            }))
+        },
+    ) {
+        Ok(result) => result,
+        Err(failure) => explicit_core_session_error(method, &failure),
+    }
+}
+
+/// Reclaim a `herdr-core` terminal ONLY if it carries `herdr_mcp_managed=true`
+/// (and matches `expected_task_id` when supplied). Unmanaged user terminals are
+/// unconditionally refused before any `terminal.kill` / `terminal.rm` call.
+pub fn herdr_core_reclaim_managed_terminal(
+    selection: &RuntimeBackendSelection,
+    terminal: &str,
+    expected_task_id: Option<&str>,
+    expected_core_target: Option<&Value>,
+) -> Value {
+    let method = "herdr_mcp.agent.task.reclaim";
+    if let Err(mut readonly_err) = crate::mutation::check_global("herdr_core_reclaim") {
+        if let Some(obj) = readonly_err.as_object_mut() {
+            obj.insert("runtime".to_owned(), json!("herdr-core"));
+            obj.insert("runtime_backend".to_owned(), json!("herdr-core"));
+            obj.insert("terminal_ownership".to_owned(), json!("not_asserted"));
+            obj.insert("delivery_state".to_owned(), json!("not_delivered"));
+            obj.insert("fallback_allowed".to_owned(), json!(false));
+        }
+        return readonly_err;
+    }
+    if terminal.trim().is_empty()
+        || terminal.len() > 128
+        || terminal.chars().any(char::is_control)
+        || terminal.contains(char::is_whitespace)
+    {
+        return explicit_core_error_json(
+            "invalid_params",
+            Some("invalid_params"),
+            method,
+            "terminal must be a non-empty herdr-core terminal address",
+            "not_delivered",
+        );
+    }
+    let expected_target = match expected_core_target {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => match hc_expected_unix_target(raw) {
+            Some(parsed) => Some(parsed),
+            None => {
+                return explicit_core_error_json(
+                    "invalid_params",
+                    Some("invalid_params"),
+                    method,
+                    "expected_core_target must be unix:<pid>:<dev>:<ino>:<core_id>",
+                    "not_delivered",
+                );
+            }
+        },
+        Some(_) => {
+            return explicit_core_error_json(
+                "invalid_params",
+                Some("invalid_params"),
+                method,
+                "expected_core_target must be a string",
+                "not_delivered",
+            );
+        }
+    };
+
+    let mut client = match resolve_explicit_core_client(selection, None, method) {
+        Ok(client) => client,
+        Err(err) => return err,
+    };
+    if let Some(parsed_target) = expected_target {
+        client.pre_hello_expected_target = Some(parsed_target);
+    }
+    let call_timeout = client.timeout;
+
+    match client.with_negotiated_session_budget_with_phase(
+        call_timeout,
+        false,
+        |hello, _peer_pid, stream| {
+            for required_method in ["terminal.get", "terminal.kill", "terminal.rm"] {
+                hc_require_method(&hello, required_method)
+                    .map_err(HcSessionFailure::pre_business)?;
+            }
+
+            let info = rpc_call_line(
+                stream,
+                &client.socket_path,
+                "terminal.get",
+                json!({ "terminal": terminal }),
+                call_timeout,
+            )
+            .map_err(HcSessionFailure::pre_business)?;
+
+            let is_managed = info
+                .pointer(&format!("/labels/{CORE_MANAGED_LABEL_KEY}"))
+                .and_then(Value::as_str)
+                == Some(CORE_MANAGED_LABEL_VALUE);
+            if !is_managed {
+                return Err(HcSessionFailure::pre_business(HerdrCoreError {
+                    code: "terminal_not_managed".to_owned(),
+                    kind: Some("terminal_not_managed".to_owned()),
+                    message: format!(
+                        "refusing to reclaim terminal '{terminal}': missing {CORE_MANAGED_LABEL_KEY}={CORE_MANAGED_LABEL_VALUE} label"
+                    ),
+                }));
+            }
+            if let Some(expected_tid) = expected_task_id {
+                let observed_tid = info
+                    .pointer(&format!("/labels/{CORE_TASK_ID_LABEL_KEY}"))
+                    .and_then(Value::as_str);
+                if observed_tid != Some(expected_tid) {
+                    return Err(HcSessionFailure::pre_business(HerdrCoreError {
+                        code: "terminal_task_mismatch".to_owned(),
+                        kind: Some("terminal_task_mismatch".to_owned()),
+                        message: format!(
+                            "refusing to reclaim terminal '{terminal}': label {CORE_TASK_ID_LABEL_KEY} does not match task '{expected_tid}'"
+                        ),
+                    }));
+                }
+            }
+
+            let was_live = info.get("state").and_then(Value::as_str) == Some("live");
+            if was_live {
+                rpc_call_line(
+                    stream,
+                    &client.socket_path,
+                    "terminal.kill",
+                    json!({ "terminal": terminal }),
+                    call_timeout,
+                )
+                .map_err(HcSessionFailure::business_transport)?;
+            }
+            let removed = rpc_call_line(
+                stream,
+                &client.socket_path,
+                "terminal.rm",
+                json!({ "terminal": terminal }),
+                call_timeout,
+            )
+            .is_ok();
+
+            Ok(json!({
+                "ok": true,
+                "reclaimed": true,
+                "killed": was_live,
+                "removed": removed,
+                "terminal": terminal,
+                "runtime": "herdr-core",
+                "runtime_backend": "herdr-core",
+                "terminal_ownership": "herdr_mcp_managed",
+                "fallback_allowed": false,
+            }))
+        },
+    ) {
+        Ok(result) => result,
+        Err(failure) => explicit_core_session_error(method, &failure),
     }
 }
 

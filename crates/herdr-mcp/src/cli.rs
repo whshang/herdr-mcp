@@ -358,6 +358,9 @@ pub enum AgentCommand {
     Ack {
         task_id: String,
     },
+    Reclaim {
+        task_id: String,
+    },
 }
 
 /// Local CLI parity for one-shot `spawn` dispatch facts. The runtime method
@@ -1316,6 +1319,14 @@ fn parse_agent(args: &[String]) -> Result<Command, String> {
                 return Err("agent ack requires <task_id>".to_owned());
             }
             Ok(Command::Agent(AgentCommand::Ack {
+                task_id: args[1].clone(),
+            }))
+        }
+        Some("reclaim") => {
+            if args.len() != 2 || args[1].is_empty() {
+                return Err("agent reclaim requires <task_id>".to_owned());
+            }
+            Ok(Command::Agent(AgentCommand::Reclaim {
                 task_id: args[1].clone(),
             }))
         }
