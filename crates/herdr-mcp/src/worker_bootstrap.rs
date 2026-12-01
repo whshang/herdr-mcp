@@ -3458,6 +3458,7 @@ fn create_and_consume_first_pairing(
         workstation_id: required_string(&payload, "workstation_id")?,
         device_secret: required_string(&payload, "device_secret")?,
         recovered_existing: false,
+        credential_persisted: false,
     })
 }
 
@@ -5288,6 +5289,7 @@ mod tests {
             workstation_id: device.into(),
             device_secret: "test-secret".into(),
             recovered_existing: false,
+            credential_persisted: false,
         };
         let activations = Cell::new(0);
         let load = || Ok(credential());
