@@ -254,17 +254,24 @@ herdr-mcp device list
 
 Returns the non-secret enrolled-device inventory (`device_id`, label, online/runtime state). Keep Edge `device_id` namespaces separate from Herdr saved SSH `--machine` profiles and never infer equivalence from hostnames.
 
-### 3. Dispatch work and check receipts
+### 3. Dispatch work and check receipts (cross-runtime TUI & `herdr-core`)
 
 ```bash
-herdr-mcp agent dispatch <target> "<task>" --parent <parent-pane> --idempotency-key <key>
-herdr-mcp agent status
-herdr-mcp agent inbox
+herdr-mcp agent dispatch <target> "<task>" --parent <parent> --idempotency-key <key> [--inject-task-identity]
+herdr-mcp agent status <task-id>
+herdr-mcp agent inbox [--parent <parent>]
+herdr-mcp agent ack <task-id>
 herdr-mcp agent report --task-id <id> --dispatch-id <id> --kind worker_done --summary "<summary>"
 ```
 
-- `herdr-mcp agent dispatch` / `status` / `inbox` / `report` currently track **TUI pane** targets and parents.
-- An agent running inside Herdr app can call `herdr-mcp agent dispatch` to assign work to a TUI pane, and receive replies back in Herdr app via `hc send <t>` or `herdr_mcp.core.terminals.send`.
+- **Explicit cross-runtime addressing**:
+  - `tui:<pane_id|agent>` (e.g. `tui:w1:p1`, `tui:reviewer`) — Herdr TUI target or parent. Legacy bare TUI pane IDs (`w1:p1`) and agent names remain supported for backwards compatibility.
+  - `core:<terminal>` (e.g. `core:t16`, `core:review`) — Herdr app / `herdr-core` target or parent.
+  - Unknown schemes (e.g. `app:t16`, `ssh:box`) and cross-runtime format mismatches (e.g. `core:w1:p1`, `tui:machine/t7`, bare `machine/t7`) are rejected fail-closed (`not_delivered`, `fallback_allowed: false`). Cross-machine routing uses independent `machine` / `device_id` fields.
+- **Unified receipt chain**: `dispatch`, `status`, `inbox`, `ack`, and `report` share one durable ledger and state machine across both runtimes:
+  - Dispatching to `core:<t>` delivers via `herdr_mcp.core.terminals.send` (`force=false`, optional `expected_core_target`, durable idempotency, zero fallback to TUI).
+  - Passing `--parent core:<t>` routes both TUI and Core worker receipts (`heartbeat` / `worker_done`) into the unified inbox (`--parent core:<t>`) and wakes the Core parent without touching TUI.
+  - Workers running inside Herdr app claim and report their task with `herdr-mcp agent report --task-id <id> --dispatch-id <id> --kind worker_done` (or `--kind heartbeat`), including when task identity was injected via `--inject-task-identity`.
 
 ### 4. Explicit `herdr-core` observation & messaging via `herdr_call`
 
@@ -278,7 +285,7 @@ From the same local `herdr-mcp` instance (whether `runtime.backend` is `tui` or 
 
 ### 5. Cross-runtime addressing and pointer to `herdr-mcp` skill
 
-- Keep runtime targets explicit: Core terminal addresses (`t16`, `review`) belong to `hc` / `herdr_mcp.core.*`; TUI pane IDs (`w1:p1`) and live TUI agent names belong to `herdr` / `herdr-mcp agent dispatch`. Never guess bare IDs across runtimes or silently fall back.
+- Keep runtime targets explicit: use `core:<terminal>` (for `herdr-mcp agent dispatch/inbox/status/ack`) or `<t>` (for `hc` / `herdr_mcp.core.*`), and `tui:<pane_id|agent>` or `<pane_id>` (for `herdr` / TUI dispatch). Never guess bare IDs across runtimes or silently fall back.
 - For **Continuity**, **Work Memory**, **WebChat / ChatGPT**, and **BrowserPage / Jev** workflows, load the companion `herdr-mcp` skill (`~/.agents/skills/herdr-mcp/SKILL.md`) instead of duplicating those procedures here.
 
 ## Safety and coordination rules

@@ -2855,7 +2855,7 @@ pub fn herdr_core_expected_target_unsupported() -> Value {
     json!({
         "ok": false,
         "code": "invalid_params",
-        "message": "expected_core_target is only supported for read-only server.status and herdr_mcp.core.terminals.send",
+        "message": "expected_core_target is only supported for read-only server.status, herdr_mcp.core.terminals.send, and herdr_mcp.agent.task.dispatch with a core:<terminal> target",
         "delivery_state": "not_delivered",
         "fallback_allowed": false,
         "retryable": false,

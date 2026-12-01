@@ -22,5 +22,6 @@ printf 'HC_TERMINAL_ID=%s HERDR_ENV=%s HERDR_PANE_ID=%s\n' \
 ## `herdr-mcp` control-plane surface
 
 - **Local discovery**: `herdr-mcp status` or `GET http://127.0.0.1:<port>/health` (`mcp.url`, `mcp.local_auth == "loopback_open"`). Loopback `/mcp` accepts unauthenticated requests from loopback peers with a loopback `Host` and absent/loopback `Origin`; remote/Edge paths keep full auth.
+- **Cross-runtime dispatch & receipts**: `herdr-mcp agent dispatch / status / inbox / ack / report` support both `tui:<pane_id|agent>` (and legacy bare TUI IDs) and `core:<terminal>` as target or `--parent` on one shared ledger with zero silent fallback.
 - **Explicit `herdr-core` methods via `herdr_call`**: `herdr_mcp.core.status`, `herdr_mcp.core.terminals.list`, `herdr_mcp.core.terminals.get`, `herdr_mcp.core.terminals.read`, `herdr_mcp.core.terminals.send` (zero silent fallback, `force=false`, `wait=true` rejected, `HERDR_MCP_READONLY=1` and `client_request_id` idempotency enforced).
 - For full command syntax and safety rules, read `~/.agents/skills/herdr/SKILL.md`.
