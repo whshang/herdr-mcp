@@ -10,6 +10,7 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::process::Command;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::native_host_log::NativeHostLog;
@@ -73,6 +74,8 @@ const MAX_TIMEOUT_MS: u64 = 120_000;
 const MAX_NATIVE_REQUEST_BATCH: usize = 24;
 #[cfg(unix)]
 const MAX_NATIVE_REQUEST_BATCH_PARALLEL: usize = 4;
+/// Bound concurrent control requests without blocking the input reader.
+const MAX_NATIVE_CONTROL_IN_FLIGHT: usize = 32;
 
 #[cfg(unix)]
 const ALLOWED_PROXY_PATHS: &[&str] = &[
@@ -207,6 +210,8 @@ const NATIVE_HOST_LOG_CODES: &[&str] = &[
     "native_response_failed",
     "native_response_encode_failed",
     "native_stdout_failed",
+    "native_host_busy",
+    "native_host_eof_before_forward",
     "native_stream_connect_timeout",
     "native_stream_failed",
     "stream_path_not_allowed",
@@ -227,6 +232,7 @@ const NATIVE_HOST_LOG_CODES: &[&str] = &[
 /// `type` value.
 const NATIVE_HOST_MESSAGE_TYPES: &[&str] = &[
     "identity",
+    "native_host_capabilities",
     "request",
     "request_batch",
     "stream",
@@ -323,6 +329,19 @@ struct HostOutcome {
     error: Option<String>,
 }
 
+fn with_request_id(mut response: Value, message: &Value) -> Value {
+    if let (Some(request_id), Some(object)) = (
+        message.get("request_id").and_then(Value::as_str),
+        response.as_object_mut(),
+    ) {
+        object.insert(
+            "request_id".to_owned(),
+            Value::String(request_id.to_owned()),
+        );
+    }
+    response
+}
+
 impl HostOutcome {
     fn completed(reason: &'static str) -> Self {
         Self {
@@ -341,8 +360,8 @@ impl HostOutcome {
 
 /// Answer the browser with an error frame and keep the host alive. Only a failed
 /// stdout write is fatal, because the browser would otherwise wait forever.
-fn refuse<W: Write>(writer: &mut W, code: &str) -> HostOutcome {
-    match write_error(writer, code) {
+fn refuse<W: Write>(writer: &mut W, code: &str, request_id: Option<&Value>) -> HostOutcome {
+    match write_error(writer, code, request_id) {
         Ok(()) => HostOutcome::completed(log_code(code)),
         Err(error) => HostOutcome::failed("native_stdout_failed", error),
     }
@@ -389,7 +408,9 @@ pub fn run(caller_origin: &str) -> Result<ExitCode, String> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut reader = stdin.lock();
-    let mut writer = stdout.lock();
+    // Each control request writes a complete framed response under a mutex.
+    // `Stdout`, unlike `StdoutLock`, can be shared with scoped workers.
+    let mut writer = stdout;
     #[cfg(unix)]
     {
         serve(
@@ -406,12 +427,12 @@ pub fn run(caller_origin: &str) -> Result<ExitCode, String> {
     }
 }
 
-/// One native-host process lifetime: read one framed message, serve it, and
-/// record the content-free connect/disconnect pair around it.
+/// One native-host process lifetime: serve framed messages until the browser
+/// closes the connection, and record one content-free connect/disconnect pair.
 ///
 /// `resolve_config` is the production environment read. Tests inject a config
 /// because they cannot own the installed extension registry.
-fn serve<R: Read, W: Write>(
+fn serve<R: Read, W: Write + Send>(
     caller_origin: &str,
     reader: &mut R,
     writer: &mut W,
@@ -419,25 +440,228 @@ fn serve<R: Read, W: Write>(
     #[cfg(unix)] resolve_config: impl FnOnce() -> Result<HostConfig, String>,
 ) -> Result<ExitCode, String> {
     let started = Instant::now();
-    let read = read_native_message(reader);
-    record_connect(log, caller_origin, &read);
-    let message_type = match &read {
-        Ok((message, _)) => message_type_code(message),
-        Err(_) => "-",
-    };
-    let outcome = serve_message(
-        caller_origin,
-        read,
-        writer,
-        log,
-        #[cfg(unix)]
-        resolve_config,
-    );
-    record_disconnect(log, outcome.reason, message_type, started);
-    match outcome.error {
-        Some(error) => Err(error),
-        None => Ok(ExitCode::SUCCESS),
+    #[cfg(unix)]
+    let mut config = None;
+    #[cfg(unix)]
+    let mut resolve_config = Some(resolve_config);
+    let writer = std::sync::Mutex::new(writer);
+    // Set when the browser closes the control connection. Workers consult it
+    // right before a side-effecting forward, so an EOF never starts forwarding a
+    // request the caller has already given up on.
+    let cancelled = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        let mut first_read = true;
+        let mut message_type = "-";
+        let mut last_reason = "native_host_eof";
+        loop {
+            if let Err(error) = reap_finished_workers(&mut workers, &mut last_reason) {
+                record_disconnect(log, last_reason, message_type, started);
+                return Err(error);
+            }
+            let read = read_native_message(reader);
+            let current_message_type = read
+                .as_ref()
+                .ok()
+                .map(|(message, _)| message_type_code(message))
+                .unwrap_or("-");
+            if first_read {
+                record_connect(log, caller_origin, &read);
+                message_type = current_message_type;
+                first_read = false;
+            }
+            if matches!(&read, Err(error) if error == "native_host_eof") {
+                // Stop starting new forwards. Requests already being forwarded
+                // still finish, and the client reports their outcome as unknown
+                // rather than as a definite `not executed`.
+                cancelled.store(true, Ordering::SeqCst);
+                break;
+            }
+            if let Err(error) = &read {
+                let mut writer = writer
+                    .lock()
+                    .map_err(|_| "native stdout lock unavailable".to_owned())?;
+                let outcome = refuse(&mut **writer, error, None);
+                last_reason = outcome.reason;
+                if let Some(error) = outcome.error {
+                    record_disconnect(log, outcome.reason, message_type, started);
+                    return Err(error);
+                }
+                continue;
+            }
+            #[cfg(unix)]
+            if config.is_none() {
+                let resolved = resolve_config
+                    .take()
+                    .expect("native host config resolver called once")(
+                );
+                match resolved {
+                    Ok(value) => config = Some(value),
+                    Err(error) => {
+                        let request_id = read
+                            .as_ref()
+                            .ok()
+                            .and_then(|(message, _)| message.get("request_id"));
+                        let mut writer = writer
+                            .lock()
+                            .map_err(|_| "native stdout lock unavailable".to_owned())?;
+                        let outcome = refuse(&mut **writer, &error, request_id);
+                        last_reason = outcome.reason;
+                        if let Some(error) = outcome.error {
+                            record_disconnect(log, outcome.reason, message_type, started);
+                            return Err(error);
+                        }
+                        break;
+                    }
+                }
+            }
+            let has_request_id = read
+                .as_ref()
+                .ok()
+                .and_then(|(message, _)| message.get("request_id"))
+                .and_then(Value::as_str)
+                .is_some();
+            if has_request_id && current_message_type != "stream" {
+                // Workers that finished while the reader was blocked are still
+                // counted here. Reap them before deciding the pool is full, or a
+                // burst that has already completed rejects the next request.
+                if let Err(error) = reap_finished_workers(&mut workers, &mut last_reason) {
+                    record_disconnect(log, last_reason, message_type, started);
+                    return Err(error);
+                }
+                if workers.len() >= MAX_NATIVE_CONTROL_IN_FLIGHT {
+                    let request_id = read
+                        .as_ref()
+                        .ok()
+                        .and_then(|(message, _)| message.get("request_id"));
+                    let mut writer = writer
+                        .lock()
+                        .map_err(|_| "native stdout lock unavailable".to_owned())?;
+                    let outcome = refuse(&mut **writer, "native_host_busy", request_id);
+                    if let Some(error) = outcome.error {
+                        return Err(error);
+                    }
+                    continue;
+                }
+                #[cfg(unix)]
+                let worker_config = config
+                    .as_ref()
+                    .expect("native host config resolved")
+                    .clone();
+                let shared_writer = &writer;
+                let cancel_flag = &cancelled;
+                workers.push(scope.spawn(move || {
+                    let mut response = Vec::new();
+                    let outcome = serve_message(
+                        caller_origin,
+                        read,
+                        &mut response,
+                        log,
+                        Some(cancel_flag),
+                        #[cfg(unix)]
+                        &worker_config,
+                    );
+                    if outcome.error.is_some() {
+                        return outcome;
+                    }
+                    // The browser is gone: the refusal was already recorded in the
+                    // local buffer, and a closed stdout must not turn an expected
+                    // cancellation into a host failure.
+                    if outcome.reason == "native_host_eof_before_forward" {
+                        return outcome;
+                    }
+                    let write_result = shared_writer
+                        .lock()
+                        .map_err(|_| "native stdout lock unavailable".to_owned())
+                        .and_then(|mut writer| {
+                            writer
+                                .write_all(&response)
+                                .and_then(|_| writer.flush())
+                                .map_err(|error| format!("native_stdout_failed: {error}"))
+                        });
+                    finish(write_result, outcome.reason)
+                }));
+                continue;
+            }
+            let mut writer = writer
+                .lock()
+                .map_err(|_| "native stdout lock unavailable".to_owned())?;
+            let outcome = serve_message(
+                caller_origin,
+                read,
+                &mut **writer,
+                log,
+                Some(&cancelled),
+                #[cfg(unix)]
+                config.as_ref().expect("native host config resolved"),
+            );
+            last_reason = outcome.reason;
+            if let Some(error) = outcome.error {
+                record_disconnect(log, outcome.reason, message_type, started);
+                return Err(error);
+            }
+            if current_message_type == "stream" {
+                break;
+            }
+        }
+        for worker in workers {
+            let outcome = worker
+                .join()
+                .map_err(|_| "native-host worker panicked".to_owned())?;
+            last_reason = outcome.reason;
+            if let Some(error) = outcome.error {
+                record_disconnect(log, outcome.reason, message_type, started);
+                return Err(error);
+            }
+        }
+        record_disconnect(log, last_reason, message_type, started);
+        Ok(ExitCode::SUCCESS)
+    })
+}
+
+/// Reap workers that have already finished, propagating the first failure.
+///
+/// Called at the top of every read iteration and again before the in-flight
+/// capacity check: the second call is what keeps a burst that completed while
+/// the reader was blocked from rejecting the next request as `native_host_busy`.
+fn reap_finished_workers<'scope>(
+    workers: &mut Vec<std::thread::ScopedJoinHandle<'scope, HostOutcome>>,
+    last_reason: &mut &'static str,
+) -> Result<(), String> {
+    while let Some(index) = workers.iter().position(|handle| handle.is_finished()) {
+        let outcome = workers
+            .swap_remove(index)
+            .join()
+            .map_err(|_| "native-host worker panicked".to_owned())?;
+        *last_reason = outcome.reason;
+        if let Some(error) = outcome.error {
+            return Err(error);
+        }
     }
+    Ok(())
+}
+
+fn forwarding_cancelled(cancelled: Option<&AtomicBool>) -> bool {
+    cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+/// A worker that must not start forwarding an already-abandoned request. The
+/// reply is best effort: the browser usually disconnected, so a failed write is
+/// expected and must not fail the host.
+fn cancelled_before_forward<W: Write>(writer: &mut W, message: &Value) -> HostOutcome {
+    let _ = write_native_message(
+        writer,
+        &with_request_id(
+            json!({
+                "ok": false,
+                "error": "native_host_eof_before_forward",
+                "delivery_state": "not_started",
+                "retryable": true,
+            }),
+            message,
+        ),
+    );
+    HostOutcome::completed("native_host_eof_before_forward")
 }
 
 fn serve_message<W: Write>(
@@ -445,11 +669,12 @@ fn serve_message<W: Write>(
     read: Result<(Value, usize), String>,
     writer: &mut W,
     log: Option<&NativeHostLog>,
-    #[cfg(unix)] resolve_config: impl FnOnce() -> Result<HostConfig, String>,
+    cancelled: Option<&AtomicBool>,
+    #[cfg(unix)] config: &HostConfig,
 ) -> HostOutcome {
     let (message, encoded_size) = match read {
         Ok(parsed) => parsed,
-        Err(error) => return refuse(writer, &error),
+        Err(error) => return refuse(writer, &error, None),
     };
 
     #[cfg(not(unix))]
@@ -457,22 +682,22 @@ fn serve_message<W: Write>(
         let _ = caller_origin;
         let _ = encoded_size;
         let _ = log;
-        return refuse(writer, "unsupported_platform");
+        return refuse(writer, "unsupported_platform", message.get("request_id"));
     }
 
     #[cfg(unix)]
     {
-        let config = match resolve_config() {
-            Ok(config) => config,
-            Err(error) => return refuse(writer, &error),
-        };
         let effective_caller_origin = if caller_origin.is_empty() {
             config.expected_origin.as_str()
         } else {
             caller_origin
         };
         if effective_caller_origin != config.expected_origin {
-            return refuse(writer, "extension_origin_not_allowed");
+            return refuse(
+                writer,
+                "extension_origin_not_allowed",
+                message.get("request_id"),
+            );
         }
 
         let message_type = message.get("type").and_then(Value::as_str).unwrap_or("");
@@ -480,24 +705,63 @@ fn serve_message<W: Write>(
         // native-message bound. All other messages remain capped at 1 MiB
         // measured against the bytes the host actually read.
         if let Some(error) = enforce_message_size_gate(message_type, encoded_size) {
-            return refuse(writer, &error);
+            return refuse(writer, &error, message.get("request_id"));
         }
 
         if message_type == "identity" {
-            let active = require_active_owner(&config).is_ok();
+            let active = require_active_owner(config).is_ok();
             return finish(
                 write_native_message(
                     writer,
-                    &json!({
-                        "ok": true,
-                        "active": active,
-                        "extension_origin": config.expected_origin,
-                        "browser_family": config.browser_family,
-                        "transport": "native",
-                    }),
+                    &with_request_id(
+                        json!({
+                            "ok": true,
+                            "active": active,
+                            "extension_origin": config.expected_origin,
+                            "browser_family": config.browser_family,
+                            "transport": "native",
+                        }),
+                        &message,
+                    ),
                 ),
                 "completed",
             );
+        }
+
+        // Capability probe: a new extension asks once whether this host accepts a
+        // correlation `request_id` on `artifact_capture` (an old host rejects the
+        // field as unknown). The answer never carries extension or user data.
+        if message_type == "native_host_capabilities" {
+            return finish(
+                write_native_message(
+                    writer,
+                    &with_request_id(
+                        json!({
+                            "ok": true,
+                            "type": "native_host_capabilities",
+                            "transport": "native",
+                            "capabilities": {
+                                "control_reuse": true,
+                                "request_id": true,
+                                "artifact_capture_request_id": true,
+                                "eof_before_forward_guard": true,
+                            },
+                        }),
+                        &message,
+                    ),
+                ),
+                "completed",
+            );
+        }
+
+        // Only these types can mutate runtime state. A worker that notices the
+        // browser is gone must not start one of them.
+        if matches!(
+            message_type,
+            "request" | "request_batch" | "artifact_capture"
+        ) && forwarding_cancelled(cancelled)
+        {
+            return cancelled_before_forward(writer, &message);
         }
 
         let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -513,33 +777,48 @@ fn serve_message<W: Write>(
             }
         };
         match message_type {
-            "request" => match runtime.block_on(proxy_request(&config, &message)) {
-                Ok(value) => finish(write_native_message(writer, &value), "completed"),
+            "request" => match runtime.block_on(proxy_request(config, &message)) {
+                Ok(value) => finish(
+                    write_native_message(writer, &with_request_id(value, &message)),
+                    "completed",
+                ),
                 Err(error) => {
                     record_io_error(log, &error);
-                    refuse(writer, &error)
+                    refuse(writer, &error, message.get("request_id"))
                 }
             },
-            "request_batch" => match runtime.block_on(proxy_request_batch(&config, &message)) {
-                Ok(value) => finish(write_native_message(writer, &value), "completed"),
+            "request_batch" => match runtime.block_on(proxy_request_batch(config, &message)) {
+                Ok(value) => finish(
+                    write_native_message(writer, &with_request_id(value, &message)),
+                    "completed",
+                ),
                 Err(error) => {
                     record_io_error(log, &error);
-                    refuse(writer, &error)
+                    refuse(writer, &error, message.get("request_id"))
                 }
             },
-            "stream" => match runtime.block_on(proxy_stream(&config, &message, writer)) {
+            "stream" => match runtime.block_on(proxy_stream(config, &message, writer)) {
                 Ok(()) => HostOutcome::completed("stream_end"),
                 Err(error) => {
                     record_io_error(log, &error);
-                    refuse(writer, &error)
+                    refuse(writer, &error, message.get("request_id"))
                 }
             },
-            "session" => refuse(writer, "legacy_session_requires_compat_host"),
-            "artifact_capture" => match handle_artifact_capture(&config, &message) {
-                Ok(value) => finish(write_native_message(writer, &value), "completed"),
-                Err(error) => refuse(writer, &error),
+            "session" => refuse(
+                writer,
+                "legacy_session_requires_compat_host",
+                message.get("request_id"),
+            ),
+            "artifact_capture" => match crate::paths::RuntimePaths::discover()
+                .and_then(|paths| handle_artifact_capture(config, &paths.config_dir, &message))
+            {
+                Ok(value) => finish(
+                    write_native_message(writer, &with_request_id(value, &message)),
+                    "completed",
+                ),
+                Err(error) => refuse(writer, &error, message.get("request_id")),
             },
-            _ => refuse(writer, "unsupported_message"),
+            _ => refuse(writer, "unsupported_message", message.get("request_id")),
         }
     }
 }
@@ -702,9 +981,15 @@ pub(crate) fn chromium_id_for_path(path: &Path) -> Result<String, String> {
 
 fn read_native_message<R: Read>(reader: &mut R) -> Result<(Value, usize), String> {
     let mut header = [0_u8; 4];
-    reader
-        .read_exact(&mut header)
-        .map_err(|_| "invalid_native_message".to_owned())?;
+    match reader.read(&mut header[..1]) {
+        Ok(0) => return Err("native_host_eof".to_owned()),
+        Ok(1) => {}
+        Ok(_) => unreachable!("one-byte read cannot exceed one byte"),
+        Err(_) => return Err("invalid_native_message".to_owned()),
+    }
+    if reader.read_exact(&mut header[1..]).is_err() {
+        return Err("invalid_native_message".to_owned());
+    }
     let size = u32::from_le_bytes(header) as usize;
     if size > MAX_NATIVE_MESSAGE_FRAME {
         return Err("native_message_too_large".to_owned());
@@ -729,8 +1014,16 @@ fn write_native_message<W: Write>(writer: &mut W, value: &Value) -> Result<(), S
         .map_err(|error| format!("native_stdout_failed: {error}"))
 }
 
-fn write_error<W: Write>(writer: &mut W, error: &str) -> Result<(), String> {
-    write_native_message(writer, &json!({"ok": false, "error": error}))
+fn write_error<W: Write>(
+    writer: &mut W,
+    error: &str,
+    request_id: Option<&Value>,
+) -> Result<(), String> {
+    let mut response = json!({"ok": false, "error": error});
+    if let Some(request_id) = request_id.and_then(Value::as_str) {
+        response["request_id"] = Value::String(request_id.to_owned());
+    }
+    write_native_message(writer, &response)
 }
 
 #[cfg(unix)]
@@ -1068,7 +1361,11 @@ async fn proxy_stream<W: Write>(
 /// strictly, enforces the 8 MiB raw limit and image MIME/magic, recomputes
 /// SHA-256 in Rust, and stores the artifact in the secure short-lived cache.
 #[cfg(unix)]
-fn handle_artifact_capture(config: &HostConfig, message: &Value) -> Result<Value, String> {
+fn handle_artifact_capture(
+    config: &HostConfig,
+    config_dir: &Path,
+    message: &Value,
+) -> Result<Value, String> {
     require_active_owner(config)?;
 
     let Some(object) = message.as_object() else {
@@ -1076,6 +1373,10 @@ fn handle_artifact_capture(config: &HostConfig, message: &Value) -> Result<Value
     };
     const ALLOWED_FIELDS: &[&str] = &[
         "type",
+        // Control-channel envelope only: it correlates this response on a reused
+        // connection and never reaches the artifact cache. Older hosts reject it
+        // as an unknown field, so the extension asks for the capability first.
+        "request_id",
         "conversation_id",
         "file_id",
         "mime",
@@ -1108,9 +1409,8 @@ fn handle_artifact_capture(config: &HostConfig, message: &Value) -> Result<Value
         .decode(encoded)
         .map_err(|_| "artifact_capture_invalid_base64".to_owned())?;
 
-    let paths = crate::paths::RuntimePaths::discover()?;
     let captured = crate::web_artifact_cache::capture(
-        &paths.config_dir,
+        config_dir,
         conversation_id,
         file_id,
         mime,
@@ -1270,6 +1570,106 @@ mod tests {
         assert_eq!(parsed_big["type"], "artifact_capture");
         assert!(big_size > MAX_NATIVE_MESSAGE);
         assert!(big_size <= MAX_NATIVE_MESSAGE_FRAME);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_host_reuses_one_connection_for_multiple_request_id_frames() {
+        let config = test_config(env::temp_dir().join("unused-native-host.sock"), false);
+        let first = json!({"type": "identity", "request_id": "native-1"});
+        let second = json!({"type": "identity", "request_id": "native-2"});
+        let mut bytes = frame(&first);
+        bytes.extend_from_slice(&frame(&second));
+        let mut reader = Cursor::new(bytes);
+        let mut writer = Vec::new();
+
+        let outcome = serve(
+            &config.expected_origin,
+            &mut reader,
+            &mut writer,
+            None,
+            || Ok(config.clone()),
+        );
+        assert!(outcome.is_ok());
+        let mut responses = parse_frames(&writer);
+        assert_eq!(responses.len(), 2);
+        responses.sort_by(|left, right| {
+            left["request_id"]
+                .as_str()
+                .cmp(&right["request_id"].as_str())
+        });
+        assert_eq!(responses[0]["request_id"], "native-1");
+        assert_eq!(responses[1]["request_id"], "native-2");
+        assert_eq!(responses[0]["transport"], "native");
+        assert_eq!(responses[1]["transport"], "native");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_host_serves_fast_request_while_another_request_is_waiting() {
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+
+        let path = socket_path("concurrent-control");
+        let _socket_guard = crate::test_env::TempUnixSocketGuard::file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let (first_seen_tx, first_seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 8192];
+            assert!(first.read(&mut request).unwrap() > 0);
+            first_seen_tx.send(()).unwrap();
+            let first_worker = thread::spawn(move || {
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                first
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow",
+                    )
+                    .unwrap();
+            });
+            let (mut second, _) = listener.accept().unwrap();
+            assert!(second.read(&mut request).unwrap() > 0);
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfast")
+                .unwrap();
+            first_worker.join().unwrap();
+        });
+
+        let config = test_config(path, false);
+        let (mut input, mut host_input) = UnixStream::pair().unwrap();
+        let (mut output, mut host_output) = UnixStream::pair().unwrap();
+        output
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let host = thread::spawn(move || {
+            let origin = config.expected_origin.clone();
+            serve(&origin, &mut host_input, &mut host_output, None, || {
+                Ok(config)
+            })
+        });
+        input
+            .write_all(&frame(&json!({
+                "type": "request", "request_id": "slow", "path": "/push/state"
+            })))
+            .unwrap();
+        first_seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        input
+            .write_all(&frame(&json!({
+                "type": "request", "request_id": "fast", "path": "/extension/fleet"
+            })))
+            .unwrap();
+        let fast_before_release = read_native_message(&mut output);
+        release_tx.send(()).unwrap();
+        input.shutdown(Shutdown::Write).unwrap();
+        server.join().unwrap();
+        host.join().unwrap().unwrap();
+
+        let (response, _) =
+            fast_before_release.expect("fast response must not wait for slow request");
+        assert_eq!(response["request_id"], "fast");
+        assert_eq!(response["body"], "fast");
     }
 
     #[test]
@@ -1913,6 +2313,245 @@ mod tests {
         );
         assert_eq!(frames.last().unwrap()["type"], "stream_end");
         server.join().unwrap();
+        fs::remove_file(path).ok();
+    }
+    const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    fn artifact_message(request_id: Option<&str>) -> Value {
+        let mut message = json!({
+            "type": "artifact_capture",
+            "conversation_id": "conv-artifact-1",
+            "file_id": "file_abcdefghijklmnopqrstuvwxyz012345",
+            "mime": "image/png",
+            "bytes_b64": TINY_PNG_B64,
+        });
+        if let Some(request_id) = request_id {
+            message["request_id"] = json!(request_id);
+        }
+        message
+    }
+
+    /// user keeps native image capture on a reused control port | Given the
+    /// extension added a correlation request_id to every control message | When
+    /// the host validates the artifact_capture envelope | Then the envelope
+    /// field is accepted, an unknown field is still refused, and the capture is
+    /// stored.
+    #[test]
+    fn artifact_capture_accepts_the_control_request_id_and_still_rejects_unknown_fields() {
+        let root = temp_dir("artifact-request-id");
+        fs::create_dir_all(&root).unwrap();
+        let config = test_config(root.join("unused.sock"), false);
+
+        let captured =
+            super::handle_artifact_capture(&config, &root, &artifact_message(Some("native-7")))
+                .expect("request_id must not be treated as an unknown artifact field");
+        assert_eq!(captured["ok"], true);
+        assert_eq!(captured["type"], "artifact_capture");
+        assert!(captured["artifact"]["artifact_id"].is_string());
+        assert_eq!(captured["artifact"]["mime"], "image/png");
+
+        // Legacy single-shot callers send no envelope id and keep working.
+        super::handle_artifact_capture(&config, &root, &artifact_message(None))
+            .expect("a legacy capture without request_id must still be accepted");
+
+        // The strict field gate still refuses anything else, so a token or URL
+        // cannot cross the boundary on the same message.
+        let mut smuggled = artifact_message(Some("native-8"));
+        smuggled["download_url"] = json!("https://example.invalid/secret");
+        let error = super::handle_artifact_capture(&config, &root, &smuggled).unwrap_err();
+        assert_eq!(error, "artifact_capture_unknown_field");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// user can tell a new host from an old one | Given the extension asks for
+    /// host capabilities before attaching a request_id | When the host answers
+    /// | Then it advertises artifact_capture request_id support without exposing
+    /// any extension or user state.
+    #[test]
+    fn native_host_capabilities_report_control_reuse_without_extension_state() {
+        let config = test_config(env::temp_dir().join("unused-capabilities.sock"), false);
+        let mut reader = Cursor::new(frame(&json!({"type": "native_host_capabilities"})));
+        let mut writer = Vec::new();
+        let outcome = serve(
+            &config.expected_origin,
+            &mut reader,
+            &mut writer,
+            None,
+            || Ok(config.clone()),
+        );
+        assert!(outcome.is_ok());
+        let response = parse_frames(&writer).remove(0);
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["capabilities"]["control_reuse"], true);
+        assert_eq!(
+            response["capabilities"]["artifact_capture_request_id"],
+            true
+        );
+        // No extension origin, artifact, or message content is echoed back.
+        assert!(response.get("artifact").is_none());
+        assert!(response.get("extension_origin").is_none());
+    }
+
+    /// user never loses a side effect to an abandoned request | Given the
+    /// browser closed the control port before a worker started forwarding | When
+    /// the worker runs | Then it refuses with a definite not_started result and
+    /// never connects to the Runtime, so a caller retry is safe.
+    #[test]
+    fn cancelled_worker_refuses_before_forwarding_and_never_connects() {
+        let path = socket_path("cancelled-forward");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&path);
+        fs::remove_file(&path).ok();
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let config = test_config(path.clone(), false);
+        let cancelled = AtomicBool::new(true);
+        let mut writer = Vec::new();
+
+        let outcome = serve_message(
+            &config.expected_origin,
+            Ok((
+                json!({
+                    "type": "request",
+                    "request_id": "native-9",
+                    "base_url": "http://127.0.0.1:8772",
+                    "path": "/extension/browser/actuation",
+                    "method": "POST",
+                    "body": "{}",
+                }),
+                128,
+            )),
+            &mut writer,
+            None,
+            Some(&cancelled),
+            &config,
+        );
+        assert_eq!(outcome.reason, "native_host_eof_before_forward");
+        assert!(outcome.error.is_none());
+
+        let frames = parse_frames(&writer);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["error"], "native_host_eof_before_forward");
+        assert_eq!(frames[0]["delivery_state"], "not_started");
+        assert_eq!(frames[0]["retryable"], true);
+        assert_eq!(frames[0]["request_id"], "native-9");
+
+        // The refused request never reached the IPC socket.
+        match listener.accept() {
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),
+            Ok(_) => panic!("a cancelled request must not open the Runtime socket"),
+        }
+        fs::remove_file(path).ok();
+    }
+
+    /// user is not told the pool is full when it is not | Given a full pool of
+    /// control workers that all finish while the host is blocked in its next
+    /// read | When the following request arrives | Then it is served instead of
+    /// refused as busy, because finished workers are reaped before the capacity
+    /// check.
+    #[test]
+    fn control_pool_reaps_finished_workers_before_rejecting_as_busy() {
+        use std::io::Write as _;
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+
+        let path = socket_path("pool-reap");
+        let _socket_guard = crate::test_env::TempUnixSocketGuard::file(&path);
+        fs::remove_file(&path).ok();
+        let listener = UnixListener::bind(&path).unwrap();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (late_tx, late_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut streams = Vec::new();
+            for _ in 0..super::MAX_NATIVE_CONTROL_IN_FLIGHT {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 8192];
+                assert!(stream.read(&mut request).unwrap() > 0);
+                streams.push(stream);
+            }
+            accepted_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            for mut stream in streams {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .unwrap();
+            }
+            // Serve the request that arrives after the burst completed.
+            let (mut late, _) = listener.accept().unwrap();
+            late_tx.send(()).unwrap();
+            let mut request = [0_u8; 8192];
+            assert!(late.read(&mut request).unwrap() > 0);
+            late.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlate",
+            )
+            .unwrap();
+        });
+
+        let config = test_config(path.clone(), false);
+        let (mut input, host_input) = UnixStream::pair().unwrap();
+        let host_origin = config.expected_origin.clone();
+        let host_config = config.clone();
+        let host = thread::spawn(move || {
+            let mut reader = host_input;
+            let mut writer: Vec<u8> = Vec::new();
+            let outcome = serve(&host_origin, &mut reader, &mut writer, None, || {
+                Ok(host_config)
+            });
+            (outcome, writer)
+        });
+        for index in 0..super::MAX_NATIVE_CONTROL_IN_FLIGHT {
+            input
+                .write_all(&frame(&json!({
+                    "type": "request",
+                    "request_id": format!("native-burst-{index}"),
+                    "base_url": "http://127.0.0.1:8772",
+                    "path": "/push/state",
+                    "method": "GET",
+                })))
+                .unwrap();
+        }
+        // Every worker of the burst is in flight and the host is blocked in its
+        // next read; release them so they all finish inside that read window.
+        accepted_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        release_tx.send(()).unwrap();
+        thread::sleep(Duration::from_millis(400));
+        input
+            .write_all(&frame(&json!({
+                "type": "request",
+                "request_id": "native-after-burst",
+                "base_url": "http://127.0.0.1:8772",
+                "path": "/push/state",
+                "method": "GET",
+            })))
+            .unwrap();
+        // Keep the write side open until the late request is really in flight, so
+        // the host never reads EOF before that request started forwarding.
+        late_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        input.shutdown(Shutdown::Write).unwrap();
+        let (outcome, writer) = host.join().unwrap();
+        server.join().unwrap();
+        assert!(outcome.is_ok(), "{outcome:?}");
+        let responses = parse_frames(&writer);
+        assert_eq!(
+            responses.len(),
+            super::MAX_NATIVE_CONTROL_IN_FLIGHT + 1,
+            "{responses:?}"
+        );
+        assert!(
+            responses
+                .iter()
+                .all(|response| response["error"] != "native_host_busy"),
+            "a completed burst must not reject the next request as busy: {responses:?}"
+        );
+        let late = responses
+            .iter()
+            .find(|response| response["request_id"] == "native-after-burst")
+            .expect("the request after the burst must be answered");
+        assert_eq!(late["body"], "late");
         fs::remove_file(path).ok();
     }
 }
