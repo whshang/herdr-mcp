@@ -1234,9 +1234,31 @@ fn same_bootstrap_origin(left: Option<&str>, right: Option<&str>) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnrollmentStep {
+    ResumeEnrollment,
+    VerifyEnrolled,
+    FreshPairing,
+}
+
+/// Which enrollment action a rerun must take for the journaled state. A journal
+/// still at secrets_provisioned (or earlier) without a canonical device is the
+/// normal retryable state of an interrupted first-pairing creation: select
+/// FreshPairing and let the server-side empty-fleet fence adjudicate.
+fn enrollment_step(journal: &BootstrapJournal) -> EnrollmentStep {
+    if journal.phase >= Phase::DeviceEnrolled {
+        EnrollmentStep::VerifyEnrolled
+    } else if journal.canonical_device_id.is_some() {
+        EnrollmentStep::ResumeEnrollment
+    } else {
+        EnrollmentStep::FreshPairing
+    }
+}
+
 fn validate_local_bootstrap_binding(
     journal: Option<&BootstrapJournal>,
     config: &crate::config::Config,
+    language: Locale,
 ) -> Result<(), String> {
     match journal.and_then(|value| value.canonical_device_id.as_deref()) {
         Some(device) => {
@@ -1257,9 +1279,12 @@ fn validate_local_bootstrap_binding(
             return Err("this computer is already enrolled or has an incomplete bootstrap journal; refusing first-Worker enrollment".to_owned());
         }
         None if journal.is_some_and(|value| value.phase >= Phase::DeviceEnrolled) => {
-            return Err(
-                "bootstrap journal is missing its canonical device; refusing recovery".to_owned(),
-            );
+            // Device enrollment was recorded but the canonical device id is
+            // missing: that is genuine journal corruption and stays fail-closed.
+            return Err(crate::bootstrap_recovery::refusal(
+                crate::bootstrap_recovery::RecoveryReason::MissingCanonicalDevice,
+                language,
+            ));
         }
         None => {}
     }
@@ -1294,7 +1319,7 @@ fn run_inner(
 
     let local_config =
         crate::config::Config::load_for_instance(&paths.config_file, &paths.instance)?;
-    validate_local_bootstrap_binding(existing_journal.as_ref(), &local_config)?;
+    validate_local_bootstrap_binding(existing_journal.as_ref(), &local_config, language)?;
 
     println!(
         "{}",
@@ -1468,12 +1493,11 @@ fn run_inner(
         });
     }
     write_journal(&journal_path, &journal)?;
-    if journal.phase == Phase::SecretsProvisioned && journal.canonical_device_id.is_none() {
-        return Err(crate::bootstrap_recovery::refusal(
-            crate::bootstrap_recovery::RecoveryReason::MissingCanonicalDevice,
-            language,
-        ));
-    }
+    // A journal at secrets_provisioned without a canonical device is the normal
+    // retryable state left by an interrupted first-pairing creation, not
+    // corruption: enrollment never happened, so rerunning must continue into
+    // pairing creation. The server-side require_empty_fleet fence atomically
+    // rejects any real non-empty fleet, so no client gate is needed here.
 
     let subdomain = match existing_subdomain {
         Some(value) => value,
@@ -1570,82 +1594,92 @@ fn run_inner(
         )
     );
 
-    if journal.phase < Phase::DeviceEnrolled && journal.canonical_device_id.is_some() {
-        let device_id = journal.canonical_device_id.as_deref().unwrap();
-        resume_persisted_bootstrap(
-            || crate::worker::stored_bootstrap_credential(paths, &edge_origin, device_id),
-            |enrolled| verify_device_fleet_admin(&edge_http, &edge_origin, enrolled),
-            |device| crate::worker::resume_bootstrap_activation(paths, device),
-        )?;
-        journal.advance(Phase::DeviceEnrolled);
-        write_journal(&journal_path, &journal)?;
-    } else if journal.phase >= Phase::DeviceEnrolled {
-        let device_id = journal
-            .canonical_device_id
-            .as_deref()
-            .ok_or_else(|| "bootstrap journal is missing its canonical device".to_owned())?;
-        let enrolled = crate::worker::stored_bootstrap_credential(paths, &edge_origin, device_id)?;
-        verify_device_fleet_admin(&edge_http, &edge_origin, &enrolled)?;
-    } else if journal.phase < Phase::DeviceEnrolled {
-        let pepper = random_secret(32)?;
-        let operator = random_secret(32)?;
-        let operator_expiry = SecretBytes::from_string(temporary_operator_expiry_ms().to_string())?;
-        cloudflare.put_secret(
-            &gate,
-            &account.id,
-            &worker_name,
-            PAIRING_PEPPER_SECRET,
-            &pepper,
-        )?;
-        cloudflare.put_secret(
-            &gate,
-            &account.id,
-            &worker_name,
-            TEMP_OPERATOR_EXPIRY_SECRET,
-            &operator_expiry,
-        )?;
-        cloudflare.put_secret(
-            &gate,
-            &account.id,
-            &worker_name,
-            TEMP_OPERATOR_SECRET,
-            &operator,
-        )?;
-        let names = cloudflare.list_secret_names(&account.id, &worker_name)?;
-        if !names.iter().any(|name| name == PAIRING_PEPPER_SECRET)
-            || !names.iter().any(|name| name == TEMP_OPERATOR_EXPIRY_SECRET)
-            || !names.iter().any(|name| name == TEMP_OPERATOR_SECRET)
-        {
-            return Err(
-                "Worker secret provisioning could not be verified; bootstrap remains resumable"
-                    .to_owned(),
-            );
+    match enrollment_step(&journal) {
+        EnrollmentStep::ResumeEnrollment => {
+            let device_id = journal.canonical_device_id.as_deref().unwrap();
+            resume_persisted_bootstrap(
+                || crate::worker::stored_bootstrap_credential(paths, &edge_origin, device_id),
+                |enrolled| verify_device_fleet_admin(&edge_http, &edge_origin, enrolled),
+                |device| crate::worker::resume_bootstrap_activation(paths, device),
+            )?;
+            journal.advance(Phase::DeviceEnrolled);
+            write_journal(&journal_path, &journal)?;
         }
-        journal.advance(Phase::SecretsProvisioned);
-        write_journal(&journal_path, &journal)?;
+        EnrollmentStep::VerifyEnrolled => {
+            let device_id = journal
+                .canonical_device_id
+                .as_deref()
+                .ok_or_else(|| "bootstrap journal is missing its canonical device".to_owned())?;
+            let enrolled =
+                crate::worker::stored_bootstrap_credential(paths, &edge_origin, device_id)?;
+            verify_device_fleet_admin(&edge_http, &edge_origin, &enrolled)?;
+        }
+        EnrollmentStep::FreshPairing => {
+            let pepper = random_secret(32)?;
+            let operator = random_secret(32)?;
+            let operator_expiry =
+                SecretBytes::from_string(temporary_operator_expiry_ms().to_string())?;
+            cloudflare.put_secret(
+                &gate,
+                &account.id,
+                &worker_name,
+                PAIRING_PEPPER_SECRET,
+                &pepper,
+            )?;
+            cloudflare.put_secret(
+                &gate,
+                &account.id,
+                &worker_name,
+                TEMP_OPERATOR_EXPIRY_SECRET,
+                &operator_expiry,
+            )?;
+            cloudflare.put_secret(
+                &gate,
+                &account.id,
+                &worker_name,
+                TEMP_OPERATOR_SECRET,
+                &operator,
+            )?;
+            let names = cloudflare.list_secret_names(&account.id, &worker_name)?;
+            if !names.iter().any(|name| name == PAIRING_PEPPER_SECRET)
+                || !names.iter().any(|name| name == TEMP_OPERATOR_EXPIRY_SECRET)
+                || !names.iter().any(|name| name == TEMP_OPERATOR_SECRET)
+            {
+                return Err(
+                    "Worker secret provisioning could not be verified; bootstrap remains resumable"
+                        .to_owned(),
+                );
+            }
+            journal.advance(Phase::SecretsProvisioned);
+            write_journal(&journal_path, &journal)?;
 
-        let current_devices = edge_devices_with_operator(&edge_http, &edge_origin, &operator)?;
-        if !current_devices.is_empty() {
-            return Err("first-fleet enrollment refused because the Worker device registry is no longer empty; switch to the existing-Worker pairing flow".to_owned());
+            let current_devices = edge_devices_with_operator(&edge_http, &edge_origin, &operator)?;
+            if !current_devices.is_empty() {
+                return Err("first-fleet enrollment refused because the Worker device registry is no longer empty; switch to the existing-Worker pairing flow".to_owned());
+            }
+            let name = crate::device_name::system_device_display_name();
+            let enrolled = create_and_consume_first_pairing(
+                &edge_http,
+                &edge_origin,
+                &operator,
+                name.as_deref(),
+            )?;
+            verify_device_fleet_admin(&edge_http, &edge_origin, &enrolled)?;
+            // Record the intended device before binding it locally. If this write or
+            // the process fails, an incomplete binding is never treated as an empty fleet.
+            journal.canonical_device_id = Some(enrolled.device_id.clone());
+            write_journal(&journal_path, &journal)?;
+            let code =
+                crate::worker::adopt_bootstrap_enrollment(paths, &edge_origin, enrolled.clone())?;
+            if code != ExitCode::SUCCESS {
+                return Err(
+                    "local canonical-device activation did not complete successfully".to_owned(),
+                );
+            }
+            // The identity was journaled before local credential/config persistence.
+            journal.advance(Phase::DeviceEnrolled);
+            write_journal(&journal_path, &journal)?;
         }
-        let name = crate::device_name::system_device_display_name();
-        let enrolled =
-            create_and_consume_first_pairing(&edge_http, &edge_origin, &operator, name.as_deref())?;
-        verify_device_fleet_admin(&edge_http, &edge_origin, &enrolled)?;
-        // Record the intended device before binding it locally. If this write or
-        // the process fails, an incomplete binding is never treated as an empty fleet.
-        journal.canonical_device_id = Some(enrolled.device_id.clone());
-        write_journal(&journal_path, &journal)?;
-        let code =
-            crate::worker::adopt_bootstrap_enrollment(paths, &edge_origin, enrolled.clone())?;
-        if code != ExitCode::SUCCESS {
-            return Err(
-                "local canonical-device activation did not complete successfully".to_owned(),
-            );
-        }
-        // The identity was journaled before local credential/config persistence.
-        journal.advance(Phase::DeviceEnrolled);
-        write_journal(&journal_path, &journal)?;
     }
     println!(
         "{}",
@@ -5138,15 +5172,61 @@ mod tests {
             edge_public_origin: Some(origin.into()),
             ..crate::config::Config::default()
         };
-        assert!(validate_local_bootstrap_binding(Some(&journal), &config).is_ok());
+        assert!(validate_local_bootstrap_binding(Some(&journal), &config, Locale::En).is_ok());
         config.edge_public_origin = Some("https://foreign.example".into());
-        assert!(validate_local_bootstrap_binding(Some(&journal), &config).is_err());
+        assert!(validate_local_bootstrap_binding(Some(&journal), &config, Locale::En).is_err());
         config.edge_public_origin = Some(origin.into());
         config.edge_device_id = None;
-        assert!(validate_local_bootstrap_binding(Some(&journal), &config).is_err());
+        assert!(validate_local_bootstrap_binding(Some(&journal), &config, Locale::En).is_err());
         config.edge_device_id = Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAW".into());
-        assert!(validate_local_bootstrap_binding(Some(&journal), &config).is_err());
-        assert!(validate_local_bootstrap_binding(None, &config).is_err());
+        assert!(validate_local_bootstrap_binding(Some(&journal), &config, Locale::En).is_err());
+        assert!(validate_local_bootstrap_binding(None, &config, Locale::En).is_err());
+    }
+
+    fn journal_at(phase: Phase, device: Option<&str>) -> BootstrapJournal {
+        let mut journal = BootstrapJournal::new(
+            "a".repeat(40),
+            "1.0.0".into(),
+            "account".into(),
+            "herdr-edge".into(),
+        );
+        journal.phase = phase;
+        journal.canonical_device_id = device.map(str::to_owned);
+        journal
+    }
+
+    #[test]
+    fn secrets_provisioned_without_device_is_a_retryable_fresh_pairing() {
+        // Interrupted first-pairing creation: enrollment never happened, so a
+        // rerun must continue into pairing creation instead of being refused.
+        let journal = journal_at(Phase::SecretsProvisioned, None);
+        assert_eq!(enrollment_step(&journal), EnrollmentStep::FreshPairing);
+        let earlier = journal_at(Phase::WorkerDeployed, None);
+        assert_eq!(enrollment_step(&earlier), EnrollmentStep::FreshPairing);
+    }
+
+    #[test]
+    fn enrollment_step_resumes_bound_devices_and_verifies_enrolled_ones() {
+        let device = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let bound = journal_at(Phase::SecretsProvisioned, Some(device));
+        assert_eq!(enrollment_step(&bound), EnrollmentStep::ResumeEnrollment);
+        let enrolled = journal_at(Phase::DeviceEnrolled, Some(device));
+        assert_eq!(enrollment_step(&enrolled), EnrollmentStep::VerifyEnrolled);
+    }
+
+    #[test]
+    fn enrolled_phase_journal_missing_device_stays_fail_closed() {
+        // Genuine corruption: enrollment was recorded but the canonical device
+        // id is gone. Recovery must refuse rather than pair a second device.
+        let journal = journal_at(Phase::DeviceEnrolled, None);
+        let config = crate::config::Config::default();
+        let error =
+            validate_local_bootstrap_binding(Some(&journal), &config, Locale::En).unwrap_err();
+        assert!(error.contains("canonical device"), "{error}");
+        assert!(error.contains("worker pair"), "{error}");
+        let localized =
+            validate_local_bootstrap_binding(Some(&journal), &config, Locale::ZhCn).unwrap_err();
+        assert!(localized.contains("已登记电脑"), "{localized}");
     }
 
     #[test]
