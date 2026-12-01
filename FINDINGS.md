@@ -20,12 +20,6 @@ Template:
 - Done right: v1.1.0-rc.1 (#604) used `1.1.0-rc.1`; the workflow adds `--prerelease` for `*-*` tags and the stable channel rejects it.
 - Seen 1× (2026-10-13).
 
-**Release notes must not claim an upgrade path that was not exercised end to end.**
-- #604 (v1.1.0-rc.1 notes) said 1.0.x could update directly to rc.1; released 1.0.x updaters refuse it with `release manifest contract identity mismatch` (epoch 4 vs 5), found during PROD UAT. Same lesson on 2026-10-30: #761 / `docs/releases/v1.1.0-rc.6.md` still names the 1.0.x path as `v1.0.x → v1.0.4 bridge → v1.1.0-rc.6`, but shipped v1.0.4 refuses every schema-16 manifest (#763 body known limitation); the working bridge is v1.0.5 (#783 / #779).
-- Fix: #607 (b4ce6550) docs, plus the corrected rc.1 Release page; bridge path via #606 / #605. The 2026-10-30 rc.6 notes gap remains in `docs/releases/v1.1.0-rc.6.md` (updater bridge is #783 / d9d1821c on `release/v1.0.x`). Living draft `docs/releases/v1.1.0.md` was corrected by #778 (548af203) to name the v1.0.5 bridge. #789 `docs/releases/v1.1.0-rc.7.md` names v1.0.4 → v1.0.5 → v1.1.0 and keeps this RC on preview.
-- Done right: v1.0.4 notes describe 1.0.0–1.0.3 → 1.0.4, and that path passed real UAT on a 1.0.1 PROD machine (2026-10-13). v1.0.5 notes describe themselves as the schema-migration bridge and state that v1.0.4 cannot install schema-16. After #778, `docs/releases/v1.1.0.md` names v1.0.5 and says the two-step path waits for the formal release.
-- Seen 2× (2026-10-12, 2026-10-30).
-
 **A newer runtime must never write a persisted value that an older runtime reads as a wider permission after rollback.**
 - e44688a0 (on main) made registration insert `webchat_control_allowed = 1` and re-registration overwrite a stored `0`; epoch 4 reads `!= 0` as allowed, so rollback widened permissions. Found by the cross-audit of #605.
 - Fix: 3e68870d (#605, merged d509481f).
@@ -139,3 +133,33 @@ Template:
 - Fix: b8d660a0 (#946, merged 2026-11-16). It checks the PID and dev/ino target components before admission `hello`, narrows the CHANGELOG claim for the `core.id` component, and makes the same test record `received_bytes` via `fill_buf` plus every RPC. The 2026-11-16 draft (head c50701b7) named this as in progress before it landed; the lesson stands on the merged tree.
 - Done right: #946 / b8d660a0 (main `mcp_http.rs` `received_bytes` / `fill_buf` fixture) logs any received byte and all methods, including admission `hello`, so a zero-byte rejection is observable rather than inferred from one missing method.
 - Seen 1× (2026-11-16).
+
+**A frozen runtime execution epoch must be registered in the Edge compatible window in the same landing that freezes it.**
+- 366c6b9b (#951, merged 2026-11-17 02:02 +08) froze runtime-exec epoch 6 (`sha256:9221eb8c…ba6e`) and made `herdr_call.params` accept an object or a JSON string, but `edge/cloudflare/src/contracts/runtime.ts` still held epoch 5 in the current slot and had no epoch-6 entry, so a workstation advertising epoch 6 was outside `COMPATIBLE_RUNTIME_CONTRACTS` and the Edge `hello` gate refused it. #1030 (ff80674f, 2026-11-18 15:40) re-slotted the table to epoch 6 current / epoch 5 previous / epoch 4 older. v1.2.0 (#1031, tag `v1.2.0` at 17:33) shipped only because #1030 landed 1h53m before the tag.
+- Fix: ff80674f (#1030).
+- Done right: ff80674f moved the whole fixture set in the same squash (`tests/contract-fixture.test.mjs`, `tests/public-contract-identity.integration.mjs`, `tests/platform-support-matrix.test.mjs`, `edge/cloudflare/tests/fleet-control-mcp.test.mjs`), so the window floor and the pinned hashes changed together instead of drifting apart.
+- Seen 1× (2026-11-18).
+
+**A persistence regression test must wait for the durable evidence, not read the filesystem right after the status flip.**
+- #1021 (75ba6b9f, 2026-11-18 18:14) moved session-end `.spool` persistence ahead of the SQLite settle and outside the state lock; its `completed_session_evidence_survives_restart_without_reexecution` still asserted the spool inode's mode immediately after `wait_until_closed` returned `running=false`, so `fs::metadata` could unwrap `NotFound` under load. Same-day #1051 (5186037c, 20:07) moved that assertion after `wait_for_durable_evidence`.
+- Fix: 5186037c (#1051).
+- Done right: 5186037c reuses the existing `wait_for_durable_evidence` poll (spool file plus closed row) instead of adding a sleep or its own retry loop, and is test-only.
+- Seen 1× (2026-11-18).
+
+**A cache added to a hot path must land with invalidation on every mutation path, bounded waiter recovery and expiry, not a next-day hardening pass.**
+- #1020 (7cda9464, 2026-11-18 20:35) cached `herdr_inspect` managed-root `git status`. 4h39m later #1060 (0af1e518, 2026-11-19 01:14) had to add invalidation for `text.write` and `exec_start` (roots above and below the mutated path), `wait_timeout` plus RAII probe cleanup so a probe that dies mid-flight does not wedge every waiter, eviction of expired rows before insert, and an injectable clock so the TTL test stops sleeping. Invalidation after `fs_mutation` edits is still unmerged in drafts #1091 and #1095.
+- Fix: 0af1e518 (#1060), partial; #1091 and #1095 are open.
+- Done right: 0af1e518 pins the `Path::starts_with` component boundary with a test (`repo` vs `repo-backup`) instead of loosening the comparison for a reported P1 that turned out to be a false positive.
+- Seen 1× (2026-11-19).
+
+**A release-manifest field that gates cross-version admission must be derived from the frozen previous contract and admitted by a previous-host test, not carried as a literal from the last migration.**
+- `scripts/build-rust-release-manifest.mjs` still hardcoded `15`, so v1.2.0's `runtime-manifest.json` wrote `contract_migration.state_schema_from = 15` and `state_schema_migration 15->16` while epoch 5 and epoch 6 both use `SCHEMA_VERSION` 16; a v1.1.1 host (epoch 5, schema 16) was rejected at the `release_plan` admission check, which is why v1.2.1 (#1098, 2026-11-20) exists two days after v1.2.0. #1084 (36b45541, 2026-11-19 21:22) records `state_schema` per frozen contract (v4 = 15, v5 / v6 = 16), derives the field, and adds admission tests.
+- Fix: 36b45541 (#1084).
+- Done right: 36b45541's gate runs the real generator and feeds the result through `admit_release_contract` / `parse_release_plan`, and isolates the child process from the CI workflow name (`--workflow-name`, `env_remove GITHUB_*`), so the test cannot pass for the wrong reason.
+- Seen 1× (2026-11-19).
+
+**A first-device bootstrap path must be exercised end to end before a release claims self-service enrollment.**
+- Issue #1101 (opened 2026-11-24) reports a first Worker bootstrap on 1.2.1 that ends `pairing_admin_required` although no device is enrolled; per #1102's own reading of `index.ts` and `device-registry-do.ts`, Edge authenticates fleet-admin on `POST /devices/pairings` before it parses the body, so the very first pairing gets 401/403 before any mutation. #1102 (3aadb770, 2026-12-01 17:56) only adds a bounded client retry of pre-mutation 401/403 and states 实机验证：未做. v1.3.0 (#1112, 15:40) was tagged 2h15m before #1102 merged, so 1.3.0 shipped without it.
+- Fix: pending. #1102 is a client-side retry only; the Edge ordering is unchanged and #1101 stays open.
+- Done right: #1102 argues the retry is safe because 401/403 precede every mutation, reads the two Edge modules instead of guessing, and keeps `first_fleet_not_empty`, `bad_request`, and `internal_error` non-retryable.
+- Seen 1× (2026-12-01).
