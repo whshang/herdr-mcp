@@ -322,6 +322,7 @@ struct CoreTaskInit {
     require_working_before_done: bool,
     remote_machine: Option<String>,
     remote_tui_baseline_seq: Option<u64>,
+    remote_tui_baseline_seq_field: Option<String>,
     remote_tui_status: Option<crate::herdr_native::RemoteTuiAgentSnapshot>,
 }
 
@@ -481,6 +482,14 @@ struct PromptTaskRecord {
     /// remote `agent get` before dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote_tui_baseline_seq: Option<u64>,
+    /// #1113 F2: which structured field supplied `remote_tui_baseline_seq`
+    /// (`"completion_seq"` or `"state_change_seq"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_tui_baseline_seq_field: Option<String>,
+    /// #1113 F2: which structured field supplied the latest/terminal remote TUI
+    /// completion check (`"completion_seq"` or `"state_change_seq"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_tui_seq_field: Option<String>,
     /// #1113 F2: latest structured remote TUI `agent get` snapshot (never screen text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote_tui_status: Option<crate::herdr_native::RemoteTuiAgentSnapshot>,
@@ -631,6 +640,12 @@ impl PromptTaskRecord {
             }
             if let Some(baseline_seq) = self.remote_tui_baseline_seq {
                 object.insert("remote_tui_baseline_seq".to_owned(), json!(baseline_seq));
+            }
+            if let Some(field) = &self.remote_tui_baseline_seq_field {
+                object.insert("remote_tui_baseline_seq_field".to_owned(), json!(field));
+            }
+            if let Some(field) = &self.remote_tui_seq_field {
+                object.insert("remote_tui_seq_field".to_owned(), json!(field));
             }
             if let Some(remote_status) = &self.remote_tui_status {
                 object.insert("remote_tui_status".to_owned(), json!(remote_status));
@@ -1355,6 +1370,8 @@ impl PromptRegistry {
             core_require_working_before_done: core_init.require_working_before_done,
             remote_machine: core_init.remote_machine,
             remote_tui_baseline_seq: core_init.remote_tui_baseline_seq,
+            remote_tui_baseline_seq_field: core_init.remote_tui_baseline_seq_field,
+            remote_tui_seq_field: None,
             remote_tui_status: core_init.remote_tui_status,
             audit,
         };
@@ -3474,13 +3491,31 @@ impl PromptRegistry {
                 changed
             }
             Some("idle" | "done") => {
-                if let Some(baseline_seq) = task.remote_tui_baseline_seq
-                    && snapshot.seq().is_some_and(|seq| seq > baseline_seq)
-                {
+                let completed = if let Some(completion_seq) = snapshot.completion_seq {
+                    // Authoritative `completion_seq`: exceeding baseline completes directly
+                    // even if the sweeper missed a brief `working` window.
+                    let exceeded = task
+                        .remote_tui_baseline_seq
+                        .is_none_or(|baseline| completion_seq > baseline);
+                    exceeded.then_some((completion_seq, "completion_seq"))
+                } else if let Some(state_seq) = snapshot.state_change_seq {
+                    // Fallback `state_change_seq` (when `completion_seq` is absent): MUST have
+                    // observed `working` first so idle state jitter after prompt delivery cannot
+                    // misjudge completion.
+                    let exceeded = task
+                        .remote_tui_baseline_seq
+                        .is_none_or(|baseline| state_seq > baseline);
+                    (task.core_working_observed && exceeded)
+                        .then_some((state_seq, "state_change_seq"))
+                } else {
+                    None
+                };
+                if let Some((seq, field)) = completed {
                     task.lifecycle = PromptTaskLifecycle::Completed;
                     task.terminal_status = Some("remote_tui_done".to_owned());
                     task.status_source = Some("remote_tui_status".to_owned());
-                    task.terminal_cursor = snapshot.seq();
+                    task.remote_tui_seq_field = Some(field.to_owned());
+                    task.terminal_cursor = Some(seq);
                     task.terminal_at_ms = Some(now);
                     task.awaiting_children = None;
                     task.notification_state = "pending".to_owned();
@@ -3488,6 +3523,12 @@ impl PromptRegistry {
                     update_steering(task);
                     true
                 } else {
+                    let observed_field =
+                        snapshot.seq_with_field().map(|(_, field)| field.to_owned());
+                    if task.remote_tui_seq_field != observed_field {
+                        task.remote_tui_seq_field = observed_field;
+                        changed = true;
+                    }
                     if changed {
                         task.updated_at_ms = now;
                     }
@@ -3975,6 +4016,8 @@ const KNOWN_TASK_KEYS: &[&str] = &[
     "core_require_working_before_done",
     "remote_machine",
     "remote_tui_baseline_seq",
+    "remote_tui_baseline_seq_field",
+    "remote_tui_seq_field",
     "remote_tui_status",
     "audit",
 ];
@@ -6829,7 +6872,10 @@ pub fn run_with_parent_session(
             }
             (submitted, failed)
         };
-        let baseline_seq = pre_snapshot.seq();
+        let (baseline_seq, baseline_seq_field) = pre_snapshot
+            .seq_with_field()
+            .map(|(seq, field)| (Some(seq), Some(field.to_owned())))
+            .unwrap_or((None, None));
         let after_snapshot = result
             .pointer("/remote_send/after")
             .and_then(|v| {
@@ -6866,6 +6912,7 @@ pub fn run_with_parent_session(
                 require_working_before_done: false,
                 remote_machine: Some(resolved_machine.label.clone()),
                 remote_tui_baseline_seq: baseline_seq,
+                remote_tui_baseline_seq_field: baseline_seq_field,
                 remote_tui_status: Some(after_snapshot),
             },
         ) {
@@ -13934,6 +13981,8 @@ mod tests {
             core_require_working_before_done: false,
             remote_machine: None,
             remote_tui_baseline_seq: None,
+            remote_tui_baseline_seq_field: None,
+            remote_tui_seq_field: None,
             remote_tui_status: None,
             audit: None,
         }
@@ -15641,6 +15690,8 @@ mod tests {
             core_require_working_before_done: false,
             remote_machine: None,
             remote_tui_baseline_seq: None,
+            remote_tui_baseline_seq_field: None,
+            remote_tui_seq_field: None,
             remote_tui_status: None,
             audit: None,
         }
@@ -21401,7 +21452,7 @@ mod tests {
         let log_file = root.join("herdr-calls.log");
         let fake_herdr = root.join("fake-herdr");
 
-        // Fake `herdr` CLI supporting `machine list --json` and `--machine <m> agent list|get|prompt` / `pane read`.
+        // Fake `herdr` CLI supporting `machine list --json` and `--machine=<m> agent list|get|prompt` / `pane read`.
         let script = format!(
             r#"#!/bin/sh
 set -eu
@@ -21411,35 +21462,38 @@ if [ "$1" = "machine" ] && [ "$2" = "list" ]; then
 [
   {{"id":"m-air-1","label":"macbookair","target":"macbookair","session":"default","enabled":true}},
   {{"id":"m-off-2","label":"offlinebox","target":"offlinebox","session":"default","enabled":true}},
-  {{"id":"m-dis-3","label":"disabledbox","target":"disabledbox","session":"default","enabled":false}}
+  {{"id":"m-dis-3","label":"disabledbox","target":"disabledbox","session":"default","enabled":false}},
+  {{"id":"m-dash-4","label":"-dashbox","target":"dashbox","session":"default","enabled":true}}
 ]
 JSON
   exit 0
 fi
-if [ "$1" = "--machine" ]; then
-  MACHINE="$2"
-  shift 2
-  if [ "$MACHINE" = "offlinebox" ]; then
-    echo "Error: machine 'offlinebox' (session default): remote SSH connection failed: ssh: connect to host 10.0.0.2 port 22: Operation timed out" >&2
-    exit 1
-  fi
-  if [ "$1" = "agent" ] && [ "$2" = "list" ]; then
-    echo '{{"id":"cli:agent:list","result":{{"agents":[{{"pane_id":"w1:p1","agent":"pi","agent_status":"idle","completion_seq":10,"state_change_seq":10,"workspace_id":"w1"}}],"type":"agent_list"}}}}'
-    exit 0
-  fi
-  if [ "$1" = "pane" ] && [ "$2" = "read" ]; then
-    echo "REMOTE_PANE_OUTPUT_LINE_1"
-    exit 0
-  fi
-  if [ "$1" = "agent" ] && [ "$2" = "get" ]; then
-    cat "{state}"
-    exit 0
-  fi
-  if [ "$1" = "agent" ] && [ "$2" = "prompt" ]; then
-    echo '{{"id":"cli:agent:prompt","result":{{"submitted":true,"agent":{{"pane_id":"w1:p1","agent":"pi","agent_status":"working","completion_seq":10,"state_change_seq":10,"workspace_id":"w1"}}}}}}'
-    exit 0
-  fi
-fi
+case "$1" in
+  --machine=*)
+    MACHINE="${{1#--machine=}}"
+    shift 1
+    if [ "$MACHINE" = "offlinebox" ]; then
+      echo "Error: machine 'offlinebox' (session default): remote SSH connection failed: ssh: connect to host 10.0.0.2 port 22: Operation timed out" >&2
+      exit 1
+    fi
+    if [ "$1" = "agent" ] && [ "$2" = "list" ]; then
+      echo '{{"id":"cli:agent:list","result":{{"agents":[{{"pane_id":"w1:p1","agent":"pi","agent_status":"idle","completion_seq":10,"state_change_seq":10,"workspace_id":"w1"}}],"type":"agent_list"}}}}'
+      exit 0
+    fi
+    if [ "$1" = "pane" ] && [ "$2" = "read" ]; then
+      echo "REMOTE_PANE_OUTPUT_LINE_1"
+      exit 0
+    fi
+    if [ "$1" = "agent" ] && [ "$2" = "get" ]; then
+      cat "{state}"
+      exit 0
+    fi
+    if [ "$1" = "agent" ] && [ "$2" = "prompt" ]; then
+      echo '{{"id":"cli:agent:prompt","result":{{"submitted":true}}}}'
+      exit 0
+    fi
+    ;;
+esac
 echo "unexpected args: $@" >&2
 exit 2
 "#,
@@ -21608,8 +21662,99 @@ exit 2
         assert_eq!(st_done["task"]["terminal_status"], json!("remote_tui_done"));
         assert_eq!(st_done["task"]["status_source"], json!("remote_tui_status"));
         assert_eq!(
+            st_done["task"]["remote_tui_baseline_seq_field"],
+            json!("completion_seq")
+        );
+        assert_eq!(
+            st_done["task"]["remote_tui_seq_field"],
+            json!("completion_seq")
+        );
+        assert_eq!(
             st_done["task"]["remote_tui_status"]["completion_seq"],
             json!(11)
+        );
+
+        // 5. Missing `completion_seq` + `state_change_seq` jitter while `idle` must NOT misjudge
+        //    completion until `working` is observed first.
+        fs::write(
+            &state_file,
+            r#"{"id":"cli:agent:get","result":{"agent":{"pane_id":"w2:p2","agent":"pi","agent_status":"idle","state_change_seq":100,"workspace_id":"w2"}}}"#,
+        )
+        .unwrap();
+        let disp_jitter = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "tui:w2:p2",
+                "machine": "macbookair",
+                "text": "check jitter guard",
+                "idempotency_key": "remote-jitter-1",
+            }),
+        );
+        assert_eq!(disp_jitter["ok"], json!(true));
+        let tid_jitter = disp_jitter["task_id"].as_str().unwrap().to_owned();
+        assert_eq!(disp_jitter["task"]["remote_tui_baseline_seq"], json!(100));
+        assert_eq!(
+            disp_jitter["task"]["remote_tui_baseline_seq_field"],
+            json!("state_change_seq")
+        );
+        // state_change_seq increments while still idle and without completion_seq -> stays running!
+        fs::write(
+            &state_file,
+            r#"{"id":"cli:agent:get","result":{"agent":{"pane_id":"w2:p2","agent":"pi","agent_status":"idle","state_change_seq":101,"workspace_id":"w2"}}}"#,
+        )
+        .unwrap();
+        registry.sweep_core_tasks();
+        let st_jitter = registry.task_status(&tid_jitter);
+        assert_eq!(st_jitter["task"]["lifecycle"], json!("running"));
+        assert_eq!(st_jitter["task"]["terminal"], json!(false));
+        assert_eq!(
+            st_jitter["task"]["remote_tui_seq_field"],
+            json!("state_change_seq")
+        );
+        // Observe `working` first, then `idle` with state_change_seq > baseline -> completes.
+        fs::write(
+            &state_file,
+            r#"{"id":"cli:agent:get","result":{"agent":{"pane_id":"w2:p2","agent":"pi","agent_status":"working","state_change_seq":102,"workspace_id":"w2"}}}"#,
+        )
+        .unwrap();
+        registry.sweep_core_tasks();
+        assert_eq!(
+            registry.task_status(&tid_jitter)["task"]["lifecycle"],
+            json!("running")
+        );
+        fs::write(
+            &state_file,
+            r#"{"id":"cli:agent:get","result":{"agent":{"pane_id":"w2:p2","agent":"pi","agent_status":"idle","state_change_seq":103,"workspace_id":"w2"}}}"#,
+        )
+        .unwrap();
+        registry.sweep_core_tasks();
+        let st_jitter_done = registry.task_status(&tid_jitter);
+        assert_eq!(st_jitter_done["task"]["lifecycle"], json!("completed"));
+        assert_eq!(
+            st_jitter_done["task"]["terminal_status"],
+            json!("remote_tui_done")
+        );
+        assert_eq!(
+            st_jitter_done["task"]["remote_tui_seq_field"],
+            json!("state_change_seq")
+        );
+        assert_eq!(st_jitter_done["task"]["terminal_seq"], json!(103));
+
+        // 6. Leading-dash saved machine label: direct leading '-' fails closed; resolving by id
+        //    forwards `--machine=-dashbox` as a single option argument.
+        let direct_dash = crate::herdr_native::remote_agent_list("-dashbox");
+        assert_eq!(direct_dash["ok"], json!(false));
+        assert_eq!(direct_dash["code"], json!("invalid_params"));
+        assert_eq!(direct_dash["fallback_allowed"], json!(false));
+
+        let by_id_dash = crate::herdr_native::remote_agent_list("m-dash-4");
+        assert_eq!(by_id_dash["ok"], json!(true));
+        assert_eq!(by_id_dash["machine"]["label"], json!("-dashbox"));
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(
+            logged.contains("--machine=-dashbox agent list"),
+            "expected single-arg --machine=-dashbox forwarding in log, got:\n{logged}"
         );
 
         // Alphanumeric Herdr TUI 0.9.x pane IDs (e.g. w14W:p1, w0Z:pF) are accepted.

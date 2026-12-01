@@ -50,8 +50,12 @@ pub(crate) struct RemoteTuiAgentSnapshot {
 }
 
 impl RemoteTuiAgentSnapshot {
-    pub(crate) fn seq(&self) -> Option<u64> {
-        self.completion_seq.or(self.state_change_seq)
+    pub(crate) fn seq_with_field(&self) -> Option<(u64, &'static str)> {
+        if let Some(seq) = self.completion_seq {
+            Some((seq, "completion_seq"))
+        } else {
+            self.state_change_seq.map(|seq| (seq, "state_change_seq"))
+        }
     }
 
     pub(crate) fn is_idle_or_done(&self) -> bool {
@@ -218,7 +222,8 @@ fn run_remote_herdr_cli(
     mutating: bool,
 ) -> Result<(String, bool), Value> {
     let mut cmd = Command::new(binary);
-    cmd.arg("--machine").arg(&machine.label).args(sub_args);
+    cmd.arg(format!("--machine={}", machine.label))
+        .args(sub_args);
     let output = child_process::run_bounded_output(&mut cmd, REMOTE_CMD_TIMEOUT, REMOTE_MAX_OUTPUT)
         .map_err(|err| {
             remote_tui_error(
