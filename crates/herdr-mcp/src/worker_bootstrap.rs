@@ -1263,14 +1263,23 @@ fn validate_local_bootstrap_binding(
     match journal.and_then(|value| value.canonical_device_id.as_deref()) {
         Some(device) => {
             let journal = journal.unwrap();
+            // A journaled device with an absent or partial local binding is the
+            // recoverable hole left by a failed first-Worker enrollment: the resume
+            // path re-adopts and heals it. A *conflicting* binding means another
+            // device/origin owns this machine and must keep failing closed.
+            let config_device_conflicts = config
+                .edge_device_id
+                .as_deref()
+                .is_some_and(|local| local != device);
+            let config_origin_conflicts =
+                config.edge_public_origin.as_deref().is_some_and(|local| {
+                    !same_bootstrap_origin(Some(local), journal.workers_dev_origin.as_deref())
+                });
             if journal.phase < Phase::SecretsProvisioned
                 || journal.phase >= Phase::OperationalReady
                 || journal.workers_dev_origin.as_deref().is_none()
-                || config.edge_device_id.as_deref() != Some(device)
-                || !same_bootstrap_origin(
-                    config.edge_public_origin.as_deref(),
-                    journal.workers_dev_origin.as_deref(),
-                )
+                || config_device_conflicts
+                || config_origin_conflicts
             {
                 return Err("bootstrap journal and local device binding are incomplete or do not match; refusing recovery".to_owned());
             }
@@ -1295,11 +1304,11 @@ fn resume_persisted_bootstrap<L, V, A>(load: L, verify: V, activate: A) -> Resul
 where
     L: FnOnce() -> Result<crate::worker::EnrolledCredential, String>,
     V: FnOnce(&crate::worker::EnrolledCredential) -> Result<(), String>,
-    A: FnOnce(&str) -> Result<(), String>,
+    A: FnOnce(&crate::worker::EnrolledCredential) -> Result<(), String>,
 {
     let enrolled = load()?;
     verify(&enrolled)?;
-    activate(&enrolled.device_id)
+    activate(&enrolled)
 }
 
 fn run_inner(
@@ -1600,7 +1609,20 @@ fn run_inner(
             resume_persisted_bootstrap(
                 || crate::worker::stored_bootstrap_credential(paths, &edge_origin, device_id),
                 |enrolled| verify_device_fleet_admin(&edge_http, &edge_origin, enrolled),
-                |device| crate::worker::resume_bootstrap_activation(paths, device),
+                |enrolled| {
+                    let code = crate::worker::adopt_bootstrap_enrollment(
+                        paths,
+                        &edge_origin,
+                        enrolled.clone(),
+                    )?;
+                    if code != ExitCode::SUCCESS {
+                        return Err(
+                            "local canonical-device activation did not complete successfully"
+                                .to_owned(),
+                        );
+                    }
+                    Ok(())
+                },
             )?;
             journal.advance(Phase::DeviceEnrolled);
             write_journal(&journal_path, &journal)?;
@@ -1613,6 +1635,24 @@ fn run_inner(
             let enrolled =
                 crate::worker::stored_bootstrap_credential(paths, &edge_origin, device_id)?;
             verify_device_fleet_admin(&edge_http, &edge_origin, &enrolled)?;
+            let binding_incomplete = local_config.edge_device_id.as_deref() != Some(device_id)
+                || !same_bootstrap_origin(
+                    local_config.edge_public_origin.as_deref(),
+                    journal.workers_dev_origin.as_deref(),
+                );
+            if binding_incomplete {
+                let code = crate::worker::adopt_bootstrap_enrollment(
+                    paths,
+                    &edge_origin,
+                    enrolled.clone(),
+                )?;
+                if code != ExitCode::SUCCESS {
+                    return Err(
+                        "local canonical-device activation did not complete successfully"
+                            .to_owned(),
+                    );
+                }
+            }
         }
         EnrollmentStep::FreshPairing => {
             let pepper = random_secret(32)?;
@@ -3418,6 +3458,7 @@ fn create_and_consume_first_pairing(
         workstation_id: required_string(&payload, "workstation_id")?,
         device_secret: required_string(&payload, "device_secret")?,
         recovered_existing: false,
+        credential_persisted: false,
     })
 }
 
@@ -5176,10 +5217,20 @@ mod tests {
         config.edge_public_origin = Some("https://foreign.example".into());
         assert!(validate_local_bootstrap_binding(Some(&journal), &config, Locale::En).is_err());
         config.edge_public_origin = Some(origin.into());
+        // An absent binding is the recoverable hole: resume is allowed to re-adopt.
         config.edge_device_id = None;
-        assert!(validate_local_bootstrap_binding(Some(&journal), &config, Locale::En).is_err());
+        assert!(validate_local_bootstrap_binding(Some(&journal), &config, Locale::En).is_ok());
+        config.edge_public_origin = None;
+        assert!(validate_local_bootstrap_binding(Some(&journal), &config, Locale::En).is_ok());
+        // A conflicting binding belongs to another device or origin: fail closed.
+        config.edge_public_origin = Some(origin.into());
         config.edge_device_id = Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAW".into());
         assert!(validate_local_bootstrap_binding(Some(&journal), &config, Locale::En).is_err());
+        config.edge_device_id = None;
+        config.edge_public_origin = Some("https://foreign.example".into());
+        assert!(validate_local_bootstrap_binding(Some(&journal), &config, Locale::En).is_err());
+        config.edge_public_origin = Some(origin.into());
+        config.edge_device_id = Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAW".into());
         assert!(validate_local_bootstrap_binding(None, &config, Locale::En).is_err());
     }
 
@@ -5238,6 +5289,7 @@ mod tests {
             workstation_id: device.into(),
             device_secret: "test-secret".into(),
             recovered_existing: false,
+            credential_persisted: false,
         };
         let activations = Cell::new(0);
         let load = || Ok(credential());
@@ -5253,8 +5305,8 @@ mod tests {
         resume_persisted_bootstrap(
             || Ok(credential()),
             verify,
-            |id| {
-                assert_eq!(id, device);
+            |enrolled| {
+                assert_eq!(enrolled.device_id, device);
                 activations.set(activations.get() + 1);
                 Ok(())
             },

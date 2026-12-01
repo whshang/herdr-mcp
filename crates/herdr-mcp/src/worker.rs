@@ -59,6 +59,9 @@ pub(crate) struct EnrolledCredential {
     pub(crate) workstation_id: String,
     pub(crate) device_secret: String,
     pub(crate) recovered_existing: bool,
+    /// The device secret was loaded from the local credential store rather than
+    /// minted by this pairing, so a later run can re-adopt it without the Worker.
+    pub(crate) credential_persisted: bool,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
@@ -1449,17 +1452,23 @@ pub(crate) fn stored_bootstrap_credential(
     expected_device: &str,
 ) -> Result<EnrolledCredential, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
-    if config
+    // An absent or partial local binding is the resumable hole left by a failed
+    // first-Worker enrollment; only a *conflicting* device or origin must refuse.
+    let device_conflict = config
+        .edge_device_id
+        .as_deref()
+        .is_some_and(|local| local != expected_device);
+    let device_id = crate::config::normalize_device_id(expected_device)?;
+    let config_origin = config
         .edge_public_origin
         .as_deref()
         .map(normalize_edge_origin)
-        .transpose()?
-        != Some(normalize_edge_origin(expected_origin)?)
-        || config.edge_device_id.as_deref() != Some(expected_device)
-    {
-        return Err("bootstrap journal does not match the local device and origin".to_owned());
+        .transpose()?;
+    let expected = normalize_edge_origin(expected_origin)?;
+    let origin_conflict = config_origin.is_some_and(|local| local != expected);
+    if device_conflict || origin_conflict {
+        return Err("bootstrap journal conflicts with the local device and origin".to_owned());
     }
-    let device_id = crate::config::normalize_device_id(expected_device)?;
     let account = current_account()?;
     let service = format!("herdr-edge-link-{device_id}");
     let device_secret = crate::credential_store::load(&service, &account).map_err(|_| {
@@ -1471,16 +1480,8 @@ pub(crate) fn stored_bootstrap_credential(
         device_id,
         device_secret,
         recovered_existing: false,
+        credential_persisted: true,
     })
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub(crate) fn resume_bootstrap_activation(
-    paths: &RuntimePaths,
-    device_id: &str,
-) -> Result<(), String> {
-    let service = format!("herdr-edge-link-{device_id}");
-    activate_connected_runtime_after_pairing(paths, false, device_id, &service)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -1489,11 +1490,6 @@ pub(crate) fn stored_bootstrap_credential(
     _: &str,
     _: &str,
 ) -> Result<EnrolledCredential, String> {
-    Err("bootstrap recovery is unsupported on this platform".to_owned())
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-pub(crate) fn resume_bootstrap_activation(_: &RuntimePaths, _: &str) -> Result<(), String> {
     Err("bootstrap recovery is unsupported on this platform".to_owned())
 }
 
@@ -3137,10 +3133,27 @@ where
         }
     };
     let keychain_service = format!("herdr-edge-link-{device_id}");
+    // Bootstrap enrollment must never destroy its own recovery state: the
+    // credential and journal are what the resume path completes from. Only the
+    // pair flow compensates failed post-store stages with revoke+delete.
+    let bootstrap_preservation_error = |stage: &str, error: &str, device_id: &str| -> String {
+        format!(
+            "first-Worker device {device_id} enrollment is incomplete at {stage}: {error}; credential was preserved and no remote mutation was attempted; retry worker bootstrap on this device"
+        )
+    };
     if let Err(error) = store_secret(&keychain_service, &account, &enrolled.device_secret) {
         if recovered_existing {
             return Err(format!(
                 "cannot persist the recovered credential for existing device {device_id}; the device was not revoked, but its Worker verifier has rotated, so create another recovery pairing: {error}"
+            ));
+        }
+        // A bootstrap resume adopts a credential already held in the local
+        // store: revoking its device would strand every later rerun (#942), so
+        // keep the binding and let the next run re-adopt it. A freshly minted
+        // secret exists only in memory and still revokes below.
+        if preserve_bootstrap_binding && enrolled.credential_persisted {
+            return Err(format!(
+                "first-Worker device {device_id} enrollment is incomplete at credential store: {error}; the device was not revoked and the bootstrap journal binding was kept; retry worker bootstrap on this device"
             ));
         }
         let revoked = revoke_fn(edge_origin, &device_id, &enrolled.device_secret).unwrap_or(false);
@@ -3166,6 +3179,13 @@ where
                     "local config unavailable after credential recovery for existing device {device_id}; the device was not revoked and the recovered credential was preserved: {error}"
                 ));
             }
+            if preserve_bootstrap_binding {
+                return Err(bootstrap_preservation_error(
+                    "config load failed",
+                    &error,
+                    &device_id,
+                ));
+            }
             let (revoked, deleted) = compensate_after_store(
                 edge_origin,
                 &device_id,
@@ -3187,6 +3207,13 @@ where
                 "config origin update failed after credential recovery for existing device {device_id}; the device was not revoked and the recovered credential was preserved: {error}"
             ));
         }
+        if preserve_bootstrap_binding {
+            return Err(bootstrap_preservation_error(
+                "config set origin failed",
+                &error,
+                &device_id,
+            ));
+        }
         let (revoked, deleted) = compensate_after_store(
             edge_origin,
             &device_id,
@@ -3206,6 +3233,13 @@ where
                 "config device update failed after credential recovery for existing device {device_id}; the device was not revoked and the recovered credential was preserved: {error}"
             ));
         }
+        if preserve_bootstrap_binding {
+            return Err(bootstrap_preservation_error(
+                "config set device failed",
+                &error,
+                &device_id,
+            ));
+        }
         let (revoked, deleted) = compensate_after_store(
             edge_origin,
             &device_id,
@@ -3223,6 +3257,13 @@ where
         if recovered_existing {
             return Err(format!(
                 "config write failed after credential recovery for existing device {device_id}; the device was not revoked and the recovered credential was preserved: {error}"
+            ));
+        }
+        if preserve_bootstrap_binding {
+            return Err(bootstrap_preservation_error(
+                "config update failed",
+                &error,
+                &device_id,
             ));
         }
         let (revoked, deleted) = compensate_after_store(
@@ -3320,6 +3361,7 @@ fn consume_pairing(
             .get("recovered_existing")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        credential_persisted: false,
     })
 }
 
@@ -5304,6 +5346,7 @@ mod tests {
                     workstation_id: DEVICE.into(),
                     device_secret: SECRET.into(),
                     recovered_existing: false,
+                    credential_persisted: false,
                 })
             },
             true,
@@ -5319,6 +5362,138 @@ mod tests {
             binding.edge_public_origin.as_deref(),
             Some("https://edge.example")
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bootstrap_resume_credential_store_failure_keeps_device_and_retries() {
+        use std::cell::{Cell, RefCell};
+        const DEVICE: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        const SECRET: &str =
+            "devsec_dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        let dir = env::temp_dir().join(format!(
+            "herdr-bootstrap-resume-store-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let paths = RuntimePaths {
+            config_dir: dir.clone(),
+            config_file: dir.join("config.json"),
+            dev_state_dir: dir.join("dev"),
+            herdr_socket: None,
+            instance: InstanceId::default_instance(),
+        };
+        // Resume after #942: the journal binds DEVICE, but the local config has
+        // no edge_device_id yet, so the stored credential is adopted with
+        // recovered_existing=false, exactly as stored_bootstrap_credential does.
+        let resumed = || EnrolledCredential {
+            device_id: DEVICE.into(),
+            workstation_id: DEVICE.into(),
+            device_secret: SECRET.into(),
+            recovered_existing: false,
+            credential_persisted: true,
+        };
+        let store_attempts = Cell::new(0);
+        let written = RefCell::new(None::<Config>);
+        let run = |store_fails: bool| {
+            connect_macos_inner(
+                &paths,
+                "https://edge.example",
+                "bootstrap-enrollment",
+                "000000",
+                None,
+                |_, _, _| {
+                    store_attempts.set(store_attempts.get() + 1);
+                    if store_fails {
+                        Err("keychain locked".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_, _| Ok(Config::default()),
+                |_, config| {
+                    *written.borrow_mut() = Some(config.clone());
+                    Ok(())
+                },
+                |_, _, _| panic!("bootstrap resume must not revoke the canonical device"),
+                |_, _| panic!("bootstrap resume must not delete the credential"),
+                |_, _, _, _| Ok(()),
+                |_| panic!("bootstrap resume must not restore a previous Link"),
+                |_, _, _, _| Ok(resumed()),
+                true,
+            )
+        };
+
+        let error = run(true).unwrap_err();
+        assert!(error.contains("not revoked"), "{error}");
+        assert!(error.contains("retry worker bootstrap"), "{error}");
+        assert!(!error.contains(SECRET));
+        assert!(written.borrow().is_none(), "config must stay untouched");
+
+        assert_eq!(run(false).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(store_attempts.get(), 2);
+        let binding = written.borrow();
+        let binding = binding.as_ref().unwrap();
+        assert_eq!(binding.edge_device_id.as_deref(), Some(DEVICE));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fresh_bootstrap_credential_store_failure_revokes_unheld_device() {
+        use std::cell::Cell;
+        const DEVICE: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        const SECRET: &str =
+            "devsec_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let dir = env::temp_dir().join(format!(
+            "herdr-bootstrap-fresh-store-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let paths = RuntimePaths {
+            config_dir: dir.clone(),
+            config_file: dir.join("config.json"),
+            dev_state_dir: dir.join("dev"),
+            herdr_socket: None,
+            instance: InstanceId::default_instance(),
+        };
+        // The secret was minted by this first pairing and exists only in memory:
+        // if it cannot be stored, nobody can ever hold it, so the device must be
+        // revoked instead of left active and blocking require_empty_fleet.
+        let revoked = Cell::new(0);
+        let error = connect_macos_inner(
+            &paths,
+            "https://edge.example",
+            "bootstrap-enrollment",
+            "000000",
+            None,
+            |_, _, _| Err("keychain locked".into()),
+            |_, _| Ok(Config::default()),
+            |_, _| panic!("config must not be written after a failed credential store"),
+            |_, device, _| {
+                assert_eq!(device, DEVICE);
+                revoked.set(revoked.get() + 1);
+                Ok(true)
+            },
+            |_, _| panic!("nothing was stored, so nothing may be deleted"),
+            |_, _, _, _| panic!("activation must not run"),
+            |_| panic!("no previous Link to restore"),
+            |_, _, _, _| {
+                Ok(EnrolledCredential {
+                    device_id: DEVICE.into(),
+                    workstation_id: DEVICE.into(),
+                    device_secret: SECRET.into(),
+                    recovered_existing: false,
+                    credential_persisted: false,
+                })
+            },
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(revoked.get(), 1);
+        assert!(error.contains("revoked=true"), "{error}");
+        assert!(!error.contains(SECRET));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -5422,6 +5597,7 @@ mod tests {
                 workstation_id: NEW_DEVICE_ID.to_owned(),
                 device_secret: DEVICE_SECRET.to_owned(),
                 recovered_existing: false,
+                credential_persisted: false,
             })
         };
 
@@ -5528,6 +5704,7 @@ mod tests {
                 workstation_id: DEVICE_ID.to_owned(),
                 device_secret: DEVICE_SECRET.to_owned(),
                 recovered_existing: true,
+                credential_persisted: false,
             })
         };
 
@@ -5630,6 +5807,7 @@ mod tests {
                 // Deliberately false: the local same-device binding is the
                 // mixed-version safety fence when an older Edge omits the bit.
                 recovered_existing: false,
+                credential_persisted: false,
             })
         };
 
@@ -5723,6 +5901,7 @@ mod tests {
                 workstation_id: NEW_DEVICE_ID.to_owned(),
                 device_secret: DEVICE_SECRET.to_owned(),
                 recovered_existing: false,
+                credential_persisted: false,
             })
         };
 
