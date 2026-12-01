@@ -363,13 +363,14 @@ pub fn print_status(
         crate::runtime_meta::runtime_channel()
     );
     println!(
-        "{}: {} · 127.0.0.1:{}",
+        "{}: {} · 127.0.0.1:{} · mcp=http://127.0.0.1:{}/mcp · local_auth=loopback_open",
         language.text("Runtime", "运行时", "ランタイム"),
         if matches!(report.runtime, RuntimeHealth::Healthy(_)) {
             "OK"
         } else {
             "FAIL"
         },
+        config.runtime_port,
         config.runtime_port
     );
     println!(
@@ -508,6 +509,10 @@ fn print_status_verbose(paths: &RuntimePaths, config: &Config, language: crate::
         "{}: {}",
         language.text("runtime", "运行时", "ランタイム"),
         runtime_label(report.runtime, config.runtime_port)
+    );
+    println!(
+        "mcp: http://127.0.0.1:{}/mcp (local_auth=loopback_open)",
+        config.runtime_port
     );
     println!(
         "{}: {}",
