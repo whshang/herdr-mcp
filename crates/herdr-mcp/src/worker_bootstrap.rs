@@ -1258,6 +1258,7 @@ fn enrollment_step(journal: &BootstrapJournal) -> EnrollmentStep {
 fn validate_local_bootstrap_binding(
     journal: Option<&BootstrapJournal>,
     config: &crate::config::Config,
+    language: Locale,
 ) -> Result<(), String> {
     match journal.and_then(|value| value.canonical_device_id.as_deref()) {
         Some(device) => {
@@ -1282,7 +1283,7 @@ fn validate_local_bootstrap_binding(
             // missing: that is genuine journal corruption and stays fail-closed.
             return Err(crate::bootstrap_recovery::refusal(
                 crate::bootstrap_recovery::RecoveryReason::MissingCanonicalDevice,
-                crate::locale::Locale::En,
+                language,
             ));
         }
         None => {}
@@ -1318,7 +1319,7 @@ fn run_inner(
 
     let local_config =
         crate::config::Config::load_for_instance(&paths.config_file, &paths.instance)?;
-    validate_local_bootstrap_binding(existing_journal.as_ref(), &local_config)?;
+    validate_local_bootstrap_binding(existing_journal.as_ref(), &local_config, language)?;
 
     println!(
         "{}",
@@ -5171,15 +5172,15 @@ mod tests {
             edge_public_origin: Some(origin.into()),
             ..crate::config::Config::default()
         };
-        assert!(validate_local_bootstrap_binding(Some(&journal), &config).is_ok());
+        assert!(validate_local_bootstrap_binding(Some(&journal), &config, Locale::En).is_ok());
         config.edge_public_origin = Some("https://foreign.example".into());
-        assert!(validate_local_bootstrap_binding(Some(&journal), &config).is_err());
+        assert!(validate_local_bootstrap_binding(Some(&journal), &config, Locale::En).is_err());
         config.edge_public_origin = Some(origin.into());
         config.edge_device_id = None;
-        assert!(validate_local_bootstrap_binding(Some(&journal), &config).is_err());
+        assert!(validate_local_bootstrap_binding(Some(&journal), &config, Locale::En).is_err());
         config.edge_device_id = Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAW".into());
-        assert!(validate_local_bootstrap_binding(Some(&journal), &config).is_err());
-        assert!(validate_local_bootstrap_binding(None, &config).is_err());
+        assert!(validate_local_bootstrap_binding(Some(&journal), &config, Locale::En).is_err());
+        assert!(validate_local_bootstrap_binding(None, &config, Locale::En).is_err());
     }
 
     fn journal_at(phase: Phase, device: Option<&str>) -> BootstrapJournal {
@@ -5219,9 +5220,13 @@ mod tests {
         // id is gone. Recovery must refuse rather than pair a second device.
         let journal = journal_at(Phase::DeviceEnrolled, None);
         let config = crate::config::Config::default();
-        let error = validate_local_bootstrap_binding(Some(&journal), &config).unwrap_err();
+        let error =
+            validate_local_bootstrap_binding(Some(&journal), &config, Locale::En).unwrap_err();
         assert!(error.contains("canonical device"), "{error}");
         assert!(error.contains("worker pair"), "{error}");
+        let localized =
+            validate_local_bootstrap_binding(Some(&journal), &config, Locale::ZhCn).unwrap_err();
+        assert!(localized.contains("已登记电脑"), "{localized}");
     }
 
     #[test]

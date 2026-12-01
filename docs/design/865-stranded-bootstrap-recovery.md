@@ -65,23 +65,17 @@ recovery_exit
 
 ## 状态一：SecretsProvisioned 但没有 canonical device
 
-当前代码在写回 journal 后发现该状态即停止，见 `worker_bootstrap.rs:1226-1255`。这是必要的拒绝：接下来可能已经创建过设备，但本地还没有写回设备 ID；再次生成 secret 或创建设备可能造成第二个首台设备。
+该状态是首台配对创建中断后的正常可重试中间态，重跑 `worker bootstrap` 直接回到首台配对创建（#1104）。典型来源：secret 上传后 Worker 分批滚动期间配对请求遇 401（#1101），或进程在配对前中断。
 
-诊断可以展开：
+早先的设计在这里一律拒绝，理由是“可能已经创建过设备，再次生成 secret 会造成第二个首台设备”。重新核对后改为放行，依据：
 
-- journal 的 phase、账户、Worker、origin 和 release match；
-- `canonical_device_id` 缺失；
-- Worker health 是否能按当前允许的 contract 识别；
-- secret inventory 是否可读，以及是否含 fleet material；
-- 本地是否存在可验证的 enrolled credential；
-- `registry_proof = unproven`，除非已经执行并成功完成正式空登记表证明。
+- journal 只有在首次运行的 ExistingFleet 检查通过（目标 Worker 上没有 fleet material）后才会进入 `SecretsProvisioned`；此后其他电脑想加入同一 Worker，会被它自己的 ExistingFleet 检查挡住。
+- 唯一可能已非空的情形是上一轮 consume 已在服务端成功但响应丢失。由此产生的设备凭据没有任何电脑持有，轮换 `LINK_SHARED_SECRET` 与临时 operator 不会影响在用设备。
+- 上一轮的临时 operator 不在本地保留，要读取登记表必须先上传新的临时 operator，因此“先证明为空、再轮换 secret”的顺序做不到。
+- 重跑在配对前先用新 operator 读取登记表，非空即拒绝；服务端 `require_empty_fleet` 在创建配对时原子返回 409 `first_fleet_not_empty`。两道检查都保持 fail-closed，非首台设备无法借此绕过 `pairing_admin_required`。
+- 删除 journal 后重跑不是出口：没有 journal 时目标 Worker 上的 `LINK_SHARED_SECRET` 会被判为 ExistingFleet。
 
-诊断不得把“secret 已存在”或“Worker 健康”显示为可恢复。恢复出口分为两种：
-
-1. 有另一台已 enrolled computer：转入既有 fleet 的 `worker pair` / `worker connect` 流程，由已 enrolled 身份发起 pairing。
-2. 没有已 enrolled computer：保持阻断，要求人工完成一次带 Cloudflare 账户授权的状态核对和明确的孤儿设备处置。该处置必须先取得目标 Worker 身份和设备登记状态的只读证据；不能通过删除 journal、删除 `LINK_SHARED_SECRET`、重写 secret 或重新跑首台 enrollment 绕过证明。
-
-如果未来要支持无 enrolled computer 的恢复，必须新增显式的恢复命令和审计输出，并把“登记表确实为空”的检查绑定到同一目标 Worker、同一账户和同一 origin。命令仍必须调用现有 `prove_unenrolled_registry_empty`，不能把本设计变成自动修复。
+journal 已记录 `DeviceEnrolled` 或更晚却没有 canonical device，才是真正的损坏态，继续拒绝，并按 `--language` 给出恢复指引：通过已登记电脑执行 `worker pair`，或人工核对账户与 Worker。
 
 ## 状态二：Worker 健康、存在 LINK_SHARED_SECRET，但本地 journal/enrollment 丢失
 
@@ -136,7 +130,7 @@ recovery_exit
 
 旧 journal 只能作为诊断线索，不能授权继续执行。若 phase 早于 `SecretsProvisioned`，目标 Worker 身份、settings、secret inventory 和 workers.dev origin 全部匹配后，仍必须由 `prove_unenrolled_registry_empty` 证明当前登记表为空，才能按当前 release 重新建立首台流程。
 
-若 phase 为 `SecretsProvisioned` 或更晚但缺少 canonical device，按状态一处理。即使 journal 看起来来自当前设备，也不能由 journal 自己证明设备登记没有发生。
+若 phase 为 `SecretsProvisioned` 但缺少 canonical device，按状态一处理：重跑时先重新证明空 fleet 再配对，不由 journal 自己证明设备登记没有发生。phase 为 `DeviceEnrolled` 或更晚却缺少 canonical device 属于损坏，继续拒绝。
 
 ### 未知 journal schema
 
@@ -158,12 +152,12 @@ Journal 迁移是配置目录中的文件级兼容逻辑，与 SQLite schema 独
 
 ## 验收清单
 
-- `SecretsProvisioned` 且无 canonical device：诊断显示歧义、没有自动修复按钮，不会覆盖 secret 或创建第二个设备。
+- `SecretsProvisioned` 且无 canonical device：重跑 bootstrap 回到首台配对创建；先读取登记表，非空即拒绝，服务端 `require_empty_fleet` 仍以 409 拒绝非空 fleet（#1104）。`DeviceEnrolled` 及之后无 canonical device 仍拒绝。
 - journal/enrollment 丢失但存在 `LINK_SHARED_SECRET`：诊断显示 `stranded_fleet_material`；registry 未证明为空时只提示 pairing 或人工检查。
 - 目标 Worker identity 精确匹配且 `prove_unenrolled_registry_empty` 返回 `not_empty` 或 `unproven`：没有 script、secret、设备或 journal mutation。
 - 目标 Worker identity 精确匹配且 registry 返回 `empty`：只有显式恢复流程才能继续，且复用严格 secret inherit 和现有 rollback 清理。
 - 有 canonical device 的旧 journal：只有本地 config、stored credential、Worker health 和账户/Worker/origin 全部匹配才允许迁移 metadata。
-- 无 canonical device 的旧 journal：不能直接续跑，必须回到首台空 fleet 证明。
+- 无 canonical device 的旧 journal：同一 release 按状态一重跑，配对前重新证明空 fleet；跨 release 的 journal 按状态三处理，不直接续跑。
 - 未知 journal schema：原文件保留，诊断拒绝迁移。
 - 所有诊断输出不含 token、secret value、pairing credential、设备 credential 或完整 secret inventory 值。
 - 设计实现不改 `edge/cloudflare/`、#775 Edge 代码、SQLite schema 或 `SCHEMA_VERSION = 16`。
