@@ -27,7 +27,9 @@
 #![allow(dead_code)]
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[cfg(all(test, unix))]
@@ -1149,10 +1151,13 @@ pub async fn read_block_bounded(
         .unwrap_or(raw_content.len() as u64);
 
     if head.get("id").is_none() {
-        // Whole output in one reply. It already fits the caller's byte budget
-        // because the server clipped it at head_cap = max_bytes; the only
-        // remaining cap is the line count.
-        let (content, line_capped) = apply_line_cap(&raw_content, params.lines);
+        // Whole output in one reply. Well-behaved servers clip it at
+        // head_cap = max_bytes, but revision-window servers may ignore
+        // max_bytes entirely and still omit the pagination `id`; the client
+        // enforces the budget itself rather than trusting the wire.
+        let (capped, line_capped) = apply_line_cap(&raw_content, params.lines);
+        let byte_capped = capped.len() as u64 > params.max_bytes;
+        let content = cut_at_budget(&capped, params.max_bytes as usize).to_string();
         let snapshot = snapshot_id(
             &session.generation,
             session_id,
@@ -1163,7 +1168,7 @@ pub async fn read_block_bounded(
         return Ok(BoundedRead {
             snapshot_id: snapshot,
             total_bytes: total,
-            truncated: line_capped,
+            truncated: line_capped || byte_capped,
             omitted_middle: false,
             head_bytes: content.len() as u64,
             tail_bytes: 0,
@@ -1455,7 +1460,11 @@ async fn op_list_inner(
     // with many small sessions must hit the same ceiling as one with a few
     // large ones.
     let mut total_blocks = 0usize;
-    let mut endpoint_truncated = session_cap_hit;
+    // The two caps are independent stopping conditions: the session cap only
+    // limits how many sessions are enumerated (the `.take()` below), while
+    // the block cap stops enumeration early. Conflating them would exit
+    // after the first session whenever a server has more than 32 sessions.
+    let mut block_cap_hit = false;
     for session_entry in sessions.iter().take(MAX_SESSIONS_PER_ENDPOINT) {
         let session_id = session_entry
             .get("session_id")
@@ -1465,13 +1474,22 @@ async fn op_list_inner(
         if session_id.is_empty() {
             continue;
         }
+
+        // A session whose block window is already exhausted would enumerate
+        // to an empty `blocks: []` after spending two roundtrips; stop before
+        // the roundtrips instead. This covers the exact-fit case where the
+        // previous session consumed precisely the last block slot.
+        if total_blocks >= MAX_BLOCKS_PER_ENDPOINT || total_blocks >= MAX_BLOCKS_GLOBAL {
+            block_cap_hit = true;
+            break;
+        }
         let view = session.session_view(&session_id).await?;
         let revision = view.get("revision").and_then(Value::as_u64).unwrap_or(0);
         let blocks = session.list_blocks(&session_id).await?;
         let mut out_blocks = Vec::new();
         for block in &blocks {
             if total_blocks >= MAX_BLOCKS_PER_ENDPOINT || total_blocks >= MAX_BLOCKS_GLOBAL {
-                endpoint_truncated = true;
+                block_cap_hit = true;
                 break;
             }
             total_blocks += 1;
@@ -1493,10 +1511,8 @@ async fn op_list_inner(
                 "nesting": NestingRelation::Unknown.to_json(),
             }));
         }
-        // Hitting the block cap stops enumeration entirely: continuing the
-        // outer loop would only issue session.view/list_blocks roundtrips
-        // whose results are guaranteed empty, so the cap also bounds total
-        // roundtrip count inside the call deadline.
+        // Hitting the block cap inside this session means every later
+        // session would enumerate to nothing; stop the enumeration here.
         out_sessions.push(json!({
             "session_id": session_id,
             "label": session_entry.get("label").cloned().unwrap_or(Value::Null),
@@ -1504,7 +1520,7 @@ async fn op_list_inner(
             "active_window_id": view.get("active_window_id").cloned().unwrap_or(Value::Null),
             "blocks": out_blocks,
         }));
-        if endpoint_truncated {
+        if block_cap_hit {
             break;
         }
     }
@@ -1516,7 +1532,7 @@ async fn op_list_inner(
         "host_id": session.host_id,
         "negotiated_revision": session.negotiated_revision,
         "sessions": out_sessions,
-        "truncated": endpoint_truncated,
+        "truncated": session_cap_hit || block_cap_hit,
         "sessions_total": sessions_total,
         "caps": {
             "max_blocks_per_endpoint": MAX_BLOCKS_PER_ENDPOINT,

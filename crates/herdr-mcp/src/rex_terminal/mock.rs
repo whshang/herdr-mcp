@@ -1028,6 +1028,152 @@ async fn block_cap_hit_stops_enumerating_remaining_sessions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_cap_hit_still_enumerates_all_thirty_two_sessions() {
+    // 33 sessions exceed MAX_SESSIONS_PER_ENDPOINT (32). The session cap is
+    // a population limit, not an early exit: exactly 32 sessions must be
+    // enumerated in full, with truncated marking the overflow.
+    let server = MockServer::start(|socket_path| {
+        let mut behavior = full_behavior(CANNED_SCREEN)(socket_path);
+        let socket_owned = socket_path.to_path_buf();
+        behavior.handler = Arc::new(move |method: &str, payload: &Value| {
+            let socket_owned = socket_owned.clone();
+            match method {
+                "server.status" => Responder::payload(mock_status_payload(&socket_owned)),
+                "session.attach_all" | "session.list" => {
+                    let mut sessions = Vec::new();
+                    for index in 0..33usize {
+                        sessions.push(json!({
+                            "session_id": format!("session:{index:032x}"),
+                            "label": format!("s{index}"),
+                        }));
+                    }
+                    Responder::payload(json!({"sessions": sessions}))
+                }
+                "session.view" => Responder::payload(json!({
+                    "revision": 1,
+                    "session_id": payload.get("session_id").cloned().unwrap_or(Value::Null),
+                    "label": "x",
+                    "active_window_id": null,
+                    "windows": [],
+                })),
+                "session.list_blocks" => Responder::payload(json!({
+                    "blocks": [{
+                        "block_id": "block:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+                        "label": "shell",
+                        "creator_name": "com.superlogical.terminal",
+                        "flavor": "com.superlogical.terminal.shell",
+                        "host_id": "h",
+                        "placement": "placed",
+                        "window_id": "window:x",
+                    }],
+                })),
+                other => Responder::error(
+                    "method_not_found",
+                    404,
+                    format!("netapi: no handler for method \"{other}\""),
+                ),
+            }
+        });
+        behavior
+    })
+    .await;
+    let result = op_list(&server.endpoint(), &json!({}))
+        .await
+        .expect("list succeeds");
+    assert_eq!(result["truncated"], true, "overflow must mark truncated");
+    assert_eq!(
+        result["sessions_total"], 33,
+        "total counts the full population"
+    );
+    let sessions = result["sessions"].as_array().expect("sessions");
+    assert_eq!(
+        sessions.len(),
+        MAX_SESSIONS_PER_ENDPOINT,
+        "exactly 32 sessions must be enumerated even when the cap is hit"
+    );
+    for session in sessions {
+        assert_eq!(
+            session["blocks"].as_array().expect("blocks").len(),
+            1,
+            "every enumerated session carries its blocks, none truncated away"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_enforces_max_bytes_when_server_ignores_it_without_pagination() {
+    // A revision-window server may ignore `max_bytes` and return the whole
+    // screen in one reply with no pagination `id`/`total`. The client must
+    // clip to the budget itself and honestly report the truncation instead
+    // of leaking an oversized payload marked untruncated.
+    let server = MockServer::start(|socket_path| {
+        let mut behavior = full_behavior(CANNED_SCREEN)(socket_path);
+        let socket_owned = socket_path.to_path_buf();
+        behavior.handler = Arc::new(move |method: &str, _payload: &Value| {
+            let socket_owned = socket_owned.clone();
+            match method {
+                "server.status" => Responder::payload(mock_status_payload(&socket_owned)),
+                "session.attach_all" | "session.list" => Responder::payload(json!({
+                    "sessions": [{"session_id": SESSION_ID, "label": "amber-vale"}],
+                })),
+                "session.view" => Responder::payload(json!({
+                    "revision": 3,
+                    "session_id": SESSION_ID,
+                    "label": "amber-vale",
+                    "active_window_id": null,
+                    "windows": [],
+                })),
+                "session.list_blocks" => Responder::payload(json!({
+                    "blocks": [{
+                        "block_id": BLOCK_ID,
+                        "label": "shell",
+                        "creator_name": "com.superlogical.terminal",
+                        "flavor": "com.superlogical.terminal.shell",
+                        "host_id": "h",
+                        "placement": "placed",
+                        "window_id": "window:x",
+                    }],
+                })),
+                "block.method" => {
+                    // Oversized unpaginated reply: 100 lines × 40 bytes, no
+                    // `id`, no `total` — the server ignored every hint.
+                    let mut text = String::new();
+                    for line in 0..100usize {
+                        text.push_str(&format!("line-{line:03}-xxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"));
+                    }
+                    Responder::payload(json!({"content": text}))
+                }
+                other => Responder::error(
+                    "method_not_found",
+                    404,
+                    format!("netapi: no handler for method \"{other}\""),
+                ),
+            }
+        });
+        behavior
+    })
+    .await;
+    let target = canonical_address(SESSION_ID, BLOCK_ID);
+    let result = op_read(
+        &server.endpoint(),
+        &json!({"target": target, "max_bytes": 512}),
+    )
+    .await
+    .expect("read succeeds");
+    let content = result["content"].as_str().expect("content");
+    assert!(
+        content.len() <= 512,
+        "client-enforced budget must hold, got {} bytes",
+        content.len()
+    );
+    assert_eq!(result["truncated"], true, "oversized reply is truncated");
+    assert_eq!(
+        result["omitted_middle"], false,
+        "unpaginated reads never carry a middle range"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn overlapping_windows_never_duplicate_content() {
     // With total 60, max_bytes 200: head_budget 100 → head keeps all 41
     // bytes; tail_budget = 200 - 41 - 33 = 126 ≥ total, so tail_start = 0.
