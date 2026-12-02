@@ -563,7 +563,7 @@ Repository checks (node_modules absent in this worktree, so no `npm ci`, no `bui
 ```
 node scripts/lint-findings.mjs        # PASS (14 findings, 1 rule)
 node scripts/i18n-doc-parity.mjs      # ja: parity checks pass
-git check-ignore -v docs/_wip/herdr-core-probe.md
+git check-ignore -v docs/history/architecture/herdr-core-probe.md
 ```
 
 Confirmed that the docs lane cannot see this file: `scripts/i18n-doc-parity.mjs` reads only

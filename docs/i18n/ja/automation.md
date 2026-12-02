@@ -161,11 +161,10 @@ rollback ターゲットを保持
 
 ```bash
 bin/herdr-runtime-generation status
-bin/herdr-self-update status
-bin/herdr-self-update check
+herdr-mcp update check
 ```
 
-`herdr-self-update` は candidate の build、validation、activation、observation を自動化します。次は担当しません:
+`herdr-mcp update` は candidate の取得、validation、activation、observation を自動化します。次は担当しません:
 
 - contract epoch migration;
 - Edge deployment;

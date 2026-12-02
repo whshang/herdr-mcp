@@ -380,7 +380,7 @@ bin/herdr-runtime-generation status
 
 Inspect active/previous generations and use the Runtime A/B rollback path when appropriate.
 
-If the tool catalog/schema changed, this is a contract migration, not an ordinary runtime A/B problem. Do not use `herdr-self-update` to sneak across an epoch boundary.
+If the tool catalog/schema changed, this is a contract migration, not an ordinary runtime A/B problem. Do not use `herdr-mcp update` to sneak across an epoch boundary.
 
 See [Runtime A/B](runtime-self-upgrade.md).
 

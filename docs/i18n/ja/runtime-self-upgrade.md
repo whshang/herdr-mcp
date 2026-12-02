@@ -302,9 +302,9 @@ migration 前には exact v0.4.8 binary と schema-5 database snapshot を N-1 r
 
 この 1 コマンドの経路は schema-5 の v0.4.8 → 1.0 境界だけを対象とします。計画中の v1.0.4 epoch-4 bridge は別の境界です。その未公開 Release が存在するようになれば、公開済みの v1.0.0–v1.0.3 はフォアグラウンドの `herdr-mcp update` と macOS のバックグラウンドの stable scheduler（`update auto`）でインストールします。前述の節を参照してください。
 
-## `herdr-self-update`
+## `herdr-mcp update`
 
-`bin/herdr-self-update` は generation の仕組みを使用します。
+`herdr-mcp update` は generation の仕組みを使用します。
 
 次のような用途に適しています。
 

@@ -307,10 +307,11 @@ Generation management is for implementation changes within the same public contr
 ## Self update
 
 ```bash
-bin/herdr-self-update
+herdr-mcp update check
+herdr-mcp update apply
 ```
 
-The supervised updater reuses generation activation and must not be used to silently cross a public contract epoch.
+The supervised updater in the Rust runtime reuses generation activation and must not be used to silently cross a public contract epoch.
 
 ## Workstation Link
 

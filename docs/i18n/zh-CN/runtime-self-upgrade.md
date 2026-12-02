@@ -172,7 +172,7 @@ public MCP contract migration
 
 后者会影响 ChatGPT tool snapshot、Edge identity、Link contract 以及新会话验收，需要单独的 epoch 迁移流程。
 
-因此 `herdr-self-update` 不应该被用来偷偷跨 contract epoch。
+因此 `herdr-mcp update` 不应该被用来偷偷跨 contract epoch。
 
 ### 跨一个 epoch（N → N+1）
 
@@ -341,9 +341,9 @@ Worker name 与公网 origin 保持不变；Durable Objects、secrets、已知�
 
 这条单命令路径只覆盖 schema-5 的 v0.4.8 → 1.0 边界。计划中的 v1.0.4 epoch-4 bridge 是另一条边界：该尚未发布的版本一旦存在，已发布的 v1.0.0–v1.0.3 会用前台 `herdr-mcp update` 和 macOS 后台 stable scheduler（`update auto`）安装它。见上一节。
 
-## `herdr-self-update` 适合做什么
+## `herdr-mcp update` 适合做什么
 
-`bin/herdr-self-update` 是受监督升级入口，它复用 generation 机制，而不是原地覆盖当前 active runtime。
+`herdr-mcp update` 是受监督升级入口，它复用 generation 机制，而不是原地覆盖当前 active runtime。
 
 适合：
 
