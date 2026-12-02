@@ -2390,7 +2390,7 @@ async fn search_session_blocks(
                     "line_number": index + 1,
                     "line_index": index,
                     "line_index_base": "snapshot",
-                    "line": truncate_excerpt_utf8(line, SEARCH_LINE_EXCERPT_MAX_BYTES),
+                    "line": crate::tmux_terminal::truncate_utf8_prefix(line, SEARCH_LINE_EXCERPT_MAX_BYTES),
                     "snapshot_id": read.snapshot_id,
                     "snapshot_truncated": read.truncated,
                 }));
@@ -2506,6 +2506,7 @@ async fn op_search(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexE
             let mut truncated_panes = 0usize;
             let mut panes_truncated = false;
             let mut searched_panes = 0usize;
+            let sessions_total = sessions.len();
             let session_ids: Vec<String> = sessions
                 .iter()
                 .take(MAX_SESSIONS_PER_ENDPOINT)
@@ -2550,6 +2551,11 @@ async fn op_search(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexE
             // even when searched_panes == max_panes exactly. Breaking on the
             // match cap alone does not count as pane truncation.
             if searched_panes >= max_panes && searched_sessions < session_ids.len() {
+                panes_truncated = true;
+            }
+            // Sessions beyond the endpoint enumeration cap are never even
+            // considered: coverage is partial for the same reason.
+            if sessions_total > MAX_SESSIONS_PER_ENDPOINT {
                 panes_truncated = true;
             }
             let incomplete = matches_truncated || panes_truncated || truncated_panes > 0;
@@ -2639,18 +2645,6 @@ async fn op_search(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexE
 // the tmux backend so unified aggregate responses stay bounded per hit.
 #[cfg(unix)]
 const SEARCH_LINE_EXCERPT_MAX_BYTES: usize = 512;
-
-#[cfg(unix)]
-fn truncate_excerpt_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
-}
 
 // ---------------------------------------------------------------------------
 // Tests

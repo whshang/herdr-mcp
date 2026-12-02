@@ -690,6 +690,15 @@ fn flatten_rex_list_entries(value: &mut Value, alias: &str, socket_path: &str) -
 // ---------------------------------------------------------------------------
 
 fn handle_list(terminals: &TerminalsConfig, params: &Value, deadline: Instant) -> Value {
+    handle_list_with_resolver(terminals, params, deadline, resolve_tmux_binary)
+}
+
+fn handle_list_with_resolver(
+    terminals: &TerminalsConfig,
+    params: &Value,
+    deadline: Instant,
+    tmux_bin_resolver: fn() -> Result<std::path::PathBuf, TmuxError>,
+) -> Value {
     let method = TERMINAL_LIST_METHOD;
     let object = match validate_params_object(params, &["machine", "backend_instance", "limit"]) {
         Ok(obj) => obj,
@@ -742,7 +751,7 @@ fn handle_list(terminals: &TerminalsConfig, params: &Value, deadline: Instant) -
     // failure summaries instead of a whole-answer error. With tmux-only
     // selection the original fail-closed behavior is kept.
     let tmux_bin = if tmux_bin_needed {
-        match resolve_tmux_binary() {
+        match tmux_bin_resolver() {
             Ok(bin) => Some(Ok(bin)),
             Err(err) => {
                 if rex_selected {
@@ -1453,6 +1462,35 @@ fn handle_search_aggregate(
     max_panes: usize,
     deadline: Instant,
 ) -> Value {
+    handle_search_aggregate_with_resolver(
+        terminals,
+        object,
+        query,
+        case_sensitive,
+        source,
+        lines,
+        max_bytes,
+        max_matches,
+        max_panes,
+        deadline,
+        resolve_tmux_binary,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_search_aggregate_with_resolver(
+    terminals: &TerminalsConfig,
+    object: &Map<String, Value>,
+    query: &str,
+    case_sensitive: bool,
+    source: tmux_terminal::ReadSource,
+    lines: usize,
+    max_bytes: usize,
+    max_matches: usize,
+    max_panes: usize,
+    deadline: Instant,
+    tmux_bin_resolver: fn() -> Result<std::path::PathBuf, TmuxError>,
+) -> Value {
     let method = TERMINAL_SEARCH_METHOD;
     let runtime = runtime_tag(terminals);
     let backend_instance = match optional_endpoint_alias(object, "backend_instance") {
@@ -1471,7 +1509,7 @@ fn handle_search_aggregate(
         .iter()
         .any(|(backend, _, _)| *backend == Backend::Rex);
     let tmux_bin = if tmux_bin_needed {
-        match resolve_tmux_binary() {
+        match tmux_bin_resolver() {
             Ok(bin) => Some(Ok(bin)),
             Err(err) => {
                 if rex_selected {
@@ -1499,6 +1537,13 @@ fn handle_search_aggregate(
     for (backend, alias, socket_path) in &selected_endpoints {
         match backend {
             Backend::Tmux => {
+                if panes_truncated {
+                    // The pane budget is already filled by earlier endpoints:
+                    // skip probing further tmux servers, but keep iterating so
+                    // every selected rex endpoint is still collected below and
+                    // honestly reported as unsearched.
+                    continue;
+                }
                 if Instant::now() >= deadline {
                     deadline_exceeded = true;
                     errors.push(json!({
@@ -1507,7 +1552,8 @@ fn handle_search_aggregate(
                         "code": "deadline_exceeded",
                         "message": "overall terminal.search deadline exceeded before listing endpoint",
                     }));
-                    break;
+                    panes_truncated = true;
+                    continue;
                 }
                 let tmux_bin = match tmux_bin
                     .as_ref()
@@ -1547,9 +1593,6 @@ fn handle_search_aggregate(
                             "message": err.message,
                         }));
                     }
-                }
-                if panes_truncated {
-                    break;
                 }
             }
             Backend::Rex => {
@@ -1672,11 +1715,11 @@ fn handle_search_aggregate(
                 let funded = rex_endpoint_count.min(remaining_budget_panes);
                 let mut allocations: Vec<usize> = Vec::with_capacity(rex_endpoint_count);
                 for index in 0..rex_endpoint_count {
-                    let endpoints_left = funded - index;
-                    if endpoints_left == 0 {
+                    if index >= funded {
                         allocations.push(0);
                         continue;
                     }
+                    let endpoints_left = funded - index;
                     let share = remaining_budget_panes / endpoints_left;
                     allocations.push(share);
                     remaining_budget_panes = remaining_budget_panes.saturating_sub(share);
@@ -1973,14 +2016,14 @@ mod tests {
         static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
         const TEST_TMUX_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 
-        struct TestTmuxServer {
+        pub(super) struct TestTmuxServer {
             tmux_bin: PathBuf,
             dir: PathBuf,
             socket: PathBuf,
         }
 
         impl TestTmuxServer {
-            fn new(tmux_bin: &Path, tag: &str) -> Self {
+            pub(super) fn new(tmux_bin: &Path, tag: &str) -> Self {
                 let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
                 let base = if Path::new("/private/tmp").is_dir() {
                     PathBuf::from("/private/tmp")
@@ -1998,11 +2041,11 @@ mod tests {
                 }
             }
 
-            fn socket_str(&self) -> String {
+            pub(super) fn socket_str(&self) -> String {
                 self.socket.to_string_lossy().into_owned()
             }
 
-            fn run(&self, args: &[&str]) {
+            pub(super) fn run(&self, args: &[&str]) {
                 let mut cmd = Command::new(&self.tmux_bin);
                 cmd.env_remove("TMUX").env_remove("TMUX_PANE");
                 // `-f /dev/null` isolates test servers from user ~/.tmux.conf and hooks.
@@ -3204,14 +3247,17 @@ mod tests {
     #[cfg(all(test, unix))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn aggregate_search_enforces_global_pane_budget_across_rex_endpoints() {
-        // Two rex endpoints, one block each, max_panes=1: the first endpoint
-        // in registry order is funded, the second must be reported unsearched
-        // instead of silently exceeding the caller's pane budget.
+        // Three rex endpoints, one block each, max_panes=1: the first endpoint
+        // in registry order is funded with allocation [1, 0, 0], the other two
+        // must be reported unsearched — and the pre-allocation loop must never
+        // underflow when endpoints outnumber the remaining budget.
         let (server_a, socket_a) = start_mock_rex(crate::rex_terminal::mock::CANNED_SCREEN).await;
         let (server_b, socket_b) = start_mock_rex(crate::rex_terminal::mock::CANNED_SCREEN).await;
+        let (server_c, socket_c) = start_mock_rex(crate::rex_terminal::mock::CANNED_SCREEN).await;
         let mut terminals = TerminalsConfig::default();
         terminals.rex.insert("aaa".to_owned(), socket_a);
-        terminals.rex.insert("zzz".to_owned(), socket_b);
+        terminals.rex.insert("mmm".to_owned(), socket_b);
+        terminals.rex.insert("zzz".to_owned(), socket_c);
 
         let result = terminal_readonly_call_with_config(
             &terminals,
@@ -3233,12 +3279,18 @@ mod tests {
             .collect();
         assert_eq!(
             budget_errors.len(),
-            1,
-            "exactly one endpoint is unfunded: {result}"
+            2,
+            "both unfunded endpoints are reported: {result}"
         );
-        assert_eq!(budget_errors[0]["backend_instance"], json!("zzz"));
+        let unfunded: Vec<&str> = budget_errors
+            .iter()
+            .map(|e| e["backend_instance"].as_str().unwrap_or_default())
+            .collect();
+        assert!(unfunded.contains(&"mmm"), "{unfunded:?}");
+        assert!(unfunded.contains(&"zzz"), "{unfunded:?}");
         drop(server_a);
         drop(server_b);
+        drop(server_c);
     }
 
     #[cfg(all(test, unix))]
@@ -3265,6 +3317,145 @@ mod tests {
             line.len() <= 512,
             "excerpt must be capped at 512 bytes, got {}: {result}",
             line.len()
+        );
+        drop(server);
+    }
+
+    #[cfg(all(test, unix))]
+    fn missing_tmux_binary() -> Result<std::path::PathBuf, TmuxError> {
+        Err(TmuxError::new(
+            "tmux_not_installed",
+            "tmux executable not found in PATH or standard system directories",
+        ))
+    }
+
+    #[cfg(all(test, unix))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn missing_tmux_binary_degrades_tmux_endpoints_but_rex_still_answers() {
+        // Mixed registry + missing tmux executable: the tmux endpoint degrades
+        // into a failure summary while the rex endpoint still answers — in
+        // both list and aggregate search.
+        use crate::rex_terminal::mock::{MockServer, full_behavior};
+        let server =
+            MockServer::start(full_behavior(crate::rex_terminal::mock::CANNED_SCREEN)).await;
+        let socket = server.socket_path.to_string_lossy().into_owned();
+        let mut terminals = TerminalsConfig::default();
+        terminals
+            .tmux
+            .insert("dev".to_owned(), "/tmp/unused-missing-tmux.sock".to_owned());
+        terminals.rex.insert("work".to_owned(), socket);
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let listed =
+            handle_list_with_resolver(&terminals, &json!({}), deadline, missing_tmux_binary);
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        assert_eq!(listed["partial_failures"], json!(1), "{listed}");
+        let endpoints = listed["endpoints"].as_array().expect("endpoints");
+        let tmux_summary = endpoints
+            .iter()
+            .find(|e| e["backend_kind"] == json!("tmux"))
+            .expect("tmux summary");
+        assert_eq!(tmux_summary["ok"], json!(false));
+        assert_eq!(tmux_summary["code"], json!("tmux_not_installed"));
+        let rex_entries = listed["terminals"]
+            .as_array()
+            .expect("terminals")
+            .iter()
+            .filter(|e| e["backend_kind"] == json!("rex"))
+            .count();
+        assert!(rex_entries > 0, "rex entries still merge: {listed}");
+
+        let searched = handle_search_aggregate_with_resolver(
+            &terminals,
+            &json!({"query": "marker-here"})
+                .as_object()
+                .expect("object")
+                .clone(),
+            "marker-here",
+            true,
+            tmux_terminal::ReadSource::Visible,
+            120,
+            32 * 1024,
+            50,
+            25,
+            Instant::now() + Duration::from_secs(15),
+            missing_tmux_binary,
+        );
+        assert_eq!(searched["ok"], json!(true), "{searched}");
+        let search_errors = searched["errors"].as_array().expect("errors");
+        assert!(
+            search_errors
+                .iter()
+                .any(|e| e["code"] == json!("tmux_not_installed")),
+            "tmux degradation recorded: {searched}"
+        );
+        assert!(
+            !searched["matches"].as_array().expect("matches").is_empty(),
+            "rex matches still merge: {searched}"
+        );
+        drop(server);
+
+        // tmux-only registry: the original fail-closed behavior is kept.
+        let mut tmux_only = TerminalsConfig::default();
+        tmux_only
+            .tmux
+            .insert("dev".to_owned(), "/tmp/unused-missing-tmux.sock".to_owned());
+        let refused = handle_list_with_resolver(
+            &tmux_only,
+            &json!({}),
+            Instant::now() + Duration::from_secs(15),
+            missing_tmux_binary,
+        );
+        assert_eq!(refused["ok"], json!(false), "{refused}");
+        assert_eq!(refused["code"], json!("tmux_not_installed"));
+    }
+
+    #[cfg(all(test, unix))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rex_endpoint_reported_unsearched_when_tmux_fills_pane_budget() {
+        // Mixed registry, max_panes=1 and the tmux pane consumes the whole
+        // budget: the rex endpoint must still be collected and reported as
+        // pane_budget_exhausted instead of vanishing from the answer.
+        let tmux_bin = match resolve_tmux_binary() {
+            Ok(bin) => bin,
+            Err(_) => {
+                eprintln!("SKIPPED: tmux executable not available");
+                return;
+            }
+        };
+        let server_fixture = live_tmux_tests::TestTmuxServer::new(&tmux_bin, "budget");
+        server_fixture.run(&[
+            "new-session",
+            "-d",
+            "-s",
+            "b",
+            "-x",
+            "80",
+            "-y",
+            "10",
+            "sh -c 'echo TMUX_FILLER; sleep 30'",
+        ]);
+        let mut terminals = TerminalsConfig::default();
+        terminals
+            .tmux
+            .insert("adev".to_owned(), server_fixture.socket_str());
+        let (server, socket) = start_mock_rex(crate::rex_terminal::mock::CANNED_SCREEN).await;
+        terminals.rex.insert("zrex".to_owned(), socket);
+
+        let result = terminal_readonly_call_with_config(
+            &terminals,
+            TERMINAL_SEARCH_METHOD,
+            &json!({"query": "anything-at-all", "max_panes": 1}),
+        );
+        assert_eq!(result["ok"], json!(true), "{result}");
+        assert_eq!(result["panes_truncated"], json!(true), "{result}");
+        let errors = result["errors"].as_array().expect("errors");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e["code"] == json!("pane_budget_exhausted")
+                    && e["backend_instance"] == json!("zrex")),
+            "the rex endpoint is reported unsearched: {result}"
         );
         drop(server);
     }

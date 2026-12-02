@@ -1609,6 +1609,86 @@ async fn snapshot_identity_is_generation_scoped_across_restart() {
     assert_ne!(old_snapshot, new_snapshot);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aggregate_search_flags_sessions_beyond_endpoint_cap_as_truncated() {
+    use crate::rex_terminal::MAX_SESSIONS_PER_ENDPOINT;
+    // 33 sessions of one terminal block each: the endpoint enumeration cap is
+    // 32, so coverage is partial even though max_panes (50) is not reached.
+    let session_count = MAX_SESSIONS_PER_ENDPOINT + 1;
+    let sessions_payload: Vec<Value> = (0..session_count)
+        .map(|index| json!({"session_id": format!("session:s{index:02}"), "label": format!("s{index}")}))
+        .collect();
+    let sessions_json = json!({ "sessions": sessions_payload });
+    let behavior = move |socket_path: &std::path::Path| {
+        let status = mock_status_payload(socket_path);
+        let sessions = sessions_json.clone();
+        MockBehavior {
+            server_oldest_revision: 0,
+            server_newest_revision: 24,
+            drop_after_welcome: false,
+            received: Arc::new(Mutex::new(Vec::new())),
+            handler: Arc::new(move |method: &str, payload: &Value| -> Responder {
+                match method {
+                    "server.status" => Responder::payload(status.clone()),
+                    "session.attach_all" | "session.list" => Responder::payload(sessions.clone()),
+                    "session.view" => {
+                        let session_id = payload
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        Responder::payload(json!({
+                            "revision": 3,
+                            "session_id": session_id,
+                            "label": "s",
+                            "windows": [],
+                        }))
+                    }
+                    "session.list_blocks" => Responder::payload(json!({
+                        "blocks": [mock_block_entry()],
+                    })),
+                    "block.method" => {
+                        let block_method =
+                            payload.get("method").and_then(Value::as_str).unwrap_or("");
+                        match block_method {
+                            "format" => Responder::payload(json!({
+                                "content": CANNED_SCREEN,
+                                "total": CANNED_SCREEN.len() as u64,
+                                "eof": true,
+                            })),
+                            other => Responder::error(
+                                "method_not_found",
+                                404,
+                                format!("method not found: \"{other}\""),
+                            ),
+                        }
+                    }
+                    other => Responder::error(
+                        "method_not_found",
+                        404,
+                        format!("netapi: no handler for method \"{other}\""),
+                    ),
+                }
+            }),
+        }
+    };
+    let server = MockServer::start(behavior).await;
+    let socket = server.socket_path.clone();
+    let endpoint = RexEndpoint::new("many", &socket).expect("endpoint");
+    let result = op_search(&endpoint, &json!({"query": "marker-here", "max_panes": 50}))
+        .await
+        .expect("search");
+    assert_eq!(result["ok"], json!(true), "{result}");
+    assert_eq!(
+        result["searched_panes"].as_u64().expect("searched"),
+        MAX_SESSIONS_PER_ENDPOINT as u64,
+        "exactly the capped 32 sessions are searched: {result}"
+    );
+    assert_eq!(result["panes_truncated"], json!(true), "{result}");
+    assert_eq!(result["incomplete"], json!(true), "{result}");
+    drop(server);
+}
+
 // ---------------------------------------------------------------------------
 // Live isolated-server tests (REX_TEST_BINARY gated, #[ignore])
 // ---------------------------------------------------------------------------
