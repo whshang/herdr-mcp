@@ -144,18 +144,12 @@ pub fn classify_result_state(result: &Value) -> RequestLedgerState {
         return RequestLedgerState::Unknown;
     }
     match result.get("delivery_state").and_then(Value::as_str) {
-        // `not_delivered` releases the key unless the result already left
-        // external spawn resources behind. A *resource-free* resumable
-        // checkpoint still releases: retrying then re-enters herdr_prompt,
-        // where the (bridged or caller) `idempotency_key` reaches the
-        // DispatchReservation::Known path and resumes the pane/agent the
-        // first attempt created. A resumable checkpoint carrying resource
-        // marks was already hoisted to `unknown` above so its created
-        // pane/worktree stays bound to the owning scope; a non-resumable
-        // spawn failure with created resources keeps a terminal record here
-        // too, so `request.status` retains the stranded worktree/pane (with
-        // its reclaim instructions) instead of reporting a miss while the
-        // inner prompt ledger alone remembers the key.
+        // `not_delivered` releases the key. Anything that already claims a
+        // submission or carries spawn resource marks was hoisted to `Unknown`
+        // above, so this arm only ever sees provable non-delivery; a same-key
+        // retry then re-executes, and a resumable checkpoint reaches the
+        // `DispatchReservation::Known` path that resumes the pane/agent the
+        // first attempt created.
         Some("not_delivered") => return RequestLedgerState::NotDelivered,
         Some("delivery_unknown") | Some("unknown") => return RequestLedgerState::Unknown,
         _ => {}

@@ -9,6 +9,7 @@ import { chatGptConversationInfo } from "../extension/continuity-core.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const backgroundSource = readFileSync(path.join(__dirname, "..", "extension", "background.js"), "utf8");
 const wakeSource = readFileSync(path.join(__dirname, "..", "extension", "content", "wake.js"), "utf8");
+const chatGptAdapterSource = readFileSync(path.join(__dirname, "..", "extension", "content", "injector", "chatgpt.js"), "utf8");
 
 function backgroundConstantNumber(name) {
   const match = backgroundSource.match(new RegExp(`const\\s+${name}\\s*=\\s*(\\d[\\d_]*)\\s*;`));
@@ -36,6 +37,39 @@ const BROWSER_IDENTITY_SHAPE_EVIDENCE_KEYS = backgroundConstSource(
 // The late-content-script scenario uses a ready delay that must stay inside the
 // production handshake window; the assertions below pin both bounds.
 const LATE_CONTENT_SCRIPT_READY_MS = 12_000;
+
+// Safety invariants kept out of the behavioural harnesses on purpose: these two
+// boundaries are the ones a refactor is most likely to drop silently.
+
+test("user returns ChatGPT browser actuation to Chat mode | Given Work mode is active | When browser actuation runs | Then the provider adapter switches to Chat mode and fails closed on timeout", () => {
+  assert.match(chatGptAdapterSource, /chatModeGuard:\s*true/);
+  assert.match(chatGptAdapterSource, /async prepareBrowserActuation\(\)/);
+  assert.match(chatGptAdapterSource, /button\[role="radio"\]/);
+  assert.match(chatGptAdapterSource, /getBoundingClientRect\(\)/);
+  assert.match(chatGptAdapterSource, /rect\.width > 0/);
+  assert.match(chatGptAdapterSource, /rect\.height > 0/);
+  assert.match(chatGptAdapterSource, /work\.getAttribute\("aria-checked"\) !== "true"/);
+  assert.match(chatGptAdapterSource, /chat\.click\(\)/);
+  assert.match(chatGptAdapterSource, /chat\.getAttribute\("aria-checked"\) === "true"/);
+  assert.match(chatGptAdapterSource, /work\.getAttribute\("aria-checked"\) === "false"/);
+  assert.match(chatGptAdapterSource, /chat_mode_switch_timeout/);
+  assert.match(wakeSource, /adapterSupports\("chatModeGuard"\)/);
+  assert.match(wakeSource, /await ADAPTER\.prepareBrowserActuation\(\)/);
+  assert.doesNotMatch(wakeSource, /function visibleChatGptModeRadio|function ensureChatGptChatMode/);
+});
+
+test("user gets the session.open capability projection | Given the provider capability snapshot | When the extension forwards an existing-view open | Then attachment_count stays capped at 0 and unknown reasoning evidence stays unknown", () => {
+  assert.match(backgroundSource, /const capabilities = browserProviderCapabilities\(provider\)/);
+  assert.match(backgroundSource, /capabilities,\s*observed_at:/);
+  assert.match(backgroundSource, /input_modalities:\s*\["text"\]/);
+  assert.match(backgroundSource, /attachment_count:\s*\{\s*status:\s*"known",\s*max:\s*0/);
+  assert.match(backgroundSource, /provider_message_chars:\s*\{\s*status:\s*"unknown"/);
+  assert.match(backgroundSource, /provider_model_reasoning_combinations:\s*\{\s*status:\s*"unknown"/);
+  assert.match(backgroundSource, /"session\.open"/);
+  assert.match(backgroundSource, /"session\.title_projection"/);
+  assert.match(chatGptAdapterSource, /titleProjection:\s*true/);
+  assert.match(wakeSource, /herdr_mcp\.browser_session\.open/);
+});
 
 test("user scrolls a browser page | Given a typed Rust actuation payload | When the extension bridge forwards it | Then direction and amount reach the normal Page Assist action path", () => {
   const start = backgroundSource.indexOf('  if (operation === "herdr_mcp.browser_page.action") {');

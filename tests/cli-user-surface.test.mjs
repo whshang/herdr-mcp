@@ -41,10 +41,11 @@ test("user sees the supported commands in help | Given a cargo-built herdr-mcp |
   }
   assert.match(text, /User path:/);
   assert.match(text, /Advanced \/ internal:/);
-  assert.ok(
-    text.indexOf("herdr-mcp install") < text.indexOf("herdr-mcp service"),
-    "user-path install must precede the advanced service surface",
-  );
+  // Both markers must actually be present: `indexOf` returns -1 for a missing
+  // command, which would otherwise satisfy a bare `<` comparison.
+  const install = text.indexOf("herdr-mcp install");
+  const service = text.indexOf("herdr-mcp service");
+  assert.ok(install >= 0 && service > install, "user-path install must precede the advanced service surface");
 });
 
 test("user connects a Worker | Given the documented worker result fields | When the public result contract is inspected | Then service_ready and link_ready stay present", () => {
