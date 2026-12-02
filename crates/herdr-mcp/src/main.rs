@@ -78,6 +78,7 @@ mod relay;
 mod release_trust;
 mod request_ledger;
 mod residue;
+mod rex_terminal;
 mod runtime_adapter;
 mod runtime_meta;
 mod schema;
