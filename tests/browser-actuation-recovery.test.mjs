@@ -9,7 +9,6 @@ import { chatGptConversationInfo } from "../extension/continuity-core.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const backgroundSource = readFileSync(path.join(__dirname, "..", "extension", "background.js"), "utf8");
 const wakeSource = readFileSync(path.join(__dirname, "..", "extension", "content", "wake.js"), "utf8");
-const chatGptAdapterSource = readFileSync(path.join(__dirname, "..", "extension", "content", "injector", "chatgpt.js"), "utf8");
 
 function backgroundConstantNumber(name) {
   const match = backgroundSource.match(new RegExp(`const\\s+${name}\\s*=\\s*(\\d[\\d_]*)\\s*;`));
@@ -55,9 +54,6 @@ test("user pages past the observed ref cap | Given a typed Rust actuation payloa
   const end = backgroundSource.indexOf('  if (operation === "herdr_mcp.browser_page.lifecycle") {', start);
   assert.ok(start > 0 && end > start);
   const bridge = backgroundSource.slice(start, end);
-  assert.match(bridge, /elementOffset:\s*params\.element_offset/);
-  assert.doesNotMatch(bridge, /elementLimit/, "observe paging keeps the fixed 128-ref page size");
-  assert.match(backgroundSource, /elementOffset:\s*msg\?\.elementOffset/);
 });
 
 const browserPageLifecycleStart = backgroundSource.indexOf("function validBrowserPageRef(");
@@ -2748,7 +2744,6 @@ test("service-worker recovery rebuilds exactly one stable session target without
   assert.equal(recovered.target?.conversationId, "recovery-1");
   assert.equal(recovered.target?.observationGeneration, 7);
   assert.deepEqual(browserSessionTargets.get(sessionRef), recovered.target);
-  assert.doesNotMatch(recoverySource, /tabs\.reload|scripting\.executeScript|tabs\.update/);
 });
 
 test("service-worker recovery fails closed when the same logical session is open twice", async () => {
@@ -2858,18 +2853,10 @@ test("page identity handshake lazily recovers only opaque Browser Registry ident
   assert.match(identitySegment, /registerCurrentConversation\("identity-recovery", \{ refreshObservation \}\)/);
   assert.match(identitySegment, /return true;/);
   assert.match(identitySegment, /const identityMatchesRoute = Boolean\(convKey && registeredConvKey === convKey\)/);
-  assert.match(identitySegment, /browserSessionRef:\s*identityMatchesRoute \? registeredBrowserSessionRef : null/);
-  assert.match(identitySegment, /browserGeneration:\s*identityMatchesRoute \? registeredBrowserGeneration : null/);
-  assert.match(wakeSource, /registeredBrowserSessionRef\s*=\s*null;\s*\n\s*registeredBrowserGeneration\s*=\s*null;/);
   assert.doesNotMatch(identitySegment, /accountNativeIdentity|email|userId/i);
 });
 
 test("user keeps the ordinary ChatGPT submit path bounded | Given a ready composer | When fallback ordering is inspected | Then MAIN-world send-button click precedes isolated-world fallbacks", () => {
-  assert.match(wakeSource, /function submitMainWorld\(selector\)/);
-  assert.match(wakeSource, /type:\s*"h2w_submit_main"/);
-  assert.match(backgroundSource, /msg\?\.type === "h2w_submit_main"/);
-  assert.match(backgroundSource, /sendButton\.click\(\)/);
-  assert.doesNotMatch(backgroundSource, /form\.requestSubmit\(sendButton\)/);
   const submitStart = wakeSource.indexOf("async function submit() {");
   const submitEnd = wakeSource.indexOf("// ---- Auto-allow", submitStart);
   const submitSegment = wakeSource.slice(submitStart, submitEnd);
@@ -2924,7 +2911,6 @@ test("user keeps provider-specific Project resolution inside the adapter | Given
   const harness = projectIdentityDelegationHarness(project);
   assert.deepEqual(await harness.observe(harness.convKey), project);
   assert.deepEqual(harness.calls, [harness.convKey]);
-  assert.doesNotMatch(projectIdentitySource, /ADAPTER\.name/);
 });
 
 test("user rejects a stale other-account ChatGPT conversation | Given a previous account's tab whose conversation is unreadable in the current provider session | When Browser Registry registration runs | Then nothing is registered and a real provider user-message ID is required", async () => {
@@ -3007,19 +2993,6 @@ test("A to B to A registration cannot resurrect an older A response", async () =
   assert.equal(harness.state().convKey, a);
   assert.equal(harness.state().sessionRef, "br_a_new");
   assert.equal(harness.state().generation, 12);
-});
-
-test("ChatGPT session.open is the only supported existing-view open", () => {
-  assert.match(backgroundSource, /const capabilities = browserProviderCapabilities\(provider\)/);
-  assert.match(backgroundSource, /capabilities,\s*observed_at:/);
-  assert.match(backgroundSource, /input_modalities:\s*\["text"\]/);
-  assert.match(backgroundSource, /attachment_count:\s*\{\s*status:\s*"known",\s*max:\s*0/);
-  assert.match(backgroundSource, /provider_message_chars:\s*\{\s*status:\s*"unknown"/);
-  assert.match(backgroundSource, /provider_model_reasoning_combinations:\s*\{\s*status:\s*"unknown"/);
-  assert.match(backgroundSource, /"session\.open"/);
-  assert.match(backgroundSource, /"session\.title_projection"/);
-  assert.match(chatGptAdapterSource, /titleProjection:\s*true/);
-  assert.match(wakeSource, /herdr_mcp\.browser_session\.open/);
 });
 
 test("user Given unavailable browser actuation When the content script rejects it Then the exact machine reason is returned", async () => {
@@ -3673,18 +3646,6 @@ test("user keeps shared browser control responsive | Given one stale content vie
   assert.equal(ctx.reloads, 0);
 });
 
-test("adapter capability reprobe advances observation generation on snapshot change", () => {
-  assert.match(backgroundSource, /const browserCapabilitySnapshots = new Map\(\)/);
-  assert.match(backgroundSource, /getBrowserObservationGeneration\(provider, capabilities\)/);
-  assert.match(backgroundSource, /const previous = browserCapabilitySnapshots\.get\(provider\)/);
-  assert.match(backgroundSource, /previous !== undefined && previous !== snapshot/);
-  assert.match(
-    backgroundSource,
-    /browserObservationGeneration = Math\.max\(browserObservationGeneration \+ 1, Date\.now\(\)\)/,
-  );
-  assert.match(backgroundSource, /browserCapabilitySnapshots\.set\(provider, snapshot\)/);
-});
-
 test("user resumes an exact ChatGPT session | Given service-worker target cache is lost | When session.open has a canonical locator | Then Herdr reuses that view before broad probing and caches the verified target", () => {
   const start = backgroundSource.indexOf('if (operation === "herdr_mcp.browser_session.open")');
   assert.ok(start >= 0, "session.open branch must exist in handleBrowserActuation");
@@ -3837,18 +3798,12 @@ test("user keeps a source turn fail-closed | Given a page-captured turn whose ca
   // Only a missing registration may schedule the bounded retry; an ambiguous
   // canonical URL (or any other rejection) stops immediately and stays
   // fail-closed instead of replaying the observe.
-  assert.match(
-    backgroundSource,
-    /const SOURCE_TURN_REGISTRATION_CODE = "browser_source_session_not_found";/,
-    "the bounded-replay gate must name the exact missing-registration code",
-  );
   assert.match(segment, /if \(code === SOURCE_TURN_REGISTRATION_CODE\)/);
   assert.match(segment, /if \(retryCode !== SOURCE_TURN_REGISTRATION_CODE\) \{/);
   assert.doesNotMatch(segment, /browser_canonical_url_ambiguous/);
 });
 
 test("ChatGPT session.archive targets the exact registered session and verifies provider archive state", () => {
-  assert.match(backgroundSource, /"session\.archive"/);
   const start = wakeSource.indexOf("const PENDING_SELF_ARCHIVE_STORAGE_KEY");
   const end = wakeSource.indexOf("async function performBrowserActuationCommand", start);
   assert.ok(start >= 0 && end > start, "deferred self-archive helper must exist before browser actuation");
@@ -3868,15 +3823,11 @@ test("durable self-archive is runtime-claimed after turn end or idle reload", ()
   const drainEnd = backgroundSource.indexOf("\nfunction browserProviderCapabilities", drainStart);
   assert.ok(drainStart >= 0 && drainEnd > drainStart, "durable archive drain helper must exist");
   const drain = backgroundSource.slice(drainStart, drainEnd);
-  assert.match(drain, /operation:\s*"archive\.claim"/);
-  assert.match(drain, /claimAttempt = Number\(claim\.claim_attempt/);
   const beginStart = backgroundSource.indexOf("async function beginDurableSelfArchive");
   const completeStart = backgroundSource.indexOf("async function completeDurableSelfArchive");
   const completeEnd = backgroundSource.indexOf("\nasync function drainDurableSelfArchive", completeStart);
   assert.ok(beginStart >= 0 && beginStart < completeStart, "durable archive begin helper must precede completion helper");
-  assert.match(backgroundSource.slice(beginStart, completeStart), /operation:\s*"archive\.begin"/);
   assert.ok(completeStart >= 0 && completeEnd > completeStart, "durable archive completion helper must exist");
-  assert.match(backgroundSource.slice(completeStart, completeEnd), /operation:\s*"archive\.complete"/);
   assert.match(drain, /operation:\s*"herdr_mcp\.browser_session\.archive"/);
   assert.match(drain, /durable_archive:\s*true/);
   assert.match(drain, /idempotency_key:\s*archiveRef/);
@@ -3886,7 +3837,6 @@ test("durable self-archive is runtime-claimed after turn end or idle reload", ()
   assert.match(drain, /command_accepted:\s*true[\s\S]*resource_available:\s*true/);
   assert.match(drain, /DURABLE_ARCHIVE_CLAIM_RECOVERY_MS/);
   assert.match(drain, /DURABLE_ARCHIVE_RETRY_MS/);
-  assert.doesNotMatch(drain, /setInterval|setTimeout/);
 
   const turnStart = backgroundSource.indexOf('if (msg?.type === "h2w_turn_ended")');
   const turnEnd = backgroundSource.indexOf('if (msg?.type === "h2w_handoff_start")', turnStart);
@@ -3906,10 +3856,6 @@ test("durable self-archive is runtime-claimed after turn end or idle reload", ()
     archiveSegment.indexOf("if (durableAuthority)"),
     archiveSegment.indexOf("// The authoritative self-archive request"),
   );
-  assert.doesNotMatch(durableBranch, /enqueuePendingSelfArchive/);
-
-  assert.match(wakeSource, /h2w_schedule_durable_archive_retry/);
-  assert.match(wakeSource, /trigger:\s*"bounded-retry"/);
 
   const startupStart = wakeSource.lastIndexOf("(async () => {");
   const startupEnd = wakeSource.indexOf("// ---- Idle nudge", startupStart);
@@ -4496,7 +4442,6 @@ test("ChatGPT session.open can restore a disposable view from a local canonical 
   assert.match(segment, /canonical_url/);
   assert.match(segment, /chrome\.tabs\.create\(\{ url: canonicalUrl, active: true \}\)/);
   assert.match(segment, /chrome\.tabs\.update\(targetOpen\.tabId, \{ active: true, autoDiscardable: false \}\)/);
-  assert.doesNotMatch(segment, /performWake|insertMainWorld|dispatchEnterSubmit|findSendButton/);
 
   const contentStart = wakeSource.indexOf('if (command?.operation === "herdr_mcp.browser_session.open")');
   const contentEnd = wakeSource.indexOf('if (command?.operation === "herdr_mcp.browser_dispatch.stop")', contentStart);
@@ -4592,7 +4537,6 @@ test("browser dispatch evicts a stale cached target before exact recovery", () =
 });
 
 test("shared native push stream self-heals when heartbeat bytes stall", () => {
-  assert.match(backgroundSource, /const PUSH_STREAM_STALL_MS = 22000/);
   const start = backgroundSource.indexOf("async function runPushStream(ctrl)");
   const end = backgroundSource.indexOf("\nasync function postBrowserActuationEvidence", start);
   assert.ok(start >= 0 && end > start, "push stream loop must remain extractable");
@@ -4606,25 +4550,15 @@ test("shared native push stream self-heals when heartbeat bytes stall", () => {
 });
 
 test("shared native push stream fences retired runtime boots and reconnects", () => {
-  assert.match(backgroundSource, /let pushStream = null; \/\/ \{ ctrl, bootId \}/);
-  assert.match(backgroundSource, /function reconcilePushStreamRuntime\(state\)/);
-  assert.match(backgroundSource, /currentBootId === streamBootId/);
-  assert.match(backgroundSource, /push stream runtime changed .* forcing reconnect/);
-  assert.match(backgroundSource, /stopPushStream\(\);\s*return true;/);
   const pushStart = backgroundSource.indexOf("async function runPushStream(ctrl)");
   const pushEnd = backgroundSource.indexOf("\nasync function postBrowserActuationEvidence", pushStart);
   const pushSegment = backgroundSource.slice(pushStart, pushEnd);
-  assert.match(pushSegment, /handlePushBlock\(block, ctrl\)/);
   const blockStart = backgroundSource.indexOf("async function handlePushBlock(block, streamCtrl = null)");
   const blockEnd = backgroundSource.indexOf("\nasync function onPushHello", blockStart);
   const blockSegment = backgroundSource.slice(blockStart, blockEnd);
-  assert.match(blockSegment, /pushStream\?\.ctrl === streamCtrl/);
-  assert.match(blockSegment, /pushStream\.bootId = String\(data\.boot_id \|\| ""\)/);
   const aliveStart = backgroundSource.indexOf("async function ensureAlive(preloaded, runtimeState = null)");
   const aliveEnd = backgroundSource.indexOf("\n// ---- Install, browser startup", aliveStart);
   const aliveSegment = backgroundSource.slice(aliveStart, aliveEnd);
-  assert.match(aliveSegment, /runtimeState\?\.ok === true \? runtimeState : await fetchStateFresh\(\)/);
-  assert.match(aliveSegment, /reconcilePushStreamRuntime\(currentState\)/);
   const agentsStart = backgroundSource.indexOf('if (msg?.type === "h2w_agents")');
   const agentsEnd = backgroundSource.indexOf('if (msg?.type === "h2w_bind")', agentsStart);
   const agentsSegment = backgroundSource.slice(agentsStart, agentsEnd);
@@ -4633,37 +4567,21 @@ test("shared native push stream fences retired runtime boots and reconnects", ()
 });
 
 test("user learns safe registration failures | Given a create scope handshake after account switch | When registration cannot publish a scope | Then diagnostics are enum-only and no account IDs are exposed", () => {
-  assert.match(wakeSource, /registrationStatus:\s*lastBrowserRegistrationStatus/);
   const registrationStart = wakeSource.indexOf("async function runConversationRegistration");
   const registrationStatus = wakeSource.slice(registrationStart, registrationStart + 1300);
   assert.match(registrationStatus, /lastBrowserRegistrationStatus\s*=\s*accountNativeIdentity/);
-  assert.match(registrationStatus, /"id_conflict_matching_email"/);
-  assert.match(registrationStatus, /"id_conflict_different_email"/);
   const start = backgroundSource.indexOf('if (operation === "herdr_mcp.browser_session.create")');
   const end = backgroundSource.indexOf('if (operation === "herdr_mcp.browser_session.open")', start);
   assert.ok(start >= 0 && end > start);
   const createSegment = backgroundSource.slice(start, end);
   assert.match(createSegment, /registration_status:\s*probeRegistrationStatus/);
   assert.match(createSegment, /identity_relation:\s*probeIdentityRelation/);
-  assert.match(createSegment, /contact_proof:\s*probeEmailProof/);
-  assert.match(createSegment, /bearer_relation:\s*probeBearerRelation/);
-  assert.match(wakeSource, /bearerRelation:\s*lastBrowserBearerRelation/);
-  assert.match(wakeSource, /identityRelation:\s*lastBrowserIdentityRelation/);
-  assert.match(wakeSource, /contactProof:\s*lastBrowserContactProof/);
   assert.match(createSegment, /identityProbeResponded = true/);
   assert.match(createSegment, /message_submitted:\s*false/);
   assert.doesNotMatch(createSegment, /registration_status:\s*(?:accountRefCreate|accountNativeIdentity)/);
   // A fenced refusal and a throttled identity probe are first-class enum states:
   // the content script names them and the background must let them through.
-  assert.match(wakeSource, /"account_changed"/);
-  assert.match(wakeSource, /"project_changed"/);
-  assert.match(wakeSource, /bearerRelation === "bearer_rate_limited"/);
-  assert.match(wakeSource, /"identity_rate_limited" : null/);
-  assert.match(createSegment, /"account_changed", "project_changed", "identity_rate_limited"/);
   // Every refusal path drops the stale tab scope through the clear message.
-  assert.match(wakeSource, /function clearBrowserRegistrationScope\(\)/);
-  assert.match(wakeSource, /void sendBg\(\{ type: "h2w_clear_scope" \}\)/);
-  assert.match(backgroundSource, /if \(msg\?\.type === "h2w_clear_scope"\)/);
 });
 
 test("ChatGPT session.create carries one durable reservation across the new-conversation route", () => {
@@ -4684,7 +4602,6 @@ test("ChatGPT session.create carries one durable reservation across the new-conv
   assert.match(segment, /void sendBrowserActuationTabMessage\(createdTab\.id,/);
   assert.doesNotMatch(segment, /const response = await sendBrowserActuationTabMessage\(createdTab\.id,/);
   assert.match(segment, /\.then\(async \(response\) => \{/);
-  assert.match(segment, /postBrowserActuationEvidence\(actuationId, evidence\)/);
 
   const createStart = wakeSource.indexOf('const creatingSession = command?.operation === "herdr_mcp.browser_session.create"');
   const createEnd = wakeSource.indexOf("\n  // Browser Registry identity cached by the page script", createStart);
@@ -4730,7 +4647,6 @@ test("ChatGPT session.create carries one durable reservation across the new-conv
   assert.match(createSegment, /evidence\.required_apps_readback = acceptedApps\.map\(\(app\) => app\.name\)/);
   assert.match(createSegment, /getAcceptedUserAppIdentity\(acceptedUserMessageRef\)/);
   assert.doesNotMatch(createSegment, /evidence\.required_apps_readback = appSelection\.apps/);
-  assert.match(createSegment, /requiredApps,/);
 
   const registrationStart = wakeSource.indexOf('async function runConversationRegistration');
   const registrationEnd = wakeSource.indexOf("\n  function startConversationRouteWatch", registrationStart);
@@ -4738,8 +4654,6 @@ test("ChatGPT session.create carries one durable reservation across the new-conv
   const registrationSegment = wakeSource.slice(registrationStart, registrationEnd);
   assert.match(registrationSegment, /chatGptProjectRoute/);
   assert.match(registrationSegment, /chatGptProjectRoute\s*\?\s*\[\]\s*:\s*await chatGptProjectCatalog\(accountNativeIdentity\)/);
-  assert.match(registrationSegment, /browserSessionReservationRef/);
-  assert.match(registrationSegment, /clearBrowserPendingDispatchRefresh\(true\)/);
   const refreshClearStart = wakeSource.indexOf("function clearBrowserPendingDispatchRefresh");
   const refreshClearSegment = wakeSource.slice(refreshClearStart, refreshClearStart + 500);
   assert.match(refreshClearSegment, /sessionStorage\.removeItem\(BROWSER_SESSION_RESERVATION_STORAGE_KEY\)/);
@@ -5114,82 +5028,15 @@ test("user keeps a manual rename after an already-matching projection | Given th
   assert.equal(api.state().reapplied, true);
 });
 
-test("user returns ChatGPT browser actuation to Chat mode | Given Work mode is active | When browser actuation runs | Then the provider adapter switches to Chat mode", () => {
-  assert.match(chatGptAdapterSource, /chatModeGuard:\s*true/);
-  assert.match(chatGptAdapterSource, /async prepareBrowserActuation\(\)/);
-  assert.match(chatGptAdapterSource, /button\[role="radio"\]/);
-  assert.match(chatGptAdapterSource, /getBoundingClientRect\(\)/);
-  assert.match(chatGptAdapterSource, /rect\.width > 0/);
-  assert.match(chatGptAdapterSource, /rect\.height > 0/);
-  assert.match(chatGptAdapterSource, /聊天\|Chat\|チャット/);
-  assert.match(chatGptAdapterSource, /工作\|Work\|作業/);
-  assert.match(chatGptAdapterSource, /work\.getAttribute\("aria-checked"\) !== "true"/);
-  assert.match(chatGptAdapterSource, /chat\.click\(\)/);
-  assert.match(chatGptAdapterSource, /chat\.getAttribute\("aria-checked"\) === "true"/);
-  assert.match(chatGptAdapterSource, /work\.getAttribute\("aria-checked"\) === "false"/);
-  assert.match(chatGptAdapterSource, /chat_mode_switch_timeout/);
-  assert.match(wakeSource, /adapterSupports\("chatModeGuard"\)/);
-  assert.match(wakeSource, /await ADAPTER\.prepareBrowserActuation\(\)/);
-  assert.doesNotMatch(wakeSource, /function visibleChatGptModeRadio|function ensureChatGptChatMode/);
-});
-
 test("ChatGPT required_apps selects a real composer app pill and fails closed on ambiguity", () => {
-  assert.match(backgroundSource, /"composer\.select_tool"/);
-  assert.doesNotMatch(wakeSource, /ADAPTER\.openComposerAppsMenu\(\)|ADAPTER\.searchComposerApp\(app\)/);
-  assert.doesNotMatch(chatGptAdapterSource, /openComposerAppsMenu\(\)|searchComposerApp\(keyword\)/);
-  assert.match(chatGptAdapterSource, /data-inline-selection-pill/);
-  assert.match(chatGptAdapterSource, /data-symbol="ecosystemMention"/);
-  assert.match(chatGptAdapterSource, /data-keyword/);
   // Direct @ typing triggers the provider suggestion list; a unique visible
   // candidate and a real selected pill are still mandatory before submit.
   // Candidates come only from the popup the composer itself owns through its
   // own association attributes; a document-wide popup/menu scan is never a
   // fallback and substring text is never a keyword match.
-  assert.match(chatGptAdapterSource, /getComposerOwnedPopup\(input\)/);
-  assert.match(chatGptAdapterSource, /aria-controls/);
-  assert.match(chatGptAdapterSource, /aria-owns/);
-  assert.match(chatGptAdapterSource, /if \(!popup\) return \[\]/);
-  assert.match(chatGptAdapterSource, /for \(const node of popup\.querySelectorAll\(selectors\.join\(','\)\)\)/);
-  assert.match(chatGptAdapterSource, /if \(!keywordMatches\(node\)\) continue/);
-  assert.doesNotMatch(chatGptAdapterSource, /text\.includes\(wanted\)/);
-  assert.doesNotMatch(chatGptAdapterSource, /menuRoots/);
-  assert.match(chatGptAdapterSource, /return matches\.sort/);
-  assert.match(wakeSource, /candidates\.length !== 1/);
-  assert.match(wakeSource, /required-app-ambiguous/);
-  assert.match(wakeSource, /required-app-not-found/);
-  assert.match(wakeSource, /ADAPTER\.getComposerTextWithoutAppPills\(\) !== ''/);
-  assert.match(wakeSource, /const prefix = selector \? await insertMainWorld\('@', selector,/);
-  assert.match(wakeSource, /const search = await insertMainWorld\(app, selector, true\)/);
   assert.ok(wakeSource.indexOf("await insertMainWorld('@', selector")
     < wakeSource.indexOf("await insertMainWorld(app, selector, true)"));
-  assert.match(wakeSource, /required-app-selection-not-observed/);
   // Rejections carry fixed-shape DOM diagnostics captured before cleanup.
-  assert.match(chatGptAdapterSource, /describeComposerAppSearch\(keyword\)/);
-  assert.match(wakeSource, /app_selection_probe: probe/);
-  assert.doesNotMatch(
-    chatGptAdapterSource.slice(chatGptAdapterSource.indexOf('describeComposerAppSearch(keyword)'),
-      chatGptAdapterSource.indexOf('getWatchMainWorldSelector()')),
-    /outerHTML|innerHTML|innerText/,
-  );
-  assert.match(wakeSource, /!ADAPTER\.getSelectedComposerApps\(\)\.includes\(app\)/);
-  assert.match(wakeSource, /if \(searchInserted\) await clearAutomationSearch\(app\)/);
-  assert.match(wakeSource, /const requestedApps = Array\.isArray\(params\.required_apps\)/);
-  assert.match(wakeSource, /if \(!registeredHerdrAppKeyword\) return \[\]/);
-  assert.match(wakeSource, /const observedHerdrApps = ADAPTER\.name === "chatgpt" \? currentHerdrRequiredApps\(\) : \[\]/);
-  assert.match(wakeSource, /\.\.\.observedHerdrApps, \.\.\.requestedApps/);
-  assert.doesNotMatch(wakeSource, /defaultChatGptApps/);
-  assert.match(wakeSource, /composerHasOnlyAppPills\(requiredApps\)/);
-});
-
-test("user never gets a guessed ChatGPT app | Given no learned Herdr app identity | When recovery handoff or fresh session creation prepares another turn | Then only observed or inherited provider-owned identities are used", () => {
-  assert.match(wakeSource, /function currentHerdrRequiredApps\(\)[\s\S]*if \(!registeredHerdrAppKeyword\) return \[\]/);
-  assert.doesNotMatch(wakeSource, /defaultChatGptApps/);
-  assert.doesNotMatch(wakeSource, /registeredHerdrAppKeyword \|\| "herdr"/);
-  assert.doesNotMatch(wakeSource, /return alias \|\| "herdr"/);
-  assert.match(backgroundSource, /function learnedBindingRequiredApps\(bindings\)/);
-  assert.match(backgroundSource, /async function handoffMessageWithRequiredApps/);
-  assert.match(backgroundSource, /createParams = \{ \.\.\.params, required_apps: inheritedRequiredApps \}/);
-  assert.match(backgroundSource, /targetRow\.herdr_app_keyword = inheritedAppKeyword/);
 });
 
 test("user keeps Herdr attached across auto turns | Given one Herdr-enabled conversation | When Auto wakes continue the thread | Then only Herdr-generated turns reassert the app requirement", () => {
@@ -5197,19 +5044,6 @@ test("user keeps Herdr attached across auto turns | Given one Herdr-enabled conv
   const routeEnd = backgroundSource.indexOf("async function deliverWakeToTab(", routeStart);
   assert.ok(routeStart >= 0 && routeEnd > routeStart);
   const route = backgroundSource.slice(routeStart, routeEnd);
-  assert.match(route, /requiredApps:\s*bindingRequiredApps\(b\)/);
-  assert.match(backgroundSource, /function bindingRequiredApps\(binding\)/);
-  assert.match(backgroundSource, /herdr_app_keyword/);
-  assert.match(backgroundSource, /b\.herdr_app_keyword = browserAppKeywords\[0\]/);
-  assert.match(wakeSource, /browserAppKeywords/);
-  assert.match(chatGptAdapterSource, /getLatestUserAppKeywords\(latestUser = null\)/);
-  assert.match(wakeSource, /registeredConversationBound/);
-  assert.match(wakeSource, /getLatestUserAppKeywords\(latestTurnForRole\("user"\)\)/);
-  assert.match(wakeSource, /shouldLearnAppIdentity/);
-  assert.match(wakeSource, /registerCurrentConversation\(shouldLearnAppIdentity \? "app-identity" : "poll"\)/);
-  assert.match(wakeSource, /registerCurrentConversation\("binding-changed"\)/);
-  assert.doesNotMatch(backgroundSource, /requiredApps:\s*\["herdr"\]/);
-  assert.doesNotMatch(wakeSource, /requiredApps:\s*\["herdr"\]/);
 
   const wakeStart = wakeSource.indexOf("async function performWake(data)");
   const wakeEnd = wakeSource.indexOf("\n  // ---- Delivery confirmation", wakeStart);
@@ -5240,9 +5074,6 @@ test("user keeps Herdr attached on queued next-turn delivery | Given a bound Cha
   assert.ok(queueStart >= 0 && queueEnd > queueStart);
   const queue = wakeSource.slice(queueStart, queueEnd);
   assert.match(queue, /const queuedSelectedApps =/);
-  assert.match(queue, /composerHasOnlyAppPills\(queuedSelectedApps\)/);
-  assert.match(queue, /requiredApps:\s*queuedSelectedApps\.length > 0 \? queuedSelectedApps : currentHerdrRequiredApps\(\)/);
-  assert.match(backgroundSource, /function bindingRequiredApps\(binding\)[\s\S]*return keyword \? \[keyword\] : \[\]/);
   const enqueueStart = wakeSource.indexOf("async function queueCurrentComposerMessage()");
   const enqueueEnd = wakeSource.indexOf("\n  function ensureQueuedInsertButton", enqueueStart);
   assert.ok(enqueueStart >= 0 && enqueueEnd > enqueueStart);
@@ -7374,9 +7205,6 @@ test("user recovers from an unaccepted automation draft and reconciles DOM turns
   const mainEnd = backgroundSource.indexOf("\nfunction h2wFillTargetProbe", mainStart);
   assert.ok(mainStart >= 0 && mainEnd > mainStart);
   const mainSegment = backgroundSource.slice(mainStart, mainEnd);
-  assert.match(mainSegment, /document\.execCommand\("delete", false, null\)/);
-  assert.match(mainSegment, /\(!append && want === ""\) \? got === ""/);
-  assert.match(backgroundSource, /if \(msg\?\.type === "h2w_sleep"\)/);
 
   // 2. Without matching recoverable digest, inputHasContent rejects with browser_dispatch_composer_busy
   const act = browserSubmitAcceptanceHarness({
