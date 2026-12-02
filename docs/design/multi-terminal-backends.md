@@ -41,7 +41,7 @@
 
 ## 统一接口与路由
 
-保留默认 `runtime.backend` 及旧工具准入。新增一个显式 terminal 路由，首期只公开窄的 `terminals.list/read/search` 提案，复用现有调用入口和准入层；具体 MCP 方法名与目录变动待批准。一个小型静态后端分派即可，不预建动态插件系统。后端实例由用户配置的端点别名登记；可只读探测候选，但探测不会自动开通权限。读取型聚合允许逐端点并行、有界返回部分失败；单目标操作只绑定一个端点。
+保留默认 `runtime.backend` 及旧工具准入。新增一个显式 `herdr_mcp.terminal` 路由，首期只公开窄的 `herdr_mcp.terminal.{list,read,search}` 提案，复用现有调用入口和准入层；具体 MCP 方法名与目录变动待批准。一个小型静态后端分派即可，不预建动态插件系统。后端实例由用户配置的端点别名登记；可只读探测候选，但探测不会自动开通权限。读取型聚合允许逐端点并行、有界返回部分失败；单目标操作只绑定一个端点。
 
 | 原语 | 提议合同 |
 | --- | --- |
@@ -55,7 +55,7 @@
 | `agent-detect` | 分开报告存在性、kind、前台身份与状态来源；注册、进程指纹、进程名候选的证据等级不同。对未知进程或报告归属不明返回 unknown，绝不把候选升级成可派发。 |
 | `wait-status` | 以目标代际、进程身份、dispatch 收据及基线等待明确事件、单调轮次或任务报告；区分 `completed/blocked/failed/timed_out/unknown`。能力缺失时可显式选择等待受管工作者报告；不得等待一段静默后报完成。 |
 
-`run` 创建新对象；后续 `dispatch` 将消息投递到受支持的 agent 并绑定轮次。派发编排仍由现有任务与权限层负责，不能靠原始 `send-keys` 拼装等价合同。端点探测只读且有超时；探测数据绑定端点实例、能力版本和有效期，授权按本次调用重新判定。
+`run` 创建新对象；后续 `dispatch` 将消息投递到受支持的 agent 并绑定轮次。派发编排仍由现有任务与权限层负责，不能靠原始 `send-keys` 拼装等价合同。设计目标：探测不得自启服务；外部命令使用有界预算；tmux 探测可能触发 hook，准入方式待决（见文末「待决项：tmux `CMD_AFTERHOOK` 执行模型」）；探测数据绑定端点实例、能力版本和有效期，授权按本次调用重新判定。
 
 ### 寻址
 
@@ -114,17 +114,17 @@
 
 ## 切片 1 审查结论与待决项（来自 #1121 三轮对抗审查）
 
-### 已核实的设计结论（审查确认）
+### #1121 未合入审阅快照（非已交付行为）
 
-- **`argv` 与格式串纪律**：外部输入（端点别名、人类可读选择器、搜索词）不拼入 tmux 格式串或命令模板；传入 `tmux` argv 的外部数据仅限配置登记的绝对 socket 路径（`-S`）、严格 `%<数字>`（`-t`）和有界行数（`-S -<N>`）；格式串仅用常量与 `\x1f` 分隔，杜绝 `#()` 注入路径。
+- **`argv` 与格式串纪律**：外部输入（端点别名、人类可读选择器、搜索词）不拼入 tmux 格式串或命令模板；传入 `tmux` argv 的外部数据仅限配置登记的绝对 socket 路径（`-S`）、严格 `%<数字>`（`-t`）和有界行数（`-S -<N>`）；格式串仅用常量模板（含内部随机 nonce）与 `\x1f` 分隔，杜绝 `#()` 注入路径。
 - **随机 nonce 帧标记**：单连接 `display-message PRE ; capture-pane ; display-message POST` 采用 `getrandom` 生成的 128-bit 随机小写 hex nonce；解析仅检验首尾行并核对 9 字段 `\x1f` 结构与服务端/窗格身份，stdout 截断时完全不采信 `POST`，防止普通 pane 正文伪造完整标记。
-- **漂移与截断语义**：单次抓屏完整度仅依据该次调用内的实时 `PRE`/`POST` 标记，不沿用先前 `list-panes` 快照；漂移比较覆盖 `alternate_on`、`history_size`、`history_limit`、`pane_height` 四项；状态判定严格遵循以下优先级：`unavailable`（`history` 模式下处于或切入 alternate screen）→ `truncated`（任一截断条件或 `history_size >= history_limit`）→ `unknown`（四项元数据漂移或缺少 `POST` 标记）→ `complete`。
+- **漂移与截断语义**：单次抓屏完整度仅依据该次调用内的实时 `PRE`/`POST` 标记，不沿用先前 `list-panes` 快照；漂移比较覆盖 `alternate_on`、`history_size`、`history_limit`、`pane_height` 四项；状态判定严格遵循以下优先级：`unavailable`（`history` 模式下处于或切入 alternate screen）→ `truncated`（stdout/行/字节截断（含 stdout 截断导致的缺 `POST`）或仅 `history` 模式下 `history_limit > 0` 且 `history_size >= history_limit`）→ `unknown`（四项元数据漂移）→ `complete`；无截断时缺少或损坏 `POST` 标记直接按解析失败拒绝，不泛称为 `unknown`。
 - **配置兼容与手动降级**：`config.json` 顶层保持 `deny_unknown_fields` 严格校验（避免拼写错误静默回退到默认后端或静默丢弃端点），空 `terminals` 时省略序列化；若写入非空 `terminals.tmux` 后需降级至 `v1.3.0` 及更早版本，必须先手动删除 `config.json` 中的 `terminals` 段。
-- **准入模型**：仅 `config.json` 显式登记的本地端点可读（不自动发现、不读默认 socket），面向本机回环调用方（含免 bearer 的回环 `/mcp` 与本地 Unix IPC CLI）开放；非回环与 Edge/relay 调用方拟在本地服务端拒绝（`local_loopback_required`），且该准入判断必须前移到任何持久化账本（`client_request_id`）查询、预留与工具执行之前。更细粒度的端点/对象 allowlist、Edge/relay 放行条件与聚合范围跟踪于 #1122（`v1.4.0`）。
+- **准入模型**：仅 `config.json` 显式登记的本地端点可读（不自动发现、不读默认 socket），面向本机回环调用方（含免 bearer 的回环 `/mcp` 与本地 Unix IPC CLI）开放；在 #1121 审阅快照中，非回环与 Edge/relay 调用方在普通 relay handler 被拒绝（`local_loopback_required`），但同范围匹配 `client_request_id` 键可先重放已结算成功摘要（不含窗格正文、不执行 tmux）；将准入判断前移到任何持久化账本查询、预留与工具执行之前属于待做修法。更细粒度的端点/对象 allowlist、Edge/relay 放行条件与聚合范围跟踪于 #1122（`v1.4.0`）。
 
 ### 待决项：tmux `CMD_AFTERHOOK` 执行模型
 
-- **实测与源码事实**：上游 tmux 3.6b（`cmd-queue.c`）在执行带 `CMD_AFTERHOOK` 标记的命令（包含 `display-message`、`list-panes`、`capture-pane`、`list-sessions`、`list-windows`、`show-options`/`show-hooks`）时，会按当前会话选取并触发对应的 `after-*` hook。探测命令自身（如 `display-message`、`list-sessions`）会在会话级检查完成前就先触发当前会话的 `after-*` hook，且检查与抓屏之间亦存在 hook 变更窗口；因此**「先检查再拒绝」做不到严密**。
+- **上游源码与静态审查事实**：上游 tmux 3.6b（`cmd-queue.c`）在执行带 `CMD_AFTERHOOK` 标记的命令（包含 `display-message`、`list-panes`、`capture-pane`、`list-sessions`、`list-windows`、`show-options`/`show-hooks`）时，按命令目标或当前上下文选会话，有配置且未屏蔽时可触发对应的 `after-*` hook。探测命令自身（如 `display-message`、`list-sessions`）会在会话级检查完成前就先触发当前会话的 `after-*` hook，且检查与抓屏之间亦存在 hook 变更窗口；因此**「先检查再拒绝」做不到严密**。
 - **两个候选模型（待拍板）**：
   1. **只准入受管隔离端点**：仅允许接入由 runtime 创建或独立隔离配置的 tmux socket/实例，不直接接入用户任意既有 tmux 会话。代价：失去直接观测用户已有 tmux 会话的能力，并引入受管实例生命周期管理成本；收益：可将自定义 hook 触发面收敛在受管实例内。
   2. **登记即确认为信任边界**：将用户显式登记本地 socket 视为确认接受该 socket 既有配置与 hook 行为，不再以 `show-hooks` 探针冒充纯读保证。代价：无法在协议层阻止已登记会话的 `after-*` hook 执行；收益：实现简单，可直接只读观测用户既有 tmux 会话。
