@@ -6,7 +6,7 @@
 
 ## v1.3.1 — 2026-12-02
 
-1.3.1 维护版发布说明见 [docs/releases/v1.3.1.md](docs/releases/v1.3.1.md)（升级路径、Edge Worker 与浏览器扩展升级说明、待补队列、兼容性与已知问题以该文件为准）；本节汇总当前 `v1.3.0..main` 已合入的 17 项变更（其余队列项合入后将在定版前补充）。
+1.3.1 维护版发布说明见 [docs/releases/v1.3.1.md](docs/releases/v1.3.1.md)（升级路径、Edge Worker 与浏览器扩展升级说明、待补队列、兼容性与已知问题以该文件为准）；本节汇总当前 `v1.3.0..main` 已合入的 18 项变更（其余队列项合入后将在定版前补充）。
 
 - **跨设备观察、派发与 OSC 7501/7577（#1115 / #1117，关联 #1113、#1111）：** `core:<t>` 与远端 `core:<machine>/<t>` 派发支持以 OSC 7501 结构化 `status`/`turn` 判定完结（`status_source="osc7501"`，显式 `report` 仍优先，`reported=false` 退回只认 `report`；`idle` 走 `if='idle'` 原子投递、`done` 直发并防 `send_turn` 漂移、忙目标拒绝 `target_busy`）、补齐 `#1111` `core:<t>` 父终端空闲排队投递与重启陈旧 `in_flight → uncertain` 收敛、独立出双后端 `herdr-mcp-core-task-sweeper`、并通过 `rpc.discover` 严格探测 OSC 7577 `keep` 能力（#1115）；新增远端 Herdr TUI 支持（`tui:<pane>` + 独立 `machine` / `--machine <label-or-id>` 经 `herdr --machine=<label>` 原生转发 `agent list/get`、`pane read`、`agent prompt`），sweeper 按远端结构化 `agent_status`/`completion_seq` 判完成（`status_source="remote_tui_status"`，退回 `state_change_seq` 时强制要求先观察到 `working`），解析失败或远端不可达 fail-closed 不回退本机或 Core，账本按 `(target, machine)` 隔离，并兼容 Herdr TUI 0.9.x 字母数字 pane ID（如 `w14W:p1`）（#1117）。未改 `SCHEMA_VERSION`（16）或冻结契约（epoch 6 / 18 tools）。
 - **浏览器扩展 Native Messaging 复用通道与能力门控（#1076 / #860，扩展 `0.1.254` → `0.1.256`）：** 扩展普通本地请求复用单条常驻 Native Messaging 控制端口（30s 空闲回收、序号匹配、`/push/events` 流式端口保持物理独立、`native_host_capabilities` 一次性握手与断线 `delivery_state=unknown` 语义，Rust `native_host.rs` 常驻循环服务池上限 32），消除 `localHerdrFetch` 每请求拉起短命宿主进程开销，扩展升至 `0.1.255`（#1064 随 #1076 合入）；`browser_session.archive` / `archive_status` 的两处 ChatGPT 名字判断改由 `adapterSupports` 能力位（`sessionArchive`/`sessionArchiveStatus`）门控，保持错误码不变，扩展升至 `0.1.256`（#860）。升级后须在 `chrome://extensions` 重载扩展。
