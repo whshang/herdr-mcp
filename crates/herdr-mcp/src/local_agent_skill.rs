@@ -1810,6 +1810,9 @@ mod tests {
             "herdr_mcp.core.terminals.get",
             "herdr_mcp.core.terminals.read",
             "herdr_mcp.core.terminals.send",
+            "herdr_mcp.terminal.list",
+            "herdr_mcp.terminal.read",
+            "herdr_mcp.terminal.search",
         ] {
             assert!(
                 herdr_skill.contains(required),
@@ -1830,6 +1833,9 @@ mod tests {
             "loopback_open",
             "herdr_mcp.core.status",
             "herdr_mcp.core.terminals.send",
+            "herdr_mcp.terminal.list",
+            "herdr_mcp.terminal.read",
+            "herdr_mcp.terminal.search",
         ] {
             assert!(
                 runtime_ref.contains(required),

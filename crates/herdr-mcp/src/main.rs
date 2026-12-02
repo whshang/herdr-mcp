@@ -98,6 +98,7 @@ mod tcc_broker;
 #[cfg(test)]
 mod test_env;
 mod text_transfer;
+mod tmux_terminal;
 mod update_scheduler;
 mod updater;
 mod updater_store;
