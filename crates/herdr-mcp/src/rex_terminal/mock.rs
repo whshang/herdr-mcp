@@ -1353,6 +1353,9 @@ async fn line_cap_boundary_cases_never_orphan_the_marker() {
         ("head-a\n", "tail-x\n", 1),
         // lines=3, head 2 lines, tail 1 line: exact fit for all three parts.
         ("head-a\nhead-b\n", "tail-x\n", 3),
+        // lines=4, same input: slack budget means the head is NOT re-capped
+        // and keeps its trailing newline — the welding regression case.
+        ("head-a\nhead-b\n", "tail-x\n", 4),
     ];
     for (head, tail, lines) in cases {
         let server =
@@ -1376,6 +1379,10 @@ async fn line_cap_boundary_cases_never_orphan_the_marker() {
             omitted,
             content.contains("[... omitted middle range ...]"),
             "case head={head:?} tail={tail:?} lines={lines}: omitted_middle must mirror marker presence in {content:?}"
+        );
+        assert!(
+            !content.contains("\n\n["),
+            "case head={head:?} tail={tail:?} lines={lines}: newline welding must not insert a blank line before the marker in {content:?}"
         );
         assert!(
             !content.starts_with("[... omitted middle range ...]"),

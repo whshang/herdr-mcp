@@ -1336,9 +1336,18 @@ pub async fn read_block_bounded(
             (content, false, 0, len)
         } else {
             // Room for at least one head line, the marker and the whole
-            // tail: budget the head inside what remains.
+            // tail: budget the head inside what remains. The cap preserves
+            // the input verbatim (including its trailing newline) so the
+            // `\n` count matches the visual line count exactly.
             let head_budget_lines = params.lines - tail_line_count - 1;
-            let (kept_head, _) = apply_line_cap(head_cut, head_budget_lines);
+            let capped_head = keep_freshest_lines(head_cut, head_budget_lines);
+            // The marker opens with its own `\n`: an unstripped trailing
+            // newline on the head would weld a blank line into the content
+            // and push the real line count one past the budget.
+            let kept_head = capped_head
+                .strip_suffix("\r\n")
+                .or_else(|| capped_head.strip_suffix('\n'))
+                .unwrap_or(capped_head);
             if kept_head.is_empty() {
                 let (content, _) = apply_line_cap(tail_new, params.lines);
                 let len = content.len() as u64;
@@ -1399,6 +1408,31 @@ fn apply_line_cap(content: &str, max_lines: u64) -> (String, bool) {
     }
     let keep = &lines[lines.len() - max_lines as usize..];
     (keep.join("\n"), true)
+}
+
+/// Keep the freshest `max_lines` lines of `text` as a verbatim slice of the
+/// input. Unlike [`apply_line_cap`], which joins lines back together, this
+/// preserves trailing newlines exactly — line counting for the truncated
+/// read assembly is defined over `\n` positions, and re-joining would drop
+/// a final newline and miscount the section.
+#[cfg(unix)]
+fn keep_freshest_lines(text: &str, max_lines: u64) -> &str {
+    let newline_count = text.bytes().filter(|b| *b == b'\n').count() as u64;
+    if newline_count <= max_lines {
+        return text;
+    }
+    let mut seen = 0u64;
+    let mut byte_index = 0usize;
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            seen += 1;
+            if seen == newline_count - max_lines {
+                byte_index = index + 1;
+                break;
+            }
+        }
+    }
+    &text[byte_index..]
 }
 
 // ---------------------------------------------------------------------------
@@ -1728,7 +1762,7 @@ async fn op_search(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexE
             for (index, line) in read.content.lines().enumerate() {
                 // The omission marker is a synthetic placeholder this client
                 // inserted, not terminal content: it never matches a search.
-                if line == "[... omitted middle range ...]" {
+                if line == OMITTED_MARKER.trim_matches('\n') {
                     continue;
                 }
                 if regex.is_match(line) {
