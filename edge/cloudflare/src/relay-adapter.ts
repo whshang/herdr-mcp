@@ -4,16 +4,16 @@
  * OWNERSHIP RULE: Keep every Relay Protocol v1 concept (envelope field names,
  * version strings, encode/decode, protocol-version checks and internal<->wire
  * mapping) inside this file. The Rust runtime owns the workstation-side
- * implementation in `crates/herdr-mcp/src/relay/**`; this Worker keeps an
+ * implementation in `crates/herdr-relay/src/**`; this Worker keeps an
  * isolated wire-identical port. Both sides must agree on the envelope shapes
  * and versions exported here.
  *
  * This file duplicates the canonical types from
- * crates/herdr-mcp/src/relay/protocol.rs because the Worker build is isolated
+ * crates/herdr-relay/src/protocol.rs because the Worker build is isolated
  * from the Rust project. Encode/decode/validation MUST be wire-identical:
  * protocol_version = number 1, snake_case field names, canonical kind set.
  *
- * Canonical kinds (from crates/herdr-mcp/src/relay/protocol.rs):
+ * Canonical kinds (from crates/herdr-relay/src/protocol.rs):
  *   hello, hello_ack, heartbeat, status, tool_request, tool_result,
  *   tool_error, cancel, cancel_ack
  *

@@ -72,7 +72,7 @@ const HERDR_CALL_TOP_LEVEL_ARGS: ReadonlySet<string> = new Set([
  * Bounded, control-character-free relay idempotency key.
  *
  * The 128 bound mirrors `MAX_IDEMPOTENCY_KEY_LEN` in
- * crates/herdr-mcp/src/relay/validation.rs, which the Link applies to the wire
+ * crates/herdr-relay/src/validation.rs, which the Link applies to the wire
  * `tool_request.idempotency_key` field (`1..=128` relay identifier grammar, so
  * no whitespace or control characters either). A key over that bound, wrapped
  * in whitespace, or carrying control characters was already forwarded as that
