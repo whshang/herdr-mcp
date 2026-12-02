@@ -1537,11 +1537,33 @@ fn handle_search_aggregate_with_resolver(
     for (backend, alias, socket_path) in &selected_endpoints {
         match backend {
             Backend::Tmux => {
-                if panes_truncated {
+                if panes_truncated || targets.len() >= max_panes {
                     // The pane budget is already filled by earlier endpoints:
                     // skip probing further tmux servers, but keep iterating so
                     // every selected rex endpoint is still collected below and
-                    // honestly reported as unsearched.
+                    // honestly reported as unsearched. The skipped tmux endpoint
+                    // itself is recorded too — symmetric with the rex path.
+                    panes_truncated = true;
+                    let (code, retryable, message) = if deadline_exceeded {
+                        (
+                            "deadline_exceeded",
+                            true,
+                            "overall terminal.search deadline exceeded before listing this endpoint",
+                        )
+                    } else {
+                        (
+                            "pane_budget_exhausted",
+                            false,
+                            "pane budget exhausted before this endpoint was listed; raise max_panes or narrow backend_instance",
+                        )
+                    };
+                    errors.push(json!({
+                        "backend_instance": alias,
+                        "endpoint_identity": endpoint_identity_for_socket(socket_path),
+                        "code": code,
+                        "retryable": retryable,
+                        "message": message,
+                    }));
                     continue;
                 }
                 if Instant::now() >= deadline {
@@ -1692,10 +1714,38 @@ fn handle_search_aggregate_with_resolver(
     // chunk cannot coordinate). An endpoint whose allocation is zero is
     // reported unsearched instead of silently exceeding the caller's cap.
     #[cfg(unix)]
-    if !matches_truncated {
+    {
         let rex_endpoint_count = rex_jobs.len();
         let unsearched_budget_message = "pane budget exhausted before this endpoint was queried; raise max_panes or narrow backend_instance";
-        if rex_endpoint_count > 0 {
+        if rex_endpoint_count > 0 && matches_truncated {
+            // The tmux capture phase already hit max_matches: no rex endpoint
+            // is queried at all. They must not vanish from the answer — every
+            // one is reported, and because coverage is observably partial the
+            // truncation flags reflect it.
+            panes_truncated = true;
+            let remaining_budget_panes = max_panes.saturating_sub(tmux_consumed_panes);
+            for job in &rex_jobs {
+                let (code, message) = if remaining_budget_panes == 0 {
+                    (
+                        "pane_budget_exhausted",
+                        unsearched_budget_message.to_owned(),
+                    )
+                } else {
+                    (
+                        "match_budget_exhausted",
+                        "match budget (max_matches) exhausted during the tmux capture phase before this endpoint was queried".to_owned(),
+                    )
+                };
+                errors.push(json!({
+                    "backend_instance": job.alias,
+                    "endpoint_identity": rex_terminal::hashed_endpoint_identity(&job.socket_path),
+                    "code": code,
+                    "retryable": false,
+                    "message": message,
+                }));
+            }
+        }
+        if rex_endpoint_count > 0 && !matches_truncated {
             let mut remaining_budget_panes = max_panes.saturating_sub(tmux_consumed_panes);
             if remaining_budget_panes == 0 {
                 panes_truncated = true;
@@ -3458,6 +3508,114 @@ mod tests {
             "the rex endpoint is reported unsearched: {result}"
         );
         drop(server);
+    }
+
+    #[cfg(all(test, unix))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rex_endpoint_reported_when_tmux_hits_match_budget_first() {
+        // max_panes=1, max_matches=1 and the tmux pane yields >=2 matches:
+        // the rex endpoint is never queried, yet it must appear in errors[]
+        // and the truncation flags must reflect partial coverage.
+        let tmux_bin = match resolve_tmux_binary() {
+            Ok(bin) => bin,
+            Err(_) => {
+                eprintln!("SKIPPED: tmux executable not available");
+                return;
+            }
+        };
+        let server_fixture = live_tmux_tests::TestTmuxServer::new(&tmux_bin, "matchcap");
+        server_fixture.run(&[
+            "new-session",
+            "-d",
+            "-s",
+            "m",
+            "-x",
+            "80",
+            "-y",
+            "10",
+            "sh -c 'echo NEEDLE-one; echo NEEDLE-two; sleep 30'",
+        ]);
+        let mut terminals = TerminalsConfig::default();
+        terminals
+            .tmux
+            .insert("adev".to_owned(), server_fixture.socket_str());
+        let (server, socket) = start_mock_rex(crate::rex_terminal::mock::CANNED_SCREEN).await;
+        terminals.rex.insert("zrex".to_owned(), socket);
+
+        let result = terminal_readonly_call_with_config(
+            &terminals,
+            TERMINAL_SEARCH_METHOD,
+            &json!({"query": "NEEDLE", "max_panes": 1, "max_matches": 1}),
+        );
+        assert_eq!(result["ok"], json!(true), "{result}");
+        assert_eq!(result["matches_truncated"], json!(true), "{result}");
+        assert_eq!(result["panes_truncated"], json!(true), "{result}");
+        assert_eq!(result["incomplete"], json!(true), "{result}");
+        let errors = result["errors"].as_array().expect("errors");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e["backend_instance"] == json!("zrex")),
+            "the rex endpoint must be reported: {result}"
+        );
+        drop(server);
+    }
+
+    #[cfg(all(test, unix))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn skipped_tmux_endpoint_is_recorded_when_pane_budget_fills() {
+        // Two tmux endpoints + max_panes=1: the second endpoint is never
+        // probed, yet it must appear in errors[] as pane_budget_exhausted.
+        let tmux_bin = match resolve_tmux_binary() {
+            Ok(bin) => bin,
+            Err(_) => {
+                eprintln!("SKIPPED: tmux executable not available");
+                return;
+            }
+        };
+        let first = live_tmux_tests::TestTmuxServer::new(&tmux_bin, "skipa");
+        first.run(&[
+            "new-session",
+            "-d",
+            "-s",
+            "a",
+            "-x",
+            "80",
+            "-y",
+            "10",
+            "sh -c 'echo FIRST_PANE; sleep 30'",
+        ]);
+        let second = live_tmux_tests::TestTmuxServer::new(&tmux_bin, "skipb");
+        second.run(&[
+            "new-session",
+            "-d",
+            "-s",
+            "b",
+            "-x",
+            "80",
+            "-y",
+            "10",
+            "sh -c 'echo SECOND_PANE; sleep 30'",
+        ]);
+        let mut terminals = TerminalsConfig::default();
+        terminals.tmux.insert("aaa".to_owned(), first.socket_str());
+        terminals.tmux.insert("zzz".to_owned(), second.socket_str());
+
+        let result = terminal_readonly_call_with_config(
+            &terminals,
+            TERMINAL_SEARCH_METHOD,
+            &json!({"query": "PANE", "max_panes": 1}),
+        );
+        assert_eq!(result["ok"], json!(true), "{result}");
+        assert_eq!(result["panes_truncated"], json!(true), "{result}");
+        let errors = result["errors"].as_array().expect("errors");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e["code"] == json!("pane_budget_exhausted")
+                    && e["backend_instance"] == json!("zzz")),
+            "the skipped tmux endpoint must be recorded: {result}"
+        );
     }
 
     #[test]
