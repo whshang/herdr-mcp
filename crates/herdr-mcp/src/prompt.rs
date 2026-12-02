@@ -5312,7 +5312,7 @@ fn release_persisted(
 /// uncertain/delivered state keeps its persisted record so replay or resume
 /// can still reach it. `resumable` checkpoints persist unconditionally:
 /// releasing them would destroy the state a `DispatchReservation::Known`
-/// retry resumes from, and `result_created_spawn_resources` deliberately
+/// retry resumes from, and `result_spawn_resource_marks` deliberately
 /// excludes them.
 fn prompt_result_created_nothing(result: &Value) -> bool {
     result.get("ok").and_then(Value::as_bool) == Some(false)

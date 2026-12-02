@@ -6,9 +6,9 @@
  * for local dev via Env vars (see workstation-do.ts Env); nothing here is a
  * production tuning exercise — it is the dev scaffold default.
  *
- * Cross-checked against Cloudflare platform limits recorded in
- * docs/_wip/HERDR_MCP_SELF_UPGRADE_PLAN.md §11 (DO message 32 MiB, memory
- * 128 MB, default CPU per request 30 s). Edge defaults stay well below those.
+ * Cross-checked against Cloudflare platform limits (Durable Object message
+ * 32 MiB, memory 128 MB, default CPU per request 30 s). Edge defaults stay
+ * well below those.
  */
 
 /** Early "hello"/routing string guard lengths (log + storage hardening). */
