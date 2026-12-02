@@ -11,6 +11,38 @@ use url::Url;
 pub const DEFAULT_RUNTIME_PORT: u16 = 8772;
 pub const DEFAULT_DEV_PORT: u16 = 8872;
 
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RuntimeBackend {
+    #[default]
+    #[serde(rename = "tui")]
+    Tui,
+    #[serde(rename = "herdr-core")]
+    HerdrCore,
+}
+
+impl RuntimeBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tui => "tui",
+            Self::HerdrCore => "herdr-core",
+        }
+    }
+
+    pub const fn is_default_tui(&self) -> bool {
+        matches!(self, Self::Tui)
+    }
+
+    pub fn parse_explicit(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "tui" => Ok(Self::Tui),
+            "herdr-core" => Ok(Self::HerdrCore),
+            other => Err(format!(
+                "invalid runtime backend '{other}': expected 'tui' or 'herdr-core' (no fallback between runtimes)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
@@ -39,7 +71,7 @@ impl UpdateChannel {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Config {
     pub runtime_port: u16,
-    pub runtime_backend: crate::runtime_adapter::RuntimeBackend,
+    pub runtime_backend: RuntimeBackend,
     pub runtime_herdr_core_socket: Option<String>,
     pub dev_port: u16,
     pub update_channel: UpdateChannel,
@@ -121,7 +153,7 @@ struct JsonConfigInput {
 #[serde(default, deny_unknown_fields)]
 struct JsonRuntimeInput {
     port: Option<u16>,
-    backend: Option<crate::runtime_adapter::RuntimeBackend>,
+    backend: Option<RuntimeBackend>,
     herdr_core_socket: Option<String>,
 }
 
@@ -160,8 +192,8 @@ struct JsonConfigOutput<'a> {
 #[derive(Serialize)]
 struct JsonRuntimeOutput<'a> {
     port: u16,
-    #[serde(skip_serializing_if = "crate::runtime_adapter::RuntimeBackend::is_default_tui")]
-    backend: crate::runtime_adapter::RuntimeBackend,
+    #[serde(skip_serializing_if = "RuntimeBackend::is_default_tui")]
+    backend: RuntimeBackend,
     #[serde(skip_serializing_if = "Option::is_none")]
     herdr_core_socket: Option<&'a str>,
 }
@@ -204,7 +236,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             runtime_port: DEFAULT_RUNTIME_PORT,
-            runtime_backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            runtime_backend: RuntimeBackend::Tui,
             runtime_herdr_core_socket: None,
             dev_port: DEFAULT_DEV_PORT,
             update_channel: UpdateChannel::Stable,
@@ -986,7 +1018,7 @@ mod tests {
     fn rendered_config_round_trips() {
         let config = Config {
             runtime_port: 9000,
-            runtime_backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            runtime_backend: RuntimeBackend::Tui,
             runtime_herdr_core_socket: None,
             dev_port: 9001,
             update_channel: UpdateChannel::Preview,
@@ -1181,7 +1213,7 @@ device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
         );
 
         let hc_cfg = Config {
-            runtime_backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+            runtime_backend: RuntimeBackend::HerdrCore,
             runtime_herdr_core_socket: Some("/tmp/hc-test/default.sock".to_owned()),
             ..Config::default()
         };
