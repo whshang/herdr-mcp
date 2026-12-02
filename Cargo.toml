@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/herdr-mcp"]
+members = ["crates/herdr-mcp", "crates/herdr-relay"]
 resolver = "3"
 
 # `split-debuginfo` is intentionally not set: macOS already defaults to

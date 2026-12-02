@@ -18,8 +18,8 @@
 
 /// Delivery evidence and stable wire codes are owned by the protocol module;
 /// preserve the staged error-taxonomy API without duplicating wire literals.
-pub use crate::relay::protocol::DeliveryState;
-pub const DELIVERY_CODES: [&str; 3] = crate::relay::protocol::DELIVERY_CODES;
+pub use crate::protocol::DeliveryState;
+pub const DELIVERY_CODES: [&str; 3] = crate::protocol::DELIVERY_CODES;
 
 /// Retry safety class of an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

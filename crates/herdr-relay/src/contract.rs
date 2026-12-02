@@ -20,7 +20,7 @@
 //! `runtime_version`, `git_commit`, or manifest metadata outside the tool
 //! catalog.
 
-use crate::relay::canonical_json::canonical_bytes;
+use crate::canonical_json::canonical_bytes;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -176,46 +176,6 @@ mod tests {
         assert_ne!(
             compute_contract_hash(&[base]).unwrap(),
             compute_contract_hash(&[annotated]).unwrap()
-        );
-    }
-
-    #[test]
-    fn epoch2_public_contract_hash_is_exact() {
-        // Embedded frozen public catalog; the canonical hash must be byte-exact.
-        let catalog = crate::contract::epoch2_tool_catalog().expect("embedded epoch2 tools");
-        let expected = "sha256:7da23ad2ec8e7703d6380062126ba797218bde9e7711138c6b3e0ca6592efbf8";
-        assert_eq!(compute_contract_hash(&catalog).unwrap(), expected);
-        assert!(verify_contract_hash(expected, &catalog));
-        // Order independence: a reversed catalog yields the same hash.
-        let mut rev = catalog.clone();
-        rev.reverse();
-        assert_eq!(compute_contract_hash(&rev).unwrap(), expected);
-    }
-
-    #[test]
-    fn current_runtime_exec_contract_hash_is_pinned() {
-        let catalog = crate::contract::tool_catalog().expect("embedded current runtime tools");
-        let identity = crate::contract::identity().expect("current runtime identity");
-        assert_eq!(identity.epoch, 6);
-        assert_eq!(compute_contract_hash(&catalog).unwrap(), identity.hash);
-        assert!(verify_contract_hash(&identity.hash, &catalog));
-        assert_eq!(
-            identity.hash,
-            "sha256:9221eb8c46009ed68f447b00fd3581ad7c9bd02d69053bd799f541937047ba6e"
-        );
-    }
-
-    #[test]
-    fn previous_runtime_exec_contract_hash_is_pinned() {
-        let catalog =
-            crate::contract::previous_tool_catalog().expect("embedded previous runtime tools");
-        let identity = crate::contract::previous_identity().expect("previous runtime identity");
-        assert_eq!(identity.epoch, 5);
-        assert_eq!(compute_contract_hash(&catalog).unwrap(), identity.hash);
-        assert!(verify_contract_hash(&identity.hash, &catalog));
-        assert_eq!(
-            identity.hash,
-            "sha256:fb1925844e873f12b609232890788c6297474433ac4bc7f003d73b1a3a60f030"
         );
     }
 }

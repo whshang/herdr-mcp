@@ -315,7 +315,7 @@ test("user changes unrelated code | Given the Windows candidate workflow | When 
   const windows = await readFile(join(ROOT, ".github/workflows/windows-candidate.yml"), "utf8");
   assert.doesNotMatch(ci, /^\s{2}windows:\s*$/m, "ordinary CI must not unconditionally schedule Windows");
   for (const path of [
-    "crates/herdr-mcp/**",
+    "crates/**",
     "contracts/**",
     "assets/**",
     "Cargo.lock",
