@@ -14,10 +14,6 @@ debug = "line-tables-only"
 opt-level = 1
 debug = false
 
-[profile.debugging]
-inherits = "dev"
-debug = true
-
 [profile.release]
 lto = "thin"
 codegen-units = 1
