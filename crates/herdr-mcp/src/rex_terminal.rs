@@ -30,11 +30,13 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod mock;
+#[cfg(unix)]
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use sha2::Digest;
+#[cfg(unix)]
 use tokio_tungstenite::tungstenite::Message;
 
 /// API revision this client was written against (verified on preview.25).
@@ -57,6 +59,13 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub const MAX_BLOCKS_PER_ENDPOINT: usize = 100;
 pub const MAX_BLOCKS_GLOBAL: usize = 200;
+/// Session enumeration is bounded too: listing blocks costs one view plus one
+/// list_blocks roundtrip per session, so the count must stay inside the call
+/// deadline even on a busy server.
+pub const MAX_SESSIONS_PER_ENDPOINT: usize = 32;
+/// Marker inserted between head and tail pages when bytes were omitted. Its
+/// length is part of the byte budget math in `read_block_bounded`.
+pub const OMITTED_MARKER: &str = "\n[... omitted middle range ...]\n";
 
 pub const DEFAULT_READ_LINES: u64 = 120;
 pub const MAX_READ_LINES: u64 = 2000;
@@ -315,6 +324,13 @@ pub fn snapshot_id(
         hasher.update(part.as_bytes());
         hasher.update([0u8]);
     }
+    // The socket fingerprint is part of the generation: a same-path socket
+    // recreated by a restarted server must yield different snapshot ids even
+    // if instance fields ever collided.
+    hasher.update(generation.socket.dev.to_string().as_bytes());
+    hasher.update([0u8]);
+    hasher.update(generation.socket.ino.to_string().as_bytes());
+    hasher.update([0u8]);
     hasher.update(revision.to_string().as_bytes());
     hasher.update([0u8]);
     hasher.update(content.as_bytes());
@@ -555,17 +571,20 @@ pub fn admit_socket(socket_path: &Path) -> Result<SocketFingerprint, RexError> {
 // Control connection
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 type WsStream = tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>;
 
 /// One short-lived control connection. A fresh connection per operation is
 /// deliberate (the rex CLI does exactly the same): state cannot go stale
 /// because nothing is cached across calls.
+#[cfg(unix)]
 pub struct ControlConnection {
     ws: WsStream,
     next_id: u64,
     pub welcome: wire::Welcome,
 }
 
+#[cfg(unix)]
 impl ControlConnection {
     pub async fn connect(endpoint: &RexEndpoint) -> Result<Self, RexError> {
         let fingerprint = admit_socket(&endpoint.socket_path)?;
@@ -755,10 +774,12 @@ impl ControlConnection {
     }
 }
 
+#[cfg(unix)]
 fn map_ws_error(error: &tokio_tungstenite::tungstenite::Error, context: &str) -> RexError {
     RexError::new("connection_lost", format!("{context}: {error}")).retryable()
 }
 
+#[cfg(unix)]
 fn wire_close_error(
     close: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>,
 ) -> RexError {
@@ -788,6 +809,7 @@ fn wire_close_error(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+#[cfg(unix)]
 pub struct Probe {
     pub endpoint_identity: String,
     pub generation: EndpointGeneration,
@@ -795,9 +817,50 @@ pub struct Probe {
     pub negotiated_revision: u64,
 }
 
+/// The primary-listener invariant shared by `probe` and `open_read_session`:
+/// the server's primary listener must be exactly the registered Unix socket
+/// under `peer_credentials` admission. A mismatch means the registration
+/// points at something other than what the server considers its identity
+/// endpoint (restored foreign state-dir, tailnet relay, path rewrite), and
+/// nothing the server says may be trusted under this endpoint's name.
+#[cfg(unix)]
+fn verify_primary_listener(status: &Value, endpoint: &RexEndpoint) -> Result<(), RexError> {
+    let registered = endpoint.socket_path.display().to_string();
+    let primary_ok = status
+        .get("listeners")
+        .and_then(Value::as_array)
+        .map(|listeners| {
+            listeners.iter().any(|listener| {
+                listener.get("primary").and_then(Value::as_bool) == Some(true)
+                    && listener.get("transport").and_then(Value::as_str) == Some("unix")
+                    && listener.get("admission").and_then(Value::as_str) == Some("peer_credentials")
+                    && listener
+                        .get("addresses")
+                        .and_then(Value::as_array)
+                        .map(|addresses| {
+                            addresses
+                                .iter()
+                                .any(|a| a.as_str() == Some(registered.as_str()))
+                        })
+                        .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    if !primary_ok {
+        return Err(RexError::new(
+            "endpoint_mismatch",
+            format!(
+                "rex server primary listener is not the registered unix socket {registered} with peer_credentials admission"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Probe one endpoint: connect, negotiate, read `server.status`, verify the
 /// primary listener is exactly the registered Unix socket with
 /// `peer_credentials` admission. Anything else is fail-closed.
+#[cfg(unix)]
 pub async fn probe(endpoint: &RexEndpoint) -> Result<Probe, RexError> {
     let fingerprint = admit_socket(&endpoint.socket_path)?;
     let mut conn = ControlConnection::connect_with_fingerprint(endpoint, fingerprint).await?;
@@ -824,38 +887,7 @@ pub async fn probe(endpoint: &RexEndpoint) -> Result<Probe, RexError> {
                 "server.status carries no instance_id; refusing to track generations",
             ));
         }
-        // The primary listener must be the exact registered Unix socket under
-        // peer_credentials admission. A mismatch means the registration points
-        // at something other than what the server considers its identity
-        // endpoint (restored foreign state-dir, tailnet relay, path rewrite).
-        let registered = endpoint.socket_path.display().to_string();
-        let primary_ok = status
-            .get("listeners")
-            .and_then(Value::as_array)
-            .map(|listeners| {
-                listeners.iter().any(|listener| {
-                    listener.get("primary").and_then(Value::as_bool) == Some(true)
-                        && listener.get("transport").and_then(Value::as_str) == Some("unix")
-                        && listener.get("admission").and_then(Value::as_str)
-                            == Some("peer_credentials")
-                        && listener
-                            .get("addresses")
-                            .and_then(Value::as_array)
-                            .map(|addresses| {
-                                addresses.iter().any(|a| a.as_str() == Some(registered.as_str()))
-                            })
-                            .unwrap_or(false)
-                })
-            })
-            .unwrap_or(false);
-        if !primary_ok {
-            return Err(RexError::new(
-                "endpoint_mismatch",
-                format!(
-                    "rex server primary listener is not the registered unix socket {registered} with peer_credentials admission"
-                ),
-            ));
-        }
+        verify_primary_listener(&status, endpoint)?;
         Ok((instance_id, started_at, host_id))
     });
     let negotiated_revision = conn.welcome.api_revision;
@@ -880,6 +912,7 @@ pub async fn probe(endpoint: &RexEndpoint) -> Result<Probe, RexError> {
 /// Open one control connection attached to the whole server at the
 /// `session`-event scope. This is the minimal attach surface verified on a
 /// live server: it unlocks every session-scoped read method in one request.
+#[cfg(unix)]
 pub struct ReadSession {
     conn: ControlConnection,
     pub generation: EndpointGeneration,
@@ -887,6 +920,7 @@ pub struct ReadSession {
     pub negotiated_revision: u64,
 }
 
+#[cfg(unix)]
 impl fmt::Debug for ReadSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadSession")
@@ -897,6 +931,7 @@ impl fmt::Debug for ReadSession {
     }
 }
 
+#[cfg(unix)]
 pub async fn open_read_session(endpoint: &RexEndpoint) -> Result<ReadSession, RexError> {
     let fingerprint = admit_socket(&endpoint.socket_path)?;
     let mut conn = ControlConnection::connect_with_fingerprint(endpoint, fingerprint).await?;
@@ -922,6 +957,13 @@ pub async fn open_read_session(endpoint: &RexEndpoint) -> Result<ReadSession, Re
             "protocol_error",
             "server.status carries no instance_id; refusing to track generations",
         ));
+    }
+    // The read session is the identity-bearing path: it must enforce the
+    // same primary-listener invariant as `probe`, otherwise a registration
+    // pointing at the wrong server would silently read foreign sessions.
+    if let Err(error) = verify_primary_listener(&status, endpoint) {
+        conn.close().await;
+        return Err(error);
     }
     conn.call("session.attach_all", json!({"event_scope": "session"}))
         .await
@@ -951,6 +993,7 @@ pub async fn open_read_session(endpoint: &RexEndpoint) -> Result<ReadSession, Re
     })
 }
 
+#[cfg(unix)]
 impl ReadSession {
     pub async fn close(self) {
         self.conn.close().await;
@@ -1064,6 +1107,7 @@ pub struct BoundedRead {
 /// does not fit — a tail page via `blob_read` at a byte offset, so callers see
 /// both the oldest visible context and the freshest output without ever
 /// assembling the full (potentially 64 MiB) scrollback.
+#[cfg(unix)]
 pub async fn read_block_bounded(
     session: &mut ReadSession,
     session_id: &str,
@@ -1071,15 +1115,15 @@ pub async fn read_block_bounded(
     revision: u64,
     params: ReadParams,
 ) -> Result<BoundedRead, RexError> {
-    // Ask the server for at most 1.5x the caller cap so head+tail assembly
-    // stays within the caller's byte budget after overlap; the server clamps
-    // at 960 KiB itself, far above our 256 KiB maximum.
-    let format_cap = params
-        .max_bytes
-        .saturating_mul(3)
-        .saturating_div(2)
-        .min(MAX_READ_BYTES)
-        .min(SERVER_MAX_FORMAT_BYTES);
+    // Byte-budget contract: the assembled content must never exceed
+    // `params.max_bytes`, on either the complete or the truncated path.
+    //
+    // Budget split: the head page gets at most ceil(max/2) once truncation is
+    // confirmed; the tail page gets the remainder minus the omission marker.
+    // When the two windows overlap, overlap bytes are deduplicated — never
+    // concatenated twice — and `omitted_middle` is true exactly when a byte
+    // range between the windows is not shown.
+    let head_cap = params.max_bytes.min(SERVER_MAX_FORMAT_BYTES);
     let head = session
         .block_method(
             session_id,
@@ -1087,14 +1131,14 @@ pub async fn read_block_bounded(
             "format",
             json!({
                 "format": "text",
-                "max_bytes": format_cap,
+                "max_bytes": head_cap,
                 "trim": params.trim,
                 "unwrap": params.unwrap,
             }),
         )
         .await?;
 
-    let content = head
+    let raw_content = head
         .get("content")
         .and_then(Value::as_str)
         .ok_or_else(|| RexError::new("protocol_error", "format reply carries no content string"))?
@@ -1102,10 +1146,13 @@ pub async fn read_block_bounded(
     let total = head
         .get("total")
         .and_then(Value::as_u64)
-        .unwrap_or(content.len() as u64);
+        .unwrap_or(raw_content.len() as u64);
 
     if head.get("id").is_none() {
-        // Whole output in one reply.
+        // Whole output in one reply. It already fits the caller's byte budget
+        // because the server clipped it at head_cap = max_bytes; the only
+        // remaining cap is the line count.
+        let (content, line_capped) = apply_line_cap(&raw_content, params.lines);
         let snapshot = snapshot_id(
             &session.generation,
             session_id,
@@ -1116,7 +1163,7 @@ pub async fn read_block_bounded(
         return Ok(BoundedRead {
             snapshot_id: snapshot,
             total_bytes: total,
-            truncated: false,
+            truncated: line_capped,
             omitted_middle: false,
             head_bytes: content.len() as u64,
             tail_bytes: 0,
@@ -1124,14 +1171,46 @@ pub async fn read_block_bounded(
         });
     }
 
-    // Truncated: content is the head. Read the tail page via blob_read —
-    // exactly one extra page, never the full scrollback.
+    // Truncated at the server: re-budget head and tail inside max_bytes.
     let blob = head.get("id").and_then(Value::as_u64).unwrap_or(0);
-    let head_bytes = content.len() as u64;
-    let tail_budget = params.max_bytes.saturating_sub(head_bytes).max(1024);
+    let head_budget = params.max_bytes.div_ceil(2);
+    let head_cut = cut_at_budget(&raw_content, head_budget as usize);
+    let head_bytes = head_cut.len() as u64;
+
+    // Reserve the marker bytes whenever a middle range could exist; when the
+    // windows turn out to overlap the reservation is simply unused budget.
+    let marker_len = OMITTED_MARKER.len() as u64;
+    let tail_budget = params
+        .max_bytes
+        .saturating_sub(head_bytes)
+        .saturating_sub(marker_len);
+
+    if tail_budget == 0 {
+        // No room for any tail byte: return the head page alone and say so.
+        let (content, _) = apply_line_cap(head_cut, params.lines);
+        let snapshot = snapshot_id(
+            &session.generation,
+            session_id,
+            block_id,
+            revision,
+            &content,
+        );
+        return Ok(BoundedRead {
+            snapshot_id: snapshot,
+            total_bytes: total,
+            truncated: true,
+            omitted_middle: true,
+            head_bytes,
+            tail_bytes: 0,
+            content,
+        });
+    }
+
     let tail_start = total.saturating_sub(tail_budget);
-    // Overlap guard: if the head already covers the tail window, the middle
-    // does not exist.
+    // Exact overlap semantics: bytes [tail_start, head_bytes) are already in
+    // the head page; only the strictly-new suffix of the tail window may be
+    // appended, and a middle exists exactly when the tail window starts past
+    // the end of the head page.
     let omitted_middle = tail_start > head_bytes;
     let tail = session
         .block_method(
@@ -1160,34 +1239,40 @@ pub async fn read_block_bounded(
         .and_then(Value::as_str)
         .ok_or_else(|| RexError::new("protocol_error", "blob_read reply carries no data string"))?;
 
-    // Drop the first partial line of the tail page: blob offsets are byte
-    // exact but lines are not, and presenting half a line as a whole line
-    // would misnumber everything after it.
-    let tail_trimmed = match tail_data.find('\n') {
-        Some(pos) if !tail_data[..pos].contains('\n') && pos + 1 < tail_data.len() => {
-            // Only drop the prefix when the head does not already end exactly
-            // at this byte window's start (overlap → no partial line).
-            if omitted_middle || tail_start > head_bytes {
-                &tail_data[pos + 1..]
-            } else {
-                tail_data
-            }
+    // Deduplicate overlap first: only bytes at absolute offsets beyond the
+    // head page end are new content.
+    let deduped = if omitted_middle {
+        tail_data
+    } else {
+        let skip = (head_bytes - tail_start).min(tail_data.len() as u64) as usize;
+        &tail_data[skip.min(tail_data.len())..]
+    };
+    // In the omitted-middle case the tail window starts mid-line: drop the
+    // partial first line so no half line is presented as a whole one. In the
+    // overlap case the first byte continues bytes the head already showed,
+    // so the partial line belongs to the head page, not the tail.
+    let tail_new = if omitted_middle {
+        match deduped.find('\n') {
+            Some(pos) if pos + 1 < deduped.len() => &deduped[pos + 1..],
+            _ => "",
         }
-        _ => tail_data,
+    } else {
+        deduped
     };
 
-    let mut combined = String::with_capacity(content.len() + tail_trimmed.len() + 32);
-    combined.push_str(&content);
-    if omitted_middle && !tail_trimmed.is_empty() {
-        combined.push_str("\n[... omitted middle range ...]\n");
+    let mut combined = String::with_capacity(head_cut.len() + marker_len as usize + tail_new.len());
+    combined.push_str(head_cut);
+    if omitted_middle {
+        combined.push_str(OMITTED_MARKER);
     }
-    combined.push_str(tail_trimmed);
+    combined.push_str(tail_new);
+    let (content, _) = apply_line_cap(&combined, params.lines);
     let snapshot = snapshot_id(
         &session.generation,
         session_id,
         block_id,
         revision,
-        &combined,
+        &content,
     );
     Ok(BoundedRead {
         snapshot_id: snapshot,
@@ -1195,9 +1280,41 @@ pub async fn read_block_bounded(
         truncated: true,
         omitted_middle,
         head_bytes,
-        tail_bytes: tail_trimmed.len() as u64,
-        content: combined,
+        tail_bytes: tail_new.len() as u64,
+        content,
     })
+}
+
+/// Cut `text` at or before `budget` bytes, preferring a newline boundary near
+/// the end and always landing on a char boundary. Never exceeds the budget.
+#[cfg(unix)]
+fn cut_at_budget(text: &str, budget: usize) -> &str {
+    if text.len() <= budget {
+        return text;
+    }
+    let bytes = text.as_bytes();
+    // Prefer ending at a line boundary inside the final quarter of the budget.
+    let floor = budget.saturating_sub(budget / 4);
+    if let Some(pos) = bytes[floor..budget].iter().rposition(|b| *b == b'\n') {
+        return &text[..floor + pos + 1];
+    }
+    let mut end = budget;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Keep at most `max_lines` lines, dropping the oldest (terminals scroll, so
+/// the freshest lines are the tail). Returns whether lines were dropped.
+#[cfg(unix)]
+fn apply_line_cap(content: &str, max_lines: u64) -> (String, bool) {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.len() as u64 <= max_lines {
+        return (content.to_string(), false);
+    }
+    let keep = &lines[lines.len() - max_lines as usize..];
+    (keep.join("\n"), true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,26 +1324,64 @@ pub async fn read_block_bounded(
 /// The only entry point this slice exports. `operation` is one of
 /// `list` / `read` / `search`; every other verb, including anything shaped
 /// like a write, hits [`refuse_write`] semantics.
+/// Unix implementation: every operation runs inside the CALL_TIMEOUT overall
+/// deadline. Exceeding it is `deadline_exceeded` — never a silent partial
+/// success — and the partially opened control connections are dropped with
+/// the future.
+#[cfg(unix)]
 pub async fn rex_terminal_readonly_call(
     endpoint: &RexEndpoint,
     operation: &str,
     params: Value,
 ) -> Value {
-    match operation {
-        "list" => match op_list(endpoint).await {
-            Ok(value) => value,
-            Err(error) => error.to_json(),
-        },
-        "read" => match op_read(endpoint, &params).await {
-            Ok(value) => value,
-            Err(error) => error.to_json(),
-        },
-        "search" => match op_search(endpoint, &params).await {
-            Ok(value) => value,
-            Err(error) => error.to_json(),
-        },
-        other => refuse_write(other).to_json(),
+    let machine = params.get("machine").and_then(Value::as_str);
+    let result = match operation {
+        // All three read entries enforce the local-machine gate identically;
+        // list is not exempt.
+        "list" => {
+            if let Err(error) = check_local_only(machine) {
+                return error.to_json();
+            }
+            tokio::time::timeout(CALL_TIMEOUT, op_list(endpoint, &params)).await
+        }
+        "read" => tokio::time::timeout(CALL_TIMEOUT, op_read(endpoint, &params)).await,
+        "search" => tokio::time::timeout(CALL_TIMEOUT, op_search(endpoint, &params)).await,
+        other => return refuse_write(other).to_json(),
+    };
+    match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => error.to_json(),
+        Err(_) => RexError::new(
+            "deadline_exceeded",
+            format!(
+                "rex {operation} did not complete within {}s overall deadline",
+                CALL_TIMEOUT.as_secs()
+            ),
+        )
+        .retryable()
+        .to_json(),
     }
+}
+
+/// Non-Unix stub: the rex control transport this slice implements is a Unix
+/// domain socket. Windows named pipes and ssh/tailnet endpoints are out of
+/// contract by design, so non-Unix platforms get one explicit refusal rather
+/// than a half-ported client.
+#[cfg(not(unix))]
+pub async fn rex_terminal_readonly_call(
+    endpoint: &RexEndpoint,
+    operation: &str,
+    _params: Value,
+) -> Value {
+    let _ = endpoint;
+    if !matches!(operation, "list" | "read" | "search") {
+        return refuse_write(operation).to_json();
+    }
+    RexError::new(
+        "unsupported",
+        "rex read-only adapter requires a Unix domain socket transport; this platform is unsupported",
+    )
+    .to_json()
 }
 
 /// Explicit safe refusal: every write-shaped verb (input, write, resize,
@@ -1259,6 +1414,7 @@ pub fn check_local_only(machine_param: Option<&str>) -> Result<(), RexError> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn generation_json(generation: &EndpointGeneration) -> Value {
     json!({
         "instance_id": generation.instance_id,
@@ -1268,22 +1424,30 @@ fn generation_json(generation: &EndpointGeneration) -> Value {
     })
 }
 
-async fn op_list(endpoint: &RexEndpoint) -> Result<Value, RexError> {
+#[cfg(unix)]
+async fn op_list(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexError> {
+    check_local_only(params.get("machine").and_then(Value::as_str))?;
     let mut session = open_read_session(endpoint).await?;
     let result = op_list_inner(endpoint, &mut session).await;
     session.close().await;
     result
 }
 
+#[cfg(unix)]
 async fn op_list_inner(
     endpoint: &RexEndpoint,
     session: &mut ReadSession,
 ) -> Result<Value, RexError> {
     let sessions = session.list_sessions().await?;
+    let sessions_total = sessions.len();
+    let session_cap_hit = sessions_total > MAX_SESSIONS_PER_ENDPOINT;
     let mut out_sessions = Vec::new();
+    // Block caps count across the whole endpoint, not per session: a server
+    // with many small sessions must hit the same ceiling as one with a few
+    // large ones.
     let mut total_blocks = 0usize;
-    let mut endpoint_truncated = false;
-    for session_entry in &sessions {
+    let mut endpoint_truncated = session_cap_hit;
+    for session_entry in sessions.iter().take(MAX_SESSIONS_PER_ENDPOINT) {
         let session_id = session_entry
             .get("session_id")
             .and_then(Value::as_str)
@@ -1297,7 +1461,7 @@ async fn op_list_inner(
         let blocks = session.list_blocks(&session_id).await?;
         let mut out_blocks = Vec::new();
         for block in &blocks {
-            if out_blocks.len() >= MAX_BLOCKS_PER_ENDPOINT || total_blocks >= MAX_BLOCKS_GLOBAL {
+            if total_blocks >= MAX_BLOCKS_PER_ENDPOINT || total_blocks >= MAX_BLOCKS_GLOBAL {
                 endpoint_truncated = true;
                 break;
             }
@@ -1337,6 +1501,7 @@ async fn op_list_inner(
         "negotiated_revision": session.negotiated_revision,
         "sessions": out_sessions,
         "truncated": endpoint_truncated,
+        "sessions_total": sessions_total,
         "caps": {
             "max_blocks_per_endpoint": MAX_BLOCKS_PER_ENDPOINT,
             "max_blocks_global": MAX_BLOCKS_GLOBAL,
@@ -1344,6 +1509,7 @@ async fn op_list_inner(
     }))
 }
 
+#[cfg(unix)]
 async fn op_read(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexError> {
     check_local_only(params.get("machine").and_then(Value::as_str))?;
     let target_str = params
@@ -1408,6 +1574,7 @@ async fn op_read(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexErr
     result
 }
 
+#[cfg(unix)]
 async fn op_search(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexError> {
     check_local_only(params.get("machine").and_then(Value::as_str))?;
     let pattern = params

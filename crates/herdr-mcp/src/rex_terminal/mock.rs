@@ -491,7 +491,9 @@ async fn endpoint_mismatch_when_primary_listener_is_not_registered_socket() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_returns_sessions_blocks_and_identity() {
     let server = start_full_mock().await;
-    let result = op_list(&server.endpoint()).await.expect("list succeeds");
+    let result = op_list(&server.endpoint(), &json!({}))
+        .await
+        .expect("list succeeds");
     assert_eq!(result["runtime"], "rex");
     assert_eq!(result["fallback_allowed"], false);
     let sessions = result["sessions"].as_array().expect("sessions array");
@@ -590,7 +592,7 @@ async fn read_truncated_snapshot_assembles_head_and_tail_honestly() {
     // omitted middle range; the default 32 KiB window would overlap instead.
     let result = op_read(
         &server.endpoint(),
-        &json!({"target": target, "max_bytes": 40}),
+        &json!({"target": target, "max_bytes": 200}),
     )
     .await
     .expect("truncated read succeeds");
@@ -782,6 +784,190 @@ async fn cross_machine_param_is_unsupported() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_entry_also_enforces_local_machine_gate() {
+    let server = start_full_mock().await;
+    let result =
+        rex_terminal_readonly_call(&server.endpoint(), "list", json!({"machine": "other-host"}))
+            .await;
+    assert_eq!(result["error"], "unsupported");
+    // Direct op_list must refuse identically.
+    let error = op_list(&server.endpoint(), &json!({"machine": "other-host"}))
+        .await
+        .expect_err("list cross-machine must be unsupported");
+    assert_eq!(error.kind, "unsupported");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn endpoint_mismatch_refuses_list_read_and_search() {
+    // The read path must enforce the same primary-listener invariant as
+    // probe; a registration pointing at a mismatched server must fail every
+    // read entry, not just probing.
+    let server = MockServer::start(|socket_path| {
+        let mut behavior = full_behavior(CANNED_SCREEN)(socket_path);
+        let handler = behavior.handler.clone();
+        behavior.handler = Arc::new(move |method: &str, payload: &Value| {
+            if method == "server.status" {
+                let mut status = mock_status_payload(Path::new("/some/other/rex.sock"));
+                status["listeners"][0]["addresses"] = json!(["/some/other/rex.sock"]);
+                return Responder::payload(status);
+            }
+            handler(method, payload)
+        });
+        behavior
+    })
+    .await;
+    let target = canonical_address(SESSION_ID, BLOCK_ID);
+    let error = op_list(&server.endpoint(), &json!({}))
+        .await
+        .expect_err("list must fail endpoint_mismatch");
+    assert_eq!(error.kind, "endpoint_mismatch");
+    let error = op_read(&server.endpoint(), &json!({"target": target}))
+        .await
+        .expect_err("read must fail endpoint_mismatch");
+    assert_eq!(error.kind, "endpoint_mismatch");
+    let error = op_search(
+        &server.endpoint(),
+        &json!({"target": target, "pattern": "x"}),
+    )
+    .await
+    .expect_err("search must fail endpoint_mismatch");
+    assert_eq!(error.kind, "endpoint_mismatch");
+}
+
+/// Mock whose screen is longer than a small byte budget, with controlled
+/// layout so overlap and line-cap behaviors are exactly reproducible.
+fn overlap_behavior() -> impl FnOnce(&Path) -> MockBehavior {
+    |socket_path: &Path| {
+        let mut behavior = full_behavior(CANNED_SCREEN)(socket_path);
+        let socket_owned = socket_path.to_path_buf();
+        behavior.handler = Arc::new(move |method: &str, payload: &Value| {
+            let socket_owned = socket_owned.clone();
+            match method {
+                "server.status" => Responder::payload(mock_status_payload(&socket_owned)),
+                "session.attach_all" | "session.list" => Responder::payload(json!({
+                    "sessions": [{"session_id": SESSION_ID, "label": "amber-vale"}],
+                })),
+                "session.view" => Responder::payload(json!({
+                    "revision": 3, "session_id": SESSION_ID, "label": "amber-vale",
+                    "active_window_id": "window:x", "windows": [],
+                })),
+                "session.list_blocks" => Responder::payload(json!({
+                    "blocks": [mock_block_entry()],
+                })),
+                "block.method" => {
+                    let block_method = payload.get("method").and_then(Value::as_str).unwrap_or("");
+                    match block_method {
+                        // Layout: head window 40 bytes of
+                        // "aaaa…(40)\n"; total is 60. With max_bytes 90:
+                        //   head_budget = 45 → head stays 41 bytes,
+                        //   tail_budget = 90 - 41 - 33 = 16,
+                        //   tail_start = 60 - 16 = 44 > head end 41
+                        // → a genuine 3-byte middle at [41, 44). Overlap case
+                        // shifts total smaller (see overlap test below).
+                        "format" => Responder::payload(json!({
+                            "content": format!("{}\n", "a".repeat(39)),
+                            "id": 7,
+                            "total": 60,
+                        })),
+                        "blob_read" => {
+                            let offset = payload
+                                .get("args")
+                                .and_then(|a| a.get("offset"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            // Tail bytes continue the head's 'a' run: the
+                            // dedup boundary is exact byte arithmetic, so the
+                            // mock mirrors a continuous 'a' stream that ends
+                            // with a final distinct line.
+                            let data =
+                                format!("{}-tail-end\n", "a".repeat((60 - offset - 10) as usize));
+                            Responder::payload(json!({
+                                "id": 7, "data": data, "total": 60, "eof": true,
+                            }))
+                        }
+                        other => Responder::error(
+                            "method_not_found",
+                            404,
+                            format!("method not found: \"{other}\""),
+                        ),
+                    }
+                }
+                other => Responder::error(
+                    "method_not_found",
+                    404,
+                    format!("netapi: no handler for method \"{other}\""),
+                ),
+            }
+        });
+        behavior
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_never_exceeds_max_bytes_on_truncated_path() {
+    let server = MockServer::start(overlap_behavior()).await;
+    let target = canonical_address(SESSION_ID, BLOCK_ID);
+    for budget in [40u64, 90, 200] {
+        let result = op_read(
+            &server.endpoint(),
+            &json!({"target": target, "max_bytes": budget}),
+        )
+        .await;
+        match result {
+            Ok(value) => {
+                let len = value["content"].as_str().expect("content").len() as u64;
+                assert!(
+                    len <= budget,
+                    "content {len} bytes must not exceed max_bytes {budget}"
+                );
+            }
+            Err(error) => panic!("read must succeed, got {}: {}", error.kind, error.message),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_windows_never_duplicate_content() {
+    // With total 60, max_bytes 200: head_budget 100 → head keeps all 41
+    // bytes; tail_budget = 200 - 41 - 33 = 126 ≥ total, so tail_start = 0.
+    // The tail window then overlaps the head completely: nothing may be
+    // appended twice and there is no middle.
+    let server = MockServer::start(overlap_behavior()).await;
+    let target = canonical_address(SESSION_ID, BLOCK_ID);
+    let result = op_read(
+        &server.endpoint(),
+        &json!({"target": target, "max_bytes": 200}),
+    )
+    .await
+    .expect("overlap read succeeds");
+    assert_eq!(result["omitted_middle"], false);
+    let content = result["content"].as_str().expect("content");
+    // 'a'-run must appear exactly once: counting 'a' bytes bounds duplication.
+    let a_count = content.bytes().filter(|b| *b == b'a').count();
+    assert!(
+        a_count <= 60,
+        "overlap duplication would inflate the 'a' run beyond the total: {a_count} in {content:?}"
+    );
+    assert!(content.len() as u64 <= 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lines_cap_actually_limits_output_lines() {
+    let server =
+        MockServer::start(|socket_path| full_behavior("l1\nl2\nl3\nl4\nl5-end")(socket_path)).await;
+    let target = canonical_address(SESSION_ID, BLOCK_ID);
+    let result = op_read(&server.endpoint(), &json!({"target": target, "lines": 1}))
+        .await
+        .expect("read succeeds");
+    let content = result["content"].as_str().expect("content");
+    assert_eq!(content.lines().count(), 1, "lines:1 must return one line");
+    // The freshest line survives; the oldest are dropped.
+    assert!(content.contains("l5-end"), "tail line kept: {content}");
+    assert!(!content.contains("l1"), "oldest lines dropped: {content}");
+    assert_eq!(result["truncated"], true, "line capping is truncation");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hello_never_carries_token_and_mock_token_never_retained() {
     let server = start_full_mock().await;
     let conn = ControlConnection::connect(&server.endpoint())
@@ -907,7 +1093,9 @@ async fn live_isolated_server_negotiates_and_lists_empty() {
     let probe = probe(&endpoint).await.expect("probe live server");
     assert!(!probe.generation.instance_id.is_empty());
     assert!((12..=24).contains(&probe.negotiated_revision));
-    let list = op_list(&endpoint).await.expect("list live server");
+    let list = op_list(&endpoint, &json!({}))
+        .await
+        .expect("list live server");
     assert_eq!(list["runtime"], "rex");
     assert_eq!(
         list["sessions"].as_array().expect("sessions").len(),
@@ -953,7 +1141,7 @@ async fn live_isolated_server_full_read_and_search_cycle() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
 
     let endpoint = RexEndpoint::new("iso", &server.socket_path).expect("endpoint");
-    let list = op_list(&endpoint).await.expect("list");
+    let list = op_list(&endpoint, &json!({})).await.expect("list");
     let sessions = list["sessions"].as_array().expect("sessions");
     assert_eq!(sessions.len(), 1);
     assert_eq!(
