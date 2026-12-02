@@ -1206,6 +1206,25 @@ fn many_line_tail_behavior(
     head_lines: usize,
     tail_lines: usize,
 ) -> impl FnOnce(&Path) -> MockBehavior {
+    let head = {
+        let mut head = String::new();
+        for line in 0..head_lines {
+            head.push_str(&format!("head-line-{line:03}\n"));
+        }
+        head
+    };
+    let mut tail = String::from("partial-tail-start");
+    for line in 0..tail_lines {
+        tail.push_str(&format!("\ntail-line-{line:03}"));
+    }
+    tail.push('\n');
+    truncated_behavior(head, tail)
+}
+
+/// Truncated-read mock with exact head/tail payload strings: the format
+/// reply returns `head` clipped with a pagination `id`, and blob_read
+/// returns `tail` verbatim. Used to probe line-cap boundary arithmetic.
+fn truncated_behavior(head: String, tail: String) -> impl FnOnce(&Path) -> MockBehavior {
     move |socket_path: &Path| {
         let mut behavior = full_behavior(CANNED_SCREEN)(socket_path);
         let socket_owned = socket_path.to_path_buf();
@@ -1238,28 +1257,17 @@ fn many_line_tail_behavior(
                     let block_method = payload.get("method").and_then(Value::as_str).unwrap_or("");
                     match block_method {
                         "format" => {
-                            let mut head = String::new();
-                            for line in 0..head_lines {
-                                head.push_str(&format!("head-line-{line:03}\n"));
-                            }
                             // The server reports a much larger scrollback: the
                             // reply is one clipped page with a pagination id.
                             Responder::payload(json!({
-                                "content": head,
+                                "content": head.clone(),
                                 "id": 7,
                                 "total": 20000,
                             }))
                         }
-                        "blob_read" => {
-                            let mut data = String::from("partial-tail-start");
-                            for line in 0..tail_lines {
-                                data.push_str(&format!("\ntail-line-{line:03}"));
-                            }
-                            data.push('\n');
-                            Responder::payload(json!({
-                                "id": 7, "data": data, "total": 20000, "eof": true,
-                            }))
-                        }
+                        "blob_read" => Responder::payload(json!({
+                            "id": 7, "data": tail.clone(), "total": 20000, "eof": true,
+                        })),
                         other => Responder::error(
                             "method_not_found",
                             404,
@@ -1324,6 +1332,140 @@ async fn line_cap_metadata_stays_honest_when_tail_pushes_head_out() {
             );
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn line_cap_boundary_cases_never_orphan_the_marker() {
+    // Regression: the omission marker is newline-wrapped, so naive glue-then-
+    // cap assembly could leave it exactly on the content boundary, where it
+    // vanishes from lines() while the metadata still claims it. Every case
+    // below must satisfy all of: no orphan marker, content within the line
+    // cap, omitted_middle mirrors the marker, and byte split consistency.
+    let target = canonical_address(SESSION_ID, BLOCK_ID);
+    let cases: &[(&str, &str, u64)] = &[
+        // lines=2, head 2 lines, tail 1 line: no room for head+marker+tail.
+        ("head-a\nhead-b\n", "tail-x\n", 2),
+        // lines=1, head 1 line, empty tail.
+        ("head-a\n", "", 1),
+        // lines=2, head 1 line, empty tail.
+        ("head-a\n", "", 2),
+        // lines=1, both sections present.
+        ("head-a\n", "tail-x\n", 1),
+        // lines=3, head 2 lines, tail 1 line: exact fit for all three parts.
+        ("head-a\nhead-b\n", "tail-x\n", 3),
+    ];
+    for (head, tail, lines) in cases {
+        let server =
+            MockServer::start(truncated_behavior((*head).to_string(), (*tail).to_string())).await;
+        let result = op_read(
+            &server.endpoint(),
+            &json!({"target": target, "lines": lines, "max_bytes": 8192}),
+        )
+        .await
+        .expect("read succeeds");
+        let content = result["content"].as_str().expect("content");
+        let omitted = result["omitted_middle"].as_bool().expect("omitted_middle");
+        let head_bytes = result["head_bytes"].as_u64().expect("head_bytes");
+        let tail_bytes = result["tail_bytes"].as_u64().expect("tail_bytes");
+        assert!(
+            content.lines().count() as u64 <= *lines,
+            "case head={head:?} tail={tail:?} lines={lines}: line cap broken, got {}",
+            content.lines().count()
+        );
+        assert_eq!(
+            omitted,
+            content.contains("[... omitted middle range ...]"),
+            "case head={head:?} tail={tail:?} lines={lines}: omitted_middle must mirror marker presence in {content:?}"
+        );
+        assert!(
+            !content.starts_with("[... omitted middle range ...]"),
+            "case head={head:?} tail={tail:?} lines={lines}: marker must never open the content"
+        );
+        if omitted {
+            // A present marker always separates a non-empty head and tail.
+            let pos = content
+                .find("[... omitted middle range ...]")
+                .expect("marker");
+            assert!(pos > 0, "case lines={lines}: head must precede the marker");
+            assert!(
+                pos + "[... omitted middle range ...]".len() < content.len(),
+                "case lines={lines}: tail must follow the marker"
+            );
+        } else {
+            assert_eq!(
+                head_bytes + tail_bytes,
+                content.len() as u64,
+                "case lines={lines}: without a marker the byte split must be exact"
+            );
+        }
+        assert!(
+            head_bytes + tail_bytes <= content.len() as u64,
+            "case lines={lines}: byte split must fit the content"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_tail_budget_reports_head_bytes_as_returned_content() {
+    // Regression: with max_bytes small enough that no tail byte fits, the
+    // reply carries the head page alone. head_bytes must describe the
+    // post-line-cap content actually returned, never the pre-cap cut.
+    let server = MockServer::start(overlap_behavior()).await;
+    let target = canonical_address(SESSION_ID, BLOCK_ID);
+    let result = op_read(
+        &server.endpoint(),
+        &json!({"target": target, "max_bytes": 40, "lines": 1}),
+    )
+    .await
+    .expect("read succeeds");
+    let content = result["content"].as_str().expect("content");
+    let head_bytes = result["head_bytes"].as_u64().expect("head_bytes");
+    assert!(
+        content.len() <= 40,
+        "max_bytes 40 must bound the content, got {}",
+        content.len()
+    );
+    assert_eq!(
+        head_bytes,
+        content.len() as u64,
+        "head_bytes must equal the returned content length"
+    );
+    assert_eq!(result["tail_bytes"], 0);
+    assert_eq!(result["omitted_middle"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_never_matches_the_synthetic_omission_marker() {
+    // The marker is a client-side placeholder, not terminal content: even a
+    // pattern literally matching its text must return zero matches on a
+    // truncated snapshot that contains the marker.
+    let server = MockServer::start(many_line_tail_behavior(2, 30)).await;
+    let target = canonical_address(SESSION_ID, BLOCK_ID);
+    // Sanity: the snapshot does contain the marker at generous line budget.
+    let read = op_read(
+        &server.endpoint(),
+        &json!({"target": target, "max_bytes": 8192}),
+    )
+    .await
+    .expect("read succeeds");
+    assert!(
+        read["content"]
+            .as_str()
+            .expect("content")
+            .contains("omitted middle range"),
+        "fixture must actually carry the marker"
+    );
+    let search = op_search(
+        &server.endpoint(),
+        &json!({"target": target, "pattern": "omitted middle range"}),
+    )
+    .await
+    .expect("search succeeds");
+    assert_eq!(
+        search["matches"].as_array().expect("matches").len(),
+        0,
+        "synthetic placeholder lines must never be search hits"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

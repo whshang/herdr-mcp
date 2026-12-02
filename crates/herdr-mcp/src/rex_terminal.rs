@@ -1209,7 +1209,9 @@ pub async fn read_block_bounded(
             // contradict the content, which carries no OMITTED_MARKER.
             // `truncated: true` alone expresses that the tail was never read.
             omitted_middle: false,
-            head_bytes,
+            // Byte accounting tracks the content as returned, not the
+            // pre-cap head cut: the line cap can only ever drop bytes.
+            head_bytes: content.len() as u64,
             tail_bytes: 0,
             content,
         });
@@ -1253,8 +1255,15 @@ pub async fn read_block_bounded(
     let deduped = if omitted_middle {
         tail_data
     } else {
-        let skip = (head_bytes - tail_start).min(tail_data.len() as u64) as usize;
-        &tail_data[skip.min(tail_data.len())..]
+        // Align the skip forward to a char boundary: overlapping bytes may
+        // end mid-codepoint, and slicing there would panic on multi-byte
+        // UTF-8. Rounding forward can only ever drop bytes the head already
+        // displayed, never fresh content.
+        let mut skip = (head_bytes - tail_start).min(tail_data.len() as u64) as usize;
+        while skip < tail_data.len() && !tail_data.is_char_boundary(skip) {
+            skip += 1;
+        }
+        &tail_data[skip..]
     };
     // In the omitted-middle case the tail window starts mid-line: drop the
     // partial first line so no half line is presented as a whole one. In the
@@ -1281,25 +1290,66 @@ pub async fn read_block_bounded(
     // against a misbehaving server.
     let tail_new = cut_at_budget(tail_new, tail_budget as usize);
 
-    let mut combined = String::with_capacity(head_cut.len() + marker_len as usize + tail_new.len());
-    combined.push_str(head_cut);
-    if omitted_middle {
-        combined.push_str(OMITTED_MARKER);
-    }
-    combined.push_str(tail_new);
-    let (content, _) = apply_line_cap(&combined, params.lines);
-    // Line capping keeps the freshest lines, so a long tail can push the
-    // head page — and the omission marker with it — out of the content
-    // entirely. The metadata must describe the content as it actually
-    // stands: omitted_middle is true exactly while the marker survives, and
-    // the byte split is recomputed from the marker's real position.
-    let omitted_middle = content.contains(OMITTED_MARKER);
-    let (head_bytes, tail_bytes) = match content.find(OMITTED_MARKER) {
-        Some(pos) => (
-            pos as u64,
-            (content.len() - pos - OMITTED_MARKER.len()) as u64,
-        ),
-        None => (0, content.len() as u64),
+    // Structured line budgeting, never post-hoc marker detection. The
+    // assembly decides up front how many lines each section may occupy, so
+    // the marker (when present) always sits between a non-empty head and a
+    // non-empty tail, and `omitted_middle` is true exactly when the marker
+    // text is in the content. `apply_line_cap` joins lines with `\n`, which
+    // drops leading/trailing newlines of the input; because the marker is
+    // newline-wrapped, gluing everything first would let it land exactly on
+    // the content boundary and silently vanish from `lines()`.
+    let (content, omitted_middle, head_bytes_out, tail_bytes_out) = if !omitted_middle {
+        // Overlap case: no middle exists, so assembly is a plain concat and
+        // the line cap applies to the whole thing.
+        let combined = format!("{head_cut}{tail_new}");
+        let (content, _) = apply_line_cap(&combined, params.lines);
+        // The split is best-effort bookkeeping: the head portion is whatever
+        // survived of head_cut inside the final content.
+        let head_kept = content.len().min(head_cut.len()) as u64;
+        let total_len = content.len() as u64;
+        (
+            content,
+            false,
+            head_kept,
+            total_len.saturating_sub(head_kept),
+        )
+    } else {
+        let tail_line_count = tail_new.lines().count() as u64;
+        if tail_new.is_empty() {
+            // Nothing fresh in the tail window: the middle degenerates to
+            // "everything after the head", which truncation already states.
+            let (content, _) = apply_line_cap(head_cut, params.lines);
+            let head_len = content.len() as u64;
+            (content, false, head_len, 0)
+        } else if tail_line_count >= params.lines {
+            // The tail alone fills the line budget: freshest content wins,
+            // and there is no room for the marker to sit meaningfully.
+            let (content, _) = apply_line_cap(tail_new, params.lines);
+            let len = content.len() as u64;
+            (content, false, 0, len)
+        } else if params.lines - tail_line_count < 2 {
+            // Fewer than two spare lines cannot fit one head line plus the
+            // marker plus the tail: a bare marker with no head in front of
+            // it would misstate what was omitted, so the tail stands alone.
+            let (content, _) = apply_line_cap(tail_new, params.lines);
+            let len = content.len() as u64;
+            (content, false, 0, len)
+        } else {
+            // Room for at least one head line, the marker and the whole
+            // tail: budget the head inside what remains.
+            let head_budget_lines = params.lines - tail_line_count - 1;
+            let (kept_head, _) = apply_line_cap(head_cut, head_budget_lines);
+            if kept_head.is_empty() {
+                let (content, _) = apply_line_cap(tail_new, params.lines);
+                let len = content.len() as u64;
+                (content, false, 0, len)
+            } else {
+                let content = format!("{kept_head}{OMITTED_MARKER}{tail_new}");
+                let head_len = kept_head.len() as u64;
+                let tail_len = tail_new.len() as u64;
+                (content, true, head_len, tail_len)
+            }
+        }
     };
     let snapshot = snapshot_id(
         &session.generation,
@@ -1313,8 +1363,8 @@ pub async fn read_block_bounded(
         total_bytes: total,
         truncated: true,
         omitted_middle,
-        head_bytes,
-        tail_bytes,
+        head_bytes: head_bytes_out,
+        tail_bytes: tail_bytes_out,
         content,
     })
 }
@@ -1676,6 +1726,11 @@ async fn op_search(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexE
             let read = read_block_bounded(&mut session, &target.session_id, block_id, revision, read_params).await?;
             let mut block_matches = 0usize;
             for (index, line) in read.content.lines().enumerate() {
+                // The omission marker is a synthetic placeholder this client
+                // inserted, not terminal content: it never matches a search.
+                if line == "[... omitted middle range ...]" {
+                    continue;
+                }
                 if regex.is_match(line) {
                     block_matches += 1;
                     matches_out.push(json!({
