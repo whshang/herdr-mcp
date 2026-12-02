@@ -1274,6 +1274,13 @@ pub async fn read_block_bounded(
         deduped
     };
 
+    // Client-side byte backstop: a revision-window server may ignore the
+    // blob_read max_bytes hint, so the tail is clipped to its own budget
+    // before assembly. Combined with head_cut <= max/2 and the reserved
+    // marker bytes this guarantees content.len() <= params.max_bytes even
+    // against a misbehaving server.
+    let tail_new = cut_at_budget(tail_new, tail_budget as usize);
+
     let mut combined = String::with_capacity(head_cut.len() + marker_len as usize + tail_new.len());
     combined.push_str(head_cut);
     if omitted_middle {
@@ -1281,6 +1288,19 @@ pub async fn read_block_bounded(
     }
     combined.push_str(tail_new);
     let (content, _) = apply_line_cap(&combined, params.lines);
+    // Line capping keeps the freshest lines, so a long tail can push the
+    // head page — and the omission marker with it — out of the content
+    // entirely. The metadata must describe the content as it actually
+    // stands: omitted_middle is true exactly while the marker survives, and
+    // the byte split is recomputed from the marker's real position.
+    let omitted_middle = content.contains(OMITTED_MARKER);
+    let (head_bytes, tail_bytes) = match content.find(OMITTED_MARKER) {
+        Some(pos) => (
+            pos as u64,
+            (content.len() - pos - OMITTED_MARKER.len()) as u64,
+        ),
+        None => (0, content.len() as u64),
+    };
     let snapshot = snapshot_id(
         &session.generation,
         session_id,
@@ -1294,7 +1314,7 @@ pub async fn read_block_bounded(
         truncated: true,
         omitted_middle,
         head_bytes,
-        tail_bytes: tail_new.len() as u64,
+        tail_bytes,
         content,
     })
 }
@@ -1681,6 +1701,11 @@ async fn op_search(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexE
                 "matches": block_matches,
                 "snapshot_id": read.snapshot_id,
             }));
+            // The 200-match ceiling is global across the whole search, not
+            // per block: once it is hit, later blocks are never read.
+            if matches_out.len() >= 200 {
+                break;
+            }
         }
         Ok(json!({
             "runtime": "rex",

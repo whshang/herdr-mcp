@@ -858,11 +858,11 @@ fn overlap_behavior() -> impl FnOnce(&Path) -> MockBehavior {
                     let block_method = payload.get("method").and_then(Value::as_str).unwrap_or("");
                     match block_method {
                         // Layout: head window 40 bytes of
-                        // "aaaa…(40)\n"; total is 60. With max_bytes 90:
-                        //   head_budget = 45 → head stays 41 bytes,
-                        //   tail_budget = 90 - 41 - 33 = 16,
-                        //   tail_start = 60 - 16 = 44 > head end 41
-                        // → a genuine 3-byte middle at [41, 44). Overlap case
+                        // "aaaa…(39)\n"; total is 60. With max_bytes 90:
+                        //   head_budget = 45 → head stays 40 bytes,
+                        //   tail_budget = 90 - 40 - 32 = 18,
+                        //   tail_start = 60 - 18 = 42 > head end 40
+                        // → a genuine 2-byte middle at [40, 42). Overlap case
                         // shifts total smaller (see overlap test below).
                         "format" => Responder::payload(json!({
                             "content": format!("{}\n", "a".repeat(39)),
@@ -1175,8 +1175,8 @@ async fn read_enforces_max_bytes_when_server_ignores_it_without_pagination() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn overlapping_windows_never_duplicate_content() {
-    // With total 60, max_bytes 200: head_budget 100 → head keeps all 41
-    // bytes; tail_budget = 200 - 41 - 33 = 126 ≥ total, so tail_start = 0.
+    // With total 60, max_bytes 200: head_budget 100 → head keeps all 40
+    // bytes; tail_budget = 200 - 40 - 32 = 128 ≥ total, so tail_start = 0.
     // The tail window then overlaps the head completely: nothing may be
     // appended twice and there is no middle.
     let server = MockServer::start(overlap_behavior()).await;
@@ -1196,6 +1196,212 @@ async fn overlapping_windows_never_duplicate_content() {
         "overlap duplication would inflate the 'a' run beyond the total: {a_count} in {content:?}"
     );
     assert!(content.len() as u64 <= 200);
+}
+
+/// Mock whose terminal block is genuinely truncated on the server: the
+/// format reply is clipped and carries a pagination `id`, and blob_read
+/// serves a tail window built from many short numbered lines. `tail_lines`
+/// controls how many complete lines the tail window contains.
+fn many_line_tail_behavior(
+    head_lines: usize,
+    tail_lines: usize,
+) -> impl FnOnce(&Path) -> MockBehavior {
+    move |socket_path: &Path| {
+        let mut behavior = full_behavior(CANNED_SCREEN)(socket_path);
+        let socket_owned = socket_path.to_path_buf();
+        behavior.handler = Arc::new(move |method: &str, payload: &Value| {
+            let socket_owned = socket_owned.clone();
+            match method {
+                "server.status" => Responder::payload(mock_status_payload(&socket_owned)),
+                "session.attach_all" | "session.list" => Responder::payload(json!({
+                    "sessions": [{"session_id": SESSION_ID, "label": "amber-vale"}],
+                })),
+                "session.view" => Responder::payload(json!({
+                    "revision": 3,
+                    "session_id": SESSION_ID,
+                    "label": "amber-vale",
+                    "active_window_id": null,
+                    "windows": [],
+                })),
+                "session.list_blocks" => Responder::payload(json!({
+                    "blocks": [{
+                        "block_id": BLOCK_ID,
+                        "label": "shell",
+                        "creator_name": "com.superlogical.terminal",
+                        "flavor": "com.superlogical.terminal.shell",
+                        "host_id": "h",
+                        "placement": "placed",
+                        "window_id": "window:x",
+                    }],
+                })),
+                "block.method" => {
+                    let block_method = payload.get("method").and_then(Value::as_str).unwrap_or("");
+                    match block_method {
+                        "format" => {
+                            let mut head = String::new();
+                            for line in 0..head_lines {
+                                head.push_str(&format!("head-line-{line:03}\n"));
+                            }
+                            // The server reports a much larger scrollback: the
+                            // reply is one clipped page with a pagination id.
+                            Responder::payload(json!({
+                                "content": head,
+                                "id": 7,
+                                "total": 20000,
+                            }))
+                        }
+                        "blob_read" => {
+                            let mut data = String::from("partial-tail-start");
+                            for line in 0..tail_lines {
+                                data.push_str(&format!("\ntail-line-{line:03}"));
+                            }
+                            data.push('\n');
+                            Responder::payload(json!({
+                                "id": 7, "data": data, "total": 20000, "eof": true,
+                            }))
+                        }
+                        other => Responder::error(
+                            "method_not_found",
+                            404,
+                            format!("method not found: \"{other}\""),
+                        ),
+                    }
+                }
+                other => Responder::error(
+                    "method_not_found",
+                    404,
+                    format!("netapi: no handler for method \"{other}\""),
+                ),
+            }
+        });
+        behavior
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn line_cap_metadata_stays_honest_when_tail_pushes_head_out() {
+    // Regression: the tail (150 lines) dwarfs the line budget (10), so line
+    // capping evicts the head page and the omission marker entirely. The
+    // metadata must follow the content as it stands: no marker means no
+    // omitted middle, and the bytes reported are exactly the content bytes.
+    let server = MockServer::start(many_line_tail_behavior(2, 150)).await;
+    let target = canonical_address(SESSION_ID, BLOCK_ID);
+    for lines in [10u64, 120] {
+        let result = op_read(
+            &server.endpoint(),
+            &json!({"target": target, "lines": lines, "max_bytes": 8192}),
+        )
+        .await
+        .expect("read succeeds");
+        let content = result["content"].as_str().expect("content");
+        assert!(
+            content.lines().count() as u64 <= lines,
+            "lines:{lines} must cap the output, got {}",
+            content.lines().count()
+        );
+        let omitted = result["omitted_middle"].as_bool().expect("omitted_middle");
+        assert_eq!(
+            omitted,
+            content.contains("omitted middle range"),
+            "lines:{lines}: omitted_middle must mirror marker presence"
+        );
+        let head_bytes = result["head_bytes"].as_u64().expect("head_bytes");
+        let tail_bytes = result["tail_bytes"].as_u64().expect("tail_bytes");
+        if !omitted {
+            assert_eq!(
+                head_bytes, 0,
+                "lines:{lines}: no marker means no head bytes"
+            );
+            assert_eq!(
+                tail_bytes,
+                content.len() as u64,
+                "lines:{lines}: without a marker everything present is tail"
+            );
+        } else {
+            assert!(
+                head_bytes + tail_bytes <= content.len() as u64,
+                "lines:{lines}: byte split must fit the content"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_caps_oversized_blob_read_tail_client_side() {
+    // Regression (P2-A): a server that ignores the blob_read max_bytes hint
+    // and returns a far larger tail window must not inflate the assembled
+    // content past the caller's budget — the client clips the tail itself.
+    let server = MockServer::start(|socket_path| {
+        let mut behavior = full_behavior(CANNED_SCREEN)(socket_path);
+        let socket_owned = socket_path.to_path_buf();
+        behavior.handler = Arc::new(move |method: &str, payload: &Value| {
+            let socket_owned = socket_owned.clone();
+            match method {
+                "server.status" => Responder::payload(mock_status_payload(&socket_owned)),
+                "session.attach_all" | "session.list" => Responder::payload(json!({
+                    "sessions": [{"session_id": SESSION_ID, "label": "amber-vale"}],
+                })),
+                "session.view" => Responder::payload(json!({
+                    "revision": 3,
+                    "session_id": SESSION_ID,
+                    "label": "amber-vale",
+                    "active_window_id": "window:x",
+                    "windows": [],
+                })),
+                "session.list_blocks" => Responder::payload(json!({
+                    "blocks": [mock_block_entry()],
+                })),
+                "block.method" => {
+                    let block_method = payload.get("method").and_then(Value::as_str).unwrap_or("");
+                    match block_method {
+                        "format" => Responder::payload(json!({
+                            "content": "head-line-one\nhead-line-two\n",
+                            "id": 7,
+                            "total": 20000,
+                        })),
+                        "blob_read" => {
+                            // 3000 bytes regardless of the requested window:
+                            // the mock deliberately ignores max_bytes.
+                            let data = format!("{}tail-end\n", "x".repeat(3000));
+                            Responder::payload(json!({
+                                "id": 7, "data": data, "total": 20000, "eof": true,
+                            }))
+                        }
+                        other => Responder::error(
+                            "method_not_found",
+                            404,
+                            format!("method not found: \"{other}\""),
+                        ),
+                    }
+                }
+                other => Responder::error(
+                    "method_not_found",
+                    404,
+                    format!("netapi: no handler for method \"{other}\""),
+                ),
+            }
+        });
+        behavior
+    })
+    .await;
+    let target = canonical_address(SESSION_ID, BLOCK_ID);
+    let result = op_read(
+        &server.endpoint(),
+        &json!({"target": target, "max_bytes": 512}),
+    )
+    .await
+    .expect("read succeeds");
+    let content = result["content"].as_str().expect("content");
+    assert!(
+        content.len() <= 512,
+        "oversized blob tail must be clipped client-side, got {} bytes",
+        content.len()
+    );
+    assert_eq!(result["truncated"], true);
+    assert!(
+        content.contains("omitted middle range"),
+        "truncated assembly still marks the middle: {content}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
