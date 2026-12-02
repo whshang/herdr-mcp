@@ -167,15 +167,22 @@ pub fn terminal_namespace_call(
 /// namespace. Never routed, never partial: the operation is refused in full
 /// before any backend interaction.
 pub fn terminal_write_refusal(method: &str) -> Value {
+    // The method string is caller-controlled input echoed back in the error:
+    // control characters and unbounded length must never be replayed raw.
+    let sanitized: String = method
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(96)
+        .collect();
     json!({
         "ok": false,
         "code": "write_refused",
-        "method": method,
+        "method": sanitized,
         "runtime": "terminal",
         "fallback_allowed": false,
         "delivery_state": "not_delivered",
         "retryable": false,
-        "message": format!("terminal backends are strictly read-only in this slice; refusing '{method}'. Writes, input, resize, attach-mutation, data channels and CLI capture are out of contract"),
+        "message": format!("terminal backends are strictly read-only in this slice; refusing '{sanitized}'. Writes, input, resize, attach-mutation, data channels and CLI capture are out of contract"),
         "incomplete": false,
         "deadline_exceeded": false,
         "capabilities": capabilities_json(),
@@ -479,16 +486,16 @@ fn run_rex_thread(
 /// `REX_FANOUT_MAX_THREADS` per chunk. Returns the spawned handles in order.
 #[cfg(unix)]
 fn spawn_rex_jobs(
-    jobs: &[(String, String)],
+    jobs: &[(String, String, Option<Value>)],
     operation: &'static str,
     params: &Value,
     deadline: Instant,
 ) -> Vec<std::thread::JoinHandle<Result<Value, rex_terminal::RexError>>> {
     let mut handles = Vec::with_capacity(jobs.len());
-    for (alias, socket_path) in jobs {
+    for (alias, socket_path, params_override) in jobs {
         let alias = alias.clone();
         let socket_path = socket_path.clone();
-        let params = params.clone();
+        let params = params_override.clone().unwrap_or_else(|| params.clone());
         let budget = deadline.saturating_duration_since(Instant::now());
         handles.push(std::thread::spawn(move || {
             let endpoint = match RexEndpoint::new(&alias, std::path::PathBuf::from(&socket_path)) {
@@ -509,14 +516,14 @@ fn spawn_rex_jobs(
 /// that thread and drop when the operation unwinds).
 #[cfg(unix)]
 fn join_rex_jobs(
-    jobs: &[(String, String)],
+    jobs: &[(String, String, Option<Value>)],
     handles: Vec<std::thread::JoinHandle<Result<Value, rex_terminal::RexError>>>,
     deadline: Instant,
 ) -> Vec<(String, Result<Value, RexOutcome>)> {
     let grace = deadline + Duration::from_secs(2);
     let mut pending: Vec<(String, _)> = jobs
         .iter()
-        .map(|(alias, _)| alias.clone())
+        .map(|(alias, _, _)| alias.clone())
         .zip(handles)
         .collect();
     let mut done: Vec<(String, Result<Value, RexOutcome>)> = Vec::new();
@@ -577,7 +584,7 @@ fn run_rex_single(
     {
         let alias = endpoint.alias.clone();
         let socket_path = endpoint.socket_path.display().to_string();
-        let jobs = vec![(alias.clone(), socket_path)];
+        let jobs = vec![(alias.clone(), socket_path, None)];
         let deadline = Instant::now() + budget;
         let handles = spawn_rex_jobs(&jobs, operation, &params, deadline);
         // Drop the pre-constructed endpoint — validation happens inside the job.
@@ -727,10 +734,23 @@ fn handle_list(terminals: &TerminalsConfig, params: &Value, deadline: Instant) -
     let tmux_bin_needed = selected_endpoints
         .iter()
         .any(|(backend, _, _)| *backend == Backend::Tmux);
+    let rex_selected = selected_endpoints
+        .iter()
+        .any(|(backend, _, _)| *backend == Backend::Rex);
+    // A missing tmux executable must not starve rex endpoints: when both
+    // backends are registered the tmux failure degrades into per-endpoint
+    // failure summaries instead of a whole-answer error. With tmux-only
+    // selection the original fail-closed behavior is kept.
     let tmux_bin = if tmux_bin_needed {
         match resolve_tmux_binary() {
-            Ok(bin) => Some(bin),
-            Err(err) => return err.into_json(method),
+            Ok(bin) => Some(Ok(bin)),
+            Err(err) => {
+                if rex_selected {
+                    Some(Err(err))
+                } else {
+                    return err.into_json(method);
+                }
+            }
         }
     } else {
         None
@@ -767,7 +787,25 @@ fn handle_list(terminals: &TerminalsConfig, params: &Value, deadline: Instant) -
                     }));
                     continue;
                 }
-                let tmux_bin = tmux_bin.as_ref().expect("tmux binary resolved when needed");
+                let tmux_bin = match tmux_bin
+                    .as_ref()
+                    .expect("tmux resolution recorded when needed")
+                {
+                    Ok(bin) => bin,
+                    Err(err) => {
+                        partial_failures += 1;
+                        endpoint_summaries.push(json!({
+                            "ok": false,
+                            "backend_kind": "tmux",
+                            "backend_instance": alias,
+                            "endpoint_identity": endpoint_identity_for_socket(socket_path),
+                            "code": err.code,
+                            "retryable": err.retryable,
+                            "message": err.message,
+                        }));
+                        continue;
+                    }
+                };
                 match probe_and_list_endpoint(tmux_bin, alias, socket_path, deadline) {
                     Ok((probe, panes)) => {
                         endpoint_summaries.push(json!({
@@ -834,8 +872,12 @@ fn handle_list(terminals: &TerminalsConfig, params: &Value, deadline: Instant) -
                 }
                 continue;
             }
-            let handles = spawn_rex_jobs(&chunk, "list", &rex_params, deadline);
-            for (alias, outcome) in join_rex_jobs(&chunk, handles, deadline) {
+            let chunk_jobs: Vec<(String, String, Option<Value>)> = chunk
+                .iter()
+                .map(|(alias, socket)| (alias.clone(), socket.clone(), None))
+                .collect();
+            let handles = spawn_rex_jobs(&chunk_jobs, "list", &rex_params, deadline);
+            for (alias, outcome) in join_rex_jobs(&chunk_jobs, handles, deadline) {
                 let socket_path = chunk
                     .iter()
                     .find(|(a, _)| a == &alias)
@@ -1425,10 +1467,19 @@ fn handle_search_aggregate(
     let tmux_bin_needed = selected_endpoints
         .iter()
         .any(|(backend, _, _)| *backend == Backend::Tmux);
+    let rex_selected = selected_endpoints
+        .iter()
+        .any(|(backend, _, _)| *backend == Backend::Rex);
     let tmux_bin = if tmux_bin_needed {
         match resolve_tmux_binary() {
-            Ok(bin) => Some(bin),
-            Err(err) => return err.into_json(method),
+            Ok(bin) => Some(Ok(bin)),
+            Err(err) => {
+                if rex_selected {
+                    Some(Err(err))
+                } else {
+                    return err.into_json(method);
+                }
+            }
         }
     } else {
         None
@@ -1458,7 +1509,22 @@ fn handle_search_aggregate(
                     }));
                     break;
                 }
-                let tmux_bin = tmux_bin.as_ref().expect("tmux binary resolved when needed");
+                let tmux_bin = match tmux_bin
+                    .as_ref()
+                    .expect("tmux resolution recorded when needed")
+                {
+                    Ok(bin) => bin,
+                    Err(err) => {
+                        errors.push(json!({
+                            "backend_instance": alias,
+                            "endpoint_identity": endpoint_identity_for_socket(socket_path),
+                            "code": err.code,
+                            "retryable": err.retryable,
+                            "message": err.message,
+                        }));
+                        continue;
+                    }
+                };
                 match probe_and_list_endpoint(tmux_bin, alias, socket_path, deadline) {
                     Ok((probe, panes)) => {
                         for pane in panes {
@@ -1502,6 +1568,7 @@ fn handle_search_aggregate(
     let mut truncated_panes = 0usize;
     let mut seen_pane_keys: BTreeSet<(String, String)> = BTreeSet::new();
 
+    let mut tmux_consumed_panes = 0usize;
     for (probe, pane) in targets {
         // Extra guard: never search the same real (endpoint_identity, %pane_id) twice.
         if !seen_pane_keys.insert((probe.endpoint_identity.clone(), pane.pane_id.clone())) {
@@ -1516,10 +1583,18 @@ fn handle_search_aggregate(
                 "code": "deadline_exceeded",
                 "message": "overall terminal.search deadline exceeded before capturing remaining panes",
             }));
+            panes_truncated = true;
             break;
         }
         searched_panes += 1;
-        let tmux_bin = tmux_bin.as_ref().expect("tmux binary resolved when needed");
+        tmux_consumed_panes += 1;
+        let tmux_bin = match tmux_bin
+            .as_ref()
+            .expect("tmux resolution recorded when needed")
+        {
+            Ok(bin) => bin,
+            Err(_) => unreachable!("no tmux targets are collected when the binary is missing"),
+        };
         match capture_pane_snapshot(tmux_bin, &probe, &pane, source, lines, max_bytes, deadline) {
             Ok(snapshot) => {
                 if !snapshot.complete {
@@ -1568,79 +1643,154 @@ fn handle_search_aggregate(
     }
 
     // Rex fan-out: endpoint-wide aggregate searches, one runtime thread per
-    // endpoint. Their matches merge into the unified result under the same caps.
+    // endpoint. The pane budget is global across every backend: after the
+    // tmux capture phase consumed its share, the remaining budget is
+    // pre-allocated across rex endpoints (endpoints within one parallel
+    // chunk cannot coordinate). An endpoint whose allocation is zero is
+    // reported unsearched instead of silently exceeding the caller's cap.
     #[cfg(unix)]
     if !matches_truncated {
-        let mut rex_params = object.clone();
-        rex_params.remove("machine");
-        let rex_params = Value::Object(rex_params);
-        let jobs: Vec<(String, String)> = rex_jobs
-            .iter()
-            .map(|job| (job.alias.clone(), job.socket_path.clone()))
-            .collect();
-        // Each rex endpoint enforces the global caps itself; the router re-caps
-        // the merge below, so a fat endpoint can never starve the others.
-        for chunk in jobs.chunks(REX_FANOUT_MAX_THREADS).map(|c| c.to_vec()) {
-            if Instant::now() >= deadline {
-                deadline_exceeded = true;
-                for (alias, socket_path) in &chunk {
+        let rex_endpoint_count = rex_jobs.len();
+        let unsearched_budget_message = "pane budget exhausted before this endpoint was queried; raise max_panes or narrow backend_instance";
+        if rex_endpoint_count > 0 {
+            let mut remaining_budget_panes = max_panes.saturating_sub(tmux_consumed_panes);
+            if remaining_budget_panes == 0 {
+                panes_truncated = true;
+                for job in &rex_jobs {
                     errors.push(json!({
-                        "backend_instance": alias,
-                        "endpoint_identity": rex_terminal::hashed_endpoint_identity(socket_path),
-                        "code": "deadline_exceeded",
-                        "message": "overall terminal.search deadline exceeded before querying this endpoint",
+                        "backend_instance": job.alias,
+                        "endpoint_identity": rex_terminal::hashed_endpoint_identity(&job.socket_path),
+                        "code": "pane_budget_exhausted",
+                        "retryable": false,
+                        "message": unsearched_budget_message,
                     }));
                 }
-                continue;
-            }
-            let handles = spawn_rex_jobs(&chunk, "search", &rex_params, deadline);
-            for (alias, outcome) in join_rex_jobs(&chunk, handles, deadline) {
-                let socket_path = chunk
+            } else {
+                // Pre-allocate per endpoint: the first `remaining` endpoints
+                // (in deterministic registry order) receive an even share,
+                // the rest are reported unsearched.
+                let funded = rex_endpoint_count.min(remaining_budget_panes);
+                let mut allocations: Vec<usize> = Vec::with_capacity(rex_endpoint_count);
+                for index in 0..rex_endpoint_count {
+                    let endpoints_left = funded - index;
+                    if endpoints_left == 0 {
+                        allocations.push(0);
+                        continue;
+                    }
+                    let share = remaining_budget_panes / endpoints_left;
+                    allocations.push(share);
+                    remaining_budget_panes = remaining_budget_panes.saturating_sub(share);
+                }
+                let jobs: Vec<(String, String, Option<Value>)> = rex_jobs
                     .iter()
-                    .find(|(a, _)| a == &alias)
-                    .map(|(_, s)| s.clone())
-                    .unwrap_or_default();
-                match outcome {
-                    Ok(value) => {
-                        searched_panes += value["searched_panes"].as_u64().unwrap_or(0) as usize;
-                        truncated_panes += value["truncated_panes"].as_u64().unwrap_or(0) as usize;
-                        if value["panes_truncated"].as_bool().unwrap_or(false) {
-                            panes_truncated = true;
+                    .zip(allocations.iter())
+                    .map(|(job, allocation)| {
+                        if *allocation == 0 {
+                            (job.alias.clone(), job.socket_path.clone(), None)
+                        } else {
+                            let mut per_endpoint = object.clone();
+                            per_endpoint.remove("machine");
+                            per_endpoint.insert(
+                                "max_panes".to_owned(),
+                                Value::Number((*allocation as u64).into()),
+                            );
+                            (
+                                job.alias.clone(),
+                                job.socket_path.clone(),
+                                Some(Value::Object(per_endpoint)),
+                            )
                         }
-                        if value["matches_truncated"].as_bool().unwrap_or(false) {
-                            matches_truncated = true;
+                    })
+                    .collect();
+                for (job, allocation) in rex_jobs.iter().zip(allocations.iter()) {
+                    if *allocation == 0 {
+                        panes_truncated = true;
+                        errors.push(json!({
+                            "backend_instance": job.alias,
+                            "endpoint_identity": rex_terminal::hashed_endpoint_identity(&job.socket_path),
+                            "code": "pane_budget_exhausted",
+                            "retryable": false,
+                            "message": unsearched_budget_message,
+                        }));
+                    }
+                }
+                let funded_jobs: Vec<(String, String, Option<Value>)> = jobs
+                    .into_iter()
+                    .filter(|(_, _, params)| params.is_some())
+                    .collect();
+                let base_params = {
+                    let mut base = object.clone();
+                    base.remove("machine");
+                    Value::Object(base)
+                };
+                for chunk in funded_jobs
+                    .chunks(REX_FANOUT_MAX_THREADS)
+                    .map(|c| c.to_vec())
+                {
+                    if Instant::now() >= deadline {
+                        deadline_exceeded = true;
+                        for (alias, socket_path, _) in &chunk {
+                            errors.push(json!({
+                                "backend_instance": alias,
+                                "endpoint_identity": rex_terminal::hashed_endpoint_identity(socket_path),
+                                "code": "deadline_exceeded",
+                                "message": "overall terminal.search deadline exceeded before querying this endpoint",
+                            }));
                         }
-                        if let Some(rex_matches) = value["matches"].as_array() {
-                            for entry in rex_matches {
-                                if matches.len() >= max_matches {
-                                    matches_truncated = true;
-                                    break;
+                        continue;
+                    }
+                    let handles = spawn_rex_jobs(&chunk, "search", &base_params, deadline);
+                    for (alias, outcome) in join_rex_jobs(&chunk, handles, deadline) {
+                        let socket_path = chunk
+                            .iter()
+                            .find(|(a, _, _)| a == &alias)
+                            .map(|(_, s, _)| s.clone())
+                            .unwrap_or_default();
+                        match outcome {
+                            Ok(value) => {
+                                searched_panes +=
+                                    value["searched_panes"].as_u64().unwrap_or(0) as usize;
+                                truncated_panes +=
+                                    value["truncated_panes"].as_u64().unwrap_or(0) as usize;
+                                if value["panes_truncated"].as_bool().unwrap_or(false) {
+                                    panes_truncated = true;
                                 }
-                                matches.push(entry.clone());
+                                if value["matches_truncated"].as_bool().unwrap_or(false) {
+                                    matches_truncated = true;
+                                }
+                                if let Some(rex_matches) = value["matches"].as_array() {
+                                    for entry in rex_matches {
+                                        if matches.len() >= max_matches {
+                                            matches_truncated = true;
+                                            break;
+                                        }
+                                        matches.push(entry.clone());
+                                    }
+                                }
+                            }
+                            Err(RexOutcome::Adapter(err)) => {
+                                if err.kind == "deadline_exceeded" {
+                                    deadline_exceeded = true;
+                                }
+                                errors.push(json!({
+                                    "backend_instance": alias,
+                                    "endpoint_identity": rex_terminal::hashed_endpoint_identity(&socket_path),
+                                    "code": err.kind,
+                                    "retryable": err.retryable,
+                                    "message": err.message,
+                                }));
+                            }
+                            Err(RexOutcome::Stuck) => {
+                                deadline_exceeded = true;
+                                errors.push(json!({
+                                    "backend_instance": alias,
+                                    "endpoint_identity": rex_terminal::hashed_endpoint_identity(&socket_path),
+                                    "code": "deadline_exceeded",
+                                    "retryable": true,
+                                    "message": "rex endpoint search did not finish within its deadline budget",
+                                }));
                             }
                         }
-                    }
-                    Err(RexOutcome::Adapter(err)) => {
-                        if err.kind == "deadline_exceeded" {
-                            deadline_exceeded = true;
-                        }
-                        errors.push(json!({
-                            "backend_instance": alias,
-                            "endpoint_identity": rex_terminal::hashed_endpoint_identity(&socket_path),
-                            "code": err.kind,
-                            "retryable": err.retryable,
-                            "message": err.message,
-                        }));
-                    }
-                    Err(RexOutcome::Stuck) => {
-                        deadline_exceeded = true;
-                        errors.push(json!({
-                            "backend_instance": alias,
-                            "endpoint_identity": rex_terminal::hashed_endpoint_identity(&socket_path),
-                            "code": "deadline_exceeded",
-                            "retryable": true,
-                            "message": "rex endpoint search did not finish within its deadline budget",
-                        }));
                     }
                 }
             }
@@ -2662,6 +2812,13 @@ mod tests {
             entries_has_entries(&result),
             "the live endpoint still answers: {result}"
         );
+        // The failure summary must name the alias or the hashed identity —
+        // never the raw filesystem socket path.
+        let serialized = serde_json::to_string(&result).expect("serialize");
+        assert!(
+            !serialized.contains("/tmp/definitely-absent-rex-socket.sock"),
+            "raw socket path must not leak into failure output: {serialized}"
+        );
         drop(server);
 
         fn entries_has_entries(result: &Value) -> bool {
@@ -3042,5 +3199,99 @@ mod tests {
         }
         unsafe { std::env::remove_var("REX_BLOCK") };
         drop(server);
+    }
+
+    #[cfg(all(test, unix))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aggregate_search_enforces_global_pane_budget_across_rex_endpoints() {
+        // Two rex endpoints, one block each, max_panes=1: the first endpoint
+        // in registry order is funded, the second must be reported unsearched
+        // instead of silently exceeding the caller's pane budget.
+        let (server_a, socket_a) = start_mock_rex(crate::rex_terminal::mock::CANNED_SCREEN).await;
+        let (server_b, socket_b) = start_mock_rex(crate::rex_terminal::mock::CANNED_SCREEN).await;
+        let mut terminals = TerminalsConfig::default();
+        terminals.rex.insert("aaa".to_owned(), socket_a);
+        terminals.rex.insert("zzz".to_owned(), socket_b);
+
+        let result = terminal_readonly_call_with_config(
+            &terminals,
+            TERMINAL_SEARCH_METHOD,
+            &json!({"query": "marker-here", "max_panes": 1}),
+        );
+        assert_eq!(result["ok"], json!(true), "{result}");
+        assert_eq!(
+            result["searched_panes"],
+            json!(1),
+            "the global pane budget caps total coverage: {result}"
+        );
+        assert_eq!(result["panes_truncated"], json!(true), "{result}");
+        assert_eq!(result["incomplete"], json!(true), "{result}");
+        let errors = result["errors"].as_array().expect("errors");
+        let budget_errors: Vec<&Value> = errors
+            .iter()
+            .filter(|e| e["code"] == json!("pane_budget_exhausted"))
+            .collect();
+        assert_eq!(
+            budget_errors.len(),
+            1,
+            "exactly one endpoint is unfunded: {result}"
+        );
+        assert_eq!(budget_errors[0]["backend_instance"], json!("zzz"));
+        drop(server_a);
+        drop(server_b);
+    }
+
+    #[cfg(all(test, unix))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aggregate_search_truncates_long_match_lines_to_excerpt_cap() {
+        // A matched line longer than 512 bytes must be excerpted, never
+        // replayed whole into the aggregate response.
+        let long_line = format!("{}marker-here{}", "x".repeat(400), "y".repeat(400));
+        let content: &'static str = Box::leak(long_line.into_boxed_str());
+        let (server, socket) = start_mock_rex(content).await;
+        let mut terminals = TerminalsConfig::default();
+        terminals.rex.insert("work".to_owned(), socket);
+
+        let result = terminal_readonly_call_with_config(
+            &terminals,
+            TERMINAL_SEARCH_METHOD,
+            &json!({"query": "marker-here"}),
+        );
+        assert_eq!(result["ok"], json!(true), "{result}");
+        let matches = result["matches"].as_array().expect("matches");
+        assert_eq!(matches.len(), 1, "{result}");
+        let line = matches[0]["line"].as_str().expect("line excerpt");
+        assert!(
+            line.len() <= 512,
+            "excerpt must be capped at 512 bytes, got {}: {result}",
+            line.len()
+        );
+        drop(server);
+    }
+
+    #[test]
+    fn write_refusal_sanitizes_control_characters_and_caps_length() {
+        let hostile = format!(
+            "herdr_mcp.terminal.write\u{0007}\u{001b}[2J{}",
+            "x".repeat(200)
+        );
+        let result = terminal_write_refusal(&hostile);
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["code"], json!("write_refused"));
+        let echoed = result["method"].as_str().expect("method echo");
+        assert!(
+            echoed.len() <= 96,
+            "echo must be capped at 96 chars, got {}",
+            echoed.len()
+        );
+        assert!(
+            !echoed.chars().any(|c| c.is_control()),
+            "control characters must be stripped: {echoed:?}"
+        );
+        let message = result["message"].as_str().expect("message");
+        assert!(
+            !message.chars().any(|c| c.is_control() && c != '\n'),
+            "message must not echo control characters: {message:?}"
+        );
     }
 }

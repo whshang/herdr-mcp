@@ -198,8 +198,7 @@ impl RexEndpoint {
             return Err(RexError::new(
                 "invalid_endpoint",
                 format!(
-                    "rex endpoint socket path must be absolute: {}",
-                    socket_path.display()
+                    "rex endpoint '{alias}' socket path must be absolute; relative paths are never accepted"
                 ),
             ));
         }
@@ -761,31 +760,30 @@ pub mod wire {
 /// the failure is final — the adapter never starts a server, never creates a
 /// socket, never falls back to another path.
 #[cfg(unix)]
-pub fn admit_socket(socket_path: &Path) -> Result<SocketFingerprint, RexError> {
+pub fn admit_socket(
+    socket_path: &Path,
+    endpoint_label: &str,
+) -> Result<SocketFingerprint, RexError> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     let metadata = std::fs::symlink_metadata(socket_path).map_err(|error| {
         RexError::new(
             "endpoint_unavailable",
-            format!("rex socket {} unavailable: {error}", socket_path.display()),
+            format!("rex endpoint '{endpoint_label}' socket is unavailable: {error}"),
         )
         .retryable()
     })?;
     if !metadata.file_type().is_socket() {
         return Err(RexError::new(
             "endpoint_unavailable",
-            format!(
-                "rex endpoint {} exists but is not a socket",
-                socket_path.display()
-            ),
+            format!("rex endpoint '{endpoint_label}' exists but is not a socket"),
         ));
     }
     if metadata.uid() != unsafe { libc::geteuid() } {
         return Err(RexError::new(
             "endpoint_unavailable",
             format!(
-                "rex socket {} is owned by uid {}, not the current uid {}; refusing to trust another user's server",
-                socket_path.display(),
+                "rex endpoint '{endpoint_label}' socket is owned by uid {}, not the current uid {}; refusing to trust another user's server",
                 metadata.uid(),
                 unsafe { libc::geteuid() }
             ),
@@ -818,7 +816,7 @@ pub struct ControlConnection {
 impl ControlConnection {
     #[cfg(test)]
     pub async fn connect(endpoint: &RexEndpoint) -> Result<Self, RexError> {
-        let fingerprint = admit_socket(&endpoint.socket_path)?;
+        let fingerprint = admit_socket(&endpoint.socket_path, &endpoint.alias)?;
         Self::connect_with_fingerprint(endpoint, fingerprint).await
     }
 
@@ -833,20 +831,14 @@ impl ControlConnection {
         .map_err(|_| {
             RexError::new(
                 "endpoint_unavailable",
-                format!(
-                    "connecting to rex socket {} timed out",
-                    endpoint.socket_path.display()
-                ),
+                format!("connecting to rex endpoint '{}' timed out", endpoint.alias),
             )
             .retryable()
         })?
         .map_err(|error| {
             RexError::new(
                 "endpoint_unavailable",
-                format!(
-                    "connecting to rex socket {}: {error}",
-                    endpoint.socket_path.display()
-                ),
+                format!("connecting to rex endpoint '{}': {error}", endpoint.alias),
             )
             .retryable()
         })?;
@@ -1080,7 +1072,8 @@ fn verify_primary_listener(status: &Value, endpoint: &RexEndpoint) -> Result<(),
         return Err(RexError::new(
             "endpoint_mismatch",
             format!(
-                "rex server primary listener is not the registered unix socket {registered} with peer_credentials admission"
+                "rex server primary listener is not the registered unix socket of endpoint '{}' with peer_credentials admission",
+                endpoint.alias
             ),
         ));
     }
@@ -1092,7 +1085,7 @@ fn verify_primary_listener(status: &Value, endpoint: &RexEndpoint) -> Result<(),
 /// `peer_credentials` admission. Anything else is fail-closed.
 #[cfg(all(test, unix))]
 pub async fn probe(endpoint: &RexEndpoint) -> Result<Probe, RexError> {
-    let fingerprint = admit_socket(&endpoint.socket_path)?;
+    let fingerprint = admit_socket(&endpoint.socket_path, &endpoint.alias)?;
     let mut conn = ControlConnection::connect_with_fingerprint(endpoint, fingerprint).await?;
     let status = conn.call("server.status", json!({})).await;
     let result = status.and_then(|status| {
@@ -1161,7 +1154,7 @@ impl fmt::Debug for ReadSession {
 
 #[cfg(unix)]
 pub async fn open_read_session(endpoint: &RexEndpoint) -> Result<ReadSession, RexError> {
-    let fingerprint = admit_socket(&endpoint.socket_path)?;
+    let fingerprint = admit_socket(&endpoint.socket_path, &endpoint.alias)?;
     let mut conn = ControlConnection::connect_with_fingerprint(endpoint, fingerprint).await?;
     let status = conn.call("server.status", json!({})).await?;
     let instance_id = status
@@ -2397,7 +2390,7 @@ async fn search_session_blocks(
                     "line_number": index + 1,
                     "line_index": index,
                     "line_index_base": "snapshot",
-                    "line": line,
+                    "line": truncate_excerpt_utf8(line, SEARCH_LINE_EXCERPT_MAX_BYTES),
                     "snapshot_id": read.snapshot_id,
                     "snapshot_truncated": read.truncated,
                 }));
@@ -2513,25 +2506,25 @@ async fn op_search(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexE
             let mut truncated_panes = 0usize;
             let mut panes_truncated = false;
             let mut searched_panes = 0usize;
-            'outer: for entry in sessions.iter().take(MAX_SESSIONS_PER_ENDPOINT) {
-                let session_id = entry
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                if session_id.is_empty() {
-                    continue;
-                }
-                if searched_panes >= max_panes || matches_out.len() >= max_matches {
-                    panes_truncated = true;
-                    break;
-                }
-                let view = session.session_view(&session_id).await?;
+            let session_ids: Vec<String> = sessions
+                .iter()
+                .take(MAX_SESSIONS_PER_ENDPOINT)
+                .filter_map(|entry| {
+                    let session_id = entry
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    (!session_id.is_empty()).then(|| session_id.to_string())
+                })
+                .collect();
+            let mut searched_sessions = 0usize;
+            'outer: for session_id in &session_ids {
+                let view = session.session_view(session_id).await?;
                 let revision = view.get("revision").and_then(Value::as_u64).unwrap_or(0);
                 let outcome = search_session_blocks(
                     endpoint,
                     &mut session,
-                    &session_id,
+                    session_id,
                     None,
                     revision,
                     read_params,
@@ -2542,6 +2535,7 @@ async fn op_search(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexE
                     &mut matches_out,
                 )
                 .await?;
+                searched_sessions += 1;
                 searched_panes += outcome.searched_panes;
                 truncated_panes += outcome.truncated_panes;
                 panes_truncated = panes_truncated || outcome.panes_truncated;
@@ -2550,6 +2544,13 @@ async fn op_search(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexE
                 if matches_out.len() >= max_matches || searched_panes >= max_panes {
                     break 'outer;
                 }
+            }
+            // Exact boundary semantics: exhausting the pane budget while
+            // further sessions remained unsearched means coverage is partial
+            // even when searched_panes == max_panes exactly. Breaking on the
+            // match cap alone does not count as pane truncation.
+            if searched_panes >= max_panes && searched_sessions < session_ids.len() {
+                panes_truncated = true;
             }
             let incomplete = matches_truncated || panes_truncated || truncated_panes > 0;
             return Ok(json!({
@@ -2632,6 +2633,23 @@ async fn op_search(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexE
     .await;
     session.close().await;
     result
+}
+
+// Maximum bytes of one matched line excerpt in search output, aligned with
+// the tmux backend so unified aggregate responses stay bounded per hit.
+#[cfg(unix)]
+const SEARCH_LINE_EXCERPT_MAX_BYTES: usize = 512;
+
+#[cfg(unix)]
+fn truncate_excerpt_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
 }
 
 // ---------------------------------------------------------------------------
