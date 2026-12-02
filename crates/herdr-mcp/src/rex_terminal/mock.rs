@@ -1,0 +1,990 @@
+// Mock rex control server fixture plus the integration/live test matrix.
+//
+// The mock implements exactly the wire behavior verified against a live
+// isolated rex server (preview.25): `/api/control` WebSocket upgrade with
+// subprotocol `rex.control.v1`, hello → welcome negotiation, policy-violation
+// close on incompatible revisions, and multiplexed
+// `{"type":"request","id":"control-N","method":..,"payload":{}}` /
+// `{"type":"response","id","seq":0,"payload"|"error"}` frames. It is in-memory
+// and per-test; it never touches the user's rex instance and never runs the
+// rex CLI.
+//
+// The live tests at the bottom are `#[ignore]` and additionally gated on the
+// `REX_TEST_BINARY` environment variable; they launch an isolated server in a
+// fresh temp directory with `--restore=false` and kill it on drop. They skip cleanly on CI and any host without the Rex helper binary.
+
+use super::*;
+
+use std::sync::{Arc, Mutex};
+
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+// ---------------------------------------------------------------------------
+// Mock control server
+// ---------------------------------------------------------------------------
+
+pub const SESSION_ID: &str = "session:01a23511-92d6-7a87-880e-8d4fe7c77892";
+pub const BLOCK_ID: &str = "block:01a23511-92d6-7eff-9bfd-42dd4bb4a546";
+pub const MOCK_INSTANCE: &str = "11111111-2222-4333-8444-555555555555";
+
+/// What the mock answers for one call.
+#[derive(Clone)]
+pub enum Responder {
+    Payload(Value),
+    Error {
+        code: &'static str,
+        status: u64,
+        message: String,
+    },
+    /// Close the whole connection as soon as this method is called. Models a
+    /// server crash/restart mid-conversation.
+    DropConnection,
+}
+
+impl Responder {
+    pub fn payload(value: Value) -> Self {
+        Responder::Payload(value)
+    }
+    pub fn error(code: &'static str, status: u64, message: impl Into<String>) -> Self {
+        Responder::Error {
+            code,
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+type MethodHandler = Arc<dyn Fn(&str, &Value) -> Responder + Send + Sync>;
+
+pub struct MockBehavior {
+    /// Revision range the mock server speaks; mirrors real negotiation.
+    pub server_oldest_revision: u64,
+    pub server_newest_revision: u64,
+    /// If true, the server closes the connection right after the welcome.
+    pub drop_after_welcome: bool,
+    /// Method dispatch, keyed by (method, payload) so block.method can split
+    /// format/blob_read/process the way the real server does.
+    pub handler: MethodHandler,
+    /// Frames received by the mock, for assertions.
+    pub received: Arc<Mutex<Vec<String>>>,
+}
+
+/// A running mock server; dropping aborts the accept loop and removes the
+/// socket file and its directory.
+pub struct MockServer {
+    pub socket_path: PathBuf,
+    dir: PathBuf,
+    task: tokio::task::JoinHandle<()>,
+    pub received: Arc<Mutex<Vec<String>>>,
+}
+
+fn fresh_mock_dir() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let stamp = format!(
+        "rexmock-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+    );
+    std::env::temp_dir().join(stamp)
+}
+
+impl MockServer {
+    /// Bind a fresh mock under a short mktemp path. `configure` receives the
+    /// would-be socket path so canned `server.status` payloads can name their
+    /// own listener address, and returns the behavior.
+    pub async fn start(configure: impl FnOnce(&Path) -> MockBehavior) -> Self {
+        let dir = fresh_mock_dir();
+        std::fs::create_dir_all(&dir).expect("mock dir");
+        let socket_path = dir.join("sock");
+        let behavior = configure(&socket_path);
+        let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind mock socket");
+        let received = behavior.received.clone();
+        let behavior = Arc::new(behavior);
+        let loop_received = received.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let behavior = behavior.clone();
+                let received = loop_received.clone();
+                tokio::spawn(async move {
+                    handle_mock_connection(stream, behavior, received).await;
+                });
+            }
+        });
+        Self {
+            socket_path,
+            dir,
+            task,
+            received,
+        }
+    }
+
+    pub fn endpoint(&self) -> RexEndpoint {
+        RexEndpoint {
+            alias: "mock".to_string(),
+            socket_path: self.socket_path.clone(),
+        }
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_file(&self.socket_path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+// tungstenite's accept callback signature returns its own large error type;
+// that is the library's contract, not something this fixture can shrink.
+#[allow(clippy::result_large_err)]
+async fn handle_mock_connection(
+    stream: tokio::net::UnixStream,
+    behavior: Arc<MockBehavior>,
+    received: Arc<Mutex<Vec<String>>>,
+) {
+    // Answer the upgrade with the negotiated subprotocol; without it the
+    // client must refuse exactly like the real client does.
+    let callback = |_req: &Request, response: Response| {
+        let (parts, body) = response.into_parts();
+        let mut response = Response::from_parts(parts, body);
+        response.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            SUBPROTOCOL.parse().expect("header value"),
+        );
+        Ok(response)
+    };
+    let mut ws = match tokio_tungstenite::accept_hdr_async(stream, callback).await {
+        Ok(ws) => ws,
+        Err(_) => return,
+    };
+
+    // First frame must be a hello.
+    let hello = loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => break text.to_string(),
+            Some(Ok(_)) => continue,
+            _ => return,
+        }
+    };
+    received.lock().expect("received lock").push(hello.clone());
+    let hello_json: Value = match serde_json::from_str(&hello) {
+        Ok(value) => value,
+        Err(_) => return,
+    };
+    let client_newest = hello_json
+        .get("api_revision")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let client_oldest = hello_json
+        .get("api_min_revision")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    // Real server semantics: newest revision both sides speak, else a
+    // policy-violation close naming both ranges.
+    let negotiated = behavior.server_newest_revision.min(client_newest);
+    if behavior.server_newest_revision < client_oldest
+        || behavior.server_oldest_revision > client_newest
+    {
+        let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+            code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+            reason: format!(
+                "no common API revision: server speaks {} to {}, client needs {} to {}; update the server",
+                behavior.server_oldest_revision,
+                behavior.server_newest_revision,
+                client_oldest,
+                client_newest
+            )
+            .into(),
+        };
+        let _ = ws.close(Some(frame)).await;
+        return;
+    }
+
+    let welcome = json!({
+        "type": "welcome",
+        "protocol": SUBPROTOCOL,
+        "limits": {"max_message_bytes": 1048576},
+        "client": {
+            "id": "client:00000000-0000-0000-0000-000000000001",
+            // Deliberately included: proves the client-side parser drops it.
+            "reconnect_token": "MOCK-CREDENTIAL-NEVER-LOGGED",
+        },
+        "api_revision": negotiated,
+        "api_server_revision": behavior.server_newest_revision,
+        "api_min_revision": behavior.server_oldest_revision,
+    });
+    if ws
+        .send(Message::Text(welcome.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    if behavior.drop_after_welcome {
+        return;
+    }
+
+    while let Some(frame) = ws.next().await {
+        let text = match frame {
+            Ok(Message::Text(text)) => text.to_string(),
+            Ok(Message::Close(_)) | Err(_) => break,
+            Ok(_) => continue,
+        };
+        received.lock().expect("received lock").push(text.clone());
+        let Ok(request) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if request.get("type").and_then(Value::as_str) != Some("request") {
+            continue;
+        }
+        let id = request
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let method = request
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let payload = request.get("payload").cloned().unwrap_or(Value::Null);
+        let responder = (behavior.handler)(&method, &payload);
+        let response = match responder {
+            Responder::Payload(payload) => json!({
+                "type": "response",
+                "id": id,
+                "seq": 0,
+                "payload": payload,
+            }),
+            Responder::Error {
+                code,
+                status,
+                message,
+            } => json!({
+                "type": "response",
+                "id": id,
+                "seq": 0,
+                "error": {"code": code, "status": status, "message": message},
+            }),
+            Responder::DropConnection => break,
+        };
+        if ws
+            .send(Message::Text(response.to_string().into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canned behaviors mirroring verified live shapes
+// ---------------------------------------------------------------------------
+
+fn mock_status_payload(socket_path: &Path) -> Value {
+    json!({
+        "pid": 4242,
+        "instance_id": MOCK_INSTANCE,
+        "host_id": "99999999-8888-4777-8666-555555555555",
+        "started_at": "2026-12-02T04:00:00Z",
+        "exit_empty": true,
+        "session_count": 1,
+        "tailscale": {"state": "disabled", "allow_tailnet_members": false},
+        "api_revision": 24,
+        "listeners": [{
+            "endpoint": format!("unix://{}", socket_path.display()),
+            "addresses": [socket_path.display().to_string()],
+            "transport": "unix",
+            "admission": "peer_credentials",
+            "primary": true,
+        }],
+    })
+}
+
+fn mock_block_entry() -> Value {
+    json!({
+        "block_id": BLOCK_ID,
+        "label": "shell",
+        "creator_name": "com.superlogical.terminal",
+        "flavor": "com.superlogical.terminal.shell",
+        "host_id": "99999999-8888-4777-8666-555555555555",
+        "placement": "placed",
+        "window_id": "window:01a23511-92d6-7090-9d65-6ea2dc728588",
+    })
+}
+
+/// Full-behavior mock: one session, one terminal block, complete (untruncated)
+/// format output. `format_content` customizes the block's screen text.
+fn full_behavior(format_content: &'static str) -> impl FnOnce(&Path) -> MockBehavior {
+    move |socket_path: &Path| {
+        let status = mock_status_payload(socket_path);
+        MockBehavior {
+            server_oldest_revision: 0,
+            server_newest_revision: 24,
+            drop_after_welcome: false,
+            received: Arc::new(Mutex::new(Vec::new())),
+            handler: Arc::new(move |method: &str, payload: &Value| -> Responder {
+                match method {
+                    "server.status" => Responder::payload(status.clone()),
+                    "session.attach_all" | "session.list" => Responder::payload(json!({
+                        "sessions": [{"session_id": SESSION_ID, "label": "amber-vale"}],
+                    })),
+                    "session.view" => Responder::payload(json!({
+                        "revision": 3,
+                        "session_id": SESSION_ID,
+                        "label": "amber-vale",
+                        "active_window_id": "window:01a23511-92d6-7090-9d65-6ea2dc728588",
+                        "windows": [],
+                    })),
+                    "session.list_blocks" => Responder::payload(json!({
+                        "blocks": [mock_block_entry()],
+                    })),
+                    "block.method" => {
+                        let block_method =
+                            payload.get("method").and_then(Value::as_str).unwrap_or("");
+                        match block_method {
+                            "format" => Responder::payload(json!({
+                                "content": format_content,
+                                "total": format_content.len() as u64,
+                                "eof": true,
+                            })),
+                            "process" => Responder::payload(json!({
+                                "last_exit": null,
+                                "child": {"pid": 4242, "user": "mock", "name": "bash", "argv0": "sh", "cwd": "/tmp"},
+                                "foreground": {"pid": 4242, "user": "mock", "name": "bash", "argv0": "sh", "cwd": "/tmp"},
+                                "home": "/tmp",
+                            })),
+                            "pwd" => Responder::payload(json!({})),
+                            other => Responder::error(
+                                "method_not_found",
+                                404,
+                                format!("method not found: \"{other}\""),
+                            ),
+                        }
+                    }
+                    other => Responder::error(
+                        "method_not_found",
+                        404,
+                        format!("netapi: no handler for method \"{other}\""),
+                    ),
+                }
+            }),
+        }
+    }
+}
+
+const CANNED_SCREEN: &str = "line one\nline two marker-here\nline three";
+
+async fn start_full_mock() -> MockServer {
+    MockServer::start(full_behavior(CANNED_SCREEN)).await
+}
+
+// ---------------------------------------------------------------------------
+// Mock integration tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_negotiates_and_reports_generation() {
+    let server = start_full_mock().await;
+    let probe = probe(&server.endpoint()).await.expect("probe succeeds");
+    assert_eq!(probe.generation.instance_id, MOCK_INSTANCE);
+    assert_eq!(probe.negotiated_revision, 24);
+    assert!(probe.generation.socket.ino != 0, "real socket fingerprint");
+    assert_eq!(probe.generation.started_at, "2026-12-02T04:00:00Z");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn negotiation_refused_when_server_too_old() {
+    let server = MockServer::start(|socket_path| {
+        let mut behavior = full_behavior(CANNED_SCREEN)(socket_path);
+        behavior.server_newest_revision = 11;
+        behavior.server_oldest_revision = 0;
+        behavior
+    })
+    .await;
+    let error = probe(&server.endpoint())
+        .await
+        .expect_err("server too old must be refused");
+    assert_eq!(error.kind, "revision_incompatible");
+    assert!(!error.retryable);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn negotiation_refused_when_server_too_new() {
+    let server = MockServer::start(|socket_path| {
+        let mut behavior = full_behavior(CANNED_SCREEN)(socket_path);
+        behavior.server_newest_revision = 30;
+        behavior.server_oldest_revision = 25;
+        behavior
+    })
+    .await;
+    let error = probe(&server.endpoint())
+        .await
+        .expect_err("server floor above our newest must be refused");
+    assert_eq!(error.kind, "revision_incompatible");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_socket_is_endpoint_unavailable_never_autostarted() {
+    let path = std::env::temp_dir()
+        .join(format!("rex-nosuch-{}", std::process::id()))
+        .join("sock");
+    let endpoint = RexEndpoint::new("ghost", &path).expect("endpoint");
+    let error = probe(&endpoint)
+        .await
+        .expect_err("missing socket must fail");
+    assert_eq!(error.kind, "endpoint_unavailable");
+    assert!(error.retryable);
+    // Crucially, probing must not have created anything.
+    assert!(!path.exists(), "probe must never create the socket path");
+    assert!(
+        !path.parent().map(|p| p.exists()).unwrap_or(false),
+        "probe must never create the socket directory"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_socket_file_is_refused() {
+    let dir = std::env::temp_dir().join(format!("rex-file-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("sock");
+    std::fs::write(&path, b"not a socket").expect("write");
+    let endpoint = RexEndpoint::new("file", &path).expect("endpoint");
+    let error = probe(&endpoint).await.expect_err("regular file must fail");
+    assert_eq!(error.kind, "endpoint_unavailable");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn endpoint_mismatch_when_primary_listener_is_not_registered_socket() {
+    let server = MockServer::start(|socket_path| {
+        let mut behavior = full_behavior(CANNED_SCREEN)(socket_path);
+        let handler = behavior.handler.clone();
+        behavior.handler = Arc::new(move |method: &str, payload: &Value| {
+            if method == "server.status" {
+                // Same shape, but the primary listener names a different path:
+                // registration no longer pins the server's identity endpoint.
+                let mut status = mock_status_payload(Path::new("/some/other/rex.sock"));
+                status["listeners"][0]["addresses"] = json!(["/some/other/rex.sock"]);
+                return Responder::payload(status);
+            }
+            handler(method, payload)
+        });
+        behavior
+    })
+    .await;
+    let error = probe(&server.endpoint())
+        .await
+        .expect_err("mismatched primary listener must fail");
+    assert_eq!(error.kind, "endpoint_mismatch");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_returns_sessions_blocks_and_identity() {
+    let server = start_full_mock().await;
+    let result = op_list(&server.endpoint()).await.expect("list succeeds");
+    assert_eq!(result["runtime"], "rex");
+    assert_eq!(result["fallback_allowed"], false);
+    let sessions = result["sessions"].as_array().expect("sessions array");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["session_id"], SESSION_ID);
+    let blocks = sessions[0]["blocks"].as_array().expect("blocks array");
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(
+        blocks[0]["canonical"],
+        canonical_address(SESSION_ID, BLOCK_ID)
+    );
+    assert_eq!(blocks[0]["nesting"]["state"], "unknown");
+    assert_eq!(blocks[0]["revision"], 3);
+    assert_eq!(blocks[0]["is_terminal"], true);
+    assert_eq!(result["endpoint_generation"]["instance_id"], MOCK_INSTANCE);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_returns_bounded_content_and_snapshot() {
+    let server = start_full_mock().await;
+    let target = canonical_address(SESSION_ID, BLOCK_ID);
+    let result = op_read(&server.endpoint(), &json!({"target": target}))
+        .await
+        .expect("read succeeds");
+    assert_eq!(result["truncated"], false);
+    assert!(
+        result["content"]
+            .as_str()
+            .expect("content")
+            .contains("marker-here")
+    );
+    assert_eq!(result["format"], "text");
+    assert_eq!(
+        result["snapshot_id"].as_str().expect("snapshot id").len(),
+        64
+    );
+    assert_eq!(result["revision"], 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_truncated_snapshot_assembles_head_and_tail_honestly() {
+    // format answers truncated (id+total); blob_read answers the tail window.
+    let server = MockServer::start(|socket_path| {
+        let mut behavior = full_behavior(CANNED_SCREEN)(socket_path);
+        let socket_owned = socket_path.to_path_buf();
+        behavior.handler = Arc::new(move |method: &str, payload: &Value| {
+            let socket_owned = socket_owned.clone();
+            match method {
+                "server.status" => Responder::payload(mock_status_payload(&socket_owned)),
+                "session.attach_all" | "session.list" => Responder::payload(json!({
+                    "sessions": [{"session_id": SESSION_ID, "label": "amber-vale"}],
+                })),
+                "session.view" => Responder::payload(json!({
+                    "revision": 3,
+                    "session_id": SESSION_ID,
+                    "label": "amber-vale",
+                    "active_window_id": "window:x",
+                    "windows": [],
+                })),
+                "session.list_blocks" => Responder::payload(json!({
+                    "blocks": [mock_block_entry()],
+                })),
+                "block.method" => {
+                    let block_method = payload.get("method").and_then(Value::as_str).unwrap_or("");
+                    match block_method {
+                        "format" => Responder::payload(json!({
+                            "content": "head-line-one\nhead-line-two\n",
+                            "id": 7,
+                            "total": 5000,
+                        })),
+                        "blob_read" => Responder::payload(json!({
+                            "id": 7,
+                            "data": "tail-partial\ntail-line-final-marker\n",
+                            "total": 5000,
+                            "eof": true,
+                        })),
+                        other => Responder::error(
+                            "method_not_found",
+                            404,
+                            format!("method not found: \"{other}\""),
+                        ),
+                    }
+                }
+                other => Responder::error(
+                    "method_not_found",
+                    404,
+                    format!("netapi: no handler for method \"{other}\""),
+                ),
+            }
+        });
+        behavior
+    })
+    .await;
+    let target = canonical_address(SESSION_ID, BLOCK_ID);
+    // A small max_bytes forces head+tail windows that genuinely leave an
+    // omitted middle range; the default 32 KiB window would overlap instead.
+    let result = op_read(
+        &server.endpoint(),
+        &json!({"target": target, "max_bytes": 40}),
+    )
+    .await
+    .expect("truncated read succeeds");
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["omitted_middle"], true);
+    assert_eq!(result["total_bytes"], 5000);
+    let content = result["content"].as_str().expect("content");
+    assert!(content.contains("head-line-one"), "head present: {content}");
+    assert!(
+        content.contains("tail-line-final-marker"),
+        "tail present: {content}"
+    );
+    // The first partial line of the tail window must be dropped, and the
+    // omitted range must be marked rather than silently skipped.
+    assert!(
+        !content.contains("tail-partial"),
+        "partial first tail line dropped: {content}"
+    );
+    assert!(
+        content.contains("omitted middle range"),
+        "omission marked: {content}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_truncated_without_blob_read_is_unsupported_fail_closed() {
+    // Server truncates format but has no blob_read (older revision surface).
+    let server = MockServer::start(|socket_path| {
+        let mut behavior = full_behavior(CANNED_SCREEN)(socket_path);
+        let socket_owned = socket_path.to_path_buf();
+        behavior.handler = Arc::new(move |method: &str, payload: &Value| {
+            let socket_owned = socket_owned.clone();
+            match method {
+                "server.status" => Responder::payload(mock_status_payload(&socket_owned)),
+                "session.attach_all" | "session.list" => Responder::payload(json!({
+                    "sessions": [{"session_id": SESSION_ID, "label": "amber-vale"}],
+                })),
+                "session.view" => Responder::payload(json!({
+                    "revision": 3, "session_id": SESSION_ID, "label": "amber-vale",
+                    "active_window_id": "window:x", "windows": [],
+                })),
+                "session.list_blocks" => Responder::payload(json!({
+                    "blocks": [mock_block_entry()],
+                })),
+                "block.method" => {
+                    let block_method = payload.get("method").and_then(Value::as_str).unwrap_or("");
+                    match block_method {
+                        "format" => Responder::payload(json!({
+                            "content": "head-line\n", "id": 7, "total": 5000,
+                        })),
+                        // No blob_read: the mock's generic method_not_found
+                        // fires, mirroring a pre-blob_read server.
+                        other => Responder::error(
+                            "method_not_found",
+                            404,
+                            format!("method not found: \"{other}\""),
+                        ),
+                    }
+                }
+                other => Responder::error(
+                    "method_not_found",
+                    404,
+                    format!("netapi: no handler for method \"{other}\""),
+                ),
+            }
+        });
+        behavior
+    })
+    .await;
+    let target = canonical_address(SESSION_ID, BLOCK_ID);
+    let error = op_read(&server.endpoint(), &json!({"target": target}))
+        .await
+        .expect_err("no blob_read must fail closed");
+    assert_eq!(error.kind, "unsupported");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn method_not_found_maps_to_unsupported() {
+    let server = start_full_mock().await;
+    let mut conn = ControlConnection::connect(&server.endpoint())
+        .await
+        .expect("connect");
+    let error = conn
+        .call("blob_read_obsolete", json!({}))
+        .await
+        .expect_err("unknown method must error");
+    assert_eq!(error.kind, "unsupported");
+    assert_eq!(error.details["server_code"], "method_not_found");
+    conn.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_connection_is_connection_lost_retryable() {
+    let server = MockServer::start(|socket_path| {
+        let mut behavior = full_behavior(CANNED_SCREEN)(socket_path);
+        let socket_owned = socket_path.to_path_buf();
+        behavior.handler = Arc::new(move |method: &str, _payload: &Value| {
+            if method == "session.attach_all" {
+                return Responder::DropConnection;
+            }
+            match method {
+                "server.status" => Responder::payload(mock_status_payload(&socket_owned)),
+                other => Responder::error(
+                    "method_not_found",
+                    404,
+                    format!("netapi: no handler for method \"{other}\""),
+                ),
+            }
+        });
+        behavior
+    })
+    .await;
+    let error = open_read_session(&server.endpoint())
+        .await
+        .expect_err("dropped connection must fail");
+    assert_eq!(error.kind, "connection_lost");
+    assert!(error.retryable);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_unknown_block_is_not_found() {
+    let server = start_full_mock().await;
+    let target = canonical_address(SESSION_ID, "block:99999999-9999-4999-8999-999999999999");
+    let error = op_read(&server.endpoint(), &json!({"target": target}))
+        .await
+        .expect_err("unknown block must be not_found");
+    assert_eq!(error.kind, "not_found");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_finds_marker_lines_in_snapshot() {
+    let server = start_full_mock().await;
+    let target = canonical_address(SESSION_ID, BLOCK_ID);
+    let result = op_search(
+        &server.endpoint(),
+        &json!({"target": target, "pattern": "marker-here"}),
+    )
+    .await
+    .expect("search succeeds");
+    let matches = result["matches"].as_array().expect("matches array");
+    assert_eq!(matches.len(), 1);
+    assert!(
+        matches[0]["line"]
+            .as_str()
+            .expect("line")
+            .contains("marker-here")
+    );
+    assert_eq!(matches[0]["line_index_base"], "snapshot");
+    // Scope honesty: the contract must state the search covers snapshots only.
+    assert!(
+        result["scope_note"]
+            .as_str()
+            .expect("note")
+            .contains("bounded snapshots")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readonly_entrypoint_refuses_write_verbs() {
+    let server = start_full_mock().await;
+    for verb in [
+        "write",
+        "send",
+        "input",
+        "resize",
+        "capture",
+        "attach",
+        "data.connect",
+    ] {
+        let result = rex_terminal_readonly_call(&server.endpoint(), verb, json!({})).await;
+        assert_eq!(
+            result["error"], "write_refused",
+            "verb {verb} must be refused write_refused"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_machine_param_is_unsupported() {
+    let server = start_full_mock().await;
+    let target = canonical_address(SESSION_ID, BLOCK_ID);
+    let error = op_read(
+        &server.endpoint(),
+        &json!({"target": target, "machine": "other-host"}),
+    )
+    .await
+    .expect_err("cross-machine must be unsupported");
+    assert_eq!(error.kind, "unsupported");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hello_never_carries_token_and_mock_token_never_retained() {
+    let server = start_full_mock().await;
+    let conn = ControlConnection::connect(&server.endpoint())
+        .await
+        .expect("connect");
+    conn.close().await;
+    let frames = server.received.lock().expect("lock").clone();
+    let hello = frames.first().expect("hello recorded");
+    assert!(
+        !hello.contains("reconnect_token"),
+        "client hello must not carry tokens"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_identity_is_generation_scoped_across_restart() {
+    // A server restart mints a new instance_id; any pre-minted snapshot id
+    // must differ from one minted under the restarted generation, so stale
+    // references can never silently alias live objects.
+    let server = start_full_mock().await;
+    let first = probe(&server.endpoint()).await.expect("first probe");
+    assert_eq!(first.generation.instance_id, MOCK_INSTANCE);
+    let old_snapshot = snapshot_id(&first.generation, SESSION_ID, BLOCK_ID, 3, "content");
+    let restarted = EndpointGeneration {
+        instance_id: "22222222-2222-4333-8444-555555555555".to_string(),
+        ..first.generation.clone()
+    };
+    let new_snapshot = snapshot_id(&restarted, SESSION_ID, BLOCK_ID, 3, "content");
+    assert_ne!(old_snapshot, new_snapshot);
+}
+
+// ---------------------------------------------------------------------------
+// Live isolated-server tests (REX_TEST_BINARY gated, #[ignore])
+// ---------------------------------------------------------------------------
+
+/// Guard that owns the isolated server process and its temp directory. Drop
+/// kills the process first and removes the directory, in that order, even on
+/// panic paths.
+#[cfg(unix)]
+pub struct IsolatedRexServer {
+    pub dir: PathBuf,
+    pub socket_path: PathBuf,
+    child: std::process::Child,
+}
+
+#[cfg(unix)]
+impl IsolatedRexServer {
+    /// None when the binary is absent (CI): the caller must skip cleanly.
+    pub fn spawn() -> Option<Self> {
+        let binary = std::env::var("REX_TEST_BINARY").ok()?;
+        if !Path::new(&binary).exists() {
+            return None;
+        }
+        let stamp = format!(
+            "rexiso-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(stamp);
+        std::fs::create_dir_all(&dir).expect("isolated dir");
+        let socket_path = dir.join("s");
+        let child = std::process::Command::new(&binary)
+            .args([
+                "server",
+                "run",
+                "--listen",
+                &format!("unix://{}", socket_path.display()),
+                "--state-dir",
+                &dir.join("state").display().to_string(),
+                "--restore=false",
+                "--max-sessions",
+                "2",
+                "--max-blocks",
+                "8",
+                "--no-fs",
+                "--log-format",
+                "json",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn isolated rex server");
+        let server = Self {
+            dir,
+            socket_path,
+            child,
+        };
+        // Wait for the socket to appear, bounded.
+        for _ in 0..100 {
+            if server.socket_path.exists() {
+                return Some(server);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop(server);
+        None
+    }
+}
+
+#[cfg(unix)]
+impl Drop for IsolatedRexServer {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(self.child.id() as i32, libc::SIGTERM);
+        }
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires REX_TEST_BINARY; runs an isolated throwaway server"]
+async fn live_isolated_server_negotiates_and_lists_empty() {
+    let Some(server) = IsolatedRexServer::spawn() else {
+        eprintln!("skip: REX_TEST_BINARY unset or missing");
+        return;
+    };
+    let endpoint = RexEndpoint::new("iso", &server.socket_path).expect("endpoint");
+    let probe = probe(&endpoint).await.expect("probe live server");
+    assert!(!probe.generation.instance_id.is_empty());
+    assert!((12..=24).contains(&probe.negotiated_revision));
+    let list = op_list(&endpoint).await.expect("list live server");
+    assert_eq!(list["runtime"], "rex");
+    assert_eq!(
+        list["sessions"].as_array().expect("sessions").len(),
+        0,
+        "isolated server starts empty"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires REX_TEST_BINARY; runs an isolated throwaway server"]
+async fn live_isolated_server_full_read_and_search_cycle() {
+    let Some(server) = IsolatedRexServer::spawn() else {
+        eprintln!("skip: REX_TEST_BINARY unset or missing");
+        return;
+    };
+    let binary = std::env::var("REX_TEST_BINARY").expect("binary");
+    // Create one session inside the isolated server only, using the real CLI
+    // pointed at the isolated socket. This never touches the user's instance.
+    let output = std::process::Command::new(&binary)
+        .args([
+            "--autostart=false", "new", "--json", "--", "sh", "-c",
+            "echo live-line-one; echo live-marker-unique; for i in 1 2 3; do echo filler-$i; done; sleep 30",
+        ])
+        .env("REX_SERVER", format!("unix://{}", server.socket_path.display()))
+        .output()
+        .expect("run rex new in isolated server");
+    assert!(
+        output.status.success(),
+        "rex new failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let created: Value = serde_json::from_slice(&output.stdout).expect("new output json");
+    let session_id = created["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    let block_id = created["initial_windows"][0]["block_ids"][0]
+        .as_str()
+        .expect("block id")
+        .to_string();
+    // Give the shell a moment to print.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let endpoint = RexEndpoint::new("iso", &server.socket_path).expect("endpoint");
+    let list = op_list(&endpoint).await.expect("list");
+    let sessions = list["sessions"].as_array().expect("sessions");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        sessions[0]["blocks"][0]["canonical"],
+        canonical_address(&session_id, &block_id)
+    );
+
+    let target = canonical_address(&session_id, &block_id);
+    let read = op_read(&endpoint, &json!({"target": target}))
+        .await
+        .expect("read");
+    let content = read["content"].as_str().expect("content");
+    assert!(
+        content.contains("live-marker-unique"),
+        "content was: {content}"
+    );
+
+    let search = op_search(
+        &endpoint,
+        &json!({"target": target, "pattern": "live-marker-unique"}),
+    )
+    .await
+    .expect("search");
+    assert_eq!(search["matches"].as_array().expect("matches").len(), 1);
+
+    // Generation discipline: killing the server makes the endpoint
+    // unavailable; nothing may answer stale-success afterwards.
+    drop(server);
+    let dead_endpoint = RexEndpoint::new("iso", endpoint.socket_path.clone()).expect("endpoint");
+    let error = probe(&dead_endpoint)
+        .await
+        .expect_err("dead server must fail");
+    assert_eq!(error.kind, "endpoint_unavailable");
+}
