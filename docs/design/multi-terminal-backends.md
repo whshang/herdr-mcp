@@ -3,7 +3,7 @@
 ## 状态
 
 - 本文件是**设计参考，不描述已交付能力**。
-- 切片 1（tmux 只读）实现尝试在 #1121，当前标阻塞、**未合入**（移至 `v1.4.0`）；授权粒度（端点/对象级 allowlist、Edge/relay 放行条件与聚合范围）跟踪于 #1122（`v1.4.0`）。
+- 切片 1（tmux 只读）实现在 #1121 分支：三轮对抗审查的阻塞项已修法（回环准入前移到任何持久化账本查询、预留与回放之前；hook 取「登记即确认为信任边界」模型；抓屏标记行严格 UTF-8；`incomplete`/`deadline_exceeded` 语义统一）。合入前仍**未交付**，授权粒度（端点/对象级 allowlist、Edge/relay 放行条件与聚合范围）跟踪于 #1122（`v1.4.0`）。
 - 初始调研核对基线：本地 `1af9d53f`、`origin/main` `6a71830e`，以及 Heeler `37aede1f1f808e3c88a052e70575a3542d7d9a75`；文末审查结论汇总自 #1121 三轮 codex 对抗审查。后端矩阵区分上游原语与本项目准入，不能作为实机验收结论。
 
 ## 目标与非目标
@@ -120,7 +120,7 @@
 - **随机 nonce 帧标记**：单连接 `display-message PRE ; capture-pane ; display-message POST` 采用 `getrandom` 生成的 128-bit 随机小写 hex nonce；解析仅检验首尾行并核对 9 字段 `\x1f` 结构与服务端/窗格身份，stdout 截断时完全不采信 `POST`，防止普通 pane 正文伪造完整标记。
 - **漂移与截断语义**：单次抓屏完整度仅依据该次调用内的实时 `PRE`/`POST` 标记，不沿用先前 `list-panes` 快照；漂移比较覆盖 `alternate_on`、`history_size`、`history_limit`、`pane_height` 四项；状态判定严格遵循以下优先级：`unavailable`（`history` 模式下处于或切入 alternate screen）→ `truncated`（stdout/行/字节截断（含 stdout 截断导致的缺 `POST`）或仅 `history` 模式下 `history_limit > 0` 且 `history_size >= history_limit`）→ `unknown`（四项元数据漂移）→ `complete`；无截断时缺少或损坏 `POST` 标记直接按解析失败拒绝，不泛称为 `unknown`。
 - **配置兼容与手动降级**：`config.json` 顶层保持 `deny_unknown_fields` 严格校验（避免拼写错误静默回退到默认后端或静默丢弃端点），空 `terminals` 时省略序列化；若写入非空 `terminals.tmux` 后需降级至 `v1.3.0` 及更早版本，必须先手动删除 `config.json` 中的 `terminals` 段。
-- **准入模型**：仅 `config.json` 显式登记的本地端点可读（不自动发现、不读默认 socket），面向本机回环调用方（含免 bearer 的回环 `/mcp` 与本地 Unix IPC CLI）开放；在 #1121 审阅快照中，非回环与 Edge/relay 调用方在普通 relay handler 被拒绝（`local_loopback_required`），但同范围匹配 `client_request_id` 键可先重放已结算成功摘要（不含窗格正文、不执行 tmux）；将准入判断前移到任何持久化账本查询、预留与工具执行之前属于待做修法。更细粒度的端点/对象 allowlist、Edge/relay 放行条件与聚合范围跟踪于 #1122（`v1.4.0`）。
+- **准入模型**：仅 `config.json` 显式登记的本地端点可读（不自动发现、不读默认 socket），面向本机回环调用方（含免 bearer 的回环 `/mcp` 与本地 Unix IPC CLI）开放；在 #1121 审阅快照中，非回环与 Edge/relay 调用方在普通 relay handler 被拒绝（`local_loopback_required`），但同范围匹配 `client_request_id` 键可先重放已结算成功摘要（不含窗格正文、不执行 tmux）；该顺序缺陷已在 #1121 分支修法——准入判断前移到任何持久化账本查询、预留、重放与工具执行之前，因此经 Edge/relay 转发且持有同键的调用方只得到 `local_loopback_required`，拿不到已结算摘要。更细粒度的端点/对象 allowlist、Edge/relay 放行条件与聚合范围跟踪于 #1122（`v1.4.0`）。
 
 ### 待决项：tmux `CMD_AFTERHOOK` 执行模型
 
@@ -128,3 +128,10 @@
 - **两个候选模型（待拍板）**：
   1. **只准入受管隔离端点**：仅允许接入由 runtime 创建或独立隔离配置的 tmux socket/实例，不直接接入用户任意既有 tmux 会话。代价：失去直接观测用户已有 tmux 会话的能力，并引入受管实例生命周期管理成本；收益：可将自定义 hook 触发面收敛在受管实例内。
   2. **登记即确认为信任边界**：将用户显式登记本地 socket 视为确认接受该 socket 既有配置与 hook 行为，不再以 `show-hooks` 探针冒充纯读保证。代价：无法在协议层阻止已登记会话的 `after-*` hook 执行；收益：实现简单，可直接只读观测用户既有 tmux 会话。
+- **切片 1 取用模型 2**：显式登记即视为用户接受该 socket 的 hook 配置；`show-hooks` 四层探测（全局/会话/窗口/窗格）只作为尽力而为的拒绝条件，命中即 `tmux_hooks_present`，读不到、超限或出现无法解析的行即 `tmux_hook_check_failed`。窗口层必须查两次：tmux 按 hook 名自定作用域，`set-hook -w` 写入 `after-capture-pane` 这类会话级 hook 时落在会话表，只有按目标解析的 `show-hooks -t <window>` 能看到，而真正窗口级 hook（如 `pane-mode-changed`）只出现在显式窗口表 `show-hooks -w -t <window>`；窗格层使用 `show-hooks -p -t <pane>` 读显式窗格表，因为 `pane-died` 这类窗格级 hook 既不在窗口表也不在按目标解析的会话视图中。代码与文档均不声明读取命令「无副作用」：全局层探测本身是一条入队命令，会话级 `after-list-sessions`、`after-display-message` 只有在枚举会话或投递消息之后才可观察，所以在不可信服务器上这类 hook 可能在端点被拒绝之前已执行过一次。模型 1（只准入受管隔离端点）保留为后续加强选项。
+
+### 切片 1 分支上的实装约束（#1121，未合入）
+
+- **hook 输出失败关闭**：`show-hooks` 每行按「空行 / 裸 hook 名（未配置）/ `名称[序号] 命令` 已配置」分类；无法识别的非空行按 `tmux_hook_check_failed` 拒绝端点，不把解析失败当作「未配置 hook」。
+- **标记行严格 UTF-8**：`PRE`/`POST` 标记行按严格 UTF-8 解码，非法字节按 `parse_error` 拒绝；只有标记之间的终端正文按有损解码，因为终端输出本身就是任意字节。
+- **超时语义统一**：单命令超时 `tmux_timeout` 只置 `incomplete: true`，仅整体 15 s 截止 `deadline_exceeded` 置 `deadline_exceeded: true`；聚合 `list`/`search` 的单端点失败与单目标响应使用同一判定。

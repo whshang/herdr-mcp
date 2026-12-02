@@ -1,10 +1,11 @@
 use crate::instance::InstanceId;
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Component, Path};
 use url::Url;
 
 pub const DEFAULT_RUNTIME_PORT: u16 = 8772;
@@ -47,6 +48,22 @@ pub struct Config {
     pub edge_link_upstream_origin: Option<String>,
     pub edge_device_id: Option<String>,
     pub semantic: SemanticConfig,
+    pub terminals: TerminalsConfig,
+}
+
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TerminalsConfig {
+    /// Registered local tmux endpoints: alias -> absolute Unix socket path.
+    /// Unregistered sockets are never enumerated.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tmux: BTreeMap<String, String>,
+}
+
+impl TerminalsConfig {
+    pub fn is_empty(&self) -> bool {
+        self.tmux.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -92,6 +109,7 @@ struct JsonConfigInput {
     update: JsonUpdateInput,
     edge: JsonEdgeInput,
     semantic: SemanticConfig,
+    terminals: TerminalsConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -130,6 +148,8 @@ struct JsonConfigOutput<'a> {
     update: JsonUpdateOutput,
     edge: JsonEdgeOutput<'a>,
     semantic: &'a SemanticConfig,
+    #[serde(skip_serializing_if = "TerminalsConfig::is_empty")]
+    terminals: &'a TerminalsConfig,
 }
 
 #[derive(Serialize)]
@@ -188,6 +208,7 @@ impl Default for Config {
             edge_link_upstream_origin: None,
             edge_device_id: None,
             semantic: SemanticConfig::default(),
+            terminals: TerminalsConfig::default(),
         }
     }
 }
@@ -337,6 +358,7 @@ impl Config {
                 device_id: self.edge_device_id.as_deref(),
             },
             semantic: &self.semantic,
+            terminals: &self.terminals,
         };
         let mut rendered = serde_json::to_string_pretty(&output)
             .expect("serializing herdr-mcp config cannot fail");
@@ -465,6 +487,7 @@ fn parse_json(content: &str, instance: &InstanceId) -> Result<Config, String> {
         config.edge_device_id = Some(normalize_device_id(&device_id)?);
     }
     config.semantic = input.semantic;
+    config.terminals = input.terminals;
     validate_config(&config)?;
     Ok(config)
 }
@@ -584,6 +607,53 @@ fn validate_config(config: &Config) -> Result<(), String> {
                 route.name
             ));
         }
+    }
+    for (alias, socket_path) in &config.terminals.tmux {
+        validate_tmux_endpoint_alias(alias)?;
+        validate_tmux_socket_path(alias, socket_path)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_tmux_endpoint_alias(alias: &str) -> Result<(), String> {
+    let mut bytes = alias.bytes();
+    let Some(first) = bytes.next() else {
+        return Err("terminals.tmux alias must not be empty".to_owned());
+    };
+    if alias.len() > 64
+        || !first.is_ascii_alphanumeric()
+        || !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        || alias.eq_ignore_ascii_case("all")
+    {
+        return Err(format!(
+            "terminals.tmux alias '{alias}' must start with an ASCII letter/digit, use only letters, digits, '_' or '-' (max 64 chars), and not be 'all'"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tmux_socket_path(alias: &str, socket_path: &str) -> Result<(), String> {
+    if socket_path.is_empty()
+        || socket_path.len() > 1024
+        || socket_path.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "terminals.tmux.{alias} socket path must be non-empty, <= 1024 bytes, and control-free"
+        ));
+    }
+    let path = Path::new(socket_path);
+    if !path.is_absolute() {
+        return Err(format!(
+            "terminals.tmux.{alias} socket path must be absolute"
+        ));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(format!(
+            "terminals.tmux.{alias} socket path must not contain '..'"
+        ));
     }
     Ok(())
 }
@@ -913,6 +983,7 @@ mod tests {
                     max_tokens_per_second: None,
                 }],
             },
+            terminals: TerminalsConfig::default(),
         };
         assert_eq!(
             parse_json(&config.render(), &InstanceId::default_instance()).unwrap(),
@@ -1106,5 +1177,50 @@ device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
             .is_err(),
             "unknown runtime.backend must fail closed without fallback"
         );
+    }
+
+    #[test]
+    fn terminals_tmux_config_round_trips_and_validates_aliases_and_absolute_sockets() {
+        let default_rendered = Config::default().render();
+        assert!(
+            !default_rendered.contains("\"terminals\""),
+            "empty terminals config must be omitted for rollback compatibility: {default_rendered}"
+        );
+
+        let mut cfg = Config::default();
+        cfg.terminals
+            .tmux
+            .insert("work".to_owned(), "/tmp/tmux-work.sock".to_owned());
+        let rendered = cfg.render();
+        assert!(rendered.contains("\"terminals\""));
+        assert_eq!(
+            parse_json(&rendered, &InstanceId::default_instance()).unwrap(),
+            cfg
+        );
+
+        for invalid in [
+            r#"{"terminals":{"tmux":{"work":"relative/tmux.sock"}}}"#,
+            r#"{"terminals":{"tmux":{"work":"/tmp/../etc/tmux.sock"}}}"#,
+            r#"{"terminals":{"tmux":{"all":"/tmp/tmux.sock"}}}"#,
+            r#"{"terminals":{"tmux":{"bad:alias":"/tmp/tmux.sock"}}}"#,
+            r#"{"terminals":{"tmux":{"":"/tmp/tmux.sock"}}}"#,
+        ] {
+            assert!(
+                parse_json(invalid, &InstanceId::default_instance()).is_err(),
+                "expected invalid terminals.tmux config: {invalid}"
+            );
+        }
+
+        // Unknown top-level keys (e.g. typos like `runtmie` or `terminlas`) must fail closed.
+        for unknown_top in [
+            r#"{"runtmie":{"backend":"herdr-core"}}"#,
+            r#"{"terminlas":{"tmux":{"work":"/tmp/tmux.sock"}}}"#,
+            r#"{"runtime":{"port":8772},"future_section":{"enabled":true}}"#,
+        ] {
+            assert!(
+                parse_json(unknown_top, &InstanceId::default_instance()).is_err(),
+                "expected unknown top-level config to fail closed: {unknown_top}"
+            );
+        }
     }
 }

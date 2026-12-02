@@ -216,6 +216,7 @@ fn selection_drift_uses_admitted_backend_and_socket() {
         runtime_backend: &tui_backend,
         admitted_config: None,
         trusted_local_ipc: true,
+        caller_transport_is_relay: false,
         wire_request_id: None,
     };
 
