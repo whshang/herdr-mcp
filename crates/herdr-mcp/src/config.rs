@@ -58,11 +58,16 @@ pub struct TerminalsConfig {
     /// Unregistered sockets are never enumerated.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tmux: BTreeMap<String, String>,
+    /// Registered local Rex endpoints: alias -> absolute Unix socket path.
+    /// Unregistered sockets are never enumerated. One alias must never appear
+    /// in both backends (enforced by validation).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rex: BTreeMap<String, String>,
 }
 
 impl TerminalsConfig {
     pub fn is_empty(&self) -> bool {
-        self.tmux.is_empty()
+        self.tmux.is_empty() && self.rex.is_empty()
     }
 }
 
@@ -609,16 +614,27 @@ fn validate_config(config: &Config) -> Result<(), String> {
         }
     }
     for (alias, socket_path) in &config.terminals.tmux {
-        validate_tmux_endpoint_alias(alias)?;
-        validate_tmux_socket_path(alias, socket_path)?;
+        validate_terminal_endpoint_alias(alias, "terminals.tmux")?;
+        validate_terminal_socket_path(alias, socket_path, "terminals.tmux")?;
+    }
+    for (alias, socket_path) in &config.terminals.rex {
+        validate_terminal_endpoint_alias(alias, "terminals.rex")?;
+        validate_terminal_socket_path(alias, socket_path, "terminals.rex")?;
+        // One alias must never name endpoints on both backends: every read
+        // route would become ambiguous and a silent cross-backend mismatch.
+        if config.terminals.tmux.contains_key(alias) {
+            return Err(format!(
+                "terminal endpoint alias '{alias}' is registered in both terminals.tmux and terminals.rex; aliases must be unique across backends"
+            ));
+        }
     }
     Ok(())
 }
 
-pub(crate) fn validate_tmux_endpoint_alias(alias: &str) -> Result<(), String> {
+pub(crate) fn validate_terminal_endpoint_alias(alias: &str, namespace: &str) -> Result<(), String> {
     let mut bytes = alias.bytes();
     let Some(first) = bytes.next() else {
-        return Err("terminals.tmux alias must not be empty".to_owned());
+        return Err(format!("{namespace} alias must not be empty"));
     };
     if alias.len() > 64
         || !first.is_ascii_alphanumeric()
@@ -626,25 +642,31 @@ pub(crate) fn validate_tmux_endpoint_alias(alias: &str) -> Result<(), String> {
         || alias.eq_ignore_ascii_case("all")
     {
         return Err(format!(
-            "terminals.tmux alias '{alias}' must start with an ASCII letter/digit, use only letters, digits, '_' or '-' (max 64 chars), and not be 'all'"
+            "{namespace} alias '{alias}' must start with an ASCII letter/digit, use only letters, digits, '_' or '-' (max 64 chars), and not be 'all'"
         ));
     }
     Ok(())
 }
 
-fn validate_tmux_socket_path(alias: &str, socket_path: &str) -> Result<(), String> {
+fn validate_terminal_socket_path(
+    alias: &str,
+    socket_path: &str,
+    namespace: &str,
+) -> Result<(), String> {
     if socket_path.is_empty()
         || socket_path.len() > 1024
         || socket_path.chars().any(char::is_control)
     {
         return Err(format!(
-            "terminals.tmux.{alias} socket path must be non-empty, <= 1024 bytes, and control-free"
+            "{namespace}.{alias} socket path must be non-empty, <= 1024 bytes, and control-free"
         ));
     }
     let path = Path::new(socket_path);
     if !path.is_absolute() {
+        // `ssh://`/`tcp://`/`ws://`-style endpoint strings are never absolute
+        // local paths, so this one check also refuses non-local transports.
         return Err(format!(
-            "terminals.tmux.{alias} socket path must be absolute"
+            "{namespace}.{alias} socket path must be an absolute local Unix socket path (remote transports such as ssh/tcp/ws are unsupported)"
         ));
     }
     if path
@@ -652,7 +674,7 @@ fn validate_tmux_socket_path(alias: &str, socket_path: &str) -> Result<(), Strin
         .any(|component| matches!(component, Component::ParentDir))
     {
         return Err(format!(
-            "terminals.tmux.{alias} socket path must not contain '..'"
+            "{namespace}.{alias} socket path must not contain '..'"
         ));
     }
     Ok(())
@@ -1210,6 +1232,60 @@ device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
                 "expected invalid terminals.tmux config: {invalid}"
             );
         }
+
+        // rex endpoints follow the same registration rules.
+        let mut rex_cfg = Config::default();
+        rex_cfg
+            .terminals
+            .rex
+            .insert("work".to_owned(), "/tmp/rex-work.sock".to_owned());
+        let rex_rendered = rex_cfg.render();
+        assert!(rex_rendered.contains("\"rex\""));
+        assert_eq!(
+            parse_json(&rex_rendered, &InstanceId::default_instance()).unwrap(),
+            rex_cfg
+        );
+        // A mixed config round-trips both backends under one `terminals` section.
+        let mut mixed_cfg = Config::default();
+        mixed_cfg
+            .terminals
+            .tmux
+            .insert("work".to_owned(), "/tmp/tmux-work.sock".to_owned());
+        mixed_cfg
+            .terminals
+            .rex
+            .insert("shell".to_owned(), "/tmp/rex-shell.sock".to_owned());
+        assert_eq!(
+            parse_json(&mixed_cfg.render(), &InstanceId::default_instance()).unwrap(),
+            mixed_cfg
+        );
+
+        for invalid in [
+            // Relative paths, protocol-prefixed non-local transports, and `..`
+            // are refused identically for rex endpoints.
+            r#"{"terminals":{"rex":{"work":"relative/rex.sock"}}}"#,
+            r#"{"terminals":{"rex":{"work":"ssh://host/rex.sock"}}}"#,
+            r#"{"terminals":{"rex":{"work":"tcp://127.0.0.1:9000"}}}"#,
+            r#"{"terminals":{"rex":{"work":"ws://127.0.0.1/rex"}}}"#,
+            r#"{"terminals":{"rex":{"work":"/tmp/../etc/rex.sock"}}}"#,
+            r#"{"terminals":{"rex":{"all":"/tmp/rex.sock"}}}"#,
+            r#"{"terminals":{"rex":{"bad:alias":"/tmp/rex.sock"}}}"#,
+            r#"{"terminals":{"rex":{"bad.alias":"/tmp/rex.sock"}}}"#,
+            r#"{"terminals":{"rex":{"":"/tmp/rex.sock"}}}"#,
+            // The same alias must never exist on both backends: routing would
+            // become ambiguous, so registration validation fails closed.
+            r#"{"terminals":{"tmux":{"work":"/tmp/tmux-work.sock"},"rex":{"work":"/tmp/rex-work.sock"}}}"#,
+        ] {
+            assert!(
+                parse_json(invalid, &InstanceId::default_instance()).is_err(),
+                "expected invalid terminals.rex config: {invalid}"
+            );
+        }
+        // Empty rex map is omitted from serialization exactly like empty tmux.
+        assert!(
+            !Config::default().render().contains("\"rex\""),
+            "empty rex config must be omitted"
+        );
 
         // Unknown top-level keys (e.g. typos like `runtmie` or `terminlas`) must fail closed.
         for unknown_top in [

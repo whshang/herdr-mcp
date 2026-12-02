@@ -288,11 +288,11 @@ fn terminal_caller_is_remote_or_relay(context: &RuntimeContext<'_>) -> bool {
 /// that a local loopback read already settled would receive that read's
 /// recorded summary without ever passing backend admission.
 fn terminal_local_loopback_refusal(method: &str, context: &RuntimeContext<'_>) -> Option<Value> {
-    if !crate::progressive_skills::is_terminal_readonly_method(method) {
+    if !crate::progressive_skills::is_terminal_namespace_method(method) {
         return None;
     }
     terminal_caller_is_remote_or_relay(context)
-        .then(|| crate::tmux_terminal::terminal_remote_caller_refusal(method))
+        .then(|| crate::terminal_router::terminal_remote_caller_refusal(method))
 }
 
 /// The parent-session binding decision for one `agent.task.dispatch`.
@@ -2274,10 +2274,10 @@ fn admitted_tool_output(
                     method,
                     &params,
                 )
-            } else if crate::progressive_skills::is_terminal_readonly_method(method) {
+            } else if crate::progressive_skills::is_terminal_namespace_method(method) {
                 match terminal_local_loopback_refusal(method, context) {
                     Some(refusal) => refusal,
-                    None => crate::tmux_terminal::terminal_readonly_call(
+                    None => crate::terminal_router::terminal_namespace_call(
                         context.admitted_config,
                         method,
                         &params,
@@ -29523,7 +29523,7 @@ mod tests {
                     .unwrap();
             assert_eq!(relay_body["ok"], json!(false), "{method}: {relay_body}");
             assert_eq!(relay_body["code"], json!("local_loopback_required"));
-            assert_eq!(relay_body["runtime"], json!("tmux"));
+            assert_eq!(relay_body["runtime"], json!("terminal"));
             assert_eq!(relay_body["fallback_allowed"], json!(false));
         }
 
@@ -29769,6 +29769,133 @@ mod tests {
         assert!(
             browser_refused.get("terminals").is_none(),
             "{browser_refused}"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn terminal_namespace_write_verbs_are_refused_before_any_backend_on_loopback() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "herdr-mcp-terminal-write-gate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let config_path = temp_root.join("config.json");
+        std::fs::write(&config_path, crate::config::Config::default().render()).unwrap();
+
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(temp_root.join("exec")).unwrap();
+        let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+            StateStore::open(temp_root.join("state.sqlite")).unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only(state_store.clone());
+        let skill = SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_path.clone(),
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let local_ctx = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("ws-local-loopback"),
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        };
+
+        let body = |response: Value| -> Value {
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+
+        // Write/input/mutation verbs in the terminal namespace are refused
+        // explicitly — never forwarded to tmux, rex, TUI or Core backends.
+        for verb in [
+            "herdr_mcp.terminal.write",
+            "herdr_mcp.terminal.send_keys",
+            "herdr_mcp.terminal.send_text",
+            "herdr_mcp.terminal.input",
+            "herdr_mcp.terminal.run",
+            "herdr_mcp.terminal.exec",
+            "herdr_mcp.terminal.resize",
+            "herdr_mcp.terminal.close",
+            "herdr_mcp.terminal.kill",
+            "herdr_mcp.terminal.split",
+            "herdr_mcp.terminal.attach",
+        ] {
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": 1150,
+                "method": "tools/call",
+                "params": {
+                    "name": "herdr_call",
+                    "arguments": {"method": verb, "params": {}}
+                }
+            });
+            let refused = body(handle(&request, &local_ctx).unwrap());
+            assert_eq!(refused["ok"], json!(false), "{verb}: {refused}");
+            assert_eq!(refused["code"], json!("write_refused"), "{verb}: {refused}");
+            assert_eq!(
+                refused["fallback_allowed"],
+                json!(false),
+                "{verb}: {refused}"
+            );
+            assert_eq!(
+                refused["delivery_state"],
+                json!("not_delivered"),
+                "{verb}: {refused}"
+            );
+        }
+
+        // The loopback admission covers the whole namespace too: a relayed
+        // caller probing a write verb is refused loopback-first, identical to
+        // the read-method order guarantee.
+        let relay_ctx = RuntimeContext {
+            caller_transport_is_relay: true,
+            ..local_ctx
+        };
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1151,
+            "method": "tools/call",
+            "params": {
+                "name": "herdr_call",
+                "arguments": {"method": "herdr_mcp.terminal.write", "params": {}}
+            }
+        });
+        let relayed = body(handle(&request, &relay_ctx).unwrap());
+        assert_eq!(relayed["ok"], json!(false), "{relayed}");
+        assert_eq!(
+            relayed["code"],
+            json!("local_loopback_required"),
+            "loopback admission must precede write refusal: {relayed}"
         );
 
         let _ = std::fs::remove_dir_all(&temp_root);

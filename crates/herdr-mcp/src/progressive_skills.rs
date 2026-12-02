@@ -93,6 +93,14 @@ pub fn is_terminal_readonly_method(method: &str) -> bool {
     )
 }
 
+/// Any method inside the `herdr_mcp.terminal.*` namespace, including write
+/// verbs and unknown verbs. The namespace as a whole is a read-only contract:
+/// everything outside the three read methods is an explicit refusal, and the
+/// loopback admission gate covers the whole namespace identically.
+pub fn is_terminal_namespace_method(method: &str) -> bool {
+    method.starts_with("herdr_mcp.terminal.")
+}
+
 /// Task requirements the semantic layer may fill only when the planner left
 /// them unspecified. Semantic inference can add an advisory requirement, but
 /// cannot override an explicit planner value or become execution authority.

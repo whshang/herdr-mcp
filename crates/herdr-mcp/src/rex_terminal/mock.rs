@@ -324,7 +324,7 @@ fn mock_block_entry() -> Value {
 
 /// Full-behavior mock: one session, one terminal block, complete (untruncated)
 /// format output. `format_content` customizes the block's screen text.
-fn full_behavior(format_content: &'static str) -> impl FnOnce(&Path) -> MockBehavior {
+pub(crate) fn full_behavior(format_content: &'static str) -> impl FnOnce(&Path) -> MockBehavior {
     move |socket_path: &Path| {
         let status = mock_status_payload(socket_path);
         MockBehavior {
@@ -382,7 +382,7 @@ fn full_behavior(format_content: &'static str) -> impl FnOnce(&Path) -> MockBeha
     }
 }
 
-const CANNED_SCREEN: &str = "line one\nline two marker-here\nline three";
+pub(crate) const CANNED_SCREEN: &str = "line one\nline two marker-here\nline three";
 
 async fn start_full_mock() -> MockServer {
     MockServer::start(full_behavior(CANNED_SCREEN)).await
@@ -719,7 +719,7 @@ async fn read_unknown_block_is_not_found() {
     let error = op_read(&server.endpoint(), &json!({"target": target}))
         .await
         .expect_err("unknown block must be not_found");
-    assert_eq!(error.kind, "not_found");
+    assert_eq!(error.kind, "target_not_found");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -728,7 +728,7 @@ async fn search_finds_marker_lines_in_snapshot() {
     let target = canonical_address(SESSION_ID, BLOCK_ID);
     let result = op_search(
         &server.endpoint(),
-        &json!({"target": target, "pattern": "marker-here"}),
+        &json!({"target": target, "query": "marker-here"}),
     )
     .await
     .expect("search succeeds");
@@ -764,8 +764,8 @@ async fn readonly_entrypoint_refuses_write_verbs() {
     ] {
         let result = rex_terminal_readonly_call(&server.endpoint(), verb, json!({})).await;
         assert_eq!(
-            result["error"], "write_refused",
-            "verb {verb} must be refused write_refused"
+            result["code"], "write_refused",
+            "verb {verb} must be refused write_refused: {result}"
         );
     }
 }
@@ -780,7 +780,7 @@ async fn cross_machine_param_is_unsupported() {
     )
     .await
     .expect_err("cross-machine must be unsupported");
-    assert_eq!(error.kind, "unsupported");
+    assert_eq!(error.kind, "cross_machine_unsupported");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -789,12 +789,12 @@ async fn list_entry_also_enforces_local_machine_gate() {
     let result =
         rex_terminal_readonly_call(&server.endpoint(), "list", json!({"machine": "other-host"}))
             .await;
-    assert_eq!(result["error"], "unsupported");
+    assert_eq!(result["code"], "cross_machine_unsupported");
     // Direct op_list must refuse identically.
     let error = op_list(&server.endpoint(), &json!({"machine": "other-host"}))
         .await
         .expect_err("list cross-machine must be unsupported");
-    assert_eq!(error.kind, "unsupported");
+    assert_eq!(error.kind, "cross_machine_unsupported");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -825,12 +825,9 @@ async fn endpoint_mismatch_refuses_list_read_and_search() {
         .await
         .expect_err("read must fail endpoint_mismatch");
     assert_eq!(error.kind, "endpoint_mismatch");
-    let error = op_search(
-        &server.endpoint(),
-        &json!({"target": target, "pattern": "x"}),
-    )
-    .await
-    .expect_err("search must fail endpoint_mismatch");
+    let error = op_search(&server.endpoint(), &json!({"target": target, "query": "x"}))
+        .await
+        .expect_err("search must fail endpoint_mismatch");
     assert_eq!(error.kind, "endpoint_mismatch");
 }
 
@@ -1475,7 +1472,7 @@ async fn search_never_matches_the_synthetic_omission_marker() {
     );
     let search = op_search(
         &server.endpoint(),
-        &json!({"target": target, "pattern": "omitted middle range"}),
+        &json!({"target": target, "query": "omitted middle range"}),
     )
     .await
     .expect("search succeeds");
@@ -1612,6 +1609,86 @@ async fn snapshot_identity_is_generation_scoped_across_restart() {
     assert_ne!(old_snapshot, new_snapshot);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aggregate_search_flags_sessions_beyond_endpoint_cap_as_truncated() {
+    use crate::rex_terminal::MAX_SESSIONS_PER_ENDPOINT;
+    // 33 sessions of one terminal block each: the endpoint enumeration cap is
+    // 32, so coverage is partial even though max_panes (50) is not reached.
+    let session_count = MAX_SESSIONS_PER_ENDPOINT + 1;
+    let sessions_payload: Vec<Value> = (0..session_count)
+        .map(|index| json!({"session_id": format!("session:s{index:02}"), "label": format!("s{index}")}))
+        .collect();
+    let sessions_json = json!({ "sessions": sessions_payload });
+    let behavior = move |socket_path: &std::path::Path| {
+        let status = mock_status_payload(socket_path);
+        let sessions = sessions_json.clone();
+        MockBehavior {
+            server_oldest_revision: 0,
+            server_newest_revision: 24,
+            drop_after_welcome: false,
+            received: Arc::new(Mutex::new(Vec::new())),
+            handler: Arc::new(move |method: &str, payload: &Value| -> Responder {
+                match method {
+                    "server.status" => Responder::payload(status.clone()),
+                    "session.attach_all" | "session.list" => Responder::payload(sessions.clone()),
+                    "session.view" => {
+                        let session_id = payload
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        Responder::payload(json!({
+                            "revision": 3,
+                            "session_id": session_id,
+                            "label": "s",
+                            "windows": [],
+                        }))
+                    }
+                    "session.list_blocks" => Responder::payload(json!({
+                        "blocks": [mock_block_entry()],
+                    })),
+                    "block.method" => {
+                        let block_method =
+                            payload.get("method").and_then(Value::as_str).unwrap_or("");
+                        match block_method {
+                            "format" => Responder::payload(json!({
+                                "content": CANNED_SCREEN,
+                                "total": CANNED_SCREEN.len() as u64,
+                                "eof": true,
+                            })),
+                            other => Responder::error(
+                                "method_not_found",
+                                404,
+                                format!("method not found: \"{other}\""),
+                            ),
+                        }
+                    }
+                    other => Responder::error(
+                        "method_not_found",
+                        404,
+                        format!("netapi: no handler for method \"{other}\""),
+                    ),
+                }
+            }),
+        }
+    };
+    let server = MockServer::start(behavior).await;
+    let socket = server.socket_path.clone();
+    let endpoint = RexEndpoint::new("many", &socket).expect("endpoint");
+    let result = op_search(&endpoint, &json!({"query": "marker-here", "max_panes": 50}))
+        .await
+        .expect("search");
+    assert_eq!(result["ok"], json!(true), "{result}");
+    assert_eq!(
+        result["searched_panes"].as_u64().expect("searched"),
+        MAX_SESSIONS_PER_ENDPOINT as u64,
+        "exactly the capped 32 sessions are searched: {result}"
+    );
+    assert_eq!(result["panes_truncated"], json!(true), "{result}");
+    assert_eq!(result["incomplete"], json!(true), "{result}");
+    drop(server);
+}
+
 // ---------------------------------------------------------------------------
 // Live isolated-server tests (REX_TEST_BINARY gated, #[ignore])
 // ---------------------------------------------------------------------------
@@ -1715,6 +1792,22 @@ async fn live_isolated_server_negotiates_and_lists_empty() {
         0,
         "isolated server starts empty"
     );
+
+    // The unified router answers the same inventory end-to-end.
+    let mut terminals = crate::config::TerminalsConfig::default();
+    terminals.rex.insert(
+        "iso".to_owned(),
+        server.socket_path.to_string_lossy().into_owned(),
+    );
+    let routed = crate::terminal_router::terminal_readonly_call_with_config(
+        &terminals,
+        crate::progressive_skills::TERMINAL_LIST_METHOD,
+        &json!({}),
+    );
+    assert_eq!(routed["ok"], json!(true), "{routed}");
+    assert_eq!(routed["runtime"], json!("rex"));
+    assert_eq!(routed["total_count"], json!(0), "{routed}");
+    assert_eq!(routed["partial_failures"], json!(0), "{routed}");
 }
 
 #[cfg(unix)]
@@ -1774,11 +1867,63 @@ async fn live_isolated_server_full_read_and_search_cycle() {
 
     let search = op_search(
         &endpoint,
-        &json!({"target": target, "pattern": "live-marker-unique"}),
+        &json!({"target": target, "query": "live-marker-unique"}),
     )
     .await
     .expect("search");
     assert_eq!(search["matches"].as_array().expect("matches").len(), 1);
+
+    // Unified-router end-to-end over the same isolated server: list entries
+    // flatten with generation-bound refs, single-target read/search route
+    // strictly to rex, and aggregate search finds the marker.
+    let mut terminals = crate::config::TerminalsConfig::default();
+    terminals.rex.insert(
+        "iso".to_owned(),
+        server.socket_path.to_string_lossy().into_owned(),
+    );
+
+    let routed_list = crate::terminal_router::terminal_readonly_call_with_config(
+        &terminals,
+        crate::progressive_skills::TERMINAL_LIST_METHOD,
+        &json!({}),
+    );
+    assert_eq!(routed_list["ok"], json!(true), "{routed_list}");
+    assert_eq!(routed_list["total_count"], json!(1), "{routed_list}");
+    let entry = &routed_list["terminals"][0];
+    assert_eq!(entry["backend_kind"], json!("rex"));
+    assert_eq!(entry["is_terminal"], json!(true));
+    assert_eq!(entry["nesting"]["state"], json!("unknown"));
+    let terminal_ref = entry["terminal_ref"]
+        .as_str()
+        .expect("terminal_ref")
+        .to_owned();
+    assert!(terminal_ref.starts_with("rex_ref_v1|"));
+
+    let routed_read = crate::terminal_router::terminal_readonly_call_with_config(
+        &terminals,
+        crate::progressive_skills::TERMINAL_READ_METHOD,
+        &json!({"terminal_ref": terminal_ref}),
+    );
+    assert_eq!(routed_read["ok"], json!(true), "{routed_read}");
+    assert!(
+        routed_read["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("live-marker-unique"),
+        "{routed_read}"
+    );
+
+    let routed_search = crate::terminal_router::terminal_readonly_call_with_config(
+        &terminals,
+        crate::progressive_skills::TERMINAL_SEARCH_METHOD,
+        &json!({"query": "live-marker-unique"}),
+    );
+    assert_eq!(routed_search["ok"], json!(true), "{routed_search}");
+    assert_eq!(
+        routed_search["matches"].as_array().expect("matches").len(),
+        1,
+        "{routed_search}"
+    );
 
     // Generation discipline: killing the server makes the endpoint
     // unavailable; nothing may answer stale-success afterwards.

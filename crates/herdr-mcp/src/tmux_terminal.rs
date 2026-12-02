@@ -37,12 +37,11 @@
 //! - Every response (success or error) carries `"runtime": "tmux"` and `"fallback_allowed": false`.
 
 use crate::child_process;
-use crate::config::{Config, TerminalsConfig, validate_tmux_endpoint_alias};
-use crate::paths::RuntimePaths;
+use crate::config::{TerminalsConfig, validate_terminal_endpoint_alias};
+#[cfg(test)]
 use crate::progressive_skills::{
     TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD, TERMINAL_SEARCH_METHOD,
 };
-use crate::runtime_adapter::AdmittedBackendConfig;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,27 +56,15 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
 const FIELD_SEP: char = '\x1f';
 const TMUX_CLI_TIMEOUT: Duration = Duration::from_secs(5);
-const TMUX_OVERALL_DEADLINE: Duration = Duration::from_secs(15);
-const TMUX_MIN_VERSION: (u32, u32) = (3, 3);
+pub(crate) const TMUX_MIN_VERSION: (u32, u32) = (3, 3);
 
-const LIST_DEFAULT_LIMIT: usize = 100;
-const LIST_MAX_LIMIT: usize = 200;
 const LIST_STDOUT_CAP_BYTES: usize = 512 * 1024;
 const PROBE_STDOUT_CAP_BYTES: usize = 16 * 1024;
 const HOOKS_STDOUT_CAP_BYTES: usize = 128 * 1024;
 
-const READ_DEFAULT_LINES: usize = 120;
-const READ_MAX_LINES: usize = 2000;
-const READ_DEFAULT_MAX_BYTES: usize = 32 * 1024;
-const READ_MAX_BYTES: usize = 256 * 1024;
 const CAPTURE_STDOUT_HARD_CAP_BYTES: usize = 512 * 1024;
 
 const SEARCH_MAX_QUERY_BYTES: usize = 512;
-const SEARCH_DEFAULT_MAX_MATCHES: usize = 50;
-const SEARCH_MAX_MATCHES: usize = 200;
-const SEARCH_DEFAULT_MAX_PANES: usize = 25;
-const SEARCH_MAX_PANES: usize = 50;
-const SEARCH_LINE_EXCERPT_MAX_BYTES: usize = 512;
 
 /// Every `after-*` hook that can be triggered by slice-1 read-only or hook-probe
 /// tmux commands. If any of these is configured at global, session, window, or
@@ -117,13 +104,13 @@ const LIST_PANES_FIELD_COUNT: usize = 19;
 const CAPTURE_MARKER_FIELD_COUNT: usize = 9;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-enum ReadSource {
+pub(crate) enum ReadSource {
     Visible,
     History,
 }
 
 impl ReadSource {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Visible => "visible",
             Self::History => "history",
@@ -132,14 +119,14 @@ impl ReadSource {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-struct TmuxError {
-    code: &'static str,
-    message: String,
-    retryable: bool,
+pub(crate) struct TmuxError {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    pub(crate) retryable: bool,
 }
 
 impl TmuxError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -147,7 +134,7 @@ impl TmuxError {
         }
     }
 
-    fn retryable(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn retryable(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -155,7 +142,7 @@ impl TmuxError {
         }
     }
 
-    fn into_json(self, method: &str) -> Value {
+    pub(crate) fn into_json(self, method: &str) -> Value {
         let mut obj = json!({
             "ok": false,
             "code": self.code,
@@ -174,7 +161,7 @@ impl TmuxError {
 /// Timeout honesty for one result: a per-command `tmux_timeout` and the overall
 /// `deadline_exceeded` both leave a read incomplete, but only the latter means
 /// the request budget is spent. Returns `(incomplete, deadline_exceeded)`.
-fn timeout_flags(code: &str) -> (bool, bool) {
+pub(crate) fn timeout_flags(code: &str) -> (bool, bool) {
     match code {
         "deadline_exceeded" => (true, true),
         "tmux_timeout" => (true, false),
@@ -186,7 +173,7 @@ fn timeout_flags(code: &str) -> (bool, bool) {
 /// `incomplete`/`deadline_exceeded` pair for the same cause. `deadline_exceeded`
 /// passed in is the aggregate's own overall-budget flag, which can be set by an
 /// earlier endpoint even when the reported `code` is something else.
-fn apply_timeout_flags(response: &mut Value, code: &str, deadline_exceeded: bool) {
+pub(crate) fn apply_timeout_flags(response: &mut Value, code: &str, deadline_exceeded: bool) {
     let (incomplete, deadline_from_code) = timeout_flags(code);
     let incomplete = incomplete || deadline_exceeded;
     let deadline = deadline_from_code || deadline_exceeded;
@@ -200,25 +187,17 @@ fn apply_timeout_flags(response: &mut Value, code: &str, deadline_exceeded: bool
 
 /// Fail-closed refusal when a non-loopback or Edge/relay caller invokes
 /// `herdr_mcp.terminal.{list,read,search}` in slice 1.
-pub fn terminal_remote_caller_refusal(method: &str) -> Value {
-    TmuxError::new(
-        "local_loopback_required",
-        "herdr_mcp.terminal.* read-only slice 1 is restricted to local loopback callers; remote and Edge/relay callers are refused",
-    )
-    .into_json(method)
-}
-
 #[derive(Debug, Clone, Eq, PartialEq)]
-struct EndpointProbe {
-    alias: String,
-    socket_path: PathBuf,
-    endpoint_identity: String,
-    endpoint_generation: String,
-    server_pid: u64,
-    server_start_time: u64,
-    socket_dev: u64,
-    socket_ino: u64,
-    tmux_version: String,
+pub(crate) struct EndpointProbe {
+    pub(crate) alias: String,
+    pub(crate) socket_path: PathBuf,
+    pub(crate) endpoint_identity: String,
+    pub(crate) endpoint_generation: String,
+    pub(crate) server_pid: u64,
+    pub(crate) server_start_time: u64,
+    pub(crate) socket_dev: u64,
+    pub(crate) socket_ino: u64,
+    pub(crate) tmux_version: String,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -245,39 +224,39 @@ struct RawTmuxPaneRow {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-struct TmuxPaneLocation {
-    session_id: String,
-    session_name: String,
-    window_id: String,
-    window_index: u64,
-    window_name: String,
-    window_linked: bool,
-    pane_index: u64,
+pub(crate) struct TmuxPaneLocation {
+    pub(crate) session_id: String,
+    pub(crate) session_name: String,
+    pub(crate) window_id: String,
+    pub(crate) window_index: u64,
+    pub(crate) window_name: String,
+    pub(crate) window_linked: bool,
+    pub(crate) pane_index: u64,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-struct TmuxPane {
-    pane_id: String,
-    pane_pid: u64,
-    pane_dead: bool,
-    pane_dead_status: Option<i32>,
-    pane_width: u64,
-    pane_height: u64,
-    pane_current_command: String,
-    pane_current_path: String,
-    pane_title: String,
-    alternate_on: bool,
-    history_size: usize,
-    history_limit: usize,
-    locations: Vec<TmuxPaneLocation>,
+pub(crate) struct TmuxPane {
+    pub(crate) pane_id: String,
+    pub(crate) pane_pid: u64,
+    pub(crate) pane_dead: bool,
+    pub(crate) pane_dead_status: Option<i32>,
+    pub(crate) pane_width: u64,
+    pub(crate) pane_height: u64,
+    pub(crate) pane_current_command: String,
+    pub(crate) pane_current_path: String,
+    pub(crate) pane_title: String,
+    pub(crate) alternate_on: bool,
+    pub(crate) history_size: usize,
+    pub(crate) history_limit: usize,
+    pub(crate) locations: Vec<TmuxPaneLocation>,
 }
 
 impl TmuxPane {
-    fn object_generation(&self, endpoint_generation: &str) -> String {
+    pub(crate) fn object_generation(&self, endpoint_generation: &str) -> String {
         format!("{endpoint_generation}:{}:{}", self.pane_id, self.pane_pid)
     }
 
-    fn terminal_ref(&self, probe: &EndpointProbe) -> String {
+    pub(crate) fn terminal_ref(&self, probe: &EndpointProbe) -> String {
         format!(
             "tmux_ref_v1|{}|{}|{}|{}|{}",
             probe.alias,
@@ -300,7 +279,7 @@ impl TmuxPane {
         }
     }
 
-    fn to_json(&self, probe: &EndpointProbe) -> Value {
+    pub(crate) fn to_json(&self, probe: &EndpointProbe) -> Value {
         let primary = self.locations.first();
         let object_generation = self.object_generation(&probe.endpoint_generation);
         let terminal_ref = self.terminal_ref(probe);
@@ -321,9 +300,11 @@ impl TmuxPane {
             .collect();
         json!({
             "runtime": "tmux",
+            "backend_kind": "tmux",
             "backend_instance": probe.alias,
             "endpoint_identity": probe.endpoint_identity,
             "endpoint_generation": probe.endpoint_generation,
+            "nesting": {"state": "unknown"},
             "pane_id": self.pane_id,
             "target": format!("tmux:{}", self.pane_id),
             "human_selector": self.primary_human_selector(),
@@ -391,621 +372,26 @@ struct CaptureMarker {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-struct CaptureSnapshot {
-    text: String,
-    status: &'static str,
-    complete: bool,
-    truncated: bool,
-    metadata_drifted: bool,
-    degraded: bool,
-    degraded_reason: Option<&'static str>,
-    alternate_screen: bool,
-    history_size: usize,
-    history_limit: usize,
-    requested_source: ReadSource,
-    captured_source: &'static str,
-    lines_returned: usize,
-    bytes_returned: usize,
-    omitted_history_lines: usize,
-    snapshot_id: String,
+pub(crate) struct CaptureSnapshot {
+    pub(crate) text: String,
+    pub(crate) status: &'static str,
+    pub(crate) complete: bool,
+    pub(crate) truncated: bool,
+    pub(crate) metadata_drifted: bool,
+    pub(crate) degraded: bool,
+    pub(crate) degraded_reason: Option<&'static str>,
+    pub(crate) alternate_screen: bool,
+    pub(crate) history_size: usize,
+    pub(crate) history_limit: usize,
+    pub(crate) requested_source: ReadSource,
+    pub(crate) captured_source: &'static str,
+    pub(crate) lines_returned: usize,
+    pub(crate) bytes_returned: usize,
+    pub(crate) omitted_history_lines: usize,
+    pub(crate) snapshot_id: String,
 }
 
-/// Entrypoint wired from `herdr_call` in `mcp.rs`.
-pub fn terminal_readonly_call(
-    admitted_config: Option<&AdmittedBackendConfig>,
-    method: &str,
-    params: &Value,
-) -> Value {
-    let terminals = match load_terminals_config(admitted_config) {
-        Ok(terminals) => terminals,
-        Err(error) => return TmuxError::new("config_load_failed", error).into_json(method),
-    };
-    terminal_readonly_call_with_config(&terminals, method, params)
-}
-
-/// Pure config-injected entrypoint (also used directly by unit/integration tests).
-pub fn terminal_readonly_call_with_config(
-    terminals: &TerminalsConfig,
-    method: &str,
-    params: &Value,
-) -> Value {
-    terminal_readonly_call_with_deadline(
-        terminals,
-        method,
-        params,
-        Instant::now() + TMUX_OVERALL_DEADLINE,
-    )
-}
-
-fn terminal_readonly_call_with_deadline(
-    terminals: &TerminalsConfig,
-    method: &str,
-    params: &Value,
-    deadline: Instant,
-) -> Value {
-    match method {
-        TERMINAL_LIST_METHOD => handle_list(terminals, params, deadline),
-        TERMINAL_READ_METHOD => handle_read(terminals, params, deadline),
-        TERMINAL_SEARCH_METHOD => handle_search(terminals, params, deadline),
-        _ => TmuxError::new(
-            "unknown_terminal_method",
-            format!("unsupported terminal method '{method}'"),
-        )
-        .into_json(method),
-    }
-}
-
-fn load_terminals_config(
-    admitted_config: Option<&AdmittedBackendConfig>,
-) -> Result<TerminalsConfig, String> {
-    if let Some(admitted) = admitted_config {
-        return admitted.read_only_config().map(|cfg| cfg.terminals);
-    }
-    let paths = RuntimePaths::discover()?;
-    Config::read_only_for_instance(&paths.config_file, &paths.instance)
-        .map(|(cfg, _)| cfg.terminals)
-}
-
-fn handle_list(terminals: &TerminalsConfig, params: &Value, deadline: Instant) -> Value {
-    let method = TERMINAL_LIST_METHOD;
-    let object = match validate_params_object(params, &["machine", "backend_instance", "limit"]) {
-        Ok(obj) => obj,
-        Err(err) => return err.into_json(method),
-    };
-    if let Err(err) = reject_cross_machine(object) {
-        return err.into_json(method);
-    }
-    let backend_instance = match optional_endpoint_alias(object, "backend_instance") {
-        Ok(alias) => alias,
-        Err(err) => return err.into_json(method),
-    };
-    let limit =
-        match optional_usize_in_range(object, "limit", 1, LIST_MAX_LIMIT, LIST_DEFAULT_LIMIT) {
-            Ok(limit) => limit,
-            Err(err) => return err.into_json(method),
-        };
-
-    let selected_endpoints = match select_endpoints_for_list(terminals, backend_instance.as_deref())
-    {
-        Ok(endpoints) => endpoints,
-        Err(err) => return err.into_json(method),
-    };
-    if selected_endpoints.is_empty() {
-        return json!({
-            "ok": true,
-            "runtime": "tmux",
-            "fallback_allowed": false,
-            "endpoints": [],
-            "partial_failures": 0,
-            "incomplete": false,
-            "deadline_exceeded": false,
-            "terminals": [],
-            "returned_count": 0,
-            "total_count": 0,
-            "limit": limit,
-            "truncated": false,
-            "capabilities": {
-                "list": "supported",
-                "read": "supported",
-                "search": "supported",
-                "send_keys": "unsupported",
-                "send_text": "unsupported",
-                "run": "unsupported",
-                "exec": "unsupported",
-            },
-        });
-    }
-
-    let tmux_bin = match resolve_tmux_binary() {
-        Ok(bin) => bin,
-        Err(err) => return err.into_json(method),
-    };
-
-    let mut endpoint_summaries = Vec::with_capacity(selected_endpoints.len());
-    let mut all_panes = Vec::new();
-    let mut partial_failures = 0usize;
-    let mut deadline_exceeded = false;
-
-    for (alias, socket_path) in selected_endpoints {
-        if Instant::now() >= deadline {
-            deadline_exceeded = true;
-            partial_failures += 1;
-            endpoint_summaries.push(json!({
-                "ok": false,
-                "backend_instance": alias,
-                "endpoint_identity": endpoint_identity_for_socket(socket_path),
-                "code": "deadline_exceeded",
-                "retryable": true,
-                "message": "overall terminal.list deadline exceeded before probing this endpoint",
-            }));
-            continue;
-        }
-        match probe_and_list_endpoint(&tmux_bin, alias, socket_path, deadline) {
-            Ok((probe, panes)) => {
-                endpoint_summaries.push(json!({
-                    "ok": true,
-                    "backend_instance": probe.alias,
-                    "endpoint_identity": probe.endpoint_identity,
-                    "endpoint_generation": probe.endpoint_generation,
-                    "tmux_version": probe.tmux_version,
-                    "pane_count": panes.len(),
-                    "capabilities": {
-                        "list": "supported",
-                        "read": "supported",
-                        "search": "supported",
-                        "send_keys": "unsupported",
-                        "send_text": "unsupported",
-                        "run": "unsupported",
-                        "exec": "unsupported",
-                    },
-                }));
-                for pane in panes {
-                    all_panes.push(pane.to_json(&probe));
-                }
-            }
-            Err(err) => {
-                if err.code == "deadline_exceeded" {
-                    deadline_exceeded = true;
-                }
-                partial_failures += 1;
-                endpoint_summaries.push(json!({
-                    "ok": false,
-                    "backend_instance": alias,
-                    "endpoint_identity": endpoint_identity_for_socket(socket_path),
-                    "code": err.code,
-                    "retryable": err.retryable,
-                    "message": err.message,
-                }));
-            }
-        }
-    }
-
-    // If a single explicit endpoint was requested and failed, fail closed at the top level.
-    if backend_instance.is_some() && partial_failures == endpoint_summaries.len() {
-        let first = &endpoint_summaries[0];
-        let mut response = json!({
-            "ok": false,
-            "code": first["code"],
-            "method": method,
-            "runtime": "tmux",
-            "fallback_allowed": false,
-            "delivery_state": "not_delivered",
-            "retryable": first["retryable"],
-            "message": first["message"],
-            "endpoints": endpoint_summaries,
-        });
-        apply_timeout_flags(
-            &mut response,
-            first["code"].as_str().unwrap_or_default(),
-            deadline_exceeded,
-        );
-        return response;
-    }
-
-    let total_count = all_panes.len();
-    let truncated = total_count > limit;
-    let returned: Vec<Value> = all_panes.into_iter().take(limit).collect();
-    let returned_count = returned.len();
-    let incomplete = deadline_exceeded || partial_failures > 0 || truncated;
-
-    json!({
-        "ok": true,
-        "runtime": "tmux",
-        "fallback_allowed": false,
-        "endpoints": endpoint_summaries,
-        "partial_failures": partial_failures,
-        "incomplete": incomplete,
-        "deadline_exceeded": deadline_exceeded,
-        "terminals": returned,
-        "returned_count": returned_count,
-        "total_count": total_count,
-        "limit": limit,
-        "truncated": truncated,
-    })
-}
-
-fn handle_read(terminals: &TerminalsConfig, params: &Value, deadline: Instant) -> Value {
-    let method = TERMINAL_READ_METHOD;
-    let object = match validate_params_object(
-        params,
-        &[
-            "machine",
-            "backend_instance",
-            "target",
-            "terminal_ref",
-            "expected_generation",
-            "source",
-            "lines",
-            "max_bytes",
-        ],
-    ) {
-        Ok(obj) => obj,
-        Err(err) => return err.into_json(method),
-    };
-    if let Err(err) = reject_cross_machine(object) {
-        return err.into_json(method);
-    }
-    let source = match optional_read_source(object) {
-        Ok(source) => source,
-        Err(err) => return err.into_json(method),
-    };
-    let lines =
-        match optional_usize_in_range(object, "lines", 1, READ_MAX_LINES, READ_DEFAULT_LINES) {
-            Ok(lines) => lines,
-            Err(err) => return err.into_json(method),
-        };
-    let max_bytes = match optional_usize_in_range(
-        object,
-        "max_bytes",
-        1,
-        READ_MAX_BYTES,
-        READ_DEFAULT_MAX_BYTES,
-    ) {
-        Ok(max_bytes) => max_bytes,
-        Err(err) => return err.into_json(method),
-    };
-
-    let tmux_bin = match resolve_tmux_binary() {
-        Ok(bin) => bin,
-        Err(err) => return err.into_json(method),
-    };
-
-    let (probe, pane) = match resolve_single_pane(terminals, &tmux_bin, object, deadline) {
-        Ok(resolved) => resolved,
-        Err(err) => return err.into_json(method),
-    };
-
-    let snapshot =
-        match capture_pane_snapshot(&tmux_bin, &probe, &pane, source, lines, max_bytes, deadline) {
-            Ok(snapshot) => snapshot,
-            Err(err) => return err.into_json(method),
-        };
-
-    json!({
-        "ok": true,
-        "runtime": "tmux",
-        "fallback_allowed": false,
-        "backend_instance": probe.alias,
-        "endpoint_identity": probe.endpoint_identity,
-        "endpoint_generation": probe.endpoint_generation,
-        "pane_id": pane.pane_id,
-        "target": format!("tmux:{}", pane.pane_id),
-        "terminal_ref": pane.terminal_ref(&probe),
-        "identity": {
-            "backend_kind": "tmux",
-            "backend_instance": probe.alias,
-            "endpoint_identity": probe.endpoint_identity,
-            "endpoint_generation": probe.endpoint_generation,
-            "object_id": pane.pane_id,
-            "object_generation": pane.object_generation(&probe.endpoint_generation),
-        },
-        "requested_source": snapshot.requested_source.as_str(),
-        "captured_source": snapshot.captured_source,
-        "status": snapshot.status,
-        "complete": snapshot.complete,
-        "truncated": snapshot.truncated,
-        "metadata_drifted": snapshot.metadata_drifted,
-        "degraded": snapshot.degraded,
-        "degraded_reason": snapshot.degraded_reason,
-        "alternate_screen": snapshot.alternate_screen,
-        "lines_requested": lines,
-        "lines_returned": snapshot.lines_returned,
-        "max_bytes": max_bytes,
-        "bytes_returned": snapshot.bytes_returned,
-        "history_size": snapshot.history_size,
-        "history_limit": snapshot.history_limit,
-        "omitted_history_lines": snapshot.omitted_history_lines,
-        "snapshot_id": snapshot.snapshot_id,
-        "plain_text": true,
-        "text": snapshot.text,
-    })
-}
-
-fn handle_search(terminals: &TerminalsConfig, params: &Value, deadline: Instant) -> Value {
-    let method = TERMINAL_SEARCH_METHOD;
-    let object = match validate_params_object(
-        params,
-        &[
-            "machine",
-            "backend_instance",
-            "target",
-            "terminal_ref",
-            "expected_generation",
-            "query",
-            "case_sensitive",
-            "source",
-            "lines",
-            "max_bytes",
-            "max_matches",
-            "max_panes",
-        ],
-    ) {
-        Ok(obj) => obj,
-        Err(err) => return err.into_json(method),
-    };
-    if let Err(err) = reject_cross_machine(object) {
-        return err.into_json(method);
-    }
-    let query = match required_search_query(object) {
-        Ok(query) => query,
-        Err(err) => return err.into_json(method),
-    };
-    let case_sensitive = match optional_bool(object, "case_sensitive", true) {
-        Ok(value) => value,
-        Err(err) => return err.into_json(method),
-    };
-    let source = match optional_read_source(object) {
-        Ok(source) => source,
-        Err(err) => return err.into_json(method),
-    };
-    let lines =
-        match optional_usize_in_range(object, "lines", 1, READ_MAX_LINES, READ_DEFAULT_LINES) {
-            Ok(lines) => lines,
-            Err(err) => return err.into_json(method),
-        };
-    let max_bytes = match optional_usize_in_range(
-        object,
-        "max_bytes",
-        1,
-        READ_MAX_BYTES,
-        READ_DEFAULT_MAX_BYTES,
-    ) {
-        Ok(max_bytes) => max_bytes,
-        Err(err) => return err.into_json(method),
-    };
-    let max_matches = match optional_usize_in_range(
-        object,
-        "max_matches",
-        1,
-        SEARCH_MAX_MATCHES,
-        SEARCH_DEFAULT_MAX_MATCHES,
-    ) {
-        Ok(limit) => limit,
-        Err(err) => return err.into_json(method),
-    };
-    let max_panes = match optional_usize_in_range(
-        object,
-        "max_panes",
-        1,
-        SEARCH_MAX_PANES,
-        SEARCH_DEFAULT_MAX_PANES,
-    ) {
-        Ok(limit) => limit,
-        Err(err) => return err.into_json(method),
-    };
-
-    let has_single_target = object.get("target").is_some_and(|v| !v.is_null())
-        || object.get("terminal_ref").is_some_and(|v| !v.is_null());
-
-    let tmux_bin = match resolve_tmux_binary() {
-        Ok(bin) => bin,
-        Err(err) => return err.into_json(method),
-    };
-
-    let mut targets: Vec<(EndpointProbe, TmuxPane)> = Vec::new();
-    let mut errors: Vec<Value> = Vec::new();
-    let mut panes_truncated = false;
-    let mut deadline_exceeded = false;
-
-    if has_single_target {
-        match resolve_single_pane(terminals, &tmux_bin, object, deadline) {
-            Ok(resolved) => targets.push(resolved),
-            Err(err) => return err.into_json(method),
-        }
-    } else {
-        if object
-            .get("expected_generation")
-            .is_some_and(|v| !v.is_null())
-        {
-            return TmuxError::new(
-                "invalid_params",
-                "expected_generation requires a single target or terminal_ref",
-            )
-            .into_json(method);
-        }
-        let backend_instance = match optional_endpoint_alias(object, "backend_instance") {
-            Ok(alias) => alias,
-            Err(err) => return err.into_json(method),
-        };
-        let selected_endpoints =
-            match select_endpoints_for_list(terminals, backend_instance.as_deref()) {
-                Ok(endpoints) => endpoints,
-                Err(err) => return err.into_json(method),
-            };
-        for (alias, socket_path) in selected_endpoints {
-            if Instant::now() >= deadline {
-                deadline_exceeded = true;
-                errors.push(json!({
-                    "backend_instance": alias,
-                    "endpoint_identity": endpoint_identity_for_socket(socket_path),
-                    "code": "deadline_exceeded",
-                    "message": "overall terminal.search deadline exceeded before listing endpoint",
-                }));
-                break;
-            }
-            match probe_and_list_endpoint(&tmux_bin, alias, socket_path, deadline) {
-                Ok((probe, panes)) => {
-                    for pane in panes {
-                        if targets.len() >= max_panes {
-                            panes_truncated = true;
-                            break;
-                        }
-                        targets.push((probe.clone(), pane));
-                    }
-                }
-                Err(err) => {
-                    if err.code == "deadline_exceeded" {
-                        deadline_exceeded = true;
-                    }
-                    errors.push(json!({
-                        "backend_instance": alias,
-                        "endpoint_identity": endpoint_identity_for_socket(socket_path),
-                        "code": err.code,
-                        "retryable": err.retryable,
-                        "message": err.message,
-                    }));
-                }
-            }
-            if panes_truncated {
-                break;
-            }
-        }
-        if backend_instance.is_some() && targets.is_empty() && !errors.is_empty() {
-            let first = &errors[0];
-            let first_code = first["code"].as_str().unwrap_or_default();
-            let mut response = json!({
-                "ok": false,
-                "code": first["code"],
-                "method": method,
-                "runtime": "tmux",
-                "fallback_allowed": false,
-                "delivery_state": "not_delivered",
-                "retryable": first["retryable"],
-                "message": first["message"],
-                "errors": errors,
-            });
-            apply_timeout_flags(&mut response, first_code, deadline_exceeded);
-            return response;
-        }
-    }
-
-    let mut matches: Vec<Value> = Vec::new();
-    let mut matches_truncated = false;
-    let mut searched_panes = 0usize;
-    let mut truncated_panes = 0usize;
-    let mut seen_pane_keys: BTreeSet<(String, String)> = BTreeSet::new();
-
-    for (probe, pane) in targets {
-        // Extra guard: never search the same real (endpoint_identity, %pane_id) twice.
-        if !seen_pane_keys.insert((probe.endpoint_identity.clone(), pane.pane_id.clone())) {
-            continue;
-        }
-        if Instant::now() >= deadline {
-            deadline_exceeded = true;
-            errors.push(json!({
-                "backend_instance": probe.alias,
-                "endpoint_identity": probe.endpoint_identity,
-                "pane_id": pane.pane_id,
-                "code": "deadline_exceeded",
-                "message": "overall terminal.search deadline exceeded before capturing remaining panes",
-            }));
-            break;
-        }
-        searched_panes += 1;
-        match capture_pane_snapshot(&tmux_bin, &probe, &pane, source, lines, max_bytes, deadline) {
-            Ok(snapshot) => {
-                if !snapshot.complete {
-                    truncated_panes += 1;
-                }
-                let pane_matches = search_literal_lines(&snapshot.text, &query, case_sensitive);
-                for hit in pane_matches {
-                    if matches.len() >= max_matches {
-                        matches_truncated = true;
-                        break;
-                    }
-                    matches.push(json!({
-                        "backend_instance": probe.alias,
-                        "endpoint_identity": probe.endpoint_identity,
-                        "endpoint_generation": probe.endpoint_generation,
-                        "pane_id": pane.pane_id,
-                        "target": format!("tmux:{}", pane.pane_id),
-                        "terminal_ref": pane.terminal_ref(&probe),
-                        "line_number": hit.line_number,
-                        "column": hit.column,
-                        "line": truncate_utf8_prefix(&hit.line, SEARCH_LINE_EXCERPT_MAX_BYTES),
-                        "snapshot_id": snapshot.snapshot_id,
-                        "snapshot_status": snapshot.status,
-                        "snapshot_complete": snapshot.complete,
-                        "snapshot_truncated": snapshot.truncated,
-                    }));
-                }
-                if matches_truncated {
-                    break;
-                }
-            }
-            Err(err) => {
-                if err.code == "deadline_exceeded" {
-                    deadline_exceeded = true;
-                }
-                errors.push(json!({
-                    "backend_instance": probe.alias,
-                    "endpoint_identity": probe.endpoint_identity,
-                    "pane_id": pane.pane_id,
-                    "code": err.code,
-                    "retryable": err.retryable,
-                    "message": err.message,
-                }));
-            }
-        }
-    }
-
-    let incomplete = deadline_exceeded
-        || panes_truncated
-        || matches_truncated
-        || truncated_panes > 0
-        || !errors.is_empty();
-
-    json!({
-        "ok": true,
-        "runtime": "tmux",
-        "fallback_allowed": false,
-        "query": query,
-        "case_sensitive": case_sensitive,
-        "requested_source": source.as_str(),
-        "matches": matches,
-        "match_count": matches.len(),
-        "matches_truncated": matches_truncated,
-        "searched_panes": searched_panes,
-        "panes_truncated": panes_truncated,
-        "truncated_panes": truncated_panes,
-        "incomplete": incomplete,
-        "deadline_exceeded": deadline_exceeded,
-        "errors": errors,
-        "search_scope_note": "literal match over bounded pane snapshots only; no matches indicates absence within the captured range",
-    })
-}
-
-fn select_endpoints_for_list<'a>(
-    terminals: &'a TerminalsConfig,
-    backend_instance: Option<&str>,
-) -> Result<Vec<(&'a str, &'a str)>, TmuxError> {
-    if let Some(alias) = backend_instance {
-        let Some((key, socket)) = terminals.tmux.get_key_value(alias) else {
-            return Err(TmuxError::new(
-                "endpoint_not_registered",
-                format!("tmux endpoint '{alias}' is not registered in config.terminals.tmux"),
-            ));
-        };
-        return Ok(vec![(key.as_str(), socket.as_str())]);
-    }
-    Ok(terminals
-        .tmux
-        .iter()
-        .map(|(alias, socket)| (alias.as_str(), socket.as_str()))
-        .collect())
-}
-
-fn resolve_single_pane(
+pub(crate) fn resolve_single_pane(
     terminals: &TerminalsConfig,
     tmux_bin: &Path,
     object: &Map<String, Value>,
@@ -1210,7 +596,7 @@ fn resolve_single_pane(
 }
 
 #[cfg(unix)]
-fn probe_and_list_endpoint(
+pub(crate) fn probe_and_list_endpoint(
     tmux_bin: &Path,
     alias: &str,
     socket_path: &str,
@@ -1249,7 +635,7 @@ fn probe_and_list_endpoint(
 }
 
 #[cfg(not(unix))]
-fn probe_and_list_endpoint(
+pub(crate) fn probe_and_list_endpoint(
     _tmux_bin: &Path,
     _alias: &str,
     _socket_path: &str,
@@ -1651,7 +1037,7 @@ fn scan_configured_hooks(show_hooks_output: &str) -> HookScan {
     HookScan::Clean
 }
 
-fn capture_pane_snapshot(
+pub(crate) fn capture_pane_snapshot(
     tmux_bin: &Path,
     probe: &EndpointProbe,
     pane: &TmuxPane,
@@ -2038,7 +1424,7 @@ fn run_tmux_readonly(
     Ok(output)
 }
 
-fn resolve_tmux_binary() -> Result<PathBuf, TmuxError> {
+pub(crate) fn resolve_tmux_binary() -> Result<PathBuf, TmuxError> {
     #[cfg(not(unix))]
     {
         return Err(TmuxError::new(
@@ -2083,7 +1469,7 @@ fn is_executable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn endpoint_identity_for_socket(socket_path: &str) -> String {
+pub(crate) fn endpoint_identity_for_socket(socket_path: &str) -> String {
     let digest = Sha256::digest(socket_path.as_bytes());
     let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
     format!("tmux_ep_{hex}")
@@ -2135,7 +1521,7 @@ fn parse_probe_output(raw: &str) -> Result<(u64, u64, String), TmuxError> {
     Ok((pid, start_time, version.to_owned()))
 }
 
-fn parse_tmux_version(raw: &str) -> Option<(u32, u32)> {
+pub(crate) fn parse_tmux_version(raw: &str) -> Option<(u32, u32)> {
     let trimmed = raw.trim();
     let version_part = trimmed.strip_prefix("next-").unwrap_or(trimmed);
     let (major_str, rest) = version_part.split_once('.')?;
@@ -2420,7 +1806,8 @@ fn parse_terminal_ref(raw: &str) -> Result<ParsedTerminalRef, TmuxError> {
             "malformed tmux terminal_ref",
         ));
     }
-    validate_tmux_endpoint_alias(parts[1]).map_err(|msg| TmuxError::new("invalid_target", msg))?;
+    validate_terminal_endpoint_alias(parts[1], "terminals.tmux")
+        .map_err(|msg| TmuxError::new("invalid_target", msg))?;
     if !parts[2].starts_with("tmux_ep_") || parts[2].len() <= "tmux_ep_".len() {
         return Err(TmuxError::new(
             "invalid_target",
@@ -2563,7 +1950,7 @@ fn count_lines(text: &str) -> usize {
     }
 }
 
-fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
     }
@@ -2574,13 +1961,17 @@ fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> String {
     text[..end].to_owned()
 }
 
-struct LiteralMatch {
-    line_number: usize,
-    column: usize,
-    line: String,
+pub(crate) struct LiteralMatch {
+    pub(crate) line_number: usize,
+    pub(crate) column: usize,
+    pub(crate) line: String,
 }
 
-fn search_literal_lines(text: &str, query: &str, case_sensitive: bool) -> Vec<LiteralMatch> {
+pub(crate) fn search_literal_lines(
+    text: &str,
+    query: &str,
+    case_sensitive: bool,
+) -> Vec<LiteralMatch> {
     if text.is_empty() || query.is_empty() {
         return Vec::new();
     }
@@ -2607,7 +1998,7 @@ fn search_literal_lines(text: &str, query: &str, case_sensitive: bool) -> Vec<Li
     results
 }
 
-fn validate_params_object<'a>(
+pub(crate) fn validate_params_object<'a>(
     params: &'a Value,
     allowed_keys: &[&str],
 ) -> Result<&'a Map<String, Value>, TmuxError> {
@@ -2628,7 +2019,7 @@ fn validate_params_object<'a>(
     Ok(object)
 }
 
-fn reject_cross_machine(object: &Map<String, Value>) -> Result<(), TmuxError> {
+pub(crate) fn reject_cross_machine(object: &Map<String, Value>) -> Result<(), TmuxError> {
     match object.get("machine") {
         None | Some(Value::Null) => Ok(()),
         Some(Value::String(value)) if value.trim().is_empty() => Ok(()),
@@ -2643,7 +2034,7 @@ fn reject_cross_machine(object: &Map<String, Value>) -> Result<(), TmuxError> {
     }
 }
 
-fn optional_endpoint_alias(
+pub(crate) fn optional_endpoint_alias(
     object: &Map<String, Value>,
     field: &str,
 ) -> Result<Option<String>, TmuxError> {
@@ -2657,7 +2048,7 @@ fn optional_endpoint_alias(
                     format!("'{field}' must not be empty"),
                 ));
             }
-            validate_tmux_endpoint_alias(trimmed)
+            validate_terminal_endpoint_alias(trimmed, "terminals.tmux")
                 .map_err(|msg| TmuxError::new("invalid_params", msg))?;
             Ok(Some(trimmed.to_owned()))
         }
@@ -2668,7 +2059,7 @@ fn optional_endpoint_alias(
     }
 }
 
-fn optional_non_empty_string(
+pub(crate) fn optional_non_empty_string(
     object: &Map<String, Value>,
     field: &str,
     max_len: usize,
@@ -2693,7 +2084,7 @@ fn optional_non_empty_string(
     }
 }
 
-fn required_search_query(object: &Map<String, Value>) -> Result<String, TmuxError> {
+pub(crate) fn required_search_query(object: &Map<String, Value>) -> Result<String, TmuxError> {
     match object.get("query") {
         Some(Value::String(value)) => {
             if value.is_empty() || value.len() > SEARCH_MAX_QUERY_BYTES || value.contains('\0') {
@@ -2713,7 +2104,7 @@ fn required_search_query(object: &Map<String, Value>) -> Result<String, TmuxErro
     }
 }
 
-fn optional_bool(
+pub(crate) fn optional_bool(
     object: &Map<String, Value>,
     field: &str,
     default: bool,
@@ -2728,7 +2119,7 @@ fn optional_bool(
     }
 }
 
-fn optional_read_source(object: &Map<String, Value>) -> Result<ReadSource, TmuxError> {
+pub(crate) fn optional_read_source(object: &Map<String, Value>) -> Result<ReadSource, TmuxError> {
     match object.get("source") {
         None | Some(Value::Null) => Ok(ReadSource::Visible),
         Some(Value::String(value)) => match value.as_str() {
@@ -2746,7 +2137,7 @@ fn optional_read_source(object: &Map<String, Value>) -> Result<ReadSource, TmuxE
     }
 }
 
-fn optional_usize_in_range(
+pub(crate) fn optional_usize_in_range(
     object: &Map<String, Value>,
     field: &str,
     min: usize,
@@ -3163,854 +2554,5 @@ pane-focus-in[0] display-message ok
         assert_eq!(parse_tmux_version("next-3.5"), Some((3, 5)));
         assert!(parse_tmux_version("3.2a").unwrap() < TMUX_MIN_VERSION);
         assert!(parse_tmux_version("3.3").unwrap() >= TMUX_MIN_VERSION);
-    }
-
-    #[test]
-    fn unregistered_and_cross_machine_requests_fail_closed_with_tmux_metadata() {
-        let empty = TerminalsConfig::default();
-
-        // Empty registry lists nothing without error.
-        let list_res = terminal_readonly_call_with_config(&empty, TERMINAL_LIST_METHOD, &json!({}));
-        assert_eq!(list_res["ok"], json!(true));
-        assert_eq!(list_res["runtime"], json!("tmux"));
-        assert_eq!(list_res["fallback_allowed"], json!(false));
-        assert_eq!(list_res["returned_count"], json!(0));
-        assert_eq!(list_res["incomplete"], json!(false));
-
-        // Expired overall deadline returns partial/incomplete without spawning tmux.
-        let mut reg = TerminalsConfig::default();
-        reg.tmux
-            .insert("a".to_owned(), "/tmp/nonexistent-a.sock".to_owned());
-        reg.tmux
-            .insert("b".to_owned(), "/tmp/nonexistent-b.sock".to_owned());
-        let expired_list = terminal_readonly_call_with_deadline(
-            &reg,
-            TERMINAL_LIST_METHOD,
-            &json!({}),
-            Instant::now() - Duration::from_secs(1),
-        );
-        assert_eq!(expired_list["ok"], json!(true));
-        assert_eq!(expired_list["incomplete"], json!(true));
-        assert_eq!(expired_list["deadline_exceeded"], json!(true));
-        assert_eq!(expired_list["runtime"], json!("tmux"));
-        assert_eq!(expired_list["fallback_allowed"], json!(false));
-
-        // Explicit single-endpoint list failure on expired deadline also carries both flags.
-        let expired_explicit_list = terminal_readonly_call_with_deadline(
-            &reg,
-            TERMINAL_LIST_METHOD,
-            &json!({"backend_instance": "a"}),
-            Instant::now() - Duration::from_secs(1),
-        );
-        assert_eq!(expired_explicit_list["ok"], json!(false));
-        assert_eq!(expired_explicit_list["code"], json!("deadline_exceeded"));
-        assert_eq!(expired_explicit_list["incomplete"], json!(true));
-        assert_eq!(expired_explicit_list["deadline_exceeded"], json!(true));
-
-        // TmuxError::into_json carries both flags for the overall deadline and
-        // only `incomplete` for a per-command timeout.
-        let read_timeout_json = TmuxError::retryable("deadline_exceeded", "budget expired")
-            .into_json(TERMINAL_READ_METHOD);
-        assert_eq!(read_timeout_json["incomplete"], json!(true));
-        assert_eq!(read_timeout_json["deadline_exceeded"], json!(true));
-        let search_timeout_json =
-            TmuxError::retryable("tmux_timeout", "cli timed out").into_json(TERMINAL_SEARCH_METHOD);
-        assert_eq!(search_timeout_json["incomplete"], json!(true));
-        assert_eq!(search_timeout_json["deadline_exceeded"], json!(false));
-
-        // Unregistered explicit endpoint fails closed.
-        let unreg = terminal_readonly_call_with_config(
-            &empty,
-            TERMINAL_LIST_METHOD,
-            &json!({"backend_instance": "ghost"}),
-        );
-        assert_eq!(unreg["ok"], json!(false));
-        assert_eq!(unreg["code"], json!("endpoint_not_registered"));
-        assert_eq!(unreg["runtime"], json!("tmux"));
-        assert_eq!(unreg["fallback_allowed"], json!(false));
-
-        // Cross-machine is rejected on all three methods.
-        for method in [
-            TERMINAL_LIST_METHOD,
-            TERMINAL_READ_METHOD,
-            TERMINAL_SEARCH_METHOD,
-        ] {
-            let res = terminal_readonly_call_with_config(
-                &empty,
-                method,
-                &json!({"machine": "macbookair"}),
-            );
-            assert_eq!(res["ok"], json!(false), "{method}: {res}");
-            assert_eq!(
-                res["code"],
-                json!("cross_machine_unsupported"),
-                "{method}: {res}"
-            );
-            assert_eq!(res["runtime"], json!("tmux"));
-            assert_eq!(res["fallback_allowed"], json!(false));
-        }
-
-        // Unknown raw socket parameter is rejected.
-        let raw_sock = terminal_readonly_call_with_config(
-            &empty,
-            TERMINAL_LIST_METHOD,
-            &json!({"socket_path": "/tmp/evil.sock"}),
-        );
-        assert_eq!(raw_sock["ok"], json!(false));
-        assert_eq!(raw_sock["code"], json!("invalid_params"));
-        assert_eq!(raw_sock["runtime"], json!("tmux"));
-        assert_eq!(raw_sock["fallback_allowed"], json!(false));
-    }
-
-    #[cfg(unix)]
-    mod live_tmux_tests {
-        use super::*;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::thread;
-
-        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-        const TEST_TMUX_CMD_TIMEOUT: Duration = Duration::from_secs(5);
-
-        struct TestTmuxServer {
-            tmux_bin: PathBuf,
-            dir: PathBuf,
-            socket: PathBuf,
-        }
-
-        impl TestTmuxServer {
-            fn new(tmux_bin: &Path, tag: &str) -> Self {
-                let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-                let base = if Path::new("/private/tmp").is_dir() {
-                    PathBuf::from("/private/tmp")
-                } else {
-                    env::temp_dir()
-                };
-                let dir = base.join(format!("hm-tm-{}-{}-{}", std::process::id(), tag, seq));
-                let _ = fs::remove_dir_all(&dir);
-                fs::create_dir_all(&dir).unwrap();
-                let socket = dir.join("s.sock");
-                Self {
-                    tmux_bin: tmux_bin.to_path_buf(),
-                    dir,
-                    socket,
-                }
-            }
-
-            fn socket_str(&self) -> String {
-                self.socket.to_string_lossy().into_owned()
-            }
-
-            fn run(&self, args: &[&str]) {
-                let mut cmd = Command::new(&self.tmux_bin);
-                cmd.env_remove("TMUX").env_remove("TMUX_PANE");
-                // `-f /dev/null` isolates test servers from user ~/.tmux.conf and hooks.
-                cmd.arg("-f")
-                    .arg("/dev/null")
-                    .arg("-S")
-                    .arg(&self.socket)
-                    .args(args);
-                let out =
-                    child_process::run_bounded_output(&mut cmd, TEST_TMUX_CMD_TIMEOUT, 64 * 1024)
-                        .expect("spawn tmux test command")
-                        .unwrap_or_else(|| {
-                            panic!(
-                                "tmux {:?} timed out after {}s",
-                                args,
-                                TEST_TMUX_CMD_TIMEOUT.as_secs()
-                            )
-                        });
-                assert!(
-                    out.status.success(),
-                    "tmux {:?} failed: stdout={} stderr={}",
-                    args,
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
-
-            fn kill_server(&self) -> Result<(), String> {
-                if !self.socket.exists() {
-                    return Ok(());
-                }
-                let mut cmd = Command::new(&self.tmux_bin);
-                cmd.env_remove("TMUX").env_remove("TMUX_PANE");
-                cmd.arg("-N").arg("-S").arg(&self.socket).arg("kill-server");
-                let out =
-                    child_process::run_bounded_output(&mut cmd, TEST_TMUX_CMD_TIMEOUT, 16 * 1024)
-                        .map_err(|e| format!("spawn kill-server failed: {e}"))?
-                        .ok_or_else(|| {
-                            format!(
-                                "tmux kill-server timed out after {}s",
-                                TEST_TMUX_CMD_TIMEOUT.as_secs()
-                            )
-                        })?;
-                if !out.status.success() {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    let lower = stderr.to_ascii_lowercase();
-                    if !lower.contains("no server running")
-                        && !lower.contains("no such file or directory")
-                    {
-                        return Err(format!("tmux kill-server failed: {stderr}"));
-                    }
-                }
-                // tmux does not always unlink the socket path on exit; verify the server
-                // actually stopped accepting connections before removing the socket file.
-                let deadline = Instant::now() + Duration::from_secs(3);
-                loop {
-                    match std::os::unix::net::UnixStream::connect(&self.socket) {
-                        Err(err)
-                            if matches!(
-                                err.kind(),
-                                std::io::ErrorKind::NotFound
-                                    | std::io::ErrorKind::ConnectionRefused
-                            ) =>
-                        {
-                            let _ = fs::remove_file(&self.socket);
-                            return Ok(());
-                        }
-                        Ok(_) | Err(_) => {
-                            if Instant::now() >= deadline {
-                                return Err(format!(
-                                    "tmux server on {} still accepting connections after kill-server wait",
-                                    self.socket.display()
-                                ));
-                            }
-                            thread::sleep(Duration::from_millis(25));
-                        }
-                    }
-                }
-            }
-        }
-
-        impl Drop for TestTmuxServer {
-            fn drop(&mut self) {
-                match self.kill_server() {
-                    Ok(()) => {
-                        let _ = fs::remove_dir_all(&self.dir);
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "TestTmuxServer cleanup warning ({}): {err}",
-                            self.dir.display()
-                        );
-                    }
-                }
-            }
-        }
-
-        fn require_live_tmux() -> Option<PathBuf> {
-            let Ok(bin) = resolve_tmux_binary() else {
-                eprintln!("SKIPPED: tmux executable not available in this environment");
-                return None;
-            };
-            let mut cmd = Command::new(&bin);
-            cmd.arg("-V");
-            let Ok(Some(out)) =
-                child_process::run_bounded_output(&mut cmd, TEST_TMUX_CMD_TIMEOUT, 4096)
-            else {
-                eprintln!("SKIPPED: failed or timed out probing tmux -V");
-                return None;
-            };
-            if !out.status.success() {
-                eprintln!("SKIPPED: tmux -V returned non-zero");
-                return None;
-            }
-            let ver_text = String::from_utf8_lossy(&out.stdout);
-            let ver_token = ver_text
-                .trim()
-                .strip_prefix("tmux ")
-                .unwrap_or(ver_text.trim());
-            match parse_tmux_version(ver_token) {
-                Some(v) if v >= TMUX_MIN_VERSION => Some(bin),
-                _ => {
-                    eprintln!(
-                        "SKIPPED: tmux version '{}' is below minimum {}.{}",
-                        ver_text.trim(),
-                        TMUX_MIN_VERSION.0,
-                        TMUX_MIN_VERSION.1
-                    );
-                    None
-                }
-            }
-        }
-
-        fn wait_for_pane_text(cfg: &TerminalsConfig, alias: &str, target: &str, needle: &str) {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                let res = terminal_readonly_call_with_config(
-                    cfg,
-                    TERMINAL_READ_METHOD,
-                    &json!({
-                        "backend_instance": alias,
-                        "target": target,
-                        "source": "visible",
-                    }),
-                );
-                if res["ok"] == json!(true)
-                    && res["text"]
-                        .as_str()
-                        .is_some_and(|text| text.contains(needle))
-                {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            panic!("timed out waiting for '{needle}' in {alias}/{target}");
-        }
-
-        #[test]
-        fn two_sockets_pane_id_collision_and_absent_socket_no_autostart() {
-            let Some(tmux_bin) = require_live_tmux() else {
-                return;
-            };
-            let alpha = TestTmuxServer::new(&tmux_bin, "alpha");
-            let beta = TestTmuxServer::new(&tmux_bin, "beta");
-            let absent_dir = alpha.dir.join("absent");
-            let absent_sock = absent_dir.join("never-created.sock");
-
-            alpha.run(&[
-                "new-session",
-                "-d",
-                "-s",
-                "work",
-                "-x",
-                "80",
-                "-y",
-                "10",
-                "sh -c 'echo ALPHA_UNIQUE_MARKER; sleep 30'",
-            ]);
-            beta.run(&[
-                "new-session",
-                "-d",
-                "-s",
-                "work",
-                "-x",
-                "80",
-                "-y",
-                "10",
-                "sh -c 'echo BETA_UNIQUE_MARKER; sleep 30'",
-            ]);
-
-            let mut cfg = TerminalsConfig::default();
-            cfg.tmux.insert("alpha".to_owned(), alpha.socket_str());
-            cfg.tmux.insert("beta".to_owned(), beta.socket_str());
-            cfg.tmux.insert(
-                "absent".to_owned(),
-                absent_sock.to_string_lossy().into_owned(),
-            );
-
-            wait_for_pane_text(&cfg, "alpha", "tmux:%0", "ALPHA_UNIQUE_MARKER");
-            wait_for_pane_text(&cfg, "beta", "tmux:%0", "BETA_UNIQUE_MARKER");
-
-            // 1. List across all registered endpoints: both %0 panes appear with distinct identities,
-            //    and the absent endpoint fails partially WITHOUT creating its socket.
-            let listed = terminal_readonly_call_with_config(&cfg, TERMINAL_LIST_METHOD, &json!({}));
-            assert_eq!(listed["ok"], json!(true), "{listed}");
-            assert_eq!(listed["runtime"], json!("tmux"));
-            assert_eq!(listed["fallback_allowed"], json!(false));
-            assert_eq!(listed["partial_failures"], json!(1));
-            assert!(!absent_sock.exists(), "absent socket must never be created");
-
-            let terminals = listed["terminals"].as_array().unwrap();
-            assert_eq!(terminals.len(), 2, "{listed}");
-            let a_pane = terminals
-                .iter()
-                .find(|t| t["backend_instance"] == "alpha")
-                .unwrap();
-            let b_pane = terminals
-                .iter()
-                .find(|t| t["backend_instance"] == "beta")
-                .unwrap();
-            assert_eq!(a_pane["pane_id"], json!("%0"));
-            assert_eq!(b_pane["pane_id"], json!("%0"));
-            assert_ne!(a_pane["endpoint_identity"], b_pane["endpoint_identity"]);
-            assert_ne!(a_pane["endpoint_generation"], b_pane["endpoint_generation"]);
-            assert_ne!(a_pane["terminal_ref"], b_pane["terminal_ref"]);
-
-            // 2. Reading %0 without backend_instance is rejected as ambiguous.
-            let ambig = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_READ_METHOD,
-                &json!({"target": "tmux:%0"}),
-            );
-            assert_eq!(ambig["ok"], json!(false));
-            assert_eq!(ambig["code"], json!("ambiguous_endpoint"));
-            assert_eq!(ambig["runtime"], json!("tmux"));
-            assert_eq!(ambig["fallback_allowed"], json!(false));
-
-            // 3. Reading by terminal_ref disambiguates colliding %0 cleanly.
-            let read_a = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_READ_METHOD,
-                &json!({"terminal_ref": a_pane["terminal_ref"]}),
-            );
-            assert_eq!(read_a["ok"], json!(true), "{read_a}");
-            assert!(
-                read_a["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("ALPHA_UNIQUE_MARKER")
-            );
-            assert!(
-                !read_a["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("BETA_UNIQUE_MARKER")
-            );
-
-            let read_b = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_READ_METHOD,
-                &json!({"terminal_ref": b_pane["terminal_ref"]}),
-            );
-            assert_eq!(read_b["ok"], json!(true), "{read_b}");
-            assert!(
-                read_b["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("BETA_UNIQUE_MARKER")
-            );
-            assert!(
-                !read_b["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("ALPHA_UNIQUE_MARKER")
-            );
-
-            // 4. Direct list/read/search against absent endpoint fails closed & never starts tmux.
-            let absent_list = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_LIST_METHOD,
-                &json!({"backend_instance": "absent"}),
-            );
-            assert_eq!(absent_list["ok"], json!(false));
-            assert_eq!(absent_list["code"], json!("socket_not_found"));
-            assert_eq!(absent_list["runtime"], json!("tmux"));
-            assert_eq!(absent_list["fallback_allowed"], json!(false));
-            assert!(!absent_sock.exists(), "absent socket must never be created");
-        }
-
-        #[test]
-        fn linked_window_deduplicates_pane_and_preserves_all_locations() {
-            let Some(tmux_bin) = require_live_tmux() else {
-                return;
-            };
-            let srv = TestTmuxServer::new(&tmux_bin, "linked");
-            srv.run(&[
-                "new-session",
-                "-d",
-                "-s",
-                "s1",
-                "-n",
-                "shared",
-                "-x",
-                "80",
-                "-y",
-                "10",
-                "sh -c 'echo LINKED_PANE_NEEDLE; sleep 30'",
-            ]);
-            srv.run(&[
-                "new-session",
-                "-d",
-                "-s",
-                "s2",
-                "-n",
-                "other",
-                "sh -c 'echo OTHER_PANE_TEXT; sleep 30'",
-            ]);
-            srv.run(&["link-window", "-s", "s1:0", "-t", "s2:1"]);
-
-            let mut cfg = TerminalsConfig::default();
-            cfg.tmux.insert("main".to_owned(), srv.socket_str());
-            wait_for_pane_text(&cfg, "main", "tmux:%0", "LINKED_PANE_NEEDLE");
-
-            let listed = terminal_readonly_call_with_config(&cfg, TERMINAL_LIST_METHOD, &json!({}));
-            assert_eq!(listed["ok"], json!(true), "{listed}");
-            let terminals = listed["terminals"].as_array().unwrap();
-            // 2 real panes (%0 linked in s1 & s2, %1 only in s2) -> NOT 3.
-            assert_eq!(terminals.len(), 2, "{listed}");
-            let linked = terminals.iter().find(|t| t["pane_id"] == "%0").unwrap();
-            assert_eq!(linked["linked_locations_count"], json!(2));
-            let locs = linked["locations"].as_array().unwrap();
-            assert_eq!(locs.len(), 2);
-            let session_names: Vec<&str> = locs
-                .iter()
-                .map(|loc| loc["session_name"].as_str().unwrap())
-                .collect();
-            assert!(session_names.contains(&"s1"));
-            assert!(session_names.contains(&"s2"));
-
-            // Search finds the linked pane's needle exactly once.
-            let searched = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_SEARCH_METHOD,
-                &json!({"query": "LINKED_PANE_NEEDLE"}),
-            );
-            assert_eq!(searched["ok"], json!(true), "{searched}");
-            assert_eq!(searched["runtime"], json!("tmux"));
-            assert_eq!(searched["fallback_allowed"], json!(false));
-            assert_eq!(searched["match_count"], json!(1), "{searched}");
-            assert_eq!(searched["searched_panes"], json!(2));
-        }
-
-        #[test]
-        fn rename_invalidates_human_selector_conflict_rejected_and_restart_invalidates_terminal_ref()
-         {
-            let Some(tmux_bin) = require_live_tmux() else {
-                return;
-            };
-            let srv = TestTmuxServer::new(&tmux_bin, "gen");
-            srv.run(&[
-                "new-session",
-                "-d",
-                "-s",
-                "orig",
-                "-x",
-                "80",
-                "-y",
-                "10",
-                "sh -c 'echo GEN_ONE_MARKER; sleep 30'",
-            ]);
-
-            let mut cfg = TerminalsConfig::default();
-            cfg.tmux.insert("dev".to_owned(), srv.socket_str());
-            wait_for_pane_text(&cfg, "dev", "tmux:%0", "GEN_ONE_MARKER");
-
-            let listed = terminal_readonly_call_with_config(&cfg, TERMINAL_LIST_METHOD, &json!({}));
-            let pane = &listed["terminals"][0];
-            let old_ref = pane["terminal_ref"].as_str().unwrap().to_owned();
-            let old_gen = pane["endpoint_generation"].as_str().unwrap().to_owned();
-
-            // Exact human selector works before rename.
-            let read_sel = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_READ_METHOD,
-                &json!({"target": "tmux:orig:0.0"}),
-            );
-            assert_eq!(read_sel["ok"], json!(true), "{read_sel}");
-
-            // Conflicting selector + terminal_ref fails with invalid_params (not silently ignored).
-            let conflict_sel = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_READ_METHOD,
-                &json!({
-                    "terminal_ref": &old_ref,
-                    "target": "tmux:other_session:0.0",
-                }),
-            );
-            assert_eq!(conflict_sel["ok"], json!(false), "{conflict_sel}");
-            assert_eq!(conflict_sel["code"], json!("invalid_params"));
-
-            let conflict_pid = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_READ_METHOD,
-                &json!({
-                    "terminal_ref": &old_ref,
-                    "target": "tmux:%99",
-                }),
-            );
-            assert_eq!(conflict_pid["ok"], json!(false), "{conflict_pid}");
-            assert_eq!(conflict_pid["code"], json!("invalid_params"));
-
-            // Rename session: old human selector fails closed, stable terminal_ref still works.
-            srv.run(&["rename-session", "-t", "orig", "renamed"]);
-            let stale_sel = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_READ_METHOD,
-                &json!({"target": "tmux:orig:0.0"}),
-            );
-            assert_eq!(stale_sel["ok"], json!(false));
-            assert_eq!(stale_sel["code"], json!("target_not_found"));
-            assert_eq!(stale_sel["runtime"], json!("tmux"));
-            assert_eq!(stale_sel["fallback_allowed"], json!(false));
-
-            let still_valid = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_READ_METHOD,
-                &json!({"terminal_ref": &old_ref}),
-            );
-            assert_eq!(still_valid["ok"], json!(true), "{still_valid}");
-
-            // Restart tmux server on the SAME socket path: old terminal_ref & expected_generation
-            // must fail closed with stale_target.
-            srv.kill_server().unwrap();
-            srv.run(&[
-                "new-session",
-                "-d",
-                "-s",
-                "renamed",
-                "-x",
-                "80",
-                "-y",
-                "10",
-                "sh -c 'echo GEN_TWO_MARKER; sleep 30'",
-            ]);
-            wait_for_pane_text(&cfg, "dev", "tmux:%0", "GEN_TWO_MARKER");
-
-            let stale_ref = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_READ_METHOD,
-                &json!({"terminal_ref": &old_ref}),
-            );
-            assert_eq!(stale_ref["ok"], json!(false), "{stale_ref}");
-            assert_eq!(stale_ref["code"], json!("stale_target"));
-            assert_eq!(stale_ref["runtime"], json!("tmux"));
-            assert_eq!(stale_ref["fallback_allowed"], json!(false));
-
-            let stale_gen = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_READ_METHOD,
-                &json!({
-                    "backend_instance": "dev",
-                    "target": "tmux:%0",
-                    "expected_generation": &old_gen,
-                }),
-            );
-            assert_eq!(stale_gen["ok"], json!(false), "{stale_gen}");
-            assert_eq!(stale_gen["code"], json!("stale_target"));
-        }
-
-        #[test]
-        fn alternate_screen_and_history_truncation_report_honest_bounds() {
-            let Some(tmux_bin) = require_live_tmux() else {
-                return;
-            };
-            let srv = TestTmuxServer::new(&tmux_bin, "trunc");
-            // Pane 0: 30 numbered lines in a 5-row pane -> history_size > 20.
-            srv.run(&[
-                "new-session",
-                "-d",
-                "-s",
-                "hist",
-                "-x",
-                "80",
-                "-y",
-                "5",
-                "sh -c 'i=1; while [ $i -le 30 ]; do printf \"\\033[32mhist-line-%02d\\033[0m\\n\" $i; i=$((i+1)); done; sleep 30'",
-            ]);
-            // Pane 1: alternate screen active.
-            srv.run(&[
-                "new-window",
-                "-t",
-                "hist",
-                "-n",
-                "alt",
-                "sh -c 'printf \"\\033[?1049h\\033[31mALT_SCREEN_MARKER\\033[0m\\n\"; sleep 30'",
-            ]);
-
-            let mut cfg = TerminalsConfig::default();
-            cfg.tmux.insert("t".to_owned(), srv.socket_str());
-            wait_for_pane_text(&cfg, "t", "tmux:hist:0.0", "hist-line-30");
-            wait_for_pane_text(&cfg, "t", "tmux:hist:1.0", "ALT_SCREEN_MARKER");
-
-            // History read with tight line limit -> truncated=true, complete=false, plain text only.
-            let hist_trunc = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_READ_METHOD,
-                &json!({
-                    "backend_instance": "t",
-                    "target": "tmux:hist:0.0",
-                    "source": "history",
-                    "lines": 8,
-                }),
-            );
-            assert_eq!(hist_trunc["ok"], json!(true), "{hist_trunc}");
-            assert_eq!(hist_trunc["status"], json!("truncated"));
-            assert_eq!(hist_trunc["complete"], json!(false));
-            assert_eq!(hist_trunc["truncated"], json!(true));
-            assert_eq!(hist_trunc["plain_text"], json!(true));
-            assert!(hist_trunc["omitted_history_lines"].as_u64().unwrap() > 0);
-            let hist_text = hist_trunc["text"].as_str().unwrap();
-            assert!(hist_text.contains("hist-line-30"));
-            assert!(!hist_text.contains('\x1b'));
-
-            // Tight byte cap -> truncated=true and bytes_returned <= max_bytes.
-            let byte_trunc = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_READ_METHOD,
-                &json!({
-                    "backend_instance": "t",
-                    "target": "tmux:hist:0.0",
-                    "source": "visible",
-                    "max_bytes": 16,
-                }),
-            );
-            assert_eq!(byte_trunc["ok"], json!(true), "{byte_trunc}");
-            assert_eq!(byte_trunc["status"], json!("truncated"));
-            assert_eq!(byte_trunc["truncated"], json!(true));
-            assert!(byte_trunc["bytes_returned"].as_u64().unwrap() <= 16);
-
-            // Alternate screen with source="history" -> status="unavailable", degraded=true,
-            // without switching screens or emitting ANSI.
-            let alt_hist = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_READ_METHOD,
-                &json!({
-                    "backend_instance": "t",
-                    "target": "tmux:hist:1.0",
-                    "source": "history",
-                }),
-            );
-            assert_eq!(alt_hist["ok"], json!(true), "{alt_hist}");
-            assert_eq!(alt_hist["alternate_screen"], json!(true));
-            assert_eq!(alt_hist["status"], json!("unavailable"));
-            assert_eq!(alt_hist["complete"], json!(false));
-            assert_eq!(alt_hist["degraded"], json!(true));
-            assert_eq!(
-                alt_hist["degraded_reason"],
-                json!("alternate_screen_history_unavailable")
-            );
-            assert_eq!(alt_hist["captured_source"], json!("visible_alternate_only"));
-            let alt_text = alt_hist["text"].as_str().unwrap();
-            assert!(alt_text.contains("ALT_SCREEN_MARKER"));
-            assert!(!alt_text.contains('\x1b'));
-        }
-
-        #[test]
-        fn configured_after_hooks_are_rejected_across_global_session_window_and_pane_scopes() {
-            let Some(tmux_bin) = require_live_tmux() else {
-                return;
-            };
-            let srv = TestTmuxServer::new(&tmux_bin, "hooks");
-            srv.run(&[
-                "new-session",
-                "-d",
-                "-s",
-                "h1",
-                "-x",
-                "80",
-                "-y",
-                "10",
-                "sh -c 'echo HOOK_TEST_MARKER; sleep 30'",
-            ]);
-            srv.run(&[
-                "new-window",
-                "-t",
-                "h1:1",
-                "sh -c 'echo SECOND_PANE; sleep 30'",
-            ]);
-
-            let mut cfg = TerminalsConfig::default();
-            cfg.tmux.insert("hooked".to_owned(), srv.socket_str());
-            wait_for_pane_text(&cfg, "hooked", "tmux:%0", "HOOK_TEST_MARKER");
-
-            // 1. Session-level after-capture-pane hook -> rejected fail-closed.
-            srv.run(&[
-                "set-hook",
-                "-t",
-                "h1",
-                "after-capture-pane",
-                "display-message -p hook",
-            ]);
-            let session_hook_err = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_LIST_METHOD,
-                &json!({"backend_instance": "hooked"}),
-            );
-            assert_eq!(session_hook_err["ok"], json!(false), "{session_hook_err}");
-            assert_eq!(session_hook_err["code"], json!("tmux_hooks_present"));
-            assert_eq!(session_hook_err["runtime"], json!("tmux"));
-            assert_eq!(session_hook_err["fallback_allowed"], json!(false));
-
-            // Remove session hook -> clean again.
-            srv.run(&["set-hook", "-u", "-t", "h1", "after-capture-pane"]);
-            let clean_again = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_LIST_METHOD,
-                &json!({"backend_instance": "hooked"}),
-            );
-            assert_eq!(clean_again["ok"], json!(true), "{clean_again}");
-
-            // 2. Window-scope hooks that cannot fire on slice-1 read commands
-            //    (`pane-mode-changed`) live only in the explicit window table. The
-            //    window layer must classify them without refusing the endpoint, which
-            //    also proves that layer is actually queried.
-            srv.run(&[
-                "set-hook",
-                "-w",
-                "-t",
-                "@0",
-                "pane-mode-changed",
-                "display-message -p mode",
-            ]);
-            // 3. Pane-scope hooks (`pane-died`) live only in the explicit pane table;
-            //    same classification-only expectation.
-            srv.run(&[
-                "set-hook",
-                "-p",
-                "-t",
-                "%1",
-                "pane-died",
-                "display-message -p died",
-            ]);
-            let non_read_hooks = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_LIST_METHOD,
-                &json!({"backend_instance": "hooked"}),
-            );
-            assert_eq!(non_read_hooks["ok"], json!(true), "{non_read_hooks}");
-            srv.run(&["set-hook", "-u", "-w", "-t", "@0", "pane-mode-changed"]);
-            srv.run(&["set-hook", "-u", "-p", "-t", "%1", "pane-died"]);
-
-            // 4. Window-level after-capture-pane hook (`set-hook -w`) -> rejected.
-            //    tmux fixes a hook's scope by its name, so this write lands in the
-            //    session table and only the target-resolved window view reports it;
-            //    `show-hooks -w` alone returns nothing (the defect this covers).
-            srv.run(&[
-                "set-hook",
-                "-w",
-                "-t",
-                "@1",
-                "after-capture-pane",
-                "display-message -p window-hook",
-            ]);
-            let window_hook_err = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_LIST_METHOD,
-                &json!({"backend_instance": "hooked"}),
-            );
-            assert_eq!(window_hook_err["ok"], json!(false), "{window_hook_err}");
-            assert_eq!(window_hook_err["code"], json!("tmux_hooks_present"));
-            assert_eq!(window_hook_err["runtime"], json!("tmux"));
-            assert_eq!(window_hook_err["fallback_allowed"], json!(false));
-            srv.run(&["set-hook", "-u", "-w", "-t", "@1", "after-capture-pane"]);
-
-            // 5. Pane-level after-capture-pane hook (`set-hook -p -t <pane>`) -> rejected.
-            srv.run(&[
-                "set-hook",
-                "-p",
-                "-t",
-                "%1",
-                "after-capture-pane",
-                "display-message -p pane-hook",
-            ]);
-            let pane_hook_err = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_READ_METHOD,
-                &json!({"backend_instance": "hooked", "target": "tmux:%1"}),
-            );
-            assert_eq!(pane_hook_err["ok"], json!(false), "{pane_hook_err}");
-            assert_eq!(pane_hook_err["code"], json!("tmux_hooks_present"));
-            assert_eq!(pane_hook_err["runtime"], json!("tmux"));
-            assert_eq!(pane_hook_err["fallback_allowed"], json!(false));
-            srv.run(&["set-hook", "-u", "-p", "-t", "%1", "after-capture-pane"]);
-
-            // 6. Global-level after-list-panes hook -> rejected fail-closed.
-            srv.run(&[
-                "set-hook",
-                "-g",
-                "after-list-panes",
-                "display-message -p global-hook",
-            ]);
-            let global_hook_err = terminal_readonly_call_with_config(
-                &cfg,
-                TERMINAL_READ_METHOD,
-                &json!({"backend_instance": "hooked", "target": "tmux:%0"}),
-            );
-            assert_eq!(global_hook_err["ok"], json!(false), "{global_hook_err}");
-            assert_eq!(global_hook_err["code"], json!("tmux_hooks_present"));
-            assert_eq!(global_hook_err["runtime"], json!("tmux"));
-            assert_eq!(global_hook_err["fallback_allowed"], json!(false));
-        }
     }
 }

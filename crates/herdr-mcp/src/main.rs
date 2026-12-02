@@ -95,6 +95,7 @@ mod state_cache;
 mod state_store;
 mod status;
 mod tcc_broker;
+mod terminal_router;
 #[cfg(test)]
 mod test_env;
 mod text_transfer;

@@ -3,7 +3,7 @@
 ## 状态
 
 - 本文件是**设计参考，不描述已交付能力**。
-- 切片 1（tmux 只读）实现在 #1121 分支：三轮对抗审查的阻塞项已修法（回环准入前移到任何持久化账本查询、预留与回放之前；hook 取「登记即确认为信任边界」模型；抓屏标记行严格 UTF-8；`incomplete`/`deadline_exceeded` 语义统一）。合入前仍**未交付**，授权粒度（端点/对象级 allowlist、Edge/relay 放行条件与聚合范围）跟踪于 #1122（`v1.4.0`）。
+- 切片 1（tmux 只读）与切片 C（Rex 只读适配器）已分别合入（#1126、#1128）；切片 B+C 统一接线在 #1120 分支：`terminal_router.rs` 把 `herdr_mcp.terminal.{list,read,search}` 统一路由到 `config.terminals.tmux` 与 `config.terminals.rex` 登记端点，聚合 `list`/`search` 跨后端扇出共享 15s 截止、有界并发与部分失败；写/输入动词在任何后端交互前显式拒绝（`write_refused`）；回环准入覆盖整个 `herdr_mcp.terminal.*` 命名空间并先于任何持久化账本查询、预留与回放。跨机路由、写/输入能力与 Edge/relay 放行仍**未交付**，授权粒度（端点/对象级 allowlist、Edge/relay 放行条件与聚合范围）跟踪于 #1122（`v1.4.0`）。
 - 初始调研核对基线：本地 `1af9d53f`、`origin/main` `6a71830e`，以及 Heeler `37aede1f1f808e3c88a052e70575a3542d7d9a75`；文末审查结论汇总自 #1121 三轮 codex 对抗审查。后端矩阵区分上游原语与本项目准入，不能作为实机验收结论。
 
 ## 目标与非目标
