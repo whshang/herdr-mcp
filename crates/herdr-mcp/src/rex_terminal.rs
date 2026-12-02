@@ -1199,7 +1199,11 @@ pub async fn read_block_bounded(
             snapshot_id: snapshot,
             total_bytes: total,
             truncated: true,
-            omitted_middle: true,
+            // No tail page exists at all here, so there is no second window
+            // for a "middle" to sit between: reporting omitted_middle would
+            // contradict the content, which carries no OMITTED_MARKER.
+            // `truncated: true` alone expresses that the tail was never read.
+            omitted_middle: false,
             head_bytes,
             tail_bytes: 0,
             content,
@@ -1253,8 +1257,13 @@ pub async fn read_block_bounded(
     // so the partial line belongs to the head page, not the tail.
     let tail_new = if omitted_middle {
         match deduped.find('\n') {
+            // Full lines follow the partial one: drop just the partial.
             Some(pos) if pos + 1 < deduped.len() => &deduped[pos + 1..],
-            _ => "",
+            // The window holds only the partial line (no newline at all, or
+            // the newline is the last byte): dropping it would erase the
+            // freshest output entirely, which is worse than showing one
+            // honestly-partial fragment. Keep the tail as-is.
+            _ => deduped,
         }
     } else {
         deduped
@@ -1484,6 +1493,10 @@ async fn op_list_inner(
                 "nesting": NestingRelation::Unknown.to_json(),
             }));
         }
+        // Hitting the block cap stops enumeration entirely: continuing the
+        // outer loop would only issue session.view/list_blocks roundtrips
+        // whose results are guaranteed empty, so the cap also bounds total
+        // roundtrip count inside the call deadline.
         out_sessions.push(json!({
             "session_id": session_id,
             "label": session_entry.get("label").cloned().unwrap_or(Value::Null),
@@ -1491,6 +1504,9 @@ async fn op_list_inner(
             "active_window_id": view.get("active_window_id").cloned().unwrap_or(Value::Null),
             "blocks": out_blocks,
         }));
+        if endpoint_truncated {
+            break;
+        }
     }
     Ok(json!({
         "runtime": "rex",

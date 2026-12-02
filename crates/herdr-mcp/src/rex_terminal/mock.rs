@@ -920,10 +920,111 @@ async fn read_never_exceeds_max_bytes_on_truncated_path() {
                     len <= budget,
                     "content {len} bytes must not exceed max_bytes {budget}"
                 );
+                if budget == 90 {
+                    // At 90 the tail window holds only a partial first line;
+                    // it must still be kept (never dropped to empty), so the
+                    // freshest output survives.
+                    assert!(
+                        value["tail_bytes"].as_u64().expect("tail_bytes") > 0,
+                        "budget 90 tail must not be dropped to zero bytes"
+                    );
+                    assert!(
+                        value["content"]
+                            .as_str()
+                            .expect("content")
+                            .contains("-tail-end"),
+                        "budget 90 must retain the freshest tail line"
+                    );
+                }
+                // Invariant: omitted_middle is true exactly when the content
+                // carries the omission marker — never one without the other.
+                let omitted = value["omitted_middle"].as_bool().expect("omitted_middle");
+                let has_marker = value["content"]
+                    .as_str()
+                    .expect("content")
+                    .contains("omitted middle range");
+                assert_eq!(
+                    omitted, has_marker,
+                    "budget {budget}: omitted_middle and OMITTED_MARKER must agree"
+                );
             }
             Err(error) => panic!("read must succeed, got {}: {}", error.kind, error.message),
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_cap_hit_stops_enumerating_remaining_sessions() {
+    // Two sessions; the first carries more than MAX_BLOCKS_PER_ENDPOINT
+    // blocks. Once the cap is hit, enumeration must stop immediately: no
+    // session.view or list_blocks roundtrip may reference the second
+    // session, and it must not appear in the output.
+    const CAP_SESSION: &str = "session:11111111-1111-4111-8111-111111111111";
+    const SKIP_SESSION: &str = "session:22222222-2222-4222-8222-222222222222";
+    let server = MockServer::start(|socket_path| {
+        let mut behavior = full_behavior(CANNED_SCREEN)(socket_path);
+        let socket_owned = socket_path.to_path_buf();
+        behavior.handler = Arc::new(move |method: &str, payload: &Value| {
+            let socket_owned = socket_owned.clone();
+            match method {
+                "server.status" => Responder::payload(mock_status_payload(&socket_owned)),
+                "session.attach_all" | "session.list" => Responder::payload(json!({
+                    "sessions": [
+                        {"session_id": CAP_SESSION, "label": "cap"},
+                        {"session_id": SKIP_SESSION, "label": "skip"},
+                    ],
+                })),
+                "session.view" => Responder::payload(json!({
+                    "revision": 1,
+                    "session_id": payload.get("session_id").cloned().unwrap_or(Value::Null),
+                    "label": "x",
+                    "active_window_id": null,
+                    "windows": [],
+                })),
+                "session.list_blocks" => {
+                    let mut blocks = Vec::new();
+                    for index in 0..150usize {
+                        blocks.push(json!({
+                            "block_id": format!("block:{index:032x}"),
+                            "label": "shell",
+                            "creator_name": "com.superlogical.terminal",
+                            "flavor": "com.superlogical.terminal.shell",
+                            "host_id": "h",
+                            "placement": "placed",
+                            "window_id": "window:x",
+                        }));
+                    }
+                    Responder::payload(json!({"blocks": blocks}))
+                }
+                other => Responder::error(
+                    "method_not_found",
+                    404,
+                    format!("netapi: no handler for method \"{other}\""),
+                ),
+            }
+        });
+        behavior
+    })
+    .await;
+    let result = op_list(&server.endpoint(), &json!({}))
+        .await
+        .expect("list succeeds");
+    assert_eq!(result["truncated"], true, "cap hit must mark truncated");
+    let sessions = result["sessions"].as_array().expect("sessions");
+    assert_eq!(sessions.len(), 1, "second session must never be enumerated");
+    assert_eq!(sessions[0]["session_id"], CAP_SESSION);
+    assert_eq!(
+        sessions[0]["blocks"].as_array().expect("blocks").len(),
+        MAX_BLOCKS_PER_ENDPOINT,
+        "exactly the endpoint cap of blocks is emitted"
+    );
+    // Hard proof of the roundtrip stop: no frame sent to the server may
+    // reference the second session at all.
+    let frames = server.received.lock().expect("lock").clone();
+    assert!(
+        !frames.iter().any(|frame| frame.contains(SKIP_SESSION)),
+        "no session.view/list_blocks roundtrip may target the skipped session"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
