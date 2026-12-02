@@ -259,12 +259,25 @@ pub struct RuntimeContext<'a> {
     /// direct `tool_call` paths keeps the ambient-env read.
     pub admitted_config: Option<&'a crate::runtime_adapter::AdmittedBackendConfig>,
     pub trusted_local_ipc: bool,
+    /// True when the request arrived via Edge/relay forwarding (`x-herdr-transport: relay`
+    /// or Edge context headers) or from a non-loopback TCP peer.
+    pub caller_transport_is_relay: bool,
     /// 1.2/S0+S2: the wire correlation id (`request_id` header or JSON-RPC
     /// id) when the HTTP boundary resolved one. The request ledger uses this
     /// same id so `request.status` answers the id the caller already sees on
     /// the envelope; absent for direct `tool_call` paths, which fall back to
     /// the generated `req_*` id.
     pub wire_request_id: Option<&'a str>,
+}
+
+fn terminal_caller_is_remote_or_relay(context: &RuntimeContext<'_>) -> bool {
+    context.caller_transport_is_relay
+        || context.caller_browser_session.is_some()
+        || context.caller_webchat_authorization.is_some()
+        || !context.caller_webchat_control_grants.is_empty()
+        || !context.caller_page_assist_grants.is_empty()
+        || context.caller_browser_on_other_device
+        || context.caller_relayed_source_turn.is_some()
 }
 
 /// The parent-session binding decision for one `agent.task.dispatch`.
@@ -2235,6 +2248,21 @@ fn admitted_tool_output(
                     method,
                     &params,
                 )
+            } else if matches!(
+                method,
+                crate::progressive_skills::TERMINAL_LIST_METHOD
+                    | crate::progressive_skills::TERMINAL_READ_METHOD
+                    | crate::progressive_skills::TERMINAL_SEARCH_METHOD
+            ) {
+                if terminal_caller_is_remote_or_relay(context) {
+                    crate::tmux_terminal::terminal_remote_caller_refusal(method)
+                } else {
+                    crate::tmux_terminal::terminal_readonly_call(
+                        context.admitted_config,
+                        method,
+                        &params,
+                    )
+                }
             } else if method == crate::progressive_skills::REQUEST_STATUS_METHOD {
                 request_status_call(context, &params)
             } else if matches!(
@@ -29312,6 +29340,7 @@ mod tests {
             runtime_backend: &runtime_backend,
             admitted_config: None,
             trusted_local_ipc: true,
+            caller_transport_is_relay: false,
             wire_request_id: None,
         };
 
@@ -29348,6 +29377,224 @@ mod tests {
             workstation_preflight_call(&context, &json!({"endpoint_limit": 99}), &selection, None);
         assert_eq!(bad["ok"], false);
         assert_eq!(bad["code"], "invalid_params");
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn herdr_call_terminal_readonly_routes_through_admission_on_tui_and_core_without_changing_contract()
+     {
+        let temp_root = std::env::temp_dir().join(format!(
+            "herdr-mcp-terminal-admission-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let config_path = temp_root.join("config.json");
+        let absent_sock = temp_root.join("absent-tmux.sock");
+
+        // 1. TUI backend selection with a registered tmux endpoint whose socket is absent.
+        let mut tui_cfg = crate::config::Config::default();
+        tui_cfg.terminals.tmux.insert(
+            "work".to_owned(),
+            absent_sock.to_string_lossy().into_owned(),
+        );
+        std::fs::write(&config_path, tui_cfg.render()).unwrap();
+
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(temp_root.join("exec")).unwrap();
+        let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+            StateStore::open(temp_root.join("state.sqlite")).unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only(state_store.clone());
+        let skill = SkillService::default();
+
+        let tui_backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let tui_admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_path.clone(),
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let tui_ctx = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &tui_backend,
+            admitted_config: Some(&tui_admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        };
+
+        let tui_resp = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1120,
+                "method": "tools/call",
+                "params": {
+                    "name": "herdr_call",
+                    "arguments": {
+                        "method": crate::progressive_skills::TERMINAL_LIST_METHOD,
+                        "params": {"backend_instance": "work"}
+                    }
+                }
+            }),
+            &tui_ctx,
+        )
+        .unwrap();
+        let tui_body: Value =
+            serde_json::from_str(tui_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(tui_body["ok"], json!(false), "{tui_body}");
+        assert_eq!(tui_body["code"], json!("socket_not_found"));
+        assert_eq!(tui_body["runtime"], json!("tmux"));
+        assert_eq!(tui_body["fallback_allowed"], json!(false));
+        assert!(!absent_sock.exists());
+
+        // 1b. Edge/relay caller is refused fail-closed on all three terminal methods.
+        let relay_ctx = RuntimeContext {
+            caller_transport_is_relay: true,
+            ..tui_ctx
+        };
+        for method in [
+            crate::progressive_skills::TERMINAL_LIST_METHOD,
+            crate::progressive_skills::TERMINAL_READ_METHOD,
+            crate::progressive_skills::TERMINAL_SEARCH_METHOD,
+        ] {
+            let relay_resp = handle(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1122,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "herdr_call",
+                        "arguments": {
+                            "method": method,
+                            "params": {}
+                        }
+                    }
+                }),
+                &relay_ctx,
+            )
+            .unwrap();
+            let relay_body: Value =
+                serde_json::from_str(relay_resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(relay_body["ok"], json!(false), "{method}: {relay_body}");
+            assert_eq!(relay_body["code"], json!("local_loopback_required"));
+            assert_eq!(relay_body["runtime"], json!("tmux"));
+            assert_eq!(relay_body["fallback_allowed"], json!(false));
+        }
+
+        // 2. HerdrCore backend selection also admits herdr_mcp.terminal.list cleanly
+        //    once the admitted Core listener completes hello.
+        #[cfg(unix)]
+        {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixListener;
+
+            let core_sock =
+                std::path::PathBuf::from(format!("/tmp/hm-c1120-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&core_sock);
+            let _core_sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+            let listener = UnixListener::bind(&core_sock).unwrap();
+            let core_thread = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_ok()
+                        && let Ok(req) = serde_json::from_str::<Value>(&line)
+                    {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {
+                                "generation": 1,
+                                "version": "0.1.22-test",
+                                "core": {"id": "core-test", "name": "test"},
+                                "framed": false,
+                                "methods": ["hello", "server.status"],
+                                "features": []
+                            }
+                        });
+                        let _ = writeln!(stream, "{reply}");
+                        let _ = stream.flush();
+                    }
+                }
+            });
+
+            let mut core_cfg = crate::config::Config {
+                runtime_backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+                runtime_herdr_core_socket: Some(core_sock.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            core_cfg.terminals.tmux.insert(
+                "work".to_owned(),
+                absent_sock.to_string_lossy().into_owned(),
+            );
+            std::fs::write(&config_path, core_cfg.render()).unwrap();
+
+            let core_backend = crate::runtime_adapter::RuntimeBackendSelection {
+                backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+                source: "test",
+                herdr_core_socket: Some(core_sock),
+            };
+            let core_admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+                config_path.clone(),
+                crate::instance::InstanceId::default_instance(),
+                crate::runtime_adapter::EnvOverrides::default(),
+            );
+            let core_ctx = RuntimeContext {
+                runtime_backend: &core_backend,
+                admitted_config: Some(&core_admitted),
+                ..tui_ctx
+            };
+            let core_resp = handle(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1121,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "herdr_call",
+                        "arguments": {
+                            "method": crate::progressive_skills::TERMINAL_LIST_METHOD,
+                            "params": {"backend_instance": "unregistered"}
+                        }
+                    }
+                }),
+                &core_ctx,
+            )
+            .unwrap();
+            let core_body: Value =
+                serde_json::from_str(core_resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(core_body["ok"], json!(false), "{core_body}");
+            assert_eq!(core_body["code"], json!("endpoint_not_registered"));
+            assert_eq!(core_body["runtime"], json!("tmux"));
+            assert_eq!(core_body["fallback_allowed"], json!(false));
+            let _ = core_thread.join();
+        }
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }
@@ -32904,6 +33151,7 @@ mod client_request_shape_matrix_tests {
             runtime_backend: &runtime_backend,
             admitted_config: None,
             trusted_local_ipc: false,
+            caller_transport_is_relay: false,
             wire_request_id: None,
         };
 
@@ -33277,6 +33525,7 @@ mod client_request_shape_matrix_tests {
                     runtime_backend: &backend,
                     admitted_config: None,
                     trusted_local_ipc: false,
+                    caller_transport_is_relay: false,
                     wire_request_id: None,
                 }
             };
@@ -34457,6 +34706,7 @@ mod text_transfer_safety_tests {
             runtime_backend: &backend,
             admitted_config: None,
             trusted_local_ipc: false,
+            caller_transport_is_relay: false,
             wire_request_id: None,
         };
         let call = |method: &str, params: Value| -> Value {
@@ -34871,6 +35121,7 @@ mod durable_client_request_tests {
             runtime_backend: backend,
             admitted_config: None,
             trusted_local_ipc: true,
+            caller_transport_is_relay: false,
             wire_request_id: None,
         }
     }

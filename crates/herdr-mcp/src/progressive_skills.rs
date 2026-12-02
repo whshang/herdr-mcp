@@ -79,6 +79,9 @@ pub const CORE_TERMINALS_LIST_METHOD: &str = "herdr_mcp.core.terminals.list";
 pub const CORE_TERMINALS_GET_METHOD: &str = "herdr_mcp.core.terminals.get";
 pub const CORE_TERMINALS_READ_METHOD: &str = "herdr_mcp.core.terminals.read";
 pub const CORE_TERMINALS_SEND_METHOD: &str = "herdr_mcp.core.terminals.send";
+pub const TERMINAL_LIST_METHOD: &str = "herdr_mcp.terminal.list";
+pub const TERMINAL_READ_METHOD: &str = "herdr_mcp.terminal.read";
+pub const TERMINAL_SEARCH_METHOD: &str = "herdr_mcp.terminal.search";
 
 /// Task requirements the semantic layer may fill only when the planner left
 /// them unspecified. Semantic inference can add an advisory requirement, but

@@ -2165,6 +2165,12 @@ impl AdmittedBackendConfig {
     pub(crate) fn config_parse_count(&self) -> u64 {
         self.selection_cache.parses.load(Ordering::Relaxed)
     }
+
+    /// Read the pinned config file without mutating or migrating it.
+    pub(crate) fn read_only_config(&self) -> Result<crate::config::Config, String> {
+        crate::config::Config::read_only_for_instance(&self.config_file, &self.instance)
+            .map(|(config, _)| config)
+    }
 }
 
 /// A file modified this recently is never served from the selection cache: a

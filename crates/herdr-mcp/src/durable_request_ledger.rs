@@ -262,6 +262,9 @@ pub fn is_read_only_client_request_method(method: &str) -> bool {
             | skills::CORE_TERMINALS_LIST_METHOD
             | skills::CORE_TERMINALS_GET_METHOD
             | skills::CORE_TERMINALS_READ_METHOD
+            | skills::TERMINAL_LIST_METHOD
+            | skills::TERMINAL_READ_METHOD
+            | skills::TERMINAL_SEARCH_METHOD
     )
 }
 
