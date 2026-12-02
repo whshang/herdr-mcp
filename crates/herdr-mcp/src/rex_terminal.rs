@@ -1,5 +1,7 @@
 // Read-only Rex terminal backend adapter (Slice C of the multi-terminal
-// backends roadmap, design: /private/tmp/herdr-multi-term/rex-readonly-design.md).
+// backends roadmap, design: /private/tmp/herdr-multi-term/rex-readonly-design.md),
+// wired into the unified `herdr_mcp.terminal.{list,read,search}` route by
+// `crate::terminal_router` (Slice B).
 //
 // Contract summary:
 // - Read-only only: list / read / search. Any write, input, attach-mutating or
@@ -24,8 +26,6 @@
 // - `reconnect_token` is a credential: this adapter never resumes connections,
 //   so the token is dropped at parse time and never appears in errors or logs.
 
-#![allow(dead_code)]
-
 use std::fmt;
 #[cfg(unix)]
 use std::path::Path;
@@ -33,7 +33,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 #[cfg(all(test, unix))]
-mod mock;
+pub(crate) mod mock;
 #[cfg(unix)]
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -57,7 +57,8 @@ pub const CONTROL_PATH: &str = "/api/control";
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-pub const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub const MAX_BLOCKS_PER_ENDPOINT: usize = 100;
 pub const MAX_BLOCKS_GLOBAL: usize = 200;
@@ -114,11 +115,23 @@ impl RexError {
         self
     }
 
-    pub fn to_json(&self) -> Value {
+    /// Unified-contract error shape (`herdr_mcp.terminal.*`): tmux-style
+    /// `code` plus `fallback_allowed`/`delivery_state` so both backends answer
+    /// one contract at the router boundary.
+    #[cfg(test)]
+    pub fn to_terminal_json(&self, method: &str) -> Value {
         let mut map = serde_json::Map::new();
-        map.insert("error".to_string(), Value::String(self.kind.to_string()));
-        map.insert("message".to_string(), Value::String(self.message.clone()));
+        map.insert("ok".to_string(), Value::Bool(false));
+        map.insert("code".to_string(), Value::String(self.kind.to_string()));
+        map.insert("method".to_string(), Value::String(method.to_string()));
+        map.insert("runtime".to_string(), Value::String("rex".to_string()));
+        map.insert("fallback_allowed".to_string(), Value::Bool(false));
+        map.insert(
+            "delivery_state".to_string(),
+            Value::String("not_delivered".to_string()),
+        );
         map.insert("retryable".to_string(), Value::Bool(self.retryable));
+        map.insert("message".to_string(), Value::String(self.message.clone()));
         if !self.details.is_null() {
             map.insert("details".to_string(), self.details.clone());
         }
@@ -139,7 +152,7 @@ impl std::error::Error for RexError {}
 fn kind_for_server_code(code: &str) -> (&'static str, bool) {
     match code {
         "method_not_found" => ("unsupported", false),
-        "session_not_found" | "not_found" => ("not_found", false),
+        "session_not_found" | "not_found" => ("target_not_found", false),
         "bad_request" | "revision_too_low" => ("bad_request", false),
         "conflict" => ("conflict", true),
         "too_large" => ("too_large", false),
@@ -192,10 +205,6 @@ impl RexEndpoint {
         }
         Ok(Self { alias, socket_path })
     }
-
-    pub fn endpoint_identity(&self) -> String {
-        format!("{}@{}", self.alias, self.socket_path.display())
-    }
 }
 
 /// OS fingerprint of the socket file. `(dev, ino)` pins the exact filesystem
@@ -221,89 +230,308 @@ pub fn canonical_address(session_id: &str, block_id: &str) -> String {
     format!("rex:{session_id}/{block_id}")
 }
 
-/// Parsed canonical target `rex:<session>/<block>` or endpoint-qualified
-/// `rex:<alias>/<session>/<block>`. Labels are discovery-only in this slice;
-/// a canonical id never collides with a label because ids are `session:` /
-/// `block:` prefixed UUIDs and labels with reserved characters are refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RexTarget {
-    pub session_id: String,
-    pub block_id: Option<String>,
+// ---------------------------------------------------------------------------
+// Unified-contract identity helpers (Slice B wiring)
+// ---------------------------------------------------------------------------
+
+impl RexEndpoint {
+    /// Hashed endpoint identity for generation-bound references: mirrors the
+    /// tmux slice's `tmux_ep_` shape so a terminal_ref never embeds the raw
+    /// socket path.
+    pub(crate) fn hashed_endpoint_identity(&self) -> String {
+        hashed_endpoint_identity(&self.socket_path.display().to_string())
+    }
 }
 
-pub fn parse_canonical_target(target: &str) -> Result<RexTarget, RexError> {
-    let rest = target.strip_prefix("rex:").ok_or_else(|| {
-        RexError::new(
-            "bad_target",
-            format!("rex target must start with `rex:`: {target:?}"),
-        )
-    })?;
-    let mut parts = rest.split('/');
-    let session = parts.next().unwrap_or_default();
-    let session_id = if session.starts_with("session:") {
-        session.to_string()
-    } else {
+/// Standalone form of `RexEndpoint::hashed_endpoint_identity` for a socket
+/// path string, so refs can be validated without constructing an endpoint.
+pub(crate) fn hashed_endpoint_identity(socket_path: &str) -> String {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(socket_path.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in digest[..8].iter() {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    format!("rex_ep_{hex}")
+}
+
+/// Endpoint generation string bound into refs: instance + start time + the
+/// socket's OS fingerprint. A server restart or a recreated socket must
+/// produce a different generation, so no stale reference can silently
+/// re-attach to a new server's same-shaped sessions.
+pub(crate) fn endpoint_generation_string(generation: &EndpointGeneration) -> String {
+    format!(
+        "rexgen_{}_{}_{}_{}",
+        generation.instance_id, generation.started_at, generation.socket.dev, generation.socket.ino
+    )
+}
+
+/// Object generation for one block: endpoint generation plus the immutable
+/// object ids. (The live view `revision` advances with content, so it is not
+/// part of object identity; content binding is the snapshot id's job.)
+pub(crate) fn object_generation_string(
+    generation: &EndpointGeneration,
+    session_id: &str,
+    block_id: &str,
+) -> String {
+    format!(
+        "{}:{}:{}",
+        endpoint_generation_string(generation),
+        session_id,
+        block_id
+    )
+}
+
+/// Generation-bound stable reference for one block, aligned with the tmux
+/// slice's `tmux_ref_v1` model: alias, hashed endpoint identity, endpoint
+/// generation, session id, block id.
+pub(crate) fn terminal_ref_for(
+    endpoint: &RexEndpoint,
+    generation: &EndpointGeneration,
+    session_id: &str,
+    block_id: &str,
+) -> String {
+    format!(
+        "rex_ref_v1|{}|{}|{}|{}|{}",
+        endpoint.alias,
+        endpoint.hashed_endpoint_identity(),
+        endpoint_generation_string(generation),
+        session_id,
+        block_id
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedRexTerminalRef {
+    pub backend_instance: String,
+    pub endpoint_identity: String,
+    pub endpoint_generation: String,
+    pub session_id: String,
+    pub block_id: String,
+}
+
+/// Parse and validate a `rex_ref_v1` reference, splitting it into its five
+/// fields. Control characters and malformed fields fail closed; the socket
+/// path itself is never present in the ref (only its hash), so it cannot be
+/// confused with a raw endpoint path.
+pub(crate) fn parse_terminal_ref(raw: &str) -> Result<ParsedRexTerminalRef, RexError> {
+    if raw.chars().any(char::is_control) {
         return Err(RexError::new(
-            "bad_target",
-            format!(
-                "rex target session component must be a canonical `session:<uuid>` id, got {session:?}"
-            ),
-        ));
-    };
-    let block_id = match parts.next() {
-        None => None,
-        Some(block) if block.starts_with("block:") => Some(block.to_string()),
-        Some(other) => {
-            return Err(RexError::new(
-                "bad_target",
-                format!(
-                    "rex target block component must be a canonical `block:<uuid>` id, got {other:?}"
-                ),
-            ));
-        }
-    };
-    if parts.next().is_some() {
-        return Err(RexError::new(
-            "bad_target",
-            format!("rex target has extra path components: {target:?}"),
+            "invalid_target",
+            "terminal_ref must not contain control characters",
         ));
     }
-    Ok(RexTarget {
-        session_id,
-        block_id,
+    let parts: Vec<&str> = raw.split('|').collect();
+    if parts.len() != 6 || parts[0] != "rex_ref_v1" {
+        return Err(RexError::new(
+            "invalid_target",
+            "malformed rex terminal_ref (expected rex_ref_v1|alias|endpoint_identity|endpoint_generation|session_id|block_id)",
+        ));
+    }
+    crate::config::validate_terminal_endpoint_alias(parts[1], "terminals.rex")
+        .map_err(|msg| RexError::new("invalid_target", msg))?;
+    if !parts[2].starts_with("rex_ep_") || parts[2].len() != "rex_ep_".len() + 16 {
+        return Err(RexError::new(
+            "invalid_target",
+            "malformed endpoint_identity in rex terminal_ref",
+        ));
+    }
+    if !parts[3].starts_with("rexgen_") || parts[3].len() <= "rexgen_".len() {
+        return Err(RexError::new(
+            "invalid_target",
+            "malformed endpoint_generation in rex terminal_ref",
+        ));
+    }
+    if !parts[4].starts_with("session:") || !parts[5].starts_with("block:") {
+        return Err(RexError::new(
+            "invalid_target",
+            "malformed session/block ids in rex terminal_ref",
+        ));
+    }
+    Ok(ParsedRexTerminalRef {
+        backend_instance: parts[1].to_owned(),
+        endpoint_identity: parts[2].to_owned(),
+        endpoint_generation: parts[3].to_owned(),
+        session_id: parts[4].to_owned(),
+        block_id: parts[5].to_owned(),
     })
 }
 
-/// Relationship between a rex block and a nested tmux pane. Deliberately a
-/// three-state with evidence: process-tree proof does not exist (the tmux
-/// server sits between), so the default is `unknown` and nothing in this
-/// slice ever upgrades it. NEVER use `REX_BLOCK` env leftovers, matching cwd,
-/// or matching foreground process names as `confirmed` evidence, and never
-/// feed this relation into write or dispatch decisions.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum NestingRelation {
-    Confirmed {
-        evidence: String,
-    },
-    Probable {
-        evidence: String,
-    },
-    #[default]
-    Unknown,
+/// Unified read-only capability matrix. Every list entry and endpoint summary
+/// carries this so a caller never has to infer write abilities: they are
+/// explicitly absent on every backend of this slice.
+pub(crate) fn capabilities_json() -> Value {
+    json!({
+        "list": "supported",
+        "read": "supported",
+        "search": "supported",
+        "send_keys": "unsupported",
+        "send_text": "unsupported",
+        "run": "unsupported",
+        "exec": "unsupported",
+    })
 }
 
-impl NestingRelation {
-    pub fn to_json(&self) -> Value {
-        match self {
-            NestingRelation::Confirmed { evidence } => {
-                json!({"state": "confirmed", "evidence": evidence})
-            }
-            NestingRelation::Probable { evidence } => {
-                json!({"state": "probable", "evidence": evidence})
-            }
-            NestingRelation::Unknown => json!({"state": "unknown"}),
+/// One parsed rex target selector. Canonical forms never collide with human
+/// label forms because canonical ids are `session:`/`block:`-prefixed and
+/// labels carrying `/` or control characters are refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RexTargetSelector {
+    /// `rex:session:<uuid>` (session-wide, search only).
+    CanonicalSession { session_id: String },
+    /// `rex:session:<uuid>/block:<uuid>`.
+    CanonicalBlock {
+        session_id: String,
+        block_id: String,
+    },
+    /// `rex:<alias>/<session-label>` (session-wide, search only).
+    HumanSession {
+        alias: String,
+        session_label: String,
+    },
+    /// `rex:<alias>/<session-label>/<block-label>`, also accepting canonical
+    /// `session:`/`block:` components inside the alias-qualified form.
+    HumanBlock {
+        alias: String,
+        session: RexLabelOrId,
+        block: RexLabelOrId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RexLabelOrId {
+    Id(String),
+    Label(String),
+}
+
+impl RexLabelOrId {
+    fn parse_session(component: &str) -> Result<Self, RexError> {
+        if component.starts_with("session:") {
+            Ok(RexLabelOrId::Id(component.to_owned()))
+        } else {
+            Ok(RexLabelOrId::Label(validate_rex_label(
+                component,
+                "session label",
+            )?))
         }
     }
+
+    fn parse_block(component: &str) -> Result<Self, RexError> {
+        if component.starts_with("block:") {
+            Ok(RexLabelOrId::Id(component.to_owned()))
+        } else {
+            Ok(RexLabelOrId::Label(validate_rex_label(
+                component,
+                "block label",
+            )?))
+        }
+    }
+}
+
+/// Human labels are exact-match discovery selectors only: bounded, control
+/// and slash free, and never empty. Reserved characters in labels mean the
+/// caller must use the canonical ids returned by `list`.
+fn validate_rex_label(raw: &str, what: &str) -> Result<String, RexError> {
+    if raw.is_empty() || raw.len() > 128 || raw.chars().any(char::is_control) {
+        return Err(RexError::new(
+            "invalid_target",
+            format!(
+                "rex {what} must be 1-128 bytes and control-free; use canonical ids for reserved names"
+            ),
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+/// Parse any rex `target` form accepted by the unified route:
+/// canonical `rex:session:<uuid>[/block:<uuid>]` and exact human selectors
+/// `rex:<alias>/<session-label>[/<block-label>]`.
+pub(crate) fn parse_rex_target_selector(target: &str) -> Result<RexTargetSelector, RexError> {
+    if target.chars().any(char::is_control) {
+        return Err(RexError::new(
+            "invalid_target",
+            "target must not contain control characters",
+        ));
+    }
+    let rest = target.strip_prefix("rex:").ok_or_else(|| {
+        RexError::new(
+            "invalid_target",
+            format!("rex target must start with `rex:`: {target:?}"),
+        )
+    })?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    match parts.len() {
+        1 => {
+            let session = parts[0];
+            if session.starts_with("session:") {
+                Ok(RexTargetSelector::CanonicalSession {
+                    session_id: session.to_owned(),
+                })
+            } else {
+                Err(RexError::new(
+                    "invalid_target",
+                    "unqualified rex target must be canonical `rex:session:<uuid>[/block:<uuid>]`; human selectors require the endpoint alias: `rex:<alias>/<session-label>[/<block-label>]`",
+                ))
+            }
+        }
+        2 => {
+            if parts[0].starts_with("session:") {
+                if !parts[1].starts_with("block:") {
+                    return Err(RexError::new(
+                        "invalid_target",
+                        format!(
+                            "canonical rex target block component must be `block:<uuid>`, got {:?}",
+                            parts[1]
+                        ),
+                    ));
+                }
+                Ok(RexTargetSelector::CanonicalBlock {
+                    session_id: parts[0].to_owned(),
+                    block_id: parts[1].to_owned(),
+                })
+            } else {
+                let alias = parts[0].to_owned();
+                crate::config::validate_terminal_endpoint_alias(&alias, "terminals.rex")
+                    .map_err(|msg| RexError::new("invalid_target", msg))?;
+                Ok(RexTargetSelector::HumanSession {
+                    alias,
+                    session_label: validate_rex_label(parts[1], "session label")?,
+                })
+            }
+        }
+        3 => {
+            if parts[0].starts_with("session:") {
+                return Err(RexError::new(
+                    "invalid_target",
+                    "canonical rex targets have at most two components",
+                ));
+            }
+            let alias = parts[0].to_owned();
+            crate::config::validate_terminal_endpoint_alias(&alias, "terminals.rex")
+                .map_err(|msg| RexError::new("invalid_target", msg))?;
+            Ok(RexTargetSelector::HumanBlock {
+                alias,
+                session: RexLabelOrId::parse_session(parts[1])?,
+                block: RexLabelOrId::parse_block(parts[2])?,
+            })
+        }
+        _ => Err(RexError::new(
+            "invalid_target",
+            format!("rex target has too many path components: {target:?}"),
+        )),
+    }
+}
+
+/// Relationship between a rex block and a nested tmux pane, serialized into
+/// list/read entries. Deliberately a three-state string with evidence:
+/// process-tree proof does not exist (the tmux server sits between), so this
+/// slice only ever emits `unknown` and nothing ever upgrades it. NEVER use
+/// `REX_BLOCK` env leftovers, matching cwd, or matching foreground process
+/// names as `confirmed` evidence, and never feed this relation into write or
+/// dispatch decisions.
+pub(crate) fn nesting_relation_json() -> Value {
+    json!({"state": "unknown"})
 }
 
 /// Stable id for one content snapshot: binds content to the exact endpoint
@@ -588,6 +816,7 @@ pub struct ControlConnection {
 
 #[cfg(unix)]
 impl ControlConnection {
+    #[cfg(test)]
     pub async fn connect(endpoint: &RexEndpoint) -> Result<Self, RexError> {
         let fingerprint = admit_socket(&endpoint.socket_path)?;
         Self::connect_with_fingerprint(endpoint, fingerprint).await
@@ -812,10 +1041,9 @@ fn wire_close_error(
 
 #[derive(Debug, Clone)]
 #[cfg(unix)]
+#[cfg(test)]
 pub struct Probe {
-    pub endpoint_identity: String,
     pub generation: EndpointGeneration,
-    pub host_id: String,
     pub negotiated_revision: u64,
 }
 
@@ -862,7 +1090,7 @@ fn verify_primary_listener(status: &Value, endpoint: &RexEndpoint) -> Result<(),
 /// Probe one endpoint: connect, negotiate, read `server.status`, verify the
 /// primary listener is exactly the registered Unix socket with
 /// `peer_credentials` admission. Anything else is fail-closed.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 pub async fn probe(endpoint: &RexEndpoint) -> Result<Probe, RexError> {
     let fingerprint = admit_socket(&endpoint.socket_path)?;
     let mut conn = ControlConnection::connect_with_fingerprint(endpoint, fingerprint).await?;
@@ -894,15 +1122,13 @@ pub async fn probe(endpoint: &RexEndpoint) -> Result<Probe, RexError> {
     });
     let negotiated_revision = conn.welcome.api_revision;
     conn.close().await;
-    let (instance_id, started_at, host_id) = result?;
+    let (instance_id, started_at, _host_id) = result?;
     Ok(Probe {
-        endpoint_identity: endpoint.endpoint_identity(),
         generation: EndpointGeneration {
             instance_id,
             started_at,
             socket: fingerprint,
         },
-        host_id,
         negotiated_revision,
     })
 }
@@ -999,10 +1225,6 @@ pub async fn open_read_session(endpoint: &RexEndpoint) -> Result<ReadSession, Re
 impl ReadSession {
     pub async fn close(self) {
         self.conn.close().await;
-    }
-
-    pub async fn call(&mut self, method: &str, payload: Value) -> Result<Value, RexError> {
-        self.conn.call(method, payload).await
     }
 
     /// List sessions. Returns the raw `session.attach_all` session list,
@@ -1445,38 +1667,61 @@ fn keep_freshest_lines(text: &str, max_lines: u64) -> &str {
 /// deadline. Exceeding it is `deadline_exceeded` — never a silent partial
 /// success — and the partially opened control connections are dropped with
 /// the future.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 pub async fn rex_terminal_readonly_call(
     endpoint: &RexEndpoint,
     operation: &str,
     params: Value,
 ) -> Value {
+    rex_terminal_readonly_call_within(endpoint, operation, params, CALL_TIMEOUT).await
+}
+
+/// Deadline-budgeted variant used by the unified router: the aggregate call's
+/// shared 15s budget is split across endpoints, so each endpoint receives
+/// only its remaining slice — never a fresh full budget that would let the
+/// aggregate exceed the shared deadline.
+#[cfg(all(test, unix))]
+pub(crate) async fn rex_terminal_readonly_call_within(
+    endpoint: &RexEndpoint,
+    operation: &str,
+    params: Value,
+    overall: Duration,
+) -> Value {
+    match rex_terminal_readonly_call_inner(endpoint, operation, params, overall).await {
+        Ok(value) => value,
+        Err(err) => err.to_terminal_json(operation),
+    }
+}
+
+#[cfg(unix)]
+async fn rex_terminal_readonly_call_inner(
+    endpoint: &RexEndpoint,
+    operation: &str,
+    params: Value,
+    overall: Duration,
+) -> Result<Value, RexError> {
     let machine = params.get("machine").and_then(Value::as_str);
     let result = match operation {
         // All three read entries enforce the local-machine gate identically;
         // list is not exempt.
         "list" => {
-            if let Err(error) = check_local_only(machine) {
-                return error.to_json();
-            }
-            tokio::time::timeout(CALL_TIMEOUT, op_list(endpoint, &params)).await
+            check_local_only(machine)?;
+            tokio::time::timeout(overall, op_list(endpoint, &params)).await
         }
-        "read" => tokio::time::timeout(CALL_TIMEOUT, op_read(endpoint, &params)).await,
-        "search" => tokio::time::timeout(CALL_TIMEOUT, op_search(endpoint, &params)).await,
-        other => return refuse_write(other).to_json(),
+        "read" => tokio::time::timeout(overall, op_read(endpoint, &params)).await,
+        "search" => tokio::time::timeout(overall, op_search(endpoint, &params)).await,
+        other => return Err(refuse_write(other)),
     };
     match result {
-        Ok(Ok(value)) => value,
-        Ok(Err(error)) => error.to_json(),
-        Err(_) => RexError::new(
+        Ok(inner) => inner,
+        Err(_) => Err(RexError::new(
             "deadline_exceeded",
             format!(
                 "rex {operation} did not complete within {}s overall deadline",
-                CALL_TIMEOUT.as_secs()
+                overall.as_secs()
             ),
         )
-        .retryable()
-        .to_json(),
+        .retryable()),
     }
 }
 
@@ -1484,7 +1729,7 @@ pub async fn rex_terminal_readonly_call(
 /// domain socket. Windows named pipes and ssh/tailnet endpoints are out of
 /// contract by design, so non-Unix platforms get one explicit refusal rather
 /// than a half-ported client.
-#[cfg(not(unix))]
+#[cfg(all(test, not(unix)))]
 pub async fn rex_terminal_readonly_call(
     endpoint: &RexEndpoint,
     operation: &str,
@@ -1492,13 +1737,24 @@ pub async fn rex_terminal_readonly_call(
 ) -> Value {
     let _ = endpoint;
     if !matches!(operation, "list" | "read" | "search") {
-        return refuse_write(operation).to_json();
+        return refuse_write(operation).to_terminal_json(operation);
     }
     RexError::new(
         "unsupported",
         "rex read-only adapter requires a Unix domain socket transport; this platform is unsupported",
     )
-    .to_json()
+    .to_terminal_json(operation)
+}
+
+/// Non-Unix deadline variant: same explicit refusal as the plain entry.
+#[cfg(all(test, not(unix)))]
+pub(crate) async fn rex_terminal_readonly_call_within(
+    endpoint: &RexEndpoint,
+    operation: &str,
+    params: Value,
+    _overall: Duration,
+) -> Value {
+    rex_terminal_readonly_call(endpoint, operation, params).await
 }
 
 /// Explicit safe refusal: every write-shaped verb (input, write, resize,
@@ -1509,7 +1765,7 @@ pub fn refuse_write(verb: &str) -> RexError {
     RexError::new(
         "write_refused",
         format!(
-            "rex adapter is strictly read-only; refusing {verb:?}. Writes, input, resize, attach-mutation, data channels and CLI capture are out of contract"
+            "the terminal backends are strictly read-only in this slice; refusing {verb:?}. Writes, input, resize, attach-mutation, data channels and CLI capture are out of contract"
         ),
     )
 }
@@ -1522,7 +1778,7 @@ pub fn check_local_only(machine_param: Option<&str>) -> Result<(), RexError> {
         && !machine.is_empty()
     {
         return Err(RexError::new(
-            "unsupported",
+            "cross_machine_unsupported",
             format!(
                 "rex adapter serves the local machine only; machine={machine:?} is unsupported"
             ),
@@ -1601,7 +1857,7 @@ async fn op_list_inner(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            out_blocks.push(json!({
+            let block_json = json!({
                 "block_id": block_id,
                 "label": block.get("label").cloned().unwrap_or(Value::Null),
                 "creator_name": block.get("creator_name").cloned().unwrap_or(Value::Null),
@@ -1609,10 +1865,12 @@ async fn op_list_inner(
                 "placement": block.get("placement").cloned().unwrap_or(Value::Null),
                 "window_id": block.get("window_id").cloned().unwrap_or(Value::Null),
                 "canonical": canonical_address(&session_id, &block_id),
+                "terminal_ref": terminal_ref_for(endpoint, &session.generation, &session_id, &block_id),
                 "revision": revision,
                 "is_terminal": block.get("creator_name").and_then(Value::as_str) == Some(TERMINAL_CREATOR),
-                "nesting": NestingRelation::Unknown.to_json(),
-            }));
+                "nesting": nesting_relation_json(),
+            });
+            out_blocks.push(block_json);
         }
         // Hitting the block cap inside this session means every later
         // session would enumerate to nothing; stop the enumeration here.
@@ -1628,15 +1886,20 @@ async fn op_list_inner(
         }
     }
     Ok(json!({
+        "ok": true,
         "runtime": "rex",
         "fallback_allowed": false,
-        "endpoint_identity": endpoint.endpoint_identity(),
+        "backend_instance": endpoint.alias,
+        "endpoint_identity": endpoint.hashed_endpoint_identity(),
+        "hashed_endpoint_identity": endpoint.hashed_endpoint_identity(),
         "endpoint_generation": generation_json(&session.generation),
+        "endpoint_generation_string": endpoint_generation_string(&session.generation),
         "host_id": session.host_id,
         "negotiated_revision": session.negotiated_revision,
         "sessions": out_sessions,
         "truncated": session_cap_hit || block_cap_hit,
         "sessions_total": sessions_total,
+        "capabilities": capabilities_json(),
         "caps": {
             "max_blocks_per_endpoint": MAX_BLOCKS_PER_ENDPOINT,
             "max_blocks_global": MAX_BLOCKS_GLOBAL,
@@ -1644,64 +1907,407 @@ async fn op_list_inner(
     }))
 }
 
+// ---------------------------------------------------------------------------
+/// Raw deadline-budgeted entrypoint for the unified router. Unlike
+/// `rex_terminal_readonly_call_within` it keeps `Result` so the aggregate
+/// merger can combine success payloads instead of flattening already-shaped
+/// errors.
+#[cfg(unix)]
+pub(crate) async fn rex_terminal_call_result(
+    endpoint: &RexEndpoint,
+    operation: &str,
+    params: Value,
+    overall: Duration,
+) -> Result<Value, RexError> {
+    rex_terminal_readonly_call_inner(endpoint, operation, params, overall).await
+}
+
+// ---------------------------------------------------------------------------
+// Unified target resolution (Slice B wiring)
+// ---------------------------------------------------------------------------
+
+/// A fully resolved rex object within one opened read session: canonical ids
+/// plus the pinned view revision. Resolution is exact or fails — a label that
+/// matches zero or many objects is never silently approximated.
+#[cfg(unix)]
+pub(crate) struct ResolvedRexTarget {
+    pub session_id: String,
+    pub block_id: Option<String>,
+    pub revision: u64,
+}
+
+#[cfg(unix)]
+pub(crate) fn validate_expected_generation(
+    session: &ReadSession,
+    expected_generation: Option<&str>,
+    object_session_id: Option<&str>,
+    object_block_id: Option<&str>,
+) -> Result<(), RexError> {
+    let Some(expected) = expected_generation else {
+        return Ok(());
+    };
+    let endpoint_gen = endpoint_generation_string(&session.generation);
+    if expected == endpoint_gen {
+        return Ok(());
+    }
+    if let (Some(session_id), Some(block_id)) = (object_session_id, object_block_id)
+        && expected == object_generation_string(&session.generation, session_id, block_id)
+    {
+        return Ok(());
+    }
+    Err(RexError::new(
+        "stale_target",
+        "expected_generation does not match the live rex endpoint/block generation (server restarted or object replaced)",
+    ))
+}
+
+/// Resolve one session id (canonical) or label (exact, unique) against the
+/// live server.
+#[cfg(unix)]
+async fn resolve_session_id(
+    session: &mut ReadSession,
+    selector: &RexLabelOrId,
+) -> Result<String, RexError> {
+    match selector {
+        RexLabelOrId::Id(session_id) => {
+            let sessions = session.list_sessions().await?;
+            if sessions
+                .iter()
+                .any(|entry| entry.get("session_id").and_then(Value::as_str) == Some(session_id))
+            {
+                Ok(session_id.clone())
+            } else {
+                Err(RexError::new(
+                    "target_not_found",
+                    format!("session {session_id} does not exist on this rex endpoint"),
+                ))
+            }
+        }
+        RexLabelOrId::Label(label) => {
+            let sessions = session.list_sessions().await?;
+            let matched: Vec<&Value> = sessions
+                .iter()
+                .filter(|entry| entry.get("label").and_then(Value::as_str) == Some(label.as_str()))
+                .collect();
+            match matched.len() {
+                0 => Err(RexError::new(
+                    "target_not_found",
+                    format!("no session with label {label:?} on this rex endpoint"),
+                )),
+                1 => Ok(matched[0]
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()),
+                _ => Err(RexError::new(
+                    "ambiguous_target",
+                    format!(
+                        "session label {label:?} matches {} sessions; use the canonical id returned by terminal.list",
+                        matched.len()
+                    ),
+                )),
+            }
+        }
+    }
+}
+
+/// Resolve one block id or label inside `session_id`. Labels must match
+/// exactly one block; canonical ids must exist in the session.
+#[cfg(unix)]
+async fn resolve_block_id(
+    session: &mut ReadSession,
+    session_id: &str,
+    selector: &RexLabelOrId,
+) -> Result<String, RexError> {
+    let blocks = session.list_blocks(session_id).await?;
+    match selector {
+        RexLabelOrId::Id(block_id) => {
+            if blocks
+                .iter()
+                .any(|b| b.get("block_id").and_then(Value::as_str) == Some(block_id.as_str()))
+            {
+                Ok(block_id.clone())
+            } else {
+                Err(RexError::new(
+                    "target_not_found",
+                    format!("block {block_id} is not in session {session_id}"),
+                ))
+            }
+        }
+        RexLabelOrId::Label(label) => {
+            let matched: Vec<&Value> = blocks
+                .iter()
+                .filter(|b| b.get("label").and_then(Value::as_str) == Some(label.as_str()))
+                .collect();
+            match matched.len() {
+                0 => Err(RexError::new(
+                    "target_not_found",
+                    format!("no block with label {label:?} in session {session_id}"),
+                )),
+                1 => Ok(matched[0]
+                    .get("block_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()),
+                _ => Err(RexError::new(
+                    "ambiguous_target",
+                    format!(
+                        "block label {label:?} matches {} blocks in session {session_id}; use the canonical id returned by terminal.list",
+                        matched.len()
+                    ),
+                )),
+            }
+        }
+    }
+}
+
+/// Resolve `target`/`terminal_ref` params of one read or search call inside
+/// this endpoint. `terminal_ref` generation checking happens here: the ref
+/// binds endpoint generation + immutable ids, and anything that no longer
+/// matches live state is `stale_target` — never a silent re-read.
+#[cfg(unix)]
+pub(crate) async fn resolve_rex_target(
+    endpoint: &RexEndpoint,
+    session: &mut ReadSession,
+    object: &serde_json::Map<String, Value>,
+    require_block: bool,
+) -> Result<ResolvedRexTarget, RexError> {
+    let raw_terminal_ref = object
+        .get("terminal_ref")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let raw_target = object
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    if raw_terminal_ref.is_none() && raw_target.is_none() {
+        return Err(RexError::new(
+            "invalid_params",
+            "requires 'target' (e.g. 'rex:session:<uuid>/block:<uuid>') or 'terminal_ref'",
+        ));
+    }
+
+    if let Some(raw_ref) = raw_terminal_ref {
+        let parsed = parse_terminal_ref(raw_ref)?;
+        if parsed.backend_instance != endpoint.alias {
+            return Err(RexError::new(
+                "invalid_params",
+                "terminal_ref belongs to a different rex endpoint alias",
+            ));
+        }
+        if parsed.endpoint_identity != endpoint.hashed_endpoint_identity() {
+            return Err(RexError::new(
+                "stale_target",
+                "terminal_ref endpoint_identity no longer matches registered endpoint",
+            ));
+        }
+        if parsed.endpoint_generation != endpoint_generation_string(&session.generation) {
+            return Err(RexError::new(
+                "stale_target",
+                "rex server generation changed since terminal_ref was issued (server restarted or recreated)",
+            ));
+        }
+        let block = resolve_block_id(
+            session,
+            &parsed.session_id,
+            &RexLabelOrId::Id(parsed.block_id.clone()),
+        )
+        .await
+        .map_err(|error| {
+            if error.kind == "target_not_found" {
+                RexError::new(
+                    "stale_target",
+                    format!(
+                        "block {} no longer exists on rex endpoint '{}'",
+                        parsed.block_id, endpoint.alias
+                    ),
+                )
+            } else {
+                error
+            }
+        })?;
+        // A canonical target supplied alongside the ref must agree with it,
+        // never be silently ignored.
+        if let Some(target) = raw_target {
+            let canonical = canonical_address(&parsed.session_id, &parsed.block_id);
+            if target != canonical {
+                return Err(RexError::new(
+                    "invalid_params",
+                    format!("target {target:?} conflicts with terminal_ref object {canonical:?}"),
+                ));
+            }
+        }
+        let view = session.session_view(&parsed.session_id).await?;
+        let revision = view.get("revision").and_then(Value::as_u64).unwrap_or(0);
+        return Ok(ResolvedRexTarget {
+            session_id: parsed.session_id,
+            block_id: Some(block),
+            revision,
+        });
+    }
+
+    let selector = parse_rex_target_selector(raw_target.expect("target present"))?;
+    match selector {
+        RexTargetSelector::CanonicalSession { session_id } => {
+            if require_block {
+                return Err(RexError::new(
+                    "invalid_target",
+                    "read requires a block component: rex:session:<uuid>/block:<uuid>",
+                ));
+            }
+            let session_id = resolve_session_id(session, &RexLabelOrId::Id(session_id)).await?;
+            let view = session.session_view(&session_id).await?;
+            let revision = view.get("revision").and_then(Value::as_u64).unwrap_or(0);
+            Ok(ResolvedRexTarget {
+                session_id,
+                block_id: None,
+                revision,
+            })
+        }
+        RexTargetSelector::CanonicalBlock {
+            session_id,
+            block_id,
+        } => {
+            let session_id = resolve_session_id(session, &RexLabelOrId::Id(session_id)).await?;
+            let resolved_block =
+                resolve_block_id(session, &session_id, &RexLabelOrId::Id(block_id)).await?;
+            let view = session.session_view(&session_id).await?;
+            let revision = view.get("revision").and_then(Value::as_u64).unwrap_or(0);
+            Ok(ResolvedRexTarget {
+                session_id,
+                block_id: Some(resolved_block),
+                revision,
+            })
+        }
+        RexTargetSelector::HumanSession {
+            alias,
+            session_label,
+        } => {
+            if require_block {
+                return Err(RexError::new(
+                    "invalid_target",
+                    "read requires a block component: rex:<alias>/<session-label>/<block-label>",
+                ));
+            }
+            if alias != endpoint.alias {
+                return Err(RexError::new(
+                    "invalid_params",
+                    format!(
+                        "target alias {alias:?} does not match selected rex endpoint {:?}",
+                        endpoint.alias
+                    ),
+                ));
+            }
+            let session_id =
+                resolve_session_id(session, &RexLabelOrId::Label(session_label)).await?;
+            let view = session.session_view(&session_id).await?;
+            let revision = view.get("revision").and_then(Value::as_u64).unwrap_or(0);
+            Ok(ResolvedRexTarget {
+                session_id,
+                block_id: None,
+                revision,
+            })
+        }
+        RexTargetSelector::HumanBlock {
+            alias,
+            session: session_selector,
+            block: block_selector,
+        } => {
+            if alias != endpoint.alias {
+                return Err(RexError::new(
+                    "invalid_params",
+                    format!(
+                        "target alias {alias:?} does not match selected rex endpoint {:?}",
+                        endpoint.alias
+                    ),
+                ));
+            }
+            let session_id = resolve_session_id(session, &session_selector).await?;
+            let block_id = resolve_block_id(session, &session_id, &block_selector).await?;
+            let view = session.session_view(&session_id).await?;
+            let revision = view.get("revision").and_then(Value::as_u64).unwrap_or(0);
+            Ok(ResolvedRexTarget {
+                session_id,
+                block_id: Some(block_id),
+                revision,
+            })
+        }
+    }
+}
+
 #[cfg(unix)]
 async fn op_read(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexError> {
     check_local_only(params.get("machine").and_then(Value::as_str))?;
-    let target_str = params
-        .get("target")
-        .and_then(Value::as_str)
-        .ok_or_else(|| RexError::new("bad_target", "read requires a `target` string"))?;
-    let target = parse_canonical_target(target_str)?;
-    let block_id = target.block_id.clone().ok_or_else(|| {
-        RexError::new(
-            "bad_target",
-            "read requires a block component: rex:<session>/<block>",
-        )
-    })?;
+    let object = params.as_object().cloned().unwrap_or_default();
     let read_params = clamp_read_params(
         params.get("max_bytes").and_then(Value::as_u64),
         params.get("lines").and_then(Value::as_u64),
     );
+    let expected_generation = params
+        .get("expected_generation")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
 
     let mut session = open_read_session(endpoint).await?;
     let result = async {
-        // Confirm the block exists in this session and pin its revision. A
-        // missing block must be `not_found`, never an empty read.
-        let view = session.session_view(&target.session_id).await?;
-        let revision = view.get("revision").and_then(Value::as_u64).unwrap_or(0);
-        let blocks = session.list_blocks(&target.session_id).await?;
-        if !blocks
-            .iter()
-            .any(|b| b.get("block_id").and_then(Value::as_str) == Some(block_id.as_str()))
-        {
-            return Err(RexError::new(
-                "not_found",
-                format!("block {block_id} is not in session {}", target.session_id),
-            ));
-        }
+        let target = resolve_rex_target(endpoint, &mut session, &object, true).await?;
+        let block_id = target.block_id.clone().ok_or_else(|| {
+            RexError::new(
+                "invalid_target",
+                "read requires a block component: rex:session:<uuid>/block:<uuid>",
+            )
+        })?;
+        validate_expected_generation(
+            &session,
+            expected_generation,
+            Some(&target.session_id),
+            Some(&block_id),
+        )?;
         let read = read_block_bounded(
             &mut session,
             &target.session_id,
             &block_id,
-            revision,
+            target.revision,
             read_params,
         )
         .await?;
+        let canonical = canonical_address(&target.session_id, &block_id);
         Ok(json!({
+            "ok": true,
             "runtime": "rex",
             "fallback_allowed": false,
-            "endpoint_identity": endpoint.endpoint_identity(),
+            "backend_instance": endpoint.alias,
+            "endpoint_identity": endpoint.hashed_endpoint_identity(),
             "endpoint_generation": generation_json(&session.generation),
-            "target": canonical_address(&target.session_id, &block_id),
+            "endpoint_generation_string": endpoint_generation_string(&session.generation),
+            "pane_id": block_id,
+            "target": canonical,
+            "terminal_ref": terminal_ref_for(endpoint, &session.generation, &target.session_id, &block_id),
+            "identity": {
+                "backend_kind": "rex",
+                "backend_instance": endpoint.alias,
+                "endpoint_identity": endpoint.hashed_endpoint_identity(),
+                "endpoint_generation": endpoint_generation_string(&session.generation),
+                "object_id": block_id,
+                "object_generation": object_generation_string(&session.generation, &target.session_id, &block_id),
+            },
             "content": read.content,
             "format": "text",
+            "plain_text": true,
+            "status": if read.truncated { "truncated" } else { "complete" },
+            "complete": !read.truncated,
             "truncated": read.truncated,
             "omitted_middle": read.omitted_middle,
             "total_bytes": read.total_bytes,
+            "bytes_returned": read.head_bytes + read.tail_bytes,
             "head_bytes": read.head_bytes,
             "tail_bytes": read.tail_bytes,
-            "revision": revision,
+            "max_bytes": read_params.max_bytes,
+            "lines_requested": read_params.lines,
+            "revision": target.revision,
             "snapshot_id": read.snapshot_id,
+            "nesting": nesting_relation_json(),
+            "capabilities": capabilities_json(),
         }))
     }
     .await;
@@ -1709,100 +2315,317 @@ async fn op_read(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexErr
     result
 }
 
+struct SessionSearchOutcome {
+    blocks: Vec<Value>,
+    searched_panes: usize,
+    truncated_panes: usize,
+    panes_truncated: bool,
+    matches_truncated: bool,
+}
+
+/// Searches terminal blocks of one session inside an already-open read
+/// session. `block_id` pins one block (single-target search); `None` fans out
+/// over all terminal blocks of the session, capped by `pane_cap`. Literal
+/// match entries are appended to `matches_out` with capped accumulation.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn search_session_blocks(
+    endpoint: &RexEndpoint,
+    session: &mut ReadSession,
+    session_id: &str,
+    block_id: Option<&str>,
+    revision: u64,
+    read_params: ReadParams,
+    needle: &str,
+    case_sensitive: bool,
+    max_matches: usize,
+    pane_cap: usize,
+    matches_out: &mut Vec<Value>,
+) -> Result<SessionSearchOutcome, RexError> {
+    let blocks = session.list_blocks(session_id).await?;
+    let block_ids: Vec<String> = match block_id {
+        Some(block_id) => vec![block_id.to_owned()],
+        None => blocks
+            .iter()
+            .filter(|b| b.get("creator_name").and_then(Value::as_str) == Some(TERMINAL_CREATOR))
+            .filter_map(|b| {
+                b.get("block_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .take(pane_cap)
+            .collect(),
+    };
+    let terminal_blocks_total = blocks
+        .iter()
+        .filter(|b| b.get("creator_name").and_then(Value::as_str) == Some(TERMINAL_CREATOR))
+        .count();
+    let panes_truncated = block_id.is_none() && terminal_blocks_total > block_ids.len();
+
+    let mut matches_truncated = false;
+    let mut blocks_out = Vec::new();
+    let mut truncated_panes = 0usize;
+    for block_id in &block_ids {
+        let read = read_block_bounded(session, session_id, block_id, revision, read_params).await?;
+        if read.truncated {
+            truncated_panes += 1;
+        }
+        let mut block_matches = 0usize;
+        for (index, line) in read.content.lines().enumerate() {
+            // The omission marker is a synthetic placeholder this client
+            // inserted, not terminal content: it never matches a search.
+            if line == OMITTED_MARKER.trim_matches('\n') {
+                continue;
+            }
+            let haystack = if case_sensitive {
+                std::borrow::Cow::Borrowed(line)
+            } else {
+                std::borrow::Cow::Owned(line.to_lowercase())
+            };
+            if haystack.contains(needle) {
+                block_matches += 1;
+                matches_out.push(json!({
+                    "backend_instance": endpoint.alias,
+                    "endpoint_identity": endpoint.hashed_endpoint_identity(),
+                    "endpoint_generation": endpoint_generation_string(&session.generation),
+                    "canonical": canonical_address(session_id, block_id),
+                    "target": canonical_address(session_id, block_id),
+                    "terminal_ref": terminal_ref_for(endpoint, &session.generation, session_id, block_id),
+                    // Line numbers index the bounded snapshot, not the
+                    // terminal scrollback. When the snapshot is truncated
+                    // they are explicitly relative — never fabricated.
+                    "line_number": index + 1,
+                    "line_index": index,
+                    "line_index_base": "snapshot",
+                    "line": line,
+                    "snapshot_id": read.snapshot_id,
+                    "snapshot_truncated": read.truncated,
+                }));
+                if matches_out.len() >= max_matches {
+                    matches_truncated = true;
+                    break;
+                }
+            }
+        }
+        blocks_out.push(json!({
+            "canonical": canonical_address(session_id, block_id),
+            "truncated": read.truncated,
+            "omitted_middle": read.omitted_middle,
+            "total_bytes": read.total_bytes,
+            "matches": block_matches,
+            "snapshot_id": read.snapshot_id,
+        }));
+        if matches_truncated {
+            break;
+        }
+    }
+    Ok(SessionSearchOutcome {
+        searched_panes: blocks_out.len(),
+        blocks: blocks_out,
+        truncated_panes,
+        panes_truncated,
+        matches_truncated,
+    })
+}
+
 #[cfg(unix)]
 async fn op_search(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexError> {
     check_local_only(params.get("machine").and_then(Value::as_str))?;
-    let pattern = params
-        .get("pattern")
+    let object = params.as_object().cloned().unwrap_or_default();
+    // Unified contract: `query` is a literal substring (never a regex),
+    // aligned with the tmux backend. `pattern` is no longer accepted: a
+    // caller relying on regex semantics must not silently get literal ones.
+    if object.contains_key("pattern") {
+        return Err(RexError::new(
+            "invalid_params",
+            "'pattern' is not part of the unified terminal.search contract; use literal 'query'",
+        ));
+    }
+    let query = params
+        .get("query")
         .and_then(Value::as_str)
-        .ok_or_else(|| RexError::new("bad_target", "search requires a `pattern` string"))?;
-    let regex = regex::Regex::new(pattern)
-        .map_err(|error| RexError::new("bad_target", format!("invalid search regex: {error}")))?;
-    let target_str = params
-        .get("target")
-        .and_then(Value::as_str)
-        .ok_or_else(|| RexError::new("bad_target", "search requires a `target` string"))?;
-    let target = parse_canonical_target(target_str)?;
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            RexError::new(
+                "invalid_params",
+                "search requires a non-empty `query` string",
+            )
+        })?;
+    if query.len() > 512 {
+        return Err(RexError::new(
+            "invalid_params",
+            "query must be at most 512 bytes",
+        ));
+    }
+    let case_sensitive = params
+        .get("case_sensitive")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let max_matches = params
+        .get("max_matches")
+        .and_then(Value::as_u64)
+        .unwrap_or(50)
+        .clamp(1, 200) as usize;
+    let max_panes = params
+        .get("max_panes")
+        .and_then(Value::as_u64)
+        .unwrap_or(25)
+        .clamp(1, 50) as usize;
     let read_params = clamp_read_params(
         params.get("max_bytes").and_then(Value::as_u64),
         params.get("lines").and_then(Value::as_u64),
     );
+    let expected_generation = params
+        .get("expected_generation")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let needle = if case_sensitive {
+        query.to_string()
+    } else {
+        query.to_lowercase()
+    };
 
     let mut session = open_read_session(endpoint).await?;
     let result = async {
-        let view = session.session_view(&target.session_id).await?;
-        let revision = view.get("revision").and_then(Value::as_u64).unwrap_or(0);
-        let blocks = session.list_blocks(&target.session_id).await?;
-        let block_ids: Vec<String> = match &target.block_id {
-            Some(block_id) => {
-                if !blocks
-                    .iter()
-                    .any(|b| b.get("block_id").and_then(Value::as_str) == Some(block_id.as_str()))
-                {
-                    return Err(RexError::new(
-                        "not_found",
-                        format!("block {block_id} is not in session {}", target.session_id),
-                    ));
-                }
-                vec![block_id.clone()]
+        // Aggregate (endpoint-wide) search: no target and no terminal_ref.
+        // Sessions are enumerated and searched serially inside this one
+        // connection — bounded by max_panes, max_matches and the shared
+        // deadline. expected_generation without a single target is invalid.
+        let has_target = object
+            .get("target")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+            || object
+                .get("terminal_ref")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty());
+        if !has_target {
+            if expected_generation.is_some() {
+                return Err(RexError::new(
+                    "invalid_params",
+                    "expected_generation requires a single target or terminal_ref",
+                ));
             }
-            None => blocks
-                .iter()
-                .filter(|b| b.get("creator_name").and_then(Value::as_str) == Some(TERMINAL_CREATOR))
-                .filter_map(|b| b.get("block_id").and_then(Value::as_str).map(str::to_string))
-                .take(MAX_BLOCKS_PER_ENDPOINT)
-                .collect(),
-        };
-        let mut matches_out = Vec::new();
-        let mut blocks_out = Vec::new();
-        for block_id in &block_ids {
-            let read = read_block_bounded(&mut session, &target.session_id, block_id, revision, read_params).await?;
-            let mut block_matches = 0usize;
-            for (index, line) in read.content.lines().enumerate() {
-                // The omission marker is a synthetic placeholder this client
-                // inserted, not terminal content: it never matches a search.
-                if line == OMITTED_MARKER.trim_matches('\n') {
+            let sessions = session.list_sessions().await?;
+            let mut matches_out = Vec::new();
+            let mut matches_truncated = false;
+            let mut blocks_out = Vec::new();
+            let mut truncated_panes = 0usize;
+            let mut panes_truncated = false;
+            let mut searched_panes = 0usize;
+            'outer: for entry in sessions.iter().take(MAX_SESSIONS_PER_ENDPOINT) {
+                let session_id = entry
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if session_id.is_empty() {
                     continue;
                 }
-                if regex.is_match(line) {
-                    block_matches += 1;
-                    matches_out.push(json!({
-                        "canonical": canonical_address(&target.session_id, block_id),
-                        // Line numbers index the bounded snapshot, not the
-                        // terminal scrollback. When the snapshot is truncated
-                        // they are explicitly relative — never fabricated.
-                        "line_index": index,
-                        "line_index_base": "snapshot",
-                        "line": line,
-                        "snapshot_id": read.snapshot_id,
-                    }));
-                    if matches_out.len() >= 200 {
-                        break;
-                    }
+                if searched_panes >= max_panes || matches_out.len() >= max_matches {
+                    panes_truncated = true;
+                    break;
+                }
+                let view = session.session_view(&session_id).await?;
+                let revision = view.get("revision").and_then(Value::as_u64).unwrap_or(0);
+                let outcome = search_session_blocks(
+                    endpoint,
+                    &mut session,
+                    &session_id,
+                    None,
+                    revision,
+                    read_params,
+                    &needle,
+                    case_sensitive,
+                    max_matches,
+                    max_panes.saturating_sub(searched_panes).max(1),
+                    &mut matches_out,
+                )
+                .await?;
+                searched_panes += outcome.searched_panes;
+                truncated_panes += outcome.truncated_panes;
+                panes_truncated = panes_truncated || outcome.panes_truncated;
+                matches_truncated = matches_truncated || outcome.matches_truncated;
+                blocks_out.extend(outcome.blocks);
+                if matches_out.len() >= max_matches || searched_panes >= max_panes {
+                    break 'outer;
                 }
             }
-            blocks_out.push(json!({
-                "canonical": canonical_address(&target.session_id, block_id),
-                "truncated": read.truncated,
-                "omitted_middle": read.omitted_middle,
-                "total_bytes": read.total_bytes,
-                "matches": block_matches,
-                "snapshot_id": read.snapshot_id,
+            let incomplete = matches_truncated || panes_truncated || truncated_panes > 0;
+            return Ok(json!({
+                "ok": true,
+                "runtime": "rex",
+                "fallback_allowed": false,
+                "backend_instance": endpoint.alias,
+                "endpoint_identity": endpoint.hashed_endpoint_identity(),
+                "endpoint_generation": generation_json(&session.generation),
+                "endpoint_generation_string": endpoint_generation_string(&session.generation),
+                "query": query,
+                "case_sensitive": case_sensitive,
+                "matches": matches_out,
+                "match_count": matches_out.len(),
+                "matches_truncated": matches_truncated,
+                "searched_panes": searched_panes,
+                "panes_truncated": panes_truncated,
+                "truncated_panes": truncated_panes,
+                "incomplete": incomplete,
+                "deadline_exceeded": false,
+                "errors": [],
+                "blocks": blocks_out,
+                "capabilities": capabilities_json(),
+                "search_scope_note": "literal match over bounded snapshots only; truncated scrollback outside the snapshot window is not searched",
             }));
-            // The 200-match ceiling is global across the whole search, not
-            // per block: once it is hit, later blocks are never read.
-            if matches_out.len() >= 200 {
-                break;
-            }
         }
+        let target = resolve_rex_target(endpoint, &mut session, &object, false).await?;
+        validate_expected_generation(
+            &session,
+            expected_generation,
+            Some(&target.session_id),
+            target.block_id.as_deref(),
+        )?;
+        let mut matches_out = Vec::new();
+        let outcome = search_session_blocks(
+            endpoint,
+            &mut session,
+            &target.session_id,
+            target.block_id.as_deref(),
+            target.revision,
+            read_params,
+            &needle,
+            case_sensitive,
+            max_matches,
+            max_panes,
+            &mut matches_out,
+        )
+        .await?;
+        let matches_truncated = outcome.matches_truncated;
+        let blocks_out = outcome.blocks;
+        let truncated_panes = outcome.truncated_panes;
+        let panes_truncated = outcome.panes_truncated;
+        let searched_panes = outcome.searched_panes;
+        let incomplete = matches_truncated || panes_truncated || truncated_panes > 0;
         Ok(json!({
+            "ok": true,
             "runtime": "rex",
             "fallback_allowed": false,
-            "endpoint_identity": endpoint.endpoint_identity(),
+            "backend_instance": endpoint.alias,
+            "endpoint_identity": endpoint.hashed_endpoint_identity(),
             "endpoint_generation": generation_json(&session.generation),
-            "pattern": pattern,
+            "endpoint_generation_string": endpoint_generation_string(&session.generation),
+            "query": query,
+            "case_sensitive": case_sensitive,
             "matches": matches_out,
+            "match_count": matches_out.len(),
+            "matches_truncated": matches_truncated,
+            "searched_panes": searched_panes,
+            "panes_truncated": panes_truncated,
+            "truncated_panes": truncated_panes,
+            "incomplete": incomplete,
+            "deadline_exceeded": false,
+            "errors": [],
             "blocks": blocks_out,
+            "capabilities": capabilities_json(),
+            "search_scope_note": "literal match over bounded snapshots only; truncated scrollback outside the snapshot window is not searched",
             "scope_note": "search runs over bounded snapshots only; truncated scrollback outside the snapshot window is not searched",
         }))
     }
@@ -1928,23 +2751,44 @@ mod tests {
 
     #[test]
     fn canonical_target_parsing() {
+        // Canonical ids parse into session/block selector ids.
         let target =
-            parse_canonical_target("rex:session:01a2/block:01a3").expect("canonical parses");
-        assert_eq!(target.session_id, "session:01a2");
-        assert_eq!(target.block_id.as_deref(), Some("block:01a3"));
+            parse_rex_target_selector("rex:session:01a2/block:01a3").expect("canonical parses");
+        match target {
+            RexTargetSelector::CanonicalBlock {
+                session_id,
+                block_id,
+            } => {
+                assert_eq!(session_id, "session:01a2");
+                assert_eq!(block_id, "block:01a3");
+            }
+            other => panic!("canonical id must parse as canonical block: {other:?}"),
+        }
 
-        let session_only = parse_canonical_target("rex:session:01a2").expect("session-only parses");
-        assert!(session_only.block_id.is_none());
+        let session_only =
+            parse_rex_target_selector("rex:session:01a2").expect("session-only parses");
+        assert!(
+            matches!(session_only, RexTargetSelector::CanonicalSession { .. }),
+            "session-only must parse as canonical session"
+        );
 
+        // Human labels parse as label selectors (discovery-only).
+        let labelled = parse_rex_target_selector("rex:eager-spire/shell").expect("labels parse");
+        assert!(matches!(
+            labelled,
+            RexTargetSelector::HumanBlock { .. } | RexTargetSelector::HumanSession { .. }
+        ));
+
+        // Malformed targets and wrong schemes are refused before any routing.
         for bad in [
             "tmux:session:01a2/block:01a3",
-            "rex:eager-spire/block:01a3",
-            "rex:session:01a2/shell",
             "rex:session:01a2/block:01a3/extra",
             "rex:",
         ] {
-            let error = parse_canonical_target(bad).expect_err(&format!("{bad} must be refused"));
-            assert_eq!(error.kind, "bad_target");
+            assert!(
+                parse_rex_target_selector(bad).is_err(),
+                "{bad} must be refused"
+            );
         }
     }
 
@@ -1973,9 +2817,7 @@ mod tests {
 
     #[test]
     fn nesting_defaults_to_unknown() {
-        assert_eq!(NestingRelation::default(), NestingRelation::Unknown);
-        let json = NestingRelation::Unknown.to_json();
-        assert_eq!(json["state"], "unknown");
+        assert_eq!(nesting_relation_json()["state"], "unknown");
     }
 
     #[test]

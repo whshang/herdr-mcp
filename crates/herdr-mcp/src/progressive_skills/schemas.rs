@@ -1355,11 +1355,11 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "read_only",
-            "description": "Explicit read-only terminal pane inventory across user-registered local tmux Unix sockets (config.terminals.tmux). Uses -N -S so absent sockets never auto-start a server, deduplicates linked windows while preserving all locations, and returns runtime='tmux' with fallback_allowed=false.",
+            "description": "Explicit read-only terminal inventory across user-registered local tmux and Rex Unix sockets (config.terminals.tmux / config.terminals.rex). Aggregates both backends under one shared deadline with bounded partial failures; endpoint entries carry backend_kind plus a unified read-only capability matrix. Uses -N -S for tmux so absent sockets never auto-start a server; Rex endpoints are contacted strictly read-only over their registered control socket. fallback_allowed=false.",
             "params": {
                 "properties": {
-                    "machine": {"type": ["string", "null"], "description": "Cross-machine routing is unsupported for tmux slice 1 and fails closed if provided."},
-                    "backend_instance": {"type": ["string", "null"], "maxLength": 64, "description": "Optional registered tmux endpoint alias from config.terminals.tmux."},
+                    "machine": {"type": ["string", "null"], "description": "Cross-machine routing is unsupported in this read-only slice and fails closed if provided."},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64, "description": "Optional registered endpoint alias from config.terminals.tmux or config.terminals.rex."},
                     "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 200}
                 },
                 "required": [],
@@ -1371,13 +1371,13 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "read_only",
-            "description": "Explicit read-only bounded capture-pane snapshot (visible or history) of one registered local tmux pane. Strips ANSI/OSC to plain text, reports complete/truncated/unavailable honesty markers, and returns runtime='tmux' with fallback_allowed=false.",
+            "description": "Explicit read-only bounded snapshot of one terminal object on a registered local tmux or Rex endpoint. tmux reads capture-pane (visible or history) stripped to plain text; Rex reads the bounded block snapshot. Both report complete/truncated honesty markers, a generation-bound terminal_ref, and nesting state (never upgraded beyond unknown). Write/input verbs in this namespace are explicitly refused. fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
                     "backend_instance": {"type": ["string", "null"], "maxLength": 64},
-                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'tmux:%<pane_id>' or exact human selector 'tmux:<session>:<window>.<pane>'."},
-                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Stable generation-bound reference returned by herdr_mcp.terminal.list."},
+                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'tmux:%<pane_id>', exact human selector 'tmux:<session>:<window>.<pane>', canonical 'rex:<session-id>/<block-id>' or exact selector 'rex:<alias>/<session-label>/<block-label>'. Unknown prefixes and cross-backend mismatches fail closed."},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Stable generation-bound reference returned by herdr_mcp.terminal.list ('tmux_ref_v1:*' or 'rex_ref_v1:*')."},
                     "expected_generation": {"type": ["string", "null"], "maxLength": 256},
                     "source": {"type": ["string", "null"], "enum": ["visible", "history", null]},
                     "lines": {"type": ["integer", "null"], "minimum": 1, "maximum": 2000},
@@ -1392,12 +1392,12 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "read_only",
-            "description": "Explicit read-only literal substring search over bounded plain-text snapshots of registered local tmux panes. Deduplicates linked windows and returns runtime='tmux' with fallback_allowed=false.",
+            "description": "Explicit read-only literal substring search over bounded plain-text snapshots of registered local tmux panes and Rex terminal blocks. Without a target it aggregates every registered endpoint under one shared deadline with bounded partial failures; matches carry backend_instance, hashed endpoint_identity, terminal_ref and snapshot ids. fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
                     "backend_instance": {"type": ["string", "null"], "maxLength": 64},
-                    "target": {"type": ["string", "null"], "maxLength": 256},
+                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Optional single-target scope: canonical tmux/rex target or exact human selector; session-wide rex canonical targets are accepted."},
                     "terminal_ref": {"type": ["string", "null"], "maxLength": 512},
                     "expected_generation": {"type": ["string", "null"], "maxLength": 256},
                     "query": {"type": "string", "minLength": 1, "maxLength": 512},
