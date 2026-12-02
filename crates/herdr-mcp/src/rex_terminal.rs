@@ -1336,18 +1336,12 @@ pub async fn read_block_bounded(
             (content, false, 0, len)
         } else {
             // Room for at least one head line, the marker and the whole
-            // tail: budget the head inside what remains. The cap preserves
-            // the input verbatim (including its trailing newline) so the
-            // `\n` count matches the visual line count exactly.
+            // tail: budget the head inside what remains. The cap counts in
+            // rendered-line space and never returns a trailing terminator,
+            // so assembly cannot weld a blank line against the marker's own
+            // leading newline.
             let head_budget_lines = params.lines - tail_line_count - 1;
-            let capped_head = keep_freshest_lines(head_cut, head_budget_lines);
-            // The marker opens with its own `\n`: an unstripped trailing
-            // newline on the head would weld a blank line into the content
-            // and push the real line count one past the budget.
-            let kept_head = capped_head
-                .strip_suffix("\r\n")
-                .or_else(|| capped_head.strip_suffix('\n'))
-                .unwrap_or(capped_head);
+            let kept_head = keep_freshest_lines(head_cut, head_budget_lines);
             if kept_head.is_empty() {
                 let (content, _) = apply_line_cap(tail_new, params.lines);
                 let len = content.len() as u64;
@@ -1410,29 +1404,34 @@ fn apply_line_cap(content: &str, max_lines: u64) -> (String, bool) {
     (keep.join("\n"), true)
 }
 
-/// Keep the freshest `max_lines` lines of `text` as a verbatim slice of the
-/// input. Unlike [`apply_line_cap`], which joins lines back together, this
-/// preserves trailing newlines exactly — line counting for the truncated
-/// read assembly is defined over `\n` positions, and re-joining would drop
-/// a final newline and miscount the section.
+/// Keep the freshest `max_lines` lines of `text` in rendered-line space:
+/// trailing line terminators are stripped first (a trailing newline only
+/// terminates the last line; it does not draw an extra line). Counting
+/// bare `\n` bytes instead would undercount unterminated final lines and
+/// let the head exceed its line budget, while keeping them would weld a
+/// blank line against the omission marker's own leading newline during
+/// assembly. The result never ends with a line terminator.
 #[cfg(unix)]
 fn keep_freshest_lines(text: &str, max_lines: u64) -> &str {
-    let newline_count = text.bytes().filter(|b| *b == b'\n').count() as u64;
-    if newline_count <= max_lines {
-        return text;
+    if max_lines == 0 {
+        return "";
     }
-    let mut seen = 0u64;
-    let mut byte_index = 0usize;
-    for (index, byte) in text.bytes().enumerate() {
-        if byte == b'\n' {
-            seen += 1;
-            if seen == newline_count - max_lines {
-                byte_index = index + 1;
-                break;
-            }
-        }
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return "";
     }
-    &text[byte_index..]
+    let newlines: Vec<usize> = trimmed
+        .bytes()
+        .enumerate()
+        .filter(|(_, byte)| *byte == b'\n')
+        .map(|(index, _)| index)
+        .collect();
+    // `trimmed` has no trailing terminator, so its line count is exactly
+    // newlines + 1, including interior blank lines.
+    if (newlines.len() as u64) < max_lines {
+        return trimmed;
+    }
+    &trimmed[newlines[newlines.len() - max_lines as usize] + 1..]
 }
 
 // ---------------------------------------------------------------------------

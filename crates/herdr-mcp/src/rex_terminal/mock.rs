@@ -1356,6 +1356,17 @@ async fn line_cap_boundary_cases_never_orphan_the_marker() {
         // lines=4, same input: slack budget means the head is NOT re-capped
         // and keeps its trailing newline — the welding regression case.
         ("head-a\nhead-b\n", "tail-x\n", 4),
+        // No trailing newline, head NOT re-capped: the unterminated final
+        // line must still count as a line.
+        ("head-a\nhead-b", "tail-x\n", 3),
+        // No trailing newline, head IS re-capped: same counting rule on the
+        // dropping path.
+        ("head-a\nhead-b\nhead-c", "tail-x\n", 3),
+        // Trailing newline present, exact fill of all three sections.
+        ("head-a\n", "tail-x\n", 3),
+        // Head ends with a blank line: stripping only one terminator would
+        // still weld a blank line before the marker.
+        ("head-a\n\n", "tail-x\n", 4),
     ];
     for (head, tail, lines) in cases {
         let server =
