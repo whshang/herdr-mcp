@@ -4801,8 +4801,27 @@ fn connect_hc_socket(
     socket_path: &Path,
     timeout: Duration,
 ) -> Result<HcSocketStream, HerdrCoreError> {
-    let stream = std::os::unix::net::UnixStream::connect(socket_path)
+    // `UnixStream::connect` has no timeout and can block while the listener's
+    // backlog is full. Connect on a helper thread so every Core call keeps a
+    // hard upper bound; on timeout nothing was written, so the caller reports
+    // a pre-delivery failure. A late connect is dropped when the thread ends.
+    let (connected_tx, connected_rx) = std::sync::mpsc::channel();
+    let target = socket_path.to_path_buf();
+    std::thread::Builder::new()
+        .name("herdr-mcp-hc-connect".to_owned())
+        .spawn(move || {
+            let _ = connected_tx.send(std::os::unix::net::UnixStream::connect(&target));
+        })
         .map_err(|error| map_hc_io_error(error, socket_path))?;
+    let stream = match connected_rx.recv_timeout(timeout) {
+        Ok(connected) => connected.map_err(|error| map_hc_io_error(error, socket_path))?,
+        Err(_) => {
+            return Err(map_hc_io_error(
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"),
+                socket_path,
+            ));
+        }
+    };
     // #768: the pinned path is not an identity. Verify the peer's OS
     // credential before the first `hello` byte can be written.
     verify_hc_peer_uid(&stream, socket_path)?;

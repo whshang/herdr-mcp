@@ -714,6 +714,11 @@ struct PromptRegistryInner {
     // parent notification so a stale snapshot cannot erase an accepted report.
     task_mutations: Mutex<()>,
     parent_notifications: Mutex<HashMap<String, bool>>,
+    /// Parent-notification claims this process has written `in_flight` and not
+    /// yet finalized, keyed by task id with the monotonic claim time. The stale
+    /// in-flight pass never touches a row listed here before
+    /// `PARENT_NOTIFICATION_IN_FLIGHT_STALE_MS` of monotonic time has passed.
+    notification_claims: Mutex<HashMap<String, std::time::Instant>>,
     /// Lightweight in-memory index of durable tasks that still need tracker
     /// attention: every non-terminal task plus terminal tasks whose
     /// notification_state is still "pending". `None` means "not hydrated" and
@@ -904,15 +909,6 @@ impl PromptRegistry {
         }
     }
 
-    fn send_to_core_terminal(
-        &self,
-        terminal: &str,
-        text: &str,
-        expected_core_target: Option<&Value>,
-    ) -> Value {
-        self.send_to_core_terminal_with_if(terminal, text, expected_core_target, None)
-    }
-
     fn send_to_core_terminal_with_if(
         &self,
         terminal: &str,
@@ -981,6 +977,7 @@ impl PromptRegistry {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
                 parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -1010,6 +1007,7 @@ impl PromptRegistry {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
                 parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -1046,6 +1044,7 @@ impl PromptRegistry {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
                 parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -2831,8 +2830,12 @@ impl PromptRegistry {
     /// #1113 F1 & #1111: bounded, non-reentrant sweep for `herdr-core` tasks:
     /// 1. Poll OSC 7501 status for active (non-terminal) `core:` tasks; stops
     ///    observing each task as soon as it becomes terminal.
-    /// 2. Retry pending terminal notifications for `core:` parents once the
-    ///    parent's 7501 status becomes `idle`/`done` (or `reported == false`).
+    /// 2. Retry pending terminal notifications — `core:` parents once the
+    ///    parent's 7501 status becomes `idle`/`done` (or `reported == false`),
+    ///    TUI parents once `agent.get` reports `idle`/`done` — one notifier
+    ///    call per parent, so a busy/unreachable parent, a batch tail beyond
+    ///    32 rows, or a capped rescan gets another chance without a new cursor.
+    ///    No pending rows means no RPC at all.
     fn sweep_core_tasks(&self) {
         if self
             .inner
@@ -2862,13 +2865,15 @@ impl PromptRegistry {
             }
         }
         if let Ok(terminal_tasks) = self.list_terminal_tasks() {
+            let mut swept_parents = HashSet::new();
             for task in terminal_tasks {
-                if task.notification_state == "pending"
-                    && task
-                        .parent_target
-                        .as_deref()
-                        .is_some_and(|parent| parent.starts_with("core:"))
-                {
+                if task.notification_state != "pending" {
+                    continue;
+                }
+                let Some(parent) = task.parent_target.as_deref() else {
+                    continue;
+                };
+                if swept_parents.insert(parent.to_owned()) {
                     self.maybe_notify_parent(&task);
                 }
             }
@@ -2885,7 +2890,15 @@ impl PromptRegistry {
         let started_at = self.inner.process_started_at_ms;
         let stale_ids: Vec<String> = terminal_tasks
             .into_iter()
-            .filter(|task| stale_in_flight_reason(task, started_at, self.now_ms()).is_some())
+            .filter(|task| {
+                stale_in_flight_reason(
+                    task,
+                    started_at,
+                    self.now_ms(),
+                    self.notification_claimed_at(&task.task_id),
+                )
+                .is_some()
+            })
             .map(|task| task.task_id)
             .collect();
         if stale_ids.is_empty() {
@@ -2899,7 +2912,11 @@ impl PromptRegistry {
             let Ok(Some(mut task)) = self.load_task(&task_id) else {
                 continue;
             };
-            if let Some(reason) = stale_in_flight_reason(&task, started_at, now) {
+            let claimed_here = self.notification_claimed_at(&task_id);
+            if let Some(reason) = stale_in_flight_reason(&task, started_at, now, claimed_here) {
+                if claimed_here.is_some() {
+                    self.release_notification_claims(std::slice::from_ref(&task_id));
+                }
                 task.notification_state = "uncertain".to_owned();
                 task.notification_error = Some(reason.to_owned());
                 task.updated_at_ms = now;
@@ -3036,10 +3053,18 @@ impl PromptRegistry {
                 // #1111: hold Core parent budget notifications pending while the
                 // parent reports a non-idle OSC 7501 state; sweep retries when idle.
                 match self.check_core_parent_readiness(core_terminal) {
-                    CoreParentReadiness::Ready(_) => {
+                    CoreParentReadiness::Ready(if_state) => {
                         // #1108: route budget notifications for a `core:<terminal>` parent
                         // through `herdr_mcp.core.terminals.send` (zero fallback to TUI).
-                        let send_result = self.send_to_core_terminal(core_terminal, &text, None);
+                        // An `idle` parent is sent with `if="idle"` so a parent that
+                        // turned busy since the probe is refused (`not_delivered` →
+                        // stays `pending`); `done`/unreported parents carry no `if`.
+                        let send_result = self.send_to_core_terminal_with_if(
+                            core_terminal,
+                            &text,
+                            None,
+                            if_state,
+                        );
                         if send_result.get("ok").and_then(Value::as_bool) == Some(true) {
                             notification_state = "delivered".to_owned();
                         } else {
@@ -3230,7 +3255,9 @@ impl PromptRegistry {
             released: false,
         };
         let mut trigger_task_id = Some(trigger.task_id.as_str());
-        loop {
+        // Bounded: past the cap the reservation is released as-is and any
+        // remaining `pending` rows fall to the periodic notification sweep.
+        for _ in 0..PARENT_NOTIFICATION_MAX_ROUNDS {
             self.notify_parent_round(
                 parent_target,
                 core_parent_terminal,
@@ -3329,8 +3356,16 @@ impl PromptRegistry {
                 task.updated_at_ms = now;
             }
             // All-or-nothing: a partially claimed batch would leave rows
-            // `in_flight` that this round never sends.
+            // `in_flight` that this round never sends. The claims are
+            // registered first (both under `task_mutations`), so the stale
+            // pass can never observe an unregistered in-flight row of ours.
+            let claimed_ids = pending
+                .iter()
+                .map(|task| task.task_id.clone())
+                .collect::<Vec<_>>();
+            self.register_notification_claims(&claimed_ids);
             if self.save_tasks_atomic(&pending).is_err() {
+                self.release_notification_claims(&claimed_ids);
                 return;
             }
 
@@ -3490,12 +3525,46 @@ impl PromptRegistry {
             task.updated_at_ms = finished_at;
             owned.push(task);
         }
-        if let Err(error) = self.save_tasks_atomic(&owned) {
+        let write_back = self.save_tasks_atomic(&owned);
+        // Released even when the write failed: the rows then read as an
+        // unregistered `in_flight` claim, which the stale pass finalizes
+        // `uncertain` once the bound passes instead of waiting for a restart.
+        let claimed_ids = claimed
+            .iter()
+            .map(|task| task.task_id.clone())
+            .collect::<Vec<_>>();
+        self.release_notification_claims(&claimed_ids);
+        if let Err(error) = write_back {
             eprintln!(
                 "[herdr-mcp prompt] parent notification write-back ({state}) failed for {} task(s): {error}",
                 owned.len()
             );
         }
+    }
+
+    fn register_notification_claims(&self, task_ids: &[String]) {
+        if let Ok(mut claims) = self.inner.notification_claims.lock() {
+            let now = std::time::Instant::now();
+            for task_id in task_ids {
+                claims.insert(task_id.clone(), now);
+            }
+        }
+    }
+
+    fn release_notification_claims(&self, task_ids: &[String]) {
+        if let Ok(mut claims) = self.inner.notification_claims.lock() {
+            for task_id in task_ids {
+                claims.remove(task_id);
+            }
+        }
+    }
+
+    fn notification_claimed_at(&self, task_id: &str) -> Option<std::time::Instant> {
+        self.inner
+            .notification_claims
+            .lock()
+            .ok()
+            .and_then(|claims| claims.get(task_id).copied())
     }
 
     /// Persist several task rows in one SQLite transaction: every row lands or
@@ -4292,15 +4361,30 @@ impl PromptRegistry {
 /// finalized `uncertain` by the Core sweeper instead of waiting for a restart.
 const PARENT_NOTIFICATION_IN_FLIGHT_STALE_MS: u64 = 120_000;
 
+/// Rounds one `maybe_notify_parent` call may run for a parent (the first plus
+/// rescans requested by concurrent notifiers) before leaving the rest to the
+/// periodic notification sweep.
+const PARENT_NOTIFICATION_MAX_ROUNDS: usize = 3;
+
 /// Why an `in_flight` parent notification can no longer be finalized by its
-/// sender: claimed by a prior process, or stuck past the in-process bound.
+/// sender. A claim this process still holds (`claimed_here`) is judged only by
+/// monotonic age; any other row is stale when a prior process claimed it, or
+/// when its wall-clock claim is older than the bound (a lost write-back, or a
+/// claim by another process sharing the store).
 fn stale_in_flight_reason(
     task: &PromptTaskRecord,
     process_started_at_ms: u64,
     now: u64,
+    claimed_here: Option<std::time::Instant>,
 ) -> Option<&'static str> {
     if task.notification_state != "in_flight" {
         return None;
+    }
+    let bound = Duration::from_millis(PARENT_NOTIFICATION_IN_FLIGHT_STALE_MS);
+    if let Some(claimed_here) = claimed_here {
+        return (claimed_here.elapsed() >= bound).then_some(
+            "parent notification send exceeded its in-process bound; delivery outcome unknown",
+        );
     }
     let claimed_at = task.notification_at_ms.unwrap_or(0);
     if process_started_at_ms != 0 && claimed_at < process_started_at_ms {
@@ -13544,6 +13628,7 @@ mod tests {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
                 parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -14251,6 +14336,7 @@ mod tests {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
                 parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -15995,6 +16081,7 @@ mod tests {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
                 parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -16171,6 +16258,7 @@ mod tests {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
                 parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -17209,6 +17297,7 @@ mod tests {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
                 parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -17404,6 +17493,7 @@ mod tests {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
                 parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -18586,6 +18676,7 @@ mod tests {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
                 parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -22368,6 +22459,7 @@ exit 2
                 client: Some(HerdrClient::new(&socket)),
                 task_mutations: Mutex::new(()),
                 parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -22437,6 +22529,7 @@ exit 2
                 client: Some(HerdrClient::new(&socket)),
                 task_mutations: Mutex::new(()),
                 parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -22492,6 +22585,7 @@ exit 2
                 client: Some(HerdrClient::new(&socket)),
                 task_mutations: Mutex::new(()),
                 parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -22667,6 +22761,16 @@ exit 2
             .unwrap()
             .unwrap();
         assert_eq!(claimed.notification_state, "in_flight");
+        // The stale in-flight pass must leave a claim this process still holds alone.
+        registry.reconcile_stale_in_flight_notifications();
+        assert_eq!(
+            registry
+                .load_task("dispatch:prompt:core-notify-gated")
+                .unwrap()
+                .unwrap()
+                .notification_state,
+            "in_flight"
+        );
         let ack = registry.task_ack("dispatch:prompt:core-notify-gated");
         assert_eq!(ack["ok"], true, "{ack}");
 
@@ -22698,6 +22802,7 @@ exit 2
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
                 parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -22816,6 +22921,154 @@ exit 2
     }
 
     #[test]
+    fn stale_in_flight_reason_spares_claims_this_process_still_holds() {
+        let mut task = excerpt_test_task("dispatch:prompt:stale-reason");
+        task.notification_state = "in_flight".to_owned();
+        task.notification_at_ms = Some(1);
+        let started_at = 1_000;
+        let now = 10_000_000;
+        // Held here: only monotonic age counts, so an old/foreign clock stamp is ignored.
+        assert_eq!(
+            stale_in_flight_reason(&task, started_at, now, Some(std::time::Instant::now())),
+            None
+        );
+        // Not held: a pre-start stamp is a restart leftover.
+        assert!(
+            stale_in_flight_reason(&task, started_at, now, None)
+                .is_some_and(|reason| reason.contains("process restarted"))
+        );
+        // Not held, claimed after start but past the bound: lost write-back.
+        task.notification_at_ms = Some(started_at + 1);
+        assert!(
+            stale_in_flight_reason(&task, started_at, now, None)
+                .is_some_and(|reason| reason.contains("without a write-back"))
+        );
+        task.notification_at_ms = Some(now - 1);
+        assert_eq!(stale_in_flight_reason(&task, started_at, now, None), None);
+        task.notification_state = "pending".to_owned();
+        assert_eq!(stale_in_flight_reason(&task, started_at, now, None), None);
+    }
+
+    /// user parent is told once it frees up | Given a TUI parent that was busy
+    /// when its child finished | When the parent turns idle and no new event
+    /// cursor ever arrives | Then the periodic sweep delivers the pending
+    /// notification exactly once and later sweeps send nothing more.
+    #[test]
+    fn periodic_sweep_delivers_tui_parent_notification_once_parent_turns_idle() {
+        let socket = temp_socket();
+        let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let registry = PromptRegistry {
+            inner: Arc::new(PromptRegistryInner {
+                task_mutations: Mutex::new(()),
+                parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
+                task_activity_index: Mutex::new(None),
+                task_activity_writes: AtomicU64::new(0),
+                role_dispatches: Mutex::new(()),
+                spawn_resumes: Mutex::new(HashSet::new()),
+                spawn_early_exit_watch_disabled: AtomicBool::new(false),
+                core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
+                clock: None,
+                core_socket_override: Mutex::new(None),
+                handoff_injected_panes: Mutex::new(HashSet::new()),
+                store: Some(Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()))),
+                cache: None,
+                client: Some(HerdrClient::new(&socket)),
+            }),
+        };
+        let mut task = excerpt_test_task("dispatch:prompt:sweep-tui");
+        task.lifecycle = PromptTaskLifecycle::Completed;
+        task.terminal_status = Some("done".to_owned());
+        task.terminal_at_ms = Some(1);
+        task.parent_target = Some("w1:p0".to_owned());
+        task.notification_state = "pending".to_owned();
+        registry.save_task(&task, None).unwrap();
+
+        let parent_busy = Arc::new(AtomicBool::new(true));
+        let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let parent_busy = Arc::clone(&parent_busy);
+            let prompts = Arc::clone(&prompts);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => return,
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    let mut line = String::new();
+                    if BufReader::new(stream.try_clone().unwrap())
+                        .read_line(&mut line)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let response = match request["method"].as_str() {
+                        Some("agent.get") => {
+                            let status = if parent_busy.load(Ordering::SeqCst) {
+                                "working"
+                            } else {
+                                "idle"
+                            };
+                            json!({"id": request["id"], "result": {"agent": {
+                                "pane_id": "w1:p0", "agent_status": status, "state_change_seq": 9}}})
+                        }
+                        Some("agent.prompt") => {
+                            prompts
+                                .lock()
+                                .unwrap()
+                                .push(request["params"]["text"].as_str().unwrap_or("").to_owned());
+                            json!({"id": request["id"], "result": {"ok": true}})
+                        }
+                        _ => continue,
+                    };
+                    let _ = write_fake_reply(&mut stream, &response.to_string());
+                }
+            })
+        };
+
+        registry.sweep_core_tasks();
+        let held = registry
+            .load_task("dispatch:prompt:sweep-tui")
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.notification_state, "pending");
+        assert_eq!(
+            held.notification_attempts, 0,
+            "a busy parent is not an attempt"
+        );
+
+        parent_busy.store(false, Ordering::SeqCst);
+        registry.sweep_core_tasks();
+        registry.sweep_core_tasks();
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+
+        let prompts = prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(prompts[0].contains("dispatch:prompt:sweep-tui"));
+        let delivered = registry
+            .load_task("dispatch:prompt:sweep-tui")
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivered.notification_state, "delivered");
+        assert_eq!(delivered.notification_attempts, 1);
+    }
+
+    #[test]
     fn slow_parent_prompt_neither_blocks_nor_overwrites_concurrent_ack() {
         let socket = temp_socket();
         let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
@@ -22826,6 +23079,7 @@ exit 2
         let registry_inner = PromptRegistryInner {
             task_mutations: Mutex::new(()),
             parent_notifications: Mutex::new(HashMap::new()),
+            notification_claims: Mutex::new(HashMap::new()),
             task_activity_index: Mutex::new(None),
             task_activity_writes: AtomicU64::new(0),
             role_dispatches: Mutex::new(()),
@@ -22968,6 +23222,7 @@ exit 2
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
                 parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -23099,6 +23354,7 @@ exit 2
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
                 parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
