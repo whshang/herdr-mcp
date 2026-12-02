@@ -113,15 +113,6 @@ fn result_spawn_resource_marks(result: &Value) -> bool {
             == Some(true)
 }
 
-/// True when a `not_delivered`-shaped result already created external spawn
-/// resources (pane/worktree/agent) that outlive the ledger key. A resumable
-/// checkpoint is excluded on purpose: releasing the key is what lets the
-/// same-key retry resume the persisted spawn through the prompt registry.
-pub(crate) fn result_created_spawn_resources(result: &Value) -> bool {
-    result.get("resumable").and_then(Value::as_bool) != Some(true)
-        && result_spawn_resource_marks(result)
-}
-
 /// Map an execution result to a ledger state.
 ///
 /// - `ok:true` -> `applied`.
@@ -165,12 +156,7 @@ pub fn classify_result_state(result: &Value) -> RequestLedgerState {
         // too, so `request.status` retains the stranded worktree/pane (with
         // its reclaim instructions) instead of reporting a miss while the
         // inner prompt ledger alone remembers the key.
-        Some("not_delivered") => {
-            if result_created_spawn_resources(result) {
-                return RequestLedgerState::Unknown;
-            }
-            return RequestLedgerState::NotDelivered;
-        }
+        Some("not_delivered") => return RequestLedgerState::NotDelivered,
         Some("delivery_unknown") | Some("unknown") => return RequestLedgerState::Unknown,
         _ => {}
     }
