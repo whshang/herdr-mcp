@@ -772,7 +772,7 @@ fn cancel_ack_to_value(message: &CancelAckMessage) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::relay::validation::validate_relay_message;
+    use crate::validation::validate_relay_message;
     use serde_json::json;
 
     fn n(value: u64) -> Number {
@@ -1039,7 +1039,7 @@ mod tests {
     #[test]
     fn shared_typescript_rust_protocol_fixture_matches_constants_and_shapes() {
         let fixture: Value = serde_json::from_str(include_str!(
-            "../../../../tests/fixtures/relay-protocol-shared.json"
+            "../../../tests/fixtures/relay-protocol-shared.json"
         ))
         .expect("shared relay protocol fixture");
 

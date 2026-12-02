@@ -74,7 +74,7 @@ mod progressive_skills;
 mod projects;
 mod prompt;
 mod qualification;
-mod relay;
+use herdr_relay as relay;
 mod release_trust;
 mod request_ledger;
 mod residue;

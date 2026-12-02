@@ -21,13 +21,11 @@
 //! This is a PURE protocol/validation/contract/error foundation. It deliberately
 //! owns no WebSocket client, daemon, launchd, keychain, runtime generation
 //! manager, updater, native-host, extension, or Edge Worker code, and performs no
-//! production mutation. It is compiled into the `herdr-mcp` binary crate, which
-//! does not yet consume these APIs, so the whole module is marked
-//! `#[allow(dead_code)]` at the crate level (not per-item) to keep `-D warnings`
-//! clean while the transport integration lands in a later batch. Tests still run
-//! and verify every public surface.
-
-#![allow(dead_code)] // staged: no binary caller yet; exercised by unit tests
+//! production mutation. It lives in its own workspace crate, `herdr-relay`, so
+//! the wire foundation can be built and tested without the `herdr-mcp` binary
+//! crate; `herdr-mcp` links it as the `relay` module. No crate-level lint
+//! suppression is needed: the public surface is consumed across the crate
+//! boundary and every module is exercised by unit tests.
 
 pub mod canonical_json;
 pub mod contract;

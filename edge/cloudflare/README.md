@@ -104,12 +104,12 @@ edge/cloudflare/
 All wire envelopes, encode/decode, protocol-version checks and internal↔wire mapping
 live in **`src/relay-adapter.ts`** (canonical type/validation port in
 `src/canonical-imports.ts`). The Rust runtime owns the workstation implementation
-in `crates/herdr-mcp/src/relay/**` and `crates/herdr-mcp/src/link/**`; this isolated
+in `crates/herdr-relay/src/**` and `crates/herdr-mcp/src/link/**`; this isolated
 Worker build keeps a wire-identical TypeScript port. The two sides agree on the
 envelopes and versions in `relay-adapter.ts`, the single edge reconciliation point.
 
 The wire is **canonical Relay Protocol v1** (mirrors
-`crates/herdr-mcp/src/relay/protocol.rs`):
+`crates/herdr-relay/src/protocol.rs`):
 - `protocol_version` is the **number `1`** on every frame.
 - Kinds: `hello`, `hello_ack`, `heartbeat`, `status`, `tool_request`, `tool_result`,
   `tool_error`, `cancel`, `cancel_ack`.
@@ -243,7 +243,7 @@ disappear. The harness is reusable for other grant-routed methods through
   is removed.
 - **No second relay implementation.** Protocol ownership remains canonical and the
   Edge adapter must stay wire-compatible with
-  `crates/herdr-mcp/src/relay/**`.
+  `crates/herdr-relay/src/**`.
 - **Runtime A/B does not launch arbitrary candidate processes.** Candidate process
   creation remains a deployment/upgrade step; the Rust Link owns validation,
   activation, drain and rollback. See [`../../docs/i18n/en/runtime-self-upgrade.md`](../../docs/i18n/en/runtime-self-upgrade.md).
