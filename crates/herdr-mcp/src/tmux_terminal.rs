@@ -4,20 +4,33 @@
 //! - Only user-registered local tmux endpoints from `config.json` (`terminals.tmux`) are accessed.
 //!   Unregistered sockets are never enumerated, and request parameters may never supply a raw
 //!   socket path, executable path, command template, or environment override.
-//! - Every tmux CLI invocation is read-only (`display-message`, `list-panes`, `capture-pane`),
-//!   passes `-N -S <socket>` so an absent socket never auto-starts a tmux server, uses fixed
-//!   `\x1f`-delimited `-F` formats with strict parsing, and runs within both a per-command
-//!   timeout (`TMUX_CLI_TIMEOUT`) and an overall request deadline (`TMUX_OVERALL_DEADLINE`).
+//! - This slice never *mutates* through the tmux CLI: it only uses `display-message`, `list-panes`,
+//!   `list-sessions`, `list-windows`, `show-hooks`, and `capture-pane`, and never attaches, resizes,
+//!   switches screens, scrolls, installs hooks, or writes options. Every call passes
+//!   `-N -S <socket>` so an absent socket never auto-starts a server, every format is fixed and
+//!   `\x1f`-delimited and parsed strictly, and every run is bounded by both a per-command timeout
+//!   (`TMUX_CLI_TIMEOUT`) and an overall request deadline (`TMUX_OVERALL_DEADLINE`).
+//! - **The read commands are not side-effect-free on the server side.** tmux runs the matching
+//!   `after-*` hook for each command it queues (`cmd-queue.c`, `CMD_AFTERHOOK`), so
+//!   `list-panes`/`display-message`/`capture-pane`/`list-sessions` can execute user-configured
+//!   hooks inside the same server. Explicit endpoint registration is the trust boundary: an
+//!   endpoint the user registers is treated as a server whose hook configuration the user
+//!   accepts. On top of that, pre-probe hook verification inspects global, session, and window
+//!   `show-hooks` scopes and refuses an endpoint with a configured `after-*` hook for these
+//!   commands (`tmux_hooks_present`), and fails closed when hook state is unreadable or
+//!   unparseable (`tmux_hook_check_failed`). This check cannot be complete: probing global hooks
+//!   is itself a queued command, and a session-level `after-list-sessions` or
+//!   `after-display-message` hook can only be observed after the session enumeration that
+//!   triggers it, so on an untrusted server such hooks may already have run once before the
+//!   endpoint is refused. Slice 1 therefore makes no "no side effects" claim.
 //! - Generation continuity is verified across `list-panes` and atomically inside `capture-pane`
 //!   via `PRE ; capture-pane ; POST` in a single tmux client invocation plus OS socket `(dev, ino)`
 //!   checks; capture completeness is derived strictly from that capture invocation's own live
-//!   markers, never from an earlier `list-panes` snapshot.
-//! - Never attaches, resizes, switches screens, scrolls, installs hooks, or modifies any pane
-//!   or tmux option. Before reading, endpoint probing inspects global, session, and window hooks
-//!   via `show-hooks` and rejects any endpoint with configured `after-*` hooks for slice-1
-//!   commands (`tmux_hooks_present`); unreadable hook state fails closed.
+//!   markers, never from an earlier `list-panes` snapshot. Marker lines are decoded as strict
+//!   UTF-8 (invalid bytes are a `parse_error`); only the pane body between them is decoded
+//!   lossily, because terminal output is arbitrary bytes.
 //! - Access is restricted to local loopback callers; remote and Edge/relay callers are refused
-//!   fail-closed (`local_loopback_required`).
+//!   fail-closed (`local_loopback_required`) before any client-request ledger replay.
 //! - Every response (success or error) carries `"runtime": "tmux"` and `"fallback_allowed": false`.
 
 use crate::child_process;
@@ -72,7 +85,6 @@ const FORBIDDEN_AFTER_HOOKS: &[&str] = &[
     "after-capture-pane",
     "after-list-sessions",
     "after-list-windows",
-    "after-show-hooks",
     "after-show-options",
 ];
 
@@ -141,7 +153,6 @@ impl TmuxError {
     }
 
     fn into_json(self, method: &str) -> Value {
-        let is_timeout = matches!(self.code, "deadline_exceeded" | "tmux_timeout");
         let mut obj = json!({
             "ok": false,
             "code": self.code,
@@ -152,11 +163,35 @@ impl TmuxError {
             "retryable": self.retryable,
             "message": self.message,
         });
-        if is_timeout && let Some(map) = obj.as_object_mut() {
-            map.insert("incomplete".to_owned(), json!(true));
-            map.insert("deadline_exceeded".to_owned(), json!(true));
-        }
+        apply_timeout_flags(&mut obj, self.code, false);
         obj
+    }
+}
+
+/// Timeout honesty for one result: a per-command `tmux_timeout` and the overall
+/// `deadline_exceeded` both leave a read incomplete, but only the latter means
+/// the request budget is spent. Returns `(incomplete, deadline_exceeded)`.
+fn timeout_flags(code: &str) -> (bool, bool) {
+    match code {
+        "deadline_exceeded" => (true, true),
+        "tmux_timeout" => (true, false),
+        _ => (false, false),
+    }
+}
+
+/// Aggregate (`list`/`search`) and single-target responses report the same
+/// `incomplete`/`deadline_exceeded` pair for the same cause. `deadline_exceeded`
+/// passed in is the aggregate's own overall-budget flag, which can be set by an
+/// earlier endpoint even when the reported `code` is something else.
+fn apply_timeout_flags(response: &mut Value, code: &str, deadline_exceeded: bool) {
+    let (incomplete, deadline_from_code) = timeout_flags(code);
+    let incomplete = incomplete || deadline_exceeded;
+    let deadline = deadline_from_code || deadline_exceeded;
+    if let Some(map) = response.as_object_mut()
+        && incomplete
+    {
+        map.insert("incomplete".to_owned(), json!(true));
+        map.insert("deadline_exceeded".to_owned(), json!(deadline));
     }
 }
 
@@ -526,8 +561,8 @@ fn handle_list(terminals: &TerminalsConfig, params: &Value, deadline: Instant) -
                 }
             }
             Err(err) => {
-                if err.code == "tmux_timeout" || err.code == "deadline_exceeded" {
-                    deadline_exceeded = Instant::now() >= deadline;
+                if err.code == "deadline_exceeded" {
+                    deadline_exceeded = true;
                 }
                 partial_failures += 1;
                 endpoint_summaries.push(json!({
@@ -545,10 +580,6 @@ fn handle_list(terminals: &TerminalsConfig, params: &Value, deadline: Instant) -
     // If a single explicit endpoint was requested and failed, fail closed at the top level.
     if backend_instance.is_some() && partial_failures == endpoint_summaries.len() {
         let first = &endpoint_summaries[0];
-        let is_timeout = matches!(
-            first["code"].as_str(),
-            Some("deadline_exceeded" | "tmux_timeout")
-        );
         let mut response = json!({
             "ok": false,
             "code": first["code"],
@@ -560,12 +591,11 @@ fn handle_list(terminals: &TerminalsConfig, params: &Value, deadline: Instant) -
             "message": first["message"],
             "endpoints": endpoint_summaries,
         });
-        if (is_timeout || deadline_exceeded)
-            && let Some(map) = response.as_object_mut()
-        {
-            map.insert("incomplete".to_owned(), json!(true));
-            map.insert("deadline_exceeded".to_owned(), json!(true));
-        }
+        apply_timeout_flags(
+            &mut response,
+            first["code"].as_str().unwrap_or_default(),
+            deadline_exceeded,
+        );
         return response;
     }
 
@@ -821,13 +851,14 @@ fn handle_search(terminals: &TerminalsConfig, params: &Value, deadline: Instant)
                     }
                 }
                 Err(err) => {
-                    if err.code == "tmux_timeout" || err.code == "deadline_exceeded" {
-                        deadline_exceeded = Instant::now() >= deadline;
+                    if err.code == "deadline_exceeded" {
+                        deadline_exceeded = true;
                     }
                     errors.push(json!({
                         "backend_instance": alias,
                         "endpoint_identity": endpoint_identity_for_socket(socket_path),
                         "code": err.code,
+                        "retryable": err.retryable,
                         "message": err.message,
                     }));
                 }
@@ -838,10 +869,7 @@ fn handle_search(terminals: &TerminalsConfig, params: &Value, deadline: Instant)
         }
         if backend_instance.is_some() && targets.is_empty() && !errors.is_empty() {
             let first = &errors[0];
-            let is_timeout = matches!(
-                first["code"].as_str(),
-                Some("deadline_exceeded" | "tmux_timeout")
-            );
+            let first_code = first["code"].as_str().unwrap_or_default();
             let mut response = json!({
                 "ok": false,
                 "code": first["code"],
@@ -849,16 +877,11 @@ fn handle_search(terminals: &TerminalsConfig, params: &Value, deadline: Instant)
                 "runtime": "tmux",
                 "fallback_allowed": false,
                 "delivery_state": "not_delivered",
-                "retryable": is_timeout,
+                "retryable": first["retryable"],
                 "message": first["message"],
                 "errors": errors,
             });
-            if (is_timeout || deadline_exceeded)
-                && let Some(map) = response.as_object_mut()
-            {
-                map.insert("incomplete".to_owned(), json!(true));
-                map.insert("deadline_exceeded".to_owned(), json!(true));
-            }
+            apply_timeout_flags(&mut response, first_code, deadline_exceeded);
             return response;
         }
     }
@@ -918,14 +941,15 @@ fn handle_search(terminals: &TerminalsConfig, params: &Value, deadline: Instant)
                 }
             }
             Err(err) => {
-                if err.code == "tmux_timeout" || err.code == "deadline_exceeded" {
-                    deadline_exceeded = Instant::now() >= deadline;
+                if err.code == "deadline_exceeded" {
+                    deadline_exceeded = true;
                 }
                 errors.push(json!({
                     "backend_instance": probe.alias,
                     "endpoint_identity": probe.endpoint_identity,
                     "pane_id": pane.pane_id,
                     "code": err.code,
+                    "retryable": err.retryable,
                     "message": err.message,
                 }));
             }
@@ -1474,15 +1498,21 @@ fn verify_scope_hooks_clean(
             format!("tmux endpoint '{alias}' show-hooks ({scope}) returned non-UTF-8 output"),
         )
     })?;
-    if let Some(hook_name) = find_forbidden_configured_hook(&text) {
-        return Err(TmuxError::new(
+    match scan_configured_hooks(&text) {
+        HookScan::Clean => Ok(()),
+        HookScan::Forbidden(hook_name) => Err(TmuxError::new(
             "tmux_hooks_present",
             format!(
                 "tmux endpoint '{alias}' has configured '{hook_name}' hook at {scope} scope; read-only slice 1 refuses endpoints with after-* hooks on read/probe commands"
             ),
-        ));
+        )),
+        HookScan::Unrecognized => Err(TmuxError::new(
+            "tmux_hook_check_failed",
+            format!(
+                "tmux endpoint '{alias}' show-hooks ({scope}) returned a line this slice cannot interpret; refusing the endpoint fail-closed rather than assuming no hook is configured"
+            ),
+        )),
     }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -1502,34 +1532,78 @@ fn classify_hook_probe_error(err: TmuxError, alias: &str, step: &str) -> TmuxErr
     )
 }
 
-/// Extract the base hook name from a `tmux show-hooks` line if and only if that
-/// line represents a configured hook entry (e.g. `after-list-panes[0] cmd` or
-/// `after-list-panes cmd`), ignoring bare unconfigured hook names in `show-hooks -g`.
-fn parse_configured_hook_name(line: &str) -> Option<&str> {
-    let trimmed = line.trim_end_matches('\r').trim_start();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some((name, _rest)) = trimmed.split_once('[') {
-        let base = name.trim();
-        return (!base.is_empty()).then_some(base);
-    }
-    let (name, rest) = trimmed.split_once(char::is_whitespace)?;
-    if rest.trim().is_empty() {
-        return None;
-    }
-    (!name.is_empty()).then_some(name)
+/// One `tmux show-hooks` line, classified without ever silently skipping it.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum HookLine<'a> {
+    /// Blank/whitespace-only line.
+    Blank,
+    /// A hook name with no command: printed by `show-hooks` for unconfigured hooks.
+    Unconfigured(&'a str),
+    /// A hook name plus a non-empty command (optionally `name[index]`).
+    Configured(&'a str),
+    /// A non-empty line this slice cannot interpret.
+    Unrecognized,
 }
 
-fn find_forbidden_configured_hook(show_hooks_output: &str) -> Option<&'static str> {
+/// Extract the base hook name from a `tmux show-hooks` line when that line
+/// represents a configured hook entry (e.g. `after-list-panes[0] cmd` or
+/// `after-list-panes cmd`), a bare unconfigured hook name, or an empty line.
+/// Anything else is `Unrecognized` so the caller can fail closed: a hook state
+/// the parser does not understand must never be read as "no hook configured".
+fn classify_hook_line(line: &str) -> HookLine<'_> {
+    let trimmed = line.trim_end_matches('\r').trim_start();
+    if trimmed.is_empty() {
+        return HookLine::Blank;
+    }
+    let (name_field, command) = match trimmed.split_once(char::is_whitespace) {
+        Some((name, rest)) => (name, Some(rest)),
+        None => (trimmed, None),
+    };
+    let (base, index_ok) = match name_field.split_once('[') {
+        Some((base, index)) => match index.strip_suffix(']') {
+            Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+                (base, true)
+            }
+            _ => (base, false),
+        },
+        None => (name_field, true),
+    };
+    let base = base.trim();
+    if !index_ok
+        || base.is_empty()
+        || !base
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return HookLine::Unrecognized;
+    }
+    match command {
+        Some(rest) if !rest.trim().is_empty() => HookLine::Configured(base),
+        _ => HookLine::Unconfigured(base),
+    }
+}
+
+/// Result of scanning one `show-hooks` scope.
+enum HookScan {
+    Clean,
+    Forbidden(&'static str),
+    /// A line the parser cannot interpret: the scope is unknown, so refuse it.
+    Unrecognized,
+}
+
+fn scan_configured_hooks(show_hooks_output: &str) -> HookScan {
     for line in show_hooks_output.split('\n') {
-        if let Some(name) = parse_configured_hook_name(line)
-            && let Some(&matched) = FORBIDDEN_AFTER_HOOKS.iter().find(|&&h| h == name)
-        {
-            return Some(matched);
+        match classify_hook_line(line) {
+            HookLine::Blank | HookLine::Unconfigured(_) => {}
+            HookLine::Configured(names) => {
+                if let Some(&matched) = FORBIDDEN_AFTER_HOOKS.iter().find(|&&h| h == names) {
+                    return HookScan::Forbidden(matched);
+                }
+            }
+            HookLine::Unrecognized => return HookScan::Unrecognized,
         }
     }
-    None
+    HookScan::Clean
 }
 
 fn capture_pane_snapshot(
@@ -1612,10 +1686,15 @@ fn capture_pane_snapshot(
         ));
     }
 
-    let raw = String::from_utf8_lossy(&output.stdout);
+    let raw = &output.stdout;
+    // `BoundedOutput::truncated` covers stdout OR stderr. Only a stdout cap can
+    // have cut the POST marker, so the capture classification uses the stdout
+    // boundary explicitly: a stderr-only truncation is not a truncated capture
+    // and must not silently downgrade a complete read.
+    let stdout_truncated = stdout_capture_truncated(output.truncated, output.stdout.len());
     parse_atomic_capture_output(
-        &raw,
-        output.truncated,
+        raw,
+        stdout_truncated,
         &pre_tag,
         &post_tag,
         probe,
@@ -1628,7 +1707,7 @@ fn capture_pane_snapshot(
 
 #[allow(clippy::too_many_arguments)]
 fn parse_atomic_capture_output(
-    raw: &str,
+    raw: &[u8],
     stdout_truncated: bool,
     pre_tag: &str,
     post_tag: &str,
@@ -1638,30 +1717,40 @@ fn parse_atomic_capture_output(
     lines: usize,
     max_bytes: usize,
 ) -> Result<CaptureSnapshot, TmuxError> {
-    let trimmed = raw.strip_suffix('\n').unwrap_or(raw);
-    let (pre_line, rest) = trimmed.split_once('\n').ok_or_else(|| {
-        TmuxError::new(
-            "parse_error",
-            "tmux atomic capture output missing pre-capture marker",
-        )
-    })?;
+    // The fixed `\x1f` marker format is our own output, so marker lines are
+    // decoded as strict UTF-8: invalid bytes there are a parse error instead of
+    // a silent replacement-character pass-through. Only the pane body between
+    // the markers is decoded lossily, because terminal output is arbitrary
+    // bytes and a read must not be misreported as a format violation.
+    let trimmed = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let pre_end = trimmed
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .ok_or_else(|| {
+            TmuxError::new(
+                "parse_error",
+                "tmux atomic capture output missing pre-capture marker",
+            )
+        })?;
+    let pre_line = marker_line_text(&trimmed[..pre_end], "pre-capture")?;
     let pre = parse_capture_marker(pre_line, pre_tag)?;
     verify_capture_marker_identity(&pre, probe, pane)?;
+    let rest = &trimmed[pre_end + 1..];
 
     let (payload_raw, post_opt) = if stdout_truncated {
         // When stdout hit the hard cap, the trailing POST marker may have been cut off.
         (rest, None)
     } else {
-        let (body, post_line) = match rest.rsplit_once('\n') {
-            Some((body, last)) => (body, last),
-            None => ("", rest),
+        let (body, post_line) = match rest.iter().rposition(|&byte| byte == b'\n') {
+            Some(index) => (&rest[..index], &rest[index + 1..]),
+            None => (&rest[..0], rest),
         };
-        let post = parse_capture_marker(post_line, post_tag)?;
+        let post = parse_capture_marker(marker_line_text(post_line, "post-capture")?, post_tag)?;
         verify_capture_marker_identity(&post, probe, pane)?;
         (body, Some(post))
     };
 
-    let plain = sanitize_terminal_plain_text(payload_raw);
+    let plain = sanitize_terminal_plain_text(&String::from_utf8_lossy(payload_raw));
     let (bounded, line_truncated, byte_truncated) =
         apply_line_and_byte_bounds(&plain, lines, max_bytes);
     let lines_returned = count_lines(&bounded);
@@ -1763,6 +1852,27 @@ fn parse_atomic_capture_output(
         bytes_returned,
         omitted_history_lines,
         snapshot_id,
+    })
+}
+
+/// Only a stdout cap can have cut the POST marker, but
+/// `BoundedOutput::truncated` flags stdout OR stderr. Classify the capture from
+/// the stdout boundary explicitly so a stderr-only overflow never downgrades a
+/// complete read to `truncated`.
+fn stdout_capture_truncated(bounded_output_truncated: bool, stdout_len: usize) -> bool {
+    bounded_output_truncated && stdout_len >= CAPTURE_STDOUT_HARD_CAP_BYTES
+}
+
+/// Decode one marker line strictly. Non-UTF-8 bytes here mean the fixed
+/// `\x1f` marker format is not what this slice produced, so the line fails
+/// closed as a parse error instead of being substituted through
+/// `from_utf8_lossy`.
+fn marker_line_text<'a>(line: &'a [u8], which: &str) -> Result<&'a str, TmuxError> {
+    std::str::from_utf8(line).map_err(|_| {
+        TmuxError::new(
+            "parse_error",
+            format!("tmux atomic capture {which} marker is not valid UTF-8"),
+        )
     })
 }
 
@@ -2756,7 +2866,7 @@ mod tests {
             "{pre_tag}{s}100{s}1700000000{s}%0{s}200{s}0{s}5{s}2000{s}10\nhello\n{post_tag}{s}101{s}1700000001{s}%0{s}200{s}0{s}5{s}2000{s}10\n"
         );
         let err = parse_atomic_capture_output(
-            &drifted_server,
+            drifted_server.as_bytes(),
             false,
             pre_tag,
             post_tag,
@@ -2774,7 +2884,7 @@ mod tests {
             "{pre_tag}{s}100{s}1700000000{s}%0{s}200{s}0{s}5{s}2000{s}10\nhello\n{post_tag}{s}100{s}1700000000{s}%0{s}200{s}0{s}8{s}2000{s}10\n"
         );
         let snap = parse_atomic_capture_output(
-            &mid_change,
+            mid_change.as_bytes(),
             false,
             pre_tag,
             post_tag,
@@ -2793,7 +2903,7 @@ mod tests {
             "{pre_tag}{s}100{s}1700000000{s}%0{s}200{s}0{s}50{s}50{s}10\nhello\n{post_tag}{s}100{s}1700000000{s}%0{s}200{s}0{s}50{s}50{s}10\n"
         );
         let snap = parse_atomic_capture_output(
-            &full_ring,
+            full_ring.as_bytes(),
             false,
             pre_tag,
             post_tag,
@@ -2813,7 +2923,7 @@ mod tests {
             "{pre_tag}{s}100{s}1700000000{s}%0{s}200{s}0{s}5{s}2000{s}10\nhello\n{post_tag}{s}100{s}1700000000{s}%0{s}200{s}0{s}5{s}4000{s}10\n"
         );
         let snap = parse_atomic_capture_output(
-            &limit_drift,
+            limit_drift.as_bytes(),
             false,
             pre_tag,
             post_tag,
@@ -2833,7 +2943,7 @@ mod tests {
             "{pre_tag}{s}100{s}1700000000{s}%0{s}200{s}0{s}5{s}2000{s}10\nhello\n{post_tag}{s}100{s}1700000000{s}%0{s}200{s}1{s}5{s}2000{s}10\n"
         );
         let snap = parse_atomic_capture_output(
-            &alt_flip,
+            alt_flip.as_bytes(),
             false,
             pre_tag,
             post_tag,
@@ -2848,10 +2958,58 @@ mod tests {
         assert!(!snap.complete);
         assert!(snap.metadata_drifted);
         assert!(snap.degraded);
+
+        // 6. Non-UTF-8 bytes in a marker line fail closed as a parse error; the
+        //    same bytes inside the pane body are only decoded lossily.
+        let mut bad_marker: Vec<u8> = format!("{pre_tag}{s}100{s}").into_bytes();
+        bad_marker.extend_from_slice(&[0xff, 0xfe]);
+        bad_marker.extend_from_slice(
+            format!("{s}%0{s}200{s}0{s}5{s}2000{s}10\nhello\n{post_tag}{s}100{s}1700000000{s}%0{s}200{s}0{s}5{s}2000{s}10\n")
+                .as_bytes(),
+        );
+        let err = parse_atomic_capture_output(
+            &bad_marker,
+            false,
+            pre_tag,
+            post_tag,
+            &probe,
+            &pane,
+            ReadSource::Visible,
+            120,
+            32768,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "parse_error");
+        assert!(
+            err.message.contains("not valid UTF-8"),
+            "marker UTF-8 gate must fire before field parsing: {}",
+            err.message
+        );
+
+        let mut binary_body: Vec<u8> =
+            format!("{pre_tag}{s}100{s}1700000000{s}%0{s}200{s}0{s}0{s}2000{s}10\n").into_bytes();
+        binary_body.extend_from_slice(&[b'o', b'k', 0xff, b'\n']);
+        binary_body.extend_from_slice(
+            format!("{post_tag}{s}100{s}1700000000{s}%0{s}200{s}0{s}0{s}2000{s}10\n").as_bytes(),
+        );
+        let snap = parse_atomic_capture_output(
+            &binary_body,
+            false,
+            pre_tag,
+            post_tag,
+            &probe,
+            &pane,
+            ReadSource::Visible,
+            120,
+            32768,
+        )
+        .unwrap();
+        assert_eq!(snap.status, "complete");
+        assert!(snap.text.starts_with("ok"));
     }
 
     #[test]
-    fn hook_parser_detects_forbidden_after_hooks_and_ignores_bare_or_unrelated_entries() {
+    fn hook_parser_detects_forbidden_after_hooks_and_fails_closed_on_unrecognized_lines() {
         let clean_global = "\
 after-bind-key
 after-capture-pane
@@ -2862,22 +3020,95 @@ after-list-windows
 after-show-options
 pane-focus-in[0] display-message ok
 ";
-        assert_eq!(find_forbidden_configured_hook(clean_global), None);
+        assert!(matches!(
+            scan_configured_hooks(clean_global),
+            HookScan::Clean
+        ));
 
         for forbidden in FORBIDDEN_AFTER_HOOKS {
             let indexed = format!("{forbidden}[0] run-shell 'echo hi'\n");
-            assert_eq!(
-                find_forbidden_configured_hook(&indexed),
-                Some(*forbidden),
+            assert!(
+                matches!(
+                    scan_configured_hooks(&indexed),
+                    HookScan::Forbidden(hook) if hook == *forbidden
+                ),
                 "indexed hook must be detected: {forbidden}"
             );
             let legacy = format!("{forbidden} \"display-message hi\"\n");
-            assert_eq!(
-                find_forbidden_configured_hook(&legacy),
-                Some(*forbidden),
+            assert!(
+                matches!(
+                    scan_configured_hooks(&legacy),
+                    HookScan::Forbidden(hook) if hook == *forbidden
+                ),
                 "unindexed hook must be detected: {forbidden}"
             );
         }
+
+        // A line the parser cannot interpret is never read as "no hook".
+        for unrecognized in [
+            "after-list-panes[abc] run-shell x\n",
+            "after-list-panes[0 run-shell x\n",
+            "after-list-panes\u{1f}run-shell x\n",
+            "after-list-panes[0]x run-shell x\n",
+        ] {
+            assert!(
+                matches!(scan_configured_hooks(unrecognized), HookScan::Unrecognized),
+                "expected fail-closed scan: {unrecognized:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_truncation_uses_the_stdout_boundary_not_a_stderr_overflow() {
+        // stdout reached the hard cap and something overflowed -> the POST marker
+        // may have been cut, so the capture is honestly truncated.
+        assert!(stdout_capture_truncated(
+            true,
+            CAPTURE_STDOUT_HARD_CAP_BYTES
+        ));
+        // Only stderr overflowed (stdout shorter than the cap) -> stdout was
+        // never cut, so the capture must not be downgraded.
+        assert!(!stdout_capture_truncated(
+            true,
+            CAPTURE_STDOUT_HARD_CAP_BYTES - 1
+        ));
+        // No overflow at all.
+        assert!(!stdout_capture_truncated(false, 0));
+    }
+
+    #[test]
+    fn timeout_flags_distinguish_per_command_timeout_from_overall_deadline() {
+        assert_eq!(timeout_flags("tmux_timeout"), (true, false));
+        assert_eq!(timeout_flags("deadline_exceeded"), (true, true));
+        assert_eq!(timeout_flags("parse_error"), (false, false));
+
+        // Per-command timeout: incomplete, but the overall budget is intact.
+        let per_command =
+            TmuxError::retryable("tmux_timeout", "cli timed out").into_json(TERMINAL_READ_METHOD);
+        assert_eq!(per_command["incomplete"], json!(true));
+        assert_eq!(per_command["deadline_exceeded"], json!(false));
+
+        // Overall deadline: both flags, same pair for single-target responses.
+        let overall = TmuxError::retryable("deadline_exceeded", "budget expired")
+            .into_json(TERMINAL_SEARCH_METHOD);
+        assert_eq!(overall["incomplete"], json!(true));
+        assert_eq!(overall["deadline_exceeded"], json!(true));
+
+        // Non-timeout failures carry neither flag.
+        let other = TmuxError::new("parse_error", "bad format").into_json(TERMINAL_LIST_METHOD);
+        assert!(other.get("incomplete").is_none(), "{other}");
+        assert!(other.get("deadline_exceeded").is_none(), "{other}");
+
+        // Aggregate single-endpoint failure uses the same classification as a
+        // single-target response: per-command timeout is not a spent deadline.
+        let mut aggregate = json!({"ok": false, "code": "tmux_timeout"});
+        apply_timeout_flags(&mut aggregate, "tmux_timeout", false);
+        assert_eq!(aggregate["incomplete"], json!(true));
+        assert_eq!(aggregate["deadline_exceeded"], json!(false));
+        let mut aggregate_deadline = json!({"ok": false, "code": "tmux_timeout"});
+        apply_timeout_flags(&mut aggregate_deadline, "tmux_timeout", true);
+        assert_eq!(aggregate_deadline["incomplete"], json!(true));
+        assert_eq!(aggregate_deadline["deadline_exceeded"], json!(true));
     }
 
     #[test]
@@ -2931,8 +3162,8 @@ pane-focus-in[0] display-message ok
         assert_eq!(expired_explicit_list["incomplete"], json!(true));
         assert_eq!(expired_explicit_list["deadline_exceeded"], json!(true));
 
-        // TmuxError::into_json for deadline_exceeded/tmux_timeout always carries both flags
-        // (covers single read and single-target search resolution failures).
+        // TmuxError::into_json carries both flags for the overall deadline and
+        // only `incomplete` for a per-command timeout.
         let read_timeout_json = TmuxError::retryable("deadline_exceeded", "budget expired")
             .into_json(TERMINAL_READ_METHOD);
         assert_eq!(read_timeout_json["incomplete"], json!(true));
@@ -2940,7 +3171,7 @@ pane-focus-in[0] display-message ok
         let search_timeout_json =
             TmuxError::retryable("tmux_timeout", "cli timed out").into_json(TERMINAL_SEARCH_METHOD);
         assert_eq!(search_timeout_json["incomplete"], json!(true));
-        assert_eq!(search_timeout_json["deadline_exceeded"], json!(true));
+        assert_eq!(search_timeout_json["deadline_exceeded"], json!(false));
 
         // Unregistered explicit endpoint fails closed.
         let unreg = terminal_readonly_call_with_config(

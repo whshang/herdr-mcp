@@ -280,6 +280,21 @@ fn terminal_caller_is_remote_or_relay(context: &RuntimeContext<'_>) -> bool {
         || context.caller_relayed_source_turn.is_some()
 }
 
+/// The single local-loopback admission rule for the slice-1 tmux read methods.
+///
+/// #1121 A1: it is applied twice on purpose — once in `tool_call` *before* any
+/// `client_request_id` ledger lookup, reservation, or replay, and once at the
+/// dispatch site. Without the early gate a relayed/Edge caller presenting a key
+/// that a local loopback read already settled would receive that read's
+/// recorded summary without ever passing backend admission.
+fn terminal_local_loopback_refusal(method: &str, context: &RuntimeContext<'_>) -> Option<Value> {
+    if !crate::progressive_skills::is_terminal_readonly_method(method) {
+        return None;
+    }
+    terminal_caller_is_remote_or_relay(context)
+        .then(|| crate::tmux_terminal::terminal_remote_caller_refusal(method))
+}
+
 /// The parent-session binding decision for one `agent.task.dispatch`.
 /// An explicit ref takes precedence over source-turn evidence.
 ///
@@ -1467,6 +1482,17 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
         Ok(route) => route,
         Err(rejection) => return Ok(tool_result(rejection, true)),
     };
+    // #1121 A1: the local-loopback admission for the tmux read methods runs
+    // BEFORE the `client_request_id` ledger below. A relayed/Edge caller
+    // replaying a key that a local loopback read already settled would
+    // otherwise receive that read's recorded summary (durable or in-memory
+    // ledger) without ever reaching backend admission.
+    if name == "herdr_call"
+        && let Some(method) = arguments.get("method").and_then(Value::as_str)
+        && let Some(refusal) = terminal_local_loopback_refusal(method, context)
+    {
+        return Ok(tool_result(refusal, true));
+    }
     // 1.2/S2: `client_request_id` dedupe wraps the whole admitted dispatch.
     // D-1: one call never holds both idempotency slots; two ledgers would
     // each reserve and one side could re-execute silently.
@@ -2248,20 +2274,14 @@ fn admitted_tool_output(
                     method,
                     &params,
                 )
-            } else if matches!(
-                method,
-                crate::progressive_skills::TERMINAL_LIST_METHOD
-                    | crate::progressive_skills::TERMINAL_READ_METHOD
-                    | crate::progressive_skills::TERMINAL_SEARCH_METHOD
-            ) {
-                if terminal_caller_is_remote_or_relay(context) {
-                    crate::tmux_terminal::terminal_remote_caller_refusal(method)
-                } else {
-                    crate::tmux_terminal::terminal_readonly_call(
+            } else if crate::progressive_skills::is_terminal_readonly_method(method) {
+                match terminal_local_loopback_refusal(method, context) {
+                    Some(refusal) => refusal,
+                    None => crate::tmux_terminal::terminal_readonly_call(
                         context.admitted_config,
                         method,
                         &params,
-                    )
+                    ),
                 }
             } else if method == crate::progressive_skills::REQUEST_STATUS_METHOD {
                 request_status_call(context, &params)
@@ -29595,6 +29615,137 @@ mod tests {
             assert_eq!(core_body["fallback_allowed"], json!(false));
             let _ = core_thread.join();
         }
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// user local caller | Given a settled local loopback
+    /// `herdr_mcp.terminal.list` carrying a `client_request_id` | When a
+    /// relayed/Edge caller presents the same key, method and params | Then the
+    /// call is refused with `local_loopback_required` before any ledger replay
+    /// and the recorded summary is never returned outside the loopback
+    /// boundary.
+    #[test]
+    fn terminal_readonly_loopback_admission_precedes_client_request_ledger_replay() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "herdr-mcp-terminal-ledger-order-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let config_path = temp_root.join("config.json");
+        // No registered tmux endpoint: the loopback list succeeds with an empty
+        // endpoint set, so the ledger settles a real successful summary.
+        std::fs::write(&config_path, crate::config::Config::default().render()).unwrap();
+
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(temp_root.join("exec")).unwrap();
+        let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+            StateStore::open(temp_root.join("state.sqlite")).unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only(state_store.clone());
+        let skill = SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_path.clone(),
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let local_ctx = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("ws-local-loopback"),
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        };
+
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1123,
+            "method": "tools/call",
+            "params": {
+                "name": "herdr_call",
+                "arguments": {
+                    "method": crate::progressive_skills::TERMINAL_LIST_METHOD,
+                    "params": {},
+                    "client_request_id": "cr-terminal-loopback-1"
+                }
+            }
+        });
+        let body = |response: Value| -> Value {
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+
+        let first = body(handle(&request, &local_ctx).unwrap());
+        assert_eq!(first["ok"], json!(true), "{first}");
+        assert_eq!(first["terminals"], json!([]), "{first}");
+        let recorded_request_id = first["request_id"].clone();
+        assert!(recorded_request_id.is_string(), "{first}");
+
+        // The same loopback caller retrying the key replays the recorded
+        // summary, which proves the ledger row exists and is replayable.
+        let loopback_replay = body(handle(&request, &local_ctx).unwrap());
+        assert_eq!(
+            loopback_replay["deduplicated"],
+            json!(true),
+            "{loopback_replay}"
+        );
+        assert_eq!(loopback_replay["ok"], json!(true), "{loopback_replay}");
+
+        // A relayed/Edge caller with the identical key, method and params is
+        // refused by admission, never by the ledger: no recorded summary, no
+        // dedupe marker, no request_id from the local read.
+        let relay_ctx = RuntimeContext {
+            caller_transport_is_relay: true,
+            ..local_ctx
+        };
+        let relayed = body(handle(&request, &relay_ctx).unwrap());
+        assert_eq!(relayed["ok"], json!(false), "{relayed}");
+        assert_eq!(
+            relayed["code"],
+            json!("local_loopback_required"),
+            "{relayed}"
+        );
+        assert!(relayed.get("deduplicated").is_none(), "{relayed}");
+        assert!(relayed.get("terminals").is_none(), "{relayed}");
+        assert!(relayed.get("request_id").is_none(), "{relayed}");
+
+        // A WebChat/browser-shaped caller is refused on the same key as well.
+        let browser_ctx = RuntimeContext {
+            caller_browser_on_other_device: true,
+            ..local_ctx
+        };
+        let browser_refused = body(handle(&request, &browser_ctx).unwrap());
+        assert_eq!(browser_refused["code"], json!("local_loopback_required"));
+        assert!(
+            browser_refused.get("terminals").is_none(),
+            "{browser_refused}"
+        );
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }
