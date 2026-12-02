@@ -128,7 +128,7 @@
 - **两个候选模型（待拍板）**：
   1. **只准入受管隔离端点**：仅允许接入由 runtime 创建或独立隔离配置的 tmux socket/实例，不直接接入用户任意既有 tmux 会话。代价：失去直接观测用户已有 tmux 会话的能力，并引入受管实例生命周期管理成本；收益：可将自定义 hook 触发面收敛在受管实例内。
   2. **登记即确认为信任边界**：将用户显式登记本地 socket 视为确认接受该 socket 既有配置与 hook 行为，不再以 `show-hooks` 探针冒充纯读保证。代价：无法在协议层阻止已登记会话的 `after-*` hook 执行；收益：实现简单，可直接只读观测用户既有 tmux 会话。
-- **切片 1 取用模型 2**：显式登记即视为用户接受该 socket 的 hook 配置；`show-hooks` 三层探测（全局/会话/窗口）只作为尽力而为的拒绝条件，命中即 `tmux_hooks_present`，读不到、超限或出现无法解析的行即 `tmux_hook_check_failed`。代码与文档均不声明读取命令「无副作用」：全局层探测本身是一条入队命令，会话级 `after-list-sessions`、`after-display-message` 只有在枚举会话或投递消息之后才可观察，所以在不可信服务器上这类 hook 可能在端点被拒绝之前已执行过一次。模型 1（只准入受管隔离端点）保留为后续加强选项。
+- **切片 1 取用模型 2**：显式登记即视为用户接受该 socket 的 hook 配置；`show-hooks` 四层探测（全局/会话/窗口/窗格）只作为尽力而为的拒绝条件，命中即 `tmux_hooks_present`，读不到、超限或出现无法解析的行即 `tmux_hook_check_failed`。窗口层必须查两次：tmux 按 hook 名自定作用域，`set-hook -w` 写入 `after-capture-pane` 这类会话级 hook 时落在会话表，只有按目标解析的 `show-hooks -t <window>` 能看到，而真正窗口级 hook（如 `pane-mode-changed`）只出现在显式窗口表 `show-hooks -w -t <window>`；窗格层使用 `show-hooks -p -t <pane>` 读显式窗格表，因为 `pane-died` 这类窗格级 hook 既不在窗口表也不在按目标解析的会话视图中。代码与文档均不声明读取命令「无副作用」：全局层探测本身是一条入队命令，会话级 `after-list-sessions`、`after-display-message` 只有在枚举会话或投递消息之后才可观察，所以在不可信服务器上这类 hook 可能在端点被拒绝之前已执行过一次。模型 1（只准入受管隔离端点）保留为后续加强选项。
 
 ### 切片 1 分支上的实装约束（#1121，未合入）
 

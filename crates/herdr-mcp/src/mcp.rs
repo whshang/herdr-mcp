@@ -29539,27 +29539,49 @@ mod tests {
             let _ = std::fs::remove_file(&core_sock);
             let _core_sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
             let listener = UnixListener::bind(&core_sock).unwrap();
+            // The admitted Core listener is contacted more than once per test run
+            // (admission handshake plus the routed call), so serve every accepted
+            // connection instead of a single `accept()`; a one-shot accept makes the
+            // whole case fail non-deterministically under parallel test threads.
+            listener.set_nonblocking(true).unwrap();
+            let core_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_stop = std::sync::Arc::clone(&core_stop);
             let core_thread = std::thread::spawn(move || {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).is_ok()
-                        && let Ok(req) = serde_json::from_str::<Value>(&line)
-                    {
-                        let reply = json!({
-                            "jsonrpc": "2.0",
-                            "id": req["id"],
-                            "result": {
-                                "generation": 1,
-                                "version": "0.1.22-test",
-                                "core": {"id": "core-test", "name": "test"},
-                                "framed": false,
-                                "methods": ["hello", "server.status"],
-                                "features": []
+                while !thread_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            // Accepted sockets inherit the listener's nonblocking mode;
+                            // the hello exchange is bounded blocking I/O.
+                            stream.set_nonblocking(false).unwrap();
+                            stream
+                                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                                .unwrap();
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).is_ok()
+                                && let Ok(req) = serde_json::from_str::<Value>(&line)
+                            {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req["id"],
+                                    "result": {
+                                        "generation": 1,
+                                        "version": "0.1.22-test",
+                                        "core": {"id": "core-test", "name": "test"},
+                                        "framed": false,
+                                        "methods": ["hello", "server.status"],
+                                        "features": []
+                                    }
+                                });
+                                let _ = writeln!(stream, "{reply}");
+                                let _ = stream.flush();
                             }
-                        });
-                        let _ = writeln!(stream, "{reply}");
-                        let _ = stream.flush();
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::park_timeout(std::time::Duration::from_millis(5));
+                        }
+                        // The socket guard removes the path on teardown.
+                        Err(_) => break,
                     }
                 }
             });
@@ -29613,6 +29635,8 @@ mod tests {
             assert_eq!(core_body["code"], json!("endpoint_not_registered"));
             assert_eq!(core_body["runtime"], json!("tmux"));
             assert_eq!(core_body["fallback_allowed"], json!(false));
+            core_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            core_thread.thread().unpark();
             let _ = core_thread.join();
         }
 

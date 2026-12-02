@@ -5,7 +5,7 @@
 //!   Unregistered sockets are never enumerated, and request parameters may never supply a raw
 //!   socket path, executable path, command template, or environment override.
 //! - This slice never *mutates* through the tmux CLI: it only uses `display-message`, `list-panes`,
-//!   `list-sessions`, `list-windows`, `show-hooks`, and `capture-pane`, and never attaches, resizes,
+//!   `list-sessions`, `show-hooks`, and `capture-pane`, and never attaches, resizes,
 //!   switches screens, scrolls, installs hooks, or writes options. Every call passes
 //!   `-N -S <socket>` so an absent socket never auto-starts a server, every format is fixed and
 //!   `\x1f`-delimited and parsed strictly, and every run is bounded by both a per-command timeout
@@ -15,9 +15,12 @@
 //!   `list-panes`/`display-message`/`capture-pane`/`list-sessions` can execute user-configured
 //!   hooks inside the same server. Explicit endpoint registration is the trust boundary: an
 //!   endpoint the user registers is treated as a server whose hook configuration the user
-//!   accepts. On top of that, pre-probe hook verification inspects global, session, and window
-//!   `show-hooks` scopes and refuses an endpoint with a configured `after-*` hook for these
-//!   commands (`tmux_hooks_present`), and fails closed when hook state is unreadable or
+//!   accepts. On top of that, pre-probe hook verification inspects four layers — global
+//!   (`show-hooks -g`), session (`show-hooks -t <session>`), window (both the target-resolved
+//!   `show-hooks -t <window>` and the explicit window table `show-hooks -w -t <window>`, because
+//!   tmux stores a hook by its own scope and `-w` alone silently misses every `after-*` hook) and
+//!   pane (`show-hooks -p -t <pane>`) — refuses an endpoint with a configured `after-*` hook for
+//!   these commands (`tmux_hooks_present`), and fails closed when hook state is unreadable or
 //!   unparseable (`tmux_hook_check_failed`). This check cannot be complete: probing global hooks
 //!   is itself a queued command, and a session-level `after-list-sessions` or
 //!   `after-display-message` hook can only be observed after the session enumeration that
@@ -77,8 +80,8 @@ const SEARCH_MAX_PANES: usize = 50;
 const SEARCH_LINE_EXCERPT_MAX_BYTES: usize = 512;
 
 /// Every `after-*` hook that can be triggered by slice-1 read-only or hook-probe
-/// tmux commands. If any of these is configured at global, session, or window
-/// scope, the endpoint is refused fail-closed (`tmux_hooks_present`).
+/// tmux commands. If any of these is configured at global, session, window, or
+/// pane scope, the endpoint is refused fail-closed (`tmux_hooks_present`).
 const FORBIDDEN_AFTER_HOOKS: &[&str] = &[
     "after-display-message",
     "after-list-panes",
@@ -1340,7 +1343,8 @@ fn probe_endpoint(
         ));
     }
 
-    // Inspect session- and window-level hooks across the endpoint; fail closed on any
+    // Inspect the session, window, and pane hook layers across the endpoint (the
+    // global layer ran above, before the first display-message); fail closed on any
     // configured forbidden after-* hook or unreadable hook state.
     verify_session_and_window_hooks_clean(tmux_bin, &path, alias, deadline)?;
 
@@ -1360,6 +1364,8 @@ fn probe_endpoint(
     })
 }
 
+/// Verify the session, window, and pane hook layers of one endpoint. The global
+/// layer is checked earlier, before the first `display-message` probe.
 #[cfg(unix)]
 fn verify_session_and_window_hooks_clean(
     tmux_bin: &Path,
@@ -1416,51 +1422,90 @@ fn verify_session_and_window_hooks_clean(
         )?;
     }
 
-    let windows_out = run_tmux_readonly(
+    let panes_out = run_tmux_readonly(
         tmux_bin,
         socket_path,
-        &["list-windows", "-a", "-F", "#{window_id}"],
+        &["list-panes", "-a", "-F", "#{window_id}\x1f#{pane_id}"],
         HOOKS_STDOUT_CAP_BYTES,
         deadline,
     )
-    .map_err(|err| classify_hook_probe_error(err, alias, "list-windows"))?;
-    if windows_out.truncated {
+    .map_err(|err| classify_hook_probe_error(err, alias, "list-panes"))?;
+    if panes_out.truncated {
         return Err(TmuxError::new(
             "tmux_hook_check_failed",
             format!(
-                "tmux endpoint '{alias}' list-windows output exceeded hook-verification cap; refusing endpoint fail-closed"
+                "tmux endpoint '{alias}' list-panes output exceeded hook-verification cap; refusing endpoint fail-closed"
             ),
         ));
     }
-    let windows_text = String::from_utf8(windows_out.stdout).map_err(|_| {
+    let panes_text = String::from_utf8(panes_out.stdout).map_err(|_| {
         TmuxError::new(
             "tmux_hook_check_failed",
-            format!("tmux endpoint '{alias}' list-windows returned non-UTF-8 output"),
+            format!("tmux endpoint '{alias}' list-panes returned non-UTF-8 output"),
         )
     })?;
     let mut window_ids = BTreeSet::new();
-    for line in windows_text
+    let mut pane_ids = BTreeSet::new();
+    for line in panes_text
         .strip_suffix('\n')
-        .unwrap_or(&windows_text)
+        .unwrap_or(&panes_text)
         .split('\n')
         .filter(|line| !line.is_empty())
     {
-        let wid = validate_prefixed_id(line, '@', "window_id").map_err(|_| {
+        let (raw_window, raw_pane) = line.split_once(FIELD_SEP).ok_or_else(|| {
+            TmuxError::new(
+                "tmux_hook_check_failed",
+                format!(
+                    "tmux endpoint '{alias}' returned an unparseable list-panes row during hook check"
+                ),
+            )
+        })?;
+        let wid = validate_prefixed_id(raw_window, '@', "window_id").map_err(|_| {
             TmuxError::new(
                 "tmux_hook_check_failed",
                 format!("tmux endpoint '{alias}' returned invalid window_id during hook check"),
             )
         })?;
+        let pid = validate_prefixed_id(raw_pane, '%', "pane_id").map_err(|_| {
+            TmuxError::new(
+                "tmux_hook_check_failed",
+                format!("tmux endpoint '{alias}' returned invalid pane_id during hook check"),
+            )
+        })?;
         window_ids.insert(wid);
+        pane_ids.insert(pid);
     }
     for wid in window_ids {
-        let scope = format!("window:{wid}");
+        // Two queries are required. tmux fixes a hook's scope by its own name, so a
+        // `set-hook -w` write of a session-scope hook such as `after-capture-pane` is
+        // stored in the session table and only appears through the target-resolved
+        // view (`show-hooks -t <window>`), while a genuine window-scope hook such as
+        // `pane-died` only appears in the explicit window table (`show-hooks -w`).
+        // Probing only `-w` reports "no hooks" for every real after-* hook.
         verify_scope_hooks_clean(
             tmux_bin,
             socket_path,
             alias,
-            &scope,
+            &format!("window:{wid}"),
+            &["show-hooks", "-t", &wid],
+            deadline,
+        )?;
+        verify_scope_hooks_clean(
+            tmux_bin,
+            socket_path,
+            alias,
+            &format!("window-table:{wid}"),
             &["show-hooks", "-w", "-t", &wid],
+            deadline,
+        )?;
+    }
+    for pid in pane_ids {
+        verify_scope_hooks_clean(
+            tmux_bin,
+            socket_path,
+            alias,
+            &format!("pane:{pid}"),
+            &["show-hooks", "-p", "-t", &pid],
             deadline,
         )?;
     }
@@ -3822,7 +3867,7 @@ pane-focus-in[0] display-message ok
         }
 
         #[test]
-        fn configured_after_hooks_are_rejected_across_global_and_session_scopes() {
+        fn configured_after_hooks_are_rejected_across_global_session_window_and_pane_scopes() {
             let Some(tmux_bin) = require_live_tmux() else {
                 return;
             };
@@ -3837,6 +3882,12 @@ pane-focus-in[0] display-message ok
                 "-y",
                 "10",
                 "sh -c 'echo HOOK_TEST_MARKER; sleep 30'",
+            ]);
+            srv.run(&[
+                "new-window",
+                "-t",
+                "h1:1",
+                "sh -c 'echo SECOND_PANE; sleep 30'",
             ]);
 
             let mut cfg = TerminalsConfig::default();
@@ -3870,7 +3921,81 @@ pane-focus-in[0] display-message ok
             );
             assert_eq!(clean_again["ok"], json!(true), "{clean_again}");
 
-            // 2. Global-level after-list-panes hook -> rejected fail-closed.
+            // 2. Window-scope hooks that cannot fire on slice-1 read commands
+            //    (`pane-mode-changed`) live only in the explicit window table. The
+            //    window layer must classify them without refusing the endpoint, which
+            //    also proves that layer is actually queried.
+            srv.run(&[
+                "set-hook",
+                "-w",
+                "-t",
+                "@0",
+                "pane-mode-changed",
+                "display-message -p mode",
+            ]);
+            // 3. Pane-scope hooks (`pane-died`) live only in the explicit pane table;
+            //    same classification-only expectation.
+            srv.run(&[
+                "set-hook",
+                "-p",
+                "-t",
+                "%1",
+                "pane-died",
+                "display-message -p died",
+            ]);
+            let non_read_hooks = terminal_readonly_call_with_config(
+                &cfg,
+                TERMINAL_LIST_METHOD,
+                &json!({"backend_instance": "hooked"}),
+            );
+            assert_eq!(non_read_hooks["ok"], json!(true), "{non_read_hooks}");
+            srv.run(&["set-hook", "-u", "-w", "-t", "@0", "pane-mode-changed"]);
+            srv.run(&["set-hook", "-u", "-p", "-t", "%1", "pane-died"]);
+
+            // 4. Window-level after-capture-pane hook (`set-hook -w`) -> rejected.
+            //    tmux fixes a hook's scope by its name, so this write lands in the
+            //    session table and only the target-resolved window view reports it;
+            //    `show-hooks -w` alone returns nothing (the defect this covers).
+            srv.run(&[
+                "set-hook",
+                "-w",
+                "-t",
+                "@1",
+                "after-capture-pane",
+                "display-message -p window-hook",
+            ]);
+            let window_hook_err = terminal_readonly_call_with_config(
+                &cfg,
+                TERMINAL_LIST_METHOD,
+                &json!({"backend_instance": "hooked"}),
+            );
+            assert_eq!(window_hook_err["ok"], json!(false), "{window_hook_err}");
+            assert_eq!(window_hook_err["code"], json!("tmux_hooks_present"));
+            assert_eq!(window_hook_err["runtime"], json!("tmux"));
+            assert_eq!(window_hook_err["fallback_allowed"], json!(false));
+            srv.run(&["set-hook", "-u", "-w", "-t", "@1", "after-capture-pane"]);
+
+            // 5. Pane-level after-capture-pane hook (`set-hook -p -t <pane>`) -> rejected.
+            srv.run(&[
+                "set-hook",
+                "-p",
+                "-t",
+                "%1",
+                "after-capture-pane",
+                "display-message -p pane-hook",
+            ]);
+            let pane_hook_err = terminal_readonly_call_with_config(
+                &cfg,
+                TERMINAL_READ_METHOD,
+                &json!({"backend_instance": "hooked", "target": "tmux:%1"}),
+            );
+            assert_eq!(pane_hook_err["ok"], json!(false), "{pane_hook_err}");
+            assert_eq!(pane_hook_err["code"], json!("tmux_hooks_present"));
+            assert_eq!(pane_hook_err["runtime"], json!("tmux"));
+            assert_eq!(pane_hook_err["fallback_allowed"], json!(false));
+            srv.run(&["set-hook", "-u", "-p", "-t", "%1", "after-capture-pane"]);
+
+            // 6. Global-level after-list-panes hook -> rejected fail-closed.
             srv.run(&[
                 "set-hook",
                 "-g",
