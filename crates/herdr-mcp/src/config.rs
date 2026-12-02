@@ -3,9 +3,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use url::Url;
 
 pub const DEFAULT_RUNTIME_PORT: u16 = 8772;
@@ -413,22 +411,14 @@ impl Config {
         redacted.render()
     }
 
+    /// Persists the config through the same atomic path as every other writer:
+    /// validation first, then a `0o600` same-directory temporary file renamed
+    /// over the target. A crash, a failed validation, or a full disk therefore
+    /// never leaves a truncated or world-readable `config.json` behind, and an
+    /// existing valid file is never destroyed by a rejected update.
     pub(crate) fn save(&self, path: &Path) -> Result<(), String> {
         validate_config(self)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                format!(
-                    "cannot create config directory {}: {error}",
-                    parent.display()
-                )
-            })?;
-        }
-        fs::write(path, self.render())
-            .map_err(|error| format!("cannot write config {}: {error}", path.display()))?;
-        #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("cannot secure config {}: {error}", path.display()))?;
-        Ok(())
+        write_json_config(path, self)
     }
 
     pub fn set_edge_public_origin(&mut self, origin: &str) -> Result<(), String> {
@@ -529,6 +519,51 @@ fn parse_json(content: &str, instance: &InstanceId) -> Result<Config, String> {
     Ok(config)
 }
 
+/// A same-directory temporary path for `path`.
+///
+/// The suffix carries the process id and a per-process counter so two writers
+/// (or two threads) never share one temporary file, and the temporary stays in
+/// the target directory so `rename(2)` stays atomic on the same filesystem. A
+/// target without an extension keeps its whole name, so `config` never turns
+/// into a stray `config.tmp` that would collide with an unrelated file.
+fn temporary_config_path(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let unique = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let mut name = path
+        .file_name()
+        .map(OsString::from)
+        .unwrap_or_else(|| OsString::from("config.json"));
+    name.push(format!(".tmp-{}-{unique}", std::process::id()));
+    path.with_file_name(name)
+}
+
+/// Writes `bytes` to a freshly created `0o600` file and flushes it to disk.
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("cannot create temporary config {}: {error}", path.display()))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| {
+            format!(
+                "cannot persist temporary config {}: {error}",
+                path.display()
+            )
+        })
+}
+
 fn write_json_config(path: &Path, config: &Config) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
@@ -538,15 +573,16 @@ fn write_json_config(path: &Path, config: &Config) -> Result<(), String> {
             )
         })?;
     }
-    let temp = path.with_extension("json.tmp");
-    fs::write(&temp, config.render())
-        .map_err(|error| format!("cannot write config {}: {error}", temp.display()))?;
-    #[cfg(unix)]
-    fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))
-        .map_err(|error| format!("cannot secure config {}: {error}", temp.display()))?;
-    fs::rename(&temp, path)
-        .map_err(|error| format!("cannot activate config {}: {error}", path.display()))?;
-    Ok(())
+    let rendered = config.render();
+    let temp = temporary_config_path(path);
+    if let Err(error) = write_private_file(&temp, rendered.as_bytes()) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    fs::rename(&temp, path).map_err(|error| {
+        let _ = fs::remove_file(&temp);
+        format!("cannot activate config {}: {error}", path.display())
+    })
 }
 
 fn parse_legacy_toml(content: &str, instance: &InstanceId) -> Result<Config, String> {
@@ -819,6 +855,8 @@ fn binary_is_prerelease() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn parse(content: &str) -> Result<Config, String> {
         parse_legacy_toml(content, &InstanceId::default_instance())
@@ -1191,6 +1229,105 @@ device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
         assert!(json_path.is_file());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn unique_save_root(label: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "herdr-config-save-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn temp_leftovers(root: &Path, target: &std::ffi::OsStr) -> Vec<String> {
+        fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != target)
+            .map(|name| name.to_string_lossy().to_string())
+            .collect()
+    }
+
+    /// `Config::save` writes provider credentials (semantic `api_key`), so it
+    /// must never expose a partially written or group-readable file, never
+    /// leave a temporary behind, and never destroy a valid file when the new
+    /// config is rejected.
+    #[test]
+    fn save_replaces_config_atomically_with_owner_only_permissions_and_no_leftovers() {
+        let root = unique_save_root("atomic");
+        let path = root.join("config.json");
+        let instance = InstanceId::default_instance();
+
+        let mut config = Config {
+            runtime_port: 9101,
+            ..Config::default()
+        };
+        config.save(&path).unwrap();
+        assert_eq!(
+            Config::load_for_instance(&path, &instance)
+                .unwrap()
+                .runtime_port,
+            9101
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), config.render());
+        assert!(
+            temp_leftovers(&root, std::ffi::OsStr::new("config.json")).is_empty(),
+            "a first save must not leave a temporary file"
+        );
+
+        // Overwriting an existing file replaces it entirely instead of
+        // rewriting in place, so a concurrent reader never sees a truncated
+        // config and no stale bytes survive a shorter render.
+        config.runtime_port = 9102;
+        config.save(&path).unwrap();
+        assert_eq!(
+            Config::load_for_instance(&path, &instance)
+                .unwrap()
+                .runtime_port,
+            9102
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), config.render());
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "a config carrying an api_key must stay owner-only after a replace"
+        );
+        assert!(
+            temp_leftovers(&root, std::ffi::OsStr::new("config.json")).is_empty(),
+            "a replacing save must not leave a temporary file"
+        );
+
+        // A rejected config leaves the accepted file byte-for-byte intact.
+        let before = fs::read_to_string(&path).unwrap();
+        let mut invalid = Config::default();
+        invalid
+            .terminals
+            .tmux
+            .insert("all".to_owned(), "/tmp/herdr-tmux.sock".to_owned());
+        let error = invalid.save(&path).unwrap_err();
+        assert!(error.contains("'all'"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+        // A target without an extension keeps its own name for the temporary
+        // and still replaces atomically in the same directory.
+        let extensionless_root = unique_save_root("atomic-extensionless");
+        let extensionless = extensionless_root.join("config");
+        config.save(&extensionless).unwrap();
+        assert_eq!(fs::read_to_string(&extensionless).unwrap(), config.render());
+        assert_eq!(
+            fs::read_dir(&extensionless_root).unwrap().count(),
+            1,
+            "an extensionless target must not leave a temporary file"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&extensionless_root);
     }
 
     #[test]

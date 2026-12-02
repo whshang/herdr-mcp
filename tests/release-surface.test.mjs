@@ -19,32 +19,36 @@ const EXPECTED_BINS = {
   "herdr-runtime-generation": "bin/herdr-runtime-generation",
 };
 
-// `package.json` still declares the retired `herdr-self-update` bin entry while
-// the engineering-debt lane owns that file. The assertion below tolerates a
-// stale declaration but never a missing live entry, so realigning package.json
-// does not require touching this test.
-const PENDING_PACKAGE_JSON_BIN_ENTRIES = new Set(["herdr-self-update"]);
-
-test("user inspects the published CLI surface | Given package.json and package-lock.json | When the bin entries are read | Then every live entry exists in both files", () => {
-  for (const [name, rel] of Object.entries(EXPECTED_BINS)) {
-    assert.equal(pkg.bin?.[name], rel, `package.json must declare ${name}`);
-    assert.equal(lock.packages?.[""]?.bin?.[name], rel, `package-lock.json must declare ${name}`);
-  }
-  for (const name of Object.keys(pkg.bin ?? {})) {
-    assert.ok(
-      name in EXPECTED_BINS || PENDING_PACKAGE_JSON_BIN_ENTRIES.has(name),
-      `unexpected published bin entry: ${name}`,
-    );
-  }
+// The published surface is exactly the live entrypoints: the retired
+// `bin/herdr-mcp`, `bin/lib/i18n.sh` and `bin/herdr-self-update` must not be
+// declared here, because their files no longer exist.
+test("user inspects the published CLI surface | Given package.json and package-lock.json | When the bin entries are read | Then the declared surface is exactly the live entrypoints", () => {
+  assert.deepEqual(pkg.bin, EXPECTED_BINS, "package.json must declare exactly the live bin entries");
+  assert.deepEqual(lock.packages?.[""]?.bin, EXPECTED_BINS, "package-lock.json must declare exactly the live bin entries");
   assert.equal(pkg.version, lock.packages?.[""]?.version);
+  assert.equal(pkg.private, true, "the package is never published to npm");
+  assert.deepEqual(
+    pkg.devDependencies !== undefined && Object.keys(pkg.devDependencies).sort(),
+    ["@cloudflare/workers-types", "marked", "typescript"],
+    "retired root TypeScript tooling must not be a devDependency",
+  );
+  assert.deepEqual(
+    lock.packages?.[""]?.devDependencies,
+    pkg.devDependencies,
+    "package-lock.json must match package.json devDependencies",
+  );
 });
 
 test("user runs the Node test suite | Given the retired root TypeScript build | When the default test scripts run | Then no script requires the legacy root build", () => {
+  assert.equal(pkg.scripts?.test, "npm run test:built", "npm test must not chain the retired root build");
+  assert.equal(pkg.scripts?.build, undefined, "the root tsc build script is retired");
+  assert.equal(pkg.scripts?.["self:update"], undefined, "bin/herdr-self-update is retired");
+  assert.doesNotMatch(JSON.stringify(pkg.scripts ?? {}), /(^|[^:])npm run build(?!:)/, "no script may call the retired root build");
   assert.match(pkg.scripts?.["test:built"] ?? "", /node --test/);
   assert.doesNotMatch(pkg.scripts?.["test:built"] ?? "", /npm run build/);
   assert.equal(pkg.scripts?.["test:edge"], "npm run test:edge:built");
   assert.match(pkg.scripts?.["test:edge:built"] ?? "", /tsc -p edge\/cloudflare\/tsconfig\.json/);
-  assert.doesNotMatch(pkg.scripts?.["test:edge:built"] ?? "", /npm run build/);
+  assert.match(pkg.scripts?.["build:site"] ?? "", /node scripts\/build-site\.mjs/);
 });
 
 test("user invokes a published CLI script | Given the live bin entries | When the files are inspected | Then each published script is executable", async () => {
@@ -132,6 +136,8 @@ test("user tags a Rust release | Given the release workflow and shared gate | Wh
   const release = await readFile(join(ROOT, ".github/workflows/rust-release.yml"), "utf8");
   const gate = await readFile(join(ROOT, "scripts/release-gate.sh"), "utf8");
   assert.match(release, /scripts\/release-gate\.sh full/);
+  assert.match(release, /rust-toolchain\.toml/);
+  assert.doesNotMatch(release, /1\.97\.1/, "release builds must read the channel from rust-toolchain.toml");
   assert.match(
     release,
     /verify:[\s\S]*?fetch-depth:\s*0[\s\S]*?scripts\/release-gate\.sh full/,
@@ -253,19 +259,16 @@ test("user Linux CI stays schedulable | Given the CI workflow | When Linux jobs 
     "CI rust and test must both use ubuntu-latest",
   );
   assert.doesNotMatch(ci, /self-hosted|herdr-box/);
+  assert.match(ci, /rust-toolchain\.toml/);
+  assert.match(ci, /rustup toolchain install "\$toolchain" --profile minimal --component clippy,rustfmt/);
+  assert.doesNotMatch(ci, /1\.97\.1/, "the Rust channel must come from rust-toolchain.toml, not a literal");
+  assert.match(ci, /node-version:\s*22/);
+  assert.match(ci, /deno-version:\s*v2\.x/);
+  assert.match(ci, /mozilla-actions\/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba/);
   assert.match(windows, /runs-on:\s*windows-2025/);
   assert.doesNotMatch(windows, /ubuntu-latest|herdr-box/);
-
-  // The workflow must install the toolchain pinned by rust-toolchain.toml
-  // instead of an unrelated version that would diverge from local builds.
-  const toolchain = (await readFile(join(ROOT, "rust-toolchain.toml"), "utf8"))
-    .match(/^channel\s*=\s*"([^"]+)"/m)?.[1];
-  assert.ok(toolchain, "rust-toolchain.toml must pin a channel");
-  assert.match(
-    ci,
-    new RegExp(`rustup toolchain install ${toolchain.replaceAll(".", "\\.")} `),
-    "CI must install the rust-toolchain.toml channel",
-  );
+  assert.match(windows, /rust-toolchain\.toml/);
+  assert.doesNotMatch(windows, /1\.97\.1/, "the Windows candidate must read the channel from rust-toolchain.toml");
 });
 
 test("user gets a trusted-main-only shared compiler cache | Given the CI rust job | When the cache configuration is read | Then sccache and rust-cache only write from trusted main pushes", async () => {
