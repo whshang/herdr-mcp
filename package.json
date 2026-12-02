@@ -2,6 +2,7 @@
   "name": "herdr-mcp",
   "version": "1.3.1",
   "description": "Herdr MCP bridge for Web AI and local agents: gated workstation control, Edge routing, browser continuity, and handoff",
+  "private": true,
   "type": "module",
   "bin": {
     "herdr-cloudflare-token": "bin/herdr-cloudflare-token",

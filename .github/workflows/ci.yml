@@ -29,7 +29,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.97.1 --profile minimal --component clippy,rustfmt
+        shell: bash
+        run: |
+          set -euo pipefail
+          # `rust-toolchain.toml` is the single source of truth for the channel.
+          # A literal copy here silently drifts from the toolchain contributors
+          # and the other workflows use.
+          toolchain="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1)"
+          if [ -z "$toolchain" ]; then
+            echo 'rust-toolchain.toml does not declare a channel' >&2
+            exit 1
+          fi
+          rustup toolchain install "$toolchain" --profile minimal --component clippy,rustfmt
       # sccache caches compilation, and `.cargo/config.toml` keeps intermediates
       # outside `target/`, so this only caches the Cargo registry/git database.
       # Saving mirrors the sccache policy: trusted main pushes only.

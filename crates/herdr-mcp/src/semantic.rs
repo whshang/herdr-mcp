@@ -4632,6 +4632,78 @@ mod tests {
         assert_eq!(error.code(), "state_too_large");
     }
 
+    /// Upper bound for one captured HTTP request, so a stalled or hostile
+    /// client cannot grow the capture buffer without limit.
+    const MAX_CAPTURED_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+    /// Read timeout per socket read. The peer may deliver the header and the
+    /// body in separate packets, so reads stay bounded in time instead of
+    /// blocking forever when a client disappears mid-request.
+    const CAPTURE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Reads one HTTP request from `stream` and returns its body.
+    ///
+    /// A single `read()` is not enough: the client may write the request line,
+    /// the headers, and the body in separate packets, and the split can even
+    /// land inside the header terminator. The header is therefore accumulated
+    /// until `\r\n\r\n`, and the body until the declared `Content-Length`
+    /// (matched case-insensitively) has arrived. Without a `Content-Length` the
+    /// body is read until the peer closes the connection.
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Option<String> {
+        let mut received = Vec::new();
+        let mut chunk = [0_u8; 8 * 1024];
+        let header_end = loop {
+            if let Some(index) = received.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index + 4;
+            }
+            if received.len() > MAX_CAPTURED_REQUEST_BYTES {
+                return None;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return None,
+                Ok(read) => received.extend_from_slice(&chunk[..read]),
+            }
+        };
+
+        let header = String::from_utf8_lossy(&received[..header_end]).to_string();
+        let content_length = header.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if !name.trim().eq_ignore_ascii_case("content-length") {
+                return None;
+            }
+            value.trim().parse::<usize>().ok()
+        });
+
+        let body = match content_length {
+            Some(length) => {
+                if length > MAX_CAPTURED_REQUEST_BYTES {
+                    return None;
+                }
+                while received.len() - header_end < length {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return None,
+                        Ok(read) => {
+                            received.extend_from_slice(&chunk[..read]);
+                            if received.len() - header_end > MAX_CAPTURED_REQUEST_BYTES {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                &received[header_end..header_end + length]
+            }
+            None => {
+                while received.len() - header_end <= MAX_CAPTURED_REQUEST_BYTES {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => received.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                &received[header_end..]
+            }
+        };
+        Some(String::from_utf8_lossy(body).to_string())
+    }
+
     /// Server that answers every request and records the raw request bodies, so
     /// a test can assert exactly what was sent upstream.
     fn capturing_server(
@@ -4643,13 +4715,11 @@ mod tests {
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
-                let mut buffer = vec![0_u8; 64 * 1024];
-                let read = stream.read(&mut buffer).unwrap_or(0);
-                let text = String::from_utf8_lossy(&buffer[..read]).to_string();
-                if let Some(index) = text.find("\r\n\r\n")
+                let _ = stream.set_read_timeout(Some(CAPTURE_READ_TIMEOUT));
+                if let Some(body) = read_http_request(&mut stream)
                     && let Ok(mut captured) = captured.lock()
                 {
-                    captured.push(text[index + 4..].to_owned());
+                    captured.push(body);
                 }
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -4659,6 +4729,43 @@ mod tests {
             }
         });
         format!("http://127.0.0.1:{}/v1", address.port())
+    }
+
+    /// The capture must survive the packet split that made
+    /// `injected_state_text_cannot_bypass_deterministic_gates` flaky: a client
+    /// may deliver the request line, headers, header terminator, and body in
+    /// separate writes, and may keep the connection open afterwards.
+    #[test]
+    fn captured_request_body_survives_a_split_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = r#"{"model":"jev-test","state":"split"}"#;
+        let client = thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            let header = format!(
+                "POST /v1/decide HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            for piece in [
+                header.as_bytes()[..17].to_vec(),
+                header.as_bytes()[17..].to_vec(),
+                body.as_bytes()[..4].to_vec(),
+                body.as_bytes()[4..].to_vec(),
+            ] {
+                stream.write_all(&piece).unwrap();
+                stream.flush().unwrap();
+            }
+            // A reader that waits for EOF instead of `Content-Length` would
+            // block until this connection closes.
+            thread::sleep(std::time::Duration::from_millis(20));
+        });
+
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        assert_eq!(read_http_request(&mut stream).as_deref(), Some(body));
+        client.join().unwrap();
     }
 
     #[test]

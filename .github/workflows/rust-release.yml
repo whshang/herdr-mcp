@@ -38,7 +38,15 @@ jobs:
           fi
           node scripts/validate-release-notes.mjs "$release_tag"
       - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.97.1 --profile minimal --component clippy,rustfmt
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1)"
+          if [ -z "$toolchain" ]; then
+            echo 'rust-toolchain.toml does not declare a channel' >&2
+            exit 1
+          fi
+          rustup toolchain install "$toolchain" --profile minimal --component clippy,rustfmt
       - name: Configure Rust compiler cache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Authoritative release gate
@@ -81,7 +89,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends binutils musl-tools
       - name: Install pinned Rust toolchain
         shell: bash
-        run: rustup toolchain install 1.97.1 --profile minimal --target "${{ matrix.target }}"
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1)"
+          if [ -z "$toolchain" ]; then
+            echo 'rust-toolchain.toml does not declare a channel' >&2
+            exit 1
+          fi
+          rustup toolchain install "$toolchain" --profile minimal --target "${{ matrix.target }}"
       - name: Configure Rust compiler cache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Build release binary
