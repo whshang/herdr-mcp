@@ -93,6 +93,10 @@ pub fn edit(snapshot: &Value, args: &Value) -> Value {
         }
         return value;
     }
+    // `edit` commits through `atomic_write` directly rather than
+    // `write_bytes`, so it must invalidate on its own; the shared entry fans
+    // out by canonical identity, which also covers `target.real`.
+    projects::invalidate_git_status_cache_for_path(&target.resolved);
     success_with_working(
         json!({
             "ok": true,
@@ -198,7 +202,7 @@ pub(crate) fn write_bytes(
         }
         return value;
     }
-    projects::invalidate_git_status_cache(&target.root);
+    projects::invalidate_git_status_cache_for_path(&target.root);
     success_with_working(
         json!({
             "ok": true,
@@ -356,6 +360,97 @@ mod tests {
     }
 
     #[test]
+    fn edit_invalidates_cache_and_next_inspect_observes_git_status() {
+        // Cache-hit assertions: serialize against tests that clear the whole
+        // git-status cache (they hold the same guard).
+        let _cache_guard = crate::test_env::lock();
+        let root = repo();
+        let snap = snapshot(&root);
+        let file = root.join("tracked.txt");
+
+        projects::invalidate_git_status_cache_for_path(&root);
+        projects::reset_git_status_probe_count(&root);
+        let clean = projects::derive(&snap);
+        assert!(!clean.projects[&root].dirty);
+        assert_eq!(projects::git_status_probe_count(&root), 1);
+        let cached = projects::derive(&snap);
+        assert!(!cached.projects[&root].dirty);
+        assert_eq!(
+            projects::git_status_probe_count(&root),
+            1,
+            "the pre-edit inspect must hit the live cache"
+        );
+
+        let edited = edit(
+            &snap,
+            &json!({"path": file, "old_string": "before", "new_string": "after"}),
+        );
+        assert_eq!(edited["ok"], true, "{edited}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "after\n");
+
+        // No manual invalidate: the successful edit itself must drop the entry.
+        let refreshed = projects::derive(&snap);
+        let project = &refreshed.projects[&root];
+        assert!(project.dirty, "{project:?}");
+        assert!(project.changed_files >= 1, "{project:?}");
+        assert_eq!(
+            projects::git_status_probe_count(&root),
+            2,
+            "invalidation must force a new probe instead of reusing the clean entry"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_through_one_symlink_alias_drops_the_other_alias_cache() {
+        // Cache-hit assertions: serialize against tests that clear the whole
+        // git-status cache (they hold the same guard).
+        let _cache_guard = crate::test_env::lock();
+        let real = repo();
+        let aliases = real.with_file_name(format!(
+            "{}-aliases",
+            real.file_name().unwrap().to_string_lossy()
+        ));
+        fs::create_dir_all(&aliases).unwrap();
+        let alias_a = aliases.join("a");
+        let alias_b = aliases.join("b");
+        std::os::unix::fs::symlink(&real, &alias_a).unwrap();
+        std::os::unix::fs::symlink(&real, &alias_b).unwrap();
+        let snap_a = snapshot(&alias_a);
+        let snap_b = snapshot(&alias_b);
+
+        projects::reset_git_status_probe_count(&alias_b);
+        let clean = projects::derive(&snap_b);
+        assert!(!clean.projects[&alias_b].dirty, "precondition: clean repo");
+        assert_eq!(projects::git_status_probe_count(&alias_b), 1);
+        assert!(!projects::derive(&snap_b).projects[&alias_b].dirty);
+        assert_eq!(
+            projects::git_status_probe_count(&alias_b),
+            1,
+            "alias B must be served from its live cache entry"
+        );
+
+        let edited = edit(
+            &snap_a,
+            &json!({"path": alias_a.join("tracked.txt"), "old_string": "before", "new_string": "after"}),
+        );
+        assert_eq!(edited["ok"], true, "{edited}");
+
+        // The write went through alias A; alias B shares no path prefix with
+        // it, so only the canonical identity can tie the two together.
+        let refreshed = projects::derive(&snap_b);
+        assert!(refreshed.projects[&alias_b].dirty, "{refreshed:?}");
+        assert_eq!(
+            projects::git_status_probe_count(&alias_b),
+            2,
+            "alias B must re-probe instead of publishing its pre-write clean entry"
+        );
+        fs::remove_dir_all(aliases).unwrap();
+        fs::remove_dir_all(real).unwrap();
+    }
+
+    #[test]
     fn edit_is_unique_and_dirty_fail_closed() {
         let root = repo();
         let file = root.join("tracked.txt");
@@ -409,7 +504,7 @@ mod tests {
         let root = repo();
         let snap = snapshot(&root);
 
-        projects::invalidate_git_status_cache(&root);
+        projects::invalidate_git_status_cache_for_path(&root);
         let clean = projects::derive(&snap);
         assert!(!clean.projects[&root].dirty);
 

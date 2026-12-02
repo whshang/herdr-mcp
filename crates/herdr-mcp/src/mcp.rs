@@ -16651,25 +16651,17 @@ fn invalidate_git_status_after_broker_write(op: &str, value: &Value) {
     {
         return;
     }
-    // Codex 7030506844 P1: a rev-5 broker response has no `repo_identity`,
-    // and its `root` is one arbitrary alias of the touched repo. Prefix
-    // matching alone can miss cache entries recorded under a different
-    // alias, so the fallback must not trust ANY retained state.
-    let has_identity = value.get("repo_identity").and_then(Value::as_str).is_some();
-    if !has_identity {
-        crate::projects::invalidate_git_status_cache_all();
-        return;
-    }
-    let root = value
-        .get("root")
-        .or_else(|| value.get("repo_identity"))
-        .and_then(Value::as_str);
-    if let Some(root) = root {
-        let identity = value
-            .get("repo_identity")
-            .and_then(Value::as_str)
-            .map(std::path::Path::new);
-        crate::projects::invalidate_git_status_cache_matching(std::path::Path::new(root), identity);
+    // A rev-5 broker reports no `repo_identity`, and its `root` is one
+    // arbitrary alias of the touched repo (Codex 7030506844 P1). An empty,
+    // relative or missing identity or root proves no more than that, so any
+    // of those clears every entry instead of matching on a guess.
+    let root = crate::projects::absolute_path_field(value, "root");
+    let identity = crate::projects::absolute_path_field(value, "repo_identity");
+    match (root, identity) {
+        (Some(root), Some(identity)) => {
+            crate::projects::invalidate_git_status_cache_matching(root, Some(identity), true)
+        }
+        _ => crate::projects::invalidate_git_status_cache_all(),
     }
 }
 
@@ -18301,7 +18293,7 @@ mod tests {
             }],
         });
 
-        crate::projects::invalidate_git_status_cache(&root);
+        crate::projects::invalidate_git_status_cache_for_path(&root);
         crate::projects::reset_git_status_probe_count(&root);
         let clean = crate::projects::derive(&snapshot);
         assert!(!clean.projects[&root].dirty);
@@ -18340,6 +18332,65 @@ mod tests {
     /// broker response, Codex 7030506844 P1) | Then every retained entry is
     /// dropped — prefix matching alone cannot reach aliases of the touched
     /// repo, so nothing is trusted.
+    #[test]
+    fn user_broker_write_with_empty_identity_or_bad_root_clears_every_cached_status() {
+        // Same serialization as the rev-5 test: a clear-all poisons every
+        // in-flight probe, including other broker-cache tests'.
+        let _env_guard = crate::test_env::lock();
+        let fixture = std::env::temp_dir().join(format!(
+            "herdr-mcp-broker-bad-identity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let touched = fixture.join("touched");
+        let other = fixture.join("other");
+        for root in [&touched, &other] {
+            std::fs::create_dir_all(root).unwrap();
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "-q"])
+                    .current_dir(root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let snapshot = json!({
+            "panes": [
+                {"pane_id": "w1:p1", "workspace_id": "w1", "cwd": touched.to_string_lossy()},
+                {"pane_id": "w1:p2", "workspace_id": "w1", "cwd": other.to_string_lossy()}
+            ],
+            "agents": []
+        });
+        let canonical = std::fs::canonicalize(&touched).unwrap();
+        // Each result claims success but cannot prove which repository it
+        // wrote: an empty or relative identity, or a null or relative root.
+        let unproven = [
+            json!({"ok": true, "root": touched.to_string_lossy(), "repo_identity": ""}),
+            json!({"ok": true, "root": touched.to_string_lossy(), "repo_identity": "repo"}),
+            json!({"ok": true, "root": null, "repo_identity": canonical.to_string_lossy()}),
+            json!({"ok": true, "root": "touched", "repo_identity": canonical.to_string_lossy()}),
+        ];
+        for result in unproven {
+            crate::projects::invalidate_git_status_cache_all();
+            crate::projects::derive(&snapshot);
+            assert!(
+                crate::projects::git_status_cache_entry_count_for(&other) >= 1,
+                "fixture must seed the unrelated entry"
+            );
+            invalidate_git_status_after_broker_write("fs_write", &result);
+            assert_eq!(
+                crate::projects::git_status_cache_entry_count_for(&other),
+                0,
+                "an unproven location must clear every entry, not match a guess: {result}"
+            );
+        }
+        std::fs::remove_dir_all(&fixture).unwrap_or_default();
+    }
+
     #[test]
     fn user_rev5_broker_write_result_clears_every_cached_status() {
         // Serializes against the other broker-cache tests: the clear-all this
@@ -18463,7 +18514,7 @@ mod tests {
                 "cwd": root.to_string_lossy(),
             }],
         });
-        crate::projects::invalidate_git_status_cache(&root);
+        crate::projects::invalidate_git_status_cache_for_path(&root);
         crate::projects::reset_git_status_probe_count(&root);
         let clean = crate::projects::derive(&snapshot);
         assert!(!clean.projects[&root].dirty);
@@ -18554,7 +18605,7 @@ mod tests {
                 "cwd": root.to_string_lossy(),
             }],
         });
-        crate::projects::invalidate_git_status_cache(&root);
+        crate::projects::invalidate_git_status_cache_for_path(&root);
         crate::projects::reset_git_status_probe_count(&root);
         let dirty = crate::projects::derive(&snapshot);
         assert!(dirty.projects[&root].dirty);
@@ -18677,8 +18728,8 @@ mod tests {
                 "cwd": alias_b.to_string_lossy(),
             }],
         });
-        crate::projects::invalidate_git_status_cache(&alias_b);
-        crate::projects::invalidate_git_status_cache(&real);
+        crate::projects::invalidate_git_status_cache_for_path(&alias_b);
+        crate::projects::invalidate_git_status_cache_for_path(&real);
         crate::projects::reset_git_status_probe_count(&alias_b);
         let clean = crate::projects::derive(&snapshot_b);
         let cached_root = alias_b.clone();
@@ -18787,7 +18838,7 @@ mod tests {
                 "cwd": sub.to_string_lossy(),
             }],
         });
-        crate::projects::invalidate_git_status_cache(&sub);
+        crate::projects::invalidate_git_status_cache_for_path(&sub);
         crate::projects::reset_git_status_probe_count(&sub);
         let clean = crate::projects::derive(&snapshot);
         assert!(clean.projects[&sub].vcs == Some("git"), "{clean:?}");

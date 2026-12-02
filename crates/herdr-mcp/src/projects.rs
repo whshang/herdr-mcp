@@ -158,33 +158,6 @@ pub(crate) fn reset_git_status_probe_count(root: &Path) {
     }
 }
 
-/// Count live cache entries whose key shares a path prefix with `root`,
-/// regardless of expiry. Tests assert broker write invalidation
-/// deterministically: expired-but-kept entries keep counting, so a retained
-/// entry stays `>= 1` even when a route call outlasts the TTL, while a
-/// dropped entry reads `0`. Scoping by prefix keeps parallel tests' roots
-/// from polluting the count.
-#[cfg(test)]
-pub(crate) fn git_status_cache_entry_count_for(root: &Path) -> usize {
-    let identity = std::fs::canonicalize(root).ok();
-    GIT_STATUS_CACHE
-        .get()
-        .map(|cache| {
-            cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entries
-                .iter()
-                .filter(|(key, entry)| {
-                    root.starts_with(key.as_path())
-                        || key.starts_with(root)
-                        || (identity.is_some() && entry.repo_identity == identity)
-                })
-                .count()
-        })
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 pub(crate) fn git_status_probe_count(root: &Path) -> usize {
     GIT_STATUS_PROBES
@@ -206,12 +179,12 @@ fn git_status_cache_has(root: &Path) -> bool {
         .contains_key(root)
 }
 
-/// Count live cache entries whose key shares a path prefix or canonical
-/// spelling with `root`, regardless of expiry. Tests assert write
-/// invalidation deterministically: expired-but-kept entries keep counting,
-/// so a retained entry stays `>= 1` even when an observation point outlasts
-/// the TTL, while a dropped entry reads `0`. Scoping keeps parallel tests'
-/// roots from polluting the count.
+/// Count cache entries that belong to `root`, regardless of expiry: a key
+/// sharing a path prefix with it, a key whose canonical spelling equals its
+/// canonical path, or an entry recorded under the same repository identity.
+/// Expired-but-kept entries keep counting, so a retained entry stays `>= 1`
+/// even when an observation point outlasts the TTL, while a dropped entry
+/// reads `0`. Scoping keeps parallel tests' roots from polluting the count.
 #[cfg(test)]
 pub(crate) fn git_status_cache_entry_count_for(root: &Path) -> usize {
     let identity = std::fs::canonicalize(root).ok();
@@ -222,11 +195,15 @@ pub(crate) fn git_status_cache_entry_count_for(root: &Path) -> usize {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .entries
-                .keys()
-                .filter(|key| {
+                .iter()
+                .filter(|(key, entry)| {
                     root.starts_with(key.as_path())
                         || key.starts_with(root)
-                        || std::fs::canonicalize(key.as_path()).ok() == identity
+                        || identity.as_ref().is_some_and(|identity| {
+                            entry.repo_identity.as_ref() == Some(identity)
+                                || std::fs::canonicalize(key.as_path()).ok().as_ref()
+                                    == Some(identity)
+                        })
                 })
                 .count()
         })
@@ -687,27 +664,40 @@ fn cached_git_status(snapshot: &Value, root: &Path) -> Option<GitStatus> {
     }
 }
 
-/// Drop cached status evidence for every repository containing `path` (or
-/// nested under it) after a successful write. Used by write paths that know
-/// the touched filesystem path rather than the repository root.
+/// The single entry point for local writes (fs edit/write/patch, exec, text
+/// transfer, utility runs). A path the runtime may resolve becomes a canonical
+/// identity outside the cache lock, so a write through one symlink alias also
+/// drops entries cached under every other alias of the same repository. A path
+/// the runtime may not probe, that no longer exists, or that cannot be resolved
+/// carries no identity: only the keys around its own spelling are dropped. A
+/// local write never clears the whole cache and never touches entries recorded
+/// without an identity.
 pub fn invalidate_git_status_cache_for_path(path: &Path) {
-    let Some(cache) = GIT_STATUS_CACHE.get() else {
+    // Nothing has ever been probed (always true in a broker child), so there
+    // is nothing to drop: skip the filesystem resolution entirely.
+    if GIT_STATUS_CACHE.get().is_none() {
         return;
-    };
-    let mut state = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    state.invalidation_epoch += 1;
-    state
-        .entries
-        .retain(|key, _| !(path.starts_with(key) || key.starts_with(path)));
-    for (key, in_flight) in &state.in_flight {
-        if path.starts_with(key) || key.starts_with(path) {
-            in_flight
-                .invalidated
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
     }
+    let identity = local_write_identity(path);
+    invalidate_git_status_cache_matching(path, identity.as_deref(), false);
+}
+
+/// An absolute, non-empty path carried in a broker result field. Anything
+/// else (missing, `null`, empty, relative) is not evidence of a location.
+pub(crate) fn absolute_path_field<'a>(value: &'a Value, field: &str) -> Option<&'a Path> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+}
+
+fn local_write_identity(path: &Path) -> Option<PathBuf> {
+    if crate::macos_permissions::runtime_must_not_probe(path) || !path.exists() {
+        return None;
+    }
+    repo_identity_for(path)
 }
 
 /// Drop cached status evidence after a write when the caller knows the
@@ -722,8 +712,16 @@ pub fn invalidate_git_status_cache_for_path(path: &Path) {
 /// once the write carries an identity they are dropped conservatively —
 /// otherwise a `value=None` cache (e.g. a protected root whose broker probe
 /// failed transiently) keeps serving pre-write state until TTL
-/// (Codex 7037947948 P2).
-pub fn invalidate_git_status_cache_matching(root: &Path, repo_identity: Option<&Path>) {
+/// (Codex 7037947948 P2). That rule is `drop_unidentified`: a broker result
+/// names only one alias of the written repository, so it passes `true`; a
+/// local write passes `false`, because entries it cannot identify belong to
+/// paths it never touched and dropping them would clear unrelated status on
+/// every write.
+pub fn invalidate_git_status_cache_matching(
+    root: &Path,
+    repo_identity: Option<&Path>,
+    drop_unidentified: bool,
+) {
     let Some(cache) = GIT_STATUS_CACHE.get() else {
         return;
     };
@@ -736,8 +734,7 @@ pub fn invalidate_git_status_cache_matching(root: &Path, repo_identity: Option<&
             return false;
         };
         let Some(entry_identity) = entry_identity else {
-            // Unknown identity cannot rule out the written repo: drop it.
-            return true;
+            return drop_unidentified;
         };
         entry_identity.starts_with(identity) || identity.starts_with(entry_identity)
     };
@@ -757,33 +754,19 @@ pub fn invalidate_git_status_cache_matching(root: &Path, repo_identity: Option<&
     }
 }
 
-/// Drop cached status evidence for one repository after a successful write.
-pub fn invalidate_git_status_cache(root: &Path) {
-    let Some(cache) = GIT_STATUS_CACHE.get() else {
-        return;
-    };
-    let mut state = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    state.invalidation_epoch += 1;
-    state
-        .entries
-        .retain(|key, _| key != root && !key.starts_with(root));
-    for (key, in_flight) in &state.in_flight {
-        if key == root || key.starts_with(root) {
-            in_flight
-                .invalidated
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-}
-
 /// Drop ALL cached status evidence and poison every in-flight probe. Bounded
 /// and strictly conservative: used when a write completed but the responder
 /// could not report the touched repository (an old broker response without
 /// `repo_identity` — Codex 7030506844 P1). Any cache state retained past
 /// that point could alias the write's root, so nothing is trusted.
 pub fn invalidate_git_status_cache_all() {
+    // A process-wide clear races every test that asserts a cache hit, so in
+    // tests it must run under the same serialization guard those tests hold.
+    #[cfg(test)]
+    assert!(
+        crate::test_env::lock_is_held(),
+        "whole-cache clear outside test_env::lock()"
+    );
     let Some(cache) = GIT_STATUS_CACHE.get() else {
         return;
     };
@@ -936,12 +919,10 @@ fn broker_git_status(snapshot: &Value, root: &Path) -> Option<GitStatus> {
         changed_files,
         source: "tcc_broker",
         // The broker child resolves the canonical root where the runtime may
-        // not probe; trust its `repo_identity` verbatim so a write through
-        // another alias of this repository can invalidate this entry.
-        repo_identity: value
-            .get("repo_identity")
-            .and_then(Value::as_str)
-            .map(PathBuf::from),
+        // not probe, so its `repo_identity` lets a write through another alias
+        // invalidate this entry. An empty or relative identity is no identity;
+        // the entry then stays unidentified and any identified write drops it.
+        repo_identity: absolute_path_field(&value, "repo_identity").map(Path::to_path_buf),
     })
 }
 
@@ -1136,6 +1117,9 @@ mod tests {
 
     #[test]
     fn concurrent_derives_singleflight_one_git_status_probe() {
+        // Cache-hit assertions: serialize against tests that clear the whole
+        // git-status cache (they hold the same guard).
+        let _cache_guard = crate::test_env::lock();
         let root = temp_dir();
         fs::create_dir_all(&root).unwrap();
         assert!(
@@ -1147,7 +1131,7 @@ mod tests {
                 .success()
         );
         let snapshot = git_snapshot(&root);
-        invalidate_git_status_cache(&root);
+        invalidate_git_status_cache_for_path(&root);
         reset_git_status_probe_count(&root);
         let handles = (0..8)
             .map(|_| {
@@ -1178,7 +1162,7 @@ mod tests {
                 .success()
         );
         let snapshot = git_snapshot(&root);
-        invalidate_git_status_cache(&root);
+        invalidate_git_status_cache_for_path(&root);
         reset_git_status_probe_count(&root);
         let first = derive(&snapshot);
         assert!(!first.projects[&root].dirty);
@@ -1202,11 +1186,11 @@ mod tests {
                 .success()
         );
         let snapshot = git_snapshot(&root);
-        invalidate_git_status_cache(&root);
+        invalidate_git_status_cache_for_path(&root);
         let clean = derive(&snapshot);
         assert!(!clean.projects[&root].dirty);
         fs::write(root.join("created-by-exec.txt"), "changed").unwrap();
-        invalidate_git_status_cache(&root);
+        invalidate_git_status_cache_for_path(&root);
         let refreshed = derive(&snapshot);
         assert!(refreshed.projects[&root].dirty);
         assert_eq!(refreshed.projects[&root].changed_files, 1);
@@ -1227,7 +1211,7 @@ mod tests {
                 .success()
         );
         let snapshot = git_snapshot(&root);
-        invalidate_git_status_cache(&root);
+        invalidate_git_status_cache_for_path(&root);
         let clean = derive(&snapshot);
         assert!(!clean.projects[&root].dirty);
         // A write surface that only knows the touched path still drops the
@@ -1255,7 +1239,7 @@ mod tests {
                     .unwrap()
                     .success()
             );
-            invalidate_git_status_cache(root);
+            invalidate_git_status_cache_for_path(root);
         }
         derive(&git_snapshot(&repo));
         derive(&git_snapshot(&sibling));
@@ -1291,7 +1275,7 @@ mod tests {
                     .unwrap()
                     .success()
             );
-            invalidate_git_status_cache(root);
+            invalidate_git_status_cache_for_path(root);
             reset_git_status_probe_count(root);
         }
         let snapshot_a = git_snapshot(&root_a);
@@ -1312,6 +1296,9 @@ mod tests {
 
     #[test]
     fn wedged_probe_marker_is_released_and_waiters_recover() {
+        // Cache-hit assertions: serialize against tests that clear the whole
+        // git-status cache (they hold the same guard).
+        let _cache_guard = crate::test_env::lock();
         let root = temp_dir();
         fs::create_dir_all(&root).unwrap();
         assert!(
@@ -1322,7 +1309,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        invalidate_git_status_cache(&root);
+        invalidate_git_status_cache_for_path(&root);
         reset_git_status_probe_count(&root);
         // Simulate a probe that died without its cleanup: an orphan marker
         // with no live prober. A waiter must not block on it forever.
@@ -1401,7 +1388,7 @@ mod tests {
         }
         // The write lands while BOTH probes are parked post-computation.
         std::fs::write(root.join("written-after-probe.txt"), "dirty\n").unwrap();
-        invalidate_git_status_cache(&root);
+        invalidate_git_status_cache_for_path(&root);
         first.join().unwrap();
         second.join().unwrap();
         set_git_status_probe_delay(&root, None);
@@ -1467,7 +1454,7 @@ mod tests {
             );
             std::thread::yield_now();
         }
-        invalidate_git_status_cache_matching(&unrelated, None);
+        invalidate_git_status_cache_matching(&unrelated, None, true);
         handle.join().unwrap();
         set_git_status_probe_delay(&gone, None);
         assert_eq!(git_status_probe_count(&gone), 1, "exactly one probe ran");
@@ -1504,7 +1491,7 @@ mod tests {
         let probe_snapshot = snapshot.clone();
         let handle = std::thread::spawn(move || derive(&probe_snapshot));
         std::thread::sleep(Duration::from_millis(50));
-        invalidate_git_status_cache_matching(&unrelated, None);
+        invalidate_git_status_cache_matching(&unrelated, None, true);
         handle.join().unwrap();
         set_git_status_probe_delay(&root, None);
         assert!(
@@ -1561,7 +1548,7 @@ mod tests {
         // identity: A's entry cannot prove it is a different repo, so it must
         // drop rather than keep serving pre-write state until TTL.
         let identity = std::fs::canonicalize(&real).unwrap();
-        invalidate_git_status_cache_matching(&alias_b, Some(&identity));
+        invalidate_git_status_cache_matching(&alias_b, Some(&identity), true);
         assert_eq!(
             git_status_cache_entry_count_for(&alias_a),
             0,

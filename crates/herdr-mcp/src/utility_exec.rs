@@ -631,7 +631,7 @@ pub fn run_durable(
                     &working,
                 )
             };
-            projects::invalidate_git_status_cache(&effective_root);
+            projects::invalidate_git_status_cache_for_path(&effective_root);
             return finish_durable(store, reservation, request.intent, run);
         }
         #[cfg(not(unix))]
@@ -664,7 +664,7 @@ pub fn run_durable(
         timeout_ms,
         &working,
     );
-    projects::invalidate_git_status_cache(&effective_root);
+    projects::invalidate_git_status_cache_for_path(&effective_root);
     finish_durable(store, reservation, request.intent, run)
 }
 
@@ -3941,6 +3941,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_durable_write_invalidates_cached_git_status_for_next_derive() {
+        // Cache-hit assertions: serialize against tests that clear the whole
+        // git-status cache (they hold the same guard).
+        let _cache_guard = crate::test_env::lock();
         use std::process::Command;
 
         let base = native_test_dir();
@@ -4088,7 +4091,7 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
-        crate::projects::invalidate_git_status_cache(&root);
+        crate::projects::invalidate_git_status_cache_for_path(&root);
         crate::projects::reset_git_status_probe_count(&root);
         let clean = crate::projects::derive(&snapshot);
         assert!(!clean.projects[&root].dirty, "precondition: repo is clean");
