@@ -20,7 +20,8 @@ use super::{
     GITHUB_STATUS_METHOD, LOCAL_DESCRIBE_METHOD, LOCAL_LIST_METHOD, LOCAL_LOAD_METHOD,
     ORCHESTRATION_LEASE_ACQUIRE_METHOD, ORCHESTRATION_LEASE_LIST_METHOD,
     ORCHESTRATION_LEASE_RELEASE_METHOD, ORCHESTRATION_LEASE_RENEW_METHOD, PLANNING_ADVISE_METHOD,
-    REQUEST_STATUS_METHOD, TEXT_READ_METHOD, TEXT_WRITE_METHOD, VALIDATION_ADVISE_METHOD,
+    REQUEST_STATUS_METHOD, TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD, TERMINAL_SEARCH_METHOD,
+    TEXT_READ_METHOD, TEXT_WRITE_METHOD, VALIDATION_ADVISE_METHOD,
     WORK_MEMORY_APPEND_EVIDENCE_METHOD, WORK_MEMORY_APPEND_TURN_METHOD, WORK_MEMORY_BIND_METHOD,
     WORK_MEMORY_CHECKPOINT_PUT_METHOD, WORK_MEMORY_RESUME_METHOD, WORK_MEMORY_SEARCH_METHOD,
     WORK_PICKUP_METHOD, WORKSTATION_PREFLIGHT_METHOD, X_SEARCH_POSTS_METHOD, X_THREAD_READ_METHOD,
@@ -1349,6 +1350,68 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                 "empty": false
             }
         }),
+        json!({
+            "method": TERMINAL_LIST_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Explicit read-only terminal pane inventory across user-registered local tmux Unix sockets (config.terminals.tmux). Uses -N -S so absent sockets never auto-start a server, deduplicates linked windows while preserving all locations, and returns runtime='tmux' with fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"], "description": "Cross-machine routing is unsupported for tmux slice 1 and fails closed if provided."},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64, "description": "Optional registered tmux endpoint alias from config.terminals.tmux."},
+                    "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 200}
+                },
+                "required": [],
+                "empty": true
+            }
+        }),
+        json!({
+            "method": TERMINAL_READ_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Explicit read-only bounded capture-pane snapshot (visible or history) of one registered local tmux pane. Strips ANSI/OSC to plain text, reports complete/truncated/unavailable honesty markers, and returns runtime='tmux' with fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"]},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64},
+                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'tmux:%<pane_id>' or exact human selector 'tmux:<session>:<window>.<pane>'."},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Stable generation-bound reference returned by herdr_mcp.terminal.list."},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256},
+                    "source": {"type": ["string", "null"], "enum": ["visible", "history", null]},
+                    "lines": {"type": ["integer", "null"], "minimum": 1, "maximum": 2000},
+                    "max_bytes": {"type": ["integer", "null"], "minimum": 1, "maximum": 262144}
+                },
+                "required": [],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": TERMINAL_SEARCH_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Explicit read-only literal substring search over bounded plain-text snapshots of registered local tmux panes. Deduplicates linked windows and returns runtime='tmux' with fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"]},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64},
+                    "target": {"type": ["string", "null"], "maxLength": 256},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256},
+                    "query": {"type": "string", "minLength": 1, "maxLength": 512},
+                    "case_sensitive": {"type": ["boolean", "null"]},
+                    "source": {"type": ["string", "null"], "enum": ["visible", "history", null]},
+                    "lines": {"type": ["integer", "null"], "minimum": 1, "maximum": 2000},
+                    "max_bytes": {"type": ["integer", "null"], "minimum": 1, "maximum": 262144},
+                    "max_matches": {"type": ["integer", "null"], "minimum": 1, "maximum": 200},
+                    "max_panes": {"type": ["integer", "null"], "minimum": 1, "maximum": 50}
+                },
+                "required": ["query"],
+                "empty": false
+            }
+        }),
     ];
     let query = query.trim().to_ascii_lowercase();
     if query.is_empty() {
@@ -1430,5 +1493,18 @@ mod tests {
             json!("herdr_mcp_local"),
             "{send_schema}"
         );
+    }
+
+    #[test]
+    fn explicit_terminal_readonly_methods_are_advertised_with_read_only_access() {
+        for method in [
+            TERMINAL_LIST_METHOD,
+            TERMINAL_READ_METHOD,
+            TERMINAL_SEARCH_METHOD,
+        ] {
+            let schema = method_schema(method);
+            assert_eq!(schema["access"], json!("read_only"), "{schema}");
+            assert_eq!(schema["source"], json!("herdr_mcp_local"), "{schema}");
+        }
     }
 }
