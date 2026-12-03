@@ -2180,6 +2180,27 @@ impl StateStore {
             .map_err(|error| format!("cannot commit operation reservation release: {error}"))
     }
 
+    pub fn mark_operation_phase(
+        &mut self,
+        kind: &str,
+        idempotency_key: &str,
+        request_hash: &str,
+        op_id: &str,
+        phase: &str,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE operations
+                 SET phase = ?1, updated_at = ?2
+                 WHERE kind = ?3 AND idempotency_key = ?4 AND request_hash = ?5
+                   AND op_id = ?6 AND state = 'pending'",
+                params![phase, now_ms, kind, idempotency_key, request_hash, op_id],
+            )
+            .map_err(|error| format!("cannot update operation phase: {error}"))?;
+        Ok(())
+    }
+
     pub fn put_operation_ledger(&mut self, input: OperationLedgerInput<'_>) -> Result<(), String> {
         validate_operation_ledger_input(&input)?;
         let tx = self
