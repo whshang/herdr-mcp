@@ -4079,11 +4079,11 @@ fn rpc_call_line(
 
 /// Read one newline-delimited reply in chunks under a single total deadline.
 ///
-/// Before every chunk the socket read timeout is re-armed with the remaining
-/// budget, so the deadline is monotonic across the whole call rather than a
-/// per-read idle timeout. Bytes after the terminating newline are discarded: this
-/// client sends one request at a time and never subscribes to event streams, so a
-/// peer has nothing else to say on the connection.
+/// Before every chunk the socket is awaited with the remaining budget, so the
+/// deadline is monotonic across the whole call rather than a per-read idle
+/// timeout. Bytes after the terminating newline are discarded: this client sends
+/// one request at a time and never subscribes to event streams, so a peer has
+/// nothing else to say on the connection.
 fn read_hc_line(
     stream: &mut HcSocketStream,
     socket_path: &Path,
@@ -4093,12 +4093,16 @@ fn read_hc_line(
     let mut output = Vec::with_capacity(1024);
     let mut chunk = [0_u8; HC_READ_CHUNK_BYTES];
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        // #1124: readiness is awaited with `poll`, never by re-arming
+        // `SO_RCVTIMEO`. macOS rejects that `setsockopt` with `EINVAL` as soon as
+        // the peer has closed its end, which is exactly the state in which the
+        // next `read` would report a clean EOF; aborting on the arming error
+        // turned `unexpected_eof` into an unclassifiable transport error.
+        if !hc_wait_readable(stream, deadline)
+            .map_err(|error| map_hc_io_error(error, socket_path))?
+        {
             return Err(hc_deadline_exceeded(socket_path, call_timeout));
         }
-        hc_set_stream_read_timeout(stream, remaining)
-            .map_err(|error| map_hc_io_error(error, socket_path))?;
         let count = stream.read(&mut chunk).map_err(|error| {
             if matches!(
                 error.kind(),
@@ -4157,20 +4161,47 @@ fn hc_deadline_exceeded(socket_path: &Path, call_timeout: Duration) -> HerdrCore
     }
 }
 
+/// Wait until the connection answers without blocking, or the deadline passes.
+///
+/// Returns `true` when `read` is guaranteed to return without blocking and
+/// `false` when the remaining call budget is exhausted. A closed peer is a
+/// *ready* connection here (`POLLIN|POLLHUP`), so EOF stays a clean, classifiable
+/// `unexpected_eof` result instead of depending on a re-armable socket timeout
+/// (#1124).
 #[cfg(unix)]
-fn hc_set_stream_read_timeout(
-    stream: &mut HcSocketStream,
-    remaining: Duration,
-) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
+fn hc_wait_readable(stream: &HcSocketStream, deadline: Instant) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        // `poll` takes whole milliseconds; round up so a sub-millisecond budget
+        // still arms a real wait instead of spinning.
+        let millis = remaining.as_millis().max(1).min(i32::MAX as u128) as libc::c_int;
+        let mut descriptor = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // `poll` has no failure mode that affects memory safety.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, millis) };
+        if ready > 0 {
+            return Ok(true);
+        }
+        if ready == 0 {
+            return Ok(false);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 #[cfg(not(unix))]
-fn hc_set_stream_read_timeout(
-    _stream: &mut HcSocketStream,
-    _remaining: Duration,
-) -> std::io::Result<()> {
-    Ok(())
+fn hc_wait_readable(_stream: &HcSocketStream, _deadline: Instant) -> std::io::Result<bool> {
+    Ok(true)
 }
 
 fn hc_apply_write_budget(
@@ -5532,6 +5563,58 @@ mod tests {
         let methods_absent = herdr_core_methods(&absent, "");
         assert_eq!(methods_absent["code"], json!("herdr_core_unreachable"));
         assert_eq!(methods_absent["delivery_state"], json!("not_delivered"));
+    }
+
+    /// #1124: a peer that is already gone when the client starts waiting must
+    /// still be a clean, classifiable `unexpected_eof`.
+    ///
+    /// macOS rejects `setsockopt(SO_RCVTIMEO)` with `EINVAL` as soon as the peer
+    /// has closed its end, so the old per-chunk timeout re-arm aborted the call
+    /// with `herdr_core_socket_error` before `read` could report the EOF. The
+    /// peer here is guaranteed closed before the first wait (the fixture thread
+    /// joins first), which makes the regression deterministic instead of a race.
+    #[cfg(unix)]
+    #[test]
+    fn closed_peer_before_first_read_stays_unexpected_eof() {
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let mut attempt = 0_u32;
+        let mut read_from_closed_peer = |pending: &'static [u8]| {
+            attempt += 1;
+            let socket_path = PathBuf::from(format!(
+                "/tmp/hc-cold-{}-{}-{attempt}.sock",
+                std::process::id(),
+                nonce
+            ));
+            let _guard = crate::test_env::TempUnixSocketGuard::file(&socket_path);
+            let listener = UnixListener::bind(&socket_path).unwrap();
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                if !pending.is_empty() {
+                    stream.write_all(pending).unwrap();
+                    stream.flush().unwrap();
+                }
+                // The peer disappears before the client waits for a reply.
+                drop(stream);
+            });
+            let mut stream = connect_hc_socket(&socket_path, Duration::from_millis(500)).unwrap();
+            handle.join().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            read_hc_line(&mut stream, &socket_path, deadline, Duration::from_secs(5))
+                .map_err(|error| error.code)
+        };
+
+        // Pure EOF, and EOF behind a partial line that never gets its newline.
+        assert_eq!(read_from_closed_peer(b"").unwrap_err(), "unexpected_eof");
+        assert_eq!(
+            read_from_closed_peer(b"partial-without-newline").unwrap_err(),
+            "unexpected_eof"
+        );
     }
 
     /// #768 open question 4: unconditional first admission captures and checks
