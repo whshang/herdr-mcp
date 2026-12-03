@@ -10966,7 +10966,7 @@ mod tests {
         previous: Option<std::ffi::OsString>,
         // Held for the entire watch-off window; named `_lock` only to keep the
         // field alive, the drop order restores env before releasing it.
-        _lock: std::sync::MutexGuard<'static, ()>,
+        _lock: crate::test_env::TestEnvGuard,
     }
 
     impl Drop for SpawnWatchOff {

@@ -1333,12 +1333,11 @@ mod test_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::MutexGuard;
 
     /// Isolates HOME for the lifetime of one test. HOME and the mutation policy
     /// are process-global, so every test holds the crate-wide env lock.
     struct Home {
-        _guard: MutexGuard<'static, ()>,
+        _guard: crate::test_env::TestEnvGuard,
         root: PathBuf,
         previous: Option<OsString>,
     }

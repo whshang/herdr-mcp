@@ -631,7 +631,7 @@ pub fn run_durable(
                     &working,
                 )
             };
-            projects::invalidate_git_status_cache(&effective_root);
+            projects::invalidate_git_status_cache_for_path(&effective_root);
             return finish_durable(store, reservation, request.intent, run);
         }
         #[cfg(not(unix))]
@@ -664,7 +664,7 @@ pub fn run_durable(
         timeout_ms,
         &working,
     );
-    projects::invalidate_git_status_cache(&effective_root);
+    projects::invalidate_git_status_cache_for_path(&effective_root);
     finish_durable(store, reservation, request.intent, run)
 }
 
@@ -2201,8 +2201,12 @@ mod tests {
         let client = HerdrClient::new(&socket);
         let registry =
             ExecRegistry::new_with_client(base.join("state"), Some(client.clone())).unwrap();
-        let result =
-            start_private_pane_session(&client, &registry, "w1", Path::new("/tmp"), "sleep 30");
+        // A cwd of its own: the session-start invalidation resolves `/tmp` to
+        // `/private/tmp` on macOS, whose identity prefix covers every parallel
+        // test fixture under TMPDIR (Codex 7333351788 blocking 1).
+        let cwd = base.join("cwd");
+        fs::create_dir_all(&cwd).unwrap();
+        let result = start_private_pane_session(&client, &registry, "w1", &cwd, "sleep 30");
         assert_eq!(result["ok"], true);
         assert_eq!(result["backend"], "private_pane");
         assert_eq!(result["pane_id"], "w1:p9");
@@ -2500,8 +2504,12 @@ mod tests {
         let client = HerdrClient::new(&socket);
         let registry =
             ExecRegistry::new_with_client(base.join("state"), Some(client.clone())).unwrap();
+        // Isolated cwd; see the private-pane test above (Codex 7333351788
+        // blocking 1).
+        let cwd = base.join("cwd");
+        fs::create_dir_all(&cwd).unwrap();
         let started = registry
-            .start_in_existing_pane(Path::new("/tmp"), "sleep 30", "w1:p2")
+            .start_in_existing_pane(&cwd, "sleep 30", "w1:p2")
             .unwrap();
         let owner = started["session_id"].as_str().unwrap().to_owned();
         let shell_ready = PaneReadiness {
@@ -3941,6 +3949,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_durable_write_invalidates_cached_git_status_for_next_derive() {
+        // Cache-hit assertions: serialize against tests that clear the whole
+        // git-status cache (they hold the same guard).
+        let _cache_guard = crate::test_env::lock();
         use std::process::Command;
 
         let base = native_test_dir();
@@ -4088,7 +4099,7 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
-        crate::projects::invalidate_git_status_cache(&root);
+        crate::projects::invalidate_git_status_cache_for_path(&root);
         crate::projects::reset_git_status_probe_count(&root);
         let clean = crate::projects::derive(&snapshot);
         assert!(!clean.projects[&root].dirty, "precondition: repo is clean");

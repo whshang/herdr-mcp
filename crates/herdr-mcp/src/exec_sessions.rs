@@ -2772,6 +2772,26 @@ mod tests {
         ExecRegistry::new(path).unwrap()
     }
 
+    /// Isolated cwd for a spawned test session.
+    ///
+    /// A bare `/tmp` is not neutral: `ExecRegistry::start` invalidates the
+    /// git-status cache for the session's cwd, and `/tmp` canonicalizes to
+    /// `/private/tmp` on macOS. Every parallel test's fixture under
+    /// `TMPDIR=/private/tmp` shares that identity prefix, so spawning a session
+    /// there evicts unrelated cached entries and flakes the probe-count
+    /// assertions in `fs_mutation` / `projects` (Codex 7333351788 blocking 1).
+    /// One unique directory per spawn keeps each invalidation inside its own
+    /// fixture.
+    fn session_cwd() -> PathBuf {
+        let path = env::temp_dir().join(format!(
+            "herdr-mcp-exec-cwd-{}-{}",
+            std::process::id(),
+            NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
     /// #967: a failed `pane.close` during termination is reported and recorded
     /// on the session status instead of being folded into the session close.
     #[cfg(unix)]
@@ -3050,7 +3070,7 @@ mod tests {
     fn session_captures_output_and_exit() {
         let registry = registry();
         let started = registry
-            .start(Path::new("/tmp"), "printf out; printf err >&2; exit 7")
+            .start(&session_cwd(), "printf out; printf err >&2; exit 7")
             .unwrap();
         assert_eq!(started["phase"], "started");
         assert_eq!(started["progress"]["bytes_read"], 0);
@@ -3075,7 +3095,7 @@ mod tests {
         let registry = registry();
         let args = vec!["%s\\n".to_owned(), "$HOME;$(uname)* literal".to_owned()];
         let started = registry
-            .start_native_program(Path::new("/tmp"), "/usr/bin/printf", &args)
+            .start_native_program(&session_cwd(), "/usr/bin/printf", &args)
             .unwrap();
         assert_eq!(
             started["command"],
@@ -3097,7 +3117,7 @@ mod tests {
     fn small_success_stays_verbatim() {
         let registry = registry();
         let started = registry
-            .start(Path::new("/tmp"), "printf 'hello-exec\\n'")
+            .start(&session_cwd(), "printf 'hello-exec\\n'")
             .unwrap();
         let id = started["session_id"].as_str().unwrap().to_owned();
         let view = wait_until_closed(&registry, &id, "stdout", 65536);
@@ -3114,7 +3134,7 @@ mod tests {
         let registry = registry();
         let started = registry
             .start(
-                Path::new("/tmp"),
+                &session_cwd(),
                 "awk 'BEGIN{for(i=0;i<240;i++) print \"line-\" i}'",
             )
             .unwrap();
@@ -3148,7 +3168,7 @@ mod tests {
     fn uniform_json_success_compacts_but_chunk_reads_recover_raw_bytes() {
         let registry = registry();
         let command = r#"awk 'BEGIN{printf "["; for(i=0;i<600;i++){if(i)printf ","; printf "{\"id\":%d,\"name\":\"worker-%03d\",\"status\":\"idle\",\"workspace\":\"w1\"}",i,i}; printf "]"}'"#;
-        let started = registry.start(Path::new("/tmp"), command).unwrap();
+        let started = registry.start(&session_cwd(), command).unwrap();
         let id = started["session_id"].as_str().unwrap().to_owned();
         let view = wait_until_closed(&registry, &id, "stdout", 65_536);
         assert_eq!(view["exit_code"], 0);
@@ -3181,7 +3201,7 @@ mod tests {
         let registry = registry();
         let started = registry
             .start(
-                Path::new("/tmp"),
+                &session_cwd(),
                 "printf '[release-gate] Node tests\\n# tests 12\\n# pass 12\\n# fail 0\\n[release-gate] PASS phase=node\\n'",
             )
             .unwrap();
@@ -3205,7 +3225,7 @@ mod tests {
         let registry = registry();
         let started = registry
             .start(
-                Path::new("/tmp"),
+                &session_cwd(),
                 "printf 'FAILED test_release_gate\\n'; awk 'BEGIN{for(i=0;i<90;i++) print \"fail-\" i}'; exit 3",
             )
             .unwrap();
@@ -3231,7 +3251,7 @@ mod tests {
         let registry = registry();
         let started = registry
             .start(
-                Path::new("/tmp"),
+                &session_cwd(),
                 "awk 'BEGIN{for(i=0;i<25000;i++) print i, \"xxxxxxxxxxxxxxxxxxxx\"}'",
             )
             .unwrap();
@@ -3255,7 +3275,7 @@ mod tests {
         let registry = registry();
         let started = registry
             .start(
-                Path::new("/tmp"),
+                &session_cwd(),
                 "awk 'BEGIN{for(i=0;i<90;i++) print \"line-\" i}'; sleep 30",
             )
             .unwrap();
@@ -3288,7 +3308,7 @@ mod tests {
         let registry = registry();
         let started = registry
             .start(
-                Path::new("/tmp"),
+                &session_cwd(),
                 "awk 'BEGIN{for(i=0;i<40;i++) print \"prog-\" i}'; sleep 30",
             )
             .unwrap();
@@ -3399,7 +3419,7 @@ mod tests {
     #[test]
     fn kill_stops_long_session() {
         let registry = registry();
-        let started = registry.start(Path::new("/tmp"), "sleep 30").unwrap();
+        let started = registry.start(&session_cwd(), "sleep 30").unwrap();
         let id = started["session_id"].as_str().unwrap().to_owned();
         assert_eq!(registry.kill(&id)["killed"], true);
         for _ in 0..100 {
@@ -3420,7 +3440,7 @@ mod tests {
             NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
         ));
         let registry = ExecRegistry::new(path.clone()).unwrap();
-        let started = registry.start(Path::new("/tmp"), "sleep 30").unwrap();
+        let started = registry.start(&session_cwd(), "sleep 30").unwrap();
         let id = started["session_id"].as_str().unwrap();
         let store = StateStore::open_in_dir(&path, "state.db").unwrap();
         assert_eq!(
@@ -3743,7 +3763,7 @@ mod tests {
         let spool = pane_spool_paths(&id);
         write_pane_script(
             &script,
-            Path::new("/tmp"),
+            &session_cwd(),
             "printf out; printf err >&2; exit 7",
             &spool,
         )
@@ -3791,7 +3811,7 @@ mod tests {
             "printf 'marker-run\\n' >> {}; printf 'hello-stdout\\n'; printf 'hello-stderr\\n' >&2; exit 42",
             shell_quote(&marker_path.to_string_lossy())
         );
-        let started = registry.start(Path::new("/tmp"), &cmd).unwrap();
+        let started = registry.start(&session_cwd(), &cmd).unwrap();
         let id = started["session_id"].as_str().unwrap().to_owned();
 
         let initial_view = wait_until_closed(&registry, &id, "both", 65536);
@@ -4195,7 +4215,7 @@ mod tests {
 
         let started = registry
             .start(
-                Path::new("/tmp"),
+                &session_cwd(),
                 "awk 'BEGIN{for(i=0;i<4000;i++) print \"line-\" i, \"padding-01234567890123456789\"}'; exit 0",
             )
             .unwrap();
@@ -4254,7 +4274,7 @@ mod tests {
         let ids: Vec<String> = (0..SESSIONS)
             .map(|index| {
                 registry
-                    .start(Path::new("/tmp"), &format!("printf 'stress-{index}\\n'"))
+                    .start(&session_cwd(), &format!("printf 'stress-{index}\\n'"))
                     .unwrap()["session_id"]
                     .as_str()
                     .unwrap()
