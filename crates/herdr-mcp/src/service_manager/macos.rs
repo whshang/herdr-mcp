@@ -2614,15 +2614,26 @@ fn service_environment(
     generation: &PreparedGeneration,
 ) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
-    let preserve = [
-        "HERDR_MCP_BASE_URL",
-        "HERDR_MCP_CONTRACT_PROFILE",
-        "HERDR_SKILL_NETWORK",
-        "HERDR_SOCKET_PATH",
-        "PATH",
-    ];
+    let preserve = ["HERDR_MCP_BASE_URL", "HERDR_SOCKET_PATH", "PATH"];
     for key in preserve {
         if let Some(value) = inherited.get(key).filter(|value| !value.is_empty()) {
+            out.insert(key.to_owned(), value.clone());
+        }
+    }
+    // D11A: the plist no longer manufactures `HERDR_MCP_CONTRACT_PROFILE=epoch2`
+    // or `HERDR_SKILL_NETWORK=1`; the runtime already reports
+    // `contract_profile: "current"` and allows the skill network when the
+    // variable is absent (`skill.rs`). An explicit operator value is still
+    // carried over, but not the retired manufacturer defaults, so a stale pin
+    // cannot outlive the default it came from on every regenerated plist.
+    for (key, retired) in [
+        ("HERDR_MCP_CONTRACT_PROFILE", "epoch2"),
+        ("HERDR_SKILL_NETWORK", "1"),
+    ] {
+        if let Some(value) = inherited
+            .get(key)
+            .filter(|value| !value.is_empty() && value.as_str() != retired)
+        {
             out.insert(key.to_owned(), value.clone());
         }
     }
@@ -2634,18 +2645,6 @@ fn service_environment(
     out.insert("HERDR_MCP_TOKEN".to_owned(), token);
     out.insert("HERDR_MCP_HOST".to_owned(), "127.0.0.1".to_owned());
     out.insert("HERDR_MCP_PORT".to_owned(), paths.port.to_string());
-    out.insert(
-        "HERDR_MCP_CONTRACT_PROFILE".to_owned(),
-        out.get("HERDR_MCP_CONTRACT_PROFILE")
-            .cloned()
-            .unwrap_or_else(|| "epoch2".to_owned()),
-    );
-    out.insert(
-        "HERDR_SKILL_NETWORK".to_owned(),
-        out.get("HERDR_SKILL_NETWORK")
-            .cloned()
-            .unwrap_or_else(|| "1".to_owned()),
-    );
     out.insert(
         "HERDR_SOCKET_PATH".to_owned(),
         out.get("HERDR_SOCKET_PATH")
@@ -3982,6 +3981,54 @@ mod tests {
             home.join(".config/herdr/herdr.sock"),
         );
         (root, paths)
+    }
+
+    /// D11A: a regenerated plist no longer manufactures
+    /// `HERDR_MCP_CONTRACT_PROFILE=epoch2` / `HERDR_SKILL_NETWORK=1`. The runtime
+    /// defaults (`contract_profile: "current"`, skill network enabled) apply
+    /// when the variables are absent, while a deliberate operator value for the
+    /// same keys is still carried over.
+    #[test]
+    fn service_environment_drops_manufactured_defaults_but_keeps_explicit_overrides() {
+        let (_root, paths) = fixture();
+        let generation = prepare_generation(&paths).unwrap();
+
+        let fresh = service_environment(&paths, &BTreeMap::new(), &generation).unwrap();
+        assert!(
+            !fresh.contains_key("HERDR_MCP_CONTRACT_PROFILE"),
+            "{fresh:?}"
+        );
+        assert!(!fresh.contains_key("HERDR_SKILL_NETWORK"), "{fresh:?}");
+
+        // A plist written by an older installer keeps the retired defaults only
+        // until the next regeneration, which must drop them.
+        let retired = BTreeMap::from([
+            ("HERDR_MCP_CONTRACT_PROFILE".to_owned(), "epoch2".to_owned()),
+            ("HERDR_SKILL_NETWORK".to_owned(), "1".to_owned()),
+        ]);
+        let regenerated = service_environment(&paths, &retired, &generation).unwrap();
+        assert!(
+            !regenerated.contains_key("HERDR_MCP_CONTRACT_PROFILE"),
+            "{regenerated:?}"
+        );
+        assert!(!regenerated.contains_key("HERDR_SKILL_NETWORK"));
+
+        let explicit = BTreeMap::from([
+            (
+                "HERDR_MCP_CONTRACT_PROFILE".to_owned(),
+                "current".to_owned(),
+            ),
+            ("HERDR_SKILL_NETWORK".to_owned(), "0".to_owned()),
+        ]);
+        let kept = service_environment(&paths, &explicit, &generation).unwrap();
+        assert_eq!(
+            kept.get("HERDR_MCP_CONTRACT_PROFILE").map(String::as_str),
+            Some("current")
+        );
+        assert_eq!(
+            kept.get("HERDR_SKILL_NETWORK").map(String::as_str),
+            Some("0")
+        );
     }
 
     #[cfg(unix)]
