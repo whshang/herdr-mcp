@@ -7,7 +7,6 @@ import test from 'node:test';
 
 const url = new URL('../bin/watchdog.sh', import.meta.url);
 const script = await readFile(url, 'utf8');
-const cli = await readFile(new URL('../bin/herdr-mcp', import.meta.url), 'utf8');
 const workstationControlSkill = await readFile(new URL('../assets/herdr/skills/workstation-control/SKILL.md', import.meta.url), 'utf8');
 
 async function writeExecutable(path, text) {
@@ -332,14 +331,6 @@ test('herdr_skill policy pins bounded outage recovery and uncertain-mutation saf
   assert.match(workstationControlSkill, /delivery_state=not_delivered/);
   assert.match(workstationControlSkill, /Cross-transport recovery.*proven Edge non-delivery/s);
   assert.match(workstationControlSkill, /raw SSH is a final bootstrap\/recovery path/);
-});
-
-test('CLI still delegates Rust service lifecycle to the active runtime', () => {
-  assert.match(cli, /RUNTIME_BIN="\$HOME\/\.config\/herdr-mcp\/runtime\/current\/herdr-mcp"/);
-  assert.match(cli, /"\$RUNTIME_BIN" service status/);
-  assert.match(cli, /"\$RUNTIME_BIN" service "\$action"/);
-  assert.doesNotMatch(cli, /pgrep -f "dist\/server\.js"/);
-  assert.doesNotMatch(cli, /pkill -f "dist\/server\.js"/);
 });
 
 // ---- Link health layer (server healthy + Link unhealthy/offline) ----

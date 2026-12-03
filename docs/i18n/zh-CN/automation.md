@@ -179,11 +179,10 @@ stable runtime A
 
 ```bash
 bin/herdr-runtime-generation status
-bin/herdr-self-update status
-bin/herdr-self-update check
+herdr-mcp update check
 ```
 
-`herdr-self-update` 的目标是把“构建 candidate → 验证 → activate → 观察”自动化，而不是把当前运行目录直接覆盖掉。
+`herdr-mcp update` 的目标是把“获取 candidate → 验证 → activate → 观察”自动化，而不是把当前运行目录直接覆盖掉。
 
 它继承当前 contract profile，不负责：
 

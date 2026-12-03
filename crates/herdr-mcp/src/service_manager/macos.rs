@@ -22,17 +22,13 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-// Kept as named aliases so adoption/rollback and tests keep a single spelling
-// for the default production identities.
-#[allow(dead_code)]
+#[cfg(test)]
 const SERVICE_LABEL: &str = crate::instance::DEFAULT_SERVICE_LABEL;
 const WATCHDOG_LABEL: &str = crate::instance::DEFAULT_WATCHDOG_LABEL;
-/// Periodic Rust-era health sidecar. Deliberately distinct from the legacy
-/// Node `dev.herdr-mcp.watchdog` identity reserved for adoption/rollback.
-#[allow(dead_code)]
+#[cfg(test)]
 const HEALTH_WATCHDOG_LABEL: &str = crate::instance::DEFAULT_HEALTH_WATCHDOG_LABEL;
 const SERVICE_IMPL: &str = "rust-v1";
-#[allow(dead_code)]
+#[cfg(test)]
 const DEFAULT_PORT: u16 = crate::instance::DEFAULT_RUNTIME_PORT;
 const HEALTH_BUDGET: Duration = Duration::from_secs(10);
 const LAUNCHD_THROTTLE_SECONDS: u64 = 10;

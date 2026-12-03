@@ -366,7 +366,7 @@ bin/herdr-runtime-generation status
 
 确认 active/previous generation，再按 [Runtime A/B](runtime-self-upgrade.md) 回滚。
 
-如果 tool catalog / contract epoch 改了，这不是普通 A/B 问题，必须按 contract migration 单独处理。不要用 `herdr-self-update` 偷跨 epoch。
+如果 tool catalog / contract epoch 改了，这不是普通 A/B 问题，必须按 contract migration 单独处理。不要用 `herdr-mcp update` 偷跨 epoch。
 
 ## 症状：更新失败并报 `github_rate_limited`
 

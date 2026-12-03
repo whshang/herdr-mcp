@@ -1,27 +1,26 @@
 # tests/
 
-## Default suite (`npm test`)
+## Default suite (`npm run test:built`)
 
-Runs `npm run build`, then the built-runtime regression lane (`tests/*.test.mjs`) plus `tests/manual/background_bind_test.mjs`. CI/release gates that already built `dist/` use `npm run test:built` to avoid a duplicate TypeScript build.
+Runs the built-runtime regression lane (`tests/*.test.mjs`) plus `tests/manual/background_bind_test.mjs`. CI/release gates call `npm run test:built` directly; the historical `npm run build` TypeScript pre-step and the retired root `dist/` tests are gone.
 
-| File | Covers |
+| Area | Representative files |
 |---|---|
-| `herdr-skill.test.mjs` | Skill pointer + bundled fallback metadata |
-| `timeouts.test.mjs` | RPC timeout clamp (≤60s) |
-| `atomic-files.test.mjs` | `commitAtomic` rollback (new-file cleanup + backup restore) |
-| `exec-sessions.test.mjs` / `exec-both-order.test.mjs` | closed/signal + `stream=both` interleave |
-| `local-exec.test.mjs` | `herdr_exec` TaskGroup fallback backend (`runLocalShell`) |
-| `agent-visibility.test.mjs` / `patch.test.mjs` / `prompt-semantics.test.mjs` | allowlist, patch parse, TaskGroup classification |
+| Skill pointer + bundled metadata | `herdr-skill.test.mjs` |
+| Browser extension contracts | `browser-*`, `extension-*`, `page-assist-*`, `wake-hidden-timer-suspend.test.mjs` |
+| WebChat adapters | `chatgpt-*`, `claude-adapter.test.mjs`, `gemini-adapter.test.mjs`, `grok-adapter.test.mjs` |
+| Edge / Cloudflare surface | `cloudflare-*`, `contract-fixture.test.mjs`, `custom-domain-cutover-transaction.test.mjs` |
+| Release surface | `release-surface.test.mjs`, `release-notes.test.mjs`, `rust-release-*.test.mjs`, `runtime-generation-cli.test.mjs` |
+| Docs/command contracts | `docs-command-contract.test.mjs`, `cli-user-surface.test.mjs`, `platform-support-matrix.test.mjs`, `agent-install-doc.test.mjs` |
+| Gates | `lint-findings.test.mjs`, `test-policy-lint.test.mjs`, `ci-test-selection.test.mjs` |
 
 ## Manual / integration (`tests/manual/`)
 
-Most files here are not in `npm test`; `background_bind_test.mjs` is the deliberate exception. Run the others explicitly when needed:
+Most files here are not in `npm run test:built`; `background_bind_test.mjs` is the deliberate exception. Run the others explicitly when needed:
 
 | File | When |
 |---|---|
 | `extension_smoke.mjs` | Extension static + pure logic |
 | `background_bind_test.mjs` | Binding state machine with chrome mocks |
-| `l45_reap_project.mjs` / `test_reap_safety.mjs` / `test_p0crit.py` | Reap / project gates (advanced tools) |
-| `smoke_schema.mjs` / `smoke_state.mjs` | Ad-hoc schema/state probes |
 
-Prefer adding regressions to `*.test.mjs` so CI/`npm test` catches them.
+Prefer adding regressions to `*.test.mjs` so CI catches them.

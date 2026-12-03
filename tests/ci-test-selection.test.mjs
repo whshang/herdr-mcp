@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { classifyChangedFiles, listRootTestsWithoutBuiltDist } from "../scripts/select-ci-tests.mjs";
+import { classifyChangedFiles, listRootTests } from "../scripts/select-ci-tests.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -69,8 +69,7 @@ test("user changes Rust together with a cross-language or Node surface | Given a
     "contracts/epoch2.json",
     "edge/cloudflare/src/index.ts",
     "extension/background.js",
-    "src/version.ts",
-    "bin/herdr-self-update",
+    "bin/herdr-runtime-generation",
     "scripts/release-gate.sh",
     ".github/workflows/ci.yml",
     "tests/release-surface.test.mjs",
@@ -81,17 +80,10 @@ test("user changes Rust together with a cross-language or Node surface | Given a
   }
 });
 
-test("user keeps Rust-reading Node contracts in the rust gate | Given the root test directory | When the rust gate lists its Node tests | Then only tests importing the legacy root dist are dropped", () => {
-  const listed = listRootTestsWithoutBuiltDist();
+test("user keeps Rust-reading Node contracts in the rust gate | Given the root test directory | When the rust gate lists its Node tests | Then every root test is listed", () => {
+  const listed = listRootTests();
   const all = readdirSync(`${ROOT}/tests`).filter((name) => name.endsWith(".test.mjs")).map((name) => `tests/${name}`);
-  const dropped = all.filter((rel) => !listed.includes(rel));
-  assert.ok(dropped.length > 0);
-  for (const rel of dropped) {
-    assert.match(readFileSync(`${ROOT}/${rel}`, "utf8"), /["']\.\.\/dist\//, rel);
-  }
-  for (const rel of listed) {
-    assert.doesNotMatch(readFileSync(`${ROOT}/${rel}`, "utf8"), /["']\.\.\/dist\//, rel);
-  }
+  assert.deepEqual([...listed].sort(), [...all].sort());
   for (const rustContract of [
     "tests/release-surface.test.mjs",
     "tests/rust-release-manifest.test.mjs",

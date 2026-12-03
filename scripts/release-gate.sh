@@ -115,8 +115,6 @@ run_rust() {
 run_node() {
   log 'Install Node dependencies'
   npm ci
-  log 'Build Node runtime'
-  npm run build
   log 'Build documentation site'
   npm run build:site
 
@@ -156,9 +154,7 @@ run_git_diff_check() {
 run_hygiene() {
   log 'Shell syntax'
   bash -n \
-    bin/herdr-mcp \
     bin/watchdog.sh \
-    bin/lib/i18n.sh \
     scripts/ci-herdr-runtime.sh \
     scripts/ci-node-gate.sh \
     scripts/release-gate.sh \
