@@ -75,6 +75,7 @@ test("user reads the release tree | Given the CI, gate and publishing entrypoint
     ".github/workflows/windows-candidate.yml",
     ".github/workflows/pages.yml",
     ".github/workflows/cloudflare-edge.yml",
+    "scripts/edge-deploy-scope.mjs",
     "scripts/release-gate.sh",
     "scripts/ci-node-gate.sh",
     "scripts/select-ci-tests.mjs",
@@ -152,12 +153,32 @@ test("user tags a Rust release | Given the release workflow and shared gate | Wh
   assert.match(gate, /trap cleanup EXIT/, "shared gate must clean the isolated runtime on failure");
 });
 
-test("user deploys the Cloudflare Edge | Given the Cloudflare workflow | When the gates run | Then the frozen Edge gate precedes the root regression gate", async () => {
+test("user deploys the Cloudflare Edge | Given a completed CI run on main | When the production workflow is inspected | Then the Worker deploys only after a green CI conclusion inside the Edge scope", async () => {
   const workflow = await readFile(join(ROOT, ".github/workflows/cloudflare-edge.yml"), "utf8");
-  const frozenGate = workflow.indexOf("npm run test:edge");
-  const rootGate = workflow.indexOf("npm run test:built");
-  assert.ok(frozenGate >= 0, "workflow must run the frozen Edge gate");
-  assert.ok(rootGate > frozenGate, "root regression gate must follow the frozen Edge gate");
+  const ci = await readFile(join(ROOT, ".github/workflows/ci.yml"), "utf8");
+  // D13A: production waits for the shared gate instead of re-running it.
+  assert.match(ci, /^name: CI$/m, "the deployment trigger must name the CI workflow");
+  assert.match(workflow, /workflows: \["CI"\]/);
+  assert.match(workflow, /types: \[completed\]/);
+  assert.match(workflow, /github\.event\.workflow_run\.event == 'push'/);
+  assert.match(workflow, /github\.event\.workflow_run\.head_branch == 'main'/);
+  assert.match(workflow, /github\.event\.workflow_run\.conclusion == 'success'/);
+  assert.match(workflow, /^  workflow_dispatch:$/m, "manual dispatch must stay available");
+  assert.doesNotMatch(workflow, /^\s+push:$/m, "a push must not deploy without CI");
+  assert.doesNotMatch(workflow, /npm run test:edge\b/, "the frozen Edge gate is owned by CI");
+  assert.doesNotMatch(workflow, /npm run test:built/, "the root regression gate is owned by CI");
+  const nodeGate = await readFile(join(ROOT, "scripts/ci-node-gate.sh"), "utf8");
+  assert.match(
+    nodeGate,
+    /npm run test:edge:built/,
+    "the CI Node lane must still own the frozen Edge gate that production relies on",
+  );
+  assert.doesNotMatch(
+    workflow,
+    /ci-herdr-runtime\.sh/,
+    "test transport bootstrap must scope and gate nothing in the deploy workflow",
+  );
+  assert.match(workflow, /scripts\/edge-deploy-scope\.mjs/);
 });
 
 test("user traces a released binary | Given the Rust release workflow | When the build runs | Then the immutable source commit is embedded and the build is locked", async () => {

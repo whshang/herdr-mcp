@@ -1,15 +1,14 @@
 name: Cloudflare Edge production
 
+# D13A: production deployment is a follow-up of the shared `CI` workflow on
+# `main`, not a second independently-gated workflow. It therefore never repeats
+# the frozen Edge gate or the root regression gate (the green `CI` run it waits
+# for already owned both), and an unrelated push can no longer reach the Worker.
 on:
-  push:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches: [main]
-    paths:
-      - "edge/cloudflare/**"
-      - "!edge/cloudflare/**/*.md"
-      - "package.json"
-      - "package-lock.json"
-      - ".github/workflows/cloudflare-edge.yml"
-      - "scripts/ci-herdr-runtime.sh"
   workflow_dispatch:
 
 permissions:
@@ -20,33 +19,67 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  gate:
+  # Scope only. `workflow_run` cannot express `paths:`, so the retired push
+  # filter is re-applied to the verified commit's changed files:
+  #   edge/cloudflare/**, !edge/cloudflare/**/*.md, package.json,
+  #   package-lock.json, .github/workflows/cloudflare-edge.yml
+  # The pinned Herdr test-transport bootstrap is deliberately absent from that
+  # scope: it cannot change deployed Edge behavior, so touching it must not
+  # redeploy production.
+  scope:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
+    outputs:
+      in_scope: ${{ steps.edge_scope.outputs.in_scope }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - name: Start Herdr runtime (pinned, headless)
-        run: scripts/ci-herdr-runtime.sh start
-      - name: Frozen Edge/contract gate
-        run: npm run test:edge
-      - name: Root regression gate
-        run: npm run test:built
-      - name: Stop Herdr runtime
-        if: always()
-        run: scripts/ci-herdr-runtime.sh stop
+          fetch-depth: 1
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - name: Resolve Edge deploy scope
+        id: edge_scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            echo 'in_scope=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Deploy the commit CI verified, and only while it is still the tip of
+          # `main`: a newer push owns its own CI run and its own deployment, so a
+          # late-finishing older run must never roll production back.
+          main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha')"
+          if [ "${main_sha}" != "${HEAD_SHA}" ]; then
+            echo 'in_scope=false' >> "$GITHUB_OUTPUT"
+            printf 'superseded by %s, this run deploys nothing\n' "${main_sha}"
+            exit 0
+          fi
+          changed="$(mktemp)"
+          trap 'rm -f "${changed}"' EXIT
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}" \
+            --jq '.files[]?.filename' > "${changed}"
+          scope="$(node scripts/edge-deploy-scope.mjs < "${changed}")"
+          echo "in_scope=${scope}" >> "$GITHUB_OUTPUT"
+          printf 'edge deploy scope: %s\n' "${scope}"
 
   deploy:
-    needs: gate
+    needs: scope
+    if: needs.scope.outputs.in_scope == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: production
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22
