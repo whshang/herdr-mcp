@@ -1587,7 +1587,10 @@ fn parse_probe_output(raw: &str, sep: &str) -> Result<(u64, u64, String), TmuxEr
             "tmux probe output contained NUL byte",
         ));
     }
-    let line = raw.trim_end_matches('\n');
+    // Strip exactly one trailing newline, like `parse_list_panes_output` and
+    // `parse_atomic_capture_output` do. Stripping every trailing LF would accept a
+    // multi-line probe (`...3.4\n\n`) as a single record instead of failing closed.
+    let line = raw.strip_suffix('\n').unwrap_or(raw);
     if line.contains('\n') || line.contains('\r') {
         return Err(TmuxError::new(
             "ambiguous_format",
@@ -2422,10 +2425,12 @@ mod tests {
         assert_eq!(err.code, "ambiguous_format");
         assert!(err.message.contains("NUL"), "{}", err.message);
 
-        // Unexpected line break / carriage return.
+        // Unexpected line break / carriage return, including a doubled trailing LF
+        // that a multi-line probe would produce (exactly one trailing LF is allowed).
         for broken in [
             format!("4242{sep}1{sep}3.4\nextra\n"),
             format!("4242{sep}1{sep}3.4\r\n"),
+            format!("4242{sep}1{sep}3.4\n\n"),
         ] {
             let err = parse_probe_output(&broken, &sep).unwrap_err();
             assert_eq!(err.code, "ambiguous_format");
