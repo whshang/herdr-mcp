@@ -220,33 +220,35 @@ pub fn capture(
         .unwrap_or(wall_now);
     let expires_at = captured_at.saturating_add(TTL_SECS * 1000);
 
-    // Deduplicate by (conversation_id, file_id). A matching digest is idempotent;
-    // any other hit for the same pair is a conflict and must fail closed.
+    // Deduplicate by (conversation_id, file_id) and prune expired entries in
+    // the same pass to avoid rescanning the cache directory.
+    let mut entries = Vec::with_capacity(existing.len());
     for (metadata, _) in existing {
-        if metadata.conversation_id != conversation_id || metadata.file_id != file_id {
-            continue;
-        }
-        if metadata.expires_at <= wall_now {
+        let (bin_path, _) = entry_paths(&dir, &metadata.artifact_id);
+        if metadata.expires_at <= wall_now || !bin_path.is_file() {
             let _ = remove_entry(&dir, &metadata.artifact_id);
             continue;
         }
-        if metadata.sha256.eq_ignore_ascii_case(&sha256) && metadata.bytes == raw.len() {
-            // Refresh the TTL without creating a second entry. A refresh is a
-            // new capture event for eviction purposes, so it becomes newest.
-            let refreshed = CapturedArtifact {
-                artifact_id: metadata.artifact_id.clone(),
-                conversation_id: metadata.conversation_id.clone(),
-                file_id: metadata.file_id.clone(),
-                mime: mime.to_owned(),
-                bytes: metadata.bytes,
-                sha256: metadata.sha256.clone(),
-                captured_at,
-                expires_at,
-            };
-            write_meta(&dir, &refreshed)?;
-            return Ok(refreshed);
+        if metadata.conversation_id == conversation_id && metadata.file_id == file_id {
+            if metadata.sha256.eq_ignore_ascii_case(&sha256) && metadata.bytes == raw.len() {
+                // Refresh the TTL without creating a second entry. A refresh is a
+                // new capture event for eviction purposes, so it becomes newest.
+                let refreshed = CapturedArtifact {
+                    artifact_id: metadata.artifact_id.clone(),
+                    conversation_id: metadata.conversation_id.clone(),
+                    file_id: metadata.file_id.clone(),
+                    mime: mime.to_owned(),
+                    bytes: metadata.bytes,
+                    sha256: metadata.sha256.clone(),
+                    captured_at,
+                    expires_at,
+                };
+                write_meta(&dir, &refreshed)?;
+                return Ok(refreshed);
+            }
+            return Err("artifact_digest_conflict".to_owned());
         }
-        return Err("artifact_digest_conflict".to_owned());
+        entries.push(metadata);
     }
 
     let artifact_id = random_id()?;
@@ -261,14 +263,8 @@ pub fn capture(
         expires_at,
     };
 
-    // Bounded cache: prune expired, then evict oldest entries (by capture time)
-    // until a new entry fits both the count and total-byte budgets. Eviction is
-    // oldest-first so the newest captures survive.
-    prune_expired(config_dir)?;
-    let mut entries = scan_entries(&dir)?
-        .into_iter()
-        .map(|(metadata, _)| metadata)
-        .collect::<Vec<_>>();
+    // Bounded cache: evict oldest live entries (by capture time) until the new
+    // entry fits both the count and total-byte budgets.
     entries.sort_by_key(|entry| entry.captured_at); // oldest first
     let mut count = entries.len();
     let mut total = entries.iter().map(|entry| entry.bytes).sum::<usize>();
@@ -453,6 +449,10 @@ fn parse_meta(text: &str) -> Result<Option<CapturedArtifact>, String> {
 }
 
 fn find_meta(dir: &Path, artifact_id: &str) -> Result<Option<CapturedArtifact>, String> {
+    // `artifact_id` is interpolated into a filesystem path, so reject anything
+    // outside the generated id alphabet before touching the cache directory.
+    // Callers today validate first; keeping the guard here means a new caller
+    // cannot reintroduce path traversal.
     if validate_artifact_id(artifact_id).is_err() {
         return Ok(None);
     }
@@ -467,24 +467,6 @@ fn find_meta(dir: &Path, artifact_id: &str) -> Result<Option<CapturedArtifact>, 
         return Ok(None);
     };
     parse_meta(&text)
-}
-
-fn prune_expired(config_dir: &Path) -> Result<(), String> {
-    let Some(dir) = cache_dir_if_present(config_dir)? else {
-        return Ok(());
-    };
-    let now = now_millis();
-    for (metadata, _) in scan_entries(&dir)? {
-        if metadata.expires_at <= now {
-            let _ = remove_entry(&dir, &metadata.artifact_id);
-        }
-        // Drop entries whose payload file is missing (torn commit or manual tampering).
-        let (bin_path, _) = entry_paths(&dir, &metadata.artifact_id);
-        if !bin_path.is_file() {
-            let _ = remove_entry(&dir, &metadata.artifact_id);
-        }
-    }
-    Ok(())
 }
 
 /// Non-sensitive metadata for every live (unexpired, payload-present) artifact.

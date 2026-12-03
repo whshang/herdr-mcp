@@ -307,10 +307,11 @@ Generation 管理は、同じ public contract epoch 内の実装変更のため�
 ## セルフアップデート
 
 ```bash
-bin/herdr-self-update
+herdr-mcp update check
+herdr-mcp update apply
 ```
 
-監視付き updater は generation の activation を再利用し、public contract epoch を黙って跨るために使用してはなりません。
+Rust runtime 内の監視付き updater は generation の activation を再利用し、public contract epoch を黙って跨るために使用してはなりません。
 
 ## ワークステーションの Link
 

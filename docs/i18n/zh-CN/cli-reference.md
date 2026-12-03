@@ -332,10 +332,11 @@ bin/herdr-runtime-generation remove --generation <id>
 ## Self Update
 
 ```bash
-bin/herdr-self-update
+herdr-mcp update check
+herdr-mcp update apply
 ```
 
-受监督自升级复用 generation 机制。它适合在同一 public contract 下更新实现，不用于偷偷跨 contract epoch。
+受监督自升级（Rust runtime 内）复用 generation 机制。它适合在同一 public contract 下更新实现，不用于偷偷跨 contract epoch。
 
 如果 public tool catalog 发生不兼容变化，应走显式 contract migration，并在新的 ChatGPT conversation 验证新的 tool snapshot。
 

@@ -16,9 +16,9 @@ DETAILS="$(/usr/bin/codesign -dvvv --requirements - "$BINARY" 2>&1)" || fail 'co
 IDENTIFIER="$(printf '%s\n' "$DETAILS" | sed -n 's/^Identifier=//p' | head -n 1)"
 TEAM="$(printf '%s\n' "$DETAILS" | sed -n 's/^TeamIdentifier=//p' | head -n 1)"
 REQ="$(printf '%s\n' "$DETAILS" | sed -n 's/^# designated => //p' | head -n 1)"
-[[ "$IDENTIFIER" == dev.herdr.mcp.runtime ]] || fail "unexpected identifier: $IDENTIFIER"
+[[ "$IDENTIFIER" == dev.herdr.mcp ]] || fail "unexpected identifier: $IDENTIFIER"
 [[ "$TEAM" == "$EXPECTED_TEAM" ]] || fail "unexpected TeamIdentifier: $TEAM"
-[[ "$REQ" == *'identifier "dev.herdr.mcp.runtime"'* ]] || fail 'designated requirement does not bind stable identifier'
+[[ "$REQ" == *'identifier "dev.herdr.mcp"'* ]] || fail 'designated requirement does not bind stable identifier'
 [[ "$REQ" != cdhash* ]] || fail 'designated requirement is cdhash-bound'
 pass "stable identity identifier=$IDENTIFIER team=$TEAM"
 

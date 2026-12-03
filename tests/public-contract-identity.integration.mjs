@@ -3,11 +3,6 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import {
-  PUBLIC_CONTRACT_HASH as SELF_UPDATE_HASH,
-  PUBLIC_CONTRACT_PROFILE,
-  REQUIRED_TOOL_COUNT as SELF_UPDATE_TOOL_COUNT,
-} from "../bin/herdr-self-update";
-import {
   CONTRACT_EPOCH as DOMAIN_EPOCH,
   CONTRACT_HASH as DOMAIN_HASH,
   REQUIRED_TOOL_COUNT as DOMAIN_TOOL_COUNT,
@@ -49,11 +44,6 @@ test("user keeps runtime execution separate from public epochs | Given independe
   assert.equal(EDGE_HASH, EPOCH3_CONTRACT.contract_hash);
   assert.equal(EPOCH3_CONTRACT.tool_count, 19);
   assert.equal(EPOCH3_CONTRACT.tools.some((tool) => tool.name === "herdr_devices"), true);
-
-  // The legacy Node self-update path stays pinned to the frozen epoch-2 catalog.
-  assert.equal(SELF_UPDATE_HASH, frozenHash);
-  assert.equal(SELF_UPDATE_TOOL_COUNT, frozenCount);
-  assert.equal(PUBLIC_CONTRACT_PROFILE, "epoch2");
 
   // The cutover/domain probe follows the current runtime execution contract.
   assert.equal(DOMAIN_EPOCH, 6);

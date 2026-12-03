@@ -236,17 +236,6 @@ export function applyBrowserEvent(view = {}, event = {}) {
   return view;
 }
 
-// Backward-compatible pure test helper from the first Phase A model.
-export function applyPaneEvent(view = {}, event = {}) {
-  const pane = event.pane && typeof event.pane === "object" ? event.pane : event;
-  return applyBrowserEvent(view, {
-    ...event,
-    type: event.type || "pane_updated",
-    pane,
-    pane_id: event.pane_id || paneIdOf(pane),
-  });
-}
-
 export function boundedTail(text, limit = 2048) {
   const max = Math.max(0, Number(limit) || 0);
   const value = String(text || "");

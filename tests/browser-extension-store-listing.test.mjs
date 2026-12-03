@@ -38,8 +38,10 @@ test("Store copy describes the production safety and experimental boundaries", (
 
 test("Store package workflow prepares every main extension update without publishing it", async () => {
   const workflow = await readFile(join(root, ".github/workflows/extension-store.yml"), "utf8");
+  const testSelector = await readFile(join(root, "scripts/select-ci-tests.mjs"), "utf8");
   assert.match(workflow, /branches: \[main\]/);
   assert.match(workflow, /'extension\/\*\*'/);
+  assert.match(workflow, /scripts\/select-ci-tests\.mjs --list-extension-tests/);
   for (const suite of [
     "browser-control-plane.test.mjs",
     "chatgpt-artifact-capture.test.mjs",
@@ -49,13 +51,11 @@ test("Store package workflow prepares every main extension update without publis
     "options-i18n.test.mjs",
     "queued-insert.test.mjs",
   ]) {
-    assert.match(workflow, new RegExp(suite.replaceAll(".", "\\.")), suite);
+    assert.match(testSelector, new RegExp(suite.replaceAll(".", "\\.")), suite);
   }
   assert.match(workflow, /tests\/manual\/extension_smoke\.mjs/);
   assert.match(workflow, /tests\/manual\/background_bind_test\.mjs/);
-  const buildIndex = workflow.indexOf("npm run build");
-  const testIndex = workflow.indexOf("node --test");
-  assert.ok(buildIndex >= 0 && testIndex > buildIndex, "Store workflow builds untracked TypeScript output before tests");
+  assert.match(workflow, /node --test/);
   assert.match(workflow, /scripts\/pack-extension\.mjs --out-dir store-artifact/);
   assert.match(workflow, /contracts\/browser-extension-store\.json/);
   assert.match(workflow, /actions\/upload-artifact@v4/);

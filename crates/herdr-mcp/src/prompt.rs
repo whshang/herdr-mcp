@@ -5310,10 +5310,11 @@ fn release_persisted(
 /// Such failures release the reservation so a same-key retry re-executes;
 /// anything carrying resource markers, a claimed submission, or an
 /// uncertain/delivered state keeps its persisted record so replay or resume
-/// can still reach it. `resumable` checkpoints persist unconditionally:
-/// releasing them would destroy the state a `DispatchReservation::Known`
-/// retry resumes from, and `result_created_spawn_resources` deliberately
-/// excludes them.
+/// can still reach it. `resumable` checkpoints persist unconditionally because
+/// releasing them would destroy the state a `DispatchReservation::Known` retry
+/// resumes from; that is enforced here by the explicit
+/// `resumable != true` requirement below, not by `result_spawn_resource_marks`
+/// (which only classifies results that already carry spawn resources).
 fn prompt_result_created_nothing(result: &Value) -> bool {
     result.get("ok").and_then(Value::as_bool) == Some(false)
         && result.get("resumable").and_then(Value::as_bool) != Some(true)

@@ -9,7 +9,7 @@
 > Base: `origin/main` @ `2cec2c49`
 >
 > Authority: [`v1.1-browser-adapter-platform.md`](v1.1-browser-adapter-platform.md) §1, §3.1;
-> [`../releases/1.1-feature-list.md`](../releases/1.1-feature-list.md) §2, §4 (gate 8, gate 10)
+> [`../releases/v1.1.0.md`](../releases/v1.1.0.md) § gates (8, 10)
 >
 > Related open work: PR [#666](https://github.com/whshang/herdr-mcp/pull/666) (browser
 > security/dispatch qualification), issues
