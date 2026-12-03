@@ -3783,13 +3783,27 @@ fn connect_hc_socket(
     // #768: the pinned path is not an identity. Verify the peer's OS
     // credential before the first `hello` byte can be written.
     verify_hc_peer_uid(&stream, socket_path)?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|error| map_hc_io_error(error, socket_path))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|error| map_hc_io_error(error, socket_path))?;
+    // No read timeout is armed here: `hc_wait_readable` owns the monotonic call
+    // budget on the read path, and macOS rejects `setsockopt(SO_RCVTIMEO)` with
+    // `EINVAL` once the peer has closed its end (#1124) — a redundant arming
+    // call would turn a clean EOF into a connection error.
+    hc_arm_write_timeout(&stream, timeout).map_err(|error| map_hc_io_error(error, socket_path))?;
     Ok(stream)
+}
+
+/// Arm `SO_SNDTIMEO`, tolerating the terminal-connection rejection.
+///
+/// macOS returns `EINVAL` from `setsockopt` once the peer has closed its end
+/// (#1124). That state cannot block the following `write`: the kernel fails it
+/// immediately, so the real outcome must come from the write itself (`EPIPE` →
+/// `herdr_core_socket_error`) instead of from an arming call that is only a
+/// liveness guard. Every other arming failure stays fatal.
+#[cfg(unix)]
+fn hc_arm_write_timeout(stream: &HcSocketStream, timeout: Duration) -> std::io::Result<()> {
+    match stream.set_write_timeout(Some(timeout.max(Duration::from_millis(1)))) {
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        other => other,
+    }
 }
 
 /// OS-verified peer identity for one `herdr-core` Unix socket connection (#768).
@@ -4214,9 +4228,7 @@ fn hc_apply_write_budget(
         return Err(hc_deadline_exceeded(socket_path, Duration::ZERO));
     }
     #[cfg(unix)]
-    stream
-        .set_write_timeout(Some(remaining.max(Duration::from_millis(1))))
-        .map_err(|error| map_hc_io_error(error, socket_path))?;
+    hc_arm_write_timeout(stream, remaining).map_err(|error| map_hc_io_error(error, socket_path))?;
     #[cfg(not(unix))]
     let _ = (stream, socket_path);
     Ok(())
@@ -5565,55 +5577,106 @@ mod tests {
         assert_eq!(methods_absent["delivery_state"], json!("not_delivered"));
     }
 
-    /// #1124: a peer that is already gone when the client starts waiting must
-    /// still be a clean, classifiable `unexpected_eof`.
-    ///
-    /// macOS rejects `setsockopt(SO_RCVTIMEO)` with `EINVAL` as soon as the peer
-    /// has closed its end, so the old per-chunk timeout re-arm aborted the call
-    /// with `herdr_core_socket_error` before `read` could report the EOF. The
-    /// peer here is guaranteed closed before the first wait (the fixture thread
-    /// joins first), which makes the regression deterministic instead of a race.
+    /// #1124 fixture: a connected `herdr-core`-style socket whose peer accepted
+    /// the connection, optionally buffered `pending` bytes, and then closed —
+    /// but only after `connect_hc_socket` returned. The handshake removes the
+    /// race between the peer closing and the client arming the connection, so a
+    /// failure can only come from the read/write path under test.
     #[cfg(unix)]
-    #[test]
-    fn closed_peer_before_first_read_stays_unexpected_eof() {
+    fn connect_to_closed_peer(
+        label: &str,
+        pending: &'static [u8],
+    ) -> (
+        HcSocketStream,
+        PathBuf,
+        crate::test_env::TempUnixSocketGuard,
+    ) {
         use std::io::Write;
         use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
 
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let mut attempt = 0_u32;
-        let mut read_from_closed_peer = |pending: &'static [u8]| {
-            attempt += 1;
-            let socket_path = PathBuf::from(format!(
-                "/tmp/hc-cold-{}-{}-{attempt}.sock",
-                std::process::id(),
-                nonce
-            ));
-            let _guard = crate::test_env::TempUnixSocketGuard::file(&socket_path);
-            let listener = UnixListener::bind(&socket_path).unwrap();
-            let handle = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                if !pending.is_empty() {
-                    stream.write_all(pending).unwrap();
-                    stream.flush().unwrap();
-                }
-                // The peer disappears before the client waits for a reply.
-                drop(stream);
-            });
-            let mut stream = connect_hc_socket(&socket_path, Duration::from_millis(500)).unwrap();
-            handle.join().unwrap();
+        let socket_path = PathBuf::from(format!(
+            "/tmp/hc-cold-{label}-{}-{nonce}.sock",
+            std::process::id()
+        ));
+        let guard = crate::test_env::TempUnixSocketGuard::file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        // The peer reports the accepted connection, then waits for the client to
+        // finish connecting before it disappears.
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (close_tx, close_rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            accepted_tx.send(()).unwrap();
+            if !pending.is_empty() {
+                stream.write_all(pending).unwrap();
+                stream.flush().unwrap();
+            }
+            close_rx.recv().unwrap();
+            drop(stream);
+        });
+        let stream = connect_hc_socket(&socket_path, Duration::from_millis(500)).unwrap();
+        accepted_rx.recv().unwrap();
+        // Only now, with the client's socket fully configured, may the peer
+        // close; `join` then guarantees the close happened before the I/O.
+        close_tx.send(()).unwrap();
+        handle.join().unwrap();
+        (stream, socket_path, guard)
+    }
+
+    /// #1124: a peer that is already gone when the client starts waiting must
+    /// still be a clean, classifiable `unexpected_eof`.
+    ///
+    /// macOS rejects `setsockopt` with `EINVAL` once the peer has closed its end,
+    /// so the old per-chunk timeout re-arm aborted the call with
+    /// `herdr_core_socket_error` before `read` could report the EOF.
+    #[cfg(unix)]
+    #[test]
+    fn closed_peer_before_first_read_stays_unexpected_eof() {
+        let read_code = |label: &str, pending: &'static [u8]| {
+            let (mut stream, socket_path, _guard) = connect_to_closed_peer(label, pending);
             let deadline = Instant::now() + Duration::from_secs(5);
             read_hc_line(&mut stream, &socket_path, deadline, Duration::from_secs(5))
                 .map_err(|error| error.code)
         };
 
         // Pure EOF, and EOF behind a partial line that never gets its newline.
-        assert_eq!(read_from_closed_peer(b"").unwrap_err(), "unexpected_eof");
+        assert_eq!(read_code("eof", b"").unwrap_err(), "unexpected_eof");
         assert_eq!(
-            read_from_closed_peer(b"partial-without-newline").unwrap_err(),
+            read_code("partial", b"partial-without-newline").unwrap_err(),
             "unexpected_eof"
+        );
+    }
+
+    /// #1124: arming the write timeout on a connection the peer already closed
+    /// must not become the reported failure.
+    ///
+    /// macOS rejects that `setsockopt` with `EINVAL` in exactly this state, so the
+    /// arming stays best-effort and the real `write` outcome is what gets
+    /// classified (a transport error, never a clean EOF or a timeout).
+    #[cfg(unix)]
+    #[test]
+    fn closed_peer_write_arming_is_best_effort_and_the_write_reports_the_real_error() {
+        use std::io::Write;
+
+        let (mut stream, socket_path, _guard) = connect_to_closed_peer("write", b"");
+        hc_arm_write_timeout(&stream, Duration::from_millis(500))
+            .expect("arming a closed connection must not fail the call");
+        let error = stream
+            .write_all(b"{\"jsonrpc\":\"2.0\"}\n")
+            .expect_err("a write to a closed peer cannot succeed");
+        assert_ne!(
+            error.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "the write must report the transport failure, not an arming argument error: {error}"
+        );
+        assert_eq!(
+            map_hc_io_error(error, &socket_path).code,
+            "herdr_core_socket_error"
         );
     }
 
