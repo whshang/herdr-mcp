@@ -12,7 +12,10 @@ on:
   workflow_dispatch:
 
 permissions:
+  # `contents: read` for the commit/compare API, `actions: read` to look up the
+  # previous successful run of this workflow that owns the deploy baseline.
   contents: read
+  actions: read
 
 concurrency:
   group: cloudflare-edge-production
@@ -20,9 +23,13 @@ concurrency:
 
 jobs:
   # Scope only. `workflow_run` cannot express `paths:`, so the retired push
-  # filter is re-applied to the verified commit's changed files:
+  # filter is re-applied to the change set between the commit this workflow last
+  # deployed successfully and the commit the green `CI` run just verified:
   #   edge/cloudflare/**, !edge/cloudflare/**/*.md, package.json,
   #   package-lock.json, .github/workflows/cloudflare-edge.yml
+  # The baseline matters: a single-commit diff misses an Edge change that an
+  # older commit introduced before a later non-Edge commit became the tip, so
+  # only the cumulative range answers "is production behind main?".
   # The pinned Herdr test-transport bootstrap is deliberately absent from that
   # scope: it cannot change deployed Edge behavior, so touching it must not
   # redeploy production.
@@ -62,13 +69,52 @@ jobs:
             printf 'superseded by %s, this run deploys nothing\n' "${main_sha}"
             exit 0
           fi
+          # Baseline: the commit of the last successful run of this workflow on
+          # `main`. A run is only successful when its deploy job ran or the scope
+          # job proved the cumulative range had nothing deployable, so the
+          # baseline never skips undeployed Edge changes.
+          last_deployed="$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/cloudflare-edge.yml/runs?branch=main&status=success&per_page=1" \
+            --jq '.workflow_runs[0].head_sha // ""' 2>/dev/null || true)"
+          if [ "${last_deployed}" = "${HEAD_SHA}" ]; then
+            echo 'in_scope=false' >> "$GITHUB_OUTPUT"
+            printf 'commit %s is already deployed\n' "${HEAD_SHA}"
+            exit 0
+          fi
           changed="$(mktemp)"
           trap 'rm -f "${changed}"' EXIT
-          gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}" \
-            --jq '.files[]?.filename' > "${changed}"
-          scope="$(node scripts/edge-deploy-scope.mjs < "${changed}")"
-          echo "in_scope=${scope}" >> "$GITHUB_OUTPUT"
-          printf 'edge deploy scope: %s\n' "${scope}"
+          in_scope=""
+          if [ -n "${last_deployed}" ]; then
+            # Compare reports the cumulative files; anything unreadable, diverged
+            # or truncated is unknown, and unknown must deploy rather than let
+            # production fall behind silently.
+            summary="$(gh api \
+              "repos/${GITHUB_REPOSITORY}/compare/${last_deployed}...${HEAD_SHA}" \
+              --jq '[.status, ((.files // []) | length)] | @tsv' 2>/dev/null || true)"
+            status="${summary%%$'\t'*}"
+            count="${summary##*$'\t'}"
+            if [ -z "${summary}" ] || [ "${status}" != "ahead" ] || [ "${count}" = "0" ] || [ "${count}" -ge 300 ]; then
+              in_scope=true
+              printf 'cumulative range %s...%s is unreadable, empty or truncated (%s/%s); deploying\n' \
+                "${last_deployed}" "${HEAD_SHA}" "${status:-none}" "${count:-none}"
+            else
+              gh api "repos/${GITHUB_REPOSITORY}/compare/${last_deployed}...${HEAD_SHA}" \
+                --jq '.files[]?.filename' > "${changed}"
+              in_scope="$(node scripts/edge-deploy-scope.mjs < "${changed}")"
+            fi
+          else
+            # No previous successful run: fall back to this commit's own files and
+            # deploy when even that is unreadable.
+            if gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}" \
+              --jq '.files[]?.filename' > "${changed}" 2>/dev/null; then
+              in_scope="$(node scripts/edge-deploy-scope.mjs < "${changed}")"
+            else
+              in_scope=true
+              printf 'no deploy baseline and %s is unreadable; deploying\n' "${HEAD_SHA}"
+            fi
+          fi
+          echo "in_scope=${in_scope}" >> "$GITHUB_OUTPUT"
+          printf 'edge deploy scope: %s\n' "${in_scope}"
 
   deploy:
     needs: scope

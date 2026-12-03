@@ -179,6 +179,25 @@ test("user deploys the Cloudflare Edge | Given a completed CI run on main | When
     "test transport bootstrap must scope and gate nothing in the deploy workflow",
   );
   assert.match(workflow, /scripts\/edge-deploy-scope\.mjs/);
+  // R1: the scope is the cumulative range since the last deployed commit, so an
+  // Edge change behind a later unrelated tip commit cannot be skipped silently.
+  assert.match(workflow, /actions: read/, "the baseline query needs the Actions API");
+  assert.match(
+    workflow,
+    /actions\/workflows\/cloudflare-edge\.yml\/runs\?branch=main&status=success/,
+    "the deploy baseline is this workflow's last successful run on main",
+  );
+  assert.match(workflow, /compare\/\$\{last_deployed\}\.\.\.\$\{HEAD_SHA\}/);
+  assert.match(
+    workflow,
+    /is already deployed/,
+    "re-running on an already deployed commit must not redeploy",
+  );
+  assert.match(
+    workflow,
+    /unreadable, empty or truncated/,
+    "an unknown or truncated range must fail open and deploy",
+  );
 });
 
 test("user traces a released binary | Given the Rust release workflow | When the build runs | Then the immutable source commit is embedded and the build is locked", async () => {

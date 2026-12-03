@@ -6,7 +6,11 @@
  * `CI` workflow instead of a second, independently gated `push` workflow, so a
  * deploy can no longer start before CI on `main` is green. `workflow_run` has no
  * `paths:` filter, so the scope the retired `push` trigger used to provide is
- * reproduced here from the changed files of the verified commit:
+ * re-applied here to the change set between the commit this workflow last
+ * deployed (its last successful run on `main`) and the commit the green `CI` run
+ * verified — the cumulative range, not one commit's own diff, because an Edge
+ * change can be introduced by a commit that a later non-Edge commit replaces at
+ * the tip:
  *
  *   edge/cloudflare/**                        Edge Worker, scripts, tests, config
  *   !edge/cloudflare/**\/*.md                 Edge documentation only
@@ -18,8 +22,8 @@
  * bootstraps the pinned test transport and cannot change deployed Edge behavior,
  * so touching it must not redeploy production.
  *
- * Usage:
- *   gh api repos/<owner>/<repo>/commits/<sha> --jq '.files[]?.filename' \
+ * Usage (one changed path per line on stdin):
+ *   gh api repos/<owner>/<repo>/compare/<deployed>...<head> --jq '.files[]?.filename' \
  *     | node scripts/edge-deploy-scope.mjs
  *
  * Prints `true` when the change set must reach production and `false` when it
@@ -36,8 +40,8 @@ const EDGE_DEPLOY_EXACT_PATHS = new Set([
 ]);
 
 /**
- * The commit API truncates its `files` list at this many entries, so a change
- * set of that size is only partially visible.
+ * The commit/compare API truncates its `files` list at this many entries, so a
+ * change set of that size is only partially visible.
  */
 const COMMIT_FILES_PAGE_LIMIT = 300;
 

@@ -40,6 +40,19 @@ test("user touches the test transport bootstrap | Given scripts/ci-herdr-runtime
   assert.equal(decidesEdgeDeploy(["scripts/ci-herdr-runtime.sh", "crates/herdr-mcp/src/main.rs"]), false);
 });
 
+test("user leaves an Edge change behind a later unrelated commit | Given the cumulative change set since the last deployed commit | When the deploy scope runs | Then the pending Edge change still deploys", () => {
+  // The commit that introduced the Edge change may no longer be the tip, so the
+  // scope is fed the range since the last deployed commit, not one diff.
+  assert.equal(
+    decidesEdgeDeploy([
+      "edge/cloudflare/src/index.ts",
+      "docs/i18n/en/automation.md",
+      "crates/herdr-mcp/src/main.rs",
+    ]),
+    true,
+  );
+});
+
 test("user changes an unrelated surface | Given docs, Rust or extension files | When the deploy scope runs | Then production is left alone", () => {
   assert.equal(decidesEdgeDeploy(["docs/i18n/en/automation.md"]), false);
   assert.equal(decidesEdgeDeploy(["crates/herdr-mcp/src/runtime_adapter.rs"]), false);
