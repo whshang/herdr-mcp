@@ -321,9 +321,11 @@ test("user Linux CI stays schedulable | Given the CI workflow | When Linux jobs 
     assert.ok(match, `${workflowLabel} must declare a ${name} job`);
     return match[1];
   };
-  // Extract only this job's own `runs-on`, tolerating a trailing `#` comment.
+  // Extract only this job's own `runs-on`, anchored to the whole line so a scalar
+  // that merely starts with the expected image (`ubuntu-24.04#custom`, or
+  // `ubuntu-24.04 custom` where `#` is not a YAML comment) can never pass.
   const runsOn = (block, label) => {
-    const match = block.match(/^\s{4}runs-on:[ \t]*([^\s#]+)/m);
+    const match = block.match(/^[ ]{4}runs-on:[ \t]*(\S+)(?:[ \t]+#.*)?[ \t]*$/m);
     assert.ok(match, `${label} must pin a runs-on label`);
     return match[1];
   };
