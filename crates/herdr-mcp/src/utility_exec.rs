@@ -2201,8 +2201,12 @@ mod tests {
         let client = HerdrClient::new(&socket);
         let registry =
             ExecRegistry::new_with_client(base.join("state"), Some(client.clone())).unwrap();
-        let result =
-            start_private_pane_session(&client, &registry, "w1", Path::new("/tmp"), "sleep 30");
+        // A cwd of its own: the session-start invalidation resolves `/tmp` to
+        // `/private/tmp` on macOS, whose identity prefix covers every parallel
+        // test fixture under TMPDIR (Codex 7333351788 blocking 1).
+        let cwd = base.join("cwd");
+        fs::create_dir_all(&cwd).unwrap();
+        let result = start_private_pane_session(&client, &registry, "w1", &cwd, "sleep 30");
         assert_eq!(result["ok"], true);
         assert_eq!(result["backend"], "private_pane");
         assert_eq!(result["pane_id"], "w1:p9");
@@ -2500,8 +2504,12 @@ mod tests {
         let client = HerdrClient::new(&socket);
         let registry =
             ExecRegistry::new_with_client(base.join("state"), Some(client.clone())).unwrap();
+        // Isolated cwd; see the private-pane test above (Codex 7333351788
+        // blocking 1).
+        let cwd = base.join("cwd");
+        fs::create_dir_all(&cwd).unwrap();
         let started = registry
-            .start_in_existing_pane(Path::new("/tmp"), "sleep 30", "w1:p2")
+            .start_in_existing_pane(&cwd, "sleep 30", "w1:p2")
             .unwrap();
         let owner = started["session_id"].as_str().unwrap().to_owned();
         let shell_ready = PaneReadiness {

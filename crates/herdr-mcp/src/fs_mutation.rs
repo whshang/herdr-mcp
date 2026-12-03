@@ -401,9 +401,13 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// user operator | Given alias B's clean status is cached | When an `edit`
+    /// succeeds through alias A of the same repository | Then B's entry drops
+    /// and the next inspect re-probes. The body always drove `edit`; the name
+    /// now says so (Codex 7333351788).
     #[cfg(unix)]
     #[test]
-    fn write_through_one_symlink_alias_drops_the_other_alias_cache() {
+    fn edit_through_one_symlink_alias_drops_the_other_alias_cache() {
         // Cache-hit assertions: serialize against tests that clear the whole
         // git-status cache (they hold the same guard).
         let _cache_guard = crate::test_env::lock();

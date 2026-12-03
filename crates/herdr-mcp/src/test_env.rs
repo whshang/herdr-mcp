@@ -1,24 +1,100 @@
 use std::ffi::OsString;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// The thread that currently owns [`LOCK`], recorded by the guard that took it
+/// and cleared by that guard's `Drop`. Ownership is the serialization
+/// credential; a busy mutex is not (see [`lock_is_owned_by_current_thread`]).
+static LOCK_OWNER: OnceLock<Mutex<Option<LockOwner>>> = OnceLock::new();
+
+/// Distinguishes two sequential holders on the same thread.
+static NEXT_GUARD_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct LockOwner {
+    thread: std::thread::ThreadId,
+    guard: u64,
+}
+
+/// The crate-wide test serialization guard.
+///
+/// Holding it is the only way to be the recorded owner of [`LOCK`], so code
+/// under test can require explicit ownership instead of guessing from a busy
+/// mutex (Codex 7333351788 blocking 2). Dropping it clears the ownership
+/// record before releasing the mutex, so a later holder is never mistaken for
+/// this one and a panicking test cannot leave a stale owner behind.
+pub(crate) struct TestEnvGuard {
+    guard: Option<MutexGuard<'static, ()>>,
+    owner: LockOwner,
+}
+
+impl Drop for TestEnvGuard {
+    fn drop(&mut self) {
+        let record = LOCK_OWNER.get_or_init(|| Mutex::new(None));
+        {
+            let mut owner = record
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Only ever clear our own record: a newer holder has a newer token.
+            if *owner == Some(self.owner) {
+                *owner = None;
+            }
+        }
+        // Release the mutex last, so no window exists in which the mutex looks
+        // held by a thread whose record is already cleared.
+        drop(self.guard.take());
+    }
+}
 
 /// Serialize tests that mutate process-global environment variables.
 ///
 /// Rust's test harness runs modules concurrently inside one process. Every test
 /// that calls `std::env::set_var` or `remove_var` must hold this crate-wide
-/// guard for the complete mutation/restore window.
-pub(crate) fn lock() -> MutexGuard<'static, ()> {
-    LOCK.get_or_init(|| Mutex::new(()))
+/// guard for the complete mutation/restore window. The same guard is what makes
+/// a whole-cache clear legitimate: see `lock_is_owned_by_current_thread`.
+pub(crate) fn lock() -> TestEnvGuard {
+    let guard = LOCK
+        .get_or_init(|| Mutex::new(()))
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // A poisoned mutex only means an earlier holder panicked; that holder's
+    // unwinding `Drop` cleared the ownership record, so recording here is a
+    // genuine hand-off rather than an inherited claim.
+    let owner = LockOwner {
+        thread: std::thread::current().id(),
+        guard: NEXT_GUARD_ID.fetch_add(1, Ordering::Relaxed),
+    };
+    let record = LOCK_OWNER.get_or_init(|| Mutex::new(None));
+    *record
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(owner);
+    TestEnvGuard {
+        guard: Some(guard),
+        owner,
+    }
 }
 
-/// Whether some thread currently holds [`lock`]. Lets a test fail fast when
-/// code under test mutates process-wide state without that guard.
-pub(crate) fn lock_is_held() -> bool {
-    LOCK.get_or_init(|| Mutex::new(())).try_lock().is_err()
+/// Whether the CALLING thread owns [`lock`].
+///
+/// `try_lock().is_err()` was not evidence of ownership: it is also true while
+/// another thread holds the mutex and while the mutex is poisoned with nobody
+/// holding it, so an unguarded whole-cache clear could pass and then drop the
+/// entries of the test that really was serializing (Codex 7333351788 blocking
+/// 2). Only the recorded owner proves it. Every whole-cache clear in this crate
+/// runs on its test's own thread, so ownership is deliberately thread-scoped;
+/// a future worker-thread clear must pass the guard's token explicitly instead
+/// of inheriting a guess.
+pub(crate) fn lock_is_owned_by_current_thread() -> bool {
+    let Some(record) = LOCK_OWNER.get() else {
+        return false;
+    };
+    let owner = *record
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    owner.is_some_and(|owner| owner.thread == std::thread::current().id())
 }
 
 /// #936: the backend a default test runtime admitted at startup.
@@ -173,6 +249,58 @@ impl Drop for TempUnixSocketGuard {
 mod tests {
     use super::TempUnixSocketGuard;
     use std::path::{Path, PathBuf};
+
+    /// user operator | Given one test thread holds the crate-wide env guard |
+    /// When a second thread asks whether IT owns the serialization | Then it
+    /// does not, even though the mutex is busy — only the recorded owner
+    /// proves ownership (Codex 7333351788 blocking 2).
+    #[test]
+    fn user_second_thread_never_owns_a_busy_env_lock() {
+        let guard = super::lock();
+        assert!(
+            super::lock_is_owned_by_current_thread(),
+            "the thread holding the guard owns the serialization"
+        );
+        assert!(
+            !std::thread::spawn(super::lock_is_owned_by_current_thread)
+                .join()
+                .unwrap(),
+            "a busy mutex held by another thread is not ownership"
+        );
+        drop(guard);
+        assert!(
+            !super::lock_is_owned_by_current_thread(),
+            "a dropped guard is not ownership"
+        );
+        let next = super::lock();
+        assert!(
+            super::lock_is_owned_by_current_thread(),
+            "the next holder owns the serialization"
+        );
+        drop(next);
+    }
+
+    /// user operator | Given the crate-wide env mutex was poisoned by a
+    /// panicking holder and nobody holds it | When ownership is asked for |
+    /// Then it reads as unowned instead of "held" (Codex 7333351788 blocking
+    /// 2).
+    #[test]
+    fn user_poisoned_env_lock_is_not_ownership() {
+        let poisoned = std::panic::catch_unwind(|| {
+            let _guard = super::lock();
+            panic!("simulated holder panic");
+        });
+        assert!(poisoned.is_err(), "the simulated panic must propagate");
+        assert!(
+            !super::lock_is_owned_by_current_thread(),
+            "a poisoned mutex with no holder must not read as owned"
+        );
+        // Recovery stays available and is owned, so the poison cannot leak
+        // into an unowned clear either.
+        let guard = super::lock();
+        assert!(super::lock_is_owned_by_current_thread());
+        drop(guard);
+    }
 
     fn short_temp_path(name: &str) -> PathBuf {
         // `/tmp` keeps sockets below SUN_LEN, exactly like the real fixtures.

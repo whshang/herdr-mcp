@@ -148,6 +148,49 @@ pub(crate) fn set_git_status_probe_delay(root: &Path, delay: Option<std::time::D
     }
 }
 
+/// Test-only identity sequence: the next calls to `repo_identity_for(root)`
+/// return the queued paths instead of resolving the filesystem. A test uses it
+/// to model an alias that resolves to one repository when a probe registers and
+/// to a different one when the probe runs (Codex 7333351788 blocking 3).
+#[cfg(test)]
+static GIT_STATUS_IDENTITY_SEQUENCE: OnceLock<Mutex<HashMap<PathBuf, Vec<PathBuf>>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn set_git_status_identity_sequence(
+    root: &Path,
+    identities: impl IntoIterator<Item = PathBuf>,
+) {
+    let sequences = GIT_STATUS_IDENTITY_SEQUENCE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = sequences
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let queue = identities.into_iter().collect::<Vec<_>>();
+    if queue.is_empty() {
+        map.remove(root);
+    } else {
+        map.insert(root.to_path_buf(), queue);
+    }
+}
+
+/// Serve one queued identity for `root`, if a test armed a sequence. The queue
+/// is consumed from the front and removed when exhausted, so normal resolution
+/// resumes by itself.
+#[cfg(test)]
+fn queued_git_status_identity(root: &Path) -> Option<PathBuf> {
+    let sequences = GIT_STATUS_IDENTITY_SEQUENCE.get()?;
+    let mut map = sequences
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let queue = map.get_mut(root)?;
+    let next = queue.remove(0);
+    let exhausted = queue.is_empty();
+    if exhausted {
+        map.remove(root);
+    }
+    Some(next)
+}
+
 #[cfg(test)]
 pub(crate) fn reset_git_status_probe_count(root: &Path) {
     if let Some(probes) = GIT_STATUS_PROBES.get() {
@@ -618,11 +661,32 @@ fn cached_git_status(snapshot: &Value, root: &Path) -> Option<GitStatus> {
             .in_flight
             .get(&key)
             .is_some_and(|current| Arc::ptr_eq(current, &waiter));
+        // Symlink-rebinding fence (Codex 7333351788 blocking 3): the identity
+        // resolved before registration and the identity this probe reports must
+        // agree when both are known. An alias rebound in between — or a
+        // repository that moved while the probe ran — makes this status
+        // describe a DIFFERENT repository than `key` names, so publishing it
+        // would serve that repository's dirty state under the wrong key until
+        // the next write or TTL. Nothing is cached; the caller still gets the
+        // value it asked for.
+        let status_identity = value
+            .as_ref()
+            .and_then(|status| status.repo_identity.as_ref());
+        let rebound = matches!(
+            (&waiter.repo_identity, status_identity),
+            (Some(registered), Some(observed)) if registered != observed
+        );
+        // A probe that cannot re-confirm the identity it registered with is
+        // unproven too: the write that landed meanwhile may be the one that
+        // rebound the alias. Such a result keeps the conservative epoch fence.
+        let identity_proven =
+            matches!((&waiter.repo_identity, status_identity), (Some(_), Some(_)));
         let stale = !registered
             || waiter
                 .invalidated
                 .load(std::sync::atomic::Ordering::Relaxed)
-            || (waiter.repo_identity.is_none() && state.invalidation_epoch != waiter.started_epoch);
+            || rebound
+            || (!identity_proven && state.invalidation_epoch != waiter.started_epoch);
         if !stale {
             let now = cache_now();
             // Evict expired entries for other roots opportunistically so the
@@ -678,7 +742,13 @@ pub fn invalidate_git_status_cache_for_path(path: &Path) {
     if GIT_STATUS_CACHE.get().is_none() {
         return;
     }
-    let identity = local_write_identity(path);
+    // Straight to the bounded resolution: a synchronous `path.exists()` used to
+    // run first, so an alias into a slow or consent-gated mount could park the
+    // write path before the bounded probe that exists to prevent exactly that
+    // (Codex 7333351788 blocking 3). A path that is missing, unreadable, or
+    // off-limits to this runtime now simply resolves to `None`, which is the
+    // same identity-less outcome `exists()` produced.
+    let identity = repo_identity_for(path);
     invalidate_git_status_cache_matching(path, identity.as_deref(), false);
 }
 
@@ -691,13 +761,6 @@ pub(crate) fn absolute_path_field<'a>(value: &'a Value, field: &str) -> Option<&
         .filter(|text| !text.is_empty())
         .map(Path::new)
         .filter(|path| path.is_absolute())
-}
-
-fn local_write_identity(path: &Path) -> Option<PathBuf> {
-    if crate::macos_permissions::runtime_must_not_probe(path) || !path.exists() {
-        return None;
-    }
-    repo_identity_for(path)
 }
 
 /// Drop cached status evidence after a write when the caller knows the
@@ -761,11 +824,13 @@ pub fn invalidate_git_status_cache_matching(
 /// that point could alias the write's root, so nothing is trusted.
 pub fn invalidate_git_status_cache_all() {
     // A process-wide clear races every test that asserts a cache hit, so in
-    // tests it must run under the same serialization guard those tests hold.
+    // tests it must run under the same serialization guard those tests hold —
+    // and the guard must prove THIS thread owns the serialization, not merely
+    // that some mutex is busy (Codex 7333351788 blocking 2).
     #[cfg(test)]
     assert!(
-        crate::test_env::lock_is_held(),
-        "whole-cache clear outside test_env::lock()"
+        crate::test_env::lock_is_owned_by_current_thread(),
+        "whole-cache clear outside a held test_env::lock() guard"
     );
     let Some(cache) = GIT_STATUS_CACHE.get() else {
         return;
@@ -840,6 +905,10 @@ fn git_status_direct(root: &Path) -> Option<(bool, usize)> {
 /// paths return `None`; the broker-supplied identity on the status covers
 /// them, and without one the entry keeps prefix-only matching.
 fn repo_identity_for(root: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(identity) = queued_git_status_identity(root) {
+        return Some(identity);
+    }
     if crate::macos_permissions::runtime_must_not_probe(root) {
         return None;
     }
@@ -1500,6 +1569,59 @@ mod tests {
         );
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(unrelated).unwrap();
+    }
+
+    /// user operator | Given an alias that resolves to one repository when a
+    /// probe registers and to a different repository when that probe runs |
+    /// When the probe returns the second repository's status | Then nothing is
+    /// published under the alias and the next inspect re-probes with the real
+    /// identity (Codex 7333351788 blocking 3).
+    #[test]
+    fn probe_that_observes_a_rebound_identity_is_not_published() {
+        let _env_guard = crate::test_env::lock();
+        let root = temp_dir();
+        fs::create_dir_all(&root).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let registered = std::fs::canonicalize(&root).unwrap();
+        // The second identity is the shape a symlink rebinding produces: a
+        // different canonical path for the same key. The fence compares, so
+        // the value only has to differ.
+        let rebound = registered.join("rebound-repository");
+        let snapshot = git_snapshot(&root);
+        reset_git_status_probe_count(&root);
+        // Registration consumes the first identity, the probe the second.
+        set_git_status_identity_sequence(&root, [registered.clone(), rebound.clone()]);
+        let refused = derive(&snapshot);
+        assert!(
+            refused.projects[&root].git_status_observed,
+            "refusing to cache must not turn a successful probe into a miss: {refused:?}"
+        );
+        assert_eq!(
+            git_status_cache_entry_count_for(&root),
+            0,
+            "a status gathered for `{}` must not be published under `{}`",
+            rebound.display(),
+            root.display()
+        );
+
+        // The sequence is exhausted: the next inspect resolves the real
+        // identity, probes again, and publishes normally.
+        reset_git_status_probe_count(&root);
+        let fresh = derive(&snapshot);
+        assert!(fresh.projects[&root].git_status_observed, "{fresh:?}");
+        assert!(
+            git_status_cache_has(&root),
+            "a probe whose registered and observed identities agree publishes"
+        );
+        assert_eq!(git_status_probe_count(&root), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// user operator | Given alias A's cached status was recorded without a

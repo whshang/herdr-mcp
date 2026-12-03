@@ -1140,7 +1140,7 @@ mod tests {
     fn snapshot_fixture(
         name: &str,
     ) -> (
-        std::sync::MutexGuard<'static, ()>,
+        crate::test_env::TestEnvGuard,
         PathBuf,
         PathBuf,
         RuntimePaths,
