@@ -17,8 +17,11 @@ jobs:
   # GitHub-hosted Linux. Rust, Node, Deno, and the compiler cache are
   # installed in-job; the Node gate downloads the pinned Herdr binary.
   # Windows Candidate stays on its own GitHub-hosted workflow.
+  # `rust` is pinned to the same image as `rust-release.yml` `verify` so a
+  # distro-provided tmux mismatch (Ubuntu 24.04 ships tmux 3.4) cannot escape
+  # PR CI and only surface in the release gate.
   rust:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       CARGO_INCREMENTAL: "0"

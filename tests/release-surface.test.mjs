@@ -304,13 +304,53 @@ test("user runs CI | Given every workflow | When action refs are inspected | The
   }
 });
 
-test("user Linux CI stays schedulable | Given the CI workflow | When Linux jobs are selected | Then rust and test run on GitHub-hosted ubuntu-latest", async () => {
+test("user Linux CI stays schedulable | Given the CI workflow | When Linux jobs are selected | Then rust matches the release verify runner and test stays on GitHub-hosted ubuntu-latest", async () => {
   const ci = await readFile(join(ROOT, ".github/workflows/ci.yml"), "utf8");
+  const release = await readFile(join(ROOT, ".github/workflows/rust-release.yml"), "utf8");
   const windows = await readFile(join(ROOT, ".github/workflows/windows-candidate.yml"), "utf8");
+  // A job key may carry a trailing YAML comment (`  rust: # Rust gate`), and the
+  // block ends at the next job key or at end of file.
+  const jobKeyTail = String.raw`(?:[ \t]*(?:#.*)?)?`;
+  const jobBlock = (workflow, name, workflowLabel) => {
+    const match = workflow.match(
+      new RegExp(
+        `^  ${name}:${jobKeyTail}\\n([\\s\\S]*?)(?=^  [A-Za-z0-9_-]+:${jobKeyTail}\\n|(?![\\s\\S]))`,
+        "m",
+      ),
+    );
+    assert.ok(match, `${workflowLabel} must declare a ${name} job`);
+    return match[1];
+  };
+  // Extract only this job's own `runs-on`, anchored to the whole line so a scalar
+  // that merely starts with the expected image (`ubuntu-24.04#custom`, or
+  // `ubuntu-24.04 custom` where `#` is not a YAML comment) can never pass.
+  const runsOn = (block, label) => {
+    const match = block.match(/^[ ]{4}runs-on:[ \t]*(\S+)(?:[ \t]+#.*)?[ \t]*$/m);
+    assert.ok(match, `${label} must pin a runs-on label`);
+    return match[1];
+  };
+
+  const releaseVerifyRunner = runsOn(
+    jobBlock(release, "verify", "rust-release.yml"),
+    "rust-release.yml verify",
+  );
   assert.equal(
-    [...ci.matchAll(/^\s*runs-on:\s*ubuntu-latest\s*$/gm)].length,
-    2,
-    "CI rust and test must both use ubuntu-latest",
+    releaseVerifyRunner,
+    "ubuntu-24.04",
+    "the Rust release verify runner is the pinned Linux image the PR gate must mirror",
+  );
+  // `rust-release.yml` `verify` runs on Ubuntu 24.04 (tmux 3.4). Keeping PR CI on a
+  // newer image let a tmux-only format regression reach the release gate instead of
+  // failing review CI, so the two runners stay aligned.
+  assert.equal(
+    runsOn(jobBlock(ci, "rust", "ci.yml"), "ci.yml rust job"),
+    releaseVerifyRunner,
+    "CI rust must run on the same image as the Rust release verify job",
+  );
+  assert.equal(
+    runsOn(jobBlock(ci, "test", "ci.yml"), "ci.yml test job"),
+    "ubuntu-latest",
+    "CI test must stay on GitHub-hosted ubuntu-latest",
   );
   assert.doesNotMatch(ci, /self-hosted|herdr-box/);
   assert.match(ci, /rust-toolchain\.toml/);
