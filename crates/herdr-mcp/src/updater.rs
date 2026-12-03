@@ -672,7 +672,7 @@ where
             "installed_revision": installed,
             "target_revision": target,
             "needs_reauthorization": true,
-            "message": "the TCC broker was replaced with the revision that implements the Documents alias subcommands; the next Documents access asks for authorization once",
+            "message": "the TCC broker was replaced with the revision this Runtime requires; the next Documents access asks for authorization once",
             "next_action": "answer the macOS Documents prompt",
         }),
         Ok(false) => json!({
@@ -713,7 +713,7 @@ fn attach_tcc_broker_migration(payload: &mut Value, migration: Value) {
             "code": "tcc_broker_migrated",
             "severity": "notice",
             "fatal": false,
-            "message": "the TCC broker was migrated to the revision that implements the Documents alias subcommands; answer the one macOS Documents prompt that follows",
+            "message": "the TCC broker was migrated to the revision this Runtime requires; answer the one macOS Documents prompt that follows",
             "next_action": "answer the macOS Documents prompt",
         })
     } else {
@@ -721,7 +721,7 @@ fn attach_tcc_broker_migration(payload: &mut Value, migration: Value) {
             "code": "tcc_broker_migration_failed",
             "severity": "warning",
             "fatal": false,
-            "message": "the TCC broker still predates the Documents alias subcommands; run the migration command to install them",
+            "message": "the TCC broker is older than the revision this Runtime requires; run the migration command to install it",
             "next_action": "herdr-mcp permissions setup --upgrade-broker",
         })
     };
