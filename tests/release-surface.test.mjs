@@ -179,24 +179,38 @@ test("user deploys the Cloudflare Edge | Given a completed CI run on main | When
     "test transport bootstrap must scope and gate nothing in the deploy workflow",
   );
   assert.match(workflow, /scripts\/edge-deploy-scope\.mjs/);
-  // R1: the scope is the cumulative range since the last deployed commit, so an
-  // Edge change behind a later unrelated tip commit cannot be skipped silently.
+  // R1/R2: the scope is the cumulative range since the last commit this workflow
+  // actually *deployed*, so an Edge change behind a later unrelated tip commit
+  // cannot be skipped silently.
   assert.match(workflow, /actions: read/, "the baseline query needs the Actions API");
   assert.match(
     workflow,
-    /actions\/workflows\/cloudflare-edge\.yml\/runs\?branch=main&status=success/,
-    "the deploy baseline is this workflow's last successful run on main",
+    /actions\/workflows\/cloudflare-edge\.yml\/runs\?branch=main&status=success&per_page=10/,
+    "the baseline examines a batch of recent green runs on main",
   );
-  assert.match(workflow, /compare\/\$\{last_deployed\}\.\.\.\$\{HEAD_SHA\}/);
   assert.match(
     workflow,
-    /is already deployed/,
-    "re-running on an already deployed commit must not redeploy",
+    /actions\/runs\/\$\{run_id\}\/jobs/,
+    "a green run is only deployed when its deploy job succeeded",
   );
+  assert.match(
+    workflow,
+    /--deployed-baseline/,
+    "baseline selection must live in the tested script, not in YAML",
+  );
+  assert.match(workflow, /job history is unreadable; deploying/);
+  assert.match(workflow, /no deployed run in the recent history; deploying/);
+  assert.match(workflow, /is already deployed/, "re-running on a deployed commit must not redeploy");
+  assert.match(workflow, /compare\/\$\{last_deployed\}\.\.\.\$\{HEAD_SHA\}/);
   assert.match(
     workflow,
     /unreadable, empty or truncated/,
     "an unknown or truncated range must fail open and deploy",
+  );
+  assert.equal(
+    [...workflow.matchAll(/compare\/\$\{last_deployed\}/g)].length,
+    1,
+    "one compare request answers status, count and the file list",
   );
 });
 

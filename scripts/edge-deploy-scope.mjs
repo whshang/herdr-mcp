@@ -28,6 +28,11 @@
  *
  * Prints `true` when the change set must reach production and `false` when it
  * only touches unrelated paths. Exit code 0 unless stdin cannot be read.
+ *
+ * `node scripts/edge-deploy-scope.mjs --deployed-baseline` reads the recent run
+ * history instead (`<run_id> <head_sha> <0|1>` lines, newest first) and prints the
+ * head_sha of the newest run that actually deployed — see
+ * [`selectDeployedBaseline`].
  */
 import { fileURLToPath } from "node:url";
 
@@ -57,6 +62,46 @@ export function isEdgeDeployPath(path) {
 }
 
 /**
+ * Pick the deployed baseline out of the recent run history.
+ *
+ * A run of this workflow concludes `success` both when it deployed and when its
+ * `scope` job stopped early — a superseded tip or an out-of-scope change set
+ * leaves the `deploy` job skipped, yet the run is still green. The run conclusion
+ * therefore cannot answer "what is live", and using it as the baseline would
+ * start the next cumulative range at a commit that was never deployed, silently
+ * dropping its Edge change. Only a run whose `deploy` job actually succeeded is a
+ * baseline.
+ *
+ * @param {{run_id: string, head_sha: string, deploy_succeeded: boolean}[]} runs
+ *   Newest first, as returned by the workflow-runs API.
+ * @returns {string} The `head_sha` of the newest run that deployed, or `""` when
+ *   the recent history has none; the caller then fails open and deploys.
+ */
+export function selectDeployedBaseline(runs) {
+  const deployed = runs.find((run) => run.deploy_succeeded && run.head_sha);
+  return deployed ? deployed.head_sha : "";
+}
+
+/**
+ * Parse `<run_id> <head_sha> <0|1>` lines produced by the workflow's baseline
+ * probe. Malformed lines are dropped rather than guessed at, which surfaces as
+ * "no deployed run in history" and therefore fails open.
+ */
+export function parseBaselineCandidates(text) {
+  return String(text)
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => line.split(/\s+/))
+    .filter((fields) => fields.length >= 3)
+    .map(([runId, headSha, succeeded]) => ({
+      run_id: runId,
+      head_sha: headSha,
+      deploy_succeeded: succeeded === "1" || succeeded === "true",
+    }));
+}
+
+/**
  * Decide whether a verified `main` commit deploys the production Worker.
  *
  * An empty change set (or one truncated by the commit API limit) is *unknown*
@@ -77,6 +122,10 @@ async function readsStdin() {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const changed = (await readsStdin()).split("\n");
-  process.stdout.write(`${decidesEdgeDeploy(changed)}\n`);
+  const input = await readsStdin();
+  if (process.argv[2] === "--deployed-baseline") {
+    process.stdout.write(`${selectDeployedBaseline(parseBaselineCandidates(input))}\n`);
+  } else {
+    process.stdout.write(`${decidesEdgeDeploy(input.split("\n"))}\n`);
+  }
 }
