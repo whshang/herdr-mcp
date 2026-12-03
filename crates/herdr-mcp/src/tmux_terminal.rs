@@ -8,7 +8,8 @@
 //!   `list-sessions`, `show-hooks`, and `capture-pane`, and never attaches, resizes,
 //!   switches screens, scrolls, installs hooks, or writes options. Every call passes
 //!   `-N -S <socket>` so an absent socket never auto-starts a server, every format is fixed and
-//!   `\x1f`-delimited and parsed strictly, and every run is bounded by both a per-command timeout
+//!   delimited by a printable-ASCII sentinel and parsed strictly, and every run is bounded by both
+//!   a per-command timeout
 //!   (`TMUX_CLI_TIMEOUT`) and an overall request deadline (`TMUX_OVERALL_DEADLINE`).
 //! - **The read commands are not side-effect-free on the server side.** tmux runs the matching
 //!   `after-*` hook for each command it queues (`cmd-queue.c`, `CMD_AFTERHOOK`), so
@@ -54,7 +55,21 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
-const FIELD_SEP: char = '\x1f';
+/// Prefix/suffix of the per-call tmux format field separator.
+///
+/// The separator must be printable 7-bit ASCII. tmux versions before 3.5 (for example the
+/// tmux 3.4 shipped by Ubuntu 24.04) escape or drop C0 control bytes such as `\x1f` in
+/// `display-message -p` and `list-panes -F` output whenever there is no client context, so a
+/// control-character delimiter silently collapses into a single field
+/// (`tmux probe expected 3 fields, got 1`). Non-ASCII UTF-8 is equally unusable because a
+/// `LC_ALL=C` environment makes tmux replace it with `_`.
+///
+/// The sentinel is unique per call and carries no tmux format metacharacter
+/// (`#`, `{`, `}`, `,`, `:`), no shell metacharacter, and no non-ASCII byte.
+const FIELD_SEP_PREFIX: &str = "__HMFS_";
+const FIELD_SEP_SUFFIX: &str = "__";
+const FIELD_SEP_NONCE_BYTES: usize = 8;
+
 const TMUX_CLI_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const TMUX_MIN_VERSION: (u32, u32) = (3, 3);
 
@@ -78,30 +93,92 @@ const FORBIDDEN_AFTER_HOOKS: &[&str] = &[
     "after-show-options",
 ];
 
-const PROBE_FORMAT: &str = "#{pid}\x1f#{start_time}\x1f#{version}";
-const LIST_PANES_FORMAT: &str = concat!(
-    "#{session_id}\x1f",
-    "#{session_name}\x1f",
-    "#{window_id}\x1f",
-    "#{window_index}\x1f",
-    "#{window_name}\x1f",
-    "#{window_linked}\x1f",
-    "#{pane_id}\x1f",
-    "#{pane_index}\x1f",
-    "#{pane_pid}\x1f",
-    "#{pane_dead}\x1f",
-    "#{pane_dead_status}\x1f",
-    "#{pane_width}\x1f",
-    "#{pane_height}\x1f",
-    "#{pane_current_command}\x1f",
-    "#{pane_current_path}\x1f",
-    "#{pane_title}\x1f",
-    "#{alternate_on}\x1f",
-    "#{history_size}\x1f",
-    "#{history_limit}"
-);
+const PROBE_FIELDS: [&str; 3] = ["pid", "start_time", "version"];
+const HOOK_PANES_FIELDS: [&str; 2] = ["window_id", "pane_id"];
 const LIST_PANES_FIELD_COUNT: usize = 19;
+const LIST_PANES_FIELDS: [&str; LIST_PANES_FIELD_COUNT] = [
+    "session_id",
+    "session_name",
+    "window_id",
+    "window_index",
+    "window_name",
+    "window_linked",
+    "pane_id",
+    "pane_index",
+    "pane_pid",
+    "pane_dead",
+    "pane_dead_status",
+    "pane_width",
+    "pane_height",
+    "pane_current_command",
+    "pane_current_path",
+    "pane_title",
+    "alternate_on",
+    "history_size",
+    "history_limit",
+];
+/// Capture markers prepend their own tag, so only these 8 fields follow the separator.
 const CAPTURE_MARKER_FIELD_COUNT: usize = 9;
+const CAPTURE_MARKER_FIELDS: [&str; CAPTURE_MARKER_FIELD_COUNT - 1] = [
+    "pid",
+    "start_time",
+    "pane_id",
+    "pane_pid",
+    "alternate_on",
+    "history_size",
+    "history_limit",
+    "pane_height",
+];
+
+/// Build one per-call printable-ASCII field separator (`__HMFS_<hex>__`).
+fn generate_field_separator() -> Result<String, TmuxError> {
+    let mut nonce_bytes = [0u8; FIELD_SEP_NONCE_BYTES];
+    getrandom::fill(&mut nonce_bytes).map_err(|error| {
+        TmuxError::new(
+            "rng_failed",
+            format!("failed to generate random tmux field separator: {error}"),
+        )
+    })?;
+    let nonce_hex: String = nonce_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("{FIELD_SEP_PREFIX}{nonce_hex}{FIELD_SEP_SUFFIX}"))
+}
+
+fn build_field_format(fields: &[&str], sep: &str) -> String {
+    let mut format = String::new();
+    for (index, field) in fields.iter().enumerate() {
+        if index > 0 {
+            format.push_str(sep);
+        }
+        format.push_str("#{");
+        format.push_str(field);
+        format.push('}');
+    }
+    format
+}
+
+fn build_probe_format(sep: &str) -> String {
+    build_field_format(&PROBE_FIELDS, sep)
+}
+
+fn build_hook_panes_format(sep: &str) -> String {
+    build_field_format(&HOOK_PANES_FIELDS, sep)
+}
+
+fn build_list_panes_format(sep: &str) -> String {
+    build_field_format(&LIST_PANES_FIELDS, sep)
+}
+
+/// Build a capture marker format: `<tag><sep>#{field}<sep>...`.
+fn build_capture_marker_format(tag: &str, sep: &str) -> String {
+    let mut format = String::from(tag);
+    for field in CAPTURE_MARKER_FIELDS {
+        format.push_str(sep);
+        format.push_str("#{");
+        format.push_str(field);
+        format.push('}');
+    }
+    format
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum ReadSource {
@@ -603,10 +680,12 @@ pub(crate) fn probe_and_list_endpoint(
     deadline: Instant,
 ) -> Result<(EndpointProbe, Vec<TmuxPane>), TmuxError> {
     let probe_before = probe_endpoint(tmux_bin, alias, socket_path, deadline)?;
+    let field_sep = generate_field_separator()?;
+    let list_format = build_list_panes_format(&field_sep);
     let output = run_tmux_readonly(
         tmux_bin,
         &probe_before.socket_path,
-        &["list-panes", "-a", "-F", LIST_PANES_FORMAT],
+        &["list-panes", "-a", "-F", list_format.as_str()],
         LIST_STDOUT_CAP_BYTES,
         deadline,
     )?;
@@ -618,7 +697,7 @@ pub(crate) fn probe_and_list_endpoint(
     }
     let stdout = String::from_utf8(output.stdout)
         .map_err(|_| TmuxError::new("parse_error", "tmux list-panes returned non-UTF-8 output"))?;
-    let rows = parse_list_panes_output(&stdout)?;
+    let rows = parse_list_panes_output(&stdout, &field_sep)?;
     let panes = deduplicate_panes(rows)?;
 
     // Re-verify endpoint generation after list-panes so a server restart mid-list
@@ -703,16 +782,18 @@ fn probe_endpoint(
         deadline,
     )?;
 
+    let field_sep = generate_field_separator()?;
+    let probe_format = build_probe_format(&field_sep);
     let output = run_tmux_readonly(
         tmux_bin,
         &path,
-        &["display-message", "-p", PROBE_FORMAT],
+        &["display-message", "-p", probe_format.as_str()],
         PROBE_STDOUT_CAP_BYTES,
         deadline,
     )?;
     let stdout = String::from_utf8(output.stdout)
         .map_err(|_| TmuxError::new("parse_error", "tmux probe returned non-UTF-8 output"))?;
-    let (server_pid, server_start_time, tmux_version) = parse_probe_output(&stdout)?;
+    let (server_pid, server_start_time, tmux_version) = parse_probe_output(&stdout, &field_sep)?;
     let parsed_version = parse_tmux_version(&tmux_version).ok_or_else(|| {
         TmuxError::new(
             "parse_error",
@@ -808,10 +889,12 @@ fn verify_session_and_window_hooks_clean(
         )?;
     }
 
+    let field_sep = generate_field_separator()?;
+    let hook_panes_format = build_hook_panes_format(&field_sep);
     let panes_out = run_tmux_readonly(
         tmux_bin,
         socket_path,
-        &["list-panes", "-a", "-F", "#{window_id}\x1f#{pane_id}"],
+        &["list-panes", "-a", "-F", hook_panes_format.as_str()],
         HOOKS_STDOUT_CAP_BYTES,
         deadline,
     )
@@ -838,14 +921,17 @@ fn verify_session_and_window_hooks_clean(
         .split('\n')
         .filter(|line| !line.is_empty())
     {
-        let (raw_window, raw_pane) = line.split_once(FIELD_SEP).ok_or_else(|| {
-            TmuxError::new(
+        // Strictly two fields: exactly one separator, no trailing or extra field.
+        let mut parts = line.split(&field_sep);
+        let (Some(raw_window), Some(raw_pane), None) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(TmuxError::new(
                 "tmux_hook_check_failed",
                 format!(
                     "tmux endpoint '{alias}' returned an unparseable list-panes row during hook check"
                 ),
-            )
-        })?;
+            ));
+        };
         let wid = validate_prefixed_id(raw_window, '@', "window_id").map_err(|_| {
             TmuxError::new(
                 "tmux_hook_check_failed",
@@ -1065,12 +1151,9 @@ pub(crate) fn capture_pane_snapshot(
     let nonce_hex: String = nonce_bytes.iter().map(|b| format!("{b:02x}")).collect();
     let pre_tag = format!("__HM_PRE_{nonce_hex}__");
     let post_tag = format!("__HM_POST_{nonce_hex}__");
-    let pre_fmt = format!(
-        "{pre_tag}\x1f#{{pid}}\x1f#{{start_time}}\x1f#{{pane_id}}\x1f#{{pane_pid}}\x1f#{{alternate_on}}\x1f#{{history_size}}\x1f#{{history_limit}}\x1f#{{pane_height}}"
-    );
-    let post_fmt = format!(
-        "{post_tag}\x1f#{{pid}}\x1f#{{start_time}}\x1f#{{pane_id}}\x1f#{{pane_pid}}\x1f#{{alternate_on}}\x1f#{{history_size}}\x1f#{{history_limit}}\x1f#{{pane_height}}"
-    );
+    let field_sep = generate_field_separator()?;
+    let pre_fmt = build_capture_marker_format(&pre_tag, &field_sep);
+    let post_fmt = build_capture_marker_format(&post_tag, &field_sep);
 
     // Execute PRE marker + capture-pane + POST marker in ONE single tmux client
     // invocation so generation identity and completion status come strictly from
@@ -1128,6 +1211,7 @@ pub(crate) fn capture_pane_snapshot(
         stdout_truncated,
         &pre_tag,
         &post_tag,
+        &field_sep,
         probe,
         pane,
         source,
@@ -1142,13 +1226,14 @@ fn parse_atomic_capture_output(
     stdout_truncated: bool,
     pre_tag: &str,
     post_tag: &str,
+    sep: &str,
     probe: &EndpointProbe,
     pane: &TmuxPane,
     source: ReadSource,
     lines: usize,
     max_bytes: usize,
 ) -> Result<CaptureSnapshot, TmuxError> {
-    // The fixed `\x1f` marker format is our own output, so marker lines are
+    // The fixed printable-ASCII marker format is our own output, so marker lines are
     // decoded as strict UTF-8: invalid bytes there are a parse error instead of
     // a silent replacement-character pass-through. Only the pane body between
     // the markers is decoded lossily, because terminal output is arbitrary
@@ -1164,7 +1249,7 @@ fn parse_atomic_capture_output(
             )
         })?;
     let pre_line = marker_line_text(&trimmed[..pre_end], "pre-capture")?;
-    let pre = parse_capture_marker(pre_line, pre_tag)?;
+    let pre = parse_capture_marker(pre_line, pre_tag, sep)?;
     verify_capture_marker_identity(&pre, probe, pane)?;
     let rest = &trimmed[pre_end + 1..];
 
@@ -1176,7 +1261,8 @@ fn parse_atomic_capture_output(
             Some(index) => (&rest[..index], &rest[index + 1..]),
             None => (&rest[..0], rest),
         };
-        let post = parse_capture_marker(marker_line_text(post_line, "post-capture")?, post_tag)?;
+        let post =
+            parse_capture_marker(marker_line_text(post_line, "post-capture")?, post_tag, sep)?;
         verify_capture_marker_identity(&post, probe, pane)?;
         (body, Some(post))
     };
@@ -1295,7 +1381,7 @@ fn stdout_capture_truncated(bounded_output_truncated: bool, stdout_len: usize) -
 }
 
 /// Decode one marker line strictly. Non-UTF-8 bytes here mean the fixed
-/// `\x1f` marker format is not what this slice produced, so the line fails
+/// printable-ASCII marker format is not what this slice produced, so the line fails
 /// closed as a parse error instead of being substituted through
 /// `from_utf8_lossy`.
 fn marker_line_text<'a>(line: &'a [u8], which: &str) -> Result<&'a str, TmuxError> {
@@ -1307,8 +1393,12 @@ fn marker_line_text<'a>(line: &'a [u8], which: &str) -> Result<&'a str, TmuxErro
     })
 }
 
-fn parse_capture_marker(line: &str, expected_tag: &str) -> Result<CaptureMarker, TmuxError> {
-    let fields: Vec<&str> = line.split(FIELD_SEP).collect();
+fn parse_capture_marker(
+    line: &str,
+    expected_tag: &str,
+    sep: &str,
+) -> Result<CaptureMarker, TmuxError> {
+    let fields: Vec<&str> = line.split(sep).collect();
     if fields.len() != CAPTURE_MARKER_FIELD_COUNT || fields[0] != expected_tag {
         return Err(TmuxError::new(
             "ambiguous_format",
@@ -1476,6 +1566,9 @@ pub(crate) fn endpoint_identity_for_socket(socket_path: &str) -> String {
 }
 
 fn compute_snapshot_id(object_generation: &str, captured_source: &str, text: &str) -> String {
+    // The `\x1f` domain separator below never crosses the tmux CLI boundary: it only
+    // separates the hashed components locally, so it stays C0 to keep every
+    // previously emitted `snapshot_id` byte-identical.
     let mut hasher = Sha256::new();
     hasher.update(object_generation.as_bytes());
     hasher.update(b"\x1f");
@@ -1487,7 +1580,7 @@ fn compute_snapshot_id(object_generation: &str, captured_source: &str, text: &st
     format!("tmux_snap_{hex}")
 }
 
-fn parse_probe_output(raw: &str) -> Result<(u64, u64, String), TmuxError> {
+fn parse_probe_output(raw: &str, sep: &str) -> Result<(u64, u64, String), TmuxError> {
     if raw.contains('\0') {
         return Err(TmuxError::new(
             "ambiguous_format",
@@ -1501,7 +1594,15 @@ fn parse_probe_output(raw: &str) -> Result<(u64, u64, String), TmuxError> {
             "tmux probe output contained unexpected line breaks",
         ));
     }
-    let parts: Vec<&str> = line.split(FIELD_SEP).collect();
+    // A printable-ASCII delimiter must never reach this parser with a control byte in
+    // the output (tmux versions below 3.5 escape or sanitize them).
+    if line.chars().any(char::is_control) {
+        return Err(TmuxError::new(
+            "ambiguous_format",
+            "tmux probe output contained control characters",
+        ));
+    }
+    let parts: Vec<&str> = line.split(sep).collect();
     if parts.len() != 3 {
         return Err(TmuxError::new(
             "ambiguous_format",
@@ -1534,7 +1635,7 @@ pub(crate) fn parse_tmux_version(raw: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-fn parse_list_panes_output(raw: &str) -> Result<Vec<RawTmuxPaneRow>, TmuxError> {
+fn parse_list_panes_output(raw: &str, sep: &str) -> Result<Vec<RawTmuxPaneRow>, TmuxError> {
     if raw.contains('\0') {
         return Err(TmuxError::new(
             "ambiguous_format",
@@ -1553,7 +1654,7 @@ fn parse_list_panes_output(raw: &str) -> Result<Vec<RawTmuxPaneRow>, TmuxError> 
                 "tmux list-panes record contained carriage return",
             ));
         }
-        let fields: Vec<&str> = line.split(FIELD_SEP).collect();
+        let fields: Vec<&str> = line.split(sep).collect();
         if fields.len() != LIST_PANES_FIELD_COUNT {
             return Err(TmuxError::new(
                 "ambiguous_format",
@@ -2200,38 +2301,145 @@ mod tests {
 
     #[test]
     fn strict_format_parser_rejects_reserved_separator_and_control_chars() {
+        let sep = generate_field_separator().unwrap();
+        let s = sep.as_str();
         let valid = format!(
-            "$0{s}dev{s}@0{s}0{s}main{s}0{s}%0{s}0{s}1234{s}0{s}{s}80{s}24{s}zsh{s}/tmp{s}title{s}0{s}10{s}2000\n",
-            s = FIELD_SEP
+            "$0{s}dev{s}@0{s}0{s}main{s}0{s}%0{s}0{s}1234{s}0{s}{s}80{s}24{s}zsh{s}/tmp{s}title{s}0{s}10{s}2000\n"
         );
-        let rows = parse_list_panes_output(&valid).unwrap();
+        let rows = parse_list_panes_output(&valid, s).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].pane_id, "%0");
         assert_eq!(rows[0].session_name, "dev");
 
-        // Extra \x1f injected into pane_title -> field count mismatch rejected.
+        // A second copy of the reserved separator inside pane_title -> field count rejected.
         let injected_sep = format!(
-            "$0{s}dev{s}@0{s}0{s}main{s}0{s}%0{s}0{s}1234{s}0{s}{s}80{s}24{s}zsh{s}/tmp{s}bad{s}title{s}0{s}10{s}2000\n",
-            s = FIELD_SEP
+            "$0{s}dev{s}@0{s}0{s}main{s}0{s}%0{s}0{s}1234{s}0{s}{s}80{s}24{s}zsh{s}/tmp{s}bad{s}title{s}0{s}10{s}2000\n"
         );
-        let err = parse_list_panes_output(&injected_sep).unwrap_err();
+        let err = parse_list_panes_output(&injected_sep, s).unwrap_err();
         assert_eq!(err.code, "ambiguous_format");
 
         // Control char inside session_name -> rejected.
         let injected_ctrl = format!(
-            "$0{s}dev\x07bell{s}@0{s}0{s}main{s}0{s}%0{s}0{s}1234{s}0{s}{s}80{s}24{s}zsh{s}/tmp{s}title{s}0{s}10{s}2000\n",
-            s = FIELD_SEP
+            "$0{s}dev\x07bell{s}@0{s}0{s}main{s}0{s}%0{s}0{s}1234{s}0{s}{s}80{s}24{s}zsh{s}/tmp{s}title{s}0{s}10{s}2000\n"
         );
-        let err = parse_list_panes_output(&injected_ctrl).unwrap_err();
+        let err = parse_list_panes_output(&injected_ctrl, s).unwrap_err();
+        assert_eq!(err.code, "ambiguous_format");
+
+        // A C0 byte where the printable separator is expected is never accepted.
+        let control_sep = "$0\x1fdev\x1f@0\x1f0\x1fmain\x1f0\x1f%0\x1f0\x1f1234\x1f0\x1f\x1f80\x1f24\x1fzsh\x1f/tmp\x1ftitle\x1f0\x1f10\x1f2000\n";
+        let err = parse_list_panes_output(control_sep, s).unwrap_err();
         assert_eq!(err.code, "ambiguous_format");
 
         // Invalid pane_id prefix -> rejected.
         let bad_pane = format!(
-            "$0{s}dev{s}@0{s}0{s}main{s}0{s}p0{s}0{s}1234{s}0{s}{s}80{s}24{s}zsh{s}/tmp{s}title{s}0{s}10{s}2000\n",
-            s = FIELD_SEP
+            "$0{s}dev{s}@0{s}0{s}main{s}0{s}p0{s}0{s}1234{s}0{s}{s}80{s}24{s}zsh{s}/tmp{s}title{s}0{s}10{s}2000\n"
         );
-        let err = parse_list_panes_output(&bad_pane).unwrap_err();
+        let err = parse_list_panes_output(&bad_pane, s).unwrap_err();
         assert_eq!(err.code, "ambiguous_format");
+    }
+
+    #[test]
+    fn field_separator_and_tmux_formats_are_printable_7bit_ascii_only() {
+        // Regression for tmux 3.4 (Ubuntu 24.04): a C0 delimiter such as \x1f is escaped or
+        // dropped by `display-message -p` / `list-panes -F`, collapsing every field into one
+        // ("tmux probe expected 3 fields, got 1"). Non-ASCII is equally unusable under LC_ALL=C.
+        fn assert_printable_ascii(value: &str, label: &str) {
+            for byte in value.bytes() {
+                assert!(
+                    (0x20..=0x7e).contains(&byte),
+                    "{label} must stay printable 7-bit ASCII, found byte 0x{byte:02x} in {value:?}"
+                );
+            }
+        }
+
+        let sep = generate_field_separator().unwrap();
+        assert_printable_ascii(&sep, "field separator");
+        assert!(sep.starts_with(FIELD_SEP_PREFIX), "{sep}");
+        assert!(sep.ends_with(FIELD_SEP_SUFFIX), "{sep}");
+        // No tmux format metacharacter and no shell metacharacter may appear in the separator.
+        for forbidden in [
+            '#', '{', '}', ',', ':', ';', '$', '\\', '"', '\'', '`', '|', '&', '<', '>', '(', ')',
+            '*', '?', '[', ']', '~', '!', '^', ' ',
+        ] {
+            assert!(
+                !sep.contains(forbidden),
+                "separator {sep} contains {forbidden:?}"
+            );
+        }
+
+        // Uniqueness: every call must mint a fresh sentinel, so a value that happens to
+        // contain an earlier separator can never be re-parsed as a field boundary.
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..16 {
+            assert!(seen.insert(generate_field_separator().unwrap()));
+        }
+
+        // All four tmux format strings, built from a real separator, stay printable ASCII.
+        assert_printable_ascii(&build_probe_format(&sep), "probe format");
+        assert_printable_ascii(&build_list_panes_format(&sep), "list-panes format");
+        assert_printable_ascii(&build_hook_panes_format(&sep), "hook list-panes format");
+        assert_printable_ascii(
+            &build_capture_marker_format("__HM_PRE_00__", &sep),
+            "capture marker format",
+        );
+
+        // Field counts stay in lockstep with the parsers.
+        assert_eq!(build_probe_format(&sep).split(&sep).count(), 3);
+        assert_eq!(
+            build_list_panes_format(&sep).split(&sep).count(),
+            LIST_PANES_FIELD_COUNT
+        );
+        assert_eq!(build_hook_panes_format(&sep).split(&sep).count(), 2);
+        assert_eq!(
+            build_capture_marker_format("__TAG__", &sep)
+                .split(&sep)
+                .count(),
+            CAPTURE_MARKER_FIELD_COUNT
+        );
+    }
+
+    #[test]
+    fn probe_parser_accepts_valid_output_and_fails_closed_on_malformed_output() {
+        let sep = generate_field_separator().unwrap();
+        let valid = format!("4242{sep}1700000000{sep}3.4\n");
+        assert_eq!(
+            parse_probe_output(&valid, &sep).unwrap(),
+            (4242, 1_700_000_000, "3.4".to_owned())
+        );
+
+        // Missing separator -> one field.
+        let err = parse_probe_output("4242 1700000000 3.4\n", &sep).unwrap_err();
+        assert_eq!(err.code, "ambiguous_format");
+        assert_eq!(err.message, "tmux probe expected 3 fields, got 1");
+
+        // Extra separator -> four fields.
+        let err = parse_probe_output(&format!("4242{sep}1{sep}3.4{sep}x\n"), &sep).unwrap_err();
+        assert_eq!(err.code, "ambiguous_format");
+        assert_eq!(err.message, "tmux probe expected 3 fields, got 4");
+
+        // NUL byte.
+        let err = parse_probe_output(&format!("4242{sep}1{sep}3.\0\n"), &sep).unwrap_err();
+        assert_eq!(err.code, "ambiguous_format");
+        assert!(err.message.contains("NUL"), "{}", err.message);
+
+        // Unexpected line break / carriage return.
+        for broken in [
+            format!("4242{sep}1{sep}3.4\nextra\n"),
+            format!("4242{sep}1{sep}3.4\r\n"),
+        ] {
+            let err = parse_probe_output(&broken, &sep).unwrap_err();
+            assert_eq!(err.code, "ambiguous_format");
+            assert!(err.message.contains("line breaks"), "{}", err.message);
+        }
+
+        // Any other control byte in the output fails closed instead of being trimmed away.
+        let err = parse_probe_output(&format!("4242{sep}1{sep}3.\x07\n"), &sep).unwrap_err();
+        assert_eq!(err.code, "ambiguous_format");
+        assert!(
+            err.message.contains("control characters"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
@@ -2295,7 +2503,8 @@ mod tests {
         let (probe, pane) = sample_probe_and_pane();
         let pre_tag = "__PRE__";
         let post_tag = "__POST__";
-        let s = FIELD_SEP;
+        let separator = generate_field_separator().unwrap();
+        let s = separator.as_str();
 
         // 1. Server PID changes between PRE and POST -> stale_target.
         let drifted_server = format!(
@@ -2306,6 +2515,7 @@ mod tests {
             false,
             pre_tag,
             post_tag,
+            s,
             &probe,
             &pane,
             ReadSource::Visible,
@@ -2324,6 +2534,7 @@ mod tests {
             false,
             pre_tag,
             post_tag,
+            s,
             &probe,
             &pane,
             ReadSource::History,
@@ -2343,6 +2554,7 @@ mod tests {
             false,
             pre_tag,
             post_tag,
+            s,
             &probe,
             &pane,
             ReadSource::History,
@@ -2363,6 +2575,7 @@ mod tests {
             false,
             pre_tag,
             post_tag,
+            s,
             &probe,
             &pane,
             ReadSource::History,
@@ -2383,6 +2596,7 @@ mod tests {
             false,
             pre_tag,
             post_tag,
+            s,
             &probe,
             &pane,
             ReadSource::History,
@@ -2408,6 +2622,7 @@ mod tests {
             false,
             pre_tag,
             post_tag,
+            s,
             &probe,
             &pane,
             ReadSource::Visible,
@@ -2433,6 +2648,7 @@ mod tests {
             false,
             pre_tag,
             post_tag,
+            s,
             &probe,
             &pane,
             ReadSource::Visible,

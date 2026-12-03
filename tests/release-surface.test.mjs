@@ -304,13 +304,36 @@ test("user runs CI | Given every workflow | When action refs are inspected | The
   }
 });
 
-test("user Linux CI stays schedulable | Given the CI workflow | When Linux jobs are selected | Then rust and test run on GitHub-hosted ubuntu-latest", async () => {
+test("user Linux CI stays schedulable | Given the CI workflow | When Linux jobs are selected | Then rust runs on ubuntu-24.04 and test on GitHub-hosted ubuntu-latest", async () => {
   const ci = await readFile(join(ROOT, ".github/workflows/ci.yml"), "utf8");
   const windows = await readFile(join(ROOT, ".github/workflows/windows-candidate.yml"), "utf8");
+  const jobBlock = (name) => {
+    const match = ci.match(new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=^  [A-Za-z0-9_-]+:\\n|(?![\\s\\S]))`, "m"));
+    assert.ok(match, `CI must declare a ${name} job`);
+    return match[1];
+  };
+  // `rust-release.yml` `verify` runs on ubuntu-24.04 (tmux 3.4). Keeping PR CI on a
+  // newer image let a tmux-only format regression reach the release gate instead of
+  // failing review CI, so the two runners stay aligned.
+  assert.match(
+    jobBlock("rust"),
+    /^\s{4}runs-on:\s*ubuntu-24\.04\s*$/m,
+    "CI rust must run on ubuntu-24.04, matching the Rust release verify runner",
+  );
+  assert.match(
+    jobBlock("test"),
+    /^\s{4}runs-on:\s*ubuntu-latest\s*$/m,
+    "CI test must stay on GitHub-hosted ubuntu-latest",
+  );
   assert.equal(
     [...ci.matchAll(/^\s*runs-on:\s*ubuntu-latest\s*$/gm)].length,
-    2,
-    "CI rust and test must both use ubuntu-latest",
+    1,
+    "only the CI test job may use ubuntu-latest",
+  );
+  assert.equal(
+    [...ci.matchAll(/^\s*runs-on:\s*ubuntu-24\.04\s*$/gm)].length,
+    1,
+    "only the CI rust job may use ubuntu-24.04",
   );
   assert.doesNotMatch(ci, /self-hosted|herdr-box/);
   assert.match(ci, /rust-toolchain\.toml/);
