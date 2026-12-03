@@ -67,7 +67,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// compatibility boundary that tells such installs to upgrade.
 ///
 /// Revision 7 adds the resident streaming entrypoint `__tcc-broker-stream`
-/// (#1068). One installed broker process serves repeated length-prefixed
+/// (#1068). One installed broker process serves repeated newline-delimited
 /// requests on a single stdin/stdout session, so concurrent callers no longer
 /// pay process spawn plus TCC authorization handshake per request. A
 /// revision-6 broker has no streaming entrypoint and is asked to upgrade.
@@ -891,6 +891,16 @@ pub fn install(config_dir: &Path, force: bool) -> Result<(), String> {
     write_broker_metadata(config_dir)
 }
 
+/// Failure detail returned by [`migrate_for_explicit_reauthorization`] when the
+/// rollback copy of an earlier migration is still present.
+///
+/// The copy is removed only by [`finalize_explicit_reauthorization`], which runs
+/// after a successful `herdr-mcp permissions verify` probe. Retrying the
+/// migration without verifying first loops on this refusal, so the text names
+/// the recovery order and `updater` surfaces the same first step as the
+/// operator's next action.
+pub const STALE_MIGRATION_BACKUP_ERROR: &str = "a previous TCC broker migration backup is still present; run `herdr-mcp permissions verify` to finalize that migration, then run `herdr-mcp permissions setup --upgrade-broker` again";
+
 /// Explicitly replace an older broker revision when macOS must authorize a
 /// new code identity. Ordinary install/update paths must never call this: the
 /// caller has to opt into the broker upgrade and complete `permissions verify`
@@ -932,10 +942,7 @@ pub fn migrate_for_explicit_reauthorization(config_dir: &Path) -> Result<bool, S
         ));
     }
     if previous.exists() || previous_metadata.exists() {
-        return Err(
-            "a previous TCC broker migration backup is still present; complete or recover that migration before starting another"
-                .to_owned(),
-        );
+        return Err(STALE_MIGRATION_BACKUP_ERROR.to_owned());
     }
 
     std::fs::rename(&target, &previous).map_err(|error| {

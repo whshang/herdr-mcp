@@ -639,6 +639,10 @@ fn runtime_update_succeeded_result(outcome: RuntimeUpdateOutcome<'_>) -> (Value,
     (payload, ExitCode::SUCCESS)
 }
 
+/// Next action for a refused migration caused by a leftover rollback copy:
+/// verifying the installed broker is what removes that copy.
+const STALE_BACKUP_NEXT_ACTION: &str = "herdr-mcp permissions verify";
+
 /// Pure decision behind [`migrate_broker_after_update`]: `installed` is the
 /// revision the config dir records (or `None` when it cannot be read), and
 /// `migrate` performs the real replacement.
@@ -672,7 +676,7 @@ where
             "installed_revision": installed,
             "target_revision": target,
             "needs_reauthorization": true,
-            "message": "the TCC broker was replaced with the revision that implements the Documents alias subcommands; the next Documents access asks for authorization once",
+            "message": "the TCC broker was replaced with the revision this Runtime requires; the next Documents access asks for authorization once",
             "next_action": "answer the macOS Documents prompt",
         }),
         Ok(false) => json!({
@@ -680,13 +684,23 @@ where
             "installed_revision": installed,
             "target_revision": target,
         }),
-        Err(error) => json!({
-            "state": "failed",
-            "installed_revision": installed,
-            "target_revision": target,
-            "error": error,
-            "next_action": "herdr-mcp permissions setup --upgrade-broker",
-        }),
+        Err(error) => {
+            // A leftover rollback copy refuses the migration, and it is removed
+            // only by a successful `permissions verify` probe. Naming
+            // `--upgrade-broker` again would loop on the same refusal.
+            let next_action = if error == crate::tcc_broker::STALE_MIGRATION_BACKUP_ERROR {
+                STALE_BACKUP_NEXT_ACTION
+            } else {
+                "herdr-mcp permissions setup --upgrade-broker"
+            };
+            json!({
+                "state": "failed",
+                "installed_revision": installed,
+                "target_revision": target,
+                "error": error,
+                "next_action": next_action,
+            })
+        }
     }
 }
 
@@ -701,6 +715,20 @@ fn attach_tcc_broker_migration(payload: &mut Value, migration: Value) {
         .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_owned();
+    let migrated_next_action = migration
+        .get("next_action")
+        .and_then(Value::as_str)
+        .unwrap_or("answer the macOS Documents prompt")
+        .to_owned();
+    let failed_next_action = migration
+        .get("next_action")
+        .and_then(Value::as_str)
+        .unwrap_or("herdr-mcp permissions setup --upgrade-broker")
+        .to_owned();
+    let stale_backup = migration
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(|error| error == crate::tcc_broker::STALE_MIGRATION_BACKUP_ERROR);
     let Some(object) = payload.as_object_mut() else {
         return;
     };
@@ -713,16 +741,24 @@ fn attach_tcc_broker_migration(payload: &mut Value, migration: Value) {
             "code": "tcc_broker_migrated",
             "severity": "notice",
             "fatal": false,
-            "message": "the TCC broker was migrated to the revision that implements the Documents alias subcommands; answer the one macOS Documents prompt that follows",
-            "next_action": "answer the macOS Documents prompt",
+            "message": "the TCC broker was migrated to the revision this Runtime requires; answer the one macOS Documents prompt that follows",
+            "next_action": migrated_next_action,
+        })
+    } else if stale_backup {
+        json!({
+            "code": "tcc_broker_migration_failed",
+            "severity": "warning",
+            "fatal": false,
+            "message": crate::tcc_broker::STALE_MIGRATION_BACKUP_ERROR,
+            "next_action": failed_next_action,
         })
     } else {
         json!({
             "code": "tcc_broker_migration_failed",
             "severity": "warning",
             "fatal": false,
-            "message": "the TCC broker still predates the Documents alias subcommands; run the migration command to install them",
-            "next_action": "herdr-mcp permissions setup --upgrade-broker",
+            "message": "the TCC broker is older than the revision this Runtime requires; run the migration command to install it",
+            "next_action": failed_next_action,
         })
     };
     let notices = object
@@ -5472,6 +5508,46 @@ mod tests {
         assert_eq!(
             notice["next_action"],
             "herdr-mcp permissions setup --upgrade-broker"
+        );
+    }
+
+    /// user recovers a leftover rollback copy | Given a stale migration backup
+    /// that refuses the broker migration | When the result is reported | Then
+    /// the notice names `permissions verify` first and the migration command
+    /// second, so retrying the migration is never the advertised next step.
+    #[test]
+    fn stale_migration_backup_reports_verify_before_the_migration() {
+        let config_dir = Path::new("/tmp/herdr-broker-migration-decision-stale");
+        let migration = broker_migration_decision(
+            Some(5),
+            crate::tcc_broker::BROKER_COMPAT_REVISION,
+            |_config_dir| Err(crate::tcc_broker::STALE_MIGRATION_BACKUP_ERROR.to_owned()),
+            config_dir,
+        );
+        assert_eq!(migration["state"], "failed");
+        assert_eq!(migration["next_action"], "herdr-mcp permissions verify");
+
+        let mut payload = json!({"ok": true, "code": "update_succeeded", "notices": []});
+        attach_tcc_broker_migration(&mut payload, migration);
+        assert_eq!(payload["ok"], true, "a refused migration is never fatal");
+        let notice = payload["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|notice| notice["code"] == "tcc_broker_migration_failed")
+            .expect("a refused migration must be reported");
+        assert_eq!(notice["severity"], "warning");
+        assert_eq!(notice["next_action"], "herdr-mcp permissions verify");
+        let message = notice["message"].as_str().unwrap();
+        let verify = message
+            .find("herdr-mcp permissions verify")
+            .expect("the message must name `permissions verify`");
+        let migrate = message
+            .find("herdr-mcp permissions setup --upgrade-broker")
+            .expect("the message must name the migration command");
+        assert!(
+            verify < migrate,
+            "verifying the installed broker must come before retrying the migration"
         );
     }
 
