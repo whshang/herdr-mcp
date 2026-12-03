@@ -59,6 +59,19 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Bumped to 5 for the #844 Documents alias subcommands
 /// (`__documents-alias-probe` / `__documents-alias-ensure`).
 ///
+/// Revision 6 returns `repo_identity` (the canonical repository path) on
+/// successful `fs_edit` / `fs_write` / `fs_patch` and `git` results, so the
+/// parent can invalidate git-status cache entries cached under any alias of
+/// the written repository (#1023). A revision-5 broker omits it and every
+/// write through it clears the whole cache; the bump is the single
+/// compatibility boundary that tells such installs to upgrade.
+///
+/// Revision 7 adds the resident streaming entrypoint `__tcc-broker-stream`
+/// (#1068). One installed broker process serves repeated length-prefixed
+/// requests on a single stdin/stdout session, so concurrent callers no longer
+/// pay process spawn plus TCC authorization handshake per request. A
+/// revision-6 broker has no streaming entrypoint and is asked to upgrade.
+///
 /// The bump marks an installed broker as out of date, but it does NOT make
 /// [`install`] replace it: `install` returns early when the revisions are equal,
 /// errors when they differ and `force` is false, and refuses an ad-hoc/cdhash
@@ -69,7 +82,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// path now runs it once so the upgrade installs the new subcommands before a
 /// request needs them. That costs one broker re-authorization on that upgrade,
 /// which is the same at-most-one-prompt-per-upgrade budget #844 targets.
-pub const BROKER_COMPAT_REVISION: u32 = 6; // 6: adds __tcc-broker-stream
+pub const BROKER_COMPAT_REVISION: u32 = 7;
 /// First broker revision that implements the read-only `git` identity action.
 #[cfg(target_os = "macos")]
 pub(crate) const GIT_IDENTITY_MIN_COMPAT_REVISION: u32 = 3;
@@ -1159,13 +1172,44 @@ fn dispatch(request: &Request) -> Value {
             }),
             Err(error) => error,
         },
-        "fs_edit" => fs_mutation::edit(&request.snapshot, &request.args),
-        "fs_write" => fs_mutation::write(&request.snapshot, &request.args),
-        "fs_patch" => fs_patch::apply(&request.snapshot, &request.args),
-        "git" => git_tools::run(&request.snapshot, &request.args),
+        "fs_edit" => with_repo_identity(fs_mutation::edit(&request.snapshot, &request.args)),
+        "fs_write" => with_repo_identity(fs_mutation::write(&request.snapshot, &request.args)),
+        "fs_patch" => with_repo_identity(fs_patch::apply(&request.snapshot, &request.args)),
+        "git" => with_repo_identity(git_tools::run(&request.snapshot, &request.args)),
+
         // Unreachable: parse_request enforces the allowlist.
         _ => broker_error("unknown_operation", &request.op),
     }
+}
+
+/// Add `repo_identity` (canonical path of the touched repository) to a
+/// successful fs-write result. The broker child holds the filesystem consent
+/// the runtime may lack, so it is the side that can resolve an alias `root`
+/// to the canonical repository path; the parent consumes this to invalidate
+/// every cache key that shares the same repository identity (#1023). A
+/// `dry_run` result and a non-ok result gain no identity. A missing, relative
+/// or unresolvable `root` also gains none: the parent then clears every cached
+/// status, because an alias must never stand in for the canonical identity.
+fn with_repo_identity(value: Value) -> Value {
+    let mut value = value;
+    if value.get("ok").and_then(Value::as_bool) != Some(true)
+        || value.get("dry_run").and_then(Value::as_bool) == Some(true)
+    {
+        return value;
+    }
+    let Some(root) = crate::projects::absolute_path_field(&value, "root") else {
+        return value;
+    };
+    let Ok(identity) = std::fs::canonicalize(root) else {
+        return value;
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "repo_identity".to_owned(),
+            json!(identity.to_string_lossy()),
+        );
+    }
+    value
 }
 
 /// Reconstruct the MCP `herdr_fs_image` tool result from a broker image
@@ -1943,9 +1987,12 @@ fn run_broker_child_disclaimed(broker: &Path, request_bytes: &[u8]) -> Result<Va
 // the routing fingerprint has been delivered; a changed fingerprint resends
 // the topology in that frame. A request that times out or fails in flight
 // kills the whole worker process group and the next acquire spawns a fresh
-// one. An installed broker without the streaming mode exits during the hello
-// handshake; the pool then latches "streaming unsupported" and every caller
-// falls back to the legacy one-shot path with unchanged error codes.
+// one. An installed broker that does not speak the streaming mode is detected
+// during the hello handshake — it either exits on the unknown mode or consumes
+// the frame silently. Either way the pool latches "streaming unsupported" and
+// every caller falls back to the legacy one-shot path with unchanged error
+// codes: the resident path may never be less available than the protocol it
+// replaces, and a one-shot child still enforces its own fail-closed timeouts.
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
@@ -2152,7 +2199,10 @@ impl Drop for StreamWorker {
 /// `Ok(None)` when the broker binary does not implement the streaming mode —
 /// the caller then permanently falls back to the one-shot protocol.
 #[cfg(target_os = "macos")]
-fn spawn_stream_worker(broker: &Path) -> Result<Option<StreamWorker>, String> {
+fn spawn_stream_worker(
+    broker: &Path,
+    hello_timeout: Duration,
+) -> Result<Option<StreamWorker>, String> {
     use std::os::fd::AsRawFd;
 
     // Every resident spawn re-checks the regular-file boundary: the installed
@@ -2207,7 +2257,7 @@ fn spawn_stream_worker(broker: &Path) -> Result<Option<StreamWorker>, String> {
         worker.kill();
         return Ok(None);
     }
-    match read_stream_reply(&worker.stdout, STREAM_HELLO_TIMEOUT) {
+    match read_stream_reply(&worker.stdout, hello_timeout) {
         Ok(Some(frame)) => {
             let parsed: Result<Value, _> = serde_json::from_slice(&frame);
             let ok = parsed
@@ -2229,9 +2279,15 @@ fn spawn_stream_worker(broker: &Path) -> Result<Option<StreamWorker>, String> {
             worker.kill();
             Ok(None)
         }
-        Err(error) => {
+        Err(_) => {
+            // A broker that consumes the hello without answering it is exactly
+            // the "no streaming support" case in slow motion: an older bridge
+            // or wrapper reads stdin before it dispatches, so the frame never
+            // produces a reply. Degrade instead of failing the request — the
+            // one-shot path executes the same binary and reports its own
+            // errors, so no failure mode is hidden, only retried correctly.
             worker.kill();
-            Err(format!("stream hello handshake failed: {error}"))
+            Ok(None)
         }
     }
 }
@@ -2312,6 +2368,7 @@ struct StreamPool {
     /// `None` = unmanaged (tests); disk identity is not enforced.
     broker_id: Option<BrokerFileId>,
     request_timeout: Duration,
+    hello_timeout: Duration,
     state: std::sync::Mutex<StreamPoolState>,
     ready: std::sync::Condvar,
 }
@@ -2323,6 +2380,7 @@ impl StreamPool {
             broker: broker.to_path_buf(),
             broker_id,
             request_timeout: REQUEST_TIMEOUT,
+            hello_timeout: STREAM_HELLO_TIMEOUT,
             state: std::sync::Mutex::new(StreamPoolState {
                 idle: Vec::new(),
                 live: 0,
@@ -2393,7 +2451,7 @@ impl StreamPool {
                         worker: Some(worker),
                     }));
                 }
-                Step::Spawn => match spawn_stream_worker(&self.broker) {
+                Step::Spawn => match spawn_stream_worker(&self.broker, self.hello_timeout) {
                     Ok(Some(worker)) => {
                         return Ok(Some(PoolLease {
                             pool: self.clone(),
@@ -3180,6 +3238,63 @@ mod tests {
         assert!(image_tool_result_from_broker(&not_image).is_err());
     }
 
+    /// user operator | Given two symlink aliases of one repository | When the
+    /// broker answers a successful write or git result | Then both carry the
+    /// same canonical `repo_identity`, so the parent can tie a write through
+    /// one alias to a status cached under the other.
+    #[cfg(unix)]
+    #[test]
+    fn with_repo_identity_resolves_aliases_to_one_canonical_identity() {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let parent = std::env::temp_dir().join(format!(
+            "herdr-tcc-broker-alias-identity-{}-{unique}",
+            std::process::id()
+        ));
+        let real = parent.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let alias_a = parent.join("alias-a");
+        let alias_b = parent.join("alias-b");
+        symlink(&real, &alias_a).unwrap();
+        symlink(&real, &alias_b).unwrap();
+        let canonical = fs::canonicalize(&real).unwrap();
+
+        let identities = [&alias_a, &alias_b].map(|alias| {
+            let expected_root = alias.to_string_lossy();
+            let value = with_repo_identity(json!({"ok": true, "root": expected_root}));
+            assert_eq!(
+                value["root"].as_str(),
+                Some(expected_root.as_ref()),
+                "the caller-facing root stays the alias"
+            );
+            PathBuf::from(value["repo_identity"].as_str().expect("identity"))
+        });
+        assert_eq!(identities[0], canonical);
+        assert_eq!(identities[1], canonical);
+
+        // No location is proven for these, so none gains an identity: the
+        // parent clears the whole cache for each instead of matching a guess.
+        let missing = parent.join("missing");
+        for unchanged in [
+            json!({"ok": true, "root": alias_a.to_string_lossy(), "dry_run": true}),
+            json!({"ok": false, "root": alias_a.to_string_lossy()}),
+            json!({"ok": true, "root": "relative-alias"}),
+            json!({"ok": true, "root": missing.to_string_lossy()}),
+            json!({"ok": true}),
+        ] {
+            assert_eq!(
+                with_repo_identity(unchanged.clone()),
+                unchanged,
+                "an unproven result must come back unchanged"
+            );
+        }
+        fs::remove_dir_all(parent).unwrap();
+    }
     #[test]
     fn contract_has_18_tools() {
         assert_eq!(crate::contract::tool_names().len(), 18);
@@ -3315,6 +3430,37 @@ mod tests {
         let state = pool.state.lock().unwrap();
         assert!(state.unsupported);
         assert_eq!(state.live, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stream_pool_falls_back_permanently_when_a_broker_stalls_on_hello() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A broker that reads stdin before dispatching (an older bridge or a
+        // wrapper script) consumes the hello frame and never answers it. The
+        // parent must classify that as "streaming unsupported" and latch the
+        // one-shot fallback, not fail the request: herdr_fs_write through such
+        // an installed broker still has to succeed (regression: the #1023
+        // broker-routed cache invalidation tests drive exactly this fake).
+        let dir = temp_dir("pool-stalled-hello");
+        let broker = dir.join("broker");
+        fs::write(&broker, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
+        let mut permissions = fs::metadata(&broker).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&broker, permissions).unwrap();
+
+        let mut pool = StreamPool::new(&broker, None);
+        pool.hello_timeout = Duration::from_millis(200);
+        let pool = std::sync::Arc::new(pool);
+        assert!(pool.clone().acquire().unwrap().is_none());
+        // The verdict is latched: no respawn, no repeated hello wait.
+        assert!(pool.clone().acquire().unwrap().is_none());
+        let state = pool.state.lock().unwrap();
+        assert!(state.unsupported);
+        assert_eq!(state.live, 0);
+        drop(state);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(target_os = "macos")]

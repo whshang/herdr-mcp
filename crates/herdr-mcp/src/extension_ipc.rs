@@ -109,6 +109,45 @@ pub struct BoundedExtensionIpcListener {
 }
 
 #[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerUidCheckError {
+    Unverified,
+    Mismatch,
+}
+
+#[cfg(unix)]
+fn ensure_extension_ipc_peer_uid(
+    peer_uid: Option<libc::uid_t>,
+    current_uid: libc::uid_t,
+) -> Result<(), PeerUidCheckError> {
+    let Some(peer_uid) = peer_uid else {
+        return Err(PeerUidCheckError::Unverified);
+    };
+    if peer_uid == current_uid {
+        Ok(())
+    } else {
+        Err(PeerUidCheckError::Mismatch)
+    }
+}
+
+#[cfg(unix)]
+fn verify_extension_ipc_peer_uid(stream: &tokio::net::UnixStream) -> Result<(), PeerUidCheckError> {
+    let peer_uid = stream.peer_cred().ok().map(|cred| cred.uid());
+    // `geteuid` has no failure mode.
+    let current_uid = unsafe { libc::geteuid() };
+    ensure_extension_ipc_peer_uid(peer_uid, current_uid)
+}
+
+#[cfg(unix)]
+async fn reject_unverified_peer_uid(stream: tokio::net::UnixStream, error: PeerUidCheckError) {
+    let code = match error {
+        PeerUidCheckError::Unverified => "extension_ipc_peer_uid_unverified",
+        PeerUidCheckError::Mismatch => "extension_ipc_peer_uid_mismatch",
+    };
+    write_ipc_error_and_close(stream, "403 Forbidden", code).await;
+}
+
+#[cfg(unix)]
 impl BoundedExtensionIpcListener {
     pub fn new(
         listener: tokio::net::UnixListener,
@@ -135,6 +174,14 @@ impl BoundedExtensionIpcListener {
                 let tx = ready_tx.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    // Verify the peer's OS effective UID before reading a single
+                    // request byte or handing the connection to the trusted-IPC
+                    // router (#768 / PR #947 S6 inbound boundary). Same-UID
+                    // impersonation remains out of scope for OS UID checks.
+                    if let Err(error) = verify_extension_ipc_peer_uid(&stream) {
+                        reject_unverified_peer_uid(stream, error).await;
+                        return;
+                    }
                     if let Ok(prefixed) = read_validated_http_frame(stream, frame_timeout).await {
                         let _ = tx.send((prefixed, addr)).await;
                     }
@@ -763,5 +810,51 @@ mod tests {
 
         server.abort();
         drop(guard);
+    }
+
+    #[test]
+    fn inbound_extension_ipc_peer_uid_comparison_is_fail_closed() {
+        assert_eq!(ensure_extension_ipc_peer_uid(Some(501), 501), Ok(()));
+        assert_eq!(
+            ensure_extension_ipc_peer_uid(Some(502), 501),
+            Err(PeerUidCheckError::Mismatch)
+        );
+        assert_eq!(
+            ensure_extension_ipc_peer_uid(None, 501),
+            Err(PeerUidCheckError::Unverified)
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_extension_ipc_rejects_unverified_or_mismatched_peer_uid_with_403() {
+        for (error, expected_code) in [
+            (
+                PeerUidCheckError::Mismatch,
+                "extension_ipc_peer_uid_mismatch",
+            ),
+            (
+                PeerUidCheckError::Unverified,
+                "extension_ipc_peer_uid_unverified",
+            ),
+        ] {
+            let (server_end, mut client_end) = tokio::net::UnixStream::pair().unwrap();
+            let writer = tokio::spawn(reject_unverified_peer_uid(server_end, error));
+            let mut resp = Vec::new();
+            client_end.read_to_end(&mut resp).await.unwrap();
+            writer.await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.starts_with("HTTP/1.1 403 Forbidden"),
+                "expected 403 Forbidden, got: {text}"
+            );
+            assert!(text.contains(expected_code), "got: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_extension_ipc_accepts_same_uid_peer_credential() {
+        let (server_end, client_end) = tokio::net::UnixStream::pair().unwrap();
+        assert_eq!(verify_extension_ipc_peer_uid(&server_end), Ok(()));
+        drop(client_end);
     }
 }

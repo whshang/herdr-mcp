@@ -168,3 +168,12 @@ AI 生成的设计草案，基于 b8d660a02f5d501f625b89ec5a91aa40414c3f8c（ori
 7. `GET /mcp` 长流与 `/push/events` 首帧的 backend 漂移竞态如何封闭？机制完成前 Core 模式禁用对应入口或维持启动 fence。
 8. OSC 7501 上游多字段 grammar 与 reported 语义需协议证据；不从屏幕内容或缺失字段推断状态。
 9. S6 同机谓词的入站方向身份检查（见对照节修正）由谁、以什么机制提供？在答案出现前 S6 不得声称入站对端已验证。
+
+## 推进记录（2026-11-30，`feat/768-core-candidate-readiness` 基于 `6fef5435`）
+
+- **切片 1–3 与切片 2 收尾（只读 Core candidate 可启动 + 隔离反证）已落地**：
+  - 入站 `extension.sock`（`extension_ipc.rs`）在读取首字节前执行 OS `peer_cred()` 同有效 UID 校验（不同/不可验证返回 `403` `extension_ipc_peer_uid_mismatch` / `extension_ipc_peer_uid_unverified`，缓解开放问题 9 的跨 UID 入站缺口；同 UID 冒充仍在范围外）。
+  - `HerdrCoreClient::with_negotiated_session_budget_with_phase` 对所有 Unix 连接（含无条件首次 admission）均在发送 `hello` 前查询并校验 OS peer PID；`hc_delivery_state` 移除 `!mutating` 一刀切，按 `PreBusinessRpc` vs `BusinessRpcTransport` 精确区分发送前拒绝（`not_delivered`）与发出后传输失败（`unknown`，收敛开放问题 5）。
+  - `HerdrClient::detached()` 与 `serve_candidate` 彻底移除 `herdr-core` 对 `paths.herdr_socket` 的依赖；Unix `candidate_startup` 放行已隔离的 `herdr-core` 启动（非 Unix / Windows 继续 fail-closed 返回 `herdr_core_windows_ipc_unverified`）；`/health` 暴露已准入 `runtime_backend`；`tests/candidate_startup_isolation.rs` 以真实 `herdr-mcp candidate` 子进程验证 TUI socket 零连接、loopback HTTP / trusted IPC / relay 三入口一致性、TUI 路由 409 拒绝与配置漂移 fail-closed。
+  - `status` / `doctor` 通过只读 `GET /health` 观测进程真实 admission（`matched` / `drifted` / `not_observed`），修复 `herdr-core` 模式下因缺 TUI 导致的 `service_health` 假失败，并更新过时的 `v1.1` 共存告警文案。
+- **仍阻塞项（保持 fail-closed）**：核查本机 `hc 0.1.22` OpenRPC 1.3.2 schema（36 方法）确认 `file.read/write/edit` 与 `machine.exec` 均为纯路径/无租约接口，缺 root/dirfd 打开与提交耦合原语、执行时 cwd/租约绑定及 runtime-owned 终端会话游标；切片 4–6、`herdr_exec_start/read/kill`、`herdr_prompt` 与 Windows Core IPC 继续保持拒绝。

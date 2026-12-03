@@ -25,8 +25,9 @@ use crate::state_store::{
 use actuation::BrowserActuationBroker;
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{Query, Request, State};
-use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use axum::extract::{ConnectInfo, FromRequestParts, Query, Request, State};
+use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -74,6 +75,17 @@ const MAX_EDGE_PAGE_ASSIST_GRANTS_HEADER_BYTES: usize = 8 * 1024;
 const MAX_EDGE_CALLER_BROWSER_ON_OTHER_DEVICE_HEADER_BYTES: usize = 16;
 const MAX_EDGE_RELAYED_SOURCE_TURN_HEADER_BYTES: usize = 2048;
 const MAX_LEASE_HEADER_BYTES: usize = 256;
+/// Caller-context headers the Edge link attaches. Any one of them marks the
+/// frame as relayed and arms the runtime-generation fence. The expected
+/// generation header is not itself caller context.
+const TRUSTED_EDGE_CONTEXT_HEADERS: &[&str] = &[
+    EDGE_WEBCHAT_CONTROL_GRANTS_HEADER,
+    EDGE_WEBCHAT_AUTHORIZATION_HEADER,
+    EDGE_BROWSER_CALLER_SESSION_HEADER,
+    EDGE_CALLER_BROWSER_ON_OTHER_DEVICE_HEADER,
+    EDGE_RELAYED_SOURCE_TURN_HEADER,
+    EDGE_PAGE_ASSIST_GRANTS_HEADER,
+];
 const MAX_SESSIONS: usize = 1024;
 const SESSION_TTL: Duration = Duration::from_secs(60 * 60);
 const SSE_HEARTBEAT: Duration = Duration::from_secs(15);
@@ -246,6 +258,7 @@ struct AppState {
     activity: McpActivityRegistry,
     bearer_token: Arc<[u8]>,
     trusted_extension_ipc: bool,
+    listen_port: u16,
     runtime_generation: Option<String>,
     local_device_id: Option<String>,
     browser_actuation: BrowserActuationBroker,
@@ -262,9 +275,10 @@ struct AppState {
 }
 
 /// #768 Phase 2 slice 2b: the TUI-dependent background workers a candidate
-/// builds. A `herdr-core` candidate constructs and starts none of them; the
-/// admission fence in `candidate_startup` stays in place until this isolation is
-/// proven, so this plan is the single place that decides it.
+/// builds. A `herdr-core` candidate constructs and starts none of them; Unix
+/// `herdr-core` candidates are admitted in `candidate_startup` using this
+/// isolated plan (non-Unix platforms and unresolved socket selections remain
+/// refused).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CandidateWorkerPlan {
     /// Long-lived TUI snapshot/event-cursor worker (`EventCache::start`).
@@ -324,6 +338,10 @@ fn candidate_workers(
     } else {
         PromptRegistry::with_store_only(state_store.clone())
     };
+    // #1113 F1 & #1111: Core OSC 7501 observation and Core parent idle-gated
+    // notification retries run independently of the TUI tracker in both
+    // `tui` and `herdr-core` backends (bounded, non-reentrant, no-op when idle).
+    prompt.start_core_sweeper();
     if plan.work_compactor
         && let Ok(store) = state_store.lock()
     {
@@ -353,11 +371,15 @@ pub fn serve_candidate(
     let local_device_id =
         crate::config::Config::load_for_instance(&paths.config_file, &paths.instance)?
             .edge_device_id;
-    let socket = paths
-        .herdr_socket
-        .ok_or_else(|| "candidate runtime requires a Herdr local transport".to_owned())?;
-    let client = HerdrClient::new(socket);
     let worker_plan = CandidateWorkerPlan::for_backend(runtime_backend.backend);
+    let client = if runtime_backend.backend == crate::runtime_adapter::RuntimeBackend::HerdrCore {
+        HerdrClient::detached()
+    } else {
+        let socket = paths
+            .herdr_socket
+            .ok_or_else(|| "candidate runtime requires a Herdr local transport".to_owned())?;
+        HerdrClient::new(socket)
+    };
     let exec_state_dir = env::var_os("HERDR_MCP_STATE_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| paths.dev_state_dir.join("candidate"));
@@ -378,6 +400,11 @@ pub fn serve_candidate(
         .build()
         .map_err(|error| format!("cannot build candidate Tokio runtime: {error}"))?;
     runtime.block_on(async move {
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .map_err(|error| format!("cannot bind candidate runtime to {address}: {error}"))?;
+        let bound_address = listener.local_addr().unwrap_or(address);
         let state = AppState {
             client,
             cache,
@@ -389,6 +416,7 @@ pub fn serve_candidate(
             activity: McpActivityRegistry::default(),
             bearer_token: Arc::<[u8]>::from(token.into_bytes()),
             trusted_extension_ipc: false,
+            listen_port: bound_address.port(),
             runtime_generation: env::var("HERDR_MCP_RUNTIME_GENERATION")
                 .ok()
                 .filter(|value| !value.is_empty()),
@@ -400,10 +428,6 @@ pub fn serve_candidate(
             admitted_config,
         };
         let app = candidate_router(state.clone());
-        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-        let listener = tokio::net::TcpListener::bind(address)
-            .await
-            .map_err(|error| format!("cannot bind candidate runtime to {address}: {error}"))?;
 
         #[cfg(unix)]
         let extension_ipc = if let Some(socket_path) = env::var_os("HERDR_EXTENSION_IPC_SOCKET") {
@@ -431,12 +455,15 @@ pub fn serve_candidate(
         }
 
         println!(
-            "herdr-mcp candidate {} listening on http://{address}/mcp",
+            "herdr-mcp candidate {} listening on http://{bound_address}/mcp",
             env!("CARGO_PKG_VERSION")
         );
-        let tcp_result = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await;
+        let tcp_result = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
 
         #[cfg(unix)]
         if let Some((task, guard)) = extension_ipc {
@@ -2898,7 +2925,7 @@ fn push_declared_project_keys(workspaces: &[Value]) -> HashMap<String, String> {
         else {
             continue;
         };
-        let project_key = format!("git:{repo_key}");
+        let project_key = declared_git_project_key(repo_key);
         for root in ["checkout_path", "repo_root"]
             .into_iter()
             .filter_map(|field| worktree.get(field).and_then(Value::as_str))
@@ -2917,18 +2944,27 @@ fn push_local_project_key(
     let keys = roots
         .iter()
         .filter(|root| !root.is_empty())
-        .map(|root| {
-            declared_project_keys
-                .get(root)
-                .cloned()
-                // Push-state projection is a liveness path. Never rediscover
-                // Git identity from the filesystem here: a root may live in a
-                // macOS privacy folder and the rotating runtime must not prompt
-                // merely because the browser extension reconnects.
-                .unwrap_or_else(|| format!("dir:{root}"))
-        })
+        .map(|root| project_key_from_declared_or_directory(root, declared_project_keys))
         .collect::<BTreeSet<_>>();
     (keys.len() == 1).then(|| keys.into_iter().next().unwrap())
+}
+
+fn declared_git_project_key(repo_key: &str) -> String {
+    format!("git:{repo_key}")
+}
+
+/// In-memory fallback for one root. A declared `git:` key wins; otherwise the
+/// label is `dir:<root>`. This function must not stat the root or invoke git.
+/// `push_local_project_key_never_rediscovers_git_from_disk` is the regression
+/// gate for that boundary.
+fn project_key_from_declared_or_directory(
+    root: &str,
+    declared_project_keys: &HashMap<String, String>,
+) -> String {
+    declared_project_keys
+        .get(root)
+        .cloned()
+        .unwrap_or_else(|| format!("dir:{root}"))
 }
 
 fn push_filter_matches(filters: &PushFilters, data: &Value) -> bool {
@@ -3048,19 +3084,37 @@ fn iso_from_ms(value: u64) -> String {
 async fn health(State(state): State<AppState>) -> Response {
     // #768 Phase 2 slice 2a: a Core-admitted candidate has no TUI event cache,
     // so it reports an explicit `not_applicable` scope instead of the TUI
-    // diagnostics. TUI health output is unchanged.
+    // diagnostics. TUI health output is unchanged, and both backends expose
+    // their process-admitted backend identity so `status`/`doctor` can observe
+    // live admission without guessing from config alone.
     let mut payload = if admitted_backend_is_core(&state) {
         runtime_meta::health_fields_for_core(Some(&state.exec))
     } else {
         runtime_meta::health_fields(&state.cache, Some(&state.exec))
     };
+    let mut backend_summary = state.runtime_backend.summary_json();
+    if let Some(object) = backend_summary.as_object_mut() {
+        object.insert("process_admission".to_owned(), json!("admitted"));
+    }
+    payload.insert("runtime_backend".to_owned(), backend_summary);
+    payload.insert(
+        "mcp".to_owned(),
+        json!({
+            "url": format!("http://127.0.0.1:{}/mcp", state.listen_port),
+            "local_auth": "loopback_open",
+        }),
+    );
     payload.insert("ok".to_owned(), json!(true));
     let payload = Value::Object(payload);
     json_response(StatusCode::OK, &payload)
 }
 
-async fn get_mcp(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !request_authorized(&state, &headers) {
+async fn get_mcp(
+    State(state): State<AppState>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    if !mcp_request_authorized(&state, &headers, peer_addr) {
         return json_response(
             StatusCode::UNAUTHORIZED,
             &json!({
@@ -3094,8 +3148,12 @@ async fn get_mcp(State(state): State<AppState>, headers: HeaderMap) -> Response 
     )
 }
 
-async fn delete_mcp(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !request_authorized(&state, &headers) {
+async fn delete_mcp(
+    State(state): State<AppState>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    if !mcp_request_authorized(&state, &headers, peer_addr) {
         return json_response(
             StatusCode::UNAUTHORIZED,
             &json!({
@@ -3132,9 +3190,14 @@ async fn delete_mcp(State(state): State<AppState>, headers: HeaderMap) -> Respon
     }
 }
 
-async fn post_mcp(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn post_mcp(
+    State(state): State<AppState>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let started_at_ms = epoch_ms();
-    if !request_authorized(&state, &headers) {
+    if !mcp_request_authorized(&state, &headers, peer_addr) {
         return json_response(
             StatusCode::UNAUTHORIZED,
             &json!({
@@ -3310,6 +3373,10 @@ async fn post_mcp(State(state): State<AppState>, headers: HeaderMap, body: Bytes
         .or_else(|| crate::observability::request_id_from_jsonrpc_id(request.get("id")));
     let context_request_id = wire_request_id.clone();
 
+    let caller_transport_is_relay = relay_transport(&headers) == "relay"
+        || (!state.trusted_extension_ipc
+            && peer_addr.is_some_and(|peer| !peer.ip().to_canonical().is_loopback()));
+
     let blocking_state = state.clone();
     let blocking_request = request.clone();
     let handled = tokio::task::spawn_blocking(move || {
@@ -3344,6 +3411,7 @@ async fn post_mcp(State(state): State<AppState>, headers: HeaderMap, body: Bytes
             runtime_backend: &blocking_state.runtime_backend,
             admitted_config: Some(&blocking_state.admitted_config),
             trusted_local_ipc: blocking_state.trusted_extension_ipc,
+            caller_transport_is_relay,
         };
         let response = mcp::handle(&blocking_request, &context);
         (response, dispatch_started_ms)
@@ -3497,16 +3565,9 @@ fn relay_transport(headers: &HeaderMap) -> &'static str {
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.eq_ignore_ascii_case("relay"));
     let relay = declared
-        || [
-            EDGE_WEBCHAT_CONTROL_GRANTS_HEADER,
-            EDGE_WEBCHAT_AUTHORIZATION_HEADER,
-            EDGE_BROWSER_CALLER_SESSION_HEADER,
-            EDGE_CALLER_BROWSER_ON_OTHER_DEVICE_HEADER,
-            EDGE_RELAYED_SOURCE_TURN_HEADER,
-            EDGE_PAGE_ASSIST_GRANTS_HEADER,
-        ]
-        .iter()
-        .any(|name| headers.contains_key(*name));
+        || TRUSTED_EDGE_CONTEXT_HEADERS
+            .iter()
+            .any(|name| headers.contains_key(*name));
     crate::observability::transport_label(relay)
 }
 
@@ -3521,23 +3582,65 @@ fn wants_sse(headers: &HeaderMap, request: &Value) -> bool {
         .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"))
 }
 
+/// Shared admission for a trusted Edge header. An untrusted listener and a
+/// missing header are absence. A non-UTF-8 or oversized value fails closed.
+/// Payload structs stay hand-validated; do not switch them to
+/// `#[serde(deny_unknown_fields)]` without an Edge forward-compat test.
+fn trusted_edge_header_text<'a>(
+    trusted_extension_ipc: bool,
+    headers: &'a HeaderMap,
+    name: &'static str,
+    max_bytes: usize,
+) -> Result<Option<&'a str>, ()> {
+    if !trusted_extension_ipc {
+        return Ok(None);
+    }
+    let Some(raw) = headers.get(name) else {
+        return Ok(None);
+    };
+    let text = raw.to_str().map_err(|_| ())?;
+    if text.len() > max_bytes {
+        return Err(());
+    }
+    Ok(Some(text))
+}
+
+fn trusted_edge_header_json(
+    trusted_extension_ipc: bool,
+    headers: &HeaderMap,
+    name: &'static str,
+    max_bytes: usize,
+) -> Result<Option<Value>, ()> {
+    let Some(text) = trusted_edge_header_text(trusted_extension_ipc, headers, name, max_bytes)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_str(text).map_err(|_| ())?))
+}
+
+fn json_object_has_exact_keys(object: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
+    object.len() == keys.len() && keys.iter().all(|key| object.contains_key(*key))
+}
+
+fn json_object_has_unknown_key(object: &serde_json::Map<String, Value>, allowed: &[&str]) -> bool {
+    object.keys().any(|key| !allowed.contains(&key.as_str()))
+}
+
 fn trusted_edge_webchat_control_grants(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Vec<BrowserCallerGrant>, ()> {
     // The reserved handoff header is ignored on TCP even if a bearer-authenticated
     // client attempts to spoof it. Only the 0600 Unix IPC listener can elevate it.
-    if !state.trusted_extension_ipc {
-        return Ok(Vec::new());
-    }
-    let Some(raw) = headers.get(EDGE_WEBCHAT_CONTROL_GRANTS_HEADER) else {
+    let Some(value) = trusted_edge_header_json(
+        state.trusted_extension_ipc,
+        headers,
+        EDGE_WEBCHAT_CONTROL_GRANTS_HEADER,
+        MAX_EDGE_WEBCHAT_CONTROL_GRANTS_HEADER_BYTES,
+    )?
+    else {
         return Ok(Vec::new());
     };
-    let text = raw.to_str().map_err(|_| ())?;
-    if text.len() > MAX_EDGE_WEBCHAT_CONTROL_GRANTS_HEADER_BYTES {
-        return Err(());
-    }
-    let value = serde_json::from_str::<Value>(text).map_err(|_| ())?;
     let items = value.as_array().ok_or(())?;
     if items.len() > 32 {
         return Err(());
@@ -3551,9 +3654,7 @@ fn trusted_edge_webchat_control_grants(
             &["endpoint_ref", "provider", "account_ref", "device_id"];
         if !object.contains_key("endpoint_ref")
             || !object.contains_key("provider")
-            || object
-                .keys()
-                .any(|key| !ALLOWED_GRANT_KEYS.contains(&key.as_str()))
+            || json_object_has_unknown_key(object, ALLOWED_GRANT_KEYS)
         {
             return Err(());
         }
@@ -3602,17 +3703,15 @@ fn trusted_edge_page_assist_grants(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Vec<PageAssistCallerGrant>, ()> {
-    if !state.trusted_extension_ipc {
-        return Ok(Vec::new());
-    }
-    let Some(raw) = headers.get(EDGE_PAGE_ASSIST_GRANTS_HEADER) else {
+    let Some(value) = trusted_edge_header_json(
+        state.trusted_extension_ipc,
+        headers,
+        EDGE_PAGE_ASSIST_GRANTS_HEADER,
+        MAX_EDGE_PAGE_ASSIST_GRANTS_HEADER_BYTES,
+    )?
+    else {
         return Ok(Vec::new());
     };
-    let text = raw.to_str().map_err(|_| ())?;
-    if text.len() > MAX_EDGE_PAGE_ASSIST_GRANTS_HEADER_BYTES {
-        return Err(());
-    }
-    let value = serde_json::from_str::<Value>(text).map_err(|_| ())?;
     let items = value.as_array().ok_or(())?;
     if items.len() > 32 {
         return Err(());
@@ -3620,7 +3719,7 @@ fn trusted_edge_page_assist_grants(
     let mut grants = Vec::with_capacity(items.len());
     for item in items {
         let object = item.as_object().ok_or(())?;
-        if object.len() != 1 || !object.contains_key("endpoint_ref") {
+        if !json_object_has_exact_keys(object, &["endpoint_ref"]) {
             return Err(());
         }
         let endpoint_ref = object
@@ -3646,23 +3745,20 @@ fn trusted_edge_webchat_authorization(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Option<BrowserCallerAuthorization>, ()> {
-    if !state.trusted_extension_ipc {
-        return Ok(None);
-    }
-    let Some(raw) = headers.get(EDGE_WEBCHAT_AUTHORIZATION_HEADER) else {
+    let Some(value) = trusted_edge_header_json(
+        state.trusted_extension_ipc,
+        headers,
+        EDGE_WEBCHAT_AUTHORIZATION_HEADER,
+        MAX_EDGE_WEBCHAT_AUTHORIZATION_HEADER_BYTES,
+    )?
+    else {
         return Ok(None);
     };
-    let text = raw.to_str().map_err(|_| ())?;
-    if text.len() > MAX_EDGE_WEBCHAT_AUTHORIZATION_HEADER_BYTES {
-        return Err(());
-    }
-    let value = serde_json::from_str::<Value>(text).map_err(|_| ())?;
     let object = value.as_object().ok_or(())?;
-    if object.len() != 3
-        || !object.contains_key("principal_ref")
-        || !object.contains_key("connector_id")
-        || !object.contains_key("grant_generation")
-    {
+    if !json_object_has_exact_keys(
+        object,
+        &["principal_ref", "connector_id", "grant_generation"],
+    ) {
         return Err(());
     }
     let principal_ref = object
@@ -3700,22 +3796,17 @@ fn trusted_edge_browser_caller_session(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Option<BrowserCallerSessionIdentity>, ()> {
-    if !state.trusted_extension_ipc {
-        return Ok(None);
-    }
-    let Some(raw) = headers.get(EDGE_BROWSER_CALLER_SESSION_HEADER) else {
+    let Some(value) = trusted_edge_header_json(
+        state.trusted_extension_ipc,
+        headers,
+        EDGE_BROWSER_CALLER_SESSION_HEADER,
+        MAX_EDGE_BROWSER_CALLER_SESSION_HEADER_BYTES,
+    )?
+    else {
         return Ok(None);
     };
-    let text = raw.to_str().map_err(|_| ())?;
-    if text.len() > MAX_EDGE_BROWSER_CALLER_SESSION_HEADER_BYTES {
-        return Err(());
-    }
-    let value = serde_json::from_str::<Value>(text).map_err(|_| ())?;
     let object = value.as_object().ok_or(())?;
-    if object.len() != 2
-        || !object.contains_key("provider")
-        || !object.contains_key("opaque_session_id")
-    {
+    if !json_object_has_exact_keys(object, &["provider", "opaque_session_id"]) {
         return Err(());
     }
     let provider = object.get("provider").and_then(Value::as_str).ok_or(())?;
@@ -3745,18 +3836,18 @@ fn trusted_edge_caller_browser_on_other_device(
     // if a bearer-authenticated client attempts to spoof it, and only the 0600
     // Unix IPC listener can elevate it. Absent means same-device or unknown, so
     // the dispatch keeps its current behavior.
-    if !state.trusted_extension_ipc {
-        return Ok(false);
-    }
-    let Some(raw) = headers.get(EDGE_CALLER_BROWSER_ON_OTHER_DEVICE_HEADER) else {
-        return Ok(false);
-    };
-    let text = raw.to_str().map_err(|_| ())?;
-    if text.len() > MAX_EDGE_CALLER_BROWSER_ON_OTHER_DEVICE_HEADER_BYTES {
-        return Err(());
-    }
+    //
     // Exactly `true`. No device id, account ref, or endpoint may ride this
     // marker; anything else is a malformed trusted caller context.
+    let Some(text) = trusted_edge_header_text(
+        state.trusted_extension_ipc,
+        headers,
+        EDGE_CALLER_BROWSER_ON_OTHER_DEVICE_HEADER,
+        MAX_EDGE_CALLER_BROWSER_ON_OTHER_DEVICE_HEADER_BYTES,
+    )?
+    else {
+        return Ok(false);
+    };
     if text != "true" {
         return Err(());
     }
@@ -3769,17 +3860,15 @@ fn trusted_edge_relayed_source_turn(
 ) -> Result<Option<RelayedSourceTurnEvidence>, ()> {
     // #775 / #921: ignored on TCP bearer listeners even if a client attempts to
     // spoof the header; only the 0600 Unix IPC listener can admit it.
-    if !state.trusted_extension_ipc {
-        return Ok(None);
-    }
-    let Some(raw) = headers.get(EDGE_RELAYED_SOURCE_TURN_HEADER) else {
+    let Some(value) = trusted_edge_header_json(
+        state.trusted_extension_ipc,
+        headers,
+        EDGE_RELAYED_SOURCE_TURN_HEADER,
+        MAX_EDGE_RELAYED_SOURCE_TURN_HEADER_BYTES,
+    )?
+    else {
         return Ok(None);
     };
-    let text = raw.to_str().map_err(|_| ())?;
-    if text.len() > MAX_EDGE_RELAYED_SOURCE_TURN_HEADER_BYTES {
-        return Err(());
-    }
-    let value = serde_json::from_str::<Value>(text).map_err(|_| ())?;
     let object = value.as_object().ok_or(())?;
     const ALLOWED_KEYS: &[&str] = &[
         "owning_device_id",
@@ -3791,10 +3880,7 @@ fn trusted_edge_relayed_source_turn(
         "provider",
         "endpoint_ref",
     ];
-    if object
-        .keys()
-        .any(|key| !ALLOWED_KEYS.contains(&key.as_str()))
-    {
+    if json_object_has_unknown_key(object, ALLOWED_KEYS) {
         return Err(());
     }
     let owning_device_id = object
@@ -3908,12 +3994,9 @@ fn caller_mutation_lease_headers(headers: &HeaderMap) -> Result<CallerMutationLe
 
 fn trusted_edge_runtime_generation_fence(state: &AppState, headers: &HeaderMap) -> Result<(), ()> {
     if !state.trusted_extension_ipc
-        || (!headers.contains_key(EDGE_WEBCHAT_CONTROL_GRANTS_HEADER)
-            && !headers.contains_key(EDGE_WEBCHAT_AUTHORIZATION_HEADER)
-            && !headers.contains_key(EDGE_BROWSER_CALLER_SESSION_HEADER)
-            && !headers.contains_key(EDGE_CALLER_BROWSER_ON_OTHER_DEVICE_HEADER)
-            && !headers.contains_key(EDGE_RELAYED_SOURCE_TURN_HEADER)
-            && !headers.contains_key(EDGE_PAGE_ASSIST_GRANTS_HEADER))
+        || !TRUSTED_EDGE_CONTEXT_HEADERS
+            .iter()
+            .any(|name| headers.contains_key(*name))
     {
         return Ok(());
     }
@@ -3946,8 +4029,132 @@ fn valid_browser_grant_provider(value: &str) -> bool {
         })
 }
 
+struct OptionalPeerAddr(Option<SocketAddr>);
+
+impl<S> FromRequestParts<S> for OptionalPeerAddr
+where
+    S: Send + Sync,
+{
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| *addr);
+        Ok(Self(peer))
+    }
+}
+
 fn request_authorized(state: &AppState, headers: &HeaderMap) -> bool {
     state.trusted_extension_ipc || authorized(headers, &state.bearer_token)
+}
+
+/// Authorization gate for `/mcp` (`POST`/`GET`/`DELETE`).
+///
+/// - Trusted Unix extension IPC is always authorized.
+/// - If an `Authorization` header is present, exact bearer validation applies
+///   unchanged (valid token succeeds, invalid/malformed token returns 401).
+/// - If no `Authorization` header is present, unauthenticated access is allowed
+///   ONLY for direct loopback peers (`127.0.0.1` / `::1`) whose `Host` header
+///   names loopback on this server's listening port (`127.0.0.1:<port>`,
+///   `localhost:<port>`, or `[::1]:<port>`) and whose `Origin` header is either
+///   absent or loopback (preventing DNS-rebinding and cross-site browser CSRF).
+fn mcp_request_authorized(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+) -> bool {
+    if state.trusted_extension_ipc {
+        return true;
+    }
+    if headers.contains_key(AUTHORIZATION) {
+        return authorized(headers, &state.bearer_token);
+    }
+    loopback_mcp_unauthenticated_allowed(state.listen_port, headers, peer_addr)
+}
+
+fn loopback_mcp_unauthenticated_allowed(
+    listen_port: u16,
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+) -> bool {
+    let Some(peer) = peer_addr else {
+        return false;
+    };
+    if !peer.ip().to_canonical().is_loopback() {
+        return false;
+    }
+    if !is_loopback_host_header(headers, listen_port) {
+        return false;
+    }
+    is_absent_or_loopback_origin_header(headers)
+}
+
+fn is_loopback_host_header(headers: &HeaderMap, listen_port: u16) -> bool {
+    let mut values = headers.get_all(HOST).iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = first.to_str() else {
+        return false;
+    };
+    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    let (host, port_str) = if let Some(rest) = raw.strip_prefix('[') {
+        let Some((ipv6, suffix)) = rest.split_once("]:") else {
+            return false;
+        };
+        if ipv6 != "::1" {
+            return false;
+        }
+        (ipv6, suffix)
+    } else {
+        let Some((host, port_str)) = raw.rsplit_once(':') else {
+            return false;
+        };
+        if !(host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")) {
+            return false;
+        }
+        (host, port_str)
+    };
+    let _ = host;
+    let Ok(port) = port_str.parse::<u16>() else {
+        return false;
+    };
+    port != 0 && (listen_port == 0 || port == listen_port)
+}
+
+fn is_absent_or_loopback_origin_header(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(ORIGIN).iter();
+    let Some(first) = values.next() else {
+        return true;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = first.to_str() else {
+        return false;
+    };
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 fn authorized(headers: &HeaderMap, token: &[u8]) -> bool {
@@ -4388,7 +4595,9 @@ mod tests {
             client: HerdrClient::new(root.join("missing-herdr.sock")),
             cache: Arc::new(EventCache::from_snapshot_for_test(snapshot)),
             exec: ExecRegistry::new(root.join("exec")).unwrap(),
-            prompt: PromptRegistry::new(),
+            prompt: PromptRegistry::with_store(Arc::new(Mutex::new(
+                StateStore::open_in_dir(root, "state-test-prompt").unwrap(),
+            ))),
             skill: SkillService::new(),
             state_store: Arc::new(Mutex::new(
                 StateStore::open_in_dir(root, "state-test").unwrap(),
@@ -4397,6 +4606,7 @@ mod tests {
             activity: McpActivityRegistry::default(),
             bearer_token: Arc::<[u8]>::from(b"test-token".to_vec()),
             trusted_extension_ipc: false,
+            listen_port: 8772,
             runtime_generation: Some("rust-caller-grant-proof".to_owned()),
             local_device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
             browser_actuation: BrowserActuationBroker::default(),
@@ -7652,6 +7862,198 @@ mod tests {
         assert!(authorized(&headers, b"secret"));
         assert!(!authorized(&headers, b"other"));
         assert!(!authorized(&HeaderMap::new(), b"secret"));
+    }
+
+    #[tokio::test]
+    async fn loopback_mcp_allows_unauthenticated_local_callers_and_rejects_non_loopback_host_or_origin()
+     {
+        let root = test_root("loopback-mcp-auth");
+        let state = test_state(&root);
+        let app = candidate_router(state);
+
+        let tools_list = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        })
+        .to_string();
+        let loopback_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321);
+        let ipv6_loopback_peer = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 54322);
+        let lan_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 54323);
+
+        let build_req = |peer: Option<SocketAddr>,
+                         host: Option<&str>,
+                         origin: Option<&str>,
+                         auth: Option<&str>| {
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(CONTENT_TYPE, "application/json");
+            if let Some(host) = host {
+                builder = builder.header(HOST, host);
+            }
+            if let Some(origin) = origin {
+                builder = builder.header(ORIGIN, origin);
+            }
+            if let Some(auth) = auth {
+                builder = builder.header(AUTHORIZATION, auth);
+            }
+            let mut req = builder.body(Body::from(tools_list.clone())).unwrap();
+            if let Some(peer) = peer {
+                req.extensions_mut().insert(ConnectInfo(peer));
+            }
+            req
+        };
+
+        // 1. Loopback peer + loopback Host (127.0.0.1 / localhost / [::1]) + no Origin -> 200.
+        for (peer, host) in [
+            (loopback_peer, "127.0.0.1:8772"),
+            (loopback_peer, "localhost:8772"),
+            (ipv6_loopback_peer, "[::1]:8772"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(build_req(Some(peer), Some(host), None, None))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "expected 200 for loopback {peer} with Host={host}"
+            );
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            assert!(parsed["result"]["tools"].is_array());
+        }
+
+        // 2. Loopback peer + loopback Host + loopback Origin -> 200.
+        for origin in ["http://localhost:3000", "http://127.0.0.1:8772"] {
+            let resp = app
+                .clone()
+                .oneshot(build_req(
+                    Some(loopback_peer),
+                    Some("127.0.0.1:8772"),
+                    Some(origin),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "expected 200 for loopback Origin={origin}"
+            );
+        }
+
+        // 3. Non-loopback Host or mismatched port or missing Host without token -> 401.
+        for bad_host in [
+            None,
+            Some("evil.example:8772"),
+            Some("192.168.1.10:8772"),
+            Some("127.0.0.1.evil.example:8772"),
+            Some("127.0.0.1:9999"),
+            Some("localhost"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(build_req(Some(loopback_peer), bad_host, None, None))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for bad Host={bad_host:?}"
+            );
+        }
+
+        // 4. Cross-site or invalid Origin without token -> 401.
+        for bad_origin in [
+            "https://evil.example",
+            "http://evil.localhost.example:3000",
+            "null",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(build_req(
+                    Some(loopback_peer),
+                    Some("127.0.0.1:8772"),
+                    Some(bad_origin),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for cross-site Origin={bad_origin}"
+            );
+        }
+
+        // 5. Non-loopback peer without token -> 401 even with loopback Host.
+        let resp = app
+            .clone()
+            .oneshot(build_req(
+                Some(lan_peer),
+                Some("127.0.0.1:8772"),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 6. With token: valid bearer token -> 200, wrong bearer token -> 401 (unchanged).
+        let resp = app
+            .clone()
+            .oneshot(build_req(
+                Some(lan_peer),
+                Some("evil.example:8772"),
+                Some("https://evil.example"),
+                Some("Bearer test-token"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(build_req(
+                Some(loopback_peer),
+                Some("127.0.0.1:8772"),
+                None,
+                Some("Bearer wrong-token"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 7. /health exposes mcp endpoint URL and local_auth=loopback_open.
+        let health_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+        let health_body = axum::body::to_bytes(health_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let health_json: Value = serde_json::from_slice(&health_body).unwrap();
+        assert_eq!(
+            health_json["mcp"]["url"],
+            json!("http://127.0.0.1:8772/mcp")
+        );
+        assert_eq!(health_json["mcp"]["local_auth"], json!("loopback_open"));
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -14735,5 +15137,366 @@ mod tests {
             dispatch.join().unwrap().unwrap();
         });
         std::fs::remove_dir_all(root).ok();
+    }
+
+    /// user keeps every trusted Edge header's acceptance identical after the
+    /// parser unification | Given the six `trusted_edge_*` parsers now share two
+    /// helpers | When each header is presented absent, on an untrusted listener,
+    /// as non-UTF-8, oversized, at the exact byte boundary, malformed, of the
+    /// wrong shape, with an extra key, and valid | Then every outcome matches the
+    /// pre-refactor implementation exactly
+    #[test]
+    fn trusted_edge_header_parsers_keep_the_pre_refactor_acceptance_matrix() {
+        fn header(name: &'static str, value: &[u8]) -> HeaderMap {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, HeaderValue::from_bytes(value).unwrap());
+            headers
+        }
+        let root = test_root("trusted-edge-parity");
+        let tcp = test_state(&root.join("tcp"));
+        let mut trusted = test_state(&root.join("trusted"));
+        trusted.trusted_extension_ipc = true;
+
+        // Untrusted TCP must never elevate any of the six, even with a valid value.
+        for (name, value) in [
+            (
+                EDGE_WEBCHAT_CONTROL_GRANTS_HEADER,
+                br#"[{"endpoint_ref":"be_a","provider":"chatgpt","account_ref":"br_b"}]"#
+                    .as_slice(),
+            ),
+            (
+                EDGE_PAGE_ASSIST_GRANTS_HEADER,
+                br#"[{"endpoint_ref":"be_a"}]"#.as_slice(),
+            ),
+            (
+                EDGE_WEBCHAT_AUTHORIZATION_HEADER,
+                br#"{"principal_ref":"connector:c","connector_id":"c","grant_generation":1}"#
+                    .as_slice(),
+            ),
+            (
+                EDGE_BROWSER_CALLER_SESSION_HEADER,
+                br#"{"provider":"chatgpt","opaque_session_id":"s"}"#.as_slice(),
+            ),
+            (
+                EDGE_CALLER_BROWSER_ON_OTHER_DEVICE_HEADER,
+                b"true".as_slice(),
+            ),
+            (EDGE_RELAYED_SOURCE_TURN_HEADER, br#"{}"#.as_slice()),
+        ] {
+            let headers = header(name, value);
+            assert!(
+                trusted_edge_webchat_control_grants(&tcp, &headers)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                trusted_edge_page_assist_grants(&tcp, &headers)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(trusted_edge_webchat_authorization(&tcp, &headers), Ok(None));
+            assert_eq!(
+                trusted_edge_browser_caller_session(&tcp, &headers),
+                Ok(None)
+            );
+            assert_eq!(
+                trusted_edge_caller_browser_on_other_device(&tcp, &headers),
+                Ok(false)
+            );
+            assert_eq!(trusted_edge_relayed_source_turn(&tcp, &headers), Ok(None));
+        }
+
+        // Absent headers stay the documented default on a trusted listener.
+        let empty = HeaderMap::new();
+        assert!(
+            trusted_edge_webchat_control_grants(&trusted, &empty)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            trusted_edge_page_assist_grants(&trusted, &empty)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            trusted_edge_webchat_authorization(&trusted, &empty),
+            Ok(None)
+        );
+        assert_eq!(
+            trusted_edge_browser_caller_session(&trusted, &empty),
+            Ok(None)
+        );
+        assert_eq!(
+            trusted_edge_caller_browser_on_other_device(&trusted, &empty),
+            Ok(false)
+        );
+        assert_eq!(trusted_edge_relayed_source_turn(&trusted, &empty), Ok(None));
+
+        // Non-UTF-8 fails closed for every header, JSON or not. Each parser only
+        // reads its own header, so the owning parser is asserted per header.
+        for name in TRUSTED_EDGE_CONTEXT_HEADERS {
+            let headers = header(name, &[0xff, 0xfe]);
+            let failed_closed = match *name {
+                EDGE_WEBCHAT_CONTROL_GRANTS_HEADER => {
+                    trusted_edge_webchat_control_grants(&trusted, &headers).is_err()
+                }
+                EDGE_PAGE_ASSIST_GRANTS_HEADER => {
+                    trusted_edge_page_assist_grants(&trusted, &headers).is_err()
+                }
+                EDGE_WEBCHAT_AUTHORIZATION_HEADER => {
+                    trusted_edge_webchat_authorization(&trusted, &headers).is_err()
+                }
+                EDGE_BROWSER_CALLER_SESSION_HEADER => {
+                    trusted_edge_browser_caller_session(&trusted, &headers).is_err()
+                }
+                EDGE_CALLER_BROWSER_ON_OTHER_DEVICE_HEADER => {
+                    trusted_edge_caller_browser_on_other_device(&trusted, &headers).is_err()
+                }
+                EDGE_RELAYED_SOURCE_TURN_HEADER => {
+                    trusted_edge_relayed_source_turn(&trusted, &headers).is_err()
+                }
+                other => panic!("unexpected trusted Edge context header {other}"),
+            };
+            assert!(
+                failed_closed,
+                "{name} with non-UTF-8 bytes must fail closed"
+            );
+        }
+
+        // Byte-budget parity: `len == max` was accepted and `len == max + 1`
+        // rejected before the refactor, and the shared helper keeps that.
+        for (name, max) in [
+            (
+                EDGE_WEBCHAT_CONTROL_GRANTS_HEADER,
+                MAX_EDGE_WEBCHAT_CONTROL_GRANTS_HEADER_BYTES,
+            ),
+            (
+                EDGE_WEBCHAT_AUTHORIZATION_HEADER,
+                MAX_EDGE_WEBCHAT_AUTHORIZATION_HEADER_BYTES,
+            ),
+            (
+                EDGE_BROWSER_CALLER_SESSION_HEADER,
+                MAX_EDGE_BROWSER_CALLER_SESSION_HEADER_BYTES,
+            ),
+            (
+                EDGE_PAGE_ASSIST_GRANTS_HEADER,
+                MAX_EDGE_PAGE_ASSIST_GRANTS_HEADER_BYTES,
+            ),
+            (
+                EDGE_RELAYED_SOURCE_TURN_HEADER,
+                MAX_EDGE_RELAYED_SOURCE_TURN_HEADER_BYTES,
+            ),
+        ] {
+            let mut at_limit = br#"{}"#.to_vec();
+            at_limit.resize(max, b' ');
+            let headers = header(name, &at_limit);
+            assert!(
+                trusted_edge_header_text(true, &headers, name, max).is_ok(),
+                "{name} must accept exactly {max} bytes"
+            );
+            let mut over = br#"{}"#.to_vec();
+            over.resize(max + 1, b' ');
+            let headers = header(name, &over);
+            assert!(
+                trusted_edge_header_text(true, &headers, name, max).is_err(),
+                "{name} must reject {} bytes",
+                max + 1
+            );
+        }
+
+        // JSON shape and key parity per header.
+        let grants = header(
+            EDGE_WEBCHAT_CONTROL_GRANTS_HEADER,
+            br#"[{"endpoint_ref":"be_a","provider":"chatgpt","account_ref":"br_b"}]"#,
+        );
+        assert_eq!(
+            trusted_edge_webchat_control_grants(&trusted, &grants)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            trusted_edge_webchat_control_grants(
+                &trusted,
+                &header(EDGE_WEBCHAT_CONTROL_GRANTS_HEADER, b"not json")
+            )
+            .is_err()
+        );
+        assert!(
+            trusted_edge_webchat_control_grants(
+                &trusted,
+                &header(
+                    EDGE_WEBCHAT_CONTROL_GRANTS_HEADER,
+                    br#"{"endpoint_ref":"be_a"}"#
+                )
+            )
+            .is_err()
+        );
+        assert!(
+            trusted_edge_webchat_control_grants(
+                &trusted,
+                &header(
+                    EDGE_WEBCHAT_CONTROL_GRANTS_HEADER,
+                    br#"[{"endpoint_ref":"be_a","provider":"chatgpt","account_ref":"br_b","token":"secret"}]"#
+                )
+            )
+            .is_err(),
+            "an unknown grant key stays rejected"
+        );
+
+        let page_assist = header(
+            EDGE_PAGE_ASSIST_GRANTS_HEADER,
+            br#"[{"endpoint_ref":"be_a"}]"#,
+        );
+        assert_eq!(
+            trusted_edge_page_assist_grants(&trusted, &page_assist)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            trusted_edge_page_assist_grants(
+                &trusted,
+                &header(
+                    EDGE_PAGE_ASSIST_GRANTS_HEADER,
+                    br#"[{"endpoint_ref":"be_a","account_ref":"br_b"}]"#
+                )
+            )
+            .is_err(),
+            "page-assist grants stay exactly one field"
+        );
+
+        let authorization = header(
+            EDGE_WEBCHAT_AUTHORIZATION_HEADER,
+            br#"{"principal_ref":"connector:conn_auditconnector123","connector_id":"conn_auditconnector123","grant_generation":1}"#,
+        );
+        let parsed = trusted_edge_webchat_authorization(&trusted, &authorization)
+            .unwrap()
+            .expect("trusted listener admits a three-field authorization");
+        assert_eq!(parsed.principal_ref, "connector:conn_auditconnector123");
+        assert_eq!(parsed.grant_generation, 1);
+        assert!(
+            trusted_edge_webchat_authorization(
+                &trusted,
+                &header(
+                    EDGE_WEBCHAT_AUTHORIZATION_HEADER,
+                    br#"{"principal_ref":"connector:conn_auditconnector123","connector_id":"conn_auditconnector123","grant_generation":1,"extra":"x"}"#
+                )
+            )
+            .is_err(),
+            "a fourth authorization field stays rejected"
+        );
+        assert!(
+            trusted_edge_webchat_authorization(
+                &trusted,
+                &header(
+                    EDGE_WEBCHAT_AUTHORIZATION_HEADER,
+                    br#"["connector:conn_auditconnector123"]"#
+                )
+            )
+            .is_err()
+        );
+
+        let session = header(
+            EDGE_BROWSER_CALLER_SESSION_HEADER,
+            br#"{"provider":"chatgpt","opaque_session_id":"openai-session-anon-1"}"#,
+        );
+        assert_eq!(
+            trusted_edge_browser_caller_session(&trusted, &session)
+                .unwrap()
+                .expect("trusted listener admits a two-field session"),
+            BrowserCallerSessionIdentity {
+                provider: "chatgpt".to_owned(),
+                opaque_session_id: "openai-session-anon-1".to_owned(),
+            }
+        );
+        assert!(
+            trusted_edge_browser_caller_session(
+                &trusted,
+                &header(
+                    EDGE_BROWSER_CALLER_SESSION_HEADER,
+                    br#"{"provider":"chatgpt","opaque_session_id":"s","device_id":"d"}"#
+                )
+            )
+            .is_err(),
+            "a third session field stays rejected"
+        );
+
+        // The boolean marker accepts exactly the literal `true`.
+        for (raw, expected) in [
+            ("true", Ok(true)),
+            ("TRUE", Err(())),
+            ("1", Err(())),
+            ("true ", Err(())),
+            (" true", Err(())),
+        ] {
+            assert_eq!(
+                trusted_edge_caller_browser_on_other_device(
+                    &trusted,
+                    &header(EDGE_CALLER_BROWSER_ON_OTHER_DEVICE_HEADER, raw.as_bytes())
+                ),
+                expected,
+                "on-other-device marker for {raw:?}"
+            );
+        }
+
+        // Relayed source turn keeps its allowlist, not a closed struct.
+        let relayed = header(
+            EDGE_RELAYED_SOURCE_TURN_HEADER,
+            br#"{"owning_device_id":"dev_a","session_ref":"br_self_archive","user_text_sha256":"0000000000000000000000000000000000000000000000000000000000000000","expected_generation":7,"observed_at":1000,"expires_at":2000,"provider":"chatgpt","endpoint_ref":"be_a"}"#,
+        );
+        assert!(trusted_edge_relayed_source_turn(&trusted, &relayed).is_ok());
+        assert!(
+            trusted_edge_relayed_source_turn(
+                &trusted,
+                &header(
+                    EDGE_RELAYED_SOURCE_TURN_HEADER,
+                    br#"{"owning_device_id":"dev_a","session_ref":"br_self_archive","user_text_sha256":"0000000000000000000000000000000000000000000000000000000000000000","expected_generation":7,"observed_at":1000,"expires_at":2000,"provider":"chatgpt","endpoint_ref":"be_a","token":"secret"}"#
+                )
+            )
+            .is_err(),
+            "an unknown relayed-source-turn key stays rejected"
+        );
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// user keeps the same project key after the fallback was folded into a
+    /// helper | Given a declared `git:` key for one root and none for another |
+    /// When the fallback runs | Then it returns the declared key or `dir:<root>`
+    /// and never rediscovers Git from disk, and the single-key rule is unchanged
+    #[test]
+    fn project_key_fallback_matches_the_inline_chain() {
+        let mut declared = std::collections::HashMap::new();
+        declared.insert("/tmp/repo".to_owned(), "git:abc123".to_owned());
+
+        assert_eq!(
+            project_key_from_declared_or_directory("/tmp/repo", &declared),
+            "git:abc123"
+        );
+        assert_eq!(
+            project_key_from_declared_or_directory("/tmp/undeclared", &declared),
+            "dir:/tmp/undeclared"
+        );
+        assert_eq!(
+            project_key_from_declared_or_directory("", &std::collections::HashMap::new()),
+            "dir:"
+        );
+        assert_eq!(declared_git_project_key("abc123"), "git:abc123");
+
+        // One distinct key is projected; two are ambiguous and stay absent.
+        let single = vec!["/tmp/repo".to_owned(), "/tmp/repo".to_owned()];
+        assert_eq!(
+            push_local_project_key(&single, &declared),
+            Some("git:abc123".to_owned())
+        );
+        let ambiguous = vec!["/tmp/repo".to_owned(), "/tmp/undeclared".to_owned()];
+        assert_eq!(push_local_project_key(&ambiguous, &declared), None);
+        let empty_roots = vec![String::new(), "/tmp/repo".to_owned()];
+        assert_eq!(
+            push_local_project_key(&empty_roots, &declared),
+            Some("git:abc123".to_owned()),
+            "empty roots stay filtered out"
+        );
     }
 }

@@ -14,10 +14,6 @@
 //! durable operations ledger; exec-session and continuity consumers remain
 //! incremental follow-ups.
 
-// Some foundation APIs are intentionally ahead of their consumers. Keep them
-// available while Reliability Kernel features migrate onto this shared store.
-#![allow(dead_code)]
-
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -532,6 +528,7 @@ pub struct BrowserEndpointRegistrationInput<'a> {
 pub struct BrowserEndpointConsentInput<'a> {
     pub endpoint_ref: &'a str,
     pub expected_revision: i64,
+    #[allow(dead_code)] // consent input kept for API symmetry with tool-bridge flags
     pub webchat_control_allowed: bool,
     pub tool_bridge_allowed: bool,
     pub tool_bridge_mutation_allowed: bool,
@@ -945,6 +942,7 @@ impl StateStore {
     /// Dedupe/status lookup for a `client_request_id` inside one caller
     /// scope; expired entries are dropped first so a resubmission past the
     /// TTL is a fresh request.
+    #[allow(dead_code)] // #332
     pub fn request_ledger_lookup(
         &mut self,
         client_request_id: &str,
@@ -957,6 +955,7 @@ impl StateStore {
 
     /// Reserve a pending record for one `client_request_id`; returns the
     /// request id used (wire correlation id when one was supplied).
+    #[allow(dead_code)] // #332
     pub fn request_ledger_begin(
         &mut self,
         client_request_id: &str,
@@ -1032,6 +1031,7 @@ impl StateStore {
     /// Run `body` inside a single transaction. On `Ok` the transaction commits;
     /// on `Err` it rolls back and the error is returned. Use for the future
     /// browser-binding cutover and operation-ledger updates that must be atomic.
+    #[cfg_attr(not(test), allow(dead_code))] // state-store tests
     pub fn transaction<T>(
         &mut self,
         body: impl FnOnce(&mut Tx) -> Result<T, String>,
@@ -1055,6 +1055,7 @@ impl StateStore {
     }
 
     /// Execute a batch of SQL (used by tests and future migrations).
+    #[cfg_attr(not(test), allow(dead_code))] // state-store tests
     pub fn execute_batch(&self, sql: &str) -> Result<(), String> {
         self.conn
             .execute_batch(sql)
@@ -1062,6 +1063,7 @@ impl StateStore {
     }
 
     /// Execute a single SQL statement with no parameters.
+    #[cfg_attr(not(test), allow(dead_code))] // state-store tests
     pub fn execute(&self, sql: &str) -> Result<usize, String> {
         self.conn
             .execute(sql, [])
@@ -1069,6 +1071,7 @@ impl StateStore {
     }
 
     /// Query the first column of the first row as i64, if present.
+    #[cfg_attr(not(test), allow(dead_code))] // state-store tests
     pub fn scalar_i64(&self, sql: &str) -> Result<Option<i64>, String> {
         let mut stmt = self
             .conn
@@ -1111,6 +1114,7 @@ impl StateStore {
     }
 
     /// List all table names in the schema.
+    #[cfg_attr(not(test), allow(dead_code))] // state-store tests
     pub fn table_names(&self) -> Result<Vec<String>, String> {
         list_names(
             &self.conn,
@@ -1119,6 +1123,7 @@ impl StateStore {
     }
 
     /// List all index names in the schema.
+    #[cfg_attr(not(test), allow(dead_code))] // state-store tests
     pub fn index_names(&self) -> Result<Vec<String>, String> {
         list_names(
             &self.conn,
@@ -1127,18 +1132,21 @@ impl StateStore {
     }
 
     /// Current journal mode as reported by SQLite (`wal`, `memory`, ...).
+    #[cfg_attr(not(test), allow(dead_code))] // state-store tests
     pub fn journal_mode(&self) -> Result<String, String> {
         self.scalar_text("PRAGMA journal_mode")
             .map(|value| value.unwrap_or_else(|| "unknown".to_owned()))
     }
 
     /// Current `foreign_keys` pragma value (1 when on).
+    #[cfg_attr(not(test), allow(dead_code))] // state-store tests
     pub fn foreign_keys(&self) -> Result<i64, String> {
         self.scalar_i64("PRAGMA foreign_keys")
             .map(|value| value.unwrap_or(0))
     }
 
     /// Current `busy_timeout` pragma in milliseconds.
+    #[cfg_attr(not(test), allow(dead_code))] // state-store tests
     pub fn busy_timeout(&self) -> Result<i64, String> {
         self.scalar_i64("PRAGMA busy_timeout")
             .map(|value| value.unwrap_or(0))
@@ -1159,17 +1167,6 @@ impl StateStore {
     /// Path of the open database file, if any (None for in-memory).
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
-    }
-
-    /// Basic diagnostics: path, version, journal mode, foreign_keys, timeout.
-    pub fn diagnostics(&self) -> Result<StateStoreDiagnostics, String> {
-        Ok(StateStoreDiagnostics {
-            path: self.path().map(|p| p.display().to_string()),
-            schema_version: self.schema_version()?,
-            journal_mode: self.journal_mode()?,
-            foreign_keys: self.foreign_keys()?,
-            busy_timeout_ms: self.busy_timeout()?,
-        })
     }
 
     /// Atomically reserve `(kind, idempotency_key)` for one mutation request.
@@ -1354,11 +1351,22 @@ impl StateStore {
         // (1) Drop expired client-request rows. Only rows with a non-NULL
         // `expires_at` can match; pending/unknown/write-complete/tombstone
         // rows all carry NULL by contract, so this can only ever delete
-        // expired read-intent reservations and completions.
+        // expired read-intent reservations and completions. Every durable
+        // client-request kind is covered — a first-class write tool's
+        // records must not escape retention, compaction or capacity.
+        // The kinds are compile-time constants, so they are inlined as SQL
+        // literals rather than positional parameters.
+        let kind_list = crate::durable_request_ledger::CLIENT_REQUEST_KINDS
+            .iter()
+            .map(|kind| format!("'{kind}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
         tx.execute(
-            "DELETE FROM operations
-             WHERE kind IN ('herdr_call.client_request.v1', 'herdr_exec.client_request.v1')
-               AND expires_at IS NOT NULL AND expires_at <= ?1",
+            &format!(
+                "DELETE FROM operations
+                 WHERE kind IN ({kind_list})
+                   AND expires_at IS NOT NULL AND expires_at <= ?1",
+            ),
             params![now_ms],
         )
         .map_err(|error| format!("cannot prune expired client requests: {error}"))?;
@@ -1367,22 +1375,24 @@ impl StateStore {
         // a tombstoned key must remain permanently claimed. Rebuilds
         // `result_json` because SQL has no delete-json-key primitive.
         tx.execute(
-            "UPDATE operations
-             SET result_json = json_object(
-                     'schema', 1,
-                     'intent', json_extract(result_json, '$.intent'),
-                     'outcome', 'expired',
-                     'expired', json('true'),
-                     'safe_retry_mode', 'none',
-                     'request_id', json_extract(result_json, '$.request_id'),
-                     'key_digest', ?2,
-                     'request_hash', request_hash),
-                 updated_at = ?1
-             WHERE kind IN ('herdr_call.client_request.v1', 'herdr_exec.client_request.v1')
-               AND state = 'complete'
-               AND COALESCE(json_extract(result_json, '$.expired'), 0) = 0
-               AND json_extract(result_json, '$.summary_expires_at_ms') IS NOT NULL
-               AND json_extract(result_json, '$.summary_expires_at_ms') <= ?1",
+            &format!(
+                "UPDATE operations
+                 SET result_json = json_object(
+                         'schema', 1,
+                         'intent', json_extract(result_json, '$.intent'),
+                         'outcome', 'expired',
+                         'expired', json('true'),
+                         'safe_retry_mode', 'none',
+                         'request_id', json_extract(result_json, '$.request_id'),
+                         'key_digest', ?2,
+                         'request_hash', request_hash),
+                     updated_at = ?1
+                 WHERE kind IN ({kind_list})
+                   AND state = 'complete'
+                   AND COALESCE(json_extract(result_json, '$.expired'), 0) = 0
+                   AND json_extract(result_json, '$.summary_expires_at_ms') IS NOT NULL
+                   AND json_extract(result_json, '$.summary_expires_at_ms') <= ?1",
+            ),
             params![now_ms, key_digest],
         )
         .map_err(|error| format!("cannot compact expired client request summaries: {error}"))?;
@@ -1412,8 +1422,10 @@ impl StateStore {
             // ledger's capacity refusal.
             let rows: i64 = tx
                 .query_row(
-                    "SELECT COUNT(*) FROM operations
-                     WHERE kind IN ('herdr_call.client_request.v1', 'herdr_exec.client_request.v1')",
+                    &format!(
+                        "SELECT COUNT(*) FROM operations
+                         WHERE kind IN ({kind_list})",
+                    ),
                     [],
                     |row| row.get(0),
                 )
@@ -1648,21 +1660,26 @@ impl StateStore {
     /// Read a client-request row by the first call's recorded `request_id`
     /// (the `request_hash` tail). Scans at most the bounded client-request
     /// namespace; status queries are infrequent.
-    pub fn client_request_record_for_request_id(
+    pub fn client_request_records_for_request_id(
         &self,
         request_id: &str,
-    ) -> Result<Option<ClientRequestRecord>, String> {
+    ) -> Result<Vec<ClientRequestRecord>, String> {
+        // Scan every client-request kind — not just the herdr_call/herdr_exec
+        // pair — so a first-class write tool's first `request_id` resolves too.
+        let kinds = crate::durable_request_ledger::CLIENT_REQUEST_KINDS;
+        let placeholders = kinds.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let sql = format!(
+            "SELECT op_id, request_hash, phase, state, result_json, boot_id,
+                    created_at, updated_at, expires_at
+             FROM operations
+             WHERE kind IN ({placeholders})"
+        );
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT op_id, request_hash, phase, state, result_json, boot_id,
-                        created_at, updated_at, expires_at
-                 FROM operations
-                 WHERE kind IN ('herdr_call.client_request.v1', 'herdr_exec.client_request.v1')",
-            )
+            .prepare(&sql)
             .map_err(|error| format!("cannot prepare client request id lookup: {error}"))?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map(rusqlite::params_from_iter(kinds.iter()), |row| {
                 Ok(ClientRequestRecord {
                     op_id: row.get(0)?,
                     request_hash: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -1676,16 +1693,21 @@ impl StateStore {
                 })
             })
             .map_err(|error| format!("cannot query client request id: {error}"))?;
+        // Collect *every* candidate carrying this request_id first: callers
+        // filter by scope and tool afterwards, and a record belonging to
+        // another scope must not shadow this caller's matching row nor
+        // mask a genuine ambiguity.
+        let mut records = Vec::new();
         for record in rows {
             let record =
                 record.map_err(|error| format!("cannot decode client request record: {error}"))?;
             if crate::durable_request_ledger::request_id_from_hash(&record.request_hash)
                 == Some(request_id)
             {
-                return Ok(Some(record));
+                records.push(record);
             }
         }
-        Ok(None)
+        Ok(records)
     }
 
     /// Mark one reserved operation complete and persist the bounded replay
@@ -3604,6 +3626,7 @@ impl StateStore {
     /// durable linkage so `browser_dispatch.status` can project settlement
     /// without a second result database. Replays are idempotent; a different
     /// assistant-message ref for an already-settled dispatch fails closed.
+    #[allow(dead_code)] // consumer lands with the browser-adapter platform (#775)
     pub fn settle_browser_dispatch_result(
         &mut self,
         input: BrowserDispatchResultInput<'_>,
@@ -4143,6 +4166,7 @@ impl StateStore {
         }))
     }
 
+    #[allow(dead_code)] // consumer lands with the browser-adapter platform (#775)
     pub fn work_memory_search(
         &self,
         project_ref: &str,
@@ -5232,6 +5256,7 @@ impl StateStore {
     /// continuity keep their provider-identity rows. The statement is idempotent:
     /// running it again removes nothing and every canonical-URL lookup answer is
     /// unchanged.
+    #[allow(dead_code)] // consumer lands with the browser-adapter platform (#775)
     pub fn retire_stale_browser_session_locators(&mut self) -> Result<usize, String> {
         retire_stale_browser_session_locators_in(&self.conn)
     }
@@ -5241,6 +5266,7 @@ impl StateStore {
     /// never stored. A key already bound to another browser session is a
     /// conflict, so late or ambiguous observations cannot silently retarget a
     /// future mutation.
+    #[allow(dead_code)] // consumer lands with the browser-adapter platform (#775)
     pub fn bind_browser_caller_session(
         &mut self,
         principal_ref: &str,
@@ -8995,16 +9021,6 @@ fn bounded_continuity_excerpt(text: &str) -> String {
     }
 }
 
-/// Human/ops-facing summary of an open store.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StateStoreDiagnostics {
-    pub path: Option<String>,
-    pub schema_version: i64,
-    pub journal_mode: String,
-    pub foreign_keys: i64,
-    pub busy_timeout_ms: i64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecSessionFence {
     pub session_id: String,
@@ -9024,6 +9040,7 @@ pub struct ClosedExecSessionRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS runtime-generation / service-rollback path
 pub struct RuntimeGenerationRecord {
     pub generation_id: String,
     pub runtime_path: String,
@@ -9221,7 +9238,8 @@ impl StateStore {
             .prepare(
                 "SELECT session_id, started_at, ended_at, exit_code, signal, expires_at
                  FROM exec_sessions
-                 WHERE session_id = ?1 AND state = 'closed'",
+                 WHERE session_id = ?1
+                   AND state = 'closed'",
             )
             .map_err(|error| format!("cannot prepare closed exec session query: {error}"))?;
         let mut rows = stmt
@@ -9251,6 +9269,299 @@ impl StateStore {
                     exit_code,
                     signal,
                     expires_at_ms,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// A `closed_before_restart` row whose retention window is still open.
+    /// The settle already proved the process dead, so unlike
+    /// `get_unsettled_exec_session` this state may serve a committed spool
+    /// without any live-process fence; `reaped_on_restart` and
+    /// `detached_unverified` rows are deliberately not matched here
+    /// (Codex 7037326311 P1).
+    pub fn get_closed_before_restart_exec_session(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ClosedExecSessionRecord>, String> {
+        let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT session_id, started_at, ended_at, exit_code, signal, expires_at
+                 FROM exec_sessions
+                 WHERE session_id = ?1
+                   AND state = 'closed_before_restart'
+                   AND (expires_at IS NULL OR expires_at > ?2)",
+            )
+            .map_err(|error| format!("cannot prepare recovered exec session query: {error}"))?;
+        let mut rows = stmt
+            .query_map(rusqlite::params![session_id, now_i64], |row| {
+                let session_id: String = row.get(0)?;
+                let started_at: i64 = row.get(1)?;
+                let ended_at: Option<i64> = row.get(2)?;
+                let exit_code: Option<i32> = row.get(3)?;
+                let signal: Option<String> = row.get(4)?;
+                let expires_at: Option<i64> = row.get(5)?;
+                Ok((
+                    session_id, started_at, ended_at, exit_code, signal, expires_at,
+                ))
+            })
+            .map_err(|error| format!("cannot query recovered exec session: {error}"))?;
+        match rows.next() {
+            Some(row) => {
+                let (session_id, started_at, ended_at, exit_code, signal, expires_at) =
+                    row.map_err(|error| format!("cannot decode recovered exec session: {error}"))?;
+                let started_at_ms = u64::try_from(started_at).unwrap_or(0);
+                let ended_at_ms = ended_at.map(|v| u64::try_from(v).unwrap_or(0));
+                let expires_at_ms = expires_at.map(|v| u64::try_from(v).unwrap_or(0));
+                Ok(Some(ClosedExecSessionRecord {
+                    session_id,
+                    started_at_ms,
+                    ended_at_ms,
+                    exit_code,
+                    signal,
+                    expires_at_ms,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// The persisted `started_at` for any session state — used to keep real
+    /// timestamps on records reconstructed for spool reads (pi 7037465609).
+    pub fn exec_session_started_at(&self, session_id: &str) -> Result<Option<u64>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT started_at FROM exec_sessions WHERE session_id = ?1")
+            .map_err(|error| format!("cannot prepare exec session started_at query: {error}"))?;
+        let mut rows = stmt
+            .query_map([session_id], |row| row.get::<_, i64>(0))
+            .map_err(|error| format!("cannot query exec session started_at: {error}"))?;
+        match rows.next() {
+            Some(row) => {
+                let started_at =
+                    row.map_err(|error| format!("cannot decode started_at: {error}"))?;
+                Ok(Some(u64::try_from(started_at).unwrap_or(0)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// A close whose SQLite settle failed. The row is no longer `running`, so
+    /// restart recovery will not treat the command as a live process, and a
+    /// later read can rebuild incomplete evidence instead of `session_not_found`.
+    /// `expires_at` is required so the abandoned fact cannot outlive the
+    /// session TTL. Callers must not replay the command from this state.
+    #[cfg(test)]
+    pub fn fail_next_exec_settle_for_test(&self) {
+        let _ = self
+            .conn
+            .execute("CREATE TRIGGER fail_exec_settle BEFORE UPDATE OF state ON exec_sessions WHEN NEW.state = 'closed' BEGIN SELECT RAISE(ABORT, 'test settle failure'); END", []);
+    }
+
+    /// Both the closed settle and the abandoned marker fail, matching a
+    /// `PRAGMA query_only` database. The row stays `running`.
+    #[cfg(test)]
+    pub fn fail_exec_state_writes_for_test(&self) {
+        let _ = self.conn.execute(
+            "CREATE TRIGGER fail_exec_state_writes BEFORE UPDATE OF state ON exec_sessions BEGIN SELECT RAISE(ABORT, 'test query_only'); END",
+            [],
+        );
+    }
+
+    /// A close whose settle and abandoned marker both failed. The row is still
+    /// `running`, so this lookup is only a read-side fallback for a committed
+    /// spool. It does not make the command replayable and does not change the
+    /// row into a live process recovery candidate. A native row keeps its pid;
+    /// restart recovery settles that dead process before this lookup runs.
+    #[cfg(test)]
+    pub fn exec_session_pid_for_test(&self, session_id: &str) -> Result<Option<u32>, String> {
+        let pid = self
+            .conn
+            .query_row(
+                "SELECT pid FROM exec_sessions WHERE session_id = ?1",
+                [session_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .map_err(|error| format!("cannot read exec session pid: {error}"))?;
+        Ok(pid.and_then(|pid| u32::try_from(pid).ok()))
+    }
+
+    #[cfg(test)]
+    pub fn expire_exec_session_for_test(
+        &self,
+        session_id: &str,
+        expires_at_ms: u64,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE exec_sessions SET expires_at = ?2 WHERE session_id = ?1",
+                rusqlite::params![session_id, i64::try_from(expires_at_ms).unwrap_or(i64::MAX)],
+            )
+            .map_err(|error| format!("cannot expire exec session: {error}"))?;
+        Ok(())
+    }
+
+    pub fn unsettled_pidless_exec_session_ids(&self) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT session_id FROM exec_sessions
+                 WHERE state = 'running' AND pid IS NULL AND expires_at IS NULL",
+            )
+            .map_err(|error| format!("cannot prepare pidless exec session query: {error}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| format!("cannot query pidless exec sessions: {error}"))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row.map_err(|error| format!("cannot decode pidless exec session: {error}"))?);
+        }
+        Ok(ids)
+    }
+
+    pub fn bound_unsettled_exec_session(
+        &self,
+        session_id: &str,
+        ended_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> Result<bool, String> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE exec_sessions SET
+                    ended_at = COALESCE(ended_at, ?2),
+                    expires_at = COALESCE(expires_at, ?3)
+                 WHERE session_id = ?1
+                   AND state = 'running'
+                   AND pid IS NULL
+                   AND ended_at IS NULL",
+                rusqlite::params![
+                    session_id,
+                    i64::try_from(ended_at_ms).unwrap_or(i64::MAX),
+                    i64::try_from(expires_at_ms).unwrap_or(i64::MAX),
+                ],
+            )
+            .map_err(|error| format!("cannot bound unsettled exec session: {error}"))?;
+        Ok(changed == 1)
+    }
+
+    pub fn get_unsettled_exec_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<ClosedExecSessionRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT session_id, started_at, ended_at, exit_code, signal, expires_at
+                 FROM exec_sessions
+                 WHERE session_id = ?1 AND state = 'running' AND pid IS NULL",
+            )
+            .map_err(|error| format!("cannot prepare unsettled exec session query: {error}"))?;
+        let mut rows = stmt
+            .query_map([session_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i32>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                ))
+            })
+            .map_err(|error| format!("cannot query unsettled exec session: {error}"))?;
+        match rows.next() {
+            Some(row) => {
+                let (session_id, started_at, ended_at, exit_code, signal, expires_at) =
+                    row.map_err(|error| format!("cannot decode unsettled exec session: {error}"))?;
+                Ok(Some(ClosedExecSessionRecord {
+                    session_id,
+                    started_at_ms: u64::try_from(started_at).unwrap_or(0),
+                    ended_at_ms: ended_at.map(|value| u64::try_from(value).unwrap_or(0)),
+                    exit_code,
+                    signal,
+                    expires_at_ms: expires_at.map(|value| u64::try_from(value).unwrap_or(0)),
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn mark_exec_session_abandoned(
+        &self,
+        session_id: &str,
+        ended_at_ms: u64,
+        exit_code: Option<i32>,
+        signal: Option<&str>,
+        expires_at_ms: u64,
+    ) -> Result<(), String> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE exec_sessions SET
+                    ended_at = ?2,
+                    exit_code = ?3,
+                    signal = ?4,
+                    state = 'abandoned',
+                    expires_at = ?5
+                 WHERE session_id = ?1 AND state = 'running'",
+                rusqlite::params![
+                    session_id,
+                    i64::try_from(ended_at_ms).unwrap_or(i64::MAX),
+                    exit_code,
+                    signal,
+                    i64::try_from(expires_at_ms).unwrap_or(i64::MAX),
+                ],
+            )
+            .map_err(|error| format!("cannot mark abandoned exec session: {error}"))?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err(format!(
+                "cannot mark abandoned exec session {session_id}: durable running row is missing"
+            ))
+        }
+    }
+
+    pub fn get_abandoned_exec_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<ClosedExecSessionRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT session_id, started_at, ended_at, exit_code, signal, expires_at
+                 FROM exec_sessions
+                 WHERE session_id = ?1 AND state = 'abandoned'",
+            )
+            .map_err(|error| format!("cannot prepare abandoned exec session query: {error}"))?;
+        let mut rows = stmt
+            .query_map([session_id], |row| {
+                let session_id: String = row.get(0)?;
+                let started_at: i64 = row.get(1)?;
+                let ended_at: Option<i64> = row.get(2)?;
+                let exit_code: Option<i32> = row.get(3)?;
+                let signal: Option<String> = row.get(4)?;
+                let expires_at: Option<i64> = row.get(5)?;
+                Ok((
+                    session_id, started_at, ended_at, exit_code, signal, expires_at,
+                ))
+            })
+            .map_err(|error| format!("cannot query abandoned exec session: {error}"))?;
+        match rows.next() {
+            Some(row) => {
+                let (session_id, started_at, ended_at, exit_code, signal, expires_at) =
+                    row.map_err(|error| format!("cannot decode abandoned exec session: {error}"))?;
+                Ok(Some(ClosedExecSessionRecord {
+                    session_id,
+                    started_at_ms: u64::try_from(started_at).unwrap_or(0),
+                    ended_at_ms: ended_at.map(|value| u64::try_from(value).unwrap_or(0)),
+                    exit_code,
+                    signal,
+                    expires_at_ms: expires_at.map(|value| u64::try_from(value).unwrap_or(0)),
                 }))
             }
             None => Ok(None),
@@ -9306,6 +9617,60 @@ impl StateStore {
         Ok(result)
     }
 
+    /// `closed_before_restart` rows whose retention window is still open —
+    /// settled-dead sessions that must stay listable and readable across
+    /// further restarts (Codex 7038025777 P2). Live-fence states
+    /// (`reaped_on_restart`, `detached_unverified`) are not matched.
+    pub fn closed_before_restart_exec_sessions(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<ClosedExecSessionRecord>, String> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT session_id, started_at, ended_at, exit_code, signal, expires_at
+                 FROM exec_sessions
+                 WHERE state = 'closed_before_restart'
+                   AND (expires_at IS NULL OR expires_at > ?1)
+                 ORDER BY COALESCE(ended_at, started_at) DESC, started_at DESC, session_id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|error| format!("cannot prepare recovered exec sessions query: {error}"))?;
+        let rows = stmt
+            .query_map(rusqlite::params![now_i64, limit], |row| {
+                let session_id: String = row.get(0)?;
+                let started_at: i64 = row.get(1)?;
+                let ended_at: Option<i64> = row.get(2)?;
+                let exit_code: Option<i32> = row.get(3)?;
+                let signal: Option<String> = row.get(4)?;
+                let expires_at: Option<i64> = row.get(5)?;
+                Ok((
+                    session_id, started_at, ended_at, exit_code, signal, expires_at,
+                ))
+            })
+            .map_err(|error| format!("cannot query recovered exec sessions: {error}"))?;
+        let mut result = Vec::new();
+        for row in rows {
+            let (session_id, started_at, ended_at, exit_code, signal, expires_at) =
+                row.map_err(|error| format!("cannot decode recovered exec sessions row: {error}"))?;
+            let started_at_ms = u64::try_from(started_at).unwrap_or(0);
+            let ended_at_ms = ended_at.map(|v| u64::try_from(v).unwrap_or(0));
+            let expires_at_ms = expires_at.map(|v| u64::try_from(v).unwrap_or(0));
+            result.push(ClosedExecSessionRecord {
+                session_id,
+                started_at_ms,
+                ended_at_ms,
+                exit_code,
+                signal,
+                expires_at_ms,
+            });
+        }
+        Ok(result)
+    }
+
     pub fn unexpired_exec_session_ids(
         &self,
         now_ms: u64,
@@ -9328,6 +9693,7 @@ impl StateStore {
         Ok(result)
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
     pub fn stage_runtime_generation(
         &self,
         generation_id: &str,
@@ -9353,6 +9719,7 @@ impl StateStore {
         Ok(())
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS production path; exercised by state-store/updater tests
     pub fn activate_runtime_generation(
         &mut self,
         generation_id: &str,
@@ -9361,6 +9728,7 @@ impl StateStore {
         self.activate_runtime_generation_with_rollback(generation_id, None, now_ms)
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS production path; exercised by state-store/updater tests
     pub fn activate_runtime_generation_with_rollback(
         &mut self,
         generation_id: &str,
@@ -9370,6 +9738,7 @@ impl StateStore {
         self.activate_runtime_generation_inner(generation_id, rollback_id, now_ms, None)
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
     pub fn activate_runtime_generation_with_transition(
         &mut self,
         generation_id: &str,
@@ -9386,6 +9755,7 @@ impl StateStore {
         self.activate_runtime_generation_inner(generation_id, rollback_id, now_ms, Some(transition))
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
     fn activate_runtime_generation_inner(
         &mut self,
         generation_id: &str,
@@ -9499,6 +9869,7 @@ impl StateStore {
         Ok(Some(transition))
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
     pub fn active_runtime_generation(&self) -> Result<Option<RuntimeGenerationRecord>, String> {
         self.conn
             .query_row(
@@ -9523,6 +9894,7 @@ impl StateStore {
             .map_err(|error| format!("cannot read active runtime generation: {error}"))
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service path
     pub fn record_service_event(
         &self,
         action: &str,
@@ -9548,6 +9920,7 @@ impl StateStore {
         Ok(())
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS runtime-generation / service-rollback path
     pub fn record_generation_transition(
         &self,
         transition: &GenerationTransitionRecord,
@@ -9571,6 +9944,7 @@ impl StateStore {
         Ok(())
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
     pub fn prepare_service_rollback(&self, record: &ServiceRollbackRecord) -> Result<(), String> {
         self.conn
             .execute(
@@ -9596,6 +9970,7 @@ impl StateStore {
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // updater/state-store tests
     pub fn mark_service_rollback_ready(&mut self, rollback_id: &str) -> Result<(), String> {
         let tx = self
             .conn
@@ -9623,6 +9998,7 @@ impl StateStore {
             .map_err(|error| format!("cannot commit rollback-ready transition: {error}"))
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS runtime-generation / service-rollback path
     pub fn mark_prepared_service_rollback(
         &self,
         rollback_id: &str,
@@ -9647,6 +10023,7 @@ impl StateStore {
         }
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS production path; exercised by state-store/updater tests
     pub fn begin_latest_service_rollback(
         &mut self,
     ) -> Result<Option<ServiceRollbackRecord>, String> {
@@ -9656,6 +10033,7 @@ impl StateStore {
         self.claim_service_rollback(&record.rollback_id).map(Some)
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
     pub fn latest_ready_service_rollback(&self) -> Result<Option<ServiceRollbackRecord>, String> {
         self.conn
             .query_row(
@@ -9673,6 +10051,7 @@ impl StateStore {
             .map_err(|error| format!("cannot read ready service rollback: {error}"))
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS runtime-generation / service-rollback path
     pub fn protected_service_rollbacks(&self) -> Result<Vec<ServiceRollbackRecord>, String> {
         let mut statement = self
             .conn
@@ -9693,6 +10072,7 @@ impl StateStore {
             .map_err(|error| format!("cannot decode protected service rollback: {error}"))
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
     pub fn claim_service_rollback(
         &mut self,
         rollback_id: &str,
@@ -9736,6 +10116,7 @@ impl StateStore {
         })
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
     pub fn service_rollback_by_id(
         &self,
         rollback_id: &str,
@@ -9754,6 +10135,7 @@ impl StateStore {
             .map_err(|error| format!("cannot read service rollback {rollback_id}: {error}"))
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
     pub fn recover_service_rollback_after_guardian(
         &self,
         rollback_id: &str,
@@ -9798,6 +10180,7 @@ impl StateStore {
         }
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
     pub fn finish_service_rollback(
         &self,
         rollback_id: &str,
@@ -9821,6 +10204,7 @@ impl StateStore {
         }
     }
 
+    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
     pub fn complete_service_rollback(
         &mut self,
         rollback_id: &str,
@@ -9902,6 +10286,7 @@ impl StateStore {
     }
 }
 
+#[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
 fn decode_service_rollback(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServiceRollbackRecord> {
     Ok(ServiceRollbackRecord {
         rollback_id: row.get(0)?,
@@ -9922,44 +10307,18 @@ fn decode_service_rollback(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServiceR
 // ---------------------------------------------------------------------------
 
 /// A live SQLite transaction. Dropping it without commit rolls back.
+#[cfg_attr(not(test), allow(dead_code))] // state-store tests
 pub struct Tx<'conn> {
     conn: &'conn rusqlite::Transaction<'conn>,
 }
 
 impl Tx<'_> {
     /// Execute a statement with no parameters.
+    #[cfg_attr(not(test), allow(dead_code))] // state-store tests
     pub fn execute(&mut self, sql: &str) -> Result<usize, String> {
         self.conn
             .execute(sql, [])
             .map_err(|error| format!("tx execute failed: {error}"))
-    }
-
-    /// Execute a batch of SQL (used to apply migrations atomically).
-    pub fn execute_batch(&mut self, sql: &str) -> Result<(), String> {
-        self.conn
-            .execute_batch(sql)
-            .map_err(|error| format!("tx batch failed: {error}"))
-    }
-
-    /// Read a single integer scalar.
-    pub fn scalar_i64(&self, sql: &str) -> Result<Option<i64>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(sql)
-            .map_err(|error| format!("tx prepare failed: {error}"))?;
-        let mut rows = stmt
-            .query([])
-            .map_err(|error| format!("tx query failed: {error}"))?;
-        match rows
-            .next()
-            .map_err(|error| format!("tx step failed: {error}"))?
-        {
-            Some(row) => row
-                .get(0)
-                .map(Some)
-                .map_err(|error| format!("tx get failed: {error}")),
-            None => Ok(None),
-        }
     }
 }
 
@@ -9967,6 +10326,7 @@ impl Tx<'_> {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(not(test), allow(dead_code))] // state-store tests
 fn list_names(conn: &Connection, sql: &str) -> Result<Vec<String>, String> {
     let mut stmt = conn
         .prepare(sql)

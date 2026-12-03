@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -12,8 +12,6 @@ const RUST_WORKFLOWS = new Set([
   ".github/workflows/rust-release-recover.yml",
   ".github/workflows/windows-candidate.yml",
 ]);
-
-const ROOT_BUILT_DIST_IMPORT = /["']\.\.\/dist\//;
 
 const DOC_TESTS = new Set([
   "tests/agent-install-doc.test.mjs",
@@ -27,10 +25,16 @@ const EXTENSION_TESTS = new Set([
   "tests/browser-actuation-recovery.test.mjs",
   "tests/browser-control-plane.test.mjs",
   "tests/browser-extension-store-contract.test.mjs",
+  "tests/browser-extension-store-listing.test.mjs",
   "tests/chatgpt-artifact-capture.test.mjs",
+  "tests/continuity-journal.test.mjs",
   "tests/extension-i18n.test.mjs",
+  "tests/extension-local-auth.test.mjs",
+  "tests/extension-native-host.test.mjs",
+  "tests/extension-recovery.test.mjs",
   "tests/extension-version-guard.test.mjs",
   "tests/options-i18n.test.mjs",
+  "tests/pack-extension.test.mjs",
   "tests/page-assist-content.test.mjs",
   "tests/page-assist-core.test.mjs",
   "tests/queued-insert.test.mjs",
@@ -70,15 +74,13 @@ function isRustPath(path) {
   );
 }
 
-// Root tests that import the legacy root `dist/*.js` only exercise `src/*.ts`;
-// every other root test (including cross-language assertions on Rust sources)
-// runs without the root `tsc` build.
-export function listRootTestsWithoutBuiltDist(root = ROOT) {
+// The legacy root `src/*.ts` lane and its `dist/*.js` imports are retired, so
+// every root `tests/*.test.mjs` runs directly from this tree.
+export function listRootTests(root = ROOT) {
   return readdirSync(join(root, "tests"))
     .filter((name) => name.endsWith(".test.mjs"))
     .sort()
-    .map((name) => "tests/" + name)
-    .filter((rel) => !ROOT_BUILT_DIST_IMPORT.test(readFileSync(join(root, rel), "utf8")));
+    .map((name) => "tests/" + name);
 }
 
 export function classifyChangedFiles(files) {
@@ -113,7 +115,15 @@ function resolveBase(requestedBase) {
 
 function main() {
   if (process.argv[2] === "--list-rust-node-tests") {
-    process.stdout.write(listRootTestsWithoutBuiltDist().join("\n") + "\n");
+    process.stdout.write(listRootTests().join("\n") + "\n");
+    return;
+  }
+  if (process.argv[2] === "--list-extension-tests") {
+    process.stdout.write([...EXTENSION_TESTS].sort().join("\n") + "\n");
+    return;
+  }
+  if (process.argv[2] === "--list-doc-tests") {
+    process.stdout.write([...DOC_TESTS].sort().join("\n") + "\n");
     return;
   }
 

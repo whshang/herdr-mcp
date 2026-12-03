@@ -4,7 +4,6 @@ import { performance } from "node:perf_hooks";
 import {
   normalizeBrowserState,
   applyBrowserEvent,
-  applyPaneEvent,
   boundedTail,
 } from "../extension/browser-state.js";
 import {
@@ -293,7 +292,7 @@ test("reconnect detects same pane occupied by a new agent session", () => {
 test("no duplicate pane rows after repeated upsert", () => {
   let view = normalizeBrowserState(baseSnapshot());
   for (let i = 0; i < 20; i += 1) {
-    view = applyPaneEvent(view, {
+    view = applyBrowserEvent(view, {
       type: "pane_updated",
       pane_id: "w1:p1",
       pane: { pane_id: "w1:p1", workspace_id: "w1", cwd: "/repo" },

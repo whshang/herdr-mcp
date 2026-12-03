@@ -161,11 +161,10 @@ Common entry points:
 
 ```bash
 bin/herdr-runtime-generation status
-bin/herdr-self-update status
-bin/herdr-self-update check
+herdr-mcp update check
 ```
 
-`herdr-self-update` automates candidate build, validation, activation and observation. It does not own:
+`herdr-mcp update` automates candidate fetch, validation, activation and observation through the generation mechanism. It does not own:
 
 - contract epoch migration;
 - Edge deployment;

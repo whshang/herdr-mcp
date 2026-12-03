@@ -7,6 +7,11 @@ const CHATGPT_ADAPTER_CAPABILITIES = Object.freeze({
   stopGeneration: true,
   sessionCreate: true,
   sessionOpen: true,
+  // Archive capability bits: wake.js gates `browser_session.archive` and
+  // `archive_status` on these instead of a provider-name check, so another
+  // provider can declare them once its own archive path exists.
+  sessionArchive: true,
+  sessionArchiveStatus: true,
   titleProjection: true,
   chatModeGuard: true,
 });

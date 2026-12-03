@@ -74,10 +74,11 @@ mod progressive_skills;
 mod projects;
 mod prompt;
 mod qualification;
-mod relay;
+use herdr_relay as relay;
 mod release_trust;
 mod request_ledger;
 mod residue;
+mod rex_terminal;
 mod runtime_adapter;
 mod runtime_meta;
 mod schema;
@@ -94,9 +95,11 @@ mod state_cache;
 mod state_store;
 mod status;
 mod tcc_broker;
+mod terminal_router;
 #[cfg(test)]
 mod test_env;
 mod text_transfer;
+mod tmux_terminal;
 mod update_scheduler;
 mod updater;
 mod updater_store;
@@ -459,18 +462,32 @@ fn run() -> Result<ExitCode, String> {
     }
 }
 
-// Until candidate state and its background workers support herdr-core, reject
-// that backend before orphan reaping, TUI client construction, or worker startup.
-// The admitted selection is handed to the server so later requests stay on it
-// (#936).
+// Admit the startup backend selection once and pass it straight into
+// `serve_candidate` so every subsequent request stays pinned on it (#936, #768).
+// On Unix, `herdr-core` starts with TUI workers/client detached and TUI routes
+// fail-closed (`CandidateWorkerPlan::for_backend(HerdrCore)` + #973/#975/#978).
+// Non-Unix platforms still refuse `herdr-core` before any startup work until
+// Windows Core IPC and ACLs are verified.
 fn candidate_startup<T>(
     selection: Result<runtime_adapter::RuntimeBackendSelection, String>,
     reap: impl FnOnce(),
     serve: impl FnOnce(runtime_adapter::RuntimeBackendSelection) -> Result<T, String>,
 ) -> Result<T, String> {
     let selection = selection?;
-    if selection.backend != runtime_adapter::RuntimeBackend::Tui {
-        return Err("candidate startup for herdr-core is unavailable: TUI background workers are not isolated".to_owned());
+    if selection.backend == runtime_adapter::RuntimeBackend::HerdrCore {
+        #[cfg(not(unix))]
+        {
+            return Err(
+                "herdr_core_windows_ipc_unverified: candidate startup for herdr-core is unavailable on non-Unix platforms"
+                    .to_owned(),
+            );
+        }
+        if selection.herdr_core_socket.is_none() {
+            return Err(
+                "herdr_core_socket_unconfigured: candidate startup for herdr-core requires a resolved socket path"
+                    .to_owned(),
+            );
+        }
     }
     reap();
     serve(selection)
@@ -483,18 +500,19 @@ mod candidate_startup_tests {
 
     fn selection(
         backend: runtime_adapter::RuntimeBackend,
+        herdr_core_socket: Option<std::path::PathBuf>,
     ) -> runtime_adapter::RuntimeBackendSelection {
         runtime_adapter::RuntimeBackendSelection {
             backend,
             source: "test",
-            herdr_core_socket: None,
+            herdr_core_socket,
         }
     }
 
     #[test]
-    fn core_and_invalid_selection_stop_before_reap_and_serve() {
+    fn invalid_or_unconfigured_core_selection_stops_before_reap_and_serve() {
         for selected in [
-            Ok(selection(runtime_adapter::RuntimeBackend::HerdrCore)),
+            Ok(selection(runtime_adapter::RuntimeBackend::HerdrCore, None)),
             Err("invalid backend".to_owned()),
         ] {
             let reaped = Cell::new(false);
@@ -513,11 +531,60 @@ mod candidate_startup_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn configured_core_selection_runs_on_unix_and_preserves_admitted_backend() {
+        let reaped = Cell::new(false);
+        let socket = std::path::PathBuf::from("/tmp/hc-startup-test.sock");
+        let result = candidate_startup(
+            Ok(selection(
+                runtime_adapter::RuntimeBackend::HerdrCore,
+                Some(socket.clone()),
+            )),
+            || reaped.set(true),
+            |admitted| {
+                assert!(reaped.get());
+                assert_eq!(admitted.backend, runtime_adapter::RuntimeBackend::HerdrCore);
+                assert_eq!(
+                    admitted.herdr_core_socket.as_deref(),
+                    Some(socket.as_path())
+                );
+                Ok(7)
+            },
+        );
+        assert_eq!(result.unwrap(), 7);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn core_selection_remains_blocked_before_reap_on_non_unix() {
+        let reaped = Cell::new(false);
+        let served = Cell::new(false);
+        let result = candidate_startup(
+            Ok(selection(
+                runtime_adapter::RuntimeBackend::HerdrCore,
+                Some(std::path::PathBuf::from("hc.sock")),
+            )),
+            || reaped.set(true),
+            |_| {
+                served.set(true);
+                Ok(())
+            },
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .contains("herdr_core_windows_ipc_unverified")
+        );
+        assert!(!reaped.get());
+        assert!(!served.get());
+    }
+
     #[test]
     fn tui_runs_reap_before_serve_and_preserves_result() {
         let reaped = Cell::new(false);
         let result = candidate_startup(
-            Ok(selection(runtime_adapter::RuntimeBackend::Tui)),
+            Ok(selection(runtime_adapter::RuntimeBackend::Tui, None)),
             || reaped.set(true),
             |admitted| {
                 assert!(reaped.get());

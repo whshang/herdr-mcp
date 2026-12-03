@@ -112,6 +112,7 @@ pub(crate) fn run_agent(command: AgentCommand) -> Result<ExitCode, String> {
             on_budget,
             max_concurrent,
             workspace_id,
+            machine,
             parent_session_ref,
             wait,
             timeout_ms,
@@ -136,6 +137,9 @@ pub(crate) fn run_agent(command: AgentCommand) -> Result<ExitCode, String> {
                     spawn_params.insert("startup_timeout_ms".to_owned(), json!(value));
                 }
                 insert_optional(&mut spawn_params, "model", spawn.model);
+                if let Some(keep) = spawn.keep {
+                    spawn_params.insert("keep".to_owned(), json!(keep));
+                }
                 params.insert("spawn".to_owned(), Value::Object(spawn_params));
             }
             if let Some(value) = max_concurrent {
@@ -143,6 +147,9 @@ pub(crate) fn run_agent(command: AgentCommand) -> Result<ExitCode, String> {
             }
             if let Some(value) = workspace_id {
                 params.insert("workspace_id".to_owned(), json!(value));
+            }
+            if let Some(value) = machine {
+                params.insert("machine".to_owned(), json!(value));
             }
             if let Some(value) = stall_after_ms {
                 params.insert("stall_after_ms".to_owned(), json!(value));
@@ -213,6 +220,11 @@ pub(crate) fn run_agent(command: AgentCommand) -> Result<ExitCode, String> {
         }
         AgentCommand::Ack { task_id } => print_private_result(call_private(
             AGENT_TASK_ACK_METHOD,
+            json!({"task_id": task_id}),
+            None,
+        )?),
+        AgentCommand::Reclaim { task_id } => print_private_result(call_private(
+            crate::prompt::AGENT_TASK_RECLAIM_METHOD,
             json!({"task_id": task_id}),
             None,
         )?),

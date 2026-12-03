@@ -14,11 +14,14 @@ use super::{
     BROWSER_SESSION_ARCHIVE_METHOD, BROWSER_SESSION_ARCHIVE_STATUS_METHOD,
     BROWSER_SESSION_CREATE_METHOD, BROWSER_SESSION_INSPECT_METHOD, BROWSER_SESSION_OPEN_METHOD,
     BROWSER_SPACE_CREATE_METHOD, BROWSER_SPACE_INSPECT_METHOD, BROWSER_SPACE_OPEN_METHOD,
-    CLEANUP_PREVIEW_METHOD, DOUBAO_IMAGE_GENERATE_METHOD, DOUBAO_IMAGE_STATUS_METHOD,
-    EXEC_WAIT_METHOD, GITHUB_STATUS_METHOD, LOCAL_DESCRIBE_METHOD, LOCAL_LIST_METHOD,
-    LOCAL_LOAD_METHOD, ORCHESTRATION_LEASE_ACQUIRE_METHOD, ORCHESTRATION_LEASE_LIST_METHOD,
+    CLEANUP_PREVIEW_METHOD, CORE_STATUS_METHOD, CORE_TERMINALS_GET_METHOD,
+    CORE_TERMINALS_LIST_METHOD, CORE_TERMINALS_READ_METHOD, CORE_TERMINALS_SEND_METHOD,
+    DOUBAO_IMAGE_GENERATE_METHOD, DOUBAO_IMAGE_STATUS_METHOD, EXEC_WAIT_METHOD,
+    GITHUB_STATUS_METHOD, LOCAL_DESCRIBE_METHOD, LOCAL_LIST_METHOD, LOCAL_LOAD_METHOD,
+    ORCHESTRATION_LEASE_ACQUIRE_METHOD, ORCHESTRATION_LEASE_LIST_METHOD,
     ORCHESTRATION_LEASE_RELEASE_METHOD, ORCHESTRATION_LEASE_RENEW_METHOD, PLANNING_ADVISE_METHOD,
-    REQUEST_STATUS_METHOD, TEXT_READ_METHOD, TEXT_WRITE_METHOD, VALIDATION_ADVISE_METHOD,
+    REQUEST_STATUS_METHOD, TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD, TERMINAL_SEARCH_METHOD,
+    TEXT_READ_METHOD, TEXT_WRITE_METHOD, VALIDATION_ADVISE_METHOD,
     WORK_MEMORY_APPEND_EVIDENCE_METHOD, WORK_MEMORY_APPEND_TURN_METHOD, WORK_MEMORY_BIND_METHOD,
     WORK_MEMORY_CHECKPOINT_PUT_METHOD, WORK_MEMORY_RESUME_METHOD, WORK_MEMORY_SEARCH_METHOD,
     WORK_PICKUP_METHOD, WORKSTATION_PREFLIGHT_METHOD, X_SEARCH_POSTS_METHOD, X_THREAD_READ_METHOD,
@@ -339,7 +342,7 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                         "minItems": 1,
                         "maxItems": 32,
                         "uniqueItems": true,
-                        "description": "Optional batch alternative to task_id; out-of-scope or unknown ids are reported as not_found."
+                        "description": "Optional batch alternative to task_id; out-of-scope or unknown ids are reported as not_found. Cannot be combined with workspace_id, target, or before_ms; that mix is rejected as invalid_params."
                     },
                     "workspace_id": {
                         "type": "string",
@@ -1262,6 +1265,153 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                 "empty": true
             }
         }),
+        json!({
+            "method": CORE_STATUS_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Explicit read-only status probe of the local herdr-core (Herdr app / hc) runtime. Never falls back to Herdr TUI; works from both TUI and herdr-core instances.",
+            "params": {
+                "properties": {},
+                "required": [],
+                "empty": true
+            }
+        }),
+        json!({
+            "method": CORE_TERMINALS_LIST_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Explicit read-only terminal list from the local herdr-core (Herdr app / hc) runtime (bounded to at most 100 entries). Reports runtime='herdr-core' and terminal_ownership='not_asserted'; never falls back to Herdr TUI.",
+            "params": {
+                "properties": {
+                    "all": {"type": ["boolean", "null"]},
+                    "labels": {
+                        "type": ["object", "null"],
+                        "additionalProperties": {"type": "string"}
+                    },
+                    "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 100}
+                },
+                "required": [],
+                "empty": true
+            }
+        }),
+        json!({
+            "method": CORE_TERMINALS_GET_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Explicit read-only single terminal lookup from the local herdr-core (Herdr app / hc) runtime. Reports runtime='herdr-core' and terminal_ownership='not_asserted'; never falls back to Herdr TUI.",
+            "params": {
+                "properties": {
+                    "terminal": {"type": "string", "minLength": 1, "maxLength": 128}
+                },
+                "required": ["terminal"],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": CORE_TERMINALS_READ_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Explicit read-only terminal screen/history read from the local herdr-core (Herdr app / hc) runtime with strict line (1..=2000, default 120) and byte (1..=262144, default 32768) bounds and honest truncation markers. Reports runtime='herdr-core' and terminal_ownership='not_asserted'; never falls back to Herdr TUI.",
+            "params": {
+                "properties": {
+                    "terminal": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "lines": {"type": ["integer", "null"], "minimum": 1, "maximum": 2000},
+                    "max_bytes": {"type": ["integer", "null"], "minimum": 1, "maximum": 262144}
+                },
+                "required": ["terminal"],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": CORE_TERMINALS_SEND_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "write",
+            "description": "Explicit controlled message send to a herdr-core (Herdr app / hc) terminal (asynchronous, max 64 KiB, NUL-free, force hard-locked false, wait=true rejected). Supports optional if ('idle'|'working') and expected_core_target pre-handshake check, maps blocked to human_boundary_blocked, and integrates with herdr_call client_request_id durable write-intent idempotency. Reports runtime='herdr-core' and terminal_ownership='not_asserted'; never falls back to Herdr TUI.",
+            "params": {
+                "properties": {
+                    "terminal": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 65536,
+                        "description": "Message text to paste and submit (non-empty, NUL-free, max 64 KiB UTF-8 bytes)."
+                    },
+                    "force": {"type": ["boolean", "null"], "enum": [false, null]},
+                    "if": {"type": ["string", "null"], "enum": ["idle", "working", null]},
+                    "wait": {"type": ["boolean", "null"], "enum": [false, null]},
+                    "expected_core_target": {"type": ["string", "null"], "maxLength": 256}
+                },
+                "required": ["terminal", "text"],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": TERMINAL_LIST_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Explicit read-only terminal inventory across user-registered local tmux and Rex Unix sockets (config.terminals.tmux / config.terminals.rex). Aggregates both backends under one shared deadline with bounded partial failures; endpoint entries carry backend_kind plus a unified read-only capability matrix. Uses -N -S for tmux so absent sockets never auto-start a server; Rex endpoints are contacted strictly read-only over their registered control socket. fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"], "description": "Cross-machine routing is unsupported in this read-only slice and fails closed if provided."},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64, "description": "Optional registered endpoint alias from config.terminals.tmux or config.terminals.rex."},
+                    "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 200}
+                },
+                "required": [],
+                "empty": true
+            }
+        }),
+        json!({
+            "method": TERMINAL_READ_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Explicit read-only bounded snapshot of one terminal object on a registered local tmux or Rex endpoint. tmux reads capture-pane (visible or history) stripped to plain text; Rex reads the bounded block snapshot. Both report complete/truncated honesty markers, a generation-bound terminal_ref, and nesting state (never upgraded beyond unknown). Write/input verbs in this namespace are explicitly refused. fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"]},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64},
+                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'tmux:%<pane_id>', exact human selector 'tmux:<session>:<window>.<pane>', canonical 'rex:<session-id>/<block-id>' or exact selector 'rex:<alias>/<session-label>/<block-label>'. Unknown prefixes and cross-backend mismatches fail closed."},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Stable generation-bound reference returned by herdr_mcp.terminal.list ('tmux_ref_v1:*' or 'rex_ref_v1:*')."},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256},
+                    "source": {"type": ["string", "null"], "enum": ["visible", "history", null]},
+                    "lines": {"type": ["integer", "null"], "minimum": 1, "maximum": 2000},
+                    "max_bytes": {"type": ["integer", "null"], "minimum": 1, "maximum": 262144}
+                },
+                "required": [],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": TERMINAL_SEARCH_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Explicit read-only literal substring search over bounded plain-text snapshots of registered local tmux panes and Rex terminal blocks. Without a target it aggregates every registered endpoint under one shared deadline with bounded partial failures; matches carry backend_instance, hashed endpoint_identity, terminal_ref and snapshot ids. fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"]},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64},
+                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Optional single-target scope: canonical tmux/rex target or exact human selector; session-wide rex canonical targets are accepted."},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256},
+                    "query": {"type": "string", "minLength": 1, "maxLength": 512},
+                    "case_sensitive": {"type": ["boolean", "null"]},
+                    "source": {"type": ["string", "null"], "enum": ["visible", "history", null]},
+                    "lines": {"type": ["integer", "null"], "minimum": 1, "maximum": 2000},
+                    "max_bytes": {"type": ["integer", "null"], "minimum": 1, "maximum": 262144},
+                    "max_matches": {"type": ["integer", "null"], "minimum": 1, "maximum": 200},
+                    "max_panes": {"type": ["integer", "null"], "minimum": 1, "maximum": 50}
+                },
+                "required": ["query"],
+                "empty": false
+            }
+        }),
     ];
     let query = query.trim().to_ascii_lowercase();
     if query.is_empty() {
@@ -1321,6 +1471,40 @@ mod tests {
                 view.iter().any(|value| value == expected),
                 "inbox view enum is missing {expected}: {inbox}"
             );
+        }
+    }
+
+    #[test]
+    fn explicit_core_readonly_methods_are_advertised_with_read_only_access() {
+        for method in [
+            CORE_STATUS_METHOD,
+            CORE_TERMINALS_LIST_METHOD,
+            CORE_TERMINALS_GET_METHOD,
+            CORE_TERMINALS_READ_METHOD,
+        ] {
+            let schema = method_schema(method);
+            assert_eq!(schema["access"], json!("read_only"), "{schema}");
+            assert_eq!(schema["source"], json!("herdr_mcp_local"), "{schema}");
+        }
+        let send_schema = method_schema(CORE_TERMINALS_SEND_METHOD);
+        assert_eq!(send_schema["access"], json!("write"), "{send_schema}");
+        assert_eq!(
+            send_schema["source"],
+            json!("herdr_mcp_local"),
+            "{send_schema}"
+        );
+    }
+
+    #[test]
+    fn explicit_terminal_readonly_methods_are_advertised_with_read_only_access() {
+        for method in [
+            TERMINAL_LIST_METHOD,
+            TERMINAL_READ_METHOD,
+            TERMINAL_SEARCH_METHOD,
+        ] {
+            let schema = method_schema(method);
+            assert_eq!(schema["access"], json!("read_only"), "{schema}");
+            assert_eq!(schema["source"], json!("herdr_mcp_local"), "{schema}");
         }
     }
 }

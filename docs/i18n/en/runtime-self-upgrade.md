@@ -302,9 +302,9 @@ The bridge keeps the exact v0.4.8 binary and schema-5 database snapshot as N-1 r
 
 This one-command contract covers the schema-5 v0.4.8 → 1.0 boundary only. The planned v1.0.4 epoch-4 bridge is a different boundary: once that unpublished release exists, released v1.0.0–v1.0.3 install it with ordinary foreground `herdr-mcp update` and the macOS background stable scheduler (`update auto`). See [the v1.0.4 bridge section](#the-v104-bridge-is-planned-and-unpublished).
 
-## `herdr-self-update`
+## `herdr-mcp update`
 
-`bin/herdr-self-update` uses the generation mechanism.
+`herdr-mcp update` uses the generation mechanism.
 
 It is suitable for:
 

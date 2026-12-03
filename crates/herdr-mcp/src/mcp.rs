@@ -259,12 +259,40 @@ pub struct RuntimeContext<'a> {
     /// direct `tool_call` paths keeps the ambient-env read.
     pub admitted_config: Option<&'a crate::runtime_adapter::AdmittedBackendConfig>,
     pub trusted_local_ipc: bool,
+    /// True when the request arrived via Edge/relay forwarding (`x-herdr-transport: relay`
+    /// or Edge context headers) or from a non-loopback TCP peer.
+    pub caller_transport_is_relay: bool,
     /// 1.2/S0+S2: the wire correlation id (`request_id` header or JSON-RPC
     /// id) when the HTTP boundary resolved one. The request ledger uses this
     /// same id so `request.status` answers the id the caller already sees on
     /// the envelope; absent for direct `tool_call` paths, which fall back to
     /// the generated `req_*` id.
     pub wire_request_id: Option<&'a str>,
+}
+
+fn terminal_caller_is_remote_or_relay(context: &RuntimeContext<'_>) -> bool {
+    context.caller_transport_is_relay
+        || context.caller_browser_session.is_some()
+        || context.caller_webchat_authorization.is_some()
+        || !context.caller_webchat_control_grants.is_empty()
+        || !context.caller_page_assist_grants.is_empty()
+        || context.caller_browser_on_other_device
+        || context.caller_relayed_source_turn.is_some()
+}
+
+/// The single local-loopback admission rule for the slice-1 tmux read methods.
+///
+/// #1121 A1: it is applied twice on purpose — once in `tool_call` *before* any
+/// `client_request_id` ledger lookup, reservation, or replay, and once at the
+/// dispatch site. Without the early gate a relayed/Edge caller presenting a key
+/// that a local loopback read already settled would receive that read's
+/// recorded summary without ever passing backend admission.
+fn terminal_local_loopback_refusal(method: &str, context: &RuntimeContext<'_>) -> Option<Value> {
+    if !crate::progressive_skills::is_terminal_namespace_method(method) {
+        return None;
+    }
+    terminal_caller_is_remote_or_relay(context)
+        .then(|| crate::terminal_router::terminal_remote_caller_refusal(method))
 }
 
 /// The parent-session binding decision for one `agent.task.dispatch`.
@@ -1126,7 +1154,9 @@ fn initialize_result(request: &Value) -> Value {
     let identity = contract::identity().ok();
     json!({
         "protocolVersion": protocol,
-        "capabilities": {"tools": {"listChanged": false}},
+        "capabilities": {
+            "tools": {"listChanged": false},
+        },
         "serverInfo": {
             "name": "herdr-mcp",
             "version": crate::runtime_meta::runtime_version()
@@ -1135,6 +1165,12 @@ fn initialize_result(request: &Value) -> Value {
         "_meta": {
             "herdr_contract_epoch": identity.as_ref().map(|value| value.epoch),
             "herdr_contract_hash": identity.as_ref().map(|value| value.hash.as_str()),
+            // Advertised so ingresses (Edge /mcp admission, the same-host
+            // shim, which reads `_meta` per design §6) can refuse
+            // client_request_id-keyed writes to runtimes that predate the
+            // durable write ledger — an older runtime silently ignores the
+            // undeclared parameter and would re-execute.
+            "herdr_durable_write_client_request_id": true,
         }
     })
 }
@@ -1144,11 +1180,14 @@ fn discover_result() -> Value {
     json!({
         "resultType": "complete",
         "supportedVersions": SUPPORTED_VERSIONS,
-        "capabilities": {"tools": {"listChanged": false}},
+        "capabilities": {
+            "tools": {"listChanged": false},
+        },
         "instructions": SERVER_INSTRUCTIONS,
         "ttlMs": 3_600_000,
         "cacheScope": "private",
         "_meta": {
+            "herdr_durable_write_client_request_id": true,
             "io.modelcontextprotocol/serverInfo": {
                 "name": "herdr-mcp",
                 "version": crate::runtime_meta::runtime_version()
@@ -1264,11 +1303,38 @@ fn normalize_herdr_call_params(raw: Option<&Value>) -> Result<Value, Value> {
 
 /// `herdr_call` treats the method case-insensitively but only after trimming,
 /// exactly like the forwarding layer (`herdr_core_call`).
-fn herdr_call_is_server_status(arguments: &Value) -> bool {
-    arguments
-        .get("method")
-        .and_then(Value::as_str)
-        .is_some_and(|method| method.trim().eq_ignore_ascii_case("server.status"))
+fn herdr_call_accepts_expected_core_target(arguments: &Value) -> bool {
+    let Some(method) = arguments.get("method").and_then(Value::as_str) else {
+        return false;
+    };
+    let trimmed = method.trim();
+    if trimmed.eq_ignore_ascii_case("server.status")
+        || trimmed == crate::progressive_skills::CORE_TERMINALS_SEND_METHOD
+    {
+        return true;
+    }
+    if trimmed == crate::prompt::AGENT_TASK_RECLAIM_METHOD {
+        return true;
+    }
+    if trimmed == crate::prompt::AGENT_TASK_DISPATCH_METHOD {
+        let params = match arguments.get("params") {
+            Some(Value::Object(map)) => Some(Value::Object(map.clone())),
+            Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).ok(),
+            _ => None,
+        };
+        let is_core_target = params
+            .as_ref()
+            .and_then(|value| value.get("target"))
+            .and_then(Value::as_str)
+            .is_some_and(|target| target.starts_with("core:"));
+        let is_core_spawn = params
+            .as_ref()
+            .and_then(|value| value.pointer("/spawn/kind"))
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.starts_with("core:"));
+        return is_core_target || is_core_spawn;
+    }
+    false
 }
 
 fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, String> {
@@ -1310,15 +1376,59 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
     } else {
         None
     };
+    // An inner `client_request_id` on a wrapped *write* method never reaches
+    // a ledger: the write schemas do not declare it, so it would be silently
+    // dropped — a "keyed" write executing with no dedupe. Fail closed; the
+    // key belongs on the outer call or on the first-class write tool
+    // directly. (Read methods like herdr_mcp.request.status legitimately
+    // declare client_request_id inside params and are unaffected.)
+    if let Some(params) = herdr_call_params.as_ref()
+        && params.get("client_request_id").is_some()
+        && crate::durable_request_ledger::client_request_tool_kind(
+            arguments
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+        .is_some()
+    {
+        return Ok(tool_result(
+            json!({
+                "ok": false,
+                "code": "invalid_params",
+                "retryable": false,
+                "delivery_state": "not_delivered",
+                "message": "client_request_id inside herdr_call params is not forwarded and would silently skip dedupe; pass it as a top-level argument of this call (or of the first-class write tool) instead",
+            }),
+            true,
+        ));
+    }
+    // `_bridged_client_request_key` marks the durable ledger's own bridged
+    // `cr:` idempotency key injection (write_tool_with_request_ledger, after
+    // this check). A caller-supplied copy is a forged internal marker —
+    // refused outright so no arg surface can mint the prompt parser's
+    // reserved-namespace exemption.
+    if arguments.get(BRIDGED_CLIENT_REQUEST_FLAG).is_some() {
+        return Ok(tool_result(
+            json!({
+                "ok": false,
+                "code": "invalid_params",
+                "retryable": false,
+                "delivery_state": "not_delivered",
+                "message": "_bridged_client_request_key is a reserved internal field and must not be supplied by callers",
+            }),
+            true,
+        ));
+    }
     let mut expected_target: Option<&Value> = None;
     if let Some(params) = herdr_call_params.as_ref()
         && let Some(value) = params.get("expected_core_target")
     {
-        // A conditional Core target is only meaningful for the read-only
-        // `server.status` route. Reject every other method here, before any
-        // backend is admitted, with the same public result the post-admission
-        // check returns (the kind of `params` shape cannot change it).
-        if !herdr_call_is_server_status(&arguments) {
+        // A conditional Core target is only meaningful for read-only
+        // `server.status` and explicit `herdr_mcp.core.terminals.send`. Reject
+        // every other method here, before any backend is admitted, with the
+        // same public result the post-admission check returns.
+        if !herdr_call_accepts_expected_core_target(&arguments) {
             return Ok(tool_result(
                 crate::runtime_adapter::herdr_core_expected_target_unsupported(),
                 true,
@@ -1372,6 +1482,17 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
         Ok(route) => route,
         Err(rejection) => return Ok(tool_result(rejection, true)),
     };
+    // #1121 A1: the local-loopback admission for the tmux read methods runs
+    // BEFORE the `client_request_id` ledger below. A relayed/Edge caller
+    // replaying a key that a local loopback read already settled would
+    // otherwise receive that read's recorded summary (durable or in-memory
+    // ledger) without ever reaching backend admission.
+    if name == "herdr_call"
+        && let Some(method) = arguments.get("method").and_then(Value::as_str)
+        && let Some(refusal) = terminal_local_loopback_refusal(method, context)
+    {
+        return Ok(tool_result(refusal, true));
+    }
     // 1.2/S2: `client_request_id` dedupe wraps the whole admitted dispatch.
     // D-1: one call never holds both idempotency slots; two ledgers would
     // each reserve and one side could re-execute silently.
@@ -1409,7 +1530,388 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
             }
         }
     }
+    // #1094 P0-a: the same durable `client_request_id` ledger guards the
+    // first-class write tools — the contracts do not declare the field, so it
+    // arrives undeclared inside `params.arguments` (option (b), no epoch/hash
+    // change). `herdr_prompt` additionally keeps its native `idempotency_key`;
+    // D-1 means one call never holds both idempotency slots.
+    // `herdr_exec`'s ledger kind is reserved but deliberately not wired into
+    // dispatch: its schema does not declare `client_request_id`, so accepting
+    // one here would silently drop the key or record a read-only call with a
+    // hard-coded write intent. Fail closed the same way the wrapped-inner-key
+    // check does until the exec dedupe contract lands.
+    if name == "herdr_exec" && arguments.get("client_request_id").is_some() {
+        return Ok(tool_result(
+            json!({
+                "ok": false,
+                "code": "invalid_params",
+                "retryable": false,
+                "delivery_state": "not_delivered",
+                "message": "client_request_id is not supported on herdr_exec yet; its schema does not declare the key and it would silently skip dedupe",
+            }),
+            true,
+        ));
+    }
+    if let Some(kind) = crate::durable_request_ledger::client_request_dispatch_tool_kind(name) {
+        if name == "herdr_prompt"
+            && arguments.get("client_request_id").is_some()
+            && arguments.get("idempotency_key").is_some()
+        {
+            return Ok(tool_result(
+                json!({
+                    "ok": false,
+                    "code": "invalid_params",
+                    "retryable": false,
+                    "delivery_state": "not_delivered",
+                    "message": "client_request_id and idempotency_key are mutually exclusive; submit exactly one idempotency key",
+                }),
+                true,
+            ));
+        }
+        if let Some(client_request_id) = arguments.get("client_request_id") {
+            match crate::request_ledger::validate_client_request_id(client_request_id) {
+                Err(invalid) => return Ok(tool_result(invalid, true)),
+                Ok(key) => {
+                    return write_tool_with_request_ledger(
+                        kind,
+                        &key,
+                        name,
+                        arguments,
+                        herdr_call_params,
+                        context,
+                        route,
+                    );
+                }
+            }
+        }
+    }
     dispatch_admitted_tool(name, arguments, herdr_call_params, context, route)
+}
+
+/// Derive the restart-stable caller scope for a dispatch, or `None` when no
+/// persistent caller identity is resolvable.
+///
+/// - Browser caller: requires both the session identity and the WebChat
+///   authorization; resolves through the durable caller-session tables to a
+///   stable `session_ref`. Local-device sessions get the explicit
+///   `device_local` marker so `None` and cross-device `Some(device_id)` never
+///   collapse into one scope. An unresolvable or unvalidated session yields
+///   `None` — never a fallback to the opaque session string, which is not a
+///   restart-stable identity.
+/// - Non-browser caller: the enrolled `edge_device_id` from local config.
+/// - A verified lease holder binds an extra `|lease:<sha256>` segment; it is
+///   never an identity on its own and the lease token never enters the scope.
+fn durable_caller_scope(
+    context: &RuntimeContext<'_>,
+    store: &crate::state_store::StateStore,
+) -> Option<String> {
+    use crate::state_store::mutation_leases::sha256_hex;
+
+    let base = if context.caller_browser_session.is_some() {
+        match context.caller_webchat_authorization {
+            Some(authorization) => {
+                let session = context.caller_browser_session?;
+                match store.resolve_browser_caller_session_qualified(
+                    &authorization.principal_ref,
+                    &session.provider,
+                    &session.opaque_session_id,
+                ) {
+                    Ok(Some((session_ref, owning_device_id))) => Some(format!(
+                        "browser:{}:{}:{}",
+                        session.provider,
+                        session_ref,
+                        owning_device_id.unwrap_or_else(|| "device_local".to_owned())
+                    )),
+                    Ok(None) | Err(_) => None,
+                }
+            }
+            // A browser-shaped caller without a resolvable principal has no
+            // persistent identity; do not relabel it as a local caller.
+            None => None,
+        }
+    } else {
+        context
+            .local_device_id
+            .map(|device_id| format!("local:{device_id}"))
+    };
+    base.map(|scope| match context.caller_lease_holder_id {
+        Some(holder) if !holder.is_empty() => {
+            format!("{scope}|lease:{}", sha256_hex(holder))
+        }
+        _ => scope,
+    })
+}
+
+/// The inner `idempotency_key` a bridged `client_request_id` maps to inside
+/// `herdr_prompt`: `cr:` + sha256 of the durable caller scope and the raw
+/// key. Binding the scope into the digest means two caller scopes sharing a
+/// `client_request_id` map to *different* inner keys, and reserving the
+/// `cr:` prefix in the prompt arg parser means a native `idempotency_key=K`
+/// prompt and a `client_request_id=K` prompt are independent requests in
+/// either order. A bounded digest also keeps any length caller key within
+/// `idempotency_key` hygiene limits.
+pub(crate) fn bridged_prompt_idempotency_key(scope: &str, client_request_id: &str) -> String {
+    format!(
+        "cr:{}",
+        browser_sha256(&format!("{scope}:{client_request_id}"))
+    )
+}
+
+/// Internal args flag marking a bridged `idempotency_key` so the prompt arg
+/// parser can distinguish it from a caller-supplied `cr:`-prefixed key (the
+/// reserved namespace is rejected otherwise). The flag is set only by the
+/// durable-ledger injection in `write_tool_with_request_ledger`; every
+/// caller-controlled args surface either rejects it (top-level `arguments`)
+/// or strips it (`agent.task.dispatch` params), so a forged flag never
+/// reaches the prompt parser.
+pub(crate) const BRIDGED_CLIENT_REQUEST_FLAG: &str = "_bridged_client_request_key";
+
+/// `client_request_id` on a first-class write tool goes through the same
+/// durable `operations` ledger as `herdr_call` — D-2: writes without a
+/// resolvable durable caller scope are refused before executing, never
+/// downgraded to the process-local fallback. A same-key replay of
+/// `herdr_prompt` returns the first dispatch's recorded result verbatim,
+/// which carries its `task_id`/`receipt_id`.
+#[allow(clippy::too_many_arguments)]
+fn write_tool_with_request_ledger(
+    kind: &str,
+    client_request_id: &str,
+    name: &str,
+    mut arguments: Value,
+    herdr_call_params: Option<Value>,
+    context: &RuntimeContext<'_>,
+    route: crate::runtime_adapter::PublicToolRoute,
+) -> Result<Value, String> {
+    let now_ms = mutation_lease_now_ms();
+    let mut store = context
+        .state_store
+        .lock()
+        .map_err(|_| "state store lock is poisoned".to_owned())?;
+    let Some(scope) = durable_caller_scope(context, &store) else {
+        return Ok(tool_result(
+            crate::durable_request_ledger::durable_scope_unavailable_response(client_request_id),
+            true,
+        ));
+    };
+    let request_id =
+        crate::durable_request_ledger::preferred_client_request_id(context.wire_request_id);
+    // The key is ledger metadata, not tool payload: it leaves the request
+    // before the fingerprint and before dispatch so the tool never sees it.
+    // For herdr_prompt the same caller key also fills `idempotency_key` when
+    // the caller did not supply one (both present is rejected upstream as
+    // mutually exclusive): spawn requires an idempotency key, the task
+    // registry keys `agent.task.status` lookups by it, and the registry's
+    // own spawn-resume path binds retries to the first dispatch. The bridged
+    // value is namespaced (`cr:` + sha256) so a raw caller key can never
+    // collide with a native `idempotency_key` chosen independently.
+    if let Some(object) = arguments.as_object_mut() {
+        object.remove("client_request_id");
+        if name == "herdr_prompt" && object.get("idempotency_key").is_none() {
+            object.insert(
+                "idempotency_key".to_owned(),
+                json!(bridged_prompt_idempotency_key(&scope, client_request_id)),
+            );
+            object.insert(BRIDGED_CLIENT_REQUEST_FLAG.to_owned(), json!(true));
+        }
+    }
+    let ids = crate::durable_request_ledger::client_request_ids(
+        kind,
+        &scope,
+        name,
+        &arguments,
+        client_request_id,
+        &request_id,
+        false,
+    );
+    match crate::durable_request_ledger::durable_begin_or_replay(
+        &mut store,
+        &ids,
+        client_request_id,
+        &scope,
+        name,
+        &arguments,
+        false,
+        now_ms,
+    ) {
+        crate::durable_request_ledger::ClientRequestOutcome::Replay(replay) => {
+            let is_error = replay.get("ok").and_then(Value::as_bool) == Some(false);
+            Ok(tool_result(
+                model_visible_tool_output(name, &arguments, replay),
+                is_error,
+            ))
+        }
+        crate::durable_request_ledger::ClientRequestOutcome::Respond(body) => {
+            let is_error = body.get("ok").and_then(Value::as_bool) == Some(false);
+            Ok(tool_result(body, is_error))
+        }
+        crate::durable_request_ledger::ClientRequestOutcome::Execute { request_id } => {
+            drop(store);
+            execute_durable_ledgered_call(
+                &ids,
+                false,
+                name,
+                arguments,
+                herdr_call_params,
+                context,
+                route,
+                request_id,
+            )
+        }
+    }
+}
+
+/// Execute arm shared by the `herdr_call` and first-class-tool durable ledger
+/// paths: run the admitted dispatch, settle the row, and decorate the live
+/// response with `request_id`/`safe_retry_mode`.
+#[allow(clippy::too_many_arguments)]
+fn execute_durable_ledgered_call(
+    ids: &crate::durable_request_ledger::ClientRequestIds,
+    read_only: bool,
+    name: &str,
+    arguments: Value,
+    herdr_call_params: Option<Value>,
+    context: &RuntimeContext<'_>,
+    route: crate::runtime_adapter::PublicToolRoute,
+    request_id: String,
+) -> Result<Value, String> {
+    let (mut output, is_error) = match admitted_tool_output(
+        name,
+        arguments.clone(),
+        herdr_call_params,
+        context,
+        route,
+    ) {
+        Ok(AdmittedToolResult::Raw { output, is_error }) => (output, is_error),
+        // Envelope results bypass the raw projection, so the ledger
+        // records only that the call ran and whether it was an error —
+        // honest classification, never a fabricated request_timeout.
+        Ok(AdmittedToolResult::Envelope(response)) => {
+            let is_error = response
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Ok(mut store) = context.state_store.lock() {
+                crate::durable_request_ledger::durable_settle_result(
+                    &mut store,
+                    ids,
+                    &json!({"ok": !is_error, "code": if is_error { "envelope_error" } else { "ok" }}),
+                    read_only,
+                    mutation_lease_now_ms(),
+                );
+            }
+            return Ok(response);
+        }
+        // The tool call itself failed before producing a result: the
+        // mutation may or may not have run, so the record settles as
+        // `unknown` — never left pending to pin the key.
+        Err(error) => {
+            if let Ok(mut store) = context.state_store.lock() {
+                crate::durable_request_ledger::durable_settle_result(
+                    &mut store,
+                    ids,
+                    &json!({"ok": false, "code": "internal_error", "delivery_state": "delivery_unknown", "message": error}),
+                    read_only,
+                    mutation_lease_now_ms(),
+                );
+            }
+            return Err(error);
+        }
+    };
+    if let Some(object) = output.as_object_mut() {
+        object.insert("request_id".to_owned(), json!(request_id));
+    }
+    if let Ok(mut store) = context.state_store.lock() {
+        let settled = crate::durable_request_ledger::durable_settle_result(
+            &mut store,
+            ids,
+            &output,
+            read_only,
+            mutation_lease_now_ms(),
+        );
+        // safe_retry_mode is a fact of the first settlement, recorded
+        // in the ledger; the live response carries the same value so
+        // callers see one authoritative retry vocabulary.
+        if let Some(object) = output.as_object_mut() {
+            let mode = match settled {
+                crate::durable_request_ledger::DurableSettle::Completed => "none",
+                crate::durable_request_ledger::DurableSettle::RecordedUnknown => {
+                    "inspect_before_retry"
+                }
+                // The execution result is returned verbatim either way, but
+                // when its terminal record cannot be proven durable the
+                // caller must inspect instead of trusting a retry verdict.
+                crate::durable_request_ledger::DurableSettle::PersistFailed => {
+                    object.insert("idempotency_persisted".to_owned(), json!(false));
+                    object.insert(
+                        "idempotency_hint".to_owned(),
+                        json!("the call's outcome may be committed while its durable dedupe record is not; query request.status and inspect live state before retrying"),
+                    );
+                    "inspect_before_retry"
+                }
+                crate::durable_request_ledger::DurableSettle::Released => {
+                    if object
+                        .get("retryable")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        "retry_after_resource_release"
+                    } else {
+                        "none"
+                    }
+                }
+            };
+            object.insert("safe_retry_mode".to_owned(), json!(mode));
+        }
+    }
+    Ok(tool_result(
+        model_visible_tool_output(name, &arguments, output),
+        is_error,
+    ))
+}
+
+/// Fail-closed read-only classification for `herdr_call` methods. Only
+/// methods that are replay-safe *and* provably side-effect free belong here;
+/// everything else — including unknown methods — is a write. The
+/// classification decides what happens when no durable caller scope is
+/// available: writes are refused (`durable_caller_scope_unavailable`), reads
+/// may fall back to the existing in-memory ledger.
+pub(crate) fn is_read_only_client_request_method(method: &str) -> bool {
+    use crate::progressive_skills as skills;
+    if method.trim().eq_ignore_ascii_case("server.status") {
+        return true;
+    }
+    matches!(
+        method,
+        skills::REQUEST_STATUS_METHOD
+            | skills::LOCAL_LIST_METHOD
+            | skills::LOCAL_DESCRIBE_METHOD
+            | skills::LOCAL_LOAD_METHOD
+            | skills::GITHUB_STATUS_METHOD
+            | skills::CLEANUP_PREVIEW_METHOD
+            | skills::BROWSER_ENDPOINT_LIST_METHOD
+            | skills::BROWSER_ENDPOINT_INSPECT_METHOD
+            | skills::BROWSER_RESOURCE_LIST_METHOD
+            | skills::BROWSER_RESOURCE_INSPECT_METHOD
+            | skills::WORK_MEMORY_SEARCH_METHOD
+            | skills::WORK_MEMORY_RESUME_METHOD
+            | skills::BILIBILI_VIDEO_TRANSCRIPT_METHOD
+            | skills::DOUBAO_IMAGE_STATUS_METHOD
+            | skills::X_SEARCH_POSTS_METHOD
+            | skills::X_THREAD_READ_METHOD
+            | crate::codex_history::LIST_METHOD
+            | crate::codex_history::READ_METHOD
+            | crate::prompt::AGENT_TASK_STATUS_METHOD
+            | crate::prompt::AGENT_TASK_INBOX_METHOD
+            | crate::prompt::decision_gates::STATUS
+            | skills::TEXT_READ_METHOD
+            | skills::CORE_STATUS_METHOD
+            | skills::CORE_TERMINALS_LIST_METHOD
+            | skills::CORE_TERMINALS_GET_METHOD
+            | skills::CORE_TERMINALS_READ_METHOD
+            | skills::TERMINAL_LIST_METHOD
+            | skills::TERMINAL_READ_METHOD
+            | skills::TERMINAL_SEARCH_METHOD
+    )
 }
 
 /// 1.2/S2: `herdr_call` carrying `client_request_id` goes through the bounded
@@ -1434,12 +1936,12 @@ fn herdr_call_with_request_ledger(
     // #332 D-2: with a resolvable persistent caller identity the key lives in
     // the durable `operations` ledger; without one, read-intent methods keep
     // the process-local fallback while writes are refused before executing.
-    let read_only = crate::durable_request_ledger::is_read_only_client_request_method(&method);
+    let read_only = is_read_only_client_request_method(&method);
     let mut store = context
         .state_store
         .lock()
         .map_err(|_| "state store lock is poisoned".to_owned())?;
-    let Some(scope) = crate::durable_request_ledger::durable_caller_scope(context, &store) else {
+    let Some(scope) = durable_caller_scope(context, &store) else {
         if read_only {
             return herdr_call_memory_request_ledger(
                 store,
@@ -1492,88 +1994,16 @@ fn herdr_call_with_request_ledger(
         }
         crate::durable_request_ledger::ClientRequestOutcome::Execute { request_id } => {
             drop(store);
-            let (mut output, is_error) = match admitted_tool_output(
+            execute_durable_ledgered_call(
+                &ids,
+                read_only,
                 name,
-                arguments.clone(),
+                arguments,
                 herdr_call_params,
                 context,
                 route,
-            ) {
-                Ok(AdmittedToolResult::Raw { output, is_error }) => (output, is_error),
-                // Envelope results bypass the raw projection, so the ledger
-                // records only that the call ran and whether it was an error —
-                // honest classification, never a fabricated request_timeout.
-                Ok(AdmittedToolResult::Envelope(response)) => {
-                    let is_error = response
-                        .get("isError")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if let Ok(mut store) = context.state_store.lock() {
-                        crate::durable_request_ledger::durable_settle_result(
-                            &mut store,
-                            &ids,
-                            &json!({"ok": !is_error, "code": if is_error { "envelope_error" } else { "ok" }}),
-                            read_only,
-                            mutation_lease_now_ms(),
-                        );
-                    }
-                    return Ok(response);
-                }
-                // The tool call itself failed before producing a result: the
-                // mutation may or may not have run, so the record settles as
-                // `unknown` — never left pending to pin the key.
-                Err(error) => {
-                    if let Ok(mut store) = context.state_store.lock() {
-                        crate::durable_request_ledger::durable_settle_result(
-                            &mut store,
-                            &ids,
-                            &json!({"ok": false, "code": "internal_error", "delivery_state": "delivery_unknown", "message": error}),
-                            read_only,
-                            mutation_lease_now_ms(),
-                        );
-                    }
-                    return Err(error);
-                }
-            };
-            if let Some(object) = output.as_object_mut() {
-                object.insert("request_id".to_owned(), json!(request_id));
-            }
-            if let Ok(mut store) = context.state_store.lock() {
-                let settled = crate::durable_request_ledger::durable_settle_result(
-                    &mut store,
-                    &ids,
-                    &output,
-                    read_only,
-                    mutation_lease_now_ms(),
-                );
-                // safe_retry_mode is a fact of the first settlement, recorded
-                // in the ledger; the live response carries the same value so
-                // callers see one authoritative retry vocabulary.
-                if let Some(object) = output.as_object_mut() {
-                    let mode = match settled {
-                        crate::durable_request_ledger::DurableSettle::Completed => "none",
-                        crate::durable_request_ledger::DurableSettle::RecordedUnknown => {
-                            "inspect_before_retry"
-                        }
-                        crate::durable_request_ledger::DurableSettle::Released => {
-                            if object
-                                .get("retryable")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false)
-                            {
-                                "retry_after_resource_release"
-                            } else {
-                                "none"
-                            }
-                        }
-                    };
-                    object.insert("safe_retry_mode".to_owned(), json!(mode));
-                }
-            }
-            Ok(tool_result(
-                model_visible_tool_output(name, &arguments, output),
-                is_error,
-            ))
+                request_id,
+            )
         }
     }
 }
@@ -1728,10 +2158,12 @@ fn request_status_call(context: &RuntimeContext<'_>, params: &Value) -> Value {
             // Durable ledger first: a record only answers for the caller
             // scope embedded in its request_hash; foreign scopes get the same
             // miss as an unknown key, then fall through to the memory ledger.
-            if let Some(scope) =
-                crate::durable_request_ledger::durable_caller_scope(context, &store)
+            if let Some(scope) = durable_caller_scope(context, &store)
                 && let Some(status) = crate::durable_request_ledger::durable_client_request_status(
-                    &store, key, &scope,
+                    &store,
+                    key,
+                    &scope,
+                    params.get("tool").and_then(Value::as_str),
                 )
             {
                 return status;
@@ -1820,15 +2252,20 @@ fn admitted_tool_output(
             });
         }
     }
-    let _work_capture = if herdr_core.is_none() {
-        Some(ToolCallCapture {
-            name,
-            arguments: &arguments,
-            context,
-        })
-    } else {
-        None
-    };
+    // One snapshot per dispatch: the capture and every topology-reading route
+    // below share this `Arc` instead of deep-copying the tree again.
+    let snapshot = context.cache.snapshot_arc();
+    let _work_capture =
+        if herdr_core.is_none() && crate::work_capture::may_record_tool_call(name, &arguments) {
+            Some(ToolCallCapture {
+                name,
+                arguments: &arguments,
+                snapshot: std::sync::Arc::clone(&snapshot),
+                context,
+            })
+        } else {
+            None
+        };
 
     let output = match name {
         "herdr_methods" => {
@@ -1918,13 +2355,32 @@ fn admitted_tool_output(
             } else if method.starts_with("work_memory.") {
                 work_memory_call(context.state_store, method, &params)
             } else if method == WORK_PICKUP_METHOD {
-                work_pickup_call(
-                    context.state_store,
-                    &params,
-                    Some(&context.cache.snapshot()),
-                )
+                work_pickup_call(context.state_store, &params, Some(snapshot.as_ref()))
             } else if method == WORKSTATION_PREFLIGHT_METHOD {
                 workstation_preflight_call(context, &params, route.selection(), herdr_core)
+            } else if matches!(
+                method,
+                crate::progressive_skills::CORE_STATUS_METHOD
+                    | crate::progressive_skills::CORE_TERMINALS_LIST_METHOD
+                    | crate::progressive_skills::CORE_TERMINALS_GET_METHOD
+                    | crate::progressive_skills::CORE_TERMINALS_READ_METHOD
+                    | crate::progressive_skills::CORE_TERMINALS_SEND_METHOD
+            ) {
+                crate::runtime_adapter::herdr_core_explicit_readonly_call(
+                    route.selection(),
+                    herdr_core,
+                    method,
+                    &params,
+                )
+            } else if crate::progressive_skills::is_terminal_namespace_method(method) {
+                match terminal_local_loopback_refusal(method, context) {
+                    Some(refusal) => refusal,
+                    None => crate::terminal_router::terminal_namespace_call(
+                        context.admitted_config,
+                        method,
+                        &params,
+                    ),
+                }
             } else if method == crate::progressive_skills::REQUEST_STATUS_METHOD {
                 request_status_call(context, &params)
             } else if matches!(
@@ -2036,7 +2492,7 @@ fn admitted_tool_output(
                     context.client,
                     method,
                     &params,
-                    &context.cache.snapshot(),
+                    snapshot.as_ref(),
                 )
                 .unwrap_or_else(|| {
                     json!({
@@ -2078,10 +2534,15 @@ fn admitted_tool_output(
                 };
                 // The turn text is binding evidence only; it must never travel
                 // into the prompt path that retains or traces the arguments.
+                // The bridged-ledger marker is likewise caller-forgeable here
+                // (params pass through verbatim), so it is stripped: only the
+                // durable-ledger injection in write_tool_with_request_ledger
+                // may carry it into the prompt parser.
                 let mut prompt_params = params.clone();
                 if let Some(object) = prompt_params.as_object_mut() {
                     object.remove("current_user_message");
                     object.remove("parent_session_ref");
+                    object.remove(BRIDGED_CLIENT_REQUEST_FLAG);
                 }
                 let mut result = prompt::run_with_parent_session(
                     context.client,
@@ -2161,6 +2622,58 @@ fn admitted_tool_output(
                     enrich_agent_task_parent_session_device_id(context, &mut result);
                     result
                 }
+            } else if matches!(method, "agent.list" | "agent.get" | "pane.read")
+                && params.get("machine").is_some_and(|v| !v.is_null())
+            {
+                // #1113 F2: remote TUI read/list via `herdr --machine <m> <cmd>`.
+                // Strictly isolated from local EventCache and local HerdrClient;
+                // never falls back to local TUI or herdr-core.
+                match params.get("machine").and_then(Value::as_str) {
+                    Some(machine) => match method {
+                        "agent.list" => crate::herdr_native::remote_agent_list(machine),
+                        "agent.get" => match params.get("target").and_then(Value::as_str) {
+                            Some(target) => {
+                                crate::herdr_native::remote_agent_get_json(machine, target)
+                            }
+                            None => json!({
+                                "ok": false,
+                                "code": "invalid_params",
+                                "message": "remote agent.get requires a string 'target' (e.g. tui:w1:p1)",
+                                "delivery_state": "not_delivered",
+                                "fallback_allowed": false,
+                            }),
+                        },
+                        "pane.read" => {
+                            let pane = params
+                                .get("pane_id")
+                                .or_else(|| params.get("target"))
+                                .and_then(Value::as_str);
+                            match pane {
+                                Some(pane_id) => crate::herdr_native::remote_pane_read(
+                                    machine,
+                                    pane_id,
+                                    params.get("lines").and_then(Value::as_u64),
+                                    params.get("source").and_then(Value::as_str),
+                                ),
+                                None => json!({
+                                    "ok": false,
+                                    "code": "invalid_params",
+                                    "message": "remote pane.read requires a string 'pane_id' (e.g. tui:w1:p1)",
+                                    "delivery_state": "not_delivered",
+                                    "fallback_allowed": false,
+                                }),
+                            }
+                        }
+                        _ => unreachable!(),
+                    },
+                    None => json!({
+                        "ok": false,
+                        "code": "invalid_params",
+                        "message": "machine must be a non-empty string saved machine label or id",
+                        "delivery_state": "not_delivered",
+                        "fallback_allowed": false,
+                    }),
+                }
             } else if method == pane_width::SPLIT_METHOD {
                 if let Some(client) = herdr_core {
                     // `pane.split` is a TUI graph mutation and is refused by the
@@ -2169,11 +2682,11 @@ fn admitted_tool_output(
                 } else {
                     // A horizontal split must not create a pane whose agent output
                     // can only be captured as wrapping noise (#684).
-                    match pane_width::guard_split(&context.cache.snapshot(), &params) {
+                    match pane_width::guard_split(snapshot.as_ref(), &params) {
                         pane_width::SplitPlan::Forward(params) => native_tools::call_with_local(
                             context.client,
                             context.skill,
-                            &context.cache.snapshot(),
+                            snapshot.as_ref(),
                             method,
                             params,
                         ),
@@ -2182,12 +2695,14 @@ fn admitted_tool_output(
                 }
             } else if method.starts_with("artifact.") {
                 // Listing and inspecting cached artifacts do not require TUI topology.
-                let snapshot = if herdr_core.is_some() {
+                let local_snapshot = if herdr_core.is_some() {
                     json!({})
                 } else {
-                    context.cache.snapshot()
+                    // These two local-dispatch helpers take an owned snapshot;
+                    // the clone stays scoped to herdr_call local methods.
+                    snapshot.as_ref().clone()
                 };
-                artifact_call(&config_dir(), &snapshot, method, &params)
+                artifact_call(&config_dir(), &local_snapshot, method, &params)
             } else if method == TEXT_WRITE_METHOD {
                 if herdr_core.is_some() {
                     crate::runtime_adapter::herdr_core_unsupported(
@@ -2236,15 +2751,17 @@ fn admitted_tool_output(
             } else if method.starts_with("herdr_mcp.") {
                 // Snapshot-dependent local methods are refused above. Pure local
                 // methods receive no TUI snapshot on herdr-core.
-                let snapshot = if herdr_core.is_some() {
+                let local_snapshot = if herdr_core.is_some() {
                     json!({})
                 } else {
-                    context.cache.snapshot()
+                    // These two local-dispatch helpers take an owned snapshot;
+                    // the clone stays scoped to herdr_call local methods.
+                    snapshot.as_ref().clone()
                 };
                 native_tools::call_with_local(
                     context.client,
                     context.skill,
-                    &snapshot,
+                    &local_snapshot,
                     method,
                     params,
                 )
@@ -2256,7 +2773,7 @@ fn admitted_tool_output(
                 native_tools::call_with_local(
                     context.client,
                     context.skill,
-                    &context.cache.snapshot(),
+                    snapshot.as_ref(),
                     method,
                     params,
                 )
@@ -2270,14 +2787,14 @@ fn admitted_tool_output(
                     "the selected herdr-core backend cannot enforce the public tool's access and safety policies and result contract",
                 )
             } else {
-                route_fs_git("fs_read", &context.cache.snapshot(), &arguments)
+                route_fs_git("fs_read", snapshot.as_ref(), &arguments)
             }
         }
-        "herdr_fs_list" => route_fs_git("fs_list", &context.cache.snapshot(), &arguments),
-        "herdr_fs_grep" => route_fs_git("fs_grep", &context.cache.snapshot(), &arguments),
+        "herdr_fs_list" => route_fs_git("fs_list", snapshot.as_ref(), &arguments),
+        "herdr_fs_grep" => route_fs_git("fs_grep", snapshot.as_ref(), &arguments),
         "herdr_fs_image" => {
             return Ok(AdmittedToolResult::Envelope(
-                match tcc_broker::route_fs_git("fs_image", &context.cache.snapshot(), &arguments) {
+                match tcc_broker::route_fs_git("fs_image", snapshot.as_ref(), &arguments) {
                     Some(Ok(value)) => {
                         let value = crate::macos_permissions::map_fs_git_result(value);
                         match tcc_broker::image_tool_result_from_broker(&value) {
@@ -2302,7 +2819,7 @@ fn admitted_tool_output(
                         })),
                         true,
                     ),
-                    None => match fs_tools::image(&context.cache.snapshot(), &arguments) {
+                    None => match fs_tools::image(snapshot.as_ref(), &arguments) {
                         Ok(image) => image_tool_result(image),
                         Err(error) => {
                             tool_result(crate::macos_permissions::map_fs_git_result(error), false)
@@ -2324,7 +2841,7 @@ fn admitted_tool_output(
                 conflict
             } else {
                 let clean = strip_lease_credential_fields(&arguments);
-                route_fs_git("fs_edit", &context.cache.snapshot(), &clean)
+                route_fs_git("fs_edit", snapshot.as_ref(), &clean)
             }
         }
         "herdr_fs_write" => {
@@ -2340,7 +2857,7 @@ fn admitted_tool_output(
                 conflict
             } else {
                 let clean = strip_lease_credential_fields(&arguments);
-                route_fs_git("fs_write", &context.cache.snapshot(), &clean)
+                route_fs_git("fs_write", snapshot.as_ref(), &clean)
             }
         }
         "herdr_fs_patch" => {
@@ -2350,7 +2867,7 @@ fn admitted_tool_output(
                 conflict
             } else {
                 let clean = strip_lease_credential_fields(&arguments);
-                route_fs_git("fs_patch", &context.cache.snapshot(), &clean)
+                route_fs_git("fs_patch", snapshot.as_ref(), &clean)
             }
         }
         "herdr_git" => {
@@ -2360,7 +2877,7 @@ fn admitted_tool_output(
                 conflict
             } else {
                 let clean = strip_lease_credential_fields(&arguments);
-                route_fs_git("git", &context.cache.snapshot(), &clean)
+                route_fs_git("git", snapshot.as_ref(), &clean)
             }
         }
         "herdr_exec_start" => {
@@ -2372,12 +2889,9 @@ fn admitted_tool_output(
                 let clean = strip_lease_credential_fields(&arguments);
                 match herdr_core {
                     Some(client) => crate::runtime_adapter::herdr_core_exec_start(client, &clean),
-                    None => exec_tools::start(
-                        context.client,
-                        &context.cache.snapshot(),
-                        context.exec,
-                        &clean,
-                    ),
+                    None => {
+                        exec_tools::start(context.client, snapshot.as_ref(), context.exec, &clean)
+                    }
                 }
             }
         }
@@ -2404,7 +2918,7 @@ fn admitted_tool_output(
                 let clean = strip_lease_credential_fields(&arguments);
                 utility_exec::run_durable(
                     context.client,
-                    &context.cache.snapshot(),
+                    snapshot.as_ref(),
                     context.exec,
                     context.state_store,
                     &clean,
@@ -2464,7 +2978,7 @@ fn admitted_tool_output(
         }
         "herdr_skill" => context
             .skill
-            .fetch_for_runtime(&arguments, &context.cache.snapshot()),
+            .fetch_for_runtime(&arguments, snapshot.as_ref()),
         pending if contract::tool_names().contains(&pending) => {
             return Ok(AdmittedToolResult::Raw {
                 output: json!({
@@ -2493,6 +3007,9 @@ fn admitted_tool_output(
 struct ToolCallCapture<'a, 'context> {
     name: &'a str,
     arguments: &'a Value,
+    /// Snapshot already taken by the dispatch for this call, so capture never
+    /// pays a second topology clone.
+    snapshot: std::sync::Arc<Value>,
     context: &'a RuntimeContext<'context>,
 }
 
@@ -2501,10 +3018,11 @@ impl Drop for ToolCallCapture<'_, '_> {
         // Capture is best-effort and must never panic out of Drop (a panic
         // during unwind would abort the process).
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let snapshot = self.context.cache.snapshot();
-            let Some(event) =
-                crate::work_capture::event_for_tool_call(self.name, self.arguments, &snapshot)
-            else {
+            let Some(event) = crate::work_capture::event_for_tool_call(
+                self.name,
+                self.arguments,
+                self.snapshot.as_ref(),
+            ) else {
                 return;
             };
             // This drop runs after the tool output is computed, so this
@@ -16225,14 +16743,72 @@ fn route_fs_git(op: &str, snapshot: &Value, arguments: &Value) -> Value {
             "git" => git_tools::run(snapshot, arguments),
             _ => json!({"ok": false, "code": "unknown_operation", "op": op}),
         },
-        Some(Ok(value)) => value,
-        Some(Err(message)) => json!({
-            "ok": false,
-            "code": "broker_failed",
-            "message": message,
-        }),
+
+        Some(Ok(value)) => {
+            invalidate_git_status_after_broker_write(op, &value);
+            // `repo_identity` is an internal cache-invalidation hint the
+            // broker supplies for the parent — it is not part of the public
+            // tool response and must not leak to callers (pi 7035463441).
+            let mut value = value;
+            if let Some(object) = value.as_object_mut() {
+                object.remove("repo_identity");
+            }
+            value
+        }
+
+        Some(Err(message)) => {
+            // A transport-level broker failure (spawn, timeout, EOF, parse)
+            // on a mutating op cannot prove the child did not already write,
+            // so the durable client-request ledger must treat delivery as
+            // unknown and keep the key tombstoned instead of releasing it
+            // for a blind re-execution.
+            let mut value = json!({
+                "ok": false,
+                "code": "broker_failed",
+                "message": message,
+            });
+            if matches!(op, "fs_write" | "fs_edit" | "fs_patch") {
+                value["delivery_state"] = json!("delivery_unknown");
+            }
+            value
+        }
     };
     crate::macos_permissions::map_fs_git_result(value)
+}
+
+/// A mutating op that ran inside the broker child invalidates that child's
+/// git-status cache only — the parent's `projects` cache still holds the
+/// pre-write status (#1023 comment 6976715344 item 2). Drop the parent entry
+/// for the touched root after a broker success so the next inspect re-probes.
+/// `git` is excluded: `git_tools::run` only serves read-only actions, so a
+/// successful herdr_git must keep the cache. `fs_patch` `dry_run: true`
+/// returns ok with `root` but writes nothing, so it keeps the cache too.
+/// Read ops and broker failures leave the cache untouched. The result's
+/// `root` is the caller-facing alias; `repo_identity`, when the broker
+/// validated one, lets alias keys that share a canonical repository drop
+/// together without the parent resolving a protected path itself.
+fn invalidate_git_status_after_broker_write(op: &str, value: &Value) {
+    const MUTATING_OPS: [&str; 3] = ["fs_edit", "fs_write", "fs_patch"];
+    if !MUTATING_OPS.contains(&op) {
+        return;
+    }
+    if value.get("ok").and_then(Value::as_bool) != Some(true)
+        || value.get("dry_run").and_then(Value::as_bool) == Some(true)
+    {
+        return;
+    }
+    // A rev-5 broker reports no `repo_identity`, and its `root` is one
+    // arbitrary alias of the touched repo (Codex 7030506844 P1). An empty,
+    // relative or missing identity or root proves no more than that, so any
+    // of those clears every entry instead of matching on a guess.
+    let root = crate::projects::absolute_path_field(value, "root");
+    let identity = crate::projects::absolute_path_field(value, "repo_identity");
+    match (root, identity) {
+        (Some(root), Some(identity)) => {
+            crate::projects::invalidate_git_status_cache_matching(root, Some(identity), true)
+        }
+        _ => crate::projects::invalidate_git_status_cache_all(),
+    }
 }
 
 fn id(request: &Value) -> Value {
@@ -17820,6 +18396,650 @@ mod tests {
 
     fn route_fs_git_map_for_test(value: Value) -> Value {
         crate::macos_permissions::map_fs_git_result(value)
+    }
+
+    /// user operator | Given a cached clean status in the parent process |
+    /// When a broker-routed fs_write succeeds in the child | Then the next
+    /// derive re-probes instead of serving the stale clean entry.
+    #[test]
+    fn user_next_inspect_after_a_broker_write_reprobes_git_status() {
+        use std::process::Command;
+
+        // The canned no-identity result below now routes to the clear-all
+        // fallback (Codex 7030506844 P1), which poisons every in-flight
+        // probe — serialize against the other shared-cache tests.
+        let _env_guard = crate::test_env::lock();
+
+        let root = std::env::temp_dir().join(format!(
+            "herdr-mcp-broker-cache-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let snapshot = json!({
+            "workspaces": [{
+                "workspace_id": "w1",
+                "worktree": {"checkout_path": root.to_string_lossy()},
+            }],
+            "panes": [{
+                "pane_id": "w1:p1",
+                "workspace_id": "w1",
+                "cwd": root.to_string_lossy(),
+            }],
+        });
+
+        crate::projects::invalidate_git_status_cache_for_path(&root);
+        crate::projects::reset_git_status_probe_count(&root);
+        let clean = crate::projects::derive(&snapshot);
+        assert!(!clean.projects[&root].dirty);
+        assert_eq!(crate::projects::git_status_probe_count(&root), 1);
+
+        // Simulate the child having written outside the parent's process and
+        // returned success. The parent must drop its stale entry itself; the
+        // child's invalidation cannot reach this cache.
+        std::fs::write(root.join("written-by-broker.txt"), "dirty\n").unwrap();
+        invalidate_git_status_after_broker_write(
+            "fs_write",
+            &json!({"ok": true, "root": root.to_string_lossy()}),
+        );
+        let refreshed = crate::projects::derive(&snapshot);
+        let project = &refreshed.projects[&root];
+        assert!(project.dirty, "{project:?}");
+        assert_eq!(crate::projects::git_status_probe_count(&root), 2);
+
+        // Read ops and failed broker results must not churn the cache: the
+        // dirty entry survives, so the next derive is a cache hit with no
+        // new probe and no dropped evidence.
+        invalidate_git_status_after_broker_write("fs_read", &json!({"ok": true}));
+        invalidate_git_status_after_broker_write(
+            "fs_write",
+            &json!({"ok": false, "root": root.to_string_lossy()}),
+        );
+        let cached = crate::projects::derive(&snapshot);
+        assert!(cached.projects[&root].dirty);
+        assert_eq!(crate::projects::git_status_probe_count(&root), 2);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// user operator | Given status entries under two unrelated roots | When
+    /// a broker write succeeds but reports no `repo_identity` (a rev-5
+    /// broker response, Codex 7030506844 P1) | Then every retained entry is
+    /// dropped — prefix matching alone cannot reach aliases of the touched
+    /// repo, so nothing is trusted.
+    #[test]
+    fn user_broker_write_with_empty_identity_or_bad_root_clears_every_cached_status() {
+        // Same serialization as the rev-5 test: a clear-all poisons every
+        // in-flight probe, including other broker-cache tests'.
+        let _env_guard = crate::test_env::lock();
+        let fixture = std::env::temp_dir().join(format!(
+            "herdr-mcp-broker-bad-identity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let touched = fixture.join("touched");
+        let other = fixture.join("other");
+        for root in [&touched, &other] {
+            std::fs::create_dir_all(root).unwrap();
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "-q"])
+                    .current_dir(root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let snapshot = json!({
+            "panes": [
+                {"pane_id": "w1:p1", "workspace_id": "w1", "cwd": touched.to_string_lossy()},
+                {"pane_id": "w1:p2", "workspace_id": "w1", "cwd": other.to_string_lossy()}
+            ],
+            "agents": []
+        });
+        let canonical = std::fs::canonicalize(&touched).unwrap();
+        // Each result claims success but cannot prove which repository it
+        // wrote: an empty or relative identity, or a null or relative root.
+        let unproven = [
+            json!({"ok": true, "root": touched.to_string_lossy(), "repo_identity": ""}),
+            json!({"ok": true, "root": touched.to_string_lossy(), "repo_identity": "repo"}),
+            json!({"ok": true, "root": null, "repo_identity": canonical.to_string_lossy()}),
+            json!({"ok": true, "root": "touched", "repo_identity": canonical.to_string_lossy()}),
+        ];
+        for result in unproven {
+            crate::projects::invalidate_git_status_cache_all();
+            crate::projects::derive(&snapshot);
+            assert!(
+                crate::projects::git_status_cache_entry_count_for(&other) >= 1,
+                "fixture must seed the unrelated entry"
+            );
+            invalidate_git_status_after_broker_write("fs_write", &result);
+            assert_eq!(
+                crate::projects::git_status_cache_entry_count_for(&other),
+                0,
+                "an unproven location must clear every entry, not match a guess: {result}"
+            );
+        }
+        std::fs::remove_dir_all(&fixture).unwrap_or_default();
+    }
+
+    #[test]
+    fn user_rev5_broker_write_result_clears_every_cached_status() {
+        // Serializes against the other broker-cache tests: the clear-all this
+        // test verifies would poison THEIR in-flight probes too.
+        let _env_guard = crate::test_env::lock();
+        let fixture = std::env::temp_dir().join(format!(
+            "herdr-mcp-broker-rev5-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root_a = fixture.join("a");
+        let root_b = fixture.join("b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        for root in [&root_a, &root_b] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "-q"])
+                    .current_dir(root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let snapshot = json!({
+            "panes": [
+                {"pane_id": "w1:p1", "workspace_id": "w1", "cwd": root_a.to_string_lossy()},
+                {"pane_id": "w1:p2", "workspace_id": "w1", "cwd": root_b.to_string_lossy()}
+            ],
+            "agents": []
+        });
+        crate::projects::invalidate_git_status_cache_all();
+        crate::projects::derive(&snapshot);
+        assert!(
+            crate::projects::git_status_cache_entry_count_for(&root_a) >= 1
+                && crate::projects::git_status_cache_entry_count_for(&root_b) >= 1,
+            "fixture must seed both entries"
+        );
+
+        // The canned rev-5 shape: only `root`, no `repo_identity`.
+        invalidate_git_status_after_broker_write(
+            "fs_write",
+            &json!({"ok": true, "root": root_a.to_string_lossy()}),
+        );
+
+        assert_eq!(
+            crate::projects::git_status_cache_entry_count_for(&root_a),
+            0,
+            "the touched root's entry must drop"
+        );
+        assert_eq!(
+            crate::projects::git_status_cache_entry_count_for(&root_b),
+            0,
+            "entries under other roots must drop too: without a repo identity \
+             they may alias the write's repository"
+        );
+        std::fs::remove_dir_all(root_a.parent().unwrap()).unwrap_or_default();
+    }
+
+    /// Build a fake broker installation under a temp config dir: a `#!/bin/sh`
+    /// script that echoes a canned result line. `route_fs_git` only requires
+    /// the broker path to be a regular non-symlink file, so a script exercises
+    /// the real spawn + response parse path without a compiled broker.
+    #[cfg(unix)]
+    fn fake_broker_config(fixture: &std::path::Path, result_line: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let broker_dir = fixture.join("tcc-broker");
+        std::fs::create_dir_all(&broker_dir).unwrap();
+        let broker = broker_dir.join("herdr-mcp-broker");
+        std::fs::write(
+            &broker,
+            format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{result_line}'\n"),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&broker).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&broker, permissions).unwrap();
+        fixture.to_path_buf()
+    }
+
+    /// user operator | Given herdr_fs_write routes through the broker | When
+    /// the child reports success | Then the parent's cached git status drops
+    /// and the next inspect re-probes — proven through route_fs_git itself.
+    #[cfg(unix)]
+    #[test]
+    fn user_broker_routed_fs_write_drops_parent_cache_via_route_fs_git() {
+        use std::process::Command;
+
+        let _env_guard = crate::test_env::lock();
+        let previous_broker = std::env::var_os("HERDR_MCP_TCC_BROKER");
+        let previous_config = std::env::var_os("HERDR_MCP_CONFIG_DIR");
+        let fixture = std::env::temp_dir().join(format!(
+            "herdr-mcp-broker-e2e-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = fixture.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let snapshot = json!({
+            "workspaces": [{
+                "workspace_id": "w1",
+                "worktree": {"checkout_path": root.to_string_lossy()},
+            }],
+            "panes": [{
+                "pane_id": "w1:p1",
+                "workspace_id": "w1",
+                "cwd": root.to_string_lossy(),
+            }],
+        });
+        crate::projects::invalidate_git_status_cache_for_path(&root);
+        crate::projects::reset_git_status_probe_count(&root);
+        let clean = crate::projects::derive(&snapshot);
+        assert!(!clean.projects[&root].dirty);
+        let entries_before = crate::projects::git_status_cache_entry_count_for(&fixture);
+        assert!(entries_before >= 1, "{entries_before}");
+
+        // The child "wrote" the file in its own process; the canned reply
+        // mirrors a successful fs_write result including the canonical
+        // repo_identity the broker now supplies.
+        std::fs::write(root.join("written-by-broker.txt"), "dirty\n").unwrap();
+        let identity = std::fs::canonicalize(&root).unwrap();
+        let result_line = json!({
+            "ok": true,
+            "path": root.join("written-by-broker.txt").to_string_lossy(),
+            "root": root.to_string_lossy(),
+            "repo_identity": identity.to_string_lossy(),
+        })
+        .to_string();
+        let config_dir = fake_broker_config(&fixture, &result_line);
+        unsafe {
+            std::env::set_var("HERDR_MCP_TCC_BROKER", "1");
+            std::env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
+        }
+        let outcome = route_fs_git("fs_write", &snapshot, &json!({}));
+        unsafe {
+            match previous_broker {
+                Some(value) => std::env::set_var("HERDR_MCP_TCC_BROKER", value),
+                None => std::env::remove_var("HERDR_MCP_TCC_BROKER"),
+            }
+            match previous_config {
+                Some(value) => std::env::set_var("HERDR_MCP_CONFIG_DIR", value),
+                None => std::env::remove_var("HERDR_MCP_CONFIG_DIR"),
+            }
+        }
+        drop(_env_guard);
+        assert_eq!(outcome["ok"], true, "{outcome}");
+        assert_eq!(
+            crate::projects::git_status_cache_entry_count_for(&fixture),
+            0,
+            "a broker-routed fs_write must drop the parent's cache entries"
+        );
+        let refreshed = crate::projects::derive(&snapshot);
+        let project = &refreshed.projects[&root];
+        assert!(project.dirty, "{project:?}");
+        assert_eq!(crate::projects::git_status_probe_count(&root), 2);
+
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    /// user operator | Given a cached dirty status in the parent | When
+    /// broker-routed git status or a dry-run fs_patch succeeds | Then the
+    /// cache entry survives — read outcomes never churn probes.
+    #[cfg(unix)]
+    #[test]
+    fn user_read_only_broker_results_keep_the_parent_cache() {
+        use std::process::Command;
+
+        let _env_guard = crate::test_env::lock();
+        let previous_broker = std::env::var_os("HERDR_MCP_TCC_BROKER");
+        let previous_config = std::env::var_os("HERDR_MCP_CONFIG_DIR");
+        let fixture = std::env::temp_dir().join(format!(
+            "herdr-mcp-broker-ro-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = fixture.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(root.join("tracked.txt"), "dirty\n").unwrap();
+        let snapshot = json!({
+            "workspaces": [{
+                "workspace_id": "w1",
+                "worktree": {"checkout_path": root.to_string_lossy()},
+            }],
+            "panes": [{
+                "pane_id": "w1:p1",
+                "workspace_id": "w1",
+                "cwd": root.to_string_lossy(),
+            }],
+        });
+        crate::projects::invalidate_git_status_cache_for_path(&root);
+        crate::projects::reset_git_status_probe_count(&root);
+        let dirty = crate::projects::derive(&snapshot);
+        assert!(dirty.projects[&root].dirty);
+        let entries_before = crate::projects::git_status_cache_entry_count_for(&fixture);
+        assert!(entries_before >= 1, "{entries_before}");
+
+        let identity = std::fs::canonicalize(&root).unwrap();
+        // One fake broker script serves a successful read-only git status,
+        // then a successful fs_patch dry_run; neither may drop the entry.
+        let config_dir = fake_broker_config(
+            &fixture,
+            &json!({
+                "ok": true,
+                "root": root.to_string_lossy(),
+                "repo_identity": identity.to_string_lossy(),
+                "action": "status",
+                "exit_code": 0,
+                "truncated": false
+            })
+            .to_string(),
+        );
+        unsafe {
+            std::env::set_var("HERDR_MCP_TCC_BROKER", "1");
+            std::env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
+        }
+        let git_result = route_fs_git("git", &snapshot, &json!({"root": root.to_string_lossy()}));
+        assert_eq!(git_result["ok"], true, "{git_result}");
+        // A read-only broker result never drops parent evidence — count live
+        // entries, not probes, so a route call outlasting the TTL can't flake.
+        assert_eq!(
+            crate::projects::git_status_cache_entry_count_for(&fixture),
+            entries_before,
+            "a broker git read must keep the parent's cache entry"
+        );
+        let config_dir = fake_broker_config(
+            &fixture,
+            &json!({
+                "ok": true,
+                "dry_run": true,
+                "root": root.to_string_lossy(),
+                "repo_identity": identity.to_string_lossy(),
+            })
+            .to_string(),
+        );
+        unsafe {
+            std::env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
+        }
+        let patch_result = route_fs_git(
+            "fs_patch",
+            &snapshot,
+            &json!({"root": root.to_string_lossy()}),
+        );
+        assert_eq!(patch_result["ok"], true, "{patch_result}");
+        let cached = crate::projects::derive(&snapshot);
+        assert!(cached.projects[&root].dirty);
+        assert_eq!(
+            crate::projects::git_status_cache_entry_count_for(&fixture),
+            entries_before,
+            "an fs_patch dry_run must keep the parent's cache entry"
+        );
+        unsafe {
+            match previous_broker {
+                Some(value) => std::env::set_var("HERDR_MCP_TCC_BROKER", value),
+                None => std::env::remove_var("HERDR_MCP_TCC_BROKER"),
+            }
+            match previous_config {
+                Some(value) => std::env::set_var("HERDR_MCP_CONFIG_DIR", value),
+                None => std::env::remove_var("HERDR_MCP_CONFIG_DIR"),
+            }
+        }
+        drop(_env_guard);
+
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    /// user operator | Given two symlink aliases of one managed repo | When a
+    /// broker write lands through alias A | Then alias B's cached status
+    /// drops via the shared repo_identity — the canonical identity the broker
+    /// process, not the parent, is privileged to resolve.
+    #[cfg(unix)]
+    #[test]
+    fn user_alias_b_cache_drops_after_a_broker_write_through_alias_a() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let _env_guard = crate::test_env::lock();
+        let previous_broker = std::env::var_os("HERDR_MCP_TCC_BROKER");
+        let previous_config = std::env::var_os("HERDR_MCP_CONFIG_DIR");
+        let fixture = std::env::temp_dir().join(format!(
+            "herdr-mcp-broker-alias-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real = fixture.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&real)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let alias_a = fixture.join("alias-a");
+        let alias_b = fixture.join("alias-b");
+        symlink(&real, &alias_a).unwrap();
+        symlink(&real, &alias_b).unwrap();
+
+        let snapshot_b = json!({
+            "workspaces": [{
+                "workspace_id": "w1",
+                "worktree": {"checkout_path": alias_b.to_string_lossy()},
+            }],
+            "panes": [{
+                "pane_id": "w1:p1",
+                "workspace_id": "w1",
+                "cwd": alias_b.to_string_lossy(),
+            }],
+        });
+        crate::projects::invalidate_git_status_cache_for_path(&alias_b);
+        crate::projects::invalidate_git_status_cache_for_path(&real);
+        crate::projects::reset_git_status_probe_count(&alias_b);
+        let clean = crate::projects::derive(&snapshot_b);
+        let cached_root = alias_b.clone();
+        assert!(clean.projects[&cached_root].vcs == Some("git"), "{clean:?}");
+        assert!(!clean.projects[&cached_root].dirty, "{clean:?}");
+        assert!(
+            crate::projects::git_status_cache_entry_count_for(&fixture) >= 1,
+            "alias B must seed a cache entry"
+        );
+        // The broker writes through alias A and returns its canonical
+        // identity; the parent must drop alias B's entry for the same repo.
+        std::fs::write(real.join("written-by-broker.txt"), "dirty\n").unwrap();
+        let identity = std::fs::canonicalize(&real).unwrap();
+        let config_dir = fake_broker_config(
+            &fixture,
+            &json!({
+                "ok": true,
+                "path": alias_a.join("written-by-broker.txt").to_string_lossy(),
+                "root": alias_a.to_string_lossy(),
+                "repo_identity": identity.to_string_lossy(),
+            })
+            .to_string(),
+        );
+        unsafe {
+            std::env::set_var("HERDR_MCP_TCC_BROKER", "1");
+            std::env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
+        }
+        let outcome = route_fs_git("fs_write", &snapshot_b, &json!({}));
+        unsafe {
+            match previous_broker {
+                Some(value) => std::env::set_var("HERDR_MCP_TCC_BROKER", value),
+                None => std::env::remove_var("HERDR_MCP_TCC_BROKER"),
+            }
+            match previous_config {
+                Some(value) => std::env::set_var("HERDR_MCP_CONFIG_DIR", value),
+                None => std::env::remove_var("HERDR_MCP_CONFIG_DIR"),
+            }
+        }
+        drop(_env_guard);
+        assert_eq!(outcome["ok"], true, "{outcome}");
+        assert!(
+            outcome.get("repo_identity").is_none(),
+            "the internal identity hint must be stripped before returning: {outcome}"
+        );
+        assert_eq!(
+            crate::projects::git_status_cache_entry_count_for(&fixture),
+            0,
+            "a broker write through alias A must drop alias B's cache entry"
+        );
+        let refreshed = crate::projects::derive(&snapshot_b);
+        assert!(
+            refreshed.projects[&cached_root].dirty,
+            "alias B must not keep the clean cache after a broker write through alias A: {refreshed:?}"
+        );
+
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    /// user operator | Given a project anchored on repo subdirectory whose
+    /// cached status records identity `real/sub` | When a broker write lands
+    /// through a sibling alias reporting identity `real` | Then the subdir
+    /// entry drops via bidirectional identity-prefix overlap — exact `==`
+    /// would leave it stale (Claude 7011094552).
+    #[cfg(unix)]
+    #[test]
+    fn user_subdir_cache_drops_after_a_broker_write_through_sibling_alias() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let _env_guard = crate::test_env::lock();
+        let previous_broker = std::env::var_os("HERDR_MCP_TCC_BROKER");
+        let previous_config = std::env::var_os("HERDR_MCP_CONFIG_DIR");
+        let fixture = std::env::temp_dir().join(format!(
+            "herdr-mcp-broker-subdir-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = fixture.join("real");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let alias_a = fixture.join("alias-a");
+        symlink(&root, &alias_a).unwrap();
+
+        // The declared project root is the repo subdirectory itself, so the
+        // probe key — and its recorded identity — is the subdirectory's
+        // canonical spelling, not the repository root's.
+        let snapshot = json!({
+            "workspaces": [{
+                "workspace_id": "w1",
+                "worktree": {"checkout_path": sub.to_string_lossy()},
+            }],
+            "panes": [{
+                "pane_id": "w1:p1",
+                "workspace_id": "w1",
+                "cwd": sub.to_string_lossy(),
+            }],
+        });
+        crate::projects::invalidate_git_status_cache_for_path(&sub);
+        crate::projects::reset_git_status_probe_count(&sub);
+        let clean = crate::projects::derive(&snapshot);
+        assert!(clean.projects[&sub].vcs == Some("git"), "{clean:?}");
+        assert!(!clean.projects[&sub].dirty, "{clean:?}");
+        assert!(
+            crate::projects::git_status_cache_entry_count_for(&fixture) >= 1,
+            "the subdir probe must seed a cache entry"
+        );
+
+        // The broker writes through alias A and reports the canonical
+        // REPOSITORY root as repo_identity. The subdir entry's identity is
+        // `real/sub`: only bidirectional prefix overlap connects the two.
+        std::fs::write(root.join("written-by-broker.txt"), "dirty\n").unwrap();
+        let identity = std::fs::canonicalize(&root).unwrap();
+        let config_dir = fake_broker_config(
+            &fixture,
+            &json!({
+                "ok": true,
+                "path": alias_a.join("written-by-broker.txt").to_string_lossy(),
+                "root": alias_a.to_string_lossy(),
+                "repo_identity": identity.to_string_lossy(),
+            })
+            .to_string(),
+        );
+        unsafe {
+            std::env::set_var("HERDR_MCP_TCC_BROKER", "1");
+            std::env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
+        }
+        let outcome = route_fs_git("fs_write", &snapshot, &json!({}));
+        unsafe {
+            match previous_broker {
+                Some(value) => std::env::set_var("HERDR_MCP_TCC_BROKER", value),
+                None => std::env::remove_var("HERDR_MCP_TCC_BROKER"),
+            }
+            match previous_config {
+                Some(value) => std::env::set_var("HERDR_MCP_CONFIG_DIR", value),
+                None => std::env::remove_var("HERDR_MCP_CONFIG_DIR"),
+            }
+        }
+        drop(_env_guard);
+        assert_eq!(outcome["ok"], true, "{outcome}");
+        assert_eq!(
+            crate::projects::git_status_cache_entry_count_for(&fixture),
+            0,
+            "a write under the canonical repo root must drop the \
+             subdirectory-keyed entry via identity prefix overlap"
+        );
+
+        let refreshed = crate::projects::derive(&snapshot);
+        assert!(
+            refreshed.projects[&sub].dirty,
+            "subdir project must re-probe dirty after the sibling-alias write: {refreshed:?}"
+        );
+
+        std::fs::remove_dir_all(fixture).unwrap();
     }
 
     #[test]
@@ -28902,9 +30122,9 @@ mod tests {
         let client = HerdrClient::new(temp_root.join("missing-herdr.sock"));
         let cache = EventCache::from_snapshot_for_test(json!({"panes": [], "agents": []}));
         let exec = ExecRegistry::new(temp_root.join("exec")).unwrap();
-        let prompt = PromptRegistry::new();
         let skill = SkillService::new();
         let state_store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let prompt = PromptRegistry::with_store(std::sync::Arc::clone(&state_store));
 
         let context = RuntimeContext {
             client: &client,
@@ -28929,6 +30149,7 @@ mod tests {
             runtime_backend: &runtime_backend,
             admitted_config: None,
             trusted_local_ipc: true,
+            caller_transport_is_relay: false,
             wire_request_id: None,
         };
 
@@ -28965,6 +30186,506 @@ mod tests {
             workstation_preflight_call(&context, &json!({"endpoint_limit": 99}), &selection, None);
         assert_eq!(bad["ok"], false);
         assert_eq!(bad["code"], "invalid_params");
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn herdr_call_terminal_readonly_routes_through_admission_on_tui_and_core_without_changing_contract()
+     {
+        let temp_root = std::env::temp_dir().join(format!(
+            "herdr-mcp-terminal-admission-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let config_path = temp_root.join("config.json");
+        let absent_sock = temp_root.join("absent-tmux.sock");
+
+        // 1. TUI backend selection with a registered tmux endpoint whose socket is absent.
+        let mut tui_cfg = crate::config::Config::default();
+        tui_cfg.terminals.tmux.insert(
+            "work".to_owned(),
+            absent_sock.to_string_lossy().into_owned(),
+        );
+        std::fs::write(&config_path, tui_cfg.render()).unwrap();
+
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(temp_root.join("exec")).unwrap();
+        let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+            StateStore::open(temp_root.join("state.sqlite")).unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only(state_store.clone());
+        let skill = SkillService::default();
+
+        let tui_backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let tui_admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_path.clone(),
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let tui_ctx = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &tui_backend,
+            admitted_config: Some(&tui_admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        };
+
+        let tui_resp = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1120,
+                "method": "tools/call",
+                "params": {
+                    "name": "herdr_call",
+                    "arguments": {
+                        "method": crate::progressive_skills::TERMINAL_LIST_METHOD,
+                        "params": {"backend_instance": "work"}
+                    }
+                }
+            }),
+            &tui_ctx,
+        )
+        .unwrap();
+        let tui_body: Value =
+            serde_json::from_str(tui_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(tui_body["ok"], json!(false), "{tui_body}");
+        assert_eq!(tui_body["code"], json!("socket_not_found"));
+        assert_eq!(tui_body["runtime"], json!("tmux"));
+        assert_eq!(tui_body["fallback_allowed"], json!(false));
+        assert!(!absent_sock.exists());
+
+        // 1b. Edge/relay caller is refused fail-closed on all three terminal methods.
+        let relay_ctx = RuntimeContext {
+            caller_transport_is_relay: true,
+            ..tui_ctx
+        };
+        for method in [
+            crate::progressive_skills::TERMINAL_LIST_METHOD,
+            crate::progressive_skills::TERMINAL_READ_METHOD,
+            crate::progressive_skills::TERMINAL_SEARCH_METHOD,
+        ] {
+            let relay_resp = handle(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1122,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "herdr_call",
+                        "arguments": {
+                            "method": method,
+                            "params": {}
+                        }
+                    }
+                }),
+                &relay_ctx,
+            )
+            .unwrap();
+            let relay_body: Value =
+                serde_json::from_str(relay_resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(relay_body["ok"], json!(false), "{method}: {relay_body}");
+            assert_eq!(relay_body["code"], json!("local_loopback_required"));
+            assert_eq!(relay_body["runtime"], json!("terminal"));
+            assert_eq!(relay_body["fallback_allowed"], json!(false));
+        }
+
+        // 2. HerdrCore backend selection also admits herdr_mcp.terminal.list cleanly
+        //    once the admitted Core listener completes hello.
+        #[cfg(unix)]
+        {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixListener;
+
+            let core_sock =
+                std::path::PathBuf::from(format!("/tmp/hm-c1120-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&core_sock);
+            let _core_sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+            let listener = UnixListener::bind(&core_sock).unwrap();
+            // The admitted Core listener is contacted more than once per test run
+            // (admission handshake plus the routed call), so serve every accepted
+            // connection instead of a single `accept()`; a one-shot accept makes the
+            // whole case fail non-deterministically under parallel test threads.
+            listener.set_nonblocking(true).unwrap();
+            let core_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_stop = std::sync::Arc::clone(&core_stop);
+            let core_thread = std::thread::spawn(move || {
+                while !thread_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            // Accepted sockets inherit the listener's nonblocking mode;
+                            // the hello exchange is bounded blocking I/O.
+                            stream.set_nonblocking(false).unwrap();
+                            stream
+                                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                                .unwrap();
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).is_ok()
+                                && let Ok(req) = serde_json::from_str::<Value>(&line)
+                            {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req["id"],
+                                    "result": {
+                                        "generation": 1,
+                                        "version": "0.1.22-test",
+                                        "core": {"id": "core-test", "name": "test"},
+                                        "framed": false,
+                                        "methods": ["hello", "server.status"],
+                                        "features": []
+                                    }
+                                });
+                                let _ = writeln!(stream, "{reply}");
+                                let _ = stream.flush();
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::park_timeout(std::time::Duration::from_millis(5));
+                        }
+                        // The socket guard removes the path on teardown.
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let mut core_cfg = crate::config::Config {
+                runtime_backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+                runtime_herdr_core_socket: Some(core_sock.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            core_cfg.terminals.tmux.insert(
+                "work".to_owned(),
+                absent_sock.to_string_lossy().into_owned(),
+            );
+            std::fs::write(&config_path, core_cfg.render()).unwrap();
+
+            let core_backend = crate::runtime_adapter::RuntimeBackendSelection {
+                backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+                source: "test",
+                herdr_core_socket: Some(core_sock),
+            };
+            let core_admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+                config_path.clone(),
+                crate::instance::InstanceId::default_instance(),
+                crate::runtime_adapter::EnvOverrides::default(),
+            );
+            let core_ctx = RuntimeContext {
+                runtime_backend: &core_backend,
+                admitted_config: Some(&core_admitted),
+                ..tui_ctx
+            };
+            let core_resp = handle(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1121,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "herdr_call",
+                        "arguments": {
+                            "method": crate::progressive_skills::TERMINAL_LIST_METHOD,
+                            "params": {"backend_instance": "unregistered"}
+                        }
+                    }
+                }),
+                &core_ctx,
+            )
+            .unwrap();
+            let core_body: Value =
+                serde_json::from_str(core_resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(core_body["ok"], json!(false), "{core_body}");
+            assert_eq!(core_body["code"], json!("endpoint_not_registered"));
+            assert_eq!(core_body["runtime"], json!("tmux"));
+            assert_eq!(core_body["fallback_allowed"], json!(false));
+            core_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            core_thread.thread().unpark();
+            let _ = core_thread.join();
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// user local caller | Given a settled local loopback
+    /// `herdr_mcp.terminal.list` carrying a `client_request_id` | When a
+    /// relayed/Edge caller presents the same key, method and params | Then the
+    /// call is refused with `local_loopback_required` before any ledger replay
+    /// and the recorded summary is never returned outside the loopback
+    /// boundary.
+    #[test]
+    fn terminal_readonly_loopback_admission_precedes_client_request_ledger_replay() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "herdr-mcp-terminal-ledger-order-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let config_path = temp_root.join("config.json");
+        // No registered tmux endpoint: the loopback list succeeds with an empty
+        // endpoint set, so the ledger settles a real successful summary.
+        std::fs::write(&config_path, crate::config::Config::default().render()).unwrap();
+
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(temp_root.join("exec")).unwrap();
+        let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+            StateStore::open(temp_root.join("state.sqlite")).unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only(state_store.clone());
+        let skill = SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_path.clone(),
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let local_ctx = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("ws-local-loopback"),
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        };
+
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1123,
+            "method": "tools/call",
+            "params": {
+                "name": "herdr_call",
+                "arguments": {
+                    "method": crate::progressive_skills::TERMINAL_LIST_METHOD,
+                    "params": {},
+                    "client_request_id": "cr-terminal-loopback-1"
+                }
+            }
+        });
+        let body = |response: Value| -> Value {
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+
+        let first = body(handle(&request, &local_ctx).unwrap());
+        assert_eq!(first["ok"], json!(true), "{first}");
+        assert_eq!(first["terminals"], json!([]), "{first}");
+        let recorded_request_id = first["request_id"].clone();
+        assert!(recorded_request_id.is_string(), "{first}");
+
+        // The same loopback caller retrying the key replays the recorded
+        // summary, which proves the ledger row exists and is replayable.
+        let loopback_replay = body(handle(&request, &local_ctx).unwrap());
+        assert_eq!(
+            loopback_replay["deduplicated"],
+            json!(true),
+            "{loopback_replay}"
+        );
+        assert_eq!(loopback_replay["ok"], json!(true), "{loopback_replay}");
+
+        // A relayed/Edge caller with the identical key, method and params is
+        // refused by admission, never by the ledger: no recorded summary, no
+        // dedupe marker, no request_id from the local read.
+        let relay_ctx = RuntimeContext {
+            caller_transport_is_relay: true,
+            ..local_ctx
+        };
+        let relayed = body(handle(&request, &relay_ctx).unwrap());
+        assert_eq!(relayed["ok"], json!(false), "{relayed}");
+        assert_eq!(
+            relayed["code"],
+            json!("local_loopback_required"),
+            "{relayed}"
+        );
+        assert!(relayed.get("deduplicated").is_none(), "{relayed}");
+        assert!(relayed.get("terminals").is_none(), "{relayed}");
+        assert!(relayed.get("request_id").is_none(), "{relayed}");
+
+        // A WebChat/browser-shaped caller is refused on the same key as well.
+        let browser_ctx = RuntimeContext {
+            caller_browser_on_other_device: true,
+            ..local_ctx
+        };
+        let browser_refused = body(handle(&request, &browser_ctx).unwrap());
+        assert_eq!(browser_refused["code"], json!("local_loopback_required"));
+        assert!(
+            browser_refused.get("terminals").is_none(),
+            "{browser_refused}"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn terminal_namespace_write_verbs_are_refused_before_any_backend_on_loopback() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "herdr-mcp-terminal-write-gate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let config_path = temp_root.join("config.json");
+        std::fs::write(&config_path, crate::config::Config::default().render()).unwrap();
+
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(temp_root.join("exec")).unwrap();
+        let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+            StateStore::open(temp_root.join("state.sqlite")).unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only(state_store.clone());
+        let skill = SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_path.clone(),
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let local_ctx = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("ws-local-loopback"),
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        };
+
+        let body = |response: Value| -> Value {
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+
+        // Write/input/mutation verbs in the terminal namespace are refused
+        // explicitly — never forwarded to tmux, rex, TUI or Core backends.
+        for verb in [
+            "herdr_mcp.terminal.write",
+            "herdr_mcp.terminal.send_keys",
+            "herdr_mcp.terminal.send_text",
+            "herdr_mcp.terminal.input",
+            "herdr_mcp.terminal.run",
+            "herdr_mcp.terminal.exec",
+            "herdr_mcp.terminal.resize",
+            "herdr_mcp.terminal.close",
+            "herdr_mcp.terminal.kill",
+            "herdr_mcp.terminal.split",
+            "herdr_mcp.terminal.attach",
+        ] {
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": 1150,
+                "method": "tools/call",
+                "params": {
+                    "name": "herdr_call",
+                    "arguments": {"method": verb, "params": {}}
+                }
+            });
+            let refused = body(handle(&request, &local_ctx).unwrap());
+            assert_eq!(refused["ok"], json!(false), "{verb}: {refused}");
+            assert_eq!(refused["code"], json!("write_refused"), "{verb}: {refused}");
+            assert_eq!(
+                refused["fallback_allowed"],
+                json!(false),
+                "{verb}: {refused}"
+            );
+            assert_eq!(
+                refused["delivery_state"],
+                json!("not_delivered"),
+                "{verb}: {refused}"
+            );
+        }
+
+        // The loopback admission covers the whole namespace too: a relayed
+        // caller probing a write verb is refused loopback-first, identical to
+        // the read-method order guarantee.
+        let relay_ctx = RuntimeContext {
+            caller_transport_is_relay: true,
+            ..local_ctx
+        };
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1151,
+            "method": "tools/call",
+            "params": {
+                "name": "herdr_call",
+                "arguments": {"method": "herdr_mcp.terminal.write", "params": {}}
+            }
+        });
+        let relayed = body(handle(&request, &relay_ctx).unwrap());
+        assert_eq!(relayed["ok"], json!(false), "{relayed}");
+        assert_eq!(
+            relayed["code"],
+            json!("local_loopback_required"),
+            "loopback admission must precede write refusal: {relayed}"
+        );
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }
@@ -32467,9 +34188,9 @@ mod client_request_shape_matrix_tests {
         let client = HerdrClient::new(temp_root.join("missing-herdr.sock"));
         let cache = EventCache::from_snapshot_for_test(json!({"panes": [], "agents": []}));
         let exec = ExecRegistry::new(temp_root.join("exec")).unwrap();
-        let prompt = PromptRegistry::new();
         let skill = SkillService::new();
         let state_store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let prompt = PromptRegistry::with_store(std::sync::Arc::clone(&state_store));
         state_store
             .lock()
             .unwrap()
@@ -32521,6 +34242,7 @@ mod client_request_shape_matrix_tests {
             runtime_backend: &runtime_backend,
             admitted_config: None,
             trusted_local_ipc: false,
+            caller_transport_is_relay: false,
             wire_request_id: None,
         };
 
@@ -32861,10 +34583,10 @@ mod client_request_shape_matrix_tests {
             "agents": []
         }));
         let exec = ExecRegistry::new(temp_root.join("exec")).unwrap();
-        let prompt = PromptRegistry::new();
         let skill = SkillService::new();
         let state_store =
             std::sync::Arc::new(std::sync::Mutex::new(StateStore::open(":memory:").unwrap()));
+        let prompt = PromptRegistry::with_store(std::sync::Arc::clone(&state_store));
         let _env = crate::test_env::lock();
         let _config = crate::test_env::TuiConfigGuard::install(&temp_root);
         let backend = crate::test_env::tui_backend_selection();
@@ -32894,6 +34616,7 @@ mod client_request_shape_matrix_tests {
                     runtime_backend: &backend,
                     admitted_config: None,
                     trusted_local_ipc: false,
+                    caller_transport_is_relay: false,
                     wire_request_id: None,
                 }
             };
@@ -34047,9 +35770,9 @@ mod text_transfer_safety_tests {
         let client = HerdrClient::new(home.join("missing.sock"));
         let cache = EventCache::from_snapshot_for_test(json!({"panes": [], "agents": []}));
         let exec = ExecRegistry::new(home.join("exec")).unwrap();
-        let prompt = PromptRegistry::new();
         let skill = SkillService::new();
         let state_store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let prompt = PromptRegistry::with_store(std::sync::Arc::clone(&state_store));
         let backend = crate::test_env::admitted_backend_selection();
         let context = RuntimeContext {
             client: &client,
@@ -34074,6 +35797,7 @@ mod text_transfer_safety_tests {
             runtime_backend: &backend,
             admitted_config: None,
             trusted_local_ipc: false,
+            caller_transport_is_relay: false,
             wire_request_id: None,
         };
         let call = |method: &str, params: Value| -> Value {
@@ -34454,6 +36178,85 @@ mod durable_client_request_tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    /// user caller | Given method names | When classified for durable
+    /// gating | Then only the allowlisted side-effect-free methods are reads;
+    /// everything else is a write.
+    #[test]
+    fn user_method_classification_given_methods_when_classified_then_fail_closed() {
+        for read in [
+            "server.status",
+            " Server.Status ",
+            "herdr_mcp.request.status",
+            "herdr_mcp.skill.list",
+            "herdr_mcp.skill.describe",
+            "herdr_mcp.skill.load",
+            "herdr_mcp.github.status",
+            "herdr_mcp.cleanup.preview",
+            "herdr_mcp.browser_endpoint.list",
+            "herdr_mcp.browser_endpoint.inspect",
+            "herdr_mcp.browser_resource.list",
+            "herdr_mcp.browser_resource.inspect",
+            "work_memory.search",
+            "work_memory.resume",
+            "herdr_mcp.codex_session.list",
+            "herdr_mcp.codex_session.read",
+            "herdr_mcp.agent.task.status",
+            "herdr_mcp.agent.task.inbox",
+            "herdr_mcp.agent.task.gate.status",
+            "herdr_mcp.text.read",
+            "herdr_mcp.bilibili.video.transcript",
+            "herdr_mcp.doubao.image.status",
+            "herdr_mcp.x.search.posts",
+            "herdr_mcp.x.thread.read",
+            "herdr_mcp.terminal.list",
+            "herdr_mcp.terminal.read",
+            "herdr_mcp.terminal.search",
+        ] {
+            assert!(
+                is_read_only_client_request_method(read),
+                "{read} should be read-only"
+            );
+        }
+        for write in [
+            "pane.split",
+            "work.pickup",
+            "workstation.preflight",
+            "work_memory.bind",
+            "work_memory.append_turn",
+            "work_memory.checkpoint.put",
+            "herdr_mcp.agent.task.dispatch",
+            "herdr_mcp.agent.task.report",
+            "herdr_mcp.agent.task.ack",
+            "herdr_mcp.agent.task.gate.create",
+            "herdr_mcp.agent.task.gate.resolve",
+            "herdr_mcp.page_assist",
+            "herdr_mcp.browser_page.action",
+            "herdr_mcp.browser_page.fast_path",
+            "herdr_mcp.browser_page.lifecycle",
+            "herdr_mcp.handoff.prepare",
+            "herdr_mcp.source.resolve",
+            "herdr_mcp.exec.wait",
+            "herdr_mcp.codex_session.resume",
+            "herdr_mcp.text.write",
+            "herdr_mcp.browser_resource.resolve",
+            "herdr_mcp.doubao.image.generate",
+            "herdr_mcp.planning.advise",
+            "herdr_mcp.validation.advise",
+            "herdr_mcp.agent.closeout.advise",
+            "herdr_mcp.agent.attention.advise",
+            "continuity.resume",
+            "continuity.resolve",
+            "continuity.search",
+            "artifact.write",
+            "herdr_mcp.method.not.invented.yet",
+        ] {
+            assert!(
+                !is_read_only_client_request_method(write),
+                "{write} must classify as write"
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn durable_context<'a>(
         client: &'a HerdrClient,
@@ -34488,6 +36291,7 @@ mod durable_client_request_tests {
             runtime_backend: backend,
             admitted_config: None,
             trusted_local_ipc: true,
+            caller_transport_is_relay: false,
             wire_request_id: None,
         }
     }
@@ -34512,13 +36316,16 @@ mod durable_client_request_tests {
     }
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
+        // Keep the leaf short: macOS temp roots are already long and a Unix
+        // socket path must fit SUN_LEN (~104 chars).
         std::env::temp_dir().join(format!(
-            "herdr-durable-e2e-{tag}-{}-{}",
+            "d-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
+                % 1_000_000_000u128
         ))
     }
 
@@ -34535,9 +36342,9 @@ mod durable_client_request_tests {
             "workspaces": [], "tabs": [], "panes": [], "agents": []
         }));
         let exec = ExecRegistry::new(root.join("exec")).unwrap();
-        let prompt = PromptRegistry::new();
         let skill = SkillService::new();
         let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(std::sync::Arc::clone(&state_store));
         let backend = crate::test_env::tui_backend_selection();
         let context = durable_context(
             &client,
@@ -34613,9 +36420,9 @@ mod durable_client_request_tests {
             "workspaces": [], "tabs": [], "panes": [], "agents": []
         }));
         let exec = ExecRegistry::new(root.join("exec")).unwrap();
-        let prompt = PromptRegistry::new();
         let skill = SkillService::new();
         let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(std::sync::Arc::clone(&state_store));
         let backend = crate::test_env::tui_backend_selection();
         let context = durable_context(
             &client,
@@ -34686,9 +36493,9 @@ mod durable_client_request_tests {
             "workspaces": [], "tabs": [], "panes": [], "agents": []
         }));
         let exec = ExecRegistry::new(root.join("exec")).unwrap();
-        let prompt = PromptRegistry::new();
         let skill = SkillService::new();
         let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(std::sync::Arc::clone(&state_store));
         let backend = crate::test_env::tui_backend_selection();
         let context = durable_context(
             &client,
@@ -34764,9 +36571,9 @@ mod durable_client_request_tests {
             "workspaces": [], "tabs": [], "panes": [], "agents": []
         }));
         let exec = ExecRegistry::new(root.join("exec")).unwrap();
-        let prompt = PromptRegistry::new();
         let skill = SkillService::new();
         let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(std::sync::Arc::clone(&state_store));
         let backend = crate::test_env::tui_backend_selection();
         let context_a = durable_context(
             &client,
@@ -34827,9 +36634,9 @@ mod durable_client_request_tests {
             "workspaces": [], "tabs": [], "panes": [], "agents": []
         }));
         let exec = ExecRegistry::new(root.join("exec")).unwrap();
-        let prompt = PromptRegistry::new();
         let skill = SkillService::new();
         let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(std::sync::Arc::clone(&state_store));
         let backend = crate::test_env::tui_backend_selection();
         let context = durable_context(
             &client,
@@ -34868,6 +36675,811 @@ mod durable_client_request_tests {
             );
         }
 
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// user caller | Given a durable-scoped first-class write tool with
+    /// client_request_id | When the key retries | Then the recorded result
+    /// replays deduplicated and the tool does not re-execute.
+    #[test]
+    fn user_write_tool_retry_given_durable_scope_then_replays_recorded_result() {
+        let root = temp_dir("wreplay");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let target = repo.join("file.txt");
+        let client = HerdrClient::new(root.join("absent.sock"));
+        let cache = EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"id": "w1", "workspace_id": "w1", "label": "main",
+                "worktree": {"checkout_path": repo_str}}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": repo_str}],
+            "agents": []
+        }));
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let skill = SkillService::new();
+        let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(std::sync::Arc::clone(&state_store));
+        let backend = crate::test_env::tui_backend_selection();
+        let context = durable_context(
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &state_store,
+            &backend,
+            Some("edge-device-1"),
+        );
+
+        let request = || {
+            json!({"params": {"name": "herdr_fs_write", "arguments": {
+                "path": target.to_string_lossy(),
+                "content": "payload\n",
+                "overwrite": true,
+                "confirm_dirty": true,
+                "client_request_id": "cr-fw1"
+            }}})
+        };
+        let first = call_body(&tool_call(&request(), &context).unwrap());
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "payload\n");
+        // First execution recorded the settled outcome under the fs-write kind.
+        {
+            let store = state_store.lock().unwrap();
+            let digest = crate::durable_request_ledger::client_request_key_digest(
+                crate::durable_request_ledger::HERDR_FS_WRITE_CLIENT_REQUEST_KIND,
+                "cr-fw1",
+            );
+            assert!(
+                store
+                    .client_request_record(
+                        crate::durable_request_ledger::HERDR_FS_WRITE_CLIENT_REQUEST_KIND,
+                        &digest,
+                    )
+                    .unwrap()
+                    .is_some(),
+                "durable row for the first-class write tool"
+            );
+        }
+        // Diverge the on-disk state: a replay must not re-apply the write.
+        std::fs::write(&target, "touched-afterwards\n").unwrap();
+        let second = call_body(&tool_call(&request(), &context).unwrap());
+        assert_eq!(second["deduplicated"], true, "{second}");
+        assert_eq!(second["ok"], first["ok"], "{second}");
+        assert_eq!(second["request_id"], first["request_id"], "{second}");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "touched-afterwards\n",
+            "replay must not re-execute the write"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// user caller | Given a durable-scoped write tool | When the same
+    /// client_request_id arrives with a different payload | Then the call is
+    /// refused with idempotency_conflict and nothing new executes.
+    #[test]
+    fn user_write_tool_same_key_other_payload_then_idempotency_conflict() {
+        let root = temp_dir("wconflict");
+        std::fs::create_dir_all(&root).unwrap();
+        let client = HerdrClient::new(root.join("absent.sock"));
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let skill = SkillService::new();
+        let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(std::sync::Arc::clone(&state_store));
+        let backend = crate::test_env::tui_backend_selection();
+
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let cache = EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"id": "w1", "workspace_id": "w1", "label": "main",
+                "worktree": {"checkout_path": repo_str}}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": repo_str}],
+            "agents": []
+        }));
+        let context = durable_context(
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &state_store,
+            &backend,
+            Some("edge-device-1"),
+        );
+
+        let write = |name: &str| {
+            json!({"params": {"name": "herdr_fs_write", "arguments": {
+                "path": repo.join(name).to_string_lossy(),
+                "content": "payload\n",
+                "overwrite": true,
+                "confirm_dirty": true,
+                "client_request_id": "cr-fw-conflict"
+            }}})
+        };
+        let first = call_body(&tool_call(&write("a.txt"), &context).unwrap());
+        assert_eq!(first["ok"], true, "{first}");
+        let conflict = call_body(&tool_call(&write("b.txt"), &context).unwrap());
+        assert_eq!(conflict["ok"], false, "{conflict}");
+        assert_eq!(conflict["code"], "idempotency_conflict", "{conflict}");
+        assert!(!repo.join("b.txt").exists(), "conflict must not execute");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// user caller | Given herdr_prompt carrying both client_request_id and
+    /// its native idempotency_key | When submitted | Then the call is
+    /// rejected before any ledger reservation (D-1: one idempotency slot).
+    #[test]
+    fn user_prompt_given_both_idempotency_slots_then_invalid_params() {
+        let root = temp_dir("wdual");
+        std::fs::create_dir_all(&root).unwrap();
+        let client = HerdrClient::new(root.join("absent.sock"));
+        let cache = EventCache::from_snapshot_for_test(json!({
+            "workspaces": [], "tabs": [], "panes": [], "agents": []
+        }));
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let skill = SkillService::new();
+        let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(std::sync::Arc::clone(&state_store));
+        let backend = crate::test_env::tui_backend_selection();
+        let context = durable_context(
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &state_store,
+            &backend,
+            Some("edge-device-1"),
+        );
+
+        let request = json!({"params": {"name": "herdr_prompt", "arguments": {
+            "target": "w1:p1",
+            "text": "hello",
+            "client_request_id": "cr-pdual",
+            "idempotency_key": "idem-pdual"
+        }}});
+        let body = call_body(&tool_call(&request, &context).unwrap());
+        assert_eq!(body["ok"], false, "{body}");
+        assert_eq!(body["code"], "invalid_params", "{body}");
+        // The refusal must come from the D-1 mutual-exclusion guard, not a
+        // later argument validation: a removed guard would dispatch (or fail
+        // elsewhere) instead of naming the two idempotency slots.
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("mutually exclusive"),
+            "{body}"
+        );
+        {
+            let store = state_store.lock().unwrap();
+            let digest = crate::durable_request_ledger::client_request_key_digest(
+                crate::durable_request_ledger::HERDR_PROMPT_CLIENT_REQUEST_KIND,
+                "cr-pdual",
+            );
+            assert!(
+                store
+                    .client_request_record(
+                        crate::durable_request_ledger::HERDR_PROMPT_CLIENT_REQUEST_KIND,
+                        &digest,
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// user caller | Given no resolvable durable caller identity | When a
+    /// first-class write tool carries client_request_id | Then the call is
+    /// refused before execution and no durable row exists — writes never
+    /// fall back to the in-memory ledger.
+    #[test]
+    fn user_write_tool_given_no_durable_scope_then_refused_without_row() {
+        let root = temp_dir("wnoscope");
+        std::fs::create_dir_all(&root).unwrap();
+        let client = HerdrClient::new(root.join("absent.sock"));
+        let cache = EventCache::from_snapshot_for_test(json!({
+            "workspaces": [], "tabs": [], "panes": [], "agents": []
+        }));
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let skill = SkillService::new();
+        let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(std::sync::Arc::clone(&state_store));
+        let backend = crate::test_env::tui_backend_selection();
+        let context = durable_context(
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &state_store,
+            &backend,
+            None,
+        );
+
+        let request = json!({"params": {"name": "herdr_fs_write", "arguments": {
+            "path": "/nonexistent-managed-root/file.txt",
+            "content": "payload\n",
+            "client_request_id": "cr-wnoscope"
+        }}});
+        let body = call_body(&tool_call(&request, &context).unwrap());
+        assert_eq!(body["ok"], false, "{body}");
+        assert_eq!(body["code"], "durable_caller_scope_unavailable", "{body}");
+        {
+            let store = state_store.lock().unwrap();
+            let digest = crate::durable_request_ledger::client_request_key_digest(
+                crate::durable_request_ledger::HERDR_FS_WRITE_CLIENT_REQUEST_KIND,
+                "cr-wnoscope",
+            );
+            assert!(
+                store
+                    .client_request_record(
+                        crate::durable_request_ledger::HERDR_FS_WRITE_CLIENT_REQUEST_KIND,
+                        &digest,
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// user ingress | Given initialize/discover negotiation | When an
+    /// ingress inspects `_meta` | Then the durable write client_request_id
+    /// feature is advertised so keyed writes can be refused to runtimes
+    /// that predate it.
+    #[test]
+    fn user_ingress_then_handshake_advertises_durable_write_key_capability() {
+        let initialize =
+            initialize_result(&json!({"params": {"protocolVersion": SDK_WIRE_PROTOCOL}}));
+        assert_eq!(
+            initialize["_meta"]["herdr_durable_write_client_request_id"], true,
+            "{initialize}"
+        );
+        let discover = discover_result();
+        assert_eq!(
+            discover["_meta"]["herdr_durable_write_client_request_id"], true,
+            "{discover}"
+        );
+    }
+
+    /// user caller | Given a herdr_call wrapping a write method | When the
+    /// inner params carry client_request_id | Then the call is refused
+    /// instead of silently executing an undeduplicated write.
+    #[test]
+    fn user_herdr_call_given_inner_client_request_id_then_invalid_params() {
+        let root = temp_dir("wcallinner");
+        std::fs::create_dir_all(&root).unwrap();
+        let client = HerdrClient::new(root.join("absent.sock"));
+        let cache = EventCache::from_snapshot_for_test(json!({
+            "workspaces": [], "tabs": [], "panes": [], "agents": []
+        }));
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let skill = SkillService::new();
+        let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(std::sync::Arc::clone(&state_store));
+        let backend = crate::test_env::tui_backend_selection();
+        let context = durable_context(
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &state_store,
+            &backend,
+            Some("edge-device-1"),
+        );
+
+        let request = json!({"params": {"name": "herdr_call", "arguments": {
+            "method": "herdr_fs_write",
+            "params": {
+                "path": "a.txt",
+                "content": "x\n",
+                "client_request_id": "cr-inner-1"
+            }
+        }}});
+        let body = call_body(&tool_call(&request, &context).unwrap());
+        assert_eq!(body["ok"], false, "{body}");
+        assert_eq!(body["code"], "invalid_params", "{body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("client_request_id"),
+            "{body}"
+        );
+        // No durable row was reserved under any write kind.
+        let store = state_store.lock().unwrap();
+        for kind in crate::durable_request_ledger::CLIENT_REQUEST_KINDS {
+            let digest =
+                crate::durable_request_ledger::client_request_key_digest(kind, "cr-inner-1");
+            assert!(
+                store
+                    .client_request_record(kind, &digest)
+                    .unwrap()
+                    .is_none(),
+                "{kind} must hold no row"
+            );
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// user caller | Given each first-class write tool name | When the
+    /// client_request_id kind map is consulted | Then every write tool maps
+    /// to its own durable ledger kind — herdr_call/herdr_exec included, so a
+    /// `tool` hint on request.status can disambiguate them — and non-write
+    /// tools map to none.
+    #[test]
+    fn write_tool_client_request_kinds_cover_all_four_tools() {
+        use crate::durable_request_ledger as ledger;
+        for (tool, kind) in [
+            ("herdr_call", ledger::HERDR_CALL_CLIENT_REQUEST_KIND),
+            ("herdr_exec", ledger::HERDR_EXEC_CLIENT_REQUEST_KIND),
+            ("herdr_fs_write", ledger::HERDR_FS_WRITE_CLIENT_REQUEST_KIND),
+            ("herdr_fs_edit", ledger::HERDR_FS_EDIT_CLIENT_REQUEST_KIND),
+            ("herdr_fs_patch", ledger::HERDR_FS_PATCH_CLIENT_REQUEST_KIND),
+            ("herdr_prompt", ledger::HERDR_PROMPT_CLIENT_REQUEST_KIND),
+        ] {
+            assert_eq!(
+                crate::durable_request_ledger::client_request_tool_kind(tool),
+                Some(kind),
+                "{tool}"
+            );
+        }
+        for non_write in ["herdr_fs_read", "herdr_git", "herdr_inspect"] {
+            assert_eq!(
+                crate::durable_request_ledger::client_request_tool_kind(non_write),
+                None,
+                "{non_write}"
+            );
+        }
+        // An unknown tool name must not widen the filter back to "all".
+        assert_eq!(
+            crate::durable_request_ledger::client_request_tool_kind("totally_unknown"),
+            None
+        );
+        // Dispatch eligibility is narrower than the status map: only the
+        // four first-class write tools wrap a call in a durable reservation.
+        // herdr_call has its dedicated earlier path and herdr_exec's kind is
+        // reserved-but-unwired — both reject rather than wrap.
+        use crate::durable_request_ledger::client_request_dispatch_tool_kind;
+        for (tool, kind) in [
+            ("herdr_fs_write", ledger::HERDR_FS_WRITE_CLIENT_REQUEST_KIND),
+            ("herdr_fs_edit", ledger::HERDR_FS_EDIT_CLIENT_REQUEST_KIND),
+            ("herdr_fs_patch", ledger::HERDR_FS_PATCH_CLIENT_REQUEST_KIND),
+            ("herdr_prompt", ledger::HERDR_PROMPT_CLIENT_REQUEST_KIND),
+        ] {
+            assert_eq!(
+                client_request_dispatch_tool_kind(tool),
+                Some(kind),
+                "{tool}"
+            );
+        }
+        for non_dispatch in ["herdr_call", "herdr_exec", "herdr_fs_read"] {
+            assert_eq!(
+                client_request_dispatch_tool_kind(non_dispatch),
+                None,
+                "{non_dispatch}"
+            );
+        }
+    }
+
+    /// user caller | Given client_request_id on herdr_exec | When the call
+    /// dispatches | Then it is refused as unsupported — the key must never
+    /// be silently dropped or wrapped with a hard-coded write intent.
+    #[test]
+    fn user_exec_given_client_request_id_then_refused_as_unsupported() {
+        let root = temp_dir("execreid");
+        std::fs::create_dir_all(&root).unwrap();
+        let client = HerdrClient::new(root.join("absent.sock"));
+        let cache = EventCache::from_snapshot_for_test(json!({
+            "workspaces": [], "tabs": [], "panes": [], "agents": []
+        }));
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(state_store.clone());
+        let skill = SkillService::new();
+        let backend = crate::test_env::tui_backend_selection();
+        let context = durable_context(
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &state_store,
+            &backend,
+            Some("edge-device-1"),
+        );
+        let request = json!({"params": {"name": "herdr_exec", "arguments": {
+            "op": "status",
+            "client_request_id": "cr-exec-1"
+        }}});
+        let body = call_body(&tool_call(&request, &context).unwrap());
+        assert_eq!(body["ok"], false, "{body}");
+        assert_eq!(body["code"], "invalid_params", "{body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("client_request_id"),
+            "{body}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// user caller | Given a native idempotency_key in the reserved `cr:`
+    /// namespace | When the prompt dispatches | Then it is refused — a
+    /// caller key can never equal a bridged client_request_id value.
+    #[test]
+    fn user_prompt_given_native_key_in_bridged_namespace_then_refused() {
+        let root = temp_dir("crspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let client = HerdrClient::new(root.join("absent.sock"));
+        let cache = EventCache::from_snapshot_for_test(json!({
+            "workspaces": [], "tabs": [], "panes": [], "agents": []
+        }));
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(state_store.clone());
+        let skill = SkillService::new();
+        let backend = crate::test_env::tui_backend_selection();
+        let context = durable_context(
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &state_store,
+            &backend,
+            Some("edge-device-1"),
+        );
+        // The exact shape a bridged key takes — rejected as a native key.
+        let forged = bridged_prompt_idempotency_key("local:edge-device-1", "victim-key");
+        assert!(forged.starts_with("cr:"), "{forged}");
+        let request = json!({"params": {"name": "herdr_prompt", "arguments": {
+            "target": "pi",
+            "text": "work",
+            "idempotency_key": forged
+        }}});
+        let body = call_body(&tool_call(&request, &context).unwrap());
+        assert_eq!(body["ok"], false, "{body}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// user caller | Given the internal bridged marker on the wire | When the
+    /// call dispatches | Then it is refused — the flag is minted only by the
+    /// durable-ledger injection and a caller copy is a forgery.
+    #[test]
+    fn user_prompt_given_forged_bridged_flag_then_refused() {
+        let root = temp_dir("crflag");
+        std::fs::create_dir_all(&root).unwrap();
+        let client = HerdrClient::new(root.join("absent.sock"));
+        let cache = EventCache::from_snapshot_for_test(json!({
+            "workspaces": [], "tabs": [], "panes": [], "agents": []
+        }));
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(state_store.clone());
+        let skill = SkillService::new();
+        let backend = crate::test_env::tui_backend_selection();
+        let context = durable_context(
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &state_store,
+            &backend,
+            Some("edge-device-1"),
+        );
+        // Forged flag + the exact bridged key it claims to authorize.
+        let forged = bridged_prompt_idempotency_key("local:edge-device-1", "victim-key");
+        let request = json!({"params": {"name": "herdr_prompt", "arguments": {
+            "target": "pi",
+            "text": "work",
+            "idempotency_key": forged,
+            BRIDGED_CLIENT_REQUEST_FLAG: true
+        }}});
+        let body = call_body(&tool_call(&request, &context).unwrap());
+        assert_eq!(body["ok"], false, "{body}");
+        assert_eq!(body["code"], "invalid_params", "{body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("reserved internal field"),
+            "{body}"
+        );
+        // The flag alone — without a cr: key — is equally refused.
+        let request = json!({"params": {"name": "herdr_prompt", "arguments": {
+            "target": "pi",
+            "text": "work",
+            BRIDGED_CLIENT_REQUEST_FLAG: true
+        }}});
+        let body = call_body(&tool_call(&request, &context).unwrap());
+        assert_eq!(body["ok"], false, "{body}");
+        assert_eq!(body["code"], "invalid_params", "{body}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// user caller | Given the forged bridged marker inside agent.task.dispatch
+    /// params | When the inner call reaches the prompt parser | Then the flag
+    /// is stripped first — the cr: key is rejected as a native namespace
+    /// violation, never replayed as a bridged record.
+    #[test]
+    fn user_task_dispatch_given_forged_flag_in_params_then_cr_key_rejected() {
+        let root = temp_dir("crflaginner");
+        std::fs::create_dir_all(&root).unwrap();
+        let client = HerdrClient::new(root.join("absent.sock"));
+        let cache = EventCache::from_snapshot_for_test(json!({
+            "workspaces": [], "tabs": [], "panes": [], "agents": []
+        }));
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(state_store.clone());
+        let skill = SkillService::new();
+        let backend = crate::test_env::tui_backend_selection();
+        let context = durable_context(
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &state_store,
+            &backend,
+            Some("edge-device-1"),
+        );
+        let forged = bridged_prompt_idempotency_key("local:edge-device-1", "victim-key");
+        let request = json!({"params": {"name": "herdr_call", "arguments": {
+            "method": crate::prompt::AGENT_TASK_DISPATCH_METHOD,
+            "params": {
+                "target": "pi",
+                "text": "work",
+                "idempotency_key": forged,
+                BRIDGED_CLIENT_REQUEST_FLAG: true
+            }
+        }}});
+        let body = call_body(&tool_call(&request, &context).unwrap());
+        assert_eq!(body["ok"], false, "{body}");
+        // The flag was stripped before the prompt parser ran: the cr: key is
+        // refused as a native reserved-namespace violation — with the forged
+        // flag intact this exact rejection could not fire.
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("reserved 'cr:' prefix"),
+            "{body}"
+        );
+        assert_ne!(body["submitted"], true, "{body}");
+        assert_ne!(body["idempotent_replay"], true, "{body}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// user caller | Given a herdr_prompt keyed by client_request_id | When
+    /// the dispatch succeeds and the same key is retried | Then the retry is
+    /// served from the durable ledger with the same task_id/receipt_id and
+    /// the agent socket sees exactly one agent.prompt — the success path,
+    /// not only a manually seeded record.
+    #[cfg(unix)]
+    #[test]
+    fn user_prompt_retry_after_success_then_replay_returns_same_receipt() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::thread;
+
+        let root = temp_dir("wpreplay");
+        std::fs::create_dir_all(&root).unwrap();
+        let socket = root.join("h.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = thread::spawn(move || {
+            for expected in ["agent.get", "agent.prompt"] {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut line = String::new();
+                match BufReader::new(stream.try_clone().unwrap()).read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                    break;
+                };
+                assert_eq!(request["method"], expected);
+                let result = if expected == "agent.get" {
+                    json!({"agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 1}})
+                } else {
+                    json!({"prompt": {"status": "submitted", "agent": {"pane_id": "w1:p1", "agent_status": "working", "state_change_seq": 2}}})
+                };
+                if writeln!(stream, "{}", json!({"id": request["id"], "result": result})).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let client = HerdrClient::new(&socket);
+        let cache = EventCache::from_snapshot_for_test(json!({
+            "workspaces": [], "tabs": [], "panes": [], "agents": []
+        }));
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(state_store.clone());
+        let skill = SkillService::new();
+        let backend = crate::test_env::tui_backend_selection();
+        let context = durable_context(
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &state_store,
+            &backend,
+            Some("edge-device-1"),
+        );
+
+        let request = json!({"params": {"name": "herdr_prompt", "arguments": {
+            "target": "pi",
+            "text": "do work",
+            "client_request_id": "cr-preplay"
+        }}});
+        let first = call_body(&tool_call(&request, &context).unwrap());
+        assert_eq!(first["ok"], true, "{first}");
+        let task_id = first["task_id"].clone();
+        let receipt_id = first["receipt_id"].clone();
+        assert!(task_id.is_string() && receipt_id.is_string(), "{first}");
+        // The caller key is bridged to a namespaced `idempotency_key`: the
+        // dispatch's task is queryable by the bridged key even though the
+        // caller never passed one.
+        let status = prompt.task_status_by_idempotency(
+            &bridged_prompt_idempotency_key("local:edge-device-1", "cr-preplay"),
+            "pi",
+            None,
+        );
+        assert_eq!(status["ok"], true, "{status}");
+
+        let replay = call_body(&tool_call(&request, &context).unwrap());
+        assert_eq!(replay["deduplicated"], true, "{replay}");
+        assert_eq!(replay["task_id"], task_id, "{replay}");
+        assert_eq!(replay["receipt_id"], receipt_id, "{replay}");
+
+        // The fake server exited after exactly agent.get + agent.prompt: a
+        // replay cannot have dispatched a second agent.prompt.
+        server.join().unwrap();
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// user caller | Given prompts already dispatched under native keys |
+    /// When the same raw strings arrive as client_request_id (and vice
+    /// versa) | Then each intent dispatches independently — the bridged
+    /// `cr:` namespace never collides with the native one.
+    #[cfg(unix)]
+    #[test]
+    fn user_prompt_given_shared_raw_key_across_namespaces_then_each_dispatches() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::thread;
+
+        let root = temp_dir("crns");
+        std::fs::create_dir_all(&root).unwrap();
+        let socket = root.join("h.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        // Four independent dispatches, each agent.get + agent.prompt.
+        let server = thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut line = String::new();
+                match BufReader::new(stream.try_clone().unwrap()).read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                    break;
+                };
+                let result = if request["method"] == "agent.get" {
+                    json!({"agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 1}})
+                } else {
+                    assert_eq!(request["method"], "agent.prompt");
+                    json!({"prompt": {"status": "submitted", "agent": {"pane_id": "w1:p1", "agent_status": "working", "state_change_seq": 2}}})
+                };
+                if writeln!(stream, "{}", json!({"id": request["id"], "result": result})).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let client = HerdrClient::new(&socket);
+        let cache = EventCache::from_snapshot_for_test(json!({
+            "workspaces": [], "tabs": [], "panes": [], "agents": []
+        }));
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(state_store.clone());
+        let skill = SkillService::new();
+        let backend = crate::test_env::tui_backend_selection();
+        let context = durable_context(
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &state_store,
+            &backend,
+            Some("edge-device-1"),
+        );
+
+        // Order 1: native idempotency_key first, then client_request_id with
+        // the same raw string — the second call must dispatch fresh.
+        let native_first = call_body(
+            &tool_call(
+                &json!({"params": {"name": "herdr_prompt", "arguments": {
+                    "target": "pi", "text": "native work", "idempotency_key": "shared-key-a"
+                }}}),
+                &context,
+            )
+            .unwrap(),
+        );
+        assert_eq!(native_first["ok"], true, "{native_first}");
+        let bridged_second = call_body(
+            &tool_call(
+                &json!({"params": {"name": "herdr_prompt", "arguments": {
+                    "target": "pi", "text": "bridged work", "client_request_id": "shared-key-a"
+                }}}),
+                &context,
+            )
+            .unwrap(),
+        );
+        assert_eq!(bridged_second["ok"], true, "{bridged_second}");
+        assert_eq!(
+            bridged_second["deduplicated"],
+            Value::Null,
+            "{bridged_second}"
+        );
+        assert_ne!(
+            bridged_second["task_id"], native_first["task_id"],
+            "{bridged_second}"
+        );
+
+        // Order 2 (reverse): client_request_id first, then the same raw
+        // string as a native idempotency_key — also independent.
+        let bridged_first = call_body(
+            &tool_call(
+                &json!({"params": {"name": "herdr_prompt", "arguments": {
+                    "target": "pi", "text": "bridged work", "client_request_id": "shared-key-b"
+                }}}),
+                &context,
+            )
+            .unwrap(),
+        );
+        assert_eq!(bridged_first["ok"], true, "{bridged_first}");
+        let native_second = call_body(
+            &tool_call(
+                &json!({"params": {"name": "herdr_prompt", "arguments": {
+                    "target": "pi", "text": "native work", "idempotency_key": "shared-key-b"
+                }}}),
+                &context,
+            )
+            .unwrap(),
+        );
+        assert_eq!(native_second["ok"], true, "{native_second}");
+        assert_ne!(
+            native_second["task_id"], bridged_first["task_id"],
+            "{native_second}"
+        );
+
+        server.join().unwrap();
         std::fs::remove_dir_all(&root).ok();
     }
 }

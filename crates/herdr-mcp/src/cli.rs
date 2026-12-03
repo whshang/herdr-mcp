@@ -337,6 +337,7 @@ pub enum AgentCommand {
         on_budget: Option<String>,
         max_concurrent: Option<u64>,
         workspace_id: Option<String>,
+        machine: Option<String>,
         parent_session_ref: Option<String>,
         wait: bool,
         timeout_ms: u64,
@@ -359,6 +360,9 @@ pub enum AgentCommand {
     Ack {
         task_id: String,
     },
+    Reclaim {
+        task_id: String,
+    },
 }
 
 /// Local CLI parity for one-shot `spawn` dispatch facts. The runtime method
@@ -374,6 +378,7 @@ pub struct AgentDispatchSpawn {
     pub direction: Option<String>,
     pub startup_timeout_ms: Option<u64>,
     pub model: Option<String>,
+    pub keep: Option<bool>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1005,7 +1010,7 @@ fn parse_agent(args: &[String]) -> Result<Command, String> {
             // Two call shapes share one method name: reuse an existing agent
             // (`target`) or spawn one from `--spawn-*` facts. A spawn dispatch
             // has no target, so the first positional is the task text.
-            const USAGE: &str = "agent dispatch (<target> | --target <target>) <text> --parent <target> --idempotency-key <key> [--inject-task-identity] [--parent-session-ref REF] [--stall-after-ms N] [--max-runtime-ms N] [--on-budget notify|interrupt] [--max-concurrent 1..16] [--workspace-id ID] [--wait] [--timeout-ms N] | agent dispatch --spawn-kind KIND [--spawn-workspace W] [--spawn-cwd P] [--spawn-name N] [--spawn-model ALIAS] [--spawn-tab-label L] [--spawn-split-from PANE] [--spawn-direction right|down] [--spawn-startup-timeout-ms N] <text> --idempotency-key <key> [--parent <target>] [--inject-task-identity] [--stall-after-ms N] [--max-runtime-ms N] [--on-budget notify|interrupt] [--wait] [--timeout-ms N]";
+            const USAGE: &str = "agent dispatch (<target> | --target <target>) <text> --parent <target> --idempotency-key <key> [--machine <label-or-id>] [--inject-task-identity] [--parent-session-ref REF] [--stall-after-ms N] [--max-runtime-ms N] [--on-budget notify|interrupt] [--max-concurrent 1..16] [--workspace-id ID] [--wait] [--timeout-ms N] | agent dispatch --spawn-kind KIND [--spawn-workspace W] [--spawn-cwd P] [--spawn-name N] [--spawn-model ALIAS] [--spawn-keep] [--spawn-tab-label L] [--spawn-split-from PANE] [--spawn-direction right|down] [--spawn-startup-timeout-ms N] <text> --idempotency-key <key> [--parent <target>] [--inject-task-identity] [--stall-after-ms N] [--max-runtime-ms N] [--on-budget notify|interrupt] [--wait] [--timeout-ms N]";
             let mut target = None;
             let mut positionals: Vec<String> = Vec::new();
             let mut inject_task_identity = false;
@@ -1014,6 +1019,7 @@ fn parse_agent(args: &[String]) -> Result<Command, String> {
             let mut on_budget = None;
             let mut max_concurrent = None;
             let mut workspace_id = None;
+            let mut machine = None;
             let mut parent_session_ref = None;
             let mut parent_target = None;
             let mut idempotency_key = None;
@@ -1028,6 +1034,7 @@ fn parse_agent(args: &[String]) -> Result<Command, String> {
             let mut spawn_direction = None;
             let mut spawn_startup_timeout_ms = None;
             let mut spawn_model = None;
+            let mut spawn_keep = None;
             let mut index = 1;
             while index < args.len() {
                 let flag = args[index].as_str();
@@ -1052,6 +1059,10 @@ fn parse_agent(args: &[String]) -> Result<Command, String> {
                     }
                     "--workspace-id" => {
                         workspace_id = Some(dispatch_flag_value(args, index, flag)?);
+                        index += 2;
+                    }
+                    "--machine" => {
+                        machine = Some(dispatch_flag_value(args, index, flag)?);
                         index += 2;
                     }
                     "--stall-after-ms" => {
@@ -1169,6 +1180,10 @@ fn parse_agent(args: &[String]) -> Result<Command, String> {
                         spawn_model = Some(dispatch_flag_value(args, index, flag)?);
                         index += 2;
                     }
+                    "--spawn-keep" => {
+                        spawn_keep = Some(true);
+                        index += 1;
+                    }
                     flag => return Err(format!("unknown agent dispatch option '{flag}'")),
                 }
             }
@@ -1183,6 +1198,7 @@ fn parse_agent(args: &[String]) -> Result<Command, String> {
                     direction: spawn_direction,
                     startup_timeout_ms: spawn_startup_timeout_ms,
                     model: spawn_model,
+                    keep: spawn_keep,
                 })),
                 None => {
                     if spawn_workspace.is_some()
@@ -1193,6 +1209,7 @@ fn parse_agent(args: &[String]) -> Result<Command, String> {
                         || spawn_direction.is_some()
                         || spawn_startup_timeout_ms.is_some()
                         || spawn_model.is_some()
+                        || spawn_keep.is_some()
                     {
                         return Err(
                             "agent dispatch --spawn-* options require --spawn-kind KIND".to_owned()
@@ -1253,6 +1270,7 @@ fn parse_agent(args: &[String]) -> Result<Command, String> {
                 on_budget,
                 max_concurrent,
                 workspace_id,
+                machine,
                 parent_session_ref,
                 wait,
                 timeout_ms,
@@ -1318,6 +1336,14 @@ fn parse_agent(args: &[String]) -> Result<Command, String> {
                 return Err("agent ack requires <task_id>".to_owned());
             }
             Ok(Command::Agent(AgentCommand::Ack {
+                task_id: args[1].clone(),
+            }))
+        }
+        Some("reclaim") => {
+            if args.len() != 2 || args[1].is_empty() {
+                return Err("agent reclaim requires <task_id>".to_owned());
+            }
+            Ok(Command::Agent(AgentCommand::Reclaim {
                 task_id: args[1].clone(),
             }))
         }
@@ -3667,6 +3693,7 @@ mod tests {
                     on_budget: None,
                     max_concurrent: None,
                     workspace_id: None,
+                    machine: None,
                     parent_session_ref: enabled.then(|| "br_session".to_owned()),
                     wait: false,
                     timeout_ms: 25_000,
@@ -3758,6 +3785,7 @@ mod tests {
                     direction: Some("down".to_owned()),
                     startup_timeout_ms: Some(90_000),
                     model: None,
+                    keep: None,
                 })),
                 parent_target: None,
                 idempotency_key: "spawn-key".to_owned(),
@@ -3767,6 +3795,7 @@ mod tests {
                 on_budget: None,
                 max_concurrent: None,
                 workspace_id: None,
+                machine: None,
                 parent_session_ref: None,
                 wait: false,
                 timeout_ms: 25_000,

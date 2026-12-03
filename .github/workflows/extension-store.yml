@@ -43,20 +43,11 @@ jobs:
         run: node scripts/check-extension-version.mjs --strict
       - name: Store contract and browser regression gate
         run: |
-          npm run build
-          node --test \
-            tests/browser-control-plane.test.mjs \
-            tests/browser-extension-store-contract.test.mjs \
-            tests/browser-extension-store-listing.test.mjs \
-            tests/chatgpt-artifact-capture.test.mjs \
-            tests/continuity-journal.test.mjs \
-            tests/extension-auth.test.mjs \
-            tests/extension-local-auth.test.mjs \
-            tests/extension-native-host.test.mjs \
-            tests/extension-recovery.test.mjs \
-            tests/options-i18n.test.mjs \
-            tests/pack-extension.test.mjs \
-            tests/queued-insert.test.mjs
+          extension_tests=()
+          while IFS= read -r extension_test; do
+            [ -n "${extension_test}" ] && extension_tests+=("${extension_test}")
+          done < <(node scripts/select-ci-tests.mjs --list-extension-tests)
+          node --test "${extension_tests[@]}"
           node tests/manual/extension_smoke.mjs
           node tests/manual/background_bind_test.mjs
       - name: Build upload-ready Store package

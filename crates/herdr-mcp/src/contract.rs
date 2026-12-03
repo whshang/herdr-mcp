@@ -80,13 +80,31 @@ pub fn identity() -> Result<ContractIdentity, String> {
     identity_from_descriptor(&descriptor()?, tool_names().len())
 }
 
+#[cfg(test)]
+pub fn state_schema() -> Result<i64, String> {
+    state_schema_from_descriptor(&descriptor()?)
+}
+
 /// Identity of the immediately previous runtime execution contract (frozen
-/// epoch 4). The current binary never serves it; this accessor exists so the
+/// epoch 5). The current binary never serves it; this accessor exists so the
 /// frozen predecessor identity stays pinned by regression instead of drifting
 /// silently with the descriptor file.
 #[cfg(test)]
 pub fn previous_identity() -> Result<ContractIdentity, String> {
     identity_from_descriptor(&previous_descriptor()?, tool_names().len())
+}
+
+#[cfg(test)]
+pub fn previous_state_schema() -> Result<i64, String> {
+    state_schema_from_descriptor(&previous_descriptor()?)
+}
+
+#[cfg(test)]
+fn state_schema_from_descriptor(descriptor: &Value) -> Result<i64, String> {
+    i64::try_from(descriptor_u64(descriptor, "state_schema")?)
+        .ok()
+        .filter(|schema| *schema > 0)
+        .ok_or_else(|| format!("{DESCRIPTOR_NAME} descriptor state_schema is out of range"))
 }
 
 fn identity_from_descriptor(
@@ -237,7 +255,7 @@ fn shaped_tool_catalog(descriptor: &Value) -> Result<Vec<Value>, String> {
 mod tests {
     use super::*;
 
-    use crate::relay::contract::compute_contract_hash;
+    use crate::relay::contract::{compute_contract_hash, verify_contract_hash};
     use serde_json::json;
 
     #[test]
@@ -245,6 +263,7 @@ mod tests {
         let identity = identity().unwrap();
         assert_eq!(identity.epoch, 6);
         assert_eq!(identity.tool_count, 18);
+        assert_eq!(state_schema().unwrap(), crate::state_store::SCHEMA_VERSION);
         // The exact hash is pinned below by the descriptor's contract_hash;
         // recomputing it here guards against the descriptor and the shaped
         // catalog drifting apart.
@@ -261,6 +280,7 @@ mod tests {
         let previous = previous_identity().unwrap();
         assert_eq!(previous.epoch, 5);
         assert_eq!(previous.tool_count, 18);
+        assert_eq!(previous_state_schema().unwrap(), 16);
         assert_eq!(
             previous.hash,
             "sha256:fb1925844e873f12b609232890788c6297474433ac4bc7f003d73b1a3a60f030"
@@ -284,6 +304,7 @@ mod tests {
         );
         let frozen_v4: Value = serde_json::from_str(RUNTIME_EXEC_V4_JSON).unwrap();
         assert_eq!(frozen_v4["contract_epoch"], 4);
+        assert_eq!(frozen_v4["state_schema"], 15);
         assert_eq!(
             frozen_v4["contract_hash"],
             "sha256:1f4d272cedb3334b3e17e08080793f6ed81a03dccffba2f6434f149b10e2e135"
@@ -515,5 +536,44 @@ mod tests {
         assert!(names.contains(&"herdr_skill"));
         assert!(names.contains(&"herdr_prompt"));
         assert_eq!(tool_catalog().unwrap().len(), 18);
+    }
+
+    #[test]
+    fn epoch2_public_contract_hash_is_exact() {
+        // Embedded frozen public catalog; the canonical hash must be byte-exact.
+        let catalog = epoch2_tool_catalog().expect("embedded epoch2 tools");
+        let expected = "sha256:7da23ad2ec8e7703d6380062126ba797218bde9e7711138c6b3e0ca6592efbf8";
+        assert_eq!(compute_contract_hash(&catalog).unwrap(), expected);
+        assert!(verify_contract_hash(expected, &catalog));
+        // Order independence: a reversed catalog yields the same hash.
+        let mut rev = catalog.clone();
+        rev.reverse();
+        assert_eq!(compute_contract_hash(&rev).unwrap(), expected);
+    }
+
+    #[test]
+    fn current_runtime_exec_contract_hash_is_pinned() {
+        let catalog = tool_catalog().expect("embedded current runtime tools");
+        let identity = identity().expect("current runtime identity");
+        assert_eq!(identity.epoch, 6);
+        assert_eq!(compute_contract_hash(&catalog).unwrap(), identity.hash);
+        assert!(verify_contract_hash(&identity.hash, &catalog));
+        assert_eq!(
+            identity.hash,
+            "sha256:9221eb8c46009ed68f447b00fd3581ad7c9bd02d69053bd799f541937047ba6e"
+        );
+    }
+
+    #[test]
+    fn previous_runtime_exec_contract_hash_is_pinned() {
+        let catalog = previous_tool_catalog().expect("embedded previous runtime tools");
+        let identity = previous_identity().expect("previous runtime identity");
+        assert_eq!(identity.epoch, 5);
+        assert_eq!(compute_contract_hash(&catalog).unwrap(), identity.hash);
+        assert!(verify_contract_hash(&identity.hash, &catalog));
+        assert_eq!(
+            identity.hash,
+            "sha256:fb1925844e873f12b609232890788c6297474433ac4bc7f003d73b1a3a60f030"
+        );
     }
 }

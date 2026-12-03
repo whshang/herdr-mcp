@@ -1,14 +1,45 @@
 use crate::instance::InstanceId;
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use url::Url;
 
 pub const DEFAULT_RUNTIME_PORT: u16 = 8772;
 pub const DEFAULT_DEV_PORT: u16 = 8872;
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RuntimeBackend {
+    #[default]
+    #[serde(rename = "tui")]
+    Tui,
+    #[serde(rename = "herdr-core")]
+    HerdrCore,
+}
+
+impl RuntimeBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tui => "tui",
+            Self::HerdrCore => "herdr-core",
+        }
+    }
+
+    pub const fn is_default_tui(&self) -> bool {
+        matches!(self, Self::Tui)
+    }
+
+    pub fn parse_explicit(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "tui" => Ok(Self::Tui),
+            "herdr-core" => Ok(Self::HerdrCore),
+            other => Err(format!(
+                "invalid runtime backend '{other}': expected 'tui' or 'herdr-core' (no fallback between runtimes)"
+            )),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -38,7 +69,7 @@ impl UpdateChannel {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Config {
     pub runtime_port: u16,
-    pub runtime_backend: crate::runtime_adapter::RuntimeBackend,
+    pub runtime_backend: RuntimeBackend,
     pub runtime_herdr_core_socket: Option<String>,
     pub dev_port: u16,
     pub update_channel: UpdateChannel,
@@ -47,6 +78,27 @@ pub struct Config {
     pub edge_link_upstream_origin: Option<String>,
     pub edge_device_id: Option<String>,
     pub semantic: SemanticConfig,
+    pub terminals: TerminalsConfig,
+}
+
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TerminalsConfig {
+    /// Registered local tmux endpoints: alias -> absolute Unix socket path.
+    /// Unregistered sockets are never enumerated.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tmux: BTreeMap<String, String>,
+    /// Registered local Rex endpoints: alias -> absolute Unix socket path.
+    /// Unregistered sockets are never enumerated. One alias must never appear
+    /// in both backends (enforced by validation).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rex: BTreeMap<String, String>,
+}
+
+impl TerminalsConfig {
+    pub fn is_empty(&self) -> bool {
+        self.tmux.is_empty() && self.rex.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -92,13 +144,14 @@ struct JsonConfigInput {
     update: JsonUpdateInput,
     edge: JsonEdgeInput,
     semantic: SemanticConfig,
+    terminals: TerminalsConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct JsonRuntimeInput {
     port: Option<u16>,
-    backend: Option<crate::runtime_adapter::RuntimeBackend>,
+    backend: Option<RuntimeBackend>,
     herdr_core_socket: Option<String>,
 }
 
@@ -130,13 +183,15 @@ struct JsonConfigOutput<'a> {
     update: JsonUpdateOutput,
     edge: JsonEdgeOutput<'a>,
     semantic: &'a SemanticConfig,
+    #[serde(skip_serializing_if = "TerminalsConfig::is_empty")]
+    terminals: &'a TerminalsConfig,
 }
 
 #[derive(Serialize)]
 struct JsonRuntimeOutput<'a> {
     port: u16,
-    #[serde(skip_serializing_if = "crate::runtime_adapter::RuntimeBackend::is_default_tui")]
-    backend: crate::runtime_adapter::RuntimeBackend,
+    #[serde(skip_serializing_if = "RuntimeBackend::is_default_tui")]
+    backend: RuntimeBackend,
     #[serde(skip_serializing_if = "Option::is_none")]
     herdr_core_socket: Option<&'a str>,
 }
@@ -179,7 +234,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             runtime_port: DEFAULT_RUNTIME_PORT,
-            runtime_backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            runtime_backend: RuntimeBackend::Tui,
             runtime_herdr_core_socket: None,
             dev_port: DEFAULT_DEV_PORT,
             update_channel: UpdateChannel::Stable,
@@ -188,6 +243,7 @@ impl Default for Config {
             edge_link_upstream_origin: None,
             edge_device_id: None,
             semantic: SemanticConfig::default(),
+            terminals: TerminalsConfig::default(),
         }
     }
 }
@@ -337,6 +393,7 @@ impl Config {
                 device_id: self.edge_device_id.as_deref(),
             },
             semantic: &self.semantic,
+            terminals: &self.terminals,
         };
         let mut rendered = serde_json::to_string_pretty(&output)
             .expect("serializing herdr-mcp config cannot fail");
@@ -354,22 +411,14 @@ impl Config {
         redacted.render()
     }
 
+    /// Persists the config through the same atomic path as every other writer:
+    /// validation first, then a `0o600` same-directory temporary file renamed
+    /// over the target. A crash, a failed validation, or a full disk therefore
+    /// never leaves a truncated or world-readable `config.json` behind, and an
+    /// existing valid file is never destroyed by a rejected update.
     pub(crate) fn save(&self, path: &Path) -> Result<(), String> {
         validate_config(self)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                format!(
-                    "cannot create config directory {}: {error}",
-                    parent.display()
-                )
-            })?;
-        }
-        fs::write(path, self.render())
-            .map_err(|error| format!("cannot write config {}: {error}", path.display()))?;
-        #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("cannot secure config {}: {error}", path.display()))?;
-        Ok(())
+        write_json_config(path, self)
     }
 
     pub fn set_edge_public_origin(&mut self, origin: &str) -> Result<(), String> {
@@ -465,8 +514,54 @@ fn parse_json(content: &str, instance: &InstanceId) -> Result<Config, String> {
         config.edge_device_id = Some(normalize_device_id(&device_id)?);
     }
     config.semantic = input.semantic;
+    config.terminals = input.terminals;
     validate_config(&config)?;
     Ok(config)
+}
+
+/// A same-directory temporary path for `path`.
+///
+/// The suffix carries the process id and a per-process counter so two writers
+/// (or two threads) never share one temporary file, and the temporary stays in
+/// the target directory so `rename(2)` stays atomic on the same filesystem. A
+/// target without an extension keeps its whole name, so `config` never turns
+/// into a stray `config.tmp` that would collide with an unrelated file.
+fn temporary_config_path(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let unique = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let mut name = path
+        .file_name()
+        .map(OsString::from)
+        .unwrap_or_else(|| OsString::from("config.json"));
+    name.push(format!(".tmp-{}-{unique}", std::process::id()));
+    path.with_file_name(name)
+}
+
+/// Writes `bytes` to a freshly created `0o600` file and flushes it to disk.
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("cannot create temporary config {}: {error}", path.display()))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| {
+            format!(
+                "cannot persist temporary config {}: {error}",
+                path.display()
+            )
+        })
 }
 
 fn write_json_config(path: &Path, config: &Config) -> Result<(), String> {
@@ -478,15 +573,16 @@ fn write_json_config(path: &Path, config: &Config) -> Result<(), String> {
             )
         })?;
     }
-    let temp = path.with_extension("json.tmp");
-    fs::write(&temp, config.render())
-        .map_err(|error| format!("cannot write config {}: {error}", temp.display()))?;
-    #[cfg(unix)]
-    fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))
-        .map_err(|error| format!("cannot secure config {}: {error}", temp.display()))?;
-    fs::rename(&temp, path)
-        .map_err(|error| format!("cannot activate config {}: {error}", path.display()))?;
-    Ok(())
+    let rendered = config.render();
+    let temp = temporary_config_path(path);
+    if let Err(error) = write_private_file(&temp, rendered.as_bytes()) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    fs::rename(&temp, path).map_err(|error| {
+        let _ = fs::remove_file(&temp);
+        format!("cannot activate config {}: {error}", path.display())
+    })
 }
 
 fn parse_legacy_toml(content: &str, instance: &InstanceId) -> Result<Config, String> {
@@ -584,6 +680,70 @@ fn validate_config(config: &Config) -> Result<(), String> {
                 route.name
             ));
         }
+    }
+    for (alias, socket_path) in &config.terminals.tmux {
+        validate_terminal_endpoint_alias(alias, "terminals.tmux")?;
+        validate_terminal_socket_path(alias, socket_path, "terminals.tmux")?;
+    }
+    for (alias, socket_path) in &config.terminals.rex {
+        validate_terminal_endpoint_alias(alias, "terminals.rex")?;
+        validate_terminal_socket_path(alias, socket_path, "terminals.rex")?;
+        // One alias must never name endpoints on both backends: every read
+        // route would become ambiguous and a silent cross-backend mismatch.
+        if config.terminals.tmux.contains_key(alias) {
+            return Err(format!(
+                "terminal endpoint alias '{alias}' is registered in both terminals.tmux and terminals.rex; aliases must be unique across backends"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_terminal_endpoint_alias(alias: &str, namespace: &str) -> Result<(), String> {
+    let mut bytes = alias.bytes();
+    let Some(first) = bytes.next() else {
+        return Err(format!("{namespace} alias must not be empty"));
+    };
+    if alias.len() > 64
+        || !first.is_ascii_alphanumeric()
+        || !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        || alias.eq_ignore_ascii_case("all")
+    {
+        return Err(format!(
+            "{namespace} alias '{alias}' must start with an ASCII letter/digit, use only letters, digits, '_' or '-' (max 64 chars), and not be 'all'"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_terminal_socket_path(
+    alias: &str,
+    socket_path: &str,
+    namespace: &str,
+) -> Result<(), String> {
+    if socket_path.is_empty()
+        || socket_path.len() > 1024
+        || socket_path.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "{namespace}.{alias} socket path must be non-empty, <= 1024 bytes, and control-free"
+        ));
+    }
+    let path = Path::new(socket_path);
+    if !path.is_absolute() {
+        // `ssh://`/`tcp://`/`ws://`-style endpoint strings are never absolute
+        // local paths, so this one check also refuses non-local transports.
+        return Err(format!(
+            "{namespace}.{alias} socket path must be an absolute local Unix socket path (remote transports such as ssh/tcp/ws are unsupported)"
+        ));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(format!(
+            "{namespace}.{alias} socket path must not contain '..'"
+        ));
     }
     Ok(())
 }
@@ -695,6 +855,8 @@ fn binary_is_prerelease() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn parse(content: &str) -> Result<Config, String> {
         parse_legacy_toml(content, &InstanceId::default_instance())
@@ -894,7 +1056,7 @@ mod tests {
     fn rendered_config_round_trips() {
         let config = Config {
             runtime_port: 9000,
-            runtime_backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            runtime_backend: RuntimeBackend::Tui,
             runtime_herdr_core_socket: None,
             dev_port: 9001,
             update_channel: UpdateChannel::Preview,
@@ -913,6 +1075,7 @@ mod tests {
                     max_tokens_per_second: None,
                 }],
             },
+            terminals: TerminalsConfig::default(),
         };
         assert_eq!(
             parse_json(&config.render(), &InstanceId::default_instance()).unwrap(),
@@ -1068,6 +1231,105 @@ device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn unique_save_root(label: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "herdr-config-save-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn temp_leftovers(root: &Path, target: &std::ffi::OsStr) -> Vec<String> {
+        fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != target)
+            .map(|name| name.to_string_lossy().to_string())
+            .collect()
+    }
+
+    /// `Config::save` writes provider credentials (semantic `api_key`), so it
+    /// must never expose a partially written or group-readable file, never
+    /// leave a temporary behind, and never destroy a valid file when the new
+    /// config is rejected.
+    #[test]
+    fn save_replaces_config_atomically_with_owner_only_permissions_and_no_leftovers() {
+        let root = unique_save_root("atomic");
+        let path = root.join("config.json");
+        let instance = InstanceId::default_instance();
+
+        let mut config = Config {
+            runtime_port: 9101,
+            ..Config::default()
+        };
+        config.save(&path).unwrap();
+        assert_eq!(
+            Config::load_for_instance(&path, &instance)
+                .unwrap()
+                .runtime_port,
+            9101
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), config.render());
+        assert!(
+            temp_leftovers(&root, std::ffi::OsStr::new("config.json")).is_empty(),
+            "a first save must not leave a temporary file"
+        );
+
+        // Overwriting an existing file replaces it entirely instead of
+        // rewriting in place, so a concurrent reader never sees a truncated
+        // config and no stale bytes survive a shorter render.
+        config.runtime_port = 9102;
+        config.save(&path).unwrap();
+        assert_eq!(
+            Config::load_for_instance(&path, &instance)
+                .unwrap()
+                .runtime_port,
+            9102
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), config.render());
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "a config carrying an api_key must stay owner-only after a replace"
+        );
+        assert!(
+            temp_leftovers(&root, std::ffi::OsStr::new("config.json")).is_empty(),
+            "a replacing save must not leave a temporary file"
+        );
+
+        // A rejected config leaves the accepted file byte-for-byte intact.
+        let before = fs::read_to_string(&path).unwrap();
+        let mut invalid = Config::default();
+        invalid
+            .terminals
+            .tmux
+            .insert("all".to_owned(), "/tmp/herdr-tmux.sock".to_owned());
+        let error = invalid.save(&path).unwrap_err();
+        assert!(error.contains("'all'"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+        // A target without an extension keeps its own name for the temporary
+        // and still replaces atomically in the same directory.
+        let extensionless_root = unique_save_root("atomic-extensionless");
+        let extensionless = extensionless_root.join("config");
+        config.save(&extensionless).unwrap();
+        assert_eq!(fs::read_to_string(&extensionless).unwrap(), config.render());
+        assert_eq!(
+            fs::read_dir(&extensionless_root).unwrap().count(),
+            1,
+            "an extensionless target must not leave a temporary file"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&extensionless_root);
+    }
+
     #[test]
     fn normalizes_device_id_case_without_accepting_ambiguous_ulid_chars() {
         assert_eq!(
@@ -1088,7 +1350,7 @@ device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
         );
 
         let hc_cfg = Config {
-            runtime_backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+            runtime_backend: RuntimeBackend::HerdrCore,
             runtime_herdr_core_socket: Some("/tmp/hc-test/default.sock".to_owned()),
             ..Config::default()
         };
@@ -1106,5 +1368,104 @@ device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
             .is_err(),
             "unknown runtime.backend must fail closed without fallback"
         );
+    }
+
+    #[test]
+    fn terminals_tmux_config_round_trips_and_validates_aliases_and_absolute_sockets() {
+        let default_rendered = Config::default().render();
+        assert!(
+            !default_rendered.contains("\"terminals\""),
+            "empty terminals config must be omitted for rollback compatibility: {default_rendered}"
+        );
+
+        let mut cfg = Config::default();
+        cfg.terminals
+            .tmux
+            .insert("work".to_owned(), "/tmp/tmux-work.sock".to_owned());
+        let rendered = cfg.render();
+        assert!(rendered.contains("\"terminals\""));
+        assert_eq!(
+            parse_json(&rendered, &InstanceId::default_instance()).unwrap(),
+            cfg
+        );
+
+        for invalid in [
+            r#"{"terminals":{"tmux":{"work":"relative/tmux.sock"}}}"#,
+            r#"{"terminals":{"tmux":{"work":"/tmp/../etc/tmux.sock"}}}"#,
+            r#"{"terminals":{"tmux":{"all":"/tmp/tmux.sock"}}}"#,
+            r#"{"terminals":{"tmux":{"bad:alias":"/tmp/tmux.sock"}}}"#,
+            r#"{"terminals":{"tmux":{"":"/tmp/tmux.sock"}}}"#,
+        ] {
+            assert!(
+                parse_json(invalid, &InstanceId::default_instance()).is_err(),
+                "expected invalid terminals.tmux config: {invalid}"
+            );
+        }
+
+        // rex endpoints follow the same registration rules.
+        let mut rex_cfg = Config::default();
+        rex_cfg
+            .terminals
+            .rex
+            .insert("work".to_owned(), "/tmp/rex-work.sock".to_owned());
+        let rex_rendered = rex_cfg.render();
+        assert!(rex_rendered.contains("\"rex\""));
+        assert_eq!(
+            parse_json(&rex_rendered, &InstanceId::default_instance()).unwrap(),
+            rex_cfg
+        );
+        // A mixed config round-trips both backends under one `terminals` section.
+        let mut mixed_cfg = Config::default();
+        mixed_cfg
+            .terminals
+            .tmux
+            .insert("work".to_owned(), "/tmp/tmux-work.sock".to_owned());
+        mixed_cfg
+            .terminals
+            .rex
+            .insert("shell".to_owned(), "/tmp/rex-shell.sock".to_owned());
+        assert_eq!(
+            parse_json(&mixed_cfg.render(), &InstanceId::default_instance()).unwrap(),
+            mixed_cfg
+        );
+
+        for invalid in [
+            // Relative paths, protocol-prefixed non-local transports, and `..`
+            // are refused identically for rex endpoints.
+            r#"{"terminals":{"rex":{"work":"relative/rex.sock"}}}"#,
+            r#"{"terminals":{"rex":{"work":"ssh://host/rex.sock"}}}"#,
+            r#"{"terminals":{"rex":{"work":"tcp://127.0.0.1:9000"}}}"#,
+            r#"{"terminals":{"rex":{"work":"ws://127.0.0.1/rex"}}}"#,
+            r#"{"terminals":{"rex":{"work":"/tmp/../etc/rex.sock"}}}"#,
+            r#"{"terminals":{"rex":{"all":"/tmp/rex.sock"}}}"#,
+            r#"{"terminals":{"rex":{"bad:alias":"/tmp/rex.sock"}}}"#,
+            r#"{"terminals":{"rex":{"bad.alias":"/tmp/rex.sock"}}}"#,
+            r#"{"terminals":{"rex":{"":"/tmp/rex.sock"}}}"#,
+            // The same alias must never exist on both backends: routing would
+            // become ambiguous, so registration validation fails closed.
+            r#"{"terminals":{"tmux":{"work":"/tmp/tmux-work.sock"},"rex":{"work":"/tmp/rex-work.sock"}}}"#,
+        ] {
+            assert!(
+                parse_json(invalid, &InstanceId::default_instance()).is_err(),
+                "expected invalid terminals.rex config: {invalid}"
+            );
+        }
+        // Empty rex map is omitted from serialization exactly like empty tmux.
+        assert!(
+            !Config::default().render().contains("\"rex\""),
+            "empty rex config must be omitted"
+        );
+
+        // Unknown top-level keys (e.g. typos like `runtmie` or `terminlas`) must fail closed.
+        for unknown_top in [
+            r#"{"runtmie":{"backend":"herdr-core"}}"#,
+            r#"{"terminlas":{"tmux":{"work":"/tmp/tmux.sock"}}}"#,
+            r#"{"runtime":{"port":8772},"future_section":{"enabled":true}}"#,
+        ] {
+            assert!(
+                parse_json(unknown_top, &InstanceId::default_instance()).is_err(),
+                "expected unknown top-level config to fail closed: {unknown_top}"
+            );
+        }
     }
 }
