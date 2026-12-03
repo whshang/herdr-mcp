@@ -2626,6 +2626,12 @@ fn service_environment(
     // variable is absent (`skill.rs`). An explicit operator value is still
     // carried over, but not the retired manufacturer defaults, so a stale pin
     // cannot outlive the default it came from on every regenerated plist.
+    //
+    // The only signal available for "operator wrote this" is the value itself,
+    // so a hand-written `HERDR_MCP_CONTRACT_PROFILE=epoch2` is indistinguishable
+    // from the old installer default and is dropped the same way (the runtime
+    // falls back to `current`); a plist is only rewritten when the generation
+    // changes, so an unchanged install keeps its current environment.
     for (key, retired) in [
         ("HERDR_MCP_CONTRACT_PROFILE", "epoch2"),
         ("HERDR_SKILL_NETWORK", "1"),
