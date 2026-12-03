@@ -134,42 +134,23 @@ run_node() {
   RUNTIME_STARTED=0
 }
 
-run_git_diff_check_bounded() {
-  local out err pid i status
-  out="$(mktemp /tmp/herdr-git-diff.XXXXXX)"
-  err="${out}.err"
-  GIT_PAGER=cat PAGER=cat git -c diff.external= diff --no-ext-diff --check </dev/null >"${out}" 2>"${err}" &
-  pid=$!
-  for i in $(seq 1 40); do
-    if ! kill -0 "${pid}" 2>/dev/null; then
-      if wait "${pid}"; then
-        cat "${out}"
-        rm -f "${out}" "${err}"
-        return 0
-      else
-        status=$?
-        cat "${out}"
-        cat "${err}" >&2
-        rm -f "${out}" "${err}"
-        return "${status}"
-      fi
-    fi
-    sleep 0.25
-  done
-  log "git diff --check exceeded 10s; terminating exact pid=${pid}"
-  kill -TERM "${pid}" 2>/dev/null || true
-  for i in $(seq 1 10); do
-    kill -0 "${pid}" 2>/dev/null || break
-    sleep 0.1
-  done
-  if kill -0 "${pid}" 2>/dev/null; then
-    kill -KILL "${pid}" 2>/dev/null || true
+# Whitespace/conflict-marker hygiene over the commit range this tree actually
+# has. `ci.yml` checks out with `fetch-depth: 2`, so the previous commit is the
+# only guaranteed ancestor; a release verification with full history may export
+# BASE instead. Each branch keeps the check bounded and non-interactive by
+# disabling the pager and any configured external diff driver.
+run_git_diff_check() {
+  local base="${BASE:-}" range=""
+  if [ -n "${base}" ] && git rev-parse --verify --quiet "${base}^{commit}" >/dev/null; then
+    range="${base}...HEAD"
+  elif git rev-parse --verify --quiet 'HEAD~1^{commit}' >/dev/null; then
+    range='HEAD~1...HEAD'
   fi
-  wait "${pid}" 2>/dev/null || true
-  cat "${out}"
-  cat "${err}" >&2
-  rm -f "${out}" "${err}"
-  fail 'git diff --check timed out after 10s'
+  local args=(--no-ext-diff --check)
+  if [ -n "${range}" ]; then
+    args+=("${range}")
+  fi
+  GIT_PAGER=cat PAGER=cat git -c diff.external= diff "${args[@]}"
 }
 
 run_hygiene() {
@@ -183,10 +164,8 @@ run_hygiene() {
     scripts/release-gate.sh \
     scripts/sign-macos-release.sh \
     scripts/macos-signed-launchd-uat.sh
-  log 'Package surface'
-  npm pack --dry-run
   log 'Diff hygiene'
-  run_git_diff_check_bounded
+  run_git_diff_check
 }
 
 cd "${ROOT}"

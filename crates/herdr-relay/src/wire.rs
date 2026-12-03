@@ -16,13 +16,13 @@
 //! - adapter-internal shape mismatches fail closed and are never emitted as a
 //!   relay wire error code.
 
-use crate::relay::protocol::{
+use crate::protocol::{
     CancelAckMessage, CancelMessage, DeliveryState, HeartbeatMessage, HelloAckMessage,
     HelloAckOutcome, HelloMessage, MessageKind, OptionalNullable, RelayEnvelope, RelayMessage,
     ResumeState, ResumeSummary, RuntimeContractInfo, StatusFields, StatusMessage, ToolErrorMessage,
     ToolRequestMessage, ToolResultMessage,
 };
-use crate::relay::validation::{
+use crate::validation::{
     RelayValidationOptions, check_frame_bytes, normalize_options, parse_relay_frame,
     validate_relay_message,
 };
@@ -637,7 +637,7 @@ pub fn build_compact_oversized_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::relay::protocol::RelayMessage;
+    use crate::protocol::RelayMessage;
     use serde_json::json;
 
     fn n(value: u64) -> Number {
@@ -667,7 +667,7 @@ mod tests {
     #[test]
     fn shared_node_adapter_builder_fixture_matches_rust_builders_exactly() {
         let fixture: Value = serde_json::from_str(include_str!(
-            "../../../../tests/fixtures/relay-adapter-builders.json"
+            "../../../tests/fixtures/relay-adapter-builders.json"
         ))
         .expect("shared relay adapter fixture");
         let runtime =
@@ -768,7 +768,7 @@ mod tests {
     #[test]
     fn shared_node_adapter_inbound_fixture_remains_valid_for_typed_decode() {
         let fixture: Value = serde_json::from_str(include_str!(
-            "../../../../tests/fixtures/relay-adapter-builders.json"
+            "../../../tests/fixtures/relay-adapter-builders.json"
         ))
         .expect("shared relay adapter fixture");
         let cases = fixture
@@ -814,7 +814,7 @@ mod tests {
     #[test]
     fn shared_protocol_fixture_round_trips_through_validated_typed_decode() {
         let fixture: Value = serde_json::from_str(include_str!(
-            "../../../../tests/fixtures/relay-protocol-shared.json"
+            "../../../tests/fixtures/relay-protocol-shared.json"
         ))
         .expect("shared relay protocol fixture");
         let messages = fixture

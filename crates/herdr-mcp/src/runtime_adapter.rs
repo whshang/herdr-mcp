@@ -12,10 +12,11 @@
 //!    and remote binary/daemon mutation surfaces (`machine.add`, `server.stop`, etc.) are refused.
 
 use crate::config::Config;
+pub use crate::config::RuntimeBackend;
 use crate::herdr::HerdrClient;
 use crate::paths::RuntimePaths;
 use base64::Engine as _;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -117,38 +118,6 @@ fn hc_forwarding_refusal(method: &str) -> Option<String> {
         ));
     }
     None
-}
-
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum RuntimeBackend {
-    #[default]
-    #[serde(rename = "tui")]
-    Tui,
-    #[serde(rename = "herdr-core")]
-    HerdrCore,
-}
-
-impl RuntimeBackend {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Tui => "tui",
-            Self::HerdrCore => "herdr-core",
-        }
-    }
-
-    pub const fn is_default_tui(&self) -> bool {
-        matches!(self, Self::Tui)
-    }
-
-    pub fn parse_explicit(raw: &str) -> Result<Self, String> {
-        match raw.trim() {
-            "tui" => Ok(Self::Tui),
-            "herdr-core" => Ok(Self::HerdrCore),
-            other => Err(format!(
-                "invalid runtime backend '{other}': expected 'tui' or 'herdr-core' (no fallback between runtimes)"
-            )),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -2164,6 +2133,12 @@ impl AdmittedBackendConfig {
     #[cfg(test)]
     pub(crate) fn config_parse_count(&self) -> u64 {
         self.selection_cache.parses.load(Ordering::Relaxed)
+    }
+
+    /// Read the pinned config file without mutating or migrating it.
+    pub(crate) fn read_only_config(&self) -> Result<crate::config::Config, String> {
+        crate::config::Config::read_only_for_instance(&self.config_file, &self.instance)
+            .map(|(config, _)| config)
     }
 }
 
@@ -6016,8 +5991,10 @@ mod tests {
         /// itself is covered by the test above.
         #[test]
         fn refuses_a_peer_with_another_effective_uid() {
+            // temp-socket-path-only: this path only appears in the refusal
+            // message; nothing is bound or created, so a guard here would
+            // delete a socket another process might own.
             let socket = PathBuf::from("/tmp/herdr-core-peer-foreign.sock");
-            let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
             let error = ensure_hc_peer_uid(
                 hc_current_effective_uid() + 1,
                 hc_current_effective_uid(),
@@ -8104,16 +8081,12 @@ mod tests {
         };
 
         // Ledger write-intent classification: send is write-intent; the 4 read methods are read-only.
-        assert!(
-            !crate::durable_request_ledger::is_read_only_client_request_method(
-                crate::progressive_skills::CORE_TERMINALS_SEND_METHOD
-            )
-        );
-        assert!(
-            crate::durable_request_ledger::is_read_only_client_request_method(
-                crate::progressive_skills::CORE_TERMINALS_READ_METHOD
-            )
-        );
+        assert!(!crate::mcp::is_read_only_client_request_method(
+            crate::progressive_skills::CORE_TERMINALS_SEND_METHOD
+        ));
+        assert!(crate::mcp::is_read_only_client_request_method(
+            crate::progressive_skills::CORE_TERMINALS_READ_METHOD
+        ));
 
         // 0. Obtain live target_ref
         let status = herdr_core_explicit_readonly_call(

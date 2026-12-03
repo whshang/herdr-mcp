@@ -8,7 +8,7 @@ on:
       - "Cargo.lock"
       - "Cargo.toml"
       - "rust-toolchain.toml"
-      - "crates/herdr-mcp/**"
+      - "crates/**"
       - "contracts/**"
       - "assets/**"
       - "edge/cloudflare/**"
@@ -22,7 +22,7 @@ on:
       - "Cargo.lock"
       - "Cargo.toml"
       - "rust-toolchain.toml"
-      - "crates/herdr-mcp/**"
+      - "crates/**"
       - "contracts/**"
       - "assets/**"
       - "edge/cloudflare/**"
@@ -54,20 +54,29 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      # `rust-toolchain.toml` is the single source of truth for the channel;
+      # resolving it once keeps the install, probe, and build steps in sync.
+      - name: Resolve pinned Rust toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $match = [regex]::Match((Get-Content rust-toolchain.toml -Raw), '(?m)^\s*channel\s*=\s*"([^"]+)"')
+          if (-not $match.Success) { throw "rust-toolchain.toml does not declare a channel" }
+          Add-Content -Path $env:GITHUB_ENV -Value "RUST_TOOLCHAIN=$($match.Groups[1].Value)"
       - name: Install pinned Rust toolchain
         shell: pwsh
-        run: rustup toolchain install 1.97.1 --profile minimal
+        run: rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
       - name: Configure Rust compiler cache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Verify Codex local history paths
         shell: pwsh
         run: |
           $probe = Join-Path $env:RUNNER_TEMP "codex-history-path-probe.exe"
-          rustup run 1.97.1 rustc crates/herdr-mcp/examples/codex-history-path-probe.rs -o $probe
+          rustup run $env:RUST_TOOLCHAIN rustc crates/herdr-mcp/examples/codex-history-path-probe.rs -o $probe
           & $probe
       - name: Build Windows UAT candidate
         shell: pwsh
-        run: cargo +1.97.1 build --locked --release -p herdr-mcp --target x86_64-pc-windows-msvc
+        run: cargo "+$env:RUST_TOOLCHAIN" build --locked --release -p herdr-mcp --target x86_64-pc-windows-msvc
       - name: Windows user-process lifecycle and Herdr recovery smoke
         shell: pwsh
         run: |

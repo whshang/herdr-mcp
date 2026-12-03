@@ -3373,6 +3373,10 @@ async fn post_mcp(
         .or_else(|| crate::observability::request_id_from_jsonrpc_id(request.get("id")));
     let context_request_id = wire_request_id.clone();
 
+    let caller_transport_is_relay = relay_transport(&headers) == "relay"
+        || (!state.trusted_extension_ipc
+            && peer_addr.is_some_and(|peer| !peer.ip().to_canonical().is_loopback()));
+
     let blocking_state = state.clone();
     let blocking_request = request.clone();
     let handled = tokio::task::spawn_blocking(move || {
@@ -3407,6 +3411,7 @@ async fn post_mcp(
             runtime_backend: &blocking_state.runtime_backend,
             admitted_config: Some(&blocking_state.admitted_config),
             trusted_local_ipc: blocking_state.trusted_extension_ipc,
+            caller_transport_is_relay,
         };
         let response = mcp::handle(&blocking_request, &context);
         (response, dispatch_started_ms)

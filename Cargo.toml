@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/herdr-mcp"]
+members = ["crates/herdr-mcp", "crates/herdr-relay"]
 resolver = "3"
 
 # `split-debuginfo` is intentionally not set: macOS already defaults to
@@ -13,10 +13,6 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 1
 debug = false
-
-[profile.debugging]
-inherits = "dev"
-debug = true
 
 [profile.release]
 lto = "thin"

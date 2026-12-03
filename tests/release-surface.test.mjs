@@ -108,6 +108,8 @@ test("Rust release verification consumes the shared gate with bounded runtime cl
   const release = await readFile(join(ROOT, ".github/workflows/rust-release.yml"), "utf8");
   const gate = await readFile(join(ROOT, "scripts/release-gate.sh"), "utf8");
   assert.match(release, /scripts\/release-gate\.sh full/);
+  assert.match(release, /rust-toolchain\.toml/);
+  assert.doesNotMatch(release, /1\.97\.1/, "release builds must read the channel from rust-toolchain.toml");
   assert.match(
     release,
     /verify:[\s\S]*?fetch-depth:\s*0[\s\S]*?scripts\/release-gate\.sh full/,
@@ -273,12 +275,16 @@ test("user Linux CI stays schedulable | Given the CI workflow | When Linux jobs 
     "CI rust and test must both use ubuntu-latest",
   );
   assert.doesNotMatch(ci, /self-hosted|herdr-box/);
-  assert.match(ci, /rustup toolchain install 1\.97\.1 --profile minimal --component clippy,rustfmt/);
+  assert.match(ci, /rust-toolchain\.toml/);
+  assert.match(ci, /rustup toolchain install "\$toolchain" --profile minimal --component clippy,rustfmt/);
+  assert.doesNotMatch(ci, /1\.97\.1/, "the Rust channel must come from rust-toolchain.toml, not a literal");
   assert.match(ci, /node-version:\s*22/);
   assert.match(ci, /deno-version:\s*v2\.x/);
   assert.match(ci, /mozilla-actions\/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba/);
   assert.match(windows, /runs-on:\s*windows-2025/);
   assert.doesNotMatch(windows, /ubuntu-latest|herdr-box/);
+  assert.match(windows, /rust-toolchain\.toml/);
+  assert.doesNotMatch(windows, /1\.97\.1/, "the Windows candidate must read the channel from rust-toolchain.toml");
 });
 
 test("CI Rust gate uses a trusted-main-only shared compiler cache", async () => {
@@ -315,7 +321,7 @@ test("user changes unrelated code | Given the Windows candidate workflow | When 
   const windows = await readFile(join(ROOT, ".github/workflows/windows-candidate.yml"), "utf8");
   assert.doesNotMatch(ci, /^\s{2}windows:\s*$/m, "ordinary CI must not unconditionally schedule Windows");
   for (const path of [
-    "crates/herdr-mcp/**",
+    "crates/**",
     "contracts/**",
     "assets/**",
     "Cargo.lock",

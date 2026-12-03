@@ -223,100 +223,6 @@ pub fn preferred_client_request_id(wire_request_id: Option<&str>) -> String {
         .unwrap_or_else(next_request_id)
 }
 
-/// Fail-closed read-only classification for `herdr_call` methods. Only
-/// methods that are replay-safe *and* provably side-effect free belong here;
-/// everything else — including unknown methods — is a write. The
-/// classification decides what happens when no durable caller scope is
-/// available: writes are refused (`durable_caller_scope_unavailable`), reads
-/// may fall back to the existing in-memory ledger.
-pub fn is_read_only_client_request_method(method: &str) -> bool {
-    use crate::progressive_skills as skills;
-    if method.trim().eq_ignore_ascii_case("server.status") {
-        return true;
-    }
-    matches!(
-        method,
-        skills::REQUEST_STATUS_METHOD
-            | skills::LOCAL_LIST_METHOD
-            | skills::LOCAL_DESCRIBE_METHOD
-            | skills::LOCAL_LOAD_METHOD
-            | skills::GITHUB_STATUS_METHOD
-            | skills::CLEANUP_PREVIEW_METHOD
-            | skills::BROWSER_ENDPOINT_LIST_METHOD
-            | skills::BROWSER_ENDPOINT_INSPECT_METHOD
-            | skills::BROWSER_RESOURCE_LIST_METHOD
-            | skills::BROWSER_RESOURCE_INSPECT_METHOD
-            | skills::WORK_MEMORY_SEARCH_METHOD
-            | skills::WORK_MEMORY_RESUME_METHOD
-            | skills::BILIBILI_VIDEO_TRANSCRIPT_METHOD
-            | skills::DOUBAO_IMAGE_STATUS_METHOD
-            | skills::X_SEARCH_POSTS_METHOD
-            | skills::X_THREAD_READ_METHOD
-            | crate::codex_history::LIST_METHOD
-            | crate::codex_history::READ_METHOD
-            | crate::prompt::AGENT_TASK_STATUS_METHOD
-            | crate::prompt::AGENT_TASK_INBOX_METHOD
-            | crate::prompt::decision_gates::STATUS
-            | skills::TEXT_READ_METHOD
-            | skills::CORE_STATUS_METHOD
-            | skills::CORE_TERMINALS_LIST_METHOD
-            | skills::CORE_TERMINALS_GET_METHOD
-            | skills::CORE_TERMINALS_READ_METHOD
-    )
-}
-
-/// Derive the restart-stable caller scope for a dispatch, or `None` when no
-/// persistent caller identity is resolvable.
-///
-/// - Browser caller: requires both the session identity and the WebChat
-///   authorization; resolves through the durable caller-session tables to a
-///   stable `session_ref`. Local-device sessions get the explicit
-///   `device_local` marker so `None` and cross-device `Some(device_id)` never
-///   collapse into one scope. An unresolvable or unvalidated session yields
-///   `None` — never a fallback to the opaque session string, which is not a
-///   restart-stable identity.
-/// - Non-browser caller: the enrolled `edge_device_id` from local config.
-/// - A verified lease holder binds an extra `|lease:<sha256>` segment; it is
-///   never an identity on its own and the lease token never enters the scope.
-pub fn durable_caller_scope(
-    context: &crate::mcp::RuntimeContext<'_>,
-    store: &StateStore,
-) -> Option<String> {
-    let base = if context.caller_browser_session.is_some() {
-        match context.caller_webchat_authorization {
-            Some(authorization) => {
-                let session = context.caller_browser_session?;
-                match store.resolve_browser_caller_session_qualified(
-                    &authorization.principal_ref,
-                    &session.provider,
-                    &session.opaque_session_id,
-                ) {
-                    Ok(Some((session_ref, owning_device_id))) => Some(format!(
-                        "browser:{}:{}:{}",
-                        session.provider,
-                        session_ref,
-                        owning_device_id.unwrap_or_else(|| "device_local".to_owned())
-                    )),
-                    Ok(None) | Err(_) => None,
-                }
-            }
-            // A browser-shaped caller without a resolvable principal has no
-            // persistent identity; do not relabel it as a local caller.
-            None => None,
-        }
-    } else {
-        context
-            .local_device_id
-            .map(|device_id| format!("local:{device_id}"))
-    };
-    base.map(|scope| match context.caller_lease_holder_id {
-        Some(holder) if !holder.is_empty() => {
-            format!("{scope}|lease:{}", sha256_hex(holder))
-        }
-        _ => scope,
-    })
-}
-
 /// Parsed + precomputed durable identity for one `client_request_id`
 /// submission. Reused by `begin` and `settle` so both operate on identical
 /// fingerprints.
@@ -1257,28 +1163,13 @@ mod tests {
     /// for a fresh read.
     #[test]
     fn user_read_given_read_only_settled_when_ttl_passes_then_pruned_and_rereserved() {
+        let method = "herdr_mcp.request.status";
         let dir = temp_state_dir();
         let params = json!({});
         let mut store = open_store(&dir);
-        let ids = client_request_ids(
-            KIND,
-            SCOPE_A,
-            crate::progressive_skills::REQUEST_STATUS_METHOD,
-            &params,
-            KEY,
-            "req_ro_1",
-            true,
-        );
-        let outcome = durable_begin_or_replay(
-            &mut store,
-            &ids,
-            KEY,
-            SCOPE_A,
-            crate::progressive_skills::REQUEST_STATUS_METHOD,
-            &params,
-            true,
-            1_000,
-        );
+        let ids = client_request_ids(KIND, SCOPE_A, method, &params, KEY, "req_ro_1", true);
+        let outcome =
+            durable_begin_or_replay(&mut store, &ids, KEY, SCOPE_A, method, &params, true, 1_000);
         expect_execute(outcome);
         durable_settle_result(&mut store, &ids, &ok_result(), true, 1_100);
         let record = store
@@ -1290,16 +1181,8 @@ mod tests {
         // After the TTL the kind cleanup deletes the row; the key reserves
         // again because a read has no side effect to protect.
         let past = 1_100 + REQUEST_LEDGER_TTL_MS + 1;
-        let outcome = durable_begin_or_replay(
-            &mut store,
-            &ids,
-            KEY,
-            SCOPE_A,
-            crate::progressive_skills::REQUEST_STATUS_METHOD,
-            &params,
-            true,
-            past,
-        );
+        let outcome =
+            durable_begin_or_replay(&mut store, &ids, KEY, SCOPE_A, method, &params, true, past);
         expect_execute(outcome);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1334,82 +1217,6 @@ mod tests {
                 .is_some()
         );
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// user caller | Given method names | When classified for durable
-    /// gating | Then only the allowlisted side-effect-free methods are reads;
-    /// everything else is a write.
-    #[test]
-    fn user_method_classification_given_methods_when_classified_then_fail_closed() {
-        for read in [
-            "server.status",
-            " Server.Status ",
-            "herdr_mcp.request.status",
-            "herdr_mcp.skill.list",
-            "herdr_mcp.skill.describe",
-            "herdr_mcp.skill.load",
-            "herdr_mcp.github.status",
-            "herdr_mcp.cleanup.preview",
-            "herdr_mcp.browser_endpoint.list",
-            "herdr_mcp.browser_endpoint.inspect",
-            "herdr_mcp.browser_resource.list",
-            "herdr_mcp.browser_resource.inspect",
-            "work_memory.search",
-            "work_memory.resume",
-            "herdr_mcp.codex_session.list",
-            "herdr_mcp.codex_session.read",
-            "herdr_mcp.agent.task.status",
-            "herdr_mcp.agent.task.inbox",
-            "herdr_mcp.agent.task.gate.status",
-            "herdr_mcp.text.read",
-            "herdr_mcp.bilibili.video.transcript",
-            "herdr_mcp.doubao.image.status",
-            "herdr_mcp.x.search.posts",
-            "herdr_mcp.x.thread.read",
-        ] {
-            assert!(
-                is_read_only_client_request_method(read),
-                "{read} should be read-only"
-            );
-        }
-        for write in [
-            "pane.split",
-            "work.pickup",
-            "workstation.preflight",
-            "work_memory.bind",
-            "work_memory.append_turn",
-            "work_memory.checkpoint.put",
-            "herdr_mcp.agent.task.dispatch",
-            "herdr_mcp.agent.task.report",
-            "herdr_mcp.agent.task.ack",
-            "herdr_mcp.agent.task.gate.create",
-            "herdr_mcp.agent.task.gate.resolve",
-            "herdr_mcp.page_assist",
-            "herdr_mcp.browser_page.action",
-            "herdr_mcp.browser_page.fast_path",
-            "herdr_mcp.browser_page.lifecycle",
-            "herdr_mcp.handoff.prepare",
-            "herdr_mcp.source.resolve",
-            "herdr_mcp.exec.wait",
-            "herdr_mcp.codex_session.resume",
-            "herdr_mcp.text.write",
-            "herdr_mcp.browser_resource.resolve",
-            "herdr_mcp.doubao.image.generate",
-            "herdr_mcp.planning.advise",
-            "herdr_mcp.validation.advise",
-            "herdr_mcp.agent.closeout.advise",
-            "herdr_mcp.agent.attention.advise",
-            "continuity.resume",
-            "continuity.resolve",
-            "continuity.search",
-            "artifact.write",
-            "herdr_mcp.method.not.invented.yet",
-        ] {
-            assert!(
-                !is_read_only_client_request_method(write),
-                "{write} must classify as write"
-            );
-        }
     }
 
     /// user caller | Given a settled request whose first response carried

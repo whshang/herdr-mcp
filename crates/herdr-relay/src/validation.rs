@@ -6,8 +6,8 @@
 //! TypeScript oracle: raw UTF-8 byte gate before JSON parsing, then strict
 //! structural/per-kind validation with stable rejection codes.
 
-use crate::relay::canonical_json::canonical_json;
-use crate::relay::protocol::{CORRELATED_KINDS, MESSAGE_KINDS, RELAY_PROTOCOL_VERSION};
+use crate::canonical_json::canonical_json;
+use crate::protocol::{CORRELATED_KINDS, MESSAGE_KINDS, RELAY_PROTOCOL_VERSION};
 use serde_json::{Map, Value};
 
 pub const MAX_WORKSTATION_ID_LEN: usize = 64;
@@ -1537,7 +1537,7 @@ mod tests {
     #[test]
     fn shared_typescript_rust_parity_fixture_matches() {
         let fixture: Value = serde_json::from_str(include_str!(
-            "../../../../tests/fixtures/relay-validation-parity.json"
+            "../../../tests/fixtures/relay-validation-parity.json"
         ))
         .expect("shared relay validation fixture");
 

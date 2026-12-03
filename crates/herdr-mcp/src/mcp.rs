@@ -259,12 +259,40 @@ pub struct RuntimeContext<'a> {
     /// direct `tool_call` paths keeps the ambient-env read.
     pub admitted_config: Option<&'a crate::runtime_adapter::AdmittedBackendConfig>,
     pub trusted_local_ipc: bool,
+    /// True when the request arrived via Edge/relay forwarding (`x-herdr-transport: relay`
+    /// or Edge context headers) or from a non-loopback TCP peer.
+    pub caller_transport_is_relay: bool,
     /// 1.2/S0+S2: the wire correlation id (`request_id` header or JSON-RPC
     /// id) when the HTTP boundary resolved one. The request ledger uses this
     /// same id so `request.status` answers the id the caller already sees on
     /// the envelope; absent for direct `tool_call` paths, which fall back to
     /// the generated `req_*` id.
     pub wire_request_id: Option<&'a str>,
+}
+
+fn terminal_caller_is_remote_or_relay(context: &RuntimeContext<'_>) -> bool {
+    context.caller_transport_is_relay
+        || context.caller_browser_session.is_some()
+        || context.caller_webchat_authorization.is_some()
+        || !context.caller_webchat_control_grants.is_empty()
+        || !context.caller_page_assist_grants.is_empty()
+        || context.caller_browser_on_other_device
+        || context.caller_relayed_source_turn.is_some()
+}
+
+/// The single local-loopback admission rule for the slice-1 tmux read methods.
+///
+/// #1121 A1: it is applied twice on purpose — once in `tool_call` *before* any
+/// `client_request_id` ledger lookup, reservation, or replay, and once at the
+/// dispatch site. Without the early gate a relayed/Edge caller presenting a key
+/// that a local loopback read already settled would receive that read's
+/// recorded summary without ever passing backend admission.
+fn terminal_local_loopback_refusal(method: &str, context: &RuntimeContext<'_>) -> Option<Value> {
+    if !crate::progressive_skills::is_terminal_namespace_method(method) {
+        return None;
+    }
+    terminal_caller_is_remote_or_relay(context)
+        .then(|| crate::terminal_router::terminal_remote_caller_refusal(method))
 }
 
 /// The parent-session binding decision for one `agent.task.dispatch`.
@@ -1454,6 +1482,17 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
         Ok(route) => route,
         Err(rejection) => return Ok(tool_result(rejection, true)),
     };
+    // #1121 A1: the local-loopback admission for the tmux read methods runs
+    // BEFORE the `client_request_id` ledger below. A relayed/Edge caller
+    // replaying a key that a local loopback read already settled would
+    // otherwise receive that read's recorded summary (durable or in-memory
+    // ledger) without ever reaching backend admission.
+    if name == "herdr_call"
+        && let Some(method) = arguments.get("method").and_then(Value::as_str)
+        && let Some(refusal) = terminal_local_loopback_refusal(method, context)
+    {
+        return Ok(tool_result(refusal, true));
+    }
     // 1.2/S2: `client_request_id` dedupe wraps the whole admitted dispatch.
     // D-1: one call never holds both idempotency slots; two ledgers would
     // each reserve and one side could re-execute silently.
@@ -1549,6 +1588,60 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
     dispatch_admitted_tool(name, arguments, herdr_call_params, context, route)
 }
 
+/// Derive the restart-stable caller scope for a dispatch, or `None` when no
+/// persistent caller identity is resolvable.
+///
+/// - Browser caller: requires both the session identity and the WebChat
+///   authorization; resolves through the durable caller-session tables to a
+///   stable `session_ref`. Local-device sessions get the explicit
+///   `device_local` marker so `None` and cross-device `Some(device_id)` never
+///   collapse into one scope. An unresolvable or unvalidated session yields
+///   `None` — never a fallback to the opaque session string, which is not a
+///   restart-stable identity.
+/// - Non-browser caller: the enrolled `edge_device_id` from local config.
+/// - A verified lease holder binds an extra `|lease:<sha256>` segment; it is
+///   never an identity on its own and the lease token never enters the scope.
+fn durable_caller_scope(
+    context: &RuntimeContext<'_>,
+    store: &crate::state_store::StateStore,
+) -> Option<String> {
+    use crate::state_store::mutation_leases::sha256_hex;
+
+    let base = if context.caller_browser_session.is_some() {
+        match context.caller_webchat_authorization {
+            Some(authorization) => {
+                let session = context.caller_browser_session?;
+                match store.resolve_browser_caller_session_qualified(
+                    &authorization.principal_ref,
+                    &session.provider,
+                    &session.opaque_session_id,
+                ) {
+                    Ok(Some((session_ref, owning_device_id))) => Some(format!(
+                        "browser:{}:{}:{}",
+                        session.provider,
+                        session_ref,
+                        owning_device_id.unwrap_or_else(|| "device_local".to_owned())
+                    )),
+                    Ok(None) | Err(_) => None,
+                }
+            }
+            // A browser-shaped caller without a resolvable principal has no
+            // persistent identity; do not relabel it as a local caller.
+            None => None,
+        }
+    } else {
+        context
+            .local_device_id
+            .map(|device_id| format!("local:{device_id}"))
+    };
+    base.map(|scope| match context.caller_lease_holder_id {
+        Some(holder) if !holder.is_empty() => {
+            format!("{scope}|lease:{}", sha256_hex(holder))
+        }
+        _ => scope,
+    })
+}
+
 /// The inner `idempotency_key` a bridged `client_request_id` maps to inside
 /// `herdr_prompt`: `cr:` + sha256 of the durable caller scope and the raw
 /// key. Binding the scope into the digest means two caller scopes sharing a
@@ -1594,7 +1687,7 @@ fn write_tool_with_request_ledger(
         .state_store
         .lock()
         .map_err(|_| "state store lock is poisoned".to_owned())?;
-    let Some(scope) = crate::durable_request_ledger::durable_caller_scope(context, &store) else {
+    let Some(scope) = durable_caller_scope(context, &store) else {
         return Ok(tool_result(
             crate::durable_request_ledger::durable_scope_unavailable_response(client_request_id),
             true,
@@ -1776,6 +1869,51 @@ fn execute_durable_ledgered_call(
     ))
 }
 
+/// Fail-closed read-only classification for `herdr_call` methods. Only
+/// methods that are replay-safe *and* provably side-effect free belong here;
+/// everything else — including unknown methods — is a write. The
+/// classification decides what happens when no durable caller scope is
+/// available: writes are refused (`durable_caller_scope_unavailable`), reads
+/// may fall back to the existing in-memory ledger.
+pub(crate) fn is_read_only_client_request_method(method: &str) -> bool {
+    use crate::progressive_skills as skills;
+    if method.trim().eq_ignore_ascii_case("server.status") {
+        return true;
+    }
+    matches!(
+        method,
+        skills::REQUEST_STATUS_METHOD
+            | skills::LOCAL_LIST_METHOD
+            | skills::LOCAL_DESCRIBE_METHOD
+            | skills::LOCAL_LOAD_METHOD
+            | skills::GITHUB_STATUS_METHOD
+            | skills::CLEANUP_PREVIEW_METHOD
+            | skills::BROWSER_ENDPOINT_LIST_METHOD
+            | skills::BROWSER_ENDPOINT_INSPECT_METHOD
+            | skills::BROWSER_RESOURCE_LIST_METHOD
+            | skills::BROWSER_RESOURCE_INSPECT_METHOD
+            | skills::WORK_MEMORY_SEARCH_METHOD
+            | skills::WORK_MEMORY_RESUME_METHOD
+            | skills::BILIBILI_VIDEO_TRANSCRIPT_METHOD
+            | skills::DOUBAO_IMAGE_STATUS_METHOD
+            | skills::X_SEARCH_POSTS_METHOD
+            | skills::X_THREAD_READ_METHOD
+            | crate::codex_history::LIST_METHOD
+            | crate::codex_history::READ_METHOD
+            | crate::prompt::AGENT_TASK_STATUS_METHOD
+            | crate::prompt::AGENT_TASK_INBOX_METHOD
+            | crate::prompt::decision_gates::STATUS
+            | skills::TEXT_READ_METHOD
+            | skills::CORE_STATUS_METHOD
+            | skills::CORE_TERMINALS_LIST_METHOD
+            | skills::CORE_TERMINALS_GET_METHOD
+            | skills::CORE_TERMINALS_READ_METHOD
+            | skills::TERMINAL_LIST_METHOD
+            | skills::TERMINAL_READ_METHOD
+            | skills::TERMINAL_SEARCH_METHOD
+    )
+}
+
 /// 1.2/S2: `herdr_call` carrying `client_request_id` goes through the bounded
 /// request ledger. Terminal replays return the recorded result verbatim plus
 /// dedupe markers; an in-flight duplicate fails closed with `request_in_flight`
@@ -1798,12 +1936,12 @@ fn herdr_call_with_request_ledger(
     // #332 D-2: with a resolvable persistent caller identity the key lives in
     // the durable `operations` ledger; without one, read-intent methods keep
     // the process-local fallback while writes are refused before executing.
-    let read_only = crate::durable_request_ledger::is_read_only_client_request_method(&method);
+    let read_only = is_read_only_client_request_method(&method);
     let mut store = context
         .state_store
         .lock()
         .map_err(|_| "state store lock is poisoned".to_owned())?;
-    let Some(scope) = crate::durable_request_ledger::durable_caller_scope(context, &store) else {
+    let Some(scope) = durable_caller_scope(context, &store) else {
         if read_only {
             return herdr_call_memory_request_ledger(
                 store,
@@ -2020,8 +2158,7 @@ fn request_status_call(context: &RuntimeContext<'_>, params: &Value) -> Value {
             // Durable ledger first: a record only answers for the caller
             // scope embedded in its request_hash; foreign scopes get the same
             // miss as an unknown key, then fall through to the memory ledger.
-            if let Some(scope) =
-                crate::durable_request_ledger::durable_caller_scope(context, &store)
+            if let Some(scope) = durable_caller_scope(context, &store)
                 && let Some(status) = crate::durable_request_ledger::durable_client_request_status(
                     &store,
                     key,
@@ -2235,6 +2372,15 @@ fn admitted_tool_output(
                     method,
                     &params,
                 )
+            } else if crate::progressive_skills::is_terminal_namespace_method(method) {
+                match terminal_local_loopback_refusal(method, context) {
+                    Some(refusal) => refusal,
+                    None => crate::terminal_router::terminal_namespace_call(
+                        context.admitted_config,
+                        method,
+                        &params,
+                    ),
+                }
             } else if method == crate::progressive_skills::REQUEST_STATUS_METHOD {
                 request_status_call(context, &params)
             } else if matches!(
@@ -30003,6 +30149,7 @@ mod tests {
             runtime_backend: &runtime_backend,
             admitted_config: None,
             trusted_local_ipc: true,
+            caller_transport_is_relay: false,
             wire_request_id: None,
         };
 
@@ -30039,6 +30186,506 @@ mod tests {
             workstation_preflight_call(&context, &json!({"endpoint_limit": 99}), &selection, None);
         assert_eq!(bad["ok"], false);
         assert_eq!(bad["code"], "invalid_params");
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn herdr_call_terminal_readonly_routes_through_admission_on_tui_and_core_without_changing_contract()
+     {
+        let temp_root = std::env::temp_dir().join(format!(
+            "herdr-mcp-terminal-admission-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let config_path = temp_root.join("config.json");
+        let absent_sock = temp_root.join("absent-tmux.sock");
+
+        // 1. TUI backend selection with a registered tmux endpoint whose socket is absent.
+        let mut tui_cfg = crate::config::Config::default();
+        tui_cfg.terminals.tmux.insert(
+            "work".to_owned(),
+            absent_sock.to_string_lossy().into_owned(),
+        );
+        std::fs::write(&config_path, tui_cfg.render()).unwrap();
+
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(temp_root.join("exec")).unwrap();
+        let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+            StateStore::open(temp_root.join("state.sqlite")).unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only(state_store.clone());
+        let skill = SkillService::default();
+
+        let tui_backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let tui_admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_path.clone(),
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let tui_ctx = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &tui_backend,
+            admitted_config: Some(&tui_admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        };
+
+        let tui_resp = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1120,
+                "method": "tools/call",
+                "params": {
+                    "name": "herdr_call",
+                    "arguments": {
+                        "method": crate::progressive_skills::TERMINAL_LIST_METHOD,
+                        "params": {"backend_instance": "work"}
+                    }
+                }
+            }),
+            &tui_ctx,
+        )
+        .unwrap();
+        let tui_body: Value =
+            serde_json::from_str(tui_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(tui_body["ok"], json!(false), "{tui_body}");
+        assert_eq!(tui_body["code"], json!("socket_not_found"));
+        assert_eq!(tui_body["runtime"], json!("tmux"));
+        assert_eq!(tui_body["fallback_allowed"], json!(false));
+        assert!(!absent_sock.exists());
+
+        // 1b. Edge/relay caller is refused fail-closed on all three terminal methods.
+        let relay_ctx = RuntimeContext {
+            caller_transport_is_relay: true,
+            ..tui_ctx
+        };
+        for method in [
+            crate::progressive_skills::TERMINAL_LIST_METHOD,
+            crate::progressive_skills::TERMINAL_READ_METHOD,
+            crate::progressive_skills::TERMINAL_SEARCH_METHOD,
+        ] {
+            let relay_resp = handle(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1122,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "herdr_call",
+                        "arguments": {
+                            "method": method,
+                            "params": {}
+                        }
+                    }
+                }),
+                &relay_ctx,
+            )
+            .unwrap();
+            let relay_body: Value =
+                serde_json::from_str(relay_resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(relay_body["ok"], json!(false), "{method}: {relay_body}");
+            assert_eq!(relay_body["code"], json!("local_loopback_required"));
+            assert_eq!(relay_body["runtime"], json!("terminal"));
+            assert_eq!(relay_body["fallback_allowed"], json!(false));
+        }
+
+        // 2. HerdrCore backend selection also admits herdr_mcp.terminal.list cleanly
+        //    once the admitted Core listener completes hello.
+        #[cfg(unix)]
+        {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixListener;
+
+            let core_sock =
+                std::path::PathBuf::from(format!("/tmp/hm-c1120-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&core_sock);
+            let _core_sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+            let listener = UnixListener::bind(&core_sock).unwrap();
+            // The admitted Core listener is contacted more than once per test run
+            // (admission handshake plus the routed call), so serve every accepted
+            // connection instead of a single `accept()`; a one-shot accept makes the
+            // whole case fail non-deterministically under parallel test threads.
+            listener.set_nonblocking(true).unwrap();
+            let core_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_stop = std::sync::Arc::clone(&core_stop);
+            let core_thread = std::thread::spawn(move || {
+                while !thread_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            // Accepted sockets inherit the listener's nonblocking mode;
+                            // the hello exchange is bounded blocking I/O.
+                            stream.set_nonblocking(false).unwrap();
+                            stream
+                                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                                .unwrap();
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).is_ok()
+                                && let Ok(req) = serde_json::from_str::<Value>(&line)
+                            {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req["id"],
+                                    "result": {
+                                        "generation": 1,
+                                        "version": "0.1.22-test",
+                                        "core": {"id": "core-test", "name": "test"},
+                                        "framed": false,
+                                        "methods": ["hello", "server.status"],
+                                        "features": []
+                                    }
+                                });
+                                let _ = writeln!(stream, "{reply}");
+                                let _ = stream.flush();
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::park_timeout(std::time::Duration::from_millis(5));
+                        }
+                        // The socket guard removes the path on teardown.
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let mut core_cfg = crate::config::Config {
+                runtime_backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+                runtime_herdr_core_socket: Some(core_sock.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            core_cfg.terminals.tmux.insert(
+                "work".to_owned(),
+                absent_sock.to_string_lossy().into_owned(),
+            );
+            std::fs::write(&config_path, core_cfg.render()).unwrap();
+
+            let core_backend = crate::runtime_adapter::RuntimeBackendSelection {
+                backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+                source: "test",
+                herdr_core_socket: Some(core_sock),
+            };
+            let core_admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+                config_path.clone(),
+                crate::instance::InstanceId::default_instance(),
+                crate::runtime_adapter::EnvOverrides::default(),
+            );
+            let core_ctx = RuntimeContext {
+                runtime_backend: &core_backend,
+                admitted_config: Some(&core_admitted),
+                ..tui_ctx
+            };
+            let core_resp = handle(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1121,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "herdr_call",
+                        "arguments": {
+                            "method": crate::progressive_skills::TERMINAL_LIST_METHOD,
+                            "params": {"backend_instance": "unregistered"}
+                        }
+                    }
+                }),
+                &core_ctx,
+            )
+            .unwrap();
+            let core_body: Value =
+                serde_json::from_str(core_resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(core_body["ok"], json!(false), "{core_body}");
+            assert_eq!(core_body["code"], json!("endpoint_not_registered"));
+            assert_eq!(core_body["runtime"], json!("tmux"));
+            assert_eq!(core_body["fallback_allowed"], json!(false));
+            core_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            core_thread.thread().unpark();
+            let _ = core_thread.join();
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// user local caller | Given a settled local loopback
+    /// `herdr_mcp.terminal.list` carrying a `client_request_id` | When a
+    /// relayed/Edge caller presents the same key, method and params | Then the
+    /// call is refused with `local_loopback_required` before any ledger replay
+    /// and the recorded summary is never returned outside the loopback
+    /// boundary.
+    #[test]
+    fn terminal_readonly_loopback_admission_precedes_client_request_ledger_replay() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "herdr-mcp-terminal-ledger-order-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let config_path = temp_root.join("config.json");
+        // No registered tmux endpoint: the loopback list succeeds with an empty
+        // endpoint set, so the ledger settles a real successful summary.
+        std::fs::write(&config_path, crate::config::Config::default().render()).unwrap();
+
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(temp_root.join("exec")).unwrap();
+        let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+            StateStore::open(temp_root.join("state.sqlite")).unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only(state_store.clone());
+        let skill = SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_path.clone(),
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let local_ctx = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("ws-local-loopback"),
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        };
+
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1123,
+            "method": "tools/call",
+            "params": {
+                "name": "herdr_call",
+                "arguments": {
+                    "method": crate::progressive_skills::TERMINAL_LIST_METHOD,
+                    "params": {},
+                    "client_request_id": "cr-terminal-loopback-1"
+                }
+            }
+        });
+        let body = |response: Value| -> Value {
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+
+        let first = body(handle(&request, &local_ctx).unwrap());
+        assert_eq!(first["ok"], json!(true), "{first}");
+        assert_eq!(first["terminals"], json!([]), "{first}");
+        let recorded_request_id = first["request_id"].clone();
+        assert!(recorded_request_id.is_string(), "{first}");
+
+        // The same loopback caller retrying the key replays the recorded
+        // summary, which proves the ledger row exists and is replayable.
+        let loopback_replay = body(handle(&request, &local_ctx).unwrap());
+        assert_eq!(
+            loopback_replay["deduplicated"],
+            json!(true),
+            "{loopback_replay}"
+        );
+        assert_eq!(loopback_replay["ok"], json!(true), "{loopback_replay}");
+
+        // A relayed/Edge caller with the identical key, method and params is
+        // refused by admission, never by the ledger: no recorded summary, no
+        // dedupe marker, no request_id from the local read.
+        let relay_ctx = RuntimeContext {
+            caller_transport_is_relay: true,
+            ..local_ctx
+        };
+        let relayed = body(handle(&request, &relay_ctx).unwrap());
+        assert_eq!(relayed["ok"], json!(false), "{relayed}");
+        assert_eq!(
+            relayed["code"],
+            json!("local_loopback_required"),
+            "{relayed}"
+        );
+        assert!(relayed.get("deduplicated").is_none(), "{relayed}");
+        assert!(relayed.get("terminals").is_none(), "{relayed}");
+        assert!(relayed.get("request_id").is_none(), "{relayed}");
+
+        // A WebChat/browser-shaped caller is refused on the same key as well.
+        let browser_ctx = RuntimeContext {
+            caller_browser_on_other_device: true,
+            ..local_ctx
+        };
+        let browser_refused = body(handle(&request, &browser_ctx).unwrap());
+        assert_eq!(browser_refused["code"], json!("local_loopback_required"));
+        assert!(
+            browser_refused.get("terminals").is_none(),
+            "{browser_refused}"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn terminal_namespace_write_verbs_are_refused_before_any_backend_on_loopback() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "herdr-mcp-terminal-write-gate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let config_path = temp_root.join("config.json");
+        std::fs::write(&config_path, crate::config::Config::default().render()).unwrap();
+
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(temp_root.join("exec")).unwrap();
+        let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+            StateStore::open(temp_root.join("state.sqlite")).unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only(state_store.clone());
+        let skill = SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_path.clone(),
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let local_ctx = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("ws-local-loopback"),
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        };
+
+        let body = |response: Value| -> Value {
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+
+        // Write/input/mutation verbs in the terminal namespace are refused
+        // explicitly — never forwarded to tmux, rex, TUI or Core backends.
+        for verb in [
+            "herdr_mcp.terminal.write",
+            "herdr_mcp.terminal.send_keys",
+            "herdr_mcp.terminal.send_text",
+            "herdr_mcp.terminal.input",
+            "herdr_mcp.terminal.run",
+            "herdr_mcp.terminal.exec",
+            "herdr_mcp.terminal.resize",
+            "herdr_mcp.terminal.close",
+            "herdr_mcp.terminal.kill",
+            "herdr_mcp.terminal.split",
+            "herdr_mcp.terminal.attach",
+        ] {
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": 1150,
+                "method": "tools/call",
+                "params": {
+                    "name": "herdr_call",
+                    "arguments": {"method": verb, "params": {}}
+                }
+            });
+            let refused = body(handle(&request, &local_ctx).unwrap());
+            assert_eq!(refused["ok"], json!(false), "{verb}: {refused}");
+            assert_eq!(refused["code"], json!("write_refused"), "{verb}: {refused}");
+            assert_eq!(
+                refused["fallback_allowed"],
+                json!(false),
+                "{verb}: {refused}"
+            );
+            assert_eq!(
+                refused["delivery_state"],
+                json!("not_delivered"),
+                "{verb}: {refused}"
+            );
+        }
+
+        // The loopback admission covers the whole namespace too: a relayed
+        // caller probing a write verb is refused loopback-first, identical to
+        // the read-method order guarantee.
+        let relay_ctx = RuntimeContext {
+            caller_transport_is_relay: true,
+            ..local_ctx
+        };
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1151,
+            "method": "tools/call",
+            "params": {
+                "name": "herdr_call",
+                "arguments": {"method": "herdr_mcp.terminal.write", "params": {}}
+            }
+        });
+        let relayed = body(handle(&request, &relay_ctx).unwrap());
+        assert_eq!(relayed["ok"], json!(false), "{relayed}");
+        assert_eq!(
+            relayed["code"],
+            json!("local_loopback_required"),
+            "loopback admission must precede write refusal: {relayed}"
+        );
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }
@@ -33595,6 +34242,7 @@ mod client_request_shape_matrix_tests {
             runtime_backend: &runtime_backend,
             admitted_config: None,
             trusted_local_ipc: false,
+            caller_transport_is_relay: false,
             wire_request_id: None,
         };
 
@@ -33968,6 +34616,7 @@ mod client_request_shape_matrix_tests {
                     runtime_backend: &backend,
                     admitted_config: None,
                     trusted_local_ipc: false,
+                    caller_transport_is_relay: false,
                     wire_request_id: None,
                 }
             };
@@ -35148,6 +35797,7 @@ mod text_transfer_safety_tests {
             runtime_backend: &backend,
             admitted_config: None,
             trusted_local_ipc: false,
+            caller_transport_is_relay: false,
             wire_request_id: None,
         };
         let call = |method: &str, params: Value| -> Value {
@@ -35528,6 +36178,85 @@ mod durable_client_request_tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    /// user caller | Given method names | When classified for durable
+    /// gating | Then only the allowlisted side-effect-free methods are reads;
+    /// everything else is a write.
+    #[test]
+    fn user_method_classification_given_methods_when_classified_then_fail_closed() {
+        for read in [
+            "server.status",
+            " Server.Status ",
+            "herdr_mcp.request.status",
+            "herdr_mcp.skill.list",
+            "herdr_mcp.skill.describe",
+            "herdr_mcp.skill.load",
+            "herdr_mcp.github.status",
+            "herdr_mcp.cleanup.preview",
+            "herdr_mcp.browser_endpoint.list",
+            "herdr_mcp.browser_endpoint.inspect",
+            "herdr_mcp.browser_resource.list",
+            "herdr_mcp.browser_resource.inspect",
+            "work_memory.search",
+            "work_memory.resume",
+            "herdr_mcp.codex_session.list",
+            "herdr_mcp.codex_session.read",
+            "herdr_mcp.agent.task.status",
+            "herdr_mcp.agent.task.inbox",
+            "herdr_mcp.agent.task.gate.status",
+            "herdr_mcp.text.read",
+            "herdr_mcp.bilibili.video.transcript",
+            "herdr_mcp.doubao.image.status",
+            "herdr_mcp.x.search.posts",
+            "herdr_mcp.x.thread.read",
+            "herdr_mcp.terminal.list",
+            "herdr_mcp.terminal.read",
+            "herdr_mcp.terminal.search",
+        ] {
+            assert!(
+                is_read_only_client_request_method(read),
+                "{read} should be read-only"
+            );
+        }
+        for write in [
+            "pane.split",
+            "work.pickup",
+            "workstation.preflight",
+            "work_memory.bind",
+            "work_memory.append_turn",
+            "work_memory.checkpoint.put",
+            "herdr_mcp.agent.task.dispatch",
+            "herdr_mcp.agent.task.report",
+            "herdr_mcp.agent.task.ack",
+            "herdr_mcp.agent.task.gate.create",
+            "herdr_mcp.agent.task.gate.resolve",
+            "herdr_mcp.page_assist",
+            "herdr_mcp.browser_page.action",
+            "herdr_mcp.browser_page.fast_path",
+            "herdr_mcp.browser_page.lifecycle",
+            "herdr_mcp.handoff.prepare",
+            "herdr_mcp.source.resolve",
+            "herdr_mcp.exec.wait",
+            "herdr_mcp.codex_session.resume",
+            "herdr_mcp.text.write",
+            "herdr_mcp.browser_resource.resolve",
+            "herdr_mcp.doubao.image.generate",
+            "herdr_mcp.planning.advise",
+            "herdr_mcp.validation.advise",
+            "herdr_mcp.agent.closeout.advise",
+            "herdr_mcp.agent.attention.advise",
+            "continuity.resume",
+            "continuity.resolve",
+            "continuity.search",
+            "artifact.write",
+            "herdr_mcp.method.not.invented.yet",
+        ] {
+            assert!(
+                !is_read_only_client_request_method(write),
+                "{write} must classify as write"
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn durable_context<'a>(
         client: &'a HerdrClient,
@@ -35562,6 +36291,7 @@ mod durable_client_request_tests {
             runtime_backend: backend,
             admitted_config: None,
             trusted_local_ipc: true,
+            caller_transport_is_relay: false,
             wire_request_id: None,
         }
     }
