@@ -67,7 +67,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// compatibility boundary that tells such installs to upgrade.
 ///
 /// Revision 7 adds the resident streaming entrypoint `__tcc-broker-stream`
-/// (#1068). One installed broker process serves repeated length-prefixed
+/// (#1068). One installed broker process serves repeated newline-delimited
 /// requests on a single stdin/stdout session, so concurrent callers no longer
 /// pay process spawn plus TCC authorization handshake per request. A
 /// revision-6 broker has no streaming entrypoint and is asked to upgrade.

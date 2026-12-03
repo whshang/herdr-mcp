@@ -715,7 +715,12 @@ fn attach_tcc_broker_migration(payload: &mut Value, migration: Value) {
         .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_owned();
-    let next_action = migration
+    let migrated_next_action = migration
+        .get("next_action")
+        .and_then(Value::as_str)
+        .unwrap_or("answer the macOS Documents prompt")
+        .to_owned();
+    let failed_next_action = migration
         .get("next_action")
         .and_then(Value::as_str)
         .unwrap_or("herdr-mcp permissions setup --upgrade-broker")
@@ -737,7 +742,7 @@ fn attach_tcc_broker_migration(payload: &mut Value, migration: Value) {
             "severity": "notice",
             "fatal": false,
             "message": "the TCC broker was migrated to the revision this Runtime requires; answer the one macOS Documents prompt that follows",
-            "next_action": next_action,
+            "next_action": migrated_next_action,
         })
     } else if stale_backup {
         json!({
@@ -745,7 +750,7 @@ fn attach_tcc_broker_migration(payload: &mut Value, migration: Value) {
             "severity": "warning",
             "fatal": false,
             "message": crate::tcc_broker::STALE_MIGRATION_BACKUP_ERROR,
-            "next_action": next_action,
+            "next_action": failed_next_action,
         })
     } else {
         json!({
@@ -753,7 +758,7 @@ fn attach_tcc_broker_migration(payload: &mut Value, migration: Value) {
             "severity": "warning",
             "fatal": false,
             "message": "the TCC broker is older than the revision this Runtime requires; run the migration command to install it",
-            "next_action": next_action,
+            "next_action": failed_next_action,
         })
     };
     let notices = object
