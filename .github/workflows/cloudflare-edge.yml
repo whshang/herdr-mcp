@@ -1,52 +1,154 @@
 name: Cloudflare Edge production
 
+# D13A: production deployment is a follow-up of the shared `CI` workflow on
+# `main`, not a second independently-gated workflow. It therefore never repeats
+# the frozen Edge gate or the root regression gate (the green `CI` run it waits
+# for already owned both), and an unrelated push can no longer reach the Worker.
 on:
-  push:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches: [main]
-    paths:
-      - "edge/cloudflare/**"
-      - "!edge/cloudflare/**/*.md"
-      - "package.json"
-      - "package-lock.json"
-      - ".github/workflows/cloudflare-edge.yml"
-      - "scripts/ci-herdr-runtime.sh"
   workflow_dispatch:
 
 permissions:
+  # `contents: read` for the commit/compare API, `actions: read` to look up the
+  # previous successful run of this workflow that owns the deploy baseline.
   contents: read
+  actions: read
 
 concurrency:
   group: cloudflare-edge-production
   cancel-in-progress: false
 
 jobs:
-  gate:
+  # Scope only. `workflow_run` cannot express `paths:`, so the retired push
+  # filter is re-applied to the change set between the commit this workflow last
+  # *deployed* and the commit the green `CI` run just verified:
+  #   edge/cloudflare/**, !edge/cloudflare/**/*.md, package.json,
+  #   package-lock.json, .github/workflows/cloudflare-edge.yml
+  # The baseline matters: a single-commit diff misses an Edge change that an
+  # older commit introduced before a later non-Edge commit became the tip, so
+  # only the cumulative range answers "is production behind main?".
+  # The pinned Herdr test-transport bootstrap is deliberately absent from that
+  # scope: it cannot change deployed Edge behavior, so touching it must not
+  # redeploy production.
+  scope:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
+    outputs:
+      in_scope: ${{ steps.edge_scope.outputs.in_scope }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - name: Start Herdr runtime (pinned, headless)
-        run: scripts/ci-herdr-runtime.sh start
-      - name: Frozen Edge/contract gate
-        run: npm run test:edge
-      - name: Root regression gate
-        run: npm run test:built
-      - name: Stop Herdr runtime
-        if: always()
-        run: scripts/ci-herdr-runtime.sh stop
+          fetch-depth: 1
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - name: Resolve Edge deploy scope
+        id: edge_scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            echo 'in_scope=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Deploy the commit CI verified, and only while it is still the tip of
+          # `main`: a newer push owns its own CI run and its own deployment, so a
+          # late-finishing older run must never roll production back.
+          main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha')"
+          if [ "${main_sha}" != "${HEAD_SHA}" ]; then
+            echo 'in_scope=false' >> "$GITHUB_OUTPUT"
+            printf 'superseded by %s, this run deploys nothing\n' "${main_sha}"
+            exit 0
+          fi
+          # Baseline: the newest run of this workflow on `main` whose `deploy` job
+          # actually succeeded. A superseded or out-of-scope run is `success` too
+          # (the scope job stops early and `deploy` is skipped), so the run
+          # conclusion alone cannot tell "deployed" from "nothing deployed" — the
+          # job conclusion can. Any unreadable history fails open and deploys.
+          runs="$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/cloudflare-edge.yml/runs?branch=main&status=success&per_page=10" \
+            --jq '.workflow_runs[] | "\(.id) \(.head_sha)"' 2>/dev/null || true)"
+          candidates="$(mktemp)"
+          changed="$(mktemp)"
+          compare_json="$(mktemp)"
+          trap 'rm -f "${candidates}" "${changed}" "${compare_json}"' EXIT
+          in_scope="true"
+          job_history_unknown="false"
+          if [ -n "${runs}" ]; then
+            while read -r run_id run_sha; do
+              if [ -z "${run_id}" ]; then
+                continue
+              fi
+              if ! deployed="$(gh api \
+                "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs" \
+                --jq 'any(.jobs[]; .name == "deploy" and .conclusion == "success")' \
+                2>/dev/null)"; then
+                job_history_unknown="true"
+                break
+              fi
+              if [ "${deployed}" = "true" ]; then
+                printf '%s %s 1\n' "${run_id}" "${run_sha}" >> "${candidates}"
+              else
+                printf '%s %s 0\n' "${run_id}" "${run_sha}" >> "${candidates}"
+              fi
+            done <<< "${runs}"
+          fi
+          last_deployed=""
+          if [ "${job_history_unknown}" = "true" ]; then
+            printf 'job history is unreadable; deploying\n'
+          else
+            last_deployed="$(node scripts/edge-deploy-scope.mjs --deployed-baseline < "${candidates}")"
+          fi
+          if [ "${job_history_unknown}" = "true" ] || [ -z "${last_deployed}" ]; then
+            # No deployed run in the recent history: unknown, not "nothing to do".
+            printf 'no deployed run in the recent history; deploying\n'
+          elif [ "${last_deployed}" = "${HEAD_SHA}" ]; then
+            in_scope="false"
+            printf 'commit %s is already deployed\n' "${HEAD_SHA}"
+          elif ! gh api \
+            "repos/${GITHUB_REPOSITORY}/compare/${last_deployed}...${HEAD_SHA}" \
+            > "${compare_json}" 2>/dev/null; then
+            printf 'compare %s...%s is unreadable; deploying\n' "${last_deployed}" "${HEAD_SHA}"
+          else
+            # One compare request answers both questions: an unreadable, diverged,
+            # empty or truncated range is unknown, and unknown must deploy rather
+            # than let production fall behind silently.
+            status="$(jq -r '.status // ""' "${compare_json}" 2>/dev/null || true)"
+            count="$(jq -r '(.files // []) | length' "${compare_json}" 2>/dev/null || true)"
+            truncated="false"
+            if [ -n "${count}" ] && [ "${count}" -ge 300 ]; then
+              truncated="true"
+            fi
+            if [ -z "${status}" ] || [ "${status}" != "ahead" ] || [ -z "${count}" ] || [ "${count}" = "0" ] || [ "${truncated}" = "true" ]; then
+              printf 'cumulative range %s...%s is unreadable, empty or truncated (%s/%s); deploying\n' \
+                "${last_deployed}" "${HEAD_SHA}" "${status:-none}" "${count:-none}"
+            else
+              jq -r '.files[]?.filename' "${compare_json}" > "${changed}"
+              in_scope="$(node scripts/edge-deploy-scope.mjs < "${changed}")"
+            fi
+          fi
+          echo "in_scope=${in_scope}" >> "$GITHUB_OUTPUT"
+          printf 'edge deploy scope: %s\n' "${in_scope}"
 
   deploy:
-    needs: gate
+    needs: scope
+    if: needs.scope.outputs.in_scope == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: production
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22

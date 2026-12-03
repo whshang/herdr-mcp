@@ -75,6 +75,7 @@ test("user reads the release tree | Given the CI, gate and publishing entrypoint
     ".github/workflows/windows-candidate.yml",
     ".github/workflows/pages.yml",
     ".github/workflows/cloudflare-edge.yml",
+    "scripts/edge-deploy-scope.mjs",
     "scripts/release-gate.sh",
     "scripts/ci-node-gate.sh",
     "scripts/select-ci-tests.mjs",
@@ -152,12 +153,65 @@ test("user tags a Rust release | Given the release workflow and shared gate | Wh
   assert.match(gate, /trap cleanup EXIT/, "shared gate must clean the isolated runtime on failure");
 });
 
-test("user deploys the Cloudflare Edge | Given the Cloudflare workflow | When the gates run | Then the frozen Edge gate precedes the root regression gate", async () => {
+test("user deploys the Cloudflare Edge | Given a completed CI run on main | When the production workflow is inspected | Then the Worker deploys only after a green CI conclusion inside the Edge scope", async () => {
   const workflow = await readFile(join(ROOT, ".github/workflows/cloudflare-edge.yml"), "utf8");
-  const frozenGate = workflow.indexOf("npm run test:edge");
-  const rootGate = workflow.indexOf("npm run test:built");
-  assert.ok(frozenGate >= 0, "workflow must run the frozen Edge gate");
-  assert.ok(rootGate > frozenGate, "root regression gate must follow the frozen Edge gate");
+  const ci = await readFile(join(ROOT, ".github/workflows/ci.yml"), "utf8");
+  // D13A: production waits for the shared gate instead of re-running it.
+  assert.match(ci, /^name: CI$/m, "the deployment trigger must name the CI workflow");
+  assert.match(workflow, /workflows: \["CI"\]/);
+  assert.match(workflow, /types: \[completed\]/);
+  assert.match(workflow, /github\.event\.workflow_run\.event == 'push'/);
+  assert.match(workflow, /github\.event\.workflow_run\.head_branch == 'main'/);
+  assert.match(workflow, /github\.event\.workflow_run\.conclusion == 'success'/);
+  assert.match(workflow, /^  workflow_dispatch:$/m, "manual dispatch must stay available");
+  assert.doesNotMatch(workflow, /^\s+push:$/m, "a push must not deploy without CI");
+  assert.doesNotMatch(workflow, /npm run test:edge\b/, "the frozen Edge gate is owned by CI");
+  assert.doesNotMatch(workflow, /npm run test:built/, "the root regression gate is owned by CI");
+  const nodeGate = await readFile(join(ROOT, "scripts/ci-node-gate.sh"), "utf8");
+  assert.match(
+    nodeGate,
+    /npm run test:edge:built/,
+    "the CI Node lane must still own the frozen Edge gate that production relies on",
+  );
+  assert.doesNotMatch(
+    workflow,
+    /ci-herdr-runtime\.sh/,
+    "test transport bootstrap must scope and gate nothing in the deploy workflow",
+  );
+  assert.match(workflow, /scripts\/edge-deploy-scope\.mjs/);
+  // R1/R2: the scope is the cumulative range since the last commit this workflow
+  // actually *deployed*, so an Edge change behind a later unrelated tip commit
+  // cannot be skipped silently.
+  assert.match(workflow, /actions: read/, "the baseline query needs the Actions API");
+  assert.match(
+    workflow,
+    /actions\/workflows\/cloudflare-edge\.yml\/runs\?branch=main&status=success&per_page=10/,
+    "the baseline examines a batch of recent green runs on main",
+  );
+  assert.match(
+    workflow,
+    /actions\/runs\/\$\{run_id\}\/jobs/,
+    "a green run is only deployed when its deploy job succeeded",
+  );
+  assert.match(
+    workflow,
+    /--deployed-baseline/,
+    "baseline selection must live in the tested script, not in YAML",
+  );
+  assert.match(workflow, /job history is unreadable; deploying/);
+  assert.match(workflow, /no deployed run in the recent history; deploying/);
+  assert.match(workflow, /is already deployed/, "re-running on a deployed commit must not redeploy");
+  assert.match(workflow, /compare\/\$\{last_deployed\}\.\.\.\$\{HEAD_SHA\}/);
+  assert.match(
+    workflow,
+    /unreadable, empty or truncated/,
+    "an unknown or truncated range must fail open and deploy",
+  );
+  assert.equal(
+    [...workflow.matchAll(/compare\/\$\{last_deployed\}/g)].length,
+    1,
+    "one compare request answers status, count and the file list",
+  );
 });
 
 test("user traces a released binary | Given the Rust release workflow | When the build runs | Then the immutable source commit is embedded and the build is locked", async () => {

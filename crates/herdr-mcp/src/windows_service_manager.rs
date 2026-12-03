@@ -237,8 +237,9 @@ pub fn prepare_candidate_environment(port: u16) -> Result<(), String> {
         env::set_var("HERDR_MCP_PORT", port.to_string());
         env::set_var("HERDR_MCP_CONFIG_DIR", &paths.config_dir);
         env::set_var("HERDR_MCP_STATE_DIR", &paths.config_dir);
-        env::set_var("HERDR_MCP_CONTRACT_PROFILE", "epoch2");
-        env::set_var("HERDR_SKILL_NETWORK", "1");
+        // D11A: the candidate inherits the runtime defaults for the contract
+        // profile (`current`) and the skill network (enabled) instead of a
+        // manufactured `epoch2` / `1` pin.
         env::set_var("HERDR_SOCKET_PATH", &paths.herdr_socket);
         env::set_var("HERDR_MCP_RUNTIME_GENERATION", generation);
         env::set_var("HERDR_MCP_SERVICE_IMPL", IMPLEMENTATION);

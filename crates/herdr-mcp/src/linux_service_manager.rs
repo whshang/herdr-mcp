@@ -922,8 +922,12 @@ fn service_unit_contents(paths: &LinuxPaths, generation_id: &str) -> Result<Stri
     let current = quote(&paths.current_binary)?;
     let env_file = systemd_env_value(&paths.runtime_env)?;
     let extension_socket = systemd_env_value(&extension_ipc_socket(&paths.config_dir))?;
+    // D11A: no `HERDR_MCP_CONTRACT_PROFILE` / `HERDR_SKILL_NETWORK` pin. The
+    // runtime already reports `contract_profile: "current"` and allows the
+    // skill network when neither variable is set (`skill.rs`), so writing a
+    // manufacturer default into every unit only froze a stale epoch.
     Ok(format!(
-        "[Unit]\nDescription=Herdr MCP Runtime\nAfter=network.target\n\n[Service]\nType=simple\nExecStart={current} candidate --port {}\nEnvironmentFile={env_file}\nEnvironment=\"HOME={}\"\nEnvironment=\"HERDR_MCP_HOST=127.0.0.1\"\nEnvironment=\"HERDR_MCP_PORT={}\"\nEnvironment=\"HERDR_MCP_STATE_DIR={}\"\nEnvironment=\"HERDR_MCP_CONFIG_DIR={}\"\nEnvironment=\"HERDR_MCP_CONTRACT_PROFILE=epoch2\"\nEnvironment=\"HERDR_SKILL_NETWORK=1\"\nEnvironment=\"HERDR_SOCKET_PATH={}\"\nEnvironment=\"HERDR_EXTENSION_IPC_SOCKET={extension_socket}\"\nEnvironment=\"HERDR_MCP_RUNTIME_GENERATION={}\"\nEnvironment=\"HERDR_MCP_SERVICE_IMPL=rust-systemd-user\"\nEnvironment=\"PATH={}/.local/bin:/usr/local/bin:/usr/bin:/bin\"\nRestart=always\nRestartSec=3\nUMask=0077\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Herdr MCP Runtime\nAfter=network.target\n\n[Service]\nType=simple\nExecStart={current} candidate --port {}\nEnvironmentFile={env_file}\nEnvironment=\"HOME={}\"\nEnvironment=\"HERDR_MCP_HOST=127.0.0.1\"\nEnvironment=\"HERDR_MCP_PORT={}\"\nEnvironment=\"HERDR_MCP_STATE_DIR={}\"\nEnvironment=\"HERDR_MCP_CONFIG_DIR={}\"\nEnvironment=\"HERDR_SOCKET_PATH={}\"\nEnvironment=\"HERDR_EXTENSION_IPC_SOCKET={extension_socket}\"\nEnvironment=\"HERDR_MCP_RUNTIME_GENERATION={}\"\nEnvironment=\"HERDR_MCP_SERVICE_IMPL=rust-systemd-user\"\nEnvironment=\"PATH={}/.local/bin:/usr/local/bin:/usr/bin:/bin\"\nRestart=always\nRestartSec=3\nUMask=0077\n\n[Install]\nWantedBy=default.target\n",
         paths.port,
         systemd_env_value(&paths.home)?,
         paths.port,
@@ -1042,34 +1046,7 @@ fn start_service_process(paths: &LinuxPaths) -> Result<(), String> {
     let token = read_runtime_token(&paths.runtime_env)?;
     let generation = current_generation(paths)
         .ok_or_else(|| "Linux runtime/current is missing before process activation".to_owned())?;
-    let mut command = Command::new(&paths.current_binary);
-    command
-        .arg("candidate")
-        .arg("--port")
-        .arg(paths.port.to_string())
-        .current_dir(&paths.config_dir)
-        .env("HOME", &paths.home)
-        .env("HERDR_MCP_HOST", "127.0.0.1")
-        .env("HERDR_MCP_PORT", paths.port.to_string())
-        .env("HERDR_MCP_STATE_DIR", &paths.config_dir)
-        .env("HERDR_MCP_CONFIG_DIR", &paths.config_dir)
-        .env("HERDR_MCP_CONTRACT_PROFILE", "epoch2")
-        .env("HERDR_SKILL_NETWORK", "1")
-        .env("HERDR_SOCKET_PATH", &paths.herdr_socket)
-        .env(
-            "HERDR_EXTENSION_IPC_SOCKET",
-            extension_ipc_socket(&paths.config_dir),
-        )
-        .env("HERDR_MCP_RUNTIME_GENERATION", &generation)
-        .env("HERDR_MCP_SERVICE_IMPL", PROCESS_BACKEND)
-        .env("HERDR_MCP_TOKEN", token)
-        .env(
-            "PATH",
-            format!(
-                "{}/.local/bin:/usr/local/bin:/usr/bin:/bin",
-                paths.home.to_string_lossy()
-            ),
-        );
+    let mut command = service_process_command(paths, &generation, &token);
     let mut child = spawn_managed_process(&mut command, &paths.service_process, "service")?;
     let deadline = Instant::now() + HEALTH_BUDGET;
     while Instant::now() < deadline {
@@ -1122,6 +1099,42 @@ fn start_link_process(paths: &LinuxPaths) -> Result<(), String> {
         thread::sleep(Duration::from_millis(50));
     }
     Ok(())
+}
+
+/// Environment for the detached (no user systemd) service backend.
+///
+/// Mirrors [`service_unit_contents`]: it deliberately leaves
+/// `HERDR_MCP_CONTRACT_PROFILE` and `HERDR_SKILL_NETWORK` unset so the runtime
+/// defaults (`current`, network allowed) apply instead of a pinned epoch
+/// (D11A), and keeps the runtime token on the command line only.
+fn service_process_command(paths: &LinuxPaths, generation: &str, token: &str) -> Command {
+    let mut command = Command::new(&paths.current_binary);
+    command
+        .arg("candidate")
+        .arg("--port")
+        .arg(paths.port.to_string())
+        .current_dir(&paths.config_dir)
+        .env("HOME", &paths.home)
+        .env("HERDR_MCP_HOST", "127.0.0.1")
+        .env("HERDR_MCP_PORT", paths.port.to_string())
+        .env("HERDR_MCP_STATE_DIR", &paths.config_dir)
+        .env("HERDR_MCP_CONFIG_DIR", &paths.config_dir)
+        .env("HERDR_SOCKET_PATH", &paths.herdr_socket)
+        .env(
+            "HERDR_EXTENSION_IPC_SOCKET",
+            extension_ipc_socket(&paths.config_dir),
+        )
+        .env("HERDR_MCP_RUNTIME_GENERATION", generation)
+        .env("HERDR_MCP_SERVICE_IMPL", PROCESS_BACKEND)
+        .env("HERDR_MCP_TOKEN", token)
+        .env(
+            "PATH",
+            format!(
+                "{}/.local/bin:/usr/local/bin:/usr/bin:/bin",
+                paths.home.to_string_lossy()
+            ),
+        );
+    command
 }
 
 fn link_process_command(paths: &LinuxPaths, generation: &str) -> Command {
@@ -1803,6 +1816,25 @@ mod tests {
         assert!(link.contains(" link run"));
         assert!(link.contains("Environment=\"HERDR_RUNTIME_GENERATION=rust-deadbeef\""));
         assert!(server.contains(" candidate --port 8772"));
+    }
+
+    #[test]
+    fn managed_service_environment_leaves_contract_profile_and_skill_network_unset() {
+        // D11A: neither the systemd unit nor the detached process backend pins
+        // `HERDR_MCP_CONTRACT_PROFILE=epoch2` / `HERDR_SKILL_NETWORK=1`.
+        let paths = test_linux_paths();
+        let unit = service_unit_contents(&paths, "rust-deadbeef").unwrap();
+        assert!(!unit.contains("HERDR_MCP_CONTRACT_PROFILE"), "{unit}");
+        assert!(!unit.contains("HERDR_SKILL_NETWORK"), "{unit}");
+
+        let command = service_process_command(&paths, "rust-deadbeef", "token-value");
+        let keys: Vec<String> = command
+            .get_envs()
+            .filter_map(|(key, _)| key.to_str().map(str::to_owned))
+            .collect();
+        assert!(!keys.iter().any(|key| key == "HERDR_MCP_CONTRACT_PROFILE"));
+        assert!(!keys.iter().any(|key| key == "HERDR_SKILL_NETWORK"));
+        assert!(keys.iter().any(|key| key == "HERDR_MCP_RUNTIME_GENERATION"));
     }
 
     #[test]
