@@ -1,8 +1,15 @@
 # Changelog
 
-## Unreleased (post-v1.4.0)
+## v1.4.1 — 2026-12-04
 
-- 更新状态库保留旧格式直至新运行时安装并通过健康检查。`herdr-mcp update repair` 可在没有存活更新任务时归档版本过高的更新库。`herdr-mcp update cleanup-major-backup` 可归档过期备份；仍有效的回滚点仅在指定 `--confirm` 时归档，并返回所放弃的回滚点。两条命令都保留原数据并报告归档位置。
+1.4.1 维护版发布说明见 [docs/releases/v1.4.1.md](docs/releases/v1.4.1.md)（升级路径、行为变更、兼容性与已知问题以该文件为准）；本节汇总 `v1.4.0..release/1.4.1` 范围内的 6 项合入变更（不含 `#1100` shim 与 1.5 切片/文档）。
+
+- **运行时身份声明与 `/mcp` 身份钉围栏（F1，#1140）：** `server/discover` `_meta` 新增 `herdr_device_id`、`herdr_instance`、`herdr_runtime_generation` 与 `herdr_capabilities`（包含 `runtime_identity_fence.v1` 与已接线的持久化 `client_request` 种类，不影响 `herdr_contract_hash`）；`/mcp` 入口在派发前校验可选头 `x-herdr-expected-instance` / `x-herdr-expected-runtime-generation`，错配、空值或重复头以 **HTTP 409**（`runtime_identity_mismatch` / `delivery_state="not_delivered"`）拒绝，无头请求不受影响。
+- **更新状态库延后升级、`update repair` 与 `cleanup-major-backup`（D1，#1142）：** `update/state.db` 保留旧格式直至新运行时安装并通过健康检查，避免失败升级阻断旧二进制读取历史；新增 `herdr-mcp update repair` 在无存活更新任务时归档版本过高的更新库；新增 `herdr-mcp update cleanup-major-backup [--confirm]` 归档过期大版本备份，仍有效的自动回滚点默认受保护、仅在显式指定 `--confirm` 时归档（主动放弃该自动回滚点并返回所放弃的回滚点与归档位置）。
+- **可达 bridge 升级发现与多跳升级阶梯（D2，#1145）：** 最高已发布版本无法一步接纳时，自动选择最高可达的中间 bridge 作为第一跳并输出后续每一步的精确 `herdr-mcp update apply --manifest <url>` 升级阶梯命令，无可达路径时拒绝且不安装；同步更新 `docs/release-model.md` 与三语 `runtime-self-upgrade.md`。
+- **升级限流已校验缓存降级、worker 硬超时与 `doctor` 修复命令（D3，#1149）：** GitHub API 限流时降级使用 24 小时 TTL 内且重新通过 GitHub Sigstore 证明校验的本地 manifest 缓存（提示 `source=cached_manifest`）；后台更新 worker 新增 300 秒硬超时自退出（退出码 `124`）并标记任务失败、释放更新租约；`herdr-mcp doctor` 新增统一修复清单（`repair_guide` / `major-upgrade-backup` 层），汇总 TCC broker（含残留 `.previous` 备份）、Agent Skill、Link 所有权与大版本备份的逐条可执行修复命令。
+- **直连基线实测与采样脚本（#1141）：** `docs/design/1.3-direct-connect.md` 补充 §11.1 Loopback vs Edge 交错采样基线，`scripts/perf/direct-connect-baseline.sh` 新增可选 `HERDR_EDGE_WORKSTATION` 支持 Edge 设备凭据回落采样（无运行时变更）。
+- **v1.4.0 运行时支持矩阵、三语 README 与变更日志同步（#1139）：** 同步三语 `README` 与 `docs/i18n/{en,zh-CN,ja}/platform-support-matrix.md` 至 `v1.4.0` 实际状态（Edge epoch 8 / Runtime epoch 6、Herdr TUI + Core 显式跨运行时 + 本机只读 `tmux`/`Rex`、回环 `/mcp`），并补全 `CHANGELOG.md` 中 `v1.4.0` 小节的 `#1137`/`#1135`/`#1136` 记录。
 
 ## v1.4.0 — 2026-12-03
 
