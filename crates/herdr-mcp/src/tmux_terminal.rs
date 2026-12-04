@@ -241,7 +241,7 @@ impl TmuxError {
 pub(crate) fn timeout_flags(code: &str) -> (bool, bool) {
     match code {
         "deadline_exceeded" => (true, true),
-        "tmux_timeout" | "core_timeout" => (true, false),
+        "tmux_timeout" | "core_timeout" | "tui_timeout" => (true, false),
         _ => (false, false),
     }
 }

@@ -103,6 +103,7 @@ mod terminal_router;
 mod test_env;
 mod text_transfer;
 mod tmux_terminal;
+mod tui_terminal;
 mod update_scheduler;
 mod updater;
 mod updater_store;
