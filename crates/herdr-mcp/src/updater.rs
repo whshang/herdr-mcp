@@ -1791,6 +1791,124 @@ fn refuse_major_upgrade_inside_managed_exec() -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MajorUpgradeBackupState {
+    Absent,
+    Stale {
+        source_state_schema: Option<i64>,
+        target_state_schema: Option<i64>,
+        live_state_schema: Option<i64>,
+    },
+    ActiveRollbackPoint {
+        source_state_schema: i64,
+        target_state_schema: i64,
+        live_state_schema: i64,
+    },
+    Unverifiable {
+        reason: String,
+    },
+}
+
+/// Read-only inspection of `backups/major-upgrade-v1` for `doctor`.
+/// Mirrors `cleanup_major_backup`'s eligibility boundary without taking any
+/// lock or mutating any file on disk.
+pub(crate) fn inspect_major_upgrade_backup(paths: &RuntimePaths) -> MajorUpgradeBackupState {
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = paths;
+        MajorUpgradeBackupState::Absent
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let dir = major_upgrade_dir(paths);
+        match fs::symlink_metadata(&dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return MajorUpgradeBackupState::Absent;
+            }
+            Err(error) => {
+                return MajorUpgradeBackupState::Unverifiable {
+                    reason: format!("cannot inspect backup directory: {error}"),
+                };
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return MajorUpgradeBackupState::Unverifiable {
+                    reason: "major-upgrade backup path is not a real directory".to_owned(),
+                };
+            }
+            Ok(_) => {}
+        }
+
+        let record_path = major_upgrade_record_path(paths);
+        let live_schema_result = read_raw_state_schema(&paths.config_dir.join("state.db"));
+        match fs::symlink_metadata(&record_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                MajorUpgradeBackupState::Stale {
+                    source_state_schema: None,
+                    target_state_schema: None,
+                    live_state_schema: live_schema_result.ok().flatten(),
+                }
+            }
+            Ok(meta) if meta.is_file() => {
+                let record = match load_major_upgrade_record(paths) {
+                    Ok(Some(record)) => record,
+                    Ok(None) => {
+                        return MajorUpgradeBackupState::Unverifiable {
+                            reason: "rollback record unavailable".to_owned(),
+                        };
+                    }
+                    Err(error) => {
+                        return MajorUpgradeBackupState::Unverifiable { reason: error };
+                    }
+                };
+                if record.record_version != MAJOR_UPGRADE_RECORD_VERSION
+                    || record.source_state_schema <= 0
+                    || record.target_state_schema <= record.source_state_schema
+                {
+                    return MajorUpgradeBackupState::Unverifiable {
+                        reason: "invalid rollback record".to_owned(),
+                    };
+                }
+                let live = match live_schema_result {
+                    Ok(Some(live)) => live,
+                    Ok(None) => {
+                        return MajorUpgradeBackupState::Unverifiable {
+                            reason: "missing live state schema".to_owned(),
+                        };
+                    }
+                    Err(error) => {
+                        return MajorUpgradeBackupState::Unverifiable { reason: error };
+                    }
+                };
+                if live > record.target_state_schema {
+                    MajorUpgradeBackupState::Stale {
+                        source_state_schema: Some(record.source_state_schema),
+                        target_state_schema: Some(record.target_state_schema),
+                        live_state_schema: Some(live),
+                    }
+                } else if live < record.source_state_schema {
+                    MajorUpgradeBackupState::Unverifiable {
+                        reason: "live state precedes recorded source".to_owned(),
+                    }
+                } else if let Err(error) = validate_major_upgrade_record(paths, &record) {
+                    MajorUpgradeBackupState::Unverifiable { reason: error }
+                } else {
+                    MajorUpgradeBackupState::ActiveRollbackPoint {
+                        source_state_schema: record.source_state_schema,
+                        target_state_schema: record.target_state_schema,
+                        live_state_schema: live,
+                    }
+                }
+            }
+            Ok(_) => MajorUpgradeBackupState::Unverifiable {
+                reason: "rollback record is not a regular file".to_owned(),
+            },
+            Err(error) => MajorUpgradeBackupState::Unverifiable {
+                reason: format!("cannot inspect rollback record: {error}"),
+            },
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn major_upgrade_dir(paths: &RuntimePaths) -> PathBuf {
     paths.config_dir.join("backups").join("major-upgrade-v1")

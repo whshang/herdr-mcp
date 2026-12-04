@@ -831,6 +831,24 @@ pub fn print_doctor(
     let authenticated_local_mcp = probe_authenticated_local_mcp(config.runtime_port);
     let standalone_browser = crate::standalone_extension::doctor_report(&paths.config_dir);
     let local_agent_skill = crate::local_agent_skill::status_summary();
+    let local_agent_skill_json = crate::local_agent_skill::status_json().ok();
+    let tcc_broker_upgrade =
+        cfg!(target_os = "macos").then(|| crate::tcc_broker::upgrade_status(&paths.config_dir));
+    let tcc_broker_pending_backup = cfg!(target_os = "macos")
+        && crate::tcc_broker::has_pending_migration_backup(&paths.config_dir);
+    let link_status_report = collect_doctor_link_status_report(paths);
+    let major_upgrade_backup = crate::updater::inspect_major_upgrade_backup(paths);
+    let repair_guide = build_doctor_repair_guide(
+        &DoctorRepairInputs {
+            is_macos: cfg!(target_os = "macos"),
+            tcc_broker_upgrade: tcc_broker_upgrade.as_ref(),
+            tcc_broker_pending_backup,
+            agent_skill_status: local_agent_skill_json.as_ref(),
+            link_status_report: link_status_report.as_ref(),
+            major_upgrade_backup: &major_upgrade_backup,
+        },
+        language,
+    );
     // #834: the durable continuity journal is what ChatGPT 接力 needs. UAT could
     // only see its absence by querying state.db by hand, so doctor reports the
     // last journal write here. Read-only: doctor never creates or migrates state.
@@ -1093,6 +1111,7 @@ pub fn print_doctor(
     println!("{}", continuity_journal_layer(&continuity_journal));
     println!("{}", bootstrap_journal_layer(&bootstrap_journal));
     println!("{}", mutation_leases_layer(&mutation_leases));
+    println!("{}", major_upgrade_backup_layer(&major_upgrade_backup));
     println!("{}", webchat_grants.doctor_line(language));
     let orphan_candidates = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
@@ -1138,6 +1157,9 @@ pub fn print_doctor(
         authenticated_local_mcp.state.as_str(),
         readiness.as_str()
     );
+    for line in format_repair_guide_verbose_lines(&repair_guide) {
+        println!("{line}");
+    }
     let doctor_json = json!({
         "service_health": if service_health { "pass" } else { "fail" },
         "authenticated_local_mcp": authenticated_local_mcp.state.as_str(),
@@ -1158,6 +1180,8 @@ pub fn print_doctor(
         "continuity_journal": continuity_journal_json(&continuity_journal),
         "bootstrap_journal": bootstrap_journal_json(&bootstrap_journal),
         "mutation_leases": mutation_leases_json(&mutation_leases),
+        "major_upgrade_backup": major_upgrade_backup_json(&major_upgrade_backup),
+        "repair_guide": repair_guide_json(&repair_guide),
         "orphan_candidates": crate::residue::orphan_candidates_json(&orphan_candidates),
         "overall": readiness.as_str(),
     });
@@ -1298,8 +1322,7 @@ pub fn print_doctor(
                     .to_owned(),
             );
         }
-        if cfg!(target_os = "macos") {
-            let tcc = crate::tcc_broker::upgrade_status(&paths.config_dir);
+        if let Some(tcc) = tcc_broker_upgrade.as_ref() {
             if tcc.metadata_invalid.is_some() {
                 attention.push(
                     language
@@ -1405,6 +1428,12 @@ pub fn print_doctor(
                 std::println!("  - {item}");
             }
         }
+        if !repair_guide.is_empty() {
+            std::println!();
+            for line in format_repair_guide_concise_lines(&repair_guide, language) {
+                std::println!("{line}");
+            }
+        }
         std::println!();
         std::println!(
             "{}: {} · {}",
@@ -1436,6 +1465,540 @@ pub fn print_doctor(
     }
 
     service_health && readiness != OverallReadiness::Fail
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DoctorRepairItem {
+    id: &'static str,
+    status: &'static str,
+    summary: String,
+    command: String,
+    consequence: Option<String>,
+}
+
+struct DoctorRepairInputs<'a> {
+    is_macos: bool,
+    tcc_broker_upgrade: Option<&'a crate::tcc_broker::BrokerUpgradeStatus>,
+    tcc_broker_pending_backup: bool,
+    agent_skill_status: Option<&'a Value>,
+    link_status_report: Option<&'a Value>,
+    major_upgrade_backup: &'a crate::updater::MajorUpgradeBackupState,
+}
+
+fn collect_doctor_link_status_report(paths: &RuntimePaths) -> Option<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = paths;
+        crate::linux_service_manager::link_status_report().ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
+        Some(crate::link::ownership::collect_status_report(
+            &home,
+            &paths.config_dir,
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = paths;
+        None
+    }
+}
+
+fn major_upgrade_backup_layer(state: &crate::updater::MajorUpgradeBackupState) -> String {
+    match state {
+        crate::updater::MajorUpgradeBackupState::Absent => {
+            "LAYER major-upgrade-backup state=absent".to_owned()
+        }
+        crate::updater::MajorUpgradeBackupState::Stale {
+            source_state_schema,
+            target_state_schema,
+            live_state_schema,
+        } => format!(
+            "LAYER major-upgrade-backup state=stale source_schema={} target_schema={} live_schema={}",
+            source_state_schema
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "none".to_owned()),
+            target_state_schema
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "none".to_owned()),
+            live_state_schema
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "unknown".to_owned()),
+        ),
+        crate::updater::MajorUpgradeBackupState::ActiveRollbackPoint {
+            source_state_schema,
+            target_state_schema,
+            live_state_schema,
+        } => format!(
+            "LAYER major-upgrade-backup state=active_rollback_point source_schema={source_state_schema} target_schema={target_state_schema} live_schema={live_state_schema}"
+        ),
+        crate::updater::MajorUpgradeBackupState::Unverifiable { reason } => format!(
+            "LAYER major-upgrade-backup state=unverifiable reason={}",
+            compact_detail(reason)
+        ),
+    }
+}
+
+fn major_upgrade_backup_json(state: &crate::updater::MajorUpgradeBackupState) -> Value {
+    match state {
+        crate::updater::MajorUpgradeBackupState::Absent => json!({
+            "state": "absent",
+        }),
+        crate::updater::MajorUpgradeBackupState::Stale {
+            source_state_schema,
+            target_state_schema,
+            live_state_schema,
+        } => json!({
+            "state": "stale",
+            "source_state_schema": source_state_schema,
+            "target_state_schema": target_state_schema,
+            "live_state_schema": live_state_schema,
+        }),
+        crate::updater::MajorUpgradeBackupState::ActiveRollbackPoint {
+            source_state_schema,
+            target_state_schema,
+            live_state_schema,
+        } => json!({
+            "state": "active_rollback_point",
+            "source_state_schema": source_state_schema,
+            "target_state_schema": target_state_schema,
+            "live_state_schema": live_state_schema,
+        }),
+        crate::updater::MajorUpgradeBackupState::Unverifiable { reason } => json!({
+            "state": "unverifiable",
+            "reason": compact_detail(reason),
+        }),
+    }
+}
+
+/// Aggregate per-item executable repair commands for the covered maintenance
+/// conditions (TCC broker, agent-skill links, Link generation drift, and
+/// stale/active major-upgrade backups). Read-only: doctor never executes any
+/// command and never proposes a blind `--all` batch action.
+fn build_doctor_repair_guide(
+    inputs: &DoctorRepairInputs<'_>,
+    language: crate::locale::Locale,
+) -> Vec<DoctorRepairItem> {
+    let mut items = Vec::new();
+
+    if inputs.is_macos {
+        if inputs.tcc_broker_pending_backup {
+            items.push(DoctorRepairItem {
+                id: "tcc_broker",
+                status: "pending_migration_backup",
+                summary: language
+                    .text(
+                        "TCC broker has a pending migration backup that must be verified first",
+                        "TCC broker 存在待确认的迁移备份，需先验证再继续升级",
+                        "TCC broker に未完了の移行バックアップがあります。先に検証してください",
+                    )
+                    .to_owned(),
+                command: "herdr-mcp permissions verify".to_owned(),
+                consequence: Some(
+                    language
+                        .text(
+                            "Finalizes the previous broker migration; if a broker update is still available afterwards, run `herdr-mcp permissions setup --upgrade-broker` next.",
+                            "完成上一次 broker 迁移清理；若之后仍有可用更新，再执行 `herdr-mcp permissions setup --upgrade-broker`。",
+                            "前回の broker 移行を確定します。更新が残る場合は続けて `herdr-mcp permissions setup --upgrade-broker` を実行してください。",
+                        )
+                        .to_owned(),
+                ),
+            });
+        } else if let Some(tcc) = inputs.tcc_broker_upgrade {
+            if tcc.metadata_invalid.is_some() {
+                items.push(DoctorRepairItem {
+                    id: "tcc_broker",
+                    status: "metadata_invalid",
+                    summary: language
+                        .text(
+                            "TCC broker metadata is invalid and needs inspection before changing the broker identity",
+                            "TCC broker 元数据无效，修改 broker 身份前需先检查状态",
+                            "TCC broker の metadata が不正です。変更前に状態を確認してください",
+                        )
+                        .to_owned(),
+                    command: "herdr-mcp tcc-broker status".to_owned(),
+                    consequence: Some(
+                        language
+                            .text(
+                                "Read-only inspection. If replacing the broken broker identity is intended, run `herdr-mcp tcc-broker uninstall` and then `herdr-mcp permissions setup` (requires macOS TCC reauthorization).",
+                                "只读检查；若确认需要重置损坏的 broker 身份，请依次运行 `herdr-mcp tcc-broker uninstall` 与 `herdr-mcp permissions setup`（需要重新授予 macOS TCC 权限）。",
+                                "読み取り専用の確認です。破損した broker ID を置き換える場合は `herdr-mcp tcc-broker uninstall` の後に `herdr-mcp permissions setup` を実行してください（macOS TCC の再許可が必要）。",
+                            )
+                            .to_owned(),
+                    ),
+                });
+            } else if tcc.installed_identity.is_none() && tcc.installed_revision.is_none() {
+                items.push(DoctorRepairItem {
+                    id: "tcc_broker",
+                    status: "not_installed",
+                    summary: language
+                        .text(
+                            "macOS TCC broker is not installed",
+                            "macOS TCC broker 尚未安装",
+                            "macOS TCC broker が未インストールです",
+                        )
+                        .to_owned(),
+                    command: "herdr-mcp tcc-broker install".to_owned(),
+                    consequence: Some(
+                        language
+                            .text(
+                                "Installs the stable TCC broker binary; if protected-folder access is needed, follow with `herdr-mcp permissions setup`.",
+                                "安装稳定的 TCC broker 二进制；如需受保护目录访问权限，请继续运行 `herdr-mcp permissions setup`。",
+                                "安定した TCC broker をインストールします。保護フォルダへのアクセスが必要な場合は続けて `herdr-mcp permissions setup` を実行してください。",
+                            )
+                            .to_owned(),
+                    ),
+                });
+            } else if tcc.update_available {
+                let consequence = if tcc.update_requires_reauthorization {
+                    Some(
+                        language
+                            .text(
+                                "Replaces the broker identity and requires macOS TCC reauthorization followed by `herdr-mcp permissions verify`.",
+                                "将替换 broker 代码身份，需要重新完成 macOS TCC 授权并运行 `herdr-mcp permissions verify`。",
+                                "broker のコード ID を更新するため、macOS TCC の再許可と `herdr-mcp permissions verify` が必要です。",
+                            )
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                };
+                items.push(DoctorRepairItem {
+                    id: "tcc_broker",
+                    status: "update_available",
+                    summary: language
+                        .text(
+                            "TCC broker revision is behind this runtime",
+                            "TCC broker 版本落后于当前运行时",
+                            "TCC broker のリビジョンが現在のランタイムより古いです",
+                        )
+                        .to_owned(),
+                    command: "herdr-mcp permissions setup --upgrade-broker".to_owned(),
+                    consequence,
+                });
+            }
+        }
+    }
+
+    if let Some(skill) = inputs.agent_skill_status {
+        let current = skill.get("current").and_then(Value::as_bool) == Some(true);
+        let state = skill
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let symlinks = skill
+            .get("symlinks")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let drifted_links = symlinks
+            .iter()
+            .filter(|entry| {
+                !matches!(
+                    entry.get("state").and_then(Value::as_str),
+                    Some("linked" | "covered_by_dir_link")
+                )
+            })
+            .count();
+        let has_real_path = symlinks
+            .iter()
+            .any(|entry| entry.get("state").and_then(Value::as_str) == Some("real_path"));
+        if drifted_links > 0 {
+            let status = if !current {
+                "skill_and_links_drifted"
+            } else {
+                "links_drifted"
+            };
+            let consequence = if has_real_path {
+                Some(
+                    language
+                        .text(
+                            "Unmanaged files at agent skill link paths are backed up under `~/.config/herdr-mcp/backups/` before symlinking.",
+                            "链接路径上已有的非托管文件会先备份到 `~/.config/herdr-mcp/backups/` 再创建软链。",
+                            "リンク先にある未管理ファイルは `~/.config/herdr-mcp/backups/` にバックアップしてからシンボリックリンクを作成します。",
+                        )
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+            items.push(DoctorRepairItem {
+                id: "agent_skill",
+                status,
+                summary: match language {
+                    crate::locale::Locale::ZhCn => {
+                        format!("本地 Agent Skill 存在 {drifted_links} 条缺失或漂移软链")
+                    }
+                    crate::locale::Locale::Ja => {
+                        format!(
+                            "ローカル Agent Skill に {drifted_links} 件の欠落またはドリフトしたリンクがあります"
+                        )
+                    }
+                    crate::locale::Locale::En => {
+                        format!("{drifted_links} local agent-skill link(s) are missing or drifted")
+                    }
+                },
+                command: "herdr-mcp agent-skill sync".to_owned(),
+                consequence,
+            });
+        } else if !current {
+            if state == "runtime_unavailable" {
+                items.push(DoctorRepairItem {
+                    id: "agent_skill",
+                    status: "runtime_unavailable",
+                    summary: language
+                        .text(
+                            "Local agent Skill could not be verified because the runtime is unavailable",
+                            "运行时不可达，无法核对本地 Agent Skill 来源身份",
+                            "ランタイムに接続できないためローカル Agent Skill を検証できません",
+                        )
+                        .to_owned(),
+                    command: "herdr-mcp agent-skill status".to_owned(),
+                    consequence: Some(
+                        language
+                            .text(
+                                "Recheck once the runtime is healthy, then run `herdr-mcp agent-skill sync` if drift remains.",
+                                "待运行时恢复后复查；如仍存在漂移，再执行 `herdr-mcp agent-skill sync`。",
+                                "ランタイム復旧後に再確認し、ドリフトが残る場合は `herdr-mcp agent-skill sync` を実行してください。",
+                            )
+                            .to_owned(),
+                    ),
+                });
+            } else {
+                items.push(DoctorRepairItem {
+                    id: "agent_skill",
+                    status: "drift",
+                    summary: match language {
+                        crate::locale::Locale::ZhCn => {
+                            format!("本地 Agent Skill 状态为 {state}，需要与当前运行时同步")
+                        }
+                        crate::locale::Locale::Ja => {
+                            format!(
+                                "ローカル Agent Skill の状態が {state} のためランタイムと同期が必要です"
+                            )
+                        }
+                        crate::locale::Locale::En => {
+                            format!("Local agent Skill state is {state} and needs synchronization")
+                        }
+                    },
+                    command: "herdr-mcp agent-skill sync".to_owned(),
+                    consequence: None,
+                });
+            }
+        }
+    }
+
+    if let Some(link_report) = inputs.link_status_report {
+        let owner = link_report
+            .get("production_owner")
+            .and_then(Value::as_str)
+            .unwrap_or("absent");
+        if owner != "absent"
+            && let Some(alignment) = link_report.get("production_runtime_alignment")
+        {
+            let loaded_stale = alignment
+                .get("loaded_environment_stale")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let current_gen = alignment.get("current_generation").and_then(Value::as_str);
+            let desired_matches = alignment
+                .get("desired_matches_current")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let active_matches = alignment
+                .get("runtime_control_active_matches_current")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let drifted =
+                loaded_stale || (current_gen.is_some() && (!desired_matches || !active_matches));
+            if drifted {
+                let status = if loaded_stale {
+                    "loaded_environment_stale"
+                } else {
+                    "generation_drift"
+                };
+                let command = if inputs.is_macos {
+                    "herdr-mcp reinstall"
+                } else {
+                    "herdr-mcp link install"
+                };
+                items.push(DoctorRepairItem {
+                    id: "link_generation",
+                    status,
+                    summary: language
+                        .text(
+                            "Production Link generation has drifted from runtime/current",
+                            "生产 Link 运行代次与 runtime/current 不一致",
+                            "本番 Link の世代が runtime/current と一致していません",
+                        )
+                        .to_owned(),
+                    command: command.to_owned(),
+                    consequence: Some(
+                        language
+                            .text(
+                                "Run from an independent terminal (not inside a managed `herdr_exec` session); reconciles and reloads production Link onto `runtime/current`.",
+                                "请在独立终端执行（不要在受管 `herdr_exec` 会话内运行）；该命令会将生产 Link 重新对齐并重载到 `runtime/current`。",
+                                "独立したターミナルから実行してください（管理下の `herdr_exec` 内では不可）。本番 Link を `runtime/current` に再同期して再読み込みします。",
+                            )
+                            .to_owned(),
+                    ),
+                });
+            }
+        }
+    }
+
+    match inputs.major_upgrade_backup {
+        crate::updater::MajorUpgradeBackupState::Absent => {}
+        crate::updater::MajorUpgradeBackupState::Stale { .. } => {
+            items.push(DoctorRepairItem {
+                id: "major_upgrade_backup",
+                status: "stale",
+                summary: language
+                    .text(
+                        "Obsolete `backups/major-upgrade-v1` material will block future major/schema upgrades",
+                        "过期的大版本备份 `backups/major-upgrade-v1` 会阻塞后续跨代/schema 升级",
+                        "古いメジャーアップグレードバックアップ `backups/major-upgrade-v1` が今後のアップグレードを阻害します",
+                    )
+                    .to_owned(),
+                command: "herdr-mcp update cleanup-major-backup".to_owned(),
+                consequence: Some(
+                    language
+                        .text(
+                            "Archives obsolete backup by rename (no deletion). Note: if a backup still represents an active rollback point, `--confirm` is required and relinquishes automatic `herdr-mcp update major-rollback`.",
+                            "仅以重命名方式归档过期备份（不静默删除）；注意：若遇到仍有效的回滚点，需加 `--confirm`，且 `--confirm` 会放弃 `herdr-mcp update major-rollback` 自动回滚能力。",
+                            "古いバックアップを削除せずリネームしてアーカイブします。なお有効なロールバック点の場合は `--confirm` が必要となり、`herdr-mcp update major-rollback` による自動ロールバックを放棄します。",
+                        )
+                        .to_owned(),
+                ),
+            });
+        }
+        crate::updater::MajorUpgradeBackupState::ActiveRollbackPoint {
+            source_state_schema,
+            target_state_schema,
+            ..
+        } => {
+            items.push(DoctorRepairItem {
+                id: "major_upgrade_backup",
+                status: "active_rollback_point",
+                summary: match language {
+                    crate::locale::Locale::ZhCn => format!(
+                        "`backups/major-upgrade-v1` 保存着仍有效的回滚点（schema {source_state_schema} → {target_state_schema}），会阻塞下一次跨 schema 升级"
+                    ),
+                    crate::locale::Locale::Ja => format!(
+                        "`backups/major-upgrade-v1` には有効なロールバック点（schema {source_state_schema} → {target_state_schema}）が保持されており、次のスキーマ移行をブロックします"
+                    ),
+                    crate::locale::Locale::En => format!(
+                        "`backups/major-upgrade-v1` holds an active rollback point (schema {source_state_schema} -> {target_state_schema}) and will block the next schema migration"
+                    ),
+                },
+                command: "herdr-mcp update cleanup-major-backup --confirm".to_owned(),
+                consequence: Some(
+                    language
+                        .text(
+                            "Passing `--confirm` archives the backup and gives up automatic rollback (`herdr-mcp update major-rollback` will no longer restore pre-upgrade state). Run `herdr-mcp update major-rollback` instead if you still want to roll back.",
+                            "传入 `--confirm` 会归档该备份并放弃自动回滚（之后将无法通过 `herdr-mcp update major-rollback` 恢复升级前状态）。如仍需回滚，请改运行 `herdr-mcp update major-rollback`。",
+                            "`--confirm` を付けるとバックアップをアーカイブし、自動ロールバック（`herdr-mcp update major-rollback`）を放棄します。ロールバックしたい場合は代わりに `herdr-mcp update major-rollback` を実行してください。",
+                        )
+                        .to_owned(),
+                ),
+            });
+        }
+        crate::updater::MajorUpgradeBackupState::Unverifiable { reason } => {
+            items.push(DoctorRepairItem {
+                id: "major_upgrade_backup",
+                status: "unverifiable",
+                summary: match language {
+                    crate::locale::Locale::ZhCn => format!(
+                        "`backups/major-upgrade-v1` 存在但无法校验回滚资格（{}）",
+                        compact_detail(reason)
+                    ),
+                    crate::locale::Locale::Ja => format!(
+                        "`backups/major-upgrade-v1` は存在しますがロールバック可否を検証できません（{}）",
+                        compact_detail(reason)
+                    ),
+                    crate::locale::Locale::En => format!(
+                        "`backups/major-upgrade-v1` is present but rollback eligibility could not be verified ({})",
+                        compact_detail(reason)
+                    ),
+                },
+                command: "herdr-mcp update status".to_owned(),
+                consequence: Some(
+                    language
+                        .text(
+                            "Inspect `backups/major-upgrade-v1` before running `herdr-mcp update major-rollback` or `herdr-mcp update cleanup-major-backup` (`--confirm` relinquishes automatic rollback).",
+                            "在运行 `herdr-mcp update major-rollback` 或 `herdr-mcp update cleanup-major-backup` 前请先人工检查 `backups/major-upgrade-v1`（`--confirm` 会放弃自动回滚）。",
+                            "`herdr-mcp update major-rollback` または `herdr-mcp update cleanup-major-backup` を実行する前に `backups/major-upgrade-v1` を確認してください（`--confirm` は自動ロールバックを放棄します）。",
+                        )
+                        .to_owned(),
+                ),
+            });
+        }
+    }
+
+    items
+}
+
+fn repair_guide_json(items: &[DoctorRepairItem]) -> Value {
+    Value::Array(
+        items
+            .iter()
+            .map(|item| {
+                json!({
+                    "id": item.id,
+                    "status": item.status,
+                    "summary": item.summary,
+                    "command": item.command,
+                    "consequence": item.consequence,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn format_repair_guide_verbose_lines(items: &[DoctorRepairItem]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for item in items {
+        lines.push(format!(
+            "REPAIR {} state={} command={}",
+            item.id, item.status, item.command
+        ));
+        if let Some(consequence) = item.consequence.as_deref() {
+            lines.push(format!(
+                "REPAIR_NOTE {} {} ({})",
+                item.id, item.summary, consequence
+            ));
+        } else {
+            lines.push(format!("REPAIR_NOTE {} {}", item.id, item.summary));
+        }
+    }
+    lines
+}
+
+fn format_repair_guide_concise_lines(
+    items: &[DoctorRepairItem],
+    language: crate::locale::Locale,
+) -> Vec<String> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "{}:",
+        language.text(
+            "Repair commands (run one at a time)",
+            "逐条可执行修复命令（不自动执行）",
+            "修復コマンド（1件ずつ実行）",
+        )
+    )];
+    for item in items {
+        lines.push(format!("  - [{}] {}", item.id, item.summary));
+        lines.push(format!("      {}", item.command));
+        if let Some(consequence) = item.consequence.as_deref() {
+            lines.push(format!("      ! {consequence}"));
+        }
+    }
+    lines
 }
 
 /// Product-layer ownership map. Local probes always run. When Edge is
@@ -3522,5 +4085,208 @@ mod tests {
         assert!(!compute_doctor_service_health(
             "invalid", true, true, false, true, true, true
         ));
+    }
+
+    #[test]
+    fn doctor_repair_guide_aggregates_per_item_commands_for_all_four_conditions_without_batch_all()
+    {
+        let root = std::env::temp_dir().join(format!(
+            "herdr-doctor-repair-guide-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let backup_dir = root.join("backups/major-upgrade-v1");
+        fs::create_dir_all(&backup_dir).unwrap();
+        let marker = backup_dir.join("sentinel");
+        fs::write(&marker, b"untouched").unwrap();
+        let paths = RuntimePaths {
+            instance: crate::instance::InstanceId::default_instance(),
+            config_dir: root.clone(),
+            config_file: root.join("config.json"),
+            dev_state_dir: root.join("dev"),
+            herdr_socket: None,
+        };
+
+        // Read-only inspection classifies an orphan backup directory as stale without mutating it.
+        let backup_state = crate::updater::inspect_major_upgrade_backup(&paths);
+        assert!(matches!(
+            backup_state,
+            crate::updater::MajorUpgradeBackupState::Stale { .. }
+        ));
+        assert!(
+            marker.is_file(),
+            "doctor inspection must not mutate backups"
+        );
+
+        let tcc = crate::tcc_broker::BrokerUpgradeStatus {
+            installed_revision: Some(5),
+            candidate_revision: 7,
+            update_available: true,
+            identity_compatible: Some(false),
+            update_requires_reauthorization: true,
+            metadata_invalid: None,
+            installed_identity: None,
+        };
+        let agent_skill = json!({
+            "current": true,
+            "state": "current",
+            "symlinks": [
+                {"skill": "herdr-mcp", "link_path": "/tmp/.claude/skills/herdr-mcp", "state": "missing"},
+                {"skill": "herdr", "link_path": "/tmp/.codex/skills/herdr", "state": "points_elsewhere"}
+            ]
+        });
+        let link_report = json!({
+            "production_owner": "rust",
+            "production_runtime_alignment": {
+                "current_generation": "rust-new",
+                "active_generation": "rust-old",
+                "desired_matches_current": true,
+                "runtime_control_active_matches_current": false,
+                "loaded_environment_stale": true
+            }
+        });
+
+        let items = build_doctor_repair_guide(
+            &DoctorRepairInputs {
+                is_macos: true,
+                tcc_broker_upgrade: Some(&tcc),
+                tcc_broker_pending_backup: false,
+                agent_skill_status: Some(&agent_skill),
+                link_status_report: Some(&link_report),
+                major_upgrade_backup: &backup_state,
+            },
+            crate::locale::Locale::En,
+        );
+
+        let ids: Vec<&str> = items.iter().map(|item| item.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "tcc_broker",
+                "agent_skill",
+                "link_generation",
+                "major_upgrade_backup"
+            ]
+        );
+        assert_eq!(
+            items[0].command,
+            "herdr-mcp permissions setup --upgrade-broker"
+        );
+        assert_eq!(items[1].command, "herdr-mcp agent-skill sync");
+        assert_eq!(items[2].command, "herdr-mcp reinstall");
+        assert_eq!(items[3].command, "herdr-mcp update cleanup-major-backup");
+        assert!(
+            items[3]
+                .consequence
+                .as_deref()
+                .unwrap_or("")
+                .contains("--confirm")
+        );
+
+        for item in &items {
+            assert!(!item.command.contains("--all"), "{}", item.command);
+        }
+        let concise =
+            format_repair_guide_concise_lines(&items, crate::locale::Locale::En).join("\n");
+        let verbose = format_repair_guide_verbose_lines(&items).join("\n");
+        let json_out = repair_guide_json(&items);
+        assert_eq!(json_out.as_array().unwrap().len(), 4);
+        assert!(concise.contains("herdr-mcp permissions setup --upgrade-broker"));
+        assert!(concise.contains("herdr-mcp agent-skill sync"));
+        assert!(concise.contains("herdr-mcp reinstall"));
+        assert!(concise.contains("herdr-mcp update cleanup-major-backup"));
+        assert!(verbose.contains("REPAIR tcc_broker"));
+        assert!(verbose.contains("REPAIR agent_skill"));
+        assert!(verbose.contains("REPAIR link_generation"));
+        assert!(verbose.contains("REPAIR major_upgrade_backup"));
+        assert!(
+            marker.is_file(),
+            "repair guide rendering must remain read-only"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn doctor_repair_guide_warns_confirm_consequences_and_stays_empty_when_clean() {
+        let clean_skill = json!({
+            "current": true,
+            "state": "current",
+            "symlinks": [
+                {"skill": "herdr-mcp", "state": "linked"},
+                {"skill": "herdr", "state": "covered_by_dir_link"}
+            ]
+        });
+        let clean_link = json!({
+            "production_owner": "rust",
+            "production_runtime_alignment": {
+                "current_generation": "rust-same",
+                "active_generation": "rust-same",
+                "desired_matches_current": true,
+                "runtime_control_active_matches_current": true,
+                "loaded_environment_stale": false
+            }
+        });
+        let clean_tcc = crate::tcc_broker::BrokerUpgradeStatus {
+            installed_revision: Some(7),
+            candidate_revision: 7,
+            update_available: false,
+            identity_compatible: Some(true),
+            update_requires_reauthorization: false,
+            metadata_invalid: None,
+            installed_identity: None,
+        };
+        let empty = build_doctor_repair_guide(
+            &DoctorRepairInputs {
+                is_macos: true,
+                tcc_broker_upgrade: Some(&clean_tcc),
+                tcc_broker_pending_backup: false,
+                agent_skill_status: Some(&clean_skill),
+                link_status_report: Some(&clean_link),
+                major_upgrade_backup: &crate::updater::MajorUpgradeBackupState::Absent,
+            },
+            crate::locale::Locale::ZhCn,
+        );
+        assert!(empty.is_empty());
+
+        // Active rollback point must name `--confirm` AND explain that it gives up automatic rollback.
+        let active_backup = crate::updater::MajorUpgradeBackupState::ActiveRollbackPoint {
+            source_state_schema: 15,
+            target_state_schema: 16,
+            live_state_schema: 16,
+        };
+        let linux_drifted_link = json!({
+            "production_owner": "rust",
+            "production_runtime_alignment": {
+                "current_generation": "rust-new",
+                "active_generation": "rust-old",
+                "runtime_control_active_matches_current": false
+            }
+        });
+        let items = build_doctor_repair_guide(
+            &DoctorRepairInputs {
+                is_macos: false,
+                tcc_broker_upgrade: None,
+                tcc_broker_pending_backup: false,
+                agent_skill_status: Some(&clean_skill),
+                link_status_report: Some(&linux_drifted_link),
+                major_upgrade_backup: &active_backup,
+            },
+            crate::locale::Locale::ZhCn,
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "link_generation");
+        assert_eq!(items[0].command, "herdr-mcp link install");
+        assert_eq!(items[1].id, "major_upgrade_backup");
+        assert_eq!(
+            items[1].command,
+            "herdr-mcp update cleanup-major-backup --confirm"
+        );
+        let consequence = items[1].consequence.as_deref().unwrap_or("");
+        assert!(consequence.contains("--confirm"), "{consequence}");
+        assert!(consequence.contains("major-rollback"), "{consequence}");
     }
 }
