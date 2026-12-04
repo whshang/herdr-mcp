@@ -432,8 +432,56 @@ test("user keeps long pane waits bounded | Given a remote read wait longer than 
   assert.equal(d.calls.length, 1);
   assert.equal(d.calls[0].opClass, "read");
   assert.equal(d.calls[0].deadlineMs, 31_000);
-  const forwardedParams = JSON.parse(d.calls[0].args.params);
-  assert.equal(forwardedParams.timeout_ms, 20_000);
+  assert.equal(typeof d.calls[0].args.params, "object", "#1119: params forward as the object the runtime hashes");
+  assert.equal(d.calls[0].args.params.timeout_ms, 20_000);
+});
+
+test("user gets one idempotency fingerprint across Edge and loopback paths | Given herdr_call carries object params like the local loopback path | When the Edge forwards the call | Then forwarded params stay an object equal to the input instead of a JSON string", async () => {
+  const d = deps();
+  const inputParams = {
+    worktree: "/repo",
+    include_markdown: true,
+    nested: { z: 1, a: [1, "x"] },
+  };
+  const r = await handleMcp(req(702, "tools/call", {
+    name: "herdr_call",
+    arguments: { method: "work.pickup", params: inputParams },
+  }), "w1", d.value);
+
+  assert.equal(r.body.result.isError, undefined);
+  assert.equal(d.calls.length, 1);
+  assert.equal(typeof d.calls[0].args.params, "object", "forwarded params must keep the object shape the runtime hashes on the loopback path");
+  assert.deepEqual(d.calls[0].args.params, inputParams);
+});
+
+test("user keeps long pane waits bounded with object params | Given a remote object-params pane wait longer than the Edge budget | When Herdr forwards it | Then the timeout is capped while params stay an object", async () => {
+  const d = deps();
+  const r = await handleMcp(req(703, "tools/call", {
+    name: "herdr_call",
+    arguments: {
+      method: "pane.wait_for_output",
+      params: { pane_id: "w1:p1", timeout_ms: 180_000 },
+    },
+  }), "w1", d.value);
+
+  assert.equal(r.body.result.isError, undefined);
+  assert.equal(d.calls.length, 1);
+  assert.equal(typeof d.calls[0].args.params, "object", "timeout clamping must not restringify object params");
+  assert.deepEqual(d.calls[0].args.params, { pane_id: "w1:p1", timeout_ms: 20_000 });
+});
+
+test("user with legacy string params keeps cross-path dedupe | Given herdr_call carries a JSON object params string | When the Edge forwards the call | Then forwarded params are the decoded object so string and object forms hash identically", async () => {
+  const d = deps();
+  const inputParams = { pane_id: "w1:p1", timeout_ms: 180_000 };
+  const r = await handleMcp(req(704, "tools/call", {
+    name: "herdr_call",
+    arguments: { method: "pane.wait_for_output", params: JSON.stringify(inputParams) },
+  }), "w1", d.value);
+
+  assert.equal(r.body.result.isError, undefined);
+  assert.equal(d.calls.length, 1);
+  assert.equal(typeof d.calls[0].args.params, "object", "string params decode to the same object shape before forwarding");
+  assert.deepEqual(d.calls[0].args.params, { pane_id: "w1:p1", timeout_ms: 20_000 });
 });
 
 test("user keeps an unset or non-numeric pane wait untouched | Given a remote pane wait with no valid numeric timeout | When Herdr forwards it | Then the timeout is not synthesized and the runtime still validates it", async () => {
@@ -448,8 +496,8 @@ test("user keeps an unset or non-numeric pane wait untouched | Given a remote pa
 
     assert.equal(r.body.result.isError, undefined);
     assert.equal(d.calls.length, 1);
-    const forwardedParams = JSON.parse(d.calls[0].args.params);
-    assert.equal(forwardedParams.timeout_ms, timeout);
+    assert.equal(typeof d.calls[0].args.params, "object", "#1119: params forward as the object the runtime hashes");
+    assert.equal(d.calls[0].args.params.timeout_ms, timeout);
   }
 });
 
@@ -3027,7 +3075,7 @@ test("user calls tools across client request shapes | Given namespaced tool name
     assert.equal(badResp.body.error.code, -32602);
   }
 
-  // 3. herdr_call with object params: extracts herdr_ref_* device route, unwraps ref, caps wait timeout, and serializes params
+  // 3. herdr_call with object params: extracts herdr_ref_* device route, unwraps ref, caps wait timeout, forwards params as the object the runtime hashes (#1119)
   const callsBeforeObj = d.calls.length;
   const objParamsResp = await handleMcp(
     req("matrix-3", "tools/call", {
@@ -3049,8 +3097,8 @@ test("user calls tools across client request shapes | Given namespaced tool name
   const forwardedCall = d.calls[d.calls.length - 1];
   assert.equal(forwardedCall.op, "herdr_call");
   assert.equal(forwardedCall.routeDeviceId, DEVICE_A);
-  assert.equal(typeof forwardedCall.args.params, "string");
-  assert.deepEqual(JSON.parse(forwardedCall.args.params), {
+  assert.equal(typeof forwardedCall.args.params, "object", "#1119: object params forward as objects, not a serialized string");
+  assert.deepEqual(forwardedCall.args.params, {
     pane_id: "w1:p2",
     timeout_ms: 20_000,
   });

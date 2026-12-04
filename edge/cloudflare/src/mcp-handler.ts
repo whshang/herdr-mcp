@@ -313,33 +313,43 @@ function normalizeRemoteHerdrCallArgs(args: Record<string, unknown>): Record<str
     delete next.params;
     return next;
   }
-  if (isRecord(args.params)) {
-    const parsed = { ...args.params };
-    if (args.method === "pane.wait_for_output") {
-      const requested = parsed.timeout_ms;
-      if (typeof requested === "number" && Number.isFinite(requested) && requested > REMOTE_PANE_WAIT_TIMEOUT_MS) {
-        parsed.timeout_ms = REMOTE_PANE_WAIT_TIMEOUT_MS;
-      }
+  // #1119: forward `params` in the same object shape the loopback path
+  // submits. Stringifying here made the runtime compute a different
+  // `client_request_id` fingerprint for the Edge path than for the identical
+  // object-params request submitted locally. The runtime accepts either form
+  // (`normalize_herdr_call_params`) and `herdr_call` validation has already
+  // guaranteed a string is valid JSON decoding to an object, so a valid object
+  // string decodes to the same object here: every shape canonicalizes to the
+  // object the runtime hashes, keeping one fingerprint across paths.
+  if (!isRecord(args.params)) {
+    if (typeof args.params !== "string" || !("method" in args)) return args;
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(args.params);
+    } catch {
+      // Malformed strings stay verbatim: `herdr_call` validation rejects them
+      // before forwarding, and other tools never interpret a JSON string as
+      // their params.
+      return args;
     }
-    return {
-      ...args,
-      params: JSON.stringify(parsed),
-    };
+    if (!isRecord(decoded)) return args;
+    const next = { ...args, params: { ...decoded } };
+    const requested = next.params.timeout_ms;
+    if (args.method === "pane.wait_for_output"
+      && typeof requested === "number" && Number.isFinite(requested)
+      && requested > REMOTE_PANE_WAIT_TIMEOUT_MS) {
+      (next.params as Record<string, unknown>).timeout_ms = REMOTE_PANE_WAIT_TIMEOUT_MS;
+    }
+    return next;
   }
-  if (args.method !== "pane.wait_for_output" || typeof args.params !== "string") return args;
-  try {
-    const parsed = JSON.parse(args.params);
-    if (!isRecord(parsed)) return args;
-    const requested = parsed.timeout_ms;
-    if (typeof requested !== "number" || !Number.isFinite(requested)) return args;
-    if (requested <= REMOTE_PANE_WAIT_TIMEOUT_MS) return args;
-    return {
-      ...args,
-      params: JSON.stringify({ ...parsed, timeout_ms: REMOTE_PANE_WAIT_TIMEOUT_MS }),
-    };
-  } catch {
-    return args;
-  }
+  if (args.method !== "pane.wait_for_output") return args;
+  const requested = args.params.timeout_ms;
+  if (typeof requested !== "number" || !Number.isFinite(requested)
+    || requested <= REMOTE_PANE_WAIT_TIMEOUT_MS) return args;
+  return {
+    ...args,
+    params: { ...args.params, timeout_ms: REMOTE_PANE_WAIT_TIMEOUT_MS },
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

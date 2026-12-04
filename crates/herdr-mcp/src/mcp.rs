@@ -1951,7 +1951,14 @@ fn herdr_call_with_request_ledger(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let params = arguments.get("params").cloned().unwrap_or(Value::Null);
+    // #1119: the durable fingerprint digests the *normalized* params, never
+    // the raw wire shape. `herdr_call_params` is computed exactly once per
+    // request before any dispatch, so the object form, the equivalent JSON
+    // object string, `null` and the blank string all hash to the same request
+    // — the property cross-path `client_request_id` dedupe depends on. (The
+    // pre-fix digest hashed the raw shape, so a string-params submission and
+    // its object-params twin conflicted.)
+    let params = herdr_call_params.clone().unwrap_or_else(|| json!({}));
     // #332 D-2: with a resolvable persistent caller identity the key lives in
     // the durable `operations` ledger; without one, read-intent methods keep
     // the process-local fallback while writes are refused before executing.
@@ -2043,11 +2050,15 @@ fn herdr_call_memory_request_ledger(
     now_ms: i64,
 ) -> Result<Value, String> {
     let caller_scope = request_ledger_caller_scope(context);
-    let identity = crate::request_ledger::LedgerIdentity::of(
-        method,
-        arguments.get("params").unwrap_or(&Value::Null),
-        &caller_scope,
-    );
+    // #1119: same normalized fingerprint as the durable path — the raw wire
+    // shape (object vs equivalent string) must not decide the digest here
+    // either, or the memory fallback would still split cross-path retries.
+    let normalized_params = herdr_call_params
+        .as_ref()
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let identity =
+        crate::request_ledger::LedgerIdentity::of(method, &normalized_params, &caller_scope);
     // The lookup and the pending insert must share one lock: two concurrent
     // submissions of the same key can never both execute.
     let begin = store.request_ledger_begin_or_replay(
@@ -36576,6 +36587,79 @@ mod durable_client_request_tests {
         assert_eq!(status["durable"], true, "{status}");
         assert_eq!(status["state"], "complete", "{status}");
         assert_eq!(status["request_id"].as_str().unwrap(), request_id);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// user caller | Given one client_request_id submitted first with object
+    /// params and retried with the equivalent JSON object string | When the
+    /// retry lands (the Edge/loopback crossover shape of #1119) | Then both
+    /// submissions hash to the same fingerprint and the retry replays instead
+    /// of conflicting, while truly different params still conflict.
+    #[test]
+    fn user_retry_given_object_then_string_params_when_same_key_then_replays_not_conflicts() {
+        let root = temp_dir("cross-shape");
+        std::fs::create_dir_all(&root).unwrap();
+        let client = HerdrClient::new(root.join("absent.sock"));
+        let cache = EventCache::from_snapshot_for_test(json!({
+            "workspaces": [], "tabs": [], "panes": [], "agents": []
+        }));
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let skill = SkillService::new();
+        let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(std::sync::Arc::clone(&state_store));
+        let backend = crate::test_env::tui_backend_selection();
+        let context = durable_context(
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &state_store,
+            &backend,
+            Some("edge-device-1"),
+        );
+
+        // First submission carries params as an object (the loopback shape).
+        let object_request = herdr_call_request(
+            "herdr_mcp.request.status",
+            json!({"request_id": "never-recorded"}),
+            "cr-cross-shape",
+        );
+        let first = call_body(&tool_call(&object_request, &context).unwrap());
+        assert_eq!(first["ok"], true, "{first}");
+        let request_id = first["request_id"].as_str().unwrap().to_owned();
+
+        // Restart with the same file so only the durable fingerprint decides.
+        *state_store.lock().unwrap() = StateStore::open_in_dir(&root, "state").unwrap();
+
+        // The same logical request resubmitted through the other path carries
+        // the equivalent JSON object string. Pre-#1119 this hashed the string
+        // and conflicted with the object submission.
+        let string_request = herdr_call_request(
+            "herdr_mcp.request.status",
+            json!("{\"request_id\":\"never-recorded\"}"),
+            "cr-cross-shape",
+        );
+        let replay = call_body(&tool_call(&string_request, &context).unwrap());
+        assert_eq!(replay["ok"], true, "{replay}");
+        assert_eq!(replay["deduplicated"], true, "{replay}");
+        assert_eq!(
+            replay["request_id"].as_str().unwrap(),
+            request_id,
+            "{replay}"
+        );
+
+        // A key reused with genuinely different params still conflicts: the
+        // normalization must not widen what counts as the same request.
+        let different = herdr_call_request(
+            "herdr_mcp.request.status",
+            json!({"request_id": "another-request"}),
+            "cr-cross-shape",
+        );
+        let conflict = call_body(&tool_call(&different, &context).unwrap());
+        assert_eq!(conflict["ok"], false, "{conflict}");
+        assert_eq!(conflict["code"], "idempotency_conflict", "{conflict}");
 
         std::fs::remove_dir_all(&root).ok();
     }
