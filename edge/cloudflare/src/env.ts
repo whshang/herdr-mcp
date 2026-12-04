@@ -55,4 +55,18 @@ export interface Env {
    * workstation config.json. Credentials stay at Edge and are never returned.
    */
   HERDR_SEMANTIC_ROUTES?: string;
+  /**
+   * Optional dedicated Ed25519 signing private key (PKCS#8 PEM, Ed25519 JWK,
+   * or JSON `{ kid, private_key_pem }`) for tailnet direct tokens and
+   * revocation snapshots. Missing/invalid fails closed on
+   * `/devices/direct-tokens/*` with 503 `direct_tokens_unconfigured` and has
+   * zero impact on existing Edge traffic.
+   */
+  DIRECT_TOKEN_SIGNING_PRIVATE_KEY?: string;
+  /**
+   * Optional additional Ed25519 verification public keys published alongside
+   * the active signing key during rotation (`{ "<kid>": "<b64url|spki-pem|jwk>" }`
+   * or JSON array of `{ kid, public_key }` / JWK entries).
+   */
+  DIRECT_TOKEN_VERIFY_PUBLIC_KEYS?: string;
 }

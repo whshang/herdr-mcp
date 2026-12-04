@@ -1,5 +1,7 @@
 import { sha256Hex } from "./device-crypto.js";
+import { isDirectTokenId } from "./direct-token-crypto.js";
 import { executionFenceForDevice, isRoutableDevice, normalizeDeviceId, type DeviceExecutionFence, type DeviceRecord } from "./device-model.js";
+import type { DeviceTailnetBinding } from "./device-registry-do.js";
 
 interface FetchStub {
   fetch(request: Request): Promise<Response>;
@@ -155,6 +157,329 @@ export async function authenticateDeviceCredential(
     }
   } catch {
     return { ok: false, code: "internal_error" };
+  }
+}
+
+export type DeviceCredentialSyncAuthResult =
+  | { ok: true; device_id: string; credential_id: string; authorization: DeviceRecord["authorization"] }
+  | { ok: false; code: DeviceCredentialAuthCode };
+
+/**
+ * Verify an enrolled device's stored credential for read-only revocation
+ * snapshot sync (`GET /devices/direct-tokens/sync`), even after the device has
+ * been revoked or suspended so its Link can immediately fetch the signed
+ * `target_device_active: false` denial envelope. Never accepts legacy shared
+ * secrets or wrong credentials.
+ */
+export async function authenticateDeviceCredentialForDirectSync(
+  registry: FetchStub,
+  workstationId: string,
+  credential: string,
+): Promise<DeviceCredentialSyncAuthResult> {
+  try {
+    const verifier = await sha256Hex(credential);
+    const response = await registry.fetch(new Request("https://registry.internal/internal/devices/authenticate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        workstation_id: workstationId,
+        credential_verifier_sha256: verifier,
+        allow_inactive: true,
+      }),
+    }));
+    const body: unknown = await response.json();
+    if (
+      response.ok
+      && isRecord(body)
+      && body.ok === true
+      && typeof body.device_id === "string"
+      && typeof body.credential_id === "string"
+      && (body.authorization === "active" || body.authorization === "suspended" || body.authorization === "revoked")
+    ) {
+      return {
+        ok: true,
+        device_id: body.device_id,
+        credential_id: body.credential_id,
+        authorization: body.authorization,
+      };
+    }
+    const code = isRecord(body) && typeof body.code === "string" ? body.code : "internal_error";
+    switch (code) {
+      case "device_not_found":
+      case "device_credential_missing":
+      case "device_revoked":
+      case "device_suspended":
+      case "link_auth_failed":
+      case "registry_corrupt":
+        return { ok: false, code };
+      default:
+        return { ok: false, code: "internal_error" };
+    }
+  } catch {
+    return { ok: false, code: "internal_error" };
+  }
+}
+
+export interface UpsertTailnetBindingInput {
+  device_id: string;
+  tailnet_node_stable_id?: string;
+  tailnet_user_id?: string;
+  endpoint: { ip: string; port: number } | null;
+  runtime_generation?: string;
+  instance?: string;
+  ttl_seconds?: number;
+}
+
+export type UpsertTailnetBindingResult =
+  | { ok: true; device_id: string; unbound: boolean; binding: DeviceTailnetBinding | null }
+  | { ok: false; code: string; status: number };
+
+export async function upsertDeviceTailnetBinding(
+  registry: FetchStub,
+  input: UpsertTailnetBindingInput,
+): Promise<UpsertTailnetBindingResult> {
+  try {
+    const response = await registry.fetch(new Request("https://registry.internal/internal/devices/tailnet-binding", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    }));
+    const body: unknown = await response.json();
+    if (!response.ok) {
+      return {
+        ok: false,
+        code: isRecord(body) && typeof body.code === "string" ? body.code : "tailnet_binding_failed",
+        status: response.status,
+      };
+    }
+    if (!isRecord(body) || body.ok !== true || typeof body.device_id !== "string" || typeof body.unbound !== "boolean") {
+      return { ok: false, code: "invalid_registry_response", status: 503 };
+    }
+    return {
+      ok: true,
+      device_id: body.device_id,
+      unbound: body.unbound,
+      binding: (body.binding as DeviceTailnetBinding | null) ?? null,
+    };
+  } catch {
+    return { ok: false, code: "device_registry_unavailable", status: 503 };
+  }
+}
+
+export interface IssueDirectTokenInput {
+  caller_device_id: string;
+  target_device_id: string;
+  caller_tailnet_node_id: string;
+  caller_tailnet_user_id: string;
+  ttl_seconds?: number;
+}
+
+export interface IssuedDirectTokenMaterial {
+  jti: string;
+  iat_ms: number;
+  exp_ms: number;
+  min_revocation_seq: number;
+  caller_device_id: string;
+  caller_tailnet_node_id: string;
+  caller_tailnet_user_id: string;
+  target_device_id: string;
+  target_tailnet_endpoint: { ip: string; port: number };
+  target_runtime_generation: string;
+  target_instance: string;
+}
+
+export type IssueDirectTokenResult =
+  | { ok: true; issued: IssuedDirectTokenMaterial }
+  | { ok: false; code: string; status: number };
+
+export async function issueDeviceDirectToken(
+  registry: FetchStub,
+  input: IssueDirectTokenInput,
+): Promise<IssueDirectTokenResult> {
+  try {
+    const response = await registry.fetch(new Request("https://registry.internal/internal/devices/direct-tokens/issue", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    }));
+    const body: unknown = await response.json();
+    if (!response.ok) {
+      return {
+        ok: false,
+        code: isRecord(body) && typeof body.code === "string" ? body.code : "direct_token_issue_failed",
+        status: response.status,
+      };
+    }
+    if (
+      !isRecord(body)
+      || body.ok !== true
+      || typeof body.jti !== "string"
+      || typeof body.iat_ms !== "number"
+      || typeof body.exp_ms !== "number"
+      || typeof body.min_revocation_seq !== "number"
+      || typeof body.caller_device_id !== "string"
+      || typeof body.caller_tailnet_node_id !== "string"
+      || typeof body.caller_tailnet_user_id !== "string"
+      || typeof body.target_device_id !== "string"
+      || !isRecord(body.target_tailnet_endpoint)
+      || typeof body.target_tailnet_endpoint.ip !== "string"
+      || typeof body.target_tailnet_endpoint.port !== "number"
+      || typeof body.target_runtime_generation !== "string"
+      || typeof body.target_instance !== "string"
+    ) {
+      return { ok: false, code: "invalid_registry_response", status: 503 };
+    }
+    return {
+      ok: true,
+      issued: {
+        jti: body.jti,
+        iat_ms: body.iat_ms,
+        exp_ms: body.exp_ms,
+        min_revocation_seq: body.min_revocation_seq,
+        caller_device_id: body.caller_device_id,
+        caller_tailnet_node_id: body.caller_tailnet_node_id,
+        caller_tailnet_user_id: body.caller_tailnet_user_id,
+        target_device_id: body.target_device_id,
+        target_tailnet_endpoint: {
+          ip: body.target_tailnet_endpoint.ip,
+          port: body.target_tailnet_endpoint.port,
+        },
+        target_runtime_generation: body.target_runtime_generation,
+        target_instance: body.target_instance,
+      },
+    };
+  } catch {
+    return { ok: false, code: "device_registry_unavailable", status: 503 };
+  }
+}
+
+export type RevokeDirectTokensInput =
+  | { token_id: string; device_id?: undefined }
+  | { device_id: string; token_id?: undefined };
+
+export type RevokeDirectTokensResult =
+  | { ok: true; revoked_count: number; revocation_seq: number; already_revoked?: boolean }
+  | { ok: false; code: string; status: number };
+
+export async function revokeDeviceDirectTokens(
+  registry: FetchStub,
+  input: RevokeDirectTokensInput,
+): Promise<RevokeDirectTokensResult> {
+  try {
+    let payload: Record<string, string>;
+    if (input.token_id !== undefined) {
+      if (!isDirectTokenId(input.token_id)) {
+        return { ok: false, code: "invalid_token_id", status: 400 };
+      }
+      payload = { jti_sha256: await sha256Hex(input.token_id) };
+    } else if (input.device_id !== undefined) {
+      const normalized = normalizeDeviceId(input.device_id);
+      if (normalized === null || normalized !== input.device_id) {
+        return { ok: false, code: "invalid_device_id", status: 400 };
+      }
+      payload = { device_id: normalized };
+    } else {
+      return { ok: false, code: "bad_request", status: 400 };
+    }
+
+    const response = await registry.fetch(new Request("https://registry.internal/internal/devices/direct-tokens/revoke", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    }));
+    const body: unknown = await response.json();
+    if (!response.ok) {
+      return {
+        ok: false,
+        code: isRecord(body) && typeof body.code === "string" ? body.code : "direct_token_revoke_failed",
+        status: response.status,
+      };
+    }
+    if (
+      !isRecord(body)
+      || body.ok !== true
+      || typeof body.revoked_count !== "number"
+      || typeof body.revocation_seq !== "number"
+    ) {
+      return { ok: false, code: "invalid_registry_response", status: 503 };
+    }
+    return {
+      ok: true,
+      revoked_count: body.revoked_count,
+      revocation_seq: body.revocation_seq,
+      ...(typeof body.already_revoked === "boolean" ? { already_revoked: body.already_revoked } : {}),
+    };
+  } catch {
+    return { ok: false, code: "device_registry_unavailable", status: 503 };
+  }
+}
+
+export interface UnsignedDirectRevocationSnapshot {
+  target_device_id: string;
+  target_device_active: boolean;
+  revocation_seq: number;
+  issued_at_ms: number;
+  valid_until_ms: number;
+  deny_all: boolean;
+  revoked_token_digests: string[];
+  revoked_caller_device_ids: string[];
+}
+
+export type SyncDirectTokensResult =
+  | { ok: true; snapshot: UnsignedDirectRevocationSnapshot }
+  | { ok: false; code: string; status: number };
+
+export async function syncDeviceDirectTokens(
+  registry: FetchStub,
+  targetDeviceId: string,
+): Promise<SyncDirectTokensResult> {
+  const normalized = normalizeDeviceId(targetDeviceId);
+  if (normalized === null || normalized !== targetDeviceId) {
+    return { ok: false, code: "invalid_device_id", status: 400 };
+  }
+  try {
+    const response = await registry.fetch(new Request(
+      `https://registry.internal/internal/devices/direct-tokens/sync?target_device_id=${encodeURIComponent(normalized)}`,
+      { method: "GET" },
+    ));
+    const body: unknown = await response.json();
+    if (!response.ok) {
+      return {
+        ok: false,
+        code: isRecord(body) && typeof body.code === "string" ? body.code : "direct_token_sync_failed",
+        status: response.status,
+      };
+    }
+    if (
+      !isRecord(body)
+      || body.ok !== true
+      || !isRecord(body.snapshot)
+      || typeof body.snapshot.target_device_id !== "string"
+      || typeof body.snapshot.target_device_active !== "boolean"
+      || typeof body.snapshot.revocation_seq !== "number"
+      || typeof body.snapshot.issued_at_ms !== "number"
+      || typeof body.snapshot.valid_until_ms !== "number"
+      || typeof body.snapshot.deny_all !== "boolean"
+      || !Array.isArray(body.snapshot.revoked_token_digests)
+      || !Array.isArray(body.snapshot.revoked_caller_device_ids)
+    ) {
+      return { ok: false, code: "invalid_registry_response", status: 503 };
+    }
+    return {
+      ok: true,
+      snapshot: {
+        target_device_id: body.snapshot.target_device_id,
+        target_device_active: body.snapshot.target_device_active,
+        revocation_seq: body.snapshot.revocation_seq,
+        issued_at_ms: body.snapshot.issued_at_ms,
+        valid_until_ms: body.snapshot.valid_until_ms,
+        deny_all: body.snapshot.deny_all,
+        revoked_token_digests: body.snapshot.revoked_token_digests as string[],
+        revoked_caller_device_ids: body.snapshot.revoked_caller_device_ids as string[],
+      },
+    };
+  } catch {
+    return { ok: false, code: "device_registry_unavailable", status: 503 };
   }
 }
 

@@ -19,12 +19,31 @@ import {
   validateDeviceRecord,
   type DeviceRecord,
 } from "./device-model.js";
+import {
+  DEFAULT_DIRECT_TOKEN_TTL_MS,
+  DEFAULT_TAILNET_BINDING_TTL_MS,
+  DIRECT_REVOCATION_SNAPSHOT_TTL_MS,
+  DIRECT_TOKEN_CLOCK_SKEW_MS,
+  MAX_DIRECT_TOKEN_TTL_MS,
+  MAX_REVOKED_CALLER_DEVICE_IDS,
+  MAX_REVOKED_TOKEN_DIGESTS,
+  MAX_TAILNET_BINDING_TTL_MS,
+  MIN_DIRECT_TOKEN_TTL_MS,
+  MIN_TAILNET_BINDING_TTL_MS,
+  isTailnetIpv4,
+  isValidTailnetIdentifier,
+  isValidTailnetPort,
+  newDirectTokenId,
+} from "./direct-token-crypto.js";
 import { executeFleetControl, isFleetControlMethod, type FleetControllerAuthority } from "./fleet-control.js";
 
 const DEVICE_PREFIX = "device:";
 const WORKSTATION_PREFIX = "workstation:";
 const PAIRING_PREFIX = "pairing:";
 const CREDENTIAL_PREFIX = "credential:";
+const TAILNET_PREFIX = "tailnet:";
+const DIRECT_TOKEN_PREFIX = "dtok:";
+const DIRECT_REVOCATION_SEQ_KEY = "direct_revocation_seq";
 const DEFAULT_PAIRING_TTL_MS = 10 * 60 * 1000;
 const MIN_PAIRING_TTL_MS = 60 * 1000;
 const MAX_PAIRING_TTL_MS = 10 * 60 * 1000;
@@ -101,6 +120,31 @@ interface DeviceCredentialRecord {
   workstation_id: string;
   verifier_sha256: string;
   created_at_ms: number;
+}
+
+export interface DeviceTailnetBinding {
+  device_id: string;
+  node_stable_id: string;
+  user_id: string;
+  endpoint_ip: string | null;
+  endpoint_port: number | null;
+  runtime_generation: string | null;
+  instance: string | null;
+  published_at_ms: number;
+  expires_at_ms: number | null;
+}
+
+/**
+ * Snapshot-resistant direct token record: keyed by `dtok:<sha256(jti)>`, never
+ * stores the raw `jti`, signed token string, or Ed25519 private key.
+ */
+interface DirectTokenRecord {
+  jti_sha256: string;
+  caller_device_id: string;
+  target_device_id: string;
+  iat_ms: number;
+  exp_ms: number;
+  revoked_at_ms: number | null;
 }
 
 function json(payload: unknown, status = 200): Response {
@@ -236,6 +280,18 @@ export class DeviceRegistryDO {
     if (request.method === "POST" && url.pathname === "/internal/devices/fleet-control") {
       return this.fleetControl(request);
     }
+    if (request.method === "POST" && url.pathname === "/internal/devices/tailnet-binding") {
+      return this.upsertTailnetBinding(request);
+    }
+    if (request.method === "POST" && url.pathname === "/internal/devices/direct-tokens/issue") {
+      return this.issueDirectToken(request);
+    }
+    if (request.method === "POST" && url.pathname === "/internal/devices/direct-tokens/revoke") {
+      return this.revokeDirectTokens(request);
+    }
+    if (request.method === "GET" && url.pathname === "/internal/devices/direct-tokens/sync") {
+      return this.syncDirectTokens(url);
+    }
 
     const match = /^\/internal\/devices\/([^/]+)$/.exec(url.pathname);
     if (!match) return json({ ok: false, code: "not_found" }, 404);
@@ -306,7 +362,19 @@ export class DeviceRegistryDO {
       }
     }
 
-    await this.state.storage.put(DEVICE_PREFIX + deviceId, next);
+    const newlySuspended = existing !== null && existing.authorization !== "suspended" && next.authorization === "suspended";
+    if (newlySuspended) {
+      await this.state.storage.transaction(async (tx) => {
+        await tx.put(DEVICE_PREFIX + deviceId, next);
+        const currentSeq = normalizeSeq(await tx.get<number>(DIRECT_REVOCATION_SEQ_KEY));
+        await tx.put(DIRECT_REVOCATION_SEQ_KEY, currentSeq + 1);
+      }).catch((err) => {
+        this.noteDevicesRollback();
+        throw err;
+      });
+    } else {
+      await this.state.storage.put(DEVICE_PREFIX + deviceId, next);
+    }
     this.noteDevicesChanged([[deviceId, next]]);
 
     // Routable writes always refresh the local fence after the registry write.
@@ -537,12 +605,15 @@ export class DeviceRegistryDO {
     if (!isRecord(body) || !isWorkstationId(body.workstation_id) || !isCredentialVerifier(body.credential_verifier_sha256)) {
       return json({ ok: false, code: "bad_request" }, 400);
     }
+    const allowInactive = body.allow_inactive === true;
     const deviceId = await this.state.storage.get<string>(WORKSTATION_PREFIX + body.workstation_id);
     if (!deviceId) return json({ ok: false, code: "device_not_found" }, 401);
     const device = await this.cachedDevice(deviceId);
     if (!device) return json({ ok: false, code: "registry_corrupt" }, 409);
-    if (device.authorization === "revoked") return json({ ok: false, code: "device_revoked" }, 403);
-    if (device.authorization === "suspended") return json({ ok: false, code: "device_suspended" }, 403);
+    if (!allowInactive) {
+      if (device.authorization === "revoked") return json({ ok: false, code: "device_revoked" }, 403);
+      if (device.authorization === "suspended") return json({ ok: false, code: "device_suspended" }, 403);
+    }
     if (!device.credential_id) return json({ ok: false, code: "device_credential_missing" }, 401);
 
     const credential = await this.state.storage.get<DeviceCredentialRecord>(CREDENTIAL_PREFIX + device.credential_id);
@@ -552,11 +623,18 @@ export class DeviceRegistryDO {
     if (!constantTimeEqual(enc.encode(credential.verifier_sha256), enc.encode(body.credential_verifier_sha256))) {
       return json({ ok: false, code: "link_auth_failed" }, 401);
     }
-    // Link authentication is a cheap, infrequent opportunity to seed/refresh
-    // the execution fence. Failure is safe: canonical MCP routing will fall
-    // back to DeviceRegistryDO until an authoritative bootstrap succeeds.
-    await this.projectExecutionFence(device);
-    return json({ ok: true, device_id: device.device_id, credential_id: credential.credential_id });
+    if (device.authorization === "active") {
+      // Link authentication is a cheap, infrequent opportunity to seed/refresh
+      // the execution fence. Failure is safe: canonical MCP routing will fall
+      // back to DeviceRegistryDO until an authoritative bootstrap succeeds.
+      await this.projectExecutionFence(device);
+    }
+    return json({
+      ok: true,
+      device_id: device.device_id,
+      credential_id: credential.credential_id,
+      ...(allowInactive ? { authorization: device.authorization } : {}),
+    });
   }
 
   private async rebindDeviceCredential(request: Request): Promise<Response> {
@@ -688,7 +766,35 @@ export class DeviceRegistryDO {
 
     let wroteRegistry = false;
     if (!alreadyRevoked) {
-      await this.state.storage.put(DEVICE_PREFIX + canonical, revoked);
+      // Atomically persist device revocation, remove its tailnet endpoint
+      // binding, revoke all active direct tokens where it is caller or target,
+      // and increment direct_revocation_seq in one DO transaction.
+      await this.state.storage.transaction(async (tx) => {
+        await tx.put(DEVICE_PREFIX + canonical, revoked);
+        await tx.delete(TAILNET_PREFIX + canonical);
+        const tokens = await tx.list<DirectTokenRecord>({ prefix: DIRECT_TOKEN_PREFIX });
+        const expiredKeys: string[] = [];
+        for (const [key, token] of tokens) {
+          if (!isDirectTokenRecord(token) || token.exp_ms + DIRECT_TOKEN_CLOCK_SKEW_MS <= now) {
+            expiredKeys.push(key);
+            continue;
+          }
+          if (
+            (token.caller_device_id === canonical || token.target_device_id === canonical)
+            && token.revoked_at_ms === null
+          ) {
+            await tx.put(key, { ...token, revoked_at_ms: now });
+          }
+        }
+        for (let i = 0; i < expiredKeys.length; i += DO_STORAGE_DELETE_MAX_KEYS) {
+          await tx.delete(expiredKeys.slice(i, i + DO_STORAGE_DELETE_MAX_KEYS));
+        }
+        const currentSeq = normalizeSeq(await tx.get<number>(DIRECT_REVOCATION_SEQ_KEY));
+        await tx.put(DIRECT_REVOCATION_SEQ_KEY, currentSeq + 1);
+      }).catch((err) => {
+        this.noteDevicesRollback();
+        throw err;
+      });
       this.noteDevicesChanged([[canonical, revoked]]);
       wroteRegistry = true;
     }
@@ -811,6 +917,436 @@ export class DeviceRegistryDO {
     const result = await executeFleetControl(this.state.storage, method, params, authority, nowMs);
     return json(result, result.ok ? 200 : 409);
   }
+
+  private async upsertTailnetBinding(request: Request): Promise<Response> {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+    if (!isRecord(body) || typeof body.device_id !== "string") {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+    const deviceId = normalizeDeviceId(body.device_id);
+    if (deviceId === null || deviceId !== body.device_id) {
+      return json({ ok: false, code: "invalid_device_id" }, 400);
+    }
+    const device = await this.cachedDevice(deviceId);
+    if (!device) return json({ ok: false, code: "device_not_found" }, 404);
+    if (device.authorization === "revoked") return json({ ok: false, code: "device_revoked" }, 403);
+    if (device.authorization === "suspended") return json({ ok: false, code: "device_suspended" }, 403);
+    if (device.authorization !== "active") return json({ ok: false, code: "device_unavailable" }, 403);
+
+    const now = Date.now();
+    if (body.endpoint === null) {
+      const hasNodeId = body.tailnet_node_stable_id !== undefined;
+      const hasUserId = body.tailnet_user_id !== undefined;
+      if (!hasNodeId && !hasUserId) {
+        await this.state.storage.delete(TAILNET_PREFIX + deviceId);
+        return json({ ok: true, device_id: deviceId, unbound: true, binding: null });
+      }
+      if (!isValidTailnetIdentifier(body.tailnet_node_stable_id) || !isValidTailnetIdentifier(body.tailnet_user_id)) {
+        return json({ ok: false, code: "bad_request" }, 400);
+      }
+      const binding: DeviceTailnetBinding = {
+        device_id: deviceId,
+        node_stable_id: body.tailnet_node_stable_id,
+        user_id: body.tailnet_user_id,
+        endpoint_ip: null,
+        endpoint_port: null,
+        runtime_generation: null,
+        instance: null,
+        published_at_ms: now,
+        expires_at_ms: null,
+      };
+      await this.state.storage.put(TAILNET_PREFIX + deviceId, binding);
+      return json({ ok: true, device_id: deviceId, unbound: true, binding });
+    }
+
+    if (!isRecord(body.endpoint)) {
+      return json({ ok: false, code: "invalid_tailnet_endpoint" }, 400);
+    }
+    for (const key of Object.keys(body.endpoint)) {
+      if (key !== "ip" && key !== "port") {
+        return json({ ok: false, code: "invalid_tailnet_endpoint" }, 400);
+      }
+    }
+    if (!isTailnetIpv4(body.endpoint.ip) || !isValidTailnetPort(body.endpoint.port)) {
+      return json({ ok: false, code: "invalid_tailnet_endpoint" }, 400);
+    }
+    if (!isValidTailnetIdentifier(body.tailnet_node_stable_id) || !isValidTailnetIdentifier(body.tailnet_user_id)) {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+    const runtimeGeneration = normalizeNonEmptyOpaque(body.runtime_generation);
+    const instance = normalizeNonEmptyOpaque(body.instance);
+    if (runtimeGeneration === null || instance === null) {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+    const ttlMs = normalizeBoundedTtlMs(
+      body.ttl_seconds,
+      DEFAULT_TAILNET_BINDING_TTL_MS,
+      MIN_TAILNET_BINDING_TTL_MS,
+      MAX_TAILNET_BINDING_TTL_MS,
+    );
+    if (ttlMs === null) {
+      return json({ ok: false, code: "invalid_tailnet_ttl" }, 400);
+    }
+
+    const binding: DeviceTailnetBinding = {
+      device_id: deviceId,
+      node_stable_id: body.tailnet_node_stable_id,
+      user_id: body.tailnet_user_id,
+      endpoint_ip: body.endpoint.ip,
+      endpoint_port: body.endpoint.port,
+      runtime_generation: runtimeGeneration,
+      instance,
+      published_at_ms: now,
+      expires_at_ms: now + ttlMs,
+    };
+    await this.state.storage.put(TAILNET_PREFIX + deviceId, binding);
+    return json({ ok: true, device_id: deviceId, unbound: false, binding });
+  }
+
+  private async issueDirectToken(request: Request): Promise<Response> {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+    if (!isRecord(body)) return json({ ok: false, code: "bad_request" }, 400);
+    const callerDeviceId = typeof body.caller_device_id === "string" ? normalizeDeviceId(body.caller_device_id) : null;
+    if (callerDeviceId === null || callerDeviceId !== body.caller_device_id) {
+      return json({ ok: false, code: "invalid_device_id" }, 400);
+    }
+    const targetDeviceId = typeof body.target_device_id === "string" ? normalizeDeviceId(body.target_device_id) : null;
+    if (targetDeviceId === null || targetDeviceId !== body.target_device_id) {
+      return json({ ok: false, code: "invalid_device_id" }, 400);
+    }
+    if (!isValidTailnetIdentifier(body.caller_tailnet_node_id) || !isValidTailnetIdentifier(body.caller_tailnet_user_id)) {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+    const callerTailnetNodeId = body.caller_tailnet_node_id;
+    const callerTailnetUserId = body.caller_tailnet_user_id;
+    const ttlMs = normalizeBoundedTtlMs(
+      body.ttl_seconds,
+      DEFAULT_DIRECT_TOKEN_TTL_MS,
+      MIN_DIRECT_TOKEN_TTL_MS,
+      MAX_DIRECT_TOKEN_TTL_MS,
+    );
+    if (ttlMs === null) {
+      return json({ ok: false, code: "invalid_direct_token_ttl" }, 400);
+    }
+
+    const now = Date.now();
+    const jti = newDirectTokenId();
+    const jtiSha256 = await sha256Hex(jti);
+
+    const outcome = await this.state.storage.transaction(async (tx) => {
+      const caller = parseDeviceRecord(await tx.get<DeviceRecord>(DEVICE_PREFIX + callerDeviceId));
+      if (!caller) return { ok: false as const, status: 404, code: "device_not_found" };
+      if (caller.authorization === "revoked") return { ok: false as const, status: 403, code: "device_revoked" };
+      if (caller.authorization === "suspended") return { ok: false as const, status: 403, code: "device_suspended" };
+      if (caller.authorization !== "active") return { ok: false as const, status: 403, code: "device_unavailable" };
+
+      const target = parseDeviceRecord(await tx.get<DeviceRecord>(DEVICE_PREFIX + targetDeviceId));
+      if (!target) return { ok: false as const, status: 404, code: "device_not_found" };
+      if (target.authorization === "revoked") return { ok: false as const, status: 403, code: "device_revoked" };
+      if (target.authorization === "suspended") return { ok: false as const, status: 403, code: "device_suspended" };
+      if (!isRoutableDevice(target)) return { ok: false as const, status: 409, code: "device_paused" };
+
+      const targetBinding = parseTailnetBinding(await tx.get<DeviceTailnetBinding>(TAILNET_PREFIX + targetDeviceId));
+      if (
+        !targetBinding
+        || targetBinding.endpoint_ip === null
+        || targetBinding.endpoint_port === null
+        || targetBinding.runtime_generation === null
+        || targetBinding.instance === null
+        || targetBinding.expires_at_ms === null
+        || targetBinding.expires_at_ms <= now
+      ) {
+        return { ok: false as const, status: 409, code: "target_tailnet_unavailable" };
+      }
+
+      // DG-2 option A: P1 only allows personal tailnet nodes belonging to the same tailnet user.
+      if (targetBinding.user_id !== callerTailnetUserId) {
+        return { ok: false as const, status: 403, code: "tailnet_identity_mismatch" };
+      }
+
+      const callerBinding = parseTailnetBinding(await tx.get<DeviceTailnetBinding>(TAILNET_PREFIX + callerDeviceId));
+      if (callerBinding) {
+        if (
+          callerBinding.node_stable_id !== callerTailnetNodeId
+          || callerBinding.user_id !== callerTailnetUserId
+        ) {
+          return { ok: false as const, status: 403, code: "tailnet_identity_mismatch" };
+        }
+      } else {
+        const firstBind: DeviceTailnetBinding = {
+          device_id: callerDeviceId,
+          node_stable_id: callerTailnetNodeId,
+          user_id: callerTailnetUserId,
+          endpoint_ip: null,
+          endpoint_port: null,
+          runtime_generation: null,
+          instance: null,
+          published_at_ms: now,
+          expires_at_ms: null,
+        };
+        await tx.put(TAILNET_PREFIX + callerDeviceId, firstBind);
+      }
+
+      // Opportunistically sweep expired token digests during issuance.
+      const existingTokens = await tx.list<DirectTokenRecord>({ prefix: DIRECT_TOKEN_PREFIX });
+      const expiredKeys: string[] = [];
+      for (const [key, token] of existingTokens) {
+        if (!isDirectTokenRecord(token) || token.exp_ms + DIRECT_TOKEN_CLOCK_SKEW_MS <= now) {
+          expiredKeys.push(key);
+        }
+      }
+      for (let i = 0; i < expiredKeys.length; i += DO_STORAGE_DELETE_MAX_KEYS) {
+        await tx.delete(expiredKeys.slice(i, i + DO_STORAGE_DELETE_MAX_KEYS));
+      }
+
+      const revocationSeq = normalizeSeq(await tx.get<number>(DIRECT_REVOCATION_SEQ_KEY));
+      const tokenRecord: DirectTokenRecord = {
+        jti_sha256: jtiSha256,
+        caller_device_id: callerDeviceId,
+        target_device_id: targetDeviceId,
+        iat_ms: now,
+        exp_ms: now + ttlMs,
+        revoked_at_ms: null,
+      };
+      await tx.put(DIRECT_TOKEN_PREFIX + jtiSha256, tokenRecord);
+
+      return {
+        ok: true as const,
+        jti,
+        iat_ms: tokenRecord.iat_ms,
+        exp_ms: tokenRecord.exp_ms,
+        min_revocation_seq: revocationSeq,
+        caller_device_id: callerDeviceId,
+        caller_tailnet_node_id: callerTailnetNodeId,
+        caller_tailnet_user_id: callerTailnetUserId,
+        target_device_id: targetDeviceId,
+        target_tailnet_endpoint: {
+          ip: targetBinding.endpoint_ip,
+          port: targetBinding.endpoint_port,
+        },
+        target_runtime_generation: targetBinding.runtime_generation,
+        target_instance: targetBinding.instance,
+      };
+    });
+
+    return outcome.ok ? json(outcome, 200) : json({ ok: false, code: outcome.code }, outcome.status);
+  }
+
+  private async revokeDirectTokens(request: Request): Promise<Response> {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+    if (!isRecord(body)) return json({ ok: false, code: "bad_request" }, 400);
+    const hasDigest = body.jti_sha256 !== undefined;
+    const hasDeviceId = body.device_id !== undefined;
+    if (hasDigest === hasDeviceId) {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+
+    const now = Date.now();
+    if (hasDigest) {
+      if (typeof body.jti_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(body.jti_sha256)) {
+        return json({ ok: false, code: "invalid_token_id" }, 400);
+      }
+      const jtiSha256 = body.jti_sha256;
+      const outcome = await this.state.storage.transaction(async (tx) => {
+        const key = DIRECT_TOKEN_PREFIX + jtiSha256;
+        const record = await tx.get<DirectTokenRecord>(key);
+        if (!isDirectTokenRecord(record)) {
+          return { ok: false as const, status: 404, code: "direct_token_not_found" };
+        }
+        const currentSeq = normalizeSeq(await tx.get<number>(DIRECT_REVOCATION_SEQ_KEY));
+        if (record.revoked_at_ms !== null) {
+          return {
+            ok: true as const,
+            revoked_count: 0,
+            already_revoked: true,
+            revocation_seq: currentSeq,
+          };
+        }
+        await tx.put(key, { ...record, revoked_at_ms: now });
+        const nextSeq = currentSeq + 1;
+        await tx.put(DIRECT_REVOCATION_SEQ_KEY, nextSeq);
+        return {
+          ok: true as const,
+          revoked_count: 1,
+          already_revoked: false,
+          revocation_seq: nextSeq,
+        };
+      });
+      return outcome.ok ? json(outcome, 200) : json({ ok: false, code: outcome.code }, outcome.status);
+    }
+
+    const deviceId = typeof body.device_id === "string" ? normalizeDeviceId(body.device_id) : null;
+    if (deviceId === null || deviceId !== body.device_id) {
+      return json({ ok: false, code: "invalid_device_id" }, 400);
+    }
+    const existingDevice = await this.cachedDevice(deviceId);
+    if (!existingDevice) return json({ ok: false, code: "device_not_found" }, 404);
+
+    const outcome = await this.state.storage.transaction(async (tx) => {
+      const tokens = await tx.list<DirectTokenRecord>({ prefix: DIRECT_TOKEN_PREFIX });
+      const expiredKeys: string[] = [];
+      let revokedCount = 0;
+      for (const [key, token] of tokens) {
+        if (!isDirectTokenRecord(token) || token.exp_ms + DIRECT_TOKEN_CLOCK_SKEW_MS <= now) {
+          expiredKeys.push(key);
+          continue;
+        }
+        if (
+          (token.caller_device_id === deviceId || token.target_device_id === deviceId)
+          && token.revoked_at_ms === null
+        ) {
+          await tx.put(key, { ...token, revoked_at_ms: now });
+          revokedCount += 1;
+        }
+      }
+      for (let i = 0; i < expiredKeys.length; i += DO_STORAGE_DELETE_MAX_KEYS) {
+        await tx.delete(expiredKeys.slice(i, i + DO_STORAGE_DELETE_MAX_KEYS));
+      }
+      const currentSeq = normalizeSeq(await tx.get<number>(DIRECT_REVOCATION_SEQ_KEY));
+      const nextSeq = revokedCount > 0 ? currentSeq + 1 : currentSeq;
+      if (revokedCount > 0) {
+        await tx.put(DIRECT_REVOCATION_SEQ_KEY, nextSeq);
+      }
+      return {
+        ok: true as const,
+        revoked_count: revokedCount,
+        revocation_seq: nextSeq,
+      };
+    });
+    return json(outcome, 200);
+  }
+
+  private async syncDirectTokens(url: URL): Promise<Response> {
+    const rawTarget = url.searchParams.get("target_device_id");
+    const targetDeviceId = typeof rawTarget === "string" ? normalizeDeviceId(rawTarget) : null;
+    if (targetDeviceId === null || targetDeviceId !== rawTarget) {
+      return json({ ok: false, code: "invalid_device_id" }, 400);
+    }
+    const target = await this.cachedDevice(targetDeviceId);
+    if (!target) return json({ ok: false, code: "device_not_found" }, 404);
+
+    // Read-only: periodic 60s sync polling performs zero DO storage writes.
+    const now = Date.now();
+    const revocationSeq = normalizeSeq(await this.state.storage.get<number>(DIRECT_REVOCATION_SEQ_KEY));
+    const allDevices = [...(await this.cachedDevices()).values()];
+    const revokedCallerDeviceIds = allDevices
+      .filter((device) => device.authorization === "revoked" || device.authorization === "suspended")
+      .map((device) => device.device_id)
+      .sort((a, b) => a.localeCompare(b));
+
+    const tokens = await this.state.storage.list<DirectTokenRecord>({ prefix: DIRECT_TOKEN_PREFIX });
+    const revokedTokenDigests: string[] = [];
+    for (const token of tokens.values()) {
+      if (
+        isDirectTokenRecord(token)
+        && token.target_device_id === targetDeviceId
+        && token.revoked_at_ms !== null
+        && token.exp_ms + DIRECT_TOKEN_CLOCK_SKEW_MS > now
+      ) {
+        revokedTokenDigests.push(token.jti_sha256);
+      }
+    }
+    revokedTokenDigests.sort((a, b) => a.localeCompare(b));
+
+    const overflow =
+      revokedTokenDigests.length > MAX_REVOKED_TOKEN_DIGESTS
+      || revokedCallerDeviceIds.length > MAX_REVOKED_CALLER_DEVICE_IDS;
+
+    return json({
+      ok: true,
+      snapshot: {
+        target_device_id: targetDeviceId,
+        target_device_active: target.authorization === "active",
+        revocation_seq: revocationSeq,
+        issued_at_ms: now,
+        valid_until_ms: now + DIRECT_REVOCATION_SNAPSHOT_TTL_MS,
+        deny_all: overflow,
+        revoked_token_digests: overflow ? [] : revokedTokenDigests,
+        revoked_caller_device_ids: overflow ? [] : revokedCallerDeviceIds,
+      },
+    });
+  }
+}
+
+function normalizeSeq(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function normalizeBoundedTtlMs(
+  value: unknown,
+  defaultMs: number,
+  minMs: number,
+  maxMs: number,
+): number | null {
+  if (value === undefined) return defaultMs;
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) return null;
+  const ttlMs = value * 1000;
+  return ttlMs >= minMs && ttlMs <= maxMs ? ttlMs : null;
+}
+
+function normalizeNonEmptyOpaque(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 128) return null;
+  if ([...trimmed].some((ch) => ch.charCodeAt(0) < 0x20 || ch.charCodeAt(0) === 0x7f)) return null;
+  return trimmed;
+}
+
+function isDirectTokenRecord(value: unknown): value is DirectTokenRecord {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.jti_sha256 === "string"
+    && /^[0-9a-f]{64}$/.test(value.jti_sha256)
+    && typeof value.caller_device_id === "string"
+    && typeof value.target_device_id === "string"
+    && typeof value.iat_ms === "number"
+    && Number.isSafeInteger(value.iat_ms)
+    && typeof value.exp_ms === "number"
+    && Number.isSafeInteger(value.exp_ms)
+    && (value.revoked_at_ms === null || (typeof value.revoked_at_ms === "number" && Number.isSafeInteger(value.revoked_at_ms)))
+  );
+}
+
+function parseTailnetBinding(value: unknown): DeviceTailnetBinding | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.device_id !== "string" || normalizeDeviceId(value.device_id) !== value.device_id) return null;
+  if (!isValidTailnetIdentifier(value.node_stable_id) || !isValidTailnetIdentifier(value.user_id)) return null;
+  if (value.endpoint_ip !== null && !isTailnetIpv4(value.endpoint_ip)) return null;
+  if (value.endpoint_port !== null && !isValidTailnetPort(value.endpoint_port)) return null;
+  const runtimeGeneration = value.runtime_generation === null ? null : normalizeNonEmptyOpaque(value.runtime_generation);
+  if (value.runtime_generation !== null && runtimeGeneration === null) return null;
+  const instance = value.instance === null ? null : normalizeNonEmptyOpaque(value.instance);
+  if (value.instance !== null && instance === null) return null;
+  if (typeof value.published_at_ms !== "number" || !Number.isSafeInteger(value.published_at_ms)) return null;
+  if (value.expires_at_ms !== null && (typeof value.expires_at_ms !== "number" || !Number.isSafeInteger(value.expires_at_ms))) {
+    return null;
+  }
+  return {
+    device_id: value.device_id,
+    node_stable_id: value.node_stable_id,
+    user_id: value.user_id,
+    endpoint_ip: value.endpoint_ip,
+    endpoint_port: value.endpoint_port,
+    runtime_generation: runtimeGeneration,
+    instance,
+    published_at_ms: value.published_at_ms,
+    expires_at_ms: value.expires_at_ms,
+  };
 }
 
 function normalizePairingTtlMs(value: unknown): number | null {
