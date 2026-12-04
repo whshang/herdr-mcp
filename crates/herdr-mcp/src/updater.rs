@@ -73,6 +73,10 @@ const UPDATE_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const UPDATE_WATCH_TIMEOUT: Duration = Duration::from_secs(120);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+const WORKER_HARD_TIMEOUT: Duration = Duration::from_secs(300);
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const WORKER_HARD_TIMEOUT_EXIT_CODE: i32 = 124;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const MAJOR_SOURCE_SCHEMA: i64 = 5;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const MAJOR_UPGRADE_RECORD_VERSION: u64 = 1;
@@ -2812,6 +2816,14 @@ fn worker(job_id: &str) -> Result<ExitCode, String> {
             )?;
             return Err("staged update binary is outside its job directory".to_owned());
         }
+        let _hard_timeout = WorkerHardTimeoutGuard::start(
+            paths.clone(),
+            job_id.to_owned(),
+            binary.clone(),
+            WORKER_HARD_TIMEOUT,
+            std::sync::Arc::new(SystemWorkerTimeoutSignal::new()),
+            |code| std::process::exit(code),
+        );
         verify_staged_file(&binary, &job.sha256)?;
         probe_candidate_binary(
             &binary,
@@ -2927,6 +2939,138 @@ fn worker(job_id: &str) -> Result<ExitCode, String> {
                     }
                 }),
             }
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+trait WorkerTimeoutSignal: Send + Sync + 'static {
+    fn now_ms(&self) -> i64;
+    /// Blocks until `disarm` is called or `timeout` elapses. Returns `true` if
+    /// disarmed before timeout, `false` when the hard wall-time bound expired.
+    fn wait_until_timeout(&self, timeout: Duration) -> bool;
+    fn disarm(&self);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct SystemWorkerTimeoutSignal {
+    state: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl SystemWorkerTimeoutSignal {
+    fn new() -> Self {
+        Self {
+            state: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl WorkerTimeoutSignal for SystemWorkerTimeoutSignal {
+    fn now_ms(&self) -> i64 {
+        now_ms_i64()
+    }
+
+    fn wait_until_timeout(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &self.state;
+        let mut disarmed = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        while !*disarmed {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = cvar
+                .wait_timeout(disarmed, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poison| poison.into_inner());
+            disarmed = guard;
+        }
+        true
+    }
+
+    fn disarm(&self) {
+        let (lock, cvar) = &self.state;
+        let mut disarmed = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        *disarmed = true;
+        cvar.notify_all();
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn worker_timeout_reason(timeout: Duration) -> String {
+    format!(
+        "update_worker_timeout: background update worker exceeded hard wall-time limit ({}s)",
+        timeout.as_secs()
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn handle_worker_hard_timeout(
+    paths: &RuntimePaths,
+    job_id: &str,
+    binary: &Path,
+    timeout: Duration,
+    now_ms: i64,
+) {
+    let reason = worker_timeout_reason(timeout);
+    eprintln!("[herdr-mcp update] {reason}; releasing update lease and exiting");
+    if let Ok(store) = UpdateStore::open(paths) {
+        let transitioned = store
+            .fail_active_update_job(job_id, &reason, now_ms)
+            .unwrap_or(false);
+        drop(store);
+        if transitioned && binary_is_confined(paths, binary, job_id) {
+            cleanup_staging(binary);
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct WorkerHardTimeoutGuard {
+    signal: std::sync::Arc<dyn WorkerTimeoutSignal>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl WorkerHardTimeoutGuard {
+    fn start<F>(
+        paths: RuntimePaths,
+        job_id: String,
+        binary: PathBuf,
+        timeout: Duration,
+        signal: std::sync::Arc<dyn WorkerTimeoutSignal>,
+        on_timeout_exit: F,
+    ) -> Self
+    where
+        F: FnOnce(i32) + Send + 'static,
+    {
+        let thread_signal = std::sync::Arc::clone(&signal);
+        let handle = std::thread::Builder::new()
+            .name("update-worker-watchdog".to_owned())
+            .spawn(move || {
+                if !thread_signal.wait_until_timeout(timeout) {
+                    handle_worker_hard_timeout(
+                        &paths,
+                        &job_id,
+                        &binary,
+                        timeout,
+                        thread_signal.now_ms(),
+                    );
+                    on_timeout_exit(WORKER_HARD_TIMEOUT_EXIT_CODE);
+                }
+            })
+            .ok();
+        Self { signal, handle }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Drop for WorkerHardTimeoutGuard {
+    fn drop(&mut self) {
+        self.signal.disarm();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -5426,6 +5570,262 @@ mod tests {
                 .state,
             "failed"
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    struct VirtualClockState {
+        start_ms: i64,
+        now_ms: i64,
+        armed: bool,
+        disarmed: bool,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    struct VirtualWorkerTimeoutSignal {
+        state: (std::sync::Mutex<VirtualClockState>, std::sync::Condvar),
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl VirtualWorkerTimeoutSignal {
+        fn new(start_ms: i64) -> Self {
+            Self {
+                state: (
+                    std::sync::Mutex::new(VirtualClockState {
+                        start_ms,
+                        now_ms: start_ms,
+                        armed: false,
+                        disarmed: false,
+                    }),
+                    std::sync::Condvar::new(),
+                ),
+            }
+        }
+
+        fn wait_until_armed(&self) {
+            let (lock, cvar) = &self.state;
+            let mut state = lock.lock().unwrap();
+            while !state.armed {
+                state = cvar.wait(state).unwrap();
+            }
+        }
+
+        fn advance(&self, delta: Duration) {
+            let (lock, cvar) = &self.state;
+            let mut state = lock.lock().unwrap();
+            state.now_ms = state.now_ms.saturating_add(delta.as_millis() as i64);
+            cvar.notify_all();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl WorkerTimeoutSignal for VirtualWorkerTimeoutSignal {
+        fn now_ms(&self) -> i64 {
+            self.state.0.lock().unwrap().now_ms
+        }
+
+        fn wait_until_timeout(&self, timeout: Duration) -> bool {
+            let (lock, cvar) = &self.state;
+            let mut state = lock.lock().unwrap();
+            state.armed = true;
+            cvar.notify_all();
+            let deadline_ms = state.start_ms.saturating_add(timeout.as_millis() as i64);
+            while !state.disarmed && state.now_ms < deadline_ms {
+                state = cvar.wait(state).unwrap();
+            }
+            state.disarmed
+        }
+
+        fn disarm(&self) {
+            let (lock, cvar) = &self.state;
+            let mut state = lock.lock().unwrap();
+            state.disarmed = true;
+            cvar.notify_all();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn worker_hard_timeout_fails_job_releases_lease_and_exits_on_virtual_clock() {
+        let root = env::temp_dir().join(format!(
+            "herdr-worker-timeout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = RuntimePaths {
+            instance: crate::instance::InstanceId::default_instance(),
+            config_dir: root.clone(),
+            config_file: root.join("config.json"),
+            dev_state_dir: root.join("dev"),
+            herdr_socket: None,
+        };
+        let job_id = "upd-timeout-12345678";
+        let job_dir = root.join("update/jobs").join(job_id);
+        fs::create_dir_all(&job_dir).unwrap();
+        let binary = job_dir.join("herdr-mcp-candidate");
+        fs::write(&binary, b"staged-binary").unwrap();
+
+        let start_ms = 1_760_000_000_000i64;
+        let store = UpdateStore::open(&paths).unwrap();
+        store
+            .create_update_job(&UpdateJobRecord {
+                job_id: job_id.to_owned(),
+                version: "9.9.9".to_owned(),
+                target: current_target().unwrap().to_owned(),
+                asset_name: "candidate".to_owned(),
+                sha256: "a".repeat(64),
+                binary_path: binary.to_string_lossy().into_owned(),
+                state_schema_source: SCHEMA_VERSION,
+                state_schema_target: SCHEMA_VERSION,
+                state: "installing".to_owned(),
+                detail: Some("service install started".to_owned()),
+                worker_pid: Some(std::process::id()),
+                created_at: start_ms,
+                updated_at: start_ms,
+            })
+            .unwrap();
+
+        let clock = std::sync::Arc::new(VirtualWorkerTimeoutSignal::new(start_ms));
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+        let guard = WorkerHardTimeoutGuard::start(
+            paths.clone(),
+            job_id.to_owned(),
+            binary.clone(),
+            WORKER_HARD_TIMEOUT,
+            clock.clone(),
+            move |code| {
+                let _ = exit_tx.send(code);
+            },
+        );
+        clock.wait_until_armed();
+
+        // Still below the hard timeout: worker stays live and holds the lease.
+        clock.advance(WORKER_HARD_TIMEOUT - Duration::from_secs(1));
+        assert!(exit_rx.try_recv().is_err());
+        assert!(
+            recover_or_reject_active_update(&store, &paths)
+                .unwrap_err()
+                .contains("update already in progress")
+        );
+
+        // Reaching the hard timeout triggers exit, marks job failed, cleans staging, and releases lease.
+        clock.advance(Duration::from_secs(1));
+        let exit_code = exit_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watchdog must fire immediately on virtual clock expiry");
+        assert_eq!(exit_code, WORKER_HARD_TIMEOUT_EXIT_CODE);
+        drop(guard);
+
+        let record = store.update_job(job_id).unwrap().unwrap();
+        assert_eq!(record.state, "failed");
+        let detail = record.detail.as_deref().unwrap_or("");
+        assert!(detail.contains("update_worker_timeout"), "{detail}");
+        assert!(detail.contains("300s"), "{detail}");
+        assert_eq!(
+            record.updated_at,
+            start_ms + WORKER_HARD_TIMEOUT.as_millis() as i64
+        );
+        assert!(!binary.exists(), "confined staging must be cleaned up");
+
+        // Lease is cleanly released and consistent with D1's recover_or_reject_active_update.
+        recover_or_reject_active_update(&store, &paths).unwrap();
+        store
+            .create_update_job(&UpdateJobRecord {
+                job_id: "upd-next-12345678".to_owned(),
+                version: "9.9.10".to_owned(),
+                target: current_target().unwrap().to_owned(),
+                asset_name: "candidate".to_owned(),
+                sha256: "b".repeat(64),
+                binary_path: root
+                    .join("update/jobs/upd-next-12345678/herdr-mcp-candidate")
+                    .to_string_lossy()
+                    .into_owned(),
+                state_schema_source: SCHEMA_VERSION,
+                state_schema_target: SCHEMA_VERSION,
+                state: "queued".to_owned(),
+                detail: None,
+                worker_pid: None,
+                created_at: start_ms + 301_000,
+                updated_at: start_ms + 301_000,
+            })
+            .unwrap();
+        drop(store);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn worker_hard_timeout_disarms_cleanly_when_worker_finishes_in_time() {
+        let root = env::temp_dir().join(format!(
+            "herdr-worker-disarm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = RuntimePaths {
+            instance: crate::instance::InstanceId::default_instance(),
+            config_dir: root.clone(),
+            config_file: root.join("config.json"),
+            dev_state_dir: root.join("dev"),
+            herdr_socket: None,
+        };
+        let job_id = "upd-fast-12345678";
+        let job_dir = root.join("update/jobs").join(job_id);
+        fs::create_dir_all(&job_dir).unwrap();
+        let binary = job_dir.join("herdr-mcp-candidate");
+        fs::write(&binary, b"staged-binary").unwrap();
+
+        let start_ms = 1_760_000_000_000i64;
+        let store = UpdateStore::open(&paths).unwrap();
+        store
+            .create_update_job(&UpdateJobRecord {
+                job_id: job_id.to_owned(),
+                version: "9.9.9".to_owned(),
+                target: current_target().unwrap().to_owned(),
+                asset_name: "candidate".to_owned(),
+                sha256: "a".repeat(64),
+                binary_path: binary.to_string_lossy().into_owned(),
+                state_schema_source: SCHEMA_VERSION,
+                state_schema_target: SCHEMA_VERSION,
+                state: "installing".to_owned(),
+                detail: Some("service install started".to_owned()),
+                worker_pid: Some(std::process::id()),
+                created_at: start_ms,
+                updated_at: start_ms,
+            })
+            .unwrap();
+
+        let clock = std::sync::Arc::new(VirtualWorkerTimeoutSignal::new(start_ms));
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+        let guard = WorkerHardTimeoutGuard::start(
+            paths.clone(),
+            job_id.to_owned(),
+            binary.clone(),
+            WORKER_HARD_TIMEOUT,
+            clock.clone(),
+            move |code| {
+                let _ = exit_tx.send(code);
+            },
+        );
+        clock.wait_until_armed();
+
+        // Worker completes before timeout and disarms the guard.
+        store
+            .finish_install(job_id, "healthy", start_ms + 5_000)
+            .unwrap();
+        drop(guard);
+
+        // Even after virtual time advances past the bound, timeout does not trigger.
+        clock.advance(WORKER_HARD_TIMEOUT + Duration::from_secs(60));
+        assert!(exit_rx.try_recv().is_err());
+        let record = store.update_job(job_id).unwrap().unwrap();
+        assert_eq!(record.state, "succeeded");
+        drop(store);
         let _ = fs::remove_dir_all(root);
     }
 
