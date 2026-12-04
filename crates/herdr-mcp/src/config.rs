@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use url::Url;
 
 pub const DEFAULT_RUNTIME_PORT: u16 = 8772;
+pub const DEFAULT_TAILNET_PORT: u16 = 8773;
 pub const DEFAULT_DEV_PORT: u16 = 8872;
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -79,6 +80,70 @@ pub struct Config {
     pub edge_device_id: Option<String>,
     pub semantic: SemanticConfig,
     pub terminals: TerminalsConfig,
+    pub tailnet: TailnetConfig,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TailnetConfig {
+    pub enabled: bool,
+    pub port: u16,
+    /// Optional explicit bind address. When specified, it must be a Tailscale
+    /// CGNAT IPv4 address (`100.64.0.0/10`); wildcard (`0.0.0.0`, `::`),
+    /// loopback, RFC1918, public, and IPv6 addresses are rejected fail-closed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind_address: Option<String>,
+}
+
+impl Default for TailnetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_TAILNET_PORT,
+            bind_address: None,
+        }
+    }
+}
+
+impl TailnetConfig {
+    pub fn is_default(&self) -> bool {
+        !self.enabled && self.port == DEFAULT_TAILNET_PORT && self.bind_address.is_none()
+    }
+
+    /// Enforce tailnet configuration invariants. Violations are hard startup
+    /// rejections (`invalid_tailnet_config` / `tailnet_core_backend_unsupported`),
+    /// distinct from transient `tailscaled` unavailability (DG-3).
+    pub fn validate_for_runtime(
+        &self,
+        runtime_port: u16,
+        runtime_backend: RuntimeBackend,
+    ) -> Result<(), String> {
+        if self.port == 0 {
+            return Err(
+                "invalid_tailnet_config: tailnet.port must be greater than zero".to_owned(),
+            );
+        }
+        if let Some(addr) = self.bind_address.as_deref()
+            && crate::tailnet_localapi::parse_tailnet_ipv4(addr).is_none()
+        {
+            return Err(format!(
+                "invalid_tailnet_config: tailnet.bind_address '{addr}' must be a Tailscale IPv4 address in 100.64.0.0/10 (0.0.0.0, ::, loopback, LAN, public, and IPv6 addresses are prohibited)"
+            ));
+        }
+        if self.enabled && self.port == runtime_port {
+            return Err(format!(
+                "invalid_tailnet_config: tailnet.port ({}) must differ from runtime.port ({runtime_port})",
+                self.port
+            ));
+        }
+        if self.enabled && runtime_backend == RuntimeBackend::HerdrCore {
+            return Err(
+                "tailnet_core_backend_unsupported: tailnet direct listener supports the TUI backend only"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -175,6 +240,15 @@ struct JsonConfigInput {
     edge: JsonEdgeInput,
     semantic: SemanticConfig,
     terminals: TerminalsConfig,
+    tailnet: JsonTailnetInput,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct JsonTailnetInput {
+    enabled: Option<bool>,
+    port: Option<u16>,
+    bind_address: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -215,6 +289,8 @@ struct JsonConfigOutput<'a> {
     semantic: &'a SemanticConfig,
     #[serde(skip_serializing_if = "TerminalsConfig::is_empty")]
     terminals: &'a TerminalsConfig,
+    #[serde(skip_serializing_if = "TailnetConfig::is_default")]
+    tailnet: &'a TailnetConfig,
 }
 
 #[derive(Serialize)]
@@ -274,6 +350,7 @@ impl Default for Config {
             edge_device_id: None,
             semantic: SemanticConfig::default(),
             terminals: TerminalsConfig::default(),
+            tailnet: TailnetConfig::default(),
         }
     }
 }
@@ -424,6 +501,7 @@ impl Config {
             },
             semantic: &self.semantic,
             terminals: &self.terminals,
+            tailnet: &self.tailnet,
         };
         let mut rendered = serde_json::to_string_pretty(&output)
             .expect("serializing herdr-mcp config cannot fail");
@@ -545,6 +623,26 @@ fn parse_json(content: &str, instance: &InstanceId) -> Result<Config, String> {
     }
     config.semantic = input.semantic;
     config.terminals = input.terminals;
+    if let Some(enabled) = input.tailnet.enabled {
+        config.tailnet.enabled = enabled;
+    }
+    if let Some(port) = input.tailnet.port {
+        if port == 0 {
+            return Err(
+                "invalid_tailnet_config: tailnet.port must be greater than zero".to_owned(),
+            );
+        }
+        if port == config.runtime_port {
+            return Err(format!(
+                "invalid_tailnet_config: tailnet.port ({port}) must differ from runtime.port ({})",
+                config.runtime_port
+            ));
+        }
+        config.tailnet.port = port;
+    }
+    if let Some(bind_address) = input.tailnet.bind_address {
+        config.tailnet.bind_address = Some(bind_address.trim().to_owned());
+    }
     validate_config(&config)?;
     Ok(config)
 }
@@ -727,6 +825,9 @@ fn validate_config(config: &Config) -> Result<(), String> {
         }
     }
     validate_terminal_remote_read_allowlist(&config.terminals)?;
+    config
+        .tailnet
+        .validate_for_runtime(config.runtime_port, config.runtime_backend)?;
     Ok(())
 }
 
@@ -1240,6 +1341,7 @@ mod tests {
                 }],
             },
             terminals: TerminalsConfig::default(),
+            tailnet: TailnetConfig::default(),
         };
         assert_eq!(
             parse_json(&config.render(), &InstanceId::default_instance()).unwrap(),
@@ -1702,6 +1804,71 @@ device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
             assert!(
                 parse_json(invalid, &InstanceId::default_instance()).is_err(),
                 "expected invalid remote_read_allowlist config: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn tailnet_config_defaults_off_round_trips_and_rejects_invariants() {
+        let default_cfg = Config::default();
+        assert!(!default_cfg.tailnet.enabled);
+        assert_eq!(default_cfg.tailnet.port, DEFAULT_TAILNET_PORT);
+        assert_eq!(default_cfg.tailnet.bind_address, None);
+        // Default tailnet config is omitted for N-1 rollback compatibility.
+        assert!(!default_cfg.render().contains("\"tailnet\""));
+
+        let enabled_json =
+            r#"{"tailnet":{"enabled":true,"port":8775,"bind_address":"100.64.12.34"}}"#;
+        let parsed = parse_json(enabled_json, &InstanceId::default_instance()).unwrap();
+        assert!(parsed.tailnet.enabled);
+        assert_eq!(parsed.tailnet.port, 8775);
+        assert_eq!(parsed.tailnet.bind_address.as_deref(), Some("100.64.12.34"));
+        assert_eq!(
+            parse_json(&parsed.render(), &InstanceId::default_instance()).unwrap(),
+            parsed
+        );
+
+        // Rejection ①: 0.0.0.0, ::, loopback, LAN, public, IPv6, port == runtime.port, port == 0,
+        // and herdr-core backend with tailnet.enabled == true are hard-rejected.
+        for (invalid, expected_code) in [
+            (
+                r#"{"tailnet":{"enabled":true,"bind_address":"0.0.0.0"}}"#,
+                "invalid_tailnet_config",
+            ),
+            (
+                r#"{"tailnet":{"enabled":true,"bind_address":"::"}}"#,
+                "invalid_tailnet_config",
+            ),
+            (
+                r#"{"tailnet":{"enabled":true,"bind_address":"127.0.0.1"}}"#,
+                "invalid_tailnet_config",
+            ),
+            (
+                r#"{"tailnet":{"enabled":true,"bind_address":"192.168.1.20"}}"#,
+                "invalid_tailnet_config",
+            ),
+            (
+                r#"{"tailnet":{"enabled":true,"bind_address":"fd7a:115c:a1e0::1"}}"#,
+                "invalid_tailnet_config",
+            ),
+            (
+                r#"{"runtime":{"port":8772},"tailnet":{"enabled":true,"port":8772}}"#,
+                "invalid_tailnet_config",
+            ),
+            (
+                r#"{"tailnet":{"enabled":true,"port":0}}"#,
+                "invalid_tailnet_config",
+            ),
+            (
+                r#"{"runtime":{"backend":"herdr-core"},"tailnet":{"enabled":true,"port":8773}}"#,
+                "tailnet_core_backend_unsupported",
+            ),
+        ] {
+            let err = parse_json(invalid, &InstanceId::default_instance())
+                .expect_err(&format!("expected failure for {invalid}"));
+            assert!(
+                err.contains(expected_code),
+                "expected {expected_code} in error for {invalid}, got: {err}"
             );
         }
     }

@@ -97,6 +97,8 @@ mod standalone_extension;
 mod state_cache;
 mod state_store;
 mod status;
+mod tailnet_auth;
+mod tailnet_localapi;
 mod tcc_broker;
 mod terminal_router;
 #[cfg(test)]

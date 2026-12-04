@@ -6403,6 +6403,23 @@ pub fn run_with_parent_session(
     parent_session_ref: Option<&str>,
     request_id: Option<&str>,
 ) -> Value {
+    run_with_caller_context(client, registry, args, parent_session_ref, request_id, None)
+}
+
+/// Dispatch `herdr_prompt` / `agent.task.dispatch` while folding an optional
+/// authenticated caller scope (e.g. `local:<dev>`, `tailnet:<dev>`, `browser:...`)
+/// into the request fingerprint. The `idempotency_key` and task lookup digests
+/// stay global and unscoped so `task_status_by_idempotency`, replay, and
+/// rollback remain queryable, while cross-scope reuse of the same key conflicts
+/// instead of replaying across callers (1.3 §4.2, 1.5 §5.1).
+pub fn run_with_caller_context(
+    client: &HerdrClient,
+    registry: &PromptRegistry,
+    args: &Value,
+    parent_session_ref: Option<&str>,
+    request_id: Option<&str>,
+    caller_scope: Option<&str>,
+) -> Value {
     if let Err(error) = mutation::check_global("herdr_prompt") {
         return error;
     }
@@ -6612,11 +6629,20 @@ pub fn run_with_parent_session(
         (None, None) => request_fingerprint(target, text),
     };
     let audit_identity = format!("readonly={readonly}\nowned_paths={owned_paths:?}");
-    let fingerprint = stable_digest(&[
-        b"herdr_prompt/dispatch/audit",
-        base_fingerprint.as_bytes(),
-        audit_identity.as_bytes(),
-    ]);
+    let fingerprint = match caller_scope.filter(|scope| !scope.is_empty()) {
+        Some(scope) => stable_digest(&[
+            b"herdr_prompt/dispatch/audit",
+            base_fingerprint.as_bytes(),
+            audit_identity.as_bytes(),
+            b"caller_scope",
+            scope.as_bytes(),
+        ]),
+        None => stable_digest(&[
+            b"herdr_prompt/dispatch/audit",
+            base_fingerprint.as_bytes(),
+            audit_identity.as_bytes(),
+        ]),
+    };
     let dispatch_id = dispatch_id(idempotency_key, &fingerprint);
     let task_id = dispatch_id.as_str();
     let mut operation_id = None;

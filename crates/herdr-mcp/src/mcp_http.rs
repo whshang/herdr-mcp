@@ -1,4 +1,5 @@
 mod actuation;
+mod tailnet;
 
 use crate::browser_control;
 use crate::exec_sessions::ExecRegistry;
@@ -276,6 +277,8 @@ struct AppState {
     /// request-time drift checks read the file the runtime actually started
     /// with rather than a later process-environment redirect.
     admitted_config: crate::runtime_adapter::AdmittedBackendConfig,
+    /// Loopback-only verified tailnet listener state (exposed in `GET /health`).
+    tailnet_status: Arc<RwLock<tailnet::TailnetRuntimeStatus>>,
 }
 
 /// #768 Phase 2 slice 2b: the TUI-dependent background workers a candidate
@@ -372,9 +375,13 @@ pub fn serve_candidate(
     // #768: pin the admission inputs before anything can redirect the ambient
     // environment; a failed capture refuses the whole candidate.
     let admitted_config = crate::runtime_adapter::AdmittedBackendConfig::capture(&paths)?;
-    let local_device_id =
-        crate::config::Config::load_for_instance(&paths.config_file, &paths.instance)?
-            .edge_device_id;
+    let loaded_config =
+        crate::config::Config::load_for_instance(&paths.config_file, &paths.instance)?;
+    let local_device_id = loaded_config.edge_device_id.clone();
+    let tailnet_config = loaded_config.tailnet.clone();
+    // Enforce tailnet configuration invariants up front (DG-3: 0.0.0.0/::,
+    // port conflict with runtime.port, or herdr-core backend are hard refusals).
+    tailnet_config.validate_for_runtime(port, runtime_backend.backend)?;
     let worker_plan = CandidateWorkerPlan::for_backend(runtime_backend.backend);
     let client = if runtime_backend.backend == crate::runtime_adapter::RuntimeBackend::HerdrCore {
         HerdrClient::detached()
@@ -409,6 +416,26 @@ pub fn serve_candidate(
             .await
             .map_err(|error| format!("cannot bind candidate runtime to {address}: {error}"))?;
         let bound_address = listener.local_addr().unwrap_or(address);
+        tailnet_config.validate_for_runtime(bound_address.port(), runtime_backend.backend)?;
+        let initial_tailnet_status = if !tailnet_config.enabled {
+            tailnet::TailnetRuntimeStatus::disabled()
+        } else if !crate::tailnet_localapi::is_whois_platform_supported() {
+            tailnet::TailnetRuntimeStatus::stopped(
+                "stopped_unsupported",
+                "tailnet_whois_platform_unsupported",
+            )
+        } else if local_device_id.is_none() {
+            tailnet::TailnetRuntimeStatus::stopped(
+                "stopped_not_enrolled",
+                "tailnet_device_not_enrolled",
+            )
+        } else {
+            tailnet::TailnetRuntimeStatus::stopped(
+                "stopped_unavailable",
+                "tailnet_localapi_unavailable",
+            )
+        };
+        let tailnet_status = Arc::new(RwLock::new(initial_tailnet_status));
         let state = AppState {
             client,
             cache,
@@ -422,14 +449,38 @@ pub fn serve_candidate(
             trusted_extension_ipc: false,
             listen_port: bound_address.port(),
             runtime_generation: runtime_meta::runtime_generation(),
-            local_device_id,
+            local_device_id: local_device_id.clone(),
             browser_actuation: BrowserActuationBroker::default(),
             browser_mutation_gate: Arc::new(RwLock::new(())),
             browser_mutation_admission: Arc::new(BrowserMutationAdmission::default()),
             runtime_backend,
             admitted_config,
+            tailnet_status: tailnet_status.clone(),
         };
         let app = candidate_router(state.clone());
+
+        let tailnet_supervisor = if tailnet_config.enabled
+            && crate::tailnet_localapi::is_whois_platform_supported()
+            && let Some(device_id) = local_device_id.clone()
+        {
+            let floor_path = exec_state_dir.join(crate::tailnet_auth::REVOCATION_FLOOR_FILE_NAME);
+            let admission = Arc::new(crate::tailnet_auth::TailnetAdmissionState::new(
+                device_id,
+                Some(floor_path),
+                Arc::new(crate::tailnet_auth::SystemTailnetClock::new()),
+            )?);
+            let local_api: Arc<dyn crate::tailnet_localapi::TailscaleLocalApi> =
+                Arc::new(crate::tailnet_localapi::SystemTailscaleLocalApi::new());
+            Some(tailnet::TailnetListenerSupervisor::spawn(
+                state.clone(),
+                tailnet_config.clone(),
+                admission,
+                local_api,
+                tailnet_status.clone(),
+            ))
+        } else {
+            None
+        };
 
         #[cfg(unix)]
         let extension_ipc = if let Some(socket_path) = env::var_os("HERDR_EXTENSION_IPC_SOCKET") {
@@ -466,6 +517,10 @@ pub fn serve_candidate(
         )
         .with_graceful_shutdown(shutdown_signal())
         .await;
+
+        if let Some(supervisor) = tailnet_supervisor {
+            supervisor.shutdown().await;
+        }
 
         #[cfg(unix)]
         if let Some((task, guard)) = extension_ipc {
@@ -3106,6 +3161,12 @@ async fn health(State(state): State<AppState>) -> Response {
             "local_auth": "loopback_open",
         }),
     );
+    let tailnet_snapshot = state
+        .tailnet_status
+        .read()
+        .map(|guard| serde_json::to_value(&*guard).unwrap_or_else(|_| json!({"state": "unknown"})))
+        .unwrap_or_else(|_| json!({"state": "unknown"}));
+    payload.insert("tailnet".to_owned(), tailnet_snapshot);
     payload.insert("ok".to_owned(), json!(true));
     let payload = Value::Object(payload);
     json_response(StatusCode::OK, &payload)
@@ -3434,6 +3495,7 @@ async fn post_mcp(
             caller_lease_epoch,
             caller_lease_token: caller_lease_token.as_deref(),
             local_device_id: blocking_state.local_device_id.as_deref(),
+            caller_tailnet_device_id: None,
             browser_actuator: Some(&blocking_state.browser_actuation),
             browser_mutation_gate: Some(&blocking_state.browser_mutation_gate),
             browser_mutation_admission: Some(&blocking_state.browser_mutation_admission),
@@ -3598,7 +3660,11 @@ fn relay_transport(headers: &HeaderMap) -> &'static str {
         || TRUSTED_EDGE_CONTEXT_HEADERS
             .iter()
             .any(|name| headers.contains_key(*name));
-    crate::observability::transport_label(relay)
+    crate::observability::transport_label(if relay {
+        crate::observability::TransportKind::Relay
+    } else {
+        crate::observability::TransportKind::Local
+    })
 }
 
 fn wants_sse(headers: &HeaderMap, request: &Value) -> bool {
@@ -4687,6 +4753,7 @@ mod tests {
             browser_mutation_admission: Arc::new(BrowserMutationAdmission::default()),
             runtime_backend: crate::test_env::tui_backend_selection(),
             admitted_config: crate::test_env::pinned_tui_admission(root),
+            tailnet_status: Arc::new(RwLock::new(tailnet::TailnetRuntimeStatus::disabled())),
         }
     }
 

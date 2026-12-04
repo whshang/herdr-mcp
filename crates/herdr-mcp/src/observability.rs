@@ -17,6 +17,15 @@ use std::cell::Cell;
 pub const TRANSPORT_LOCAL: &str = "local";
 /// Forwarded by the Edge relay (the wire frame carried a trusted Edge header).
 pub const TRANSPORT_RELAY: &str = "relay";
+/// Served directly over the Tailscale tailnet listener (1.5 P1).
+pub const TRANSPORT_TAILNET: &str = "tailnet";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportKind {
+    Local,
+    Relay,
+    Tailnet,
+}
 
 /// Upper bound for an accepted correlation id, matching the Edge
 /// `request_id` hygiene bound.
@@ -44,13 +53,12 @@ pub fn connect_ms() -> u64 {
     CONNECT_MS.with(Cell::get)
 }
 
-/// Transport label for one wire request: `relay` when the frame carried a
-/// trusted Edge relay header, otherwise `local`.
-pub fn transport_label(relay_header_present: bool) -> &'static str {
-    if relay_header_present {
-        TRANSPORT_RELAY
-    } else {
-        TRANSPORT_LOCAL
+/// Transport label for one wire request.
+pub const fn transport_label(kind: TransportKind) -> &'static str {
+    match kind {
+        TransportKind::Local => TRANSPORT_LOCAL,
+        TransportKind::Relay => TRANSPORT_RELAY,
+        TransportKind::Tailnet => TRANSPORT_TAILNET,
     }
 }
 
@@ -185,7 +193,8 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-11-25"}});
         attach_tool_observability(&mut initialize, TRANSPORT_LOCAL, None, &timing);
         assert!(initialize["result"].get("transport").is_none());
-        assert_eq!(transport_label(false), "local");
-        assert_eq!(transport_label(true), "relay");
+        assert_eq!(transport_label(TransportKind::Local), "local");
+        assert_eq!(transport_label(TransportKind::Relay), "relay");
+        assert_eq!(transport_label(TransportKind::Tailnet), "tailnet");
     }
 }
