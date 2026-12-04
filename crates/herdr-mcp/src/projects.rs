@@ -884,7 +884,7 @@ pub fn invalidate_git_status_cache_matching(
         );
         if drop_unidentified {
             assert!(
-                crate::test_env::lock_is_owned_by_current_thread(),
+                crate::test_env::lock_is_owned_by_current_test(),
                 "invalidate_git_status_cache_matching(drop_unidentified=true) outside a held test_env::lock() guard"
             );
         }
@@ -928,12 +928,13 @@ pub fn invalidate_git_status_cache_matching(
 /// that point could alias the write's root, so nothing is trusted.
 pub fn invalidate_git_status_cache_all() {
     // A process-wide clear races every test that asserts a cache hit, so in
-    // tests it must run under the same serialization guard those tests hold —
-    // and the guard must prove THIS thread owns the serialization, not merely
-    // that some mutex is busy (Codex 7333351788 blocking 2).
+    // tests it must run under the same serialization guard those tests hold.
+    // The credential is the holding test, including a blocking worker that
+    // adopted that test's token. A busy mutex held by some other test is not
+    // enough (Codex 7333351788 blocking 2).
     #[cfg(test)]
     assert!(
-        crate::test_env::lock_is_owned_by_current_thread(),
+        crate::test_env::lock_is_owned_by_current_test(),
         "whole-cache clear outside a held test_env::lock() guard"
     );
     let Some(cache) = GIT_STATUS_CACHE.get() else {

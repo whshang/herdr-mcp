@@ -55,6 +55,8 @@ impl Drop for TestEnvGuard {
 /// that calls `std::env::set_var` or `remove_var` must hold this crate-wide
 /// guard for the complete mutation/restore window. The same guard is what makes
 /// a whole-cache clear legitimate: see `lock_is_owned_by_current_thread`.
+/// A blocking worker of that same test adopts the guard token; see
+/// `lock_is_owned_by_current_test`.
 pub(crate) fn lock() -> TestEnvGuard {
     let guard = LOCK
         .get_or_init(|| Mutex::new(()))
@@ -77,24 +79,93 @@ pub(crate) fn lock() -> TestEnvGuard {
     }
 }
 
+fn recorded_owner() -> Option<LockOwner> {
+    let record = LOCK_OWNER.get()?;
+    *record
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Whether the CALLING thread owns [`lock`].
 ///
 /// `try_lock().is_err()` was not evidence of ownership: it is also true while
 /// another thread holds the mutex and while the mutex is poisoned with nobody
 /// holding it, so an unguarded whole-cache clear could pass and then drop the
 /// entries of the test that really was serializing (Codex 7333351788 blocking
-/// 2). Only the recorded owner proves it. Every whole-cache clear in this crate
-/// runs on its test's own thread, so ownership is deliberately thread-scoped;
-/// a future worker-thread clear must pass the guard's token explicitly instead
-/// of inheriting a guess.
+/// 2). Only the recorded owner proves it. A raw second thread is never the
+/// owner. Work that the owning test moves onto a Tokio blocking worker must
+/// carry `LockToken` instead; see `lock_is_owned_by_current_test`.
 pub(crate) fn lock_is_owned_by_current_thread() -> bool {
-    let Some(record) = LOCK_OWNER.get() else {
-        return false;
-    };
-    let owner = *record
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    owner.is_some_and(|owner| owner.thread == std::thread::current().id())
+    recorded_owner().is_some_and(|owner| owner.thread == std::thread::current().id())
+}
+
+/// Guard id of the test that currently holds [`lock`], readable only on that
+/// test's thread or on a worker that already adopted the same id.
+///
+/// Call this on the owning thread (or an already-adopted worker) and pass the
+/// token into the closure that runs off-thread. A busy mutex still does not
+/// mint a token for a stranger.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LockToken {
+    guard: u64,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static ADOPTED_GUARD: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn lock_token_if_owned() -> Option<LockToken> {
+    let owner = recorded_owner()?;
+    let on_owner_thread = owner.thread == std::thread::current().id();
+    let adopted = ADOPTED_GUARD.with(|cell| cell.get()) == Some(owner.guard);
+    if on_owner_thread || adopted {
+        Some(LockToken { guard: owner.guard })
+    } else {
+        None
+    }
+}
+
+/// Makes this thread count as the test that holds [`lock`], for the returned
+/// guard's lifetime, when `token` still names that live holder.
+///
+/// A missing token, a token from a dropped holder, or a token from an earlier
+/// holder adopts nothing. Dropping the result restores whatever this thread
+/// had adopted before, including "nothing".
+#[cfg(test)]
+pub(crate) struct AdoptedLock {
+    previous: Option<u64>,
+}
+
+#[cfg(test)]
+impl Drop for AdoptedLock {
+    fn drop(&mut self) {
+        ADOPTED_GUARD.with(|cell| cell.set(self.previous));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn adopt_lock_token(token: Option<LockToken>) -> Option<AdoptedLock> {
+    let token = token?;
+    let owner = recorded_owner()?;
+    if owner.guard != token.guard {
+        return None;
+    }
+    let previous = ADOPTED_GUARD.with(|cell| cell.replace(Some(token.guard)));
+    Some(AdoptedLock { previous })
+}
+
+/// Whether this thread is the test that holds [`lock`], or a worker that
+/// adopted that test's live `LockToken`.
+///
+/// False when nobody holds the lock, when a different test holds it, and when
+/// this thread never received the token. A busy mutex alone is still not
+/// ownership.
+#[cfg(test)]
+pub(crate) fn lock_is_owned_by_current_test() -> bool {
+    lock_token_if_owned().is_some()
 }
 
 /// #936: the backend a default test runtime admitted at startup.
@@ -276,6 +347,53 @@ mod tests {
         assert!(
             super::lock_is_owned_by_current_thread(),
             "the next holder owns the serialization"
+        );
+        drop(next);
+    }
+
+    /// user operator | Given one test holds the env guard | When a blocking
+    /// worker adopts that guard's token | Then the worker counts as the same
+    /// test, a thread without the token does not, and a stale token dies with
+    /// the guard even if a later test holds the mutex.
+    #[test]
+    fn user_blocking_worker_adopts_only_the_holding_tests_lock() {
+        let guard = super::lock();
+        assert!(super::lock_is_owned_by_current_test());
+        let token = super::lock_token_if_owned();
+        assert!(
+            std::thread::spawn(move || {
+                let _adopted = super::adopt_lock_token(token);
+                super::lock_is_owned_by_current_test() && !super::lock_is_owned_by_current_thread()
+            })
+            .join()
+            .unwrap(),
+            "the holding test's worker must count, without becoming the owner thread"
+        );
+        assert!(
+            !std::thread::spawn(super::lock_is_owned_by_current_test)
+                .join()
+                .unwrap(),
+            "a thread that never received the token must not inherit a busy mutex"
+        );
+        drop(guard);
+        assert!(
+            !std::thread::spawn(move || {
+                super::adopt_lock_token(token).is_some() || super::lock_is_owned_by_current_test()
+            })
+            .join()
+            .unwrap(),
+            "a dropped guard must not leave a usable token"
+        );
+        let next = super::lock();
+        assert_ne!(token, super::lock_token_if_owned());
+        assert!(
+            !std::thread::spawn(move || {
+                let _adopted = super::adopt_lock_token(token);
+                super::lock_is_owned_by_current_test()
+            })
+            .join()
+            .unwrap(),
+            "a previous holder's token must not authorize the next test"
         );
         drop(next);
     }

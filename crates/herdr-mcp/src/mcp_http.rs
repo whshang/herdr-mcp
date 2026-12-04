@@ -3401,7 +3401,15 @@ async fn post_mcp(
 
     let blocking_state = state.clone();
     let blocking_request = request.clone();
+    // Tool work runs on the blocking pool (`tokio-rt-worker`), not on the
+    // thread that holds `test_env::lock()`. Capture that test's token here,
+    // where the HTTP task is still on the test thread, and adopt it inside
+    // the worker. No token means this call is not that test's work.
+    #[cfg(test)]
+    let lock_token = crate::test_env::lock_token_if_owned();
     let handled = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let _adopted_test_lock = crate::test_env::adopt_lock_token(lock_token);
         // 1.2 S0: per-request observability scope. The blocking thread that
         // executes the tool call also accumulates the backend admission
         // (`connect`) phase, so the envelope can report all three phases.
