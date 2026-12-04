@@ -23,7 +23,7 @@ AI 生成的设计草案，基于 b8d660a02f5d501f625b89ec5a91aa40414c3f8c（ori
 - **#946（已合入 b8d660a0）**：`mcp.rs:1211 normalize_herdr_call_params` 在**任何 backend 准入/connect 之前**把 `herdr_call.params` 的对象与 JSON 字符串两种形式按同一函数归一化一次；`mcp.rs:1238 herdr_call_is_server_status` + `tool_call` 内提取 `expected_core_target`，非 `server.status` 方法直接在准入前拒绝（`runtime_adapter.rs:2398 herdr_core_expected_target_unsupported`，与准入后同一信封）。合法目标经 `runtime_adapter.rs:2016 hc_expected_unix_target` 严格解析为 `(pid, dev, ino)` 传入 `public_tool_route(..., expected_target)`（`mcp.rs:1245 tool_call` → `runtime_adapter.rs:1910`），格式非法 → `invalid_params`（`runtime_adapter.rs:2070-2081` 区段）；client 记入 `pre_hello_expected_target`（`runtime_adapter.rs:610`），`with_negotiated_session_budget` 在 **connect 前**用 `:671 listener_node_fingerprint`（symlink_metadata 的 dev/ino）比对（:1396-1409），**connect 后、admission hello 前**用 OS peer PID 比对（:1411-1420），不符均 `herdr_core_target_changed`。hello 后仍比对 core_id（#943 路径）。测试：`mcp_http.rs:5094 public_core_restart_rejects_stale_target`（#945，真实两个 PID 子进程复用同 socket 路径）、`mcp_http.rs:5323 public_core_conditional_target_shape_parity`（#946，对象/字符串形式同判定）、`mcp_http.rs:4811 herdr_core_public_routes_fail_closed_without_delivery`（#944）。
 - 目标参考仍是 advisory：`runtime_adapter.rs:641 advisory_target_ref` = `unix:{peer_pid}:{dev}:{ino}:{core_id}`，`listener_node_fingerprint` 注释明确 pathname TOCTOU 与 inode 复用仍存在（:663-670 区段）；`herdr_core_call` 在 hello 后仍做 `admitted_target_ref` 等值比较（`runtime_adapter.rs:2436-2470` 区段）并把 `expected_core_target` 从 params 移除后才转发。
 - #938：`text_transfer.rs:1008 safe_home_path`、`:216 write_fenced`、`:167 CommitFence::check_target`（Unix pinned-parent publish 内 rename 前复查）；Core 下 `herdr_mcp.text.write` 被 `herdr_core_local_method_refusal` 拒绝。TUI 普通文件写只有准入层 `mcp.rs:3020 check_mutating_tool_root_lease`（提交时复查仅 text.write 有，`mcp.rs:3151 text_write_commit_fence`）；lease 判定在 `state_store/mutation_leases.rs:849 check_root_mutation_lease_for_path`。
-- delivery 语义：`runtime_adapter.rs:2579 HC_PREFLIGHT_ERROR_CODES` + `:2594 hc_delivery_state`（非 mutating 或 preflight 码 → `not_delivered`，否则 `unknown`）；`:2604 herdr_core_error_json` 统一 `fallback_allowed:false, retryable:false`。注意：只读传输失败当前一律 `not_delivered`，不能解释为“RPC 从未发出”（见开放问题 5）。
+- 历史基线曾把只读传输失败一律标为 `not_delivered`。此描述及旧行号 `:2594` 已过时：`ab5a4e64` 的 `runtime_adapter.rs:2054 hc_delivery_state` 按发送阶段及预检错误判定，业务 RPC 发出后传输失败即为 `unknown`，读写同判。
 
 ## 路由与失败约定
 
@@ -163,7 +163,7 @@ AI 生成的设计草案，基于 b8d660a02f5d501f625b89ec5a91aa40414c3f8c（ori
 2. Core `machine.exec` 能否满足 `utility_exec.rs:468 run_durable` 全部公共结果/持久性/未知交付合同并在执行时绑定授权 cwd 与租约？未证实切片 6 阻塞。
 3. candidate 除 MCP handler 外哪些 worker/HTTP/IPC 路由依赖 TUI？隔离清单 + 逐入口进程级反证是切片 2 退出条件。
 4. #946 之后剩余目标缺口（无条件首次 admission 的 hello-先于-PID、pathname TOCTOU、PID/inode 复用、同 UID、同进程重绑）各自需要什么机制、哪些明确不修？需协调者定界。
-5. 只读传输失败一律 `not_delivered`（`runtime_adapter.rs:2594 hc_delivery_state`）与实际发送阶段不符的风险如何在冻结合同下修订？需消费者兼容性决定。
+5. 已解决：只读交付状态也按实际发送阶段判定，见 `ab5a4e64` 的 `runtime_adapter.rs:2054`，旧稿行号 `:2594` 已失效。
 6. Windows Core IPC 身份/ACL/路径与原生 CI 无实现；`.github/workflows/windows-candidate.yml` 仅 build/UAT，Rust tests 在 Linux lane；拒绝路径需实际 Windows 测试。
 7. `GET /mcp` 长流与 `/push/events` 首帧的 backend 漂移竞态如何封闭？机制完成前 Core 模式禁用对应入口或维持启动 fence。
 8. OSC 7501 上游多字段 grammar 与 reported 语义需协议证据；不从屏幕内容或缺失字段推断状态。
@@ -178,54 +178,51 @@ AI 生成的设计草案，基于 b8d660a02f5d501f625b89ec5a91aa40414c3f8c（ori
   - `status` / `doctor` 通过只读 `GET /health` 观测进程真实 admission（`matched` / `drifted` / `not_observed`），修复 `herdr-core` 模式下因缺 TUI 导致的 `service_health` 假失败，并更新过时的 `v1.1` 共存告警文案。
 - **仍阻塞项（保持 fail-closed）**：核查本机 `hc 0.1.22` OpenRPC 1.3.2 schema（36 方法）确认 `file.read/write/edit` 与 `machine.exec` 均为纯路径/无租约接口，缺 root/dirfd 打开与提交耦合原语、执行时 cwd/租约绑定及 runtime-owned 终端会话游标；切片 4–6、`herdr_exec_start/read/kill`、`herdr_prompt` 与 Windows Core IPC 继续保持拒绝。
 
-## 1.5 补案：Core 提供拓扑，herdr-mcp 执行本机工具（2026-12-04，待批准）
+## 1.5 补案：Core 提供拓扑，runtime 执行本机工具
 
-**建议**：文件和 Git 由本机 Rust runtime 执行；命令在 runtime 专门创建的 Core 终端执行；只有提示任务交给明确寻址的 agent。agent 自述无法证明文件字节、退出码、租约或交付状态，不能代做已拒绝的操作。本节基线 `ab5a4e64`，替代上文切片 4–6 等待上游增加路径授权原语的方案，不改变当前能力或公共合同。
-
-### 执行位置与结果
-
-| 公共工具 | 批准后的路径 | 必须保留的结果或拒绝 |
-|---|---|---|
-| `herdr_fs_read/list/grep/image` | runtime 从同一份已验证拓扑调用现有文件实现，保留 `mcp.rs::route_fs_git` 与图片分支的 TCC broker 判定 | 仍按各工具原有根规则、敏感目录、字节和遍历限制返回文本、列表、匹配或图像；不能委托时沿用权限拒绝。 |
-| `herdr_fs_write/edit/patch` | runtime 执行原写入、匹配编辑和补丁路径 | 对实际目标执行原有根、只读、busy、租约和工具特有校验；补丁不能只检查外层 root 而漏掉成员路径。保留幂等账本及 broker 交付不明语义。 |
-| `herdr_git` | runtime 调 `git_tools::run`，只在 managed Git 根上运行 | `status/diff/log/identity` 是当前全部动作；`check_mutating_tool_root_lease` 对它们明确免写租约。分类表的保守 `mutates` 不开放任意 git 子命令。 |
-| `herdr_exec` | 承接 `utility_exec::run_durable` 的策略、账本和结果构造，以一次 `terminal.run` 替代 `pane.split` | 绑定已授权 workspace/root 与 cwd；使用明确 argv、受控环境和超时，不把 argv 拼成 shell 文本。只认创建回执与登记匹配的私有终端；真实输出、退出码、超时后可观察状态、幂等回放均须对齐。不能表达的调用在启动前拒绝。 |
-| `herdr_exec_start/read/kill` | 同类私有终端，runtime 管 session 和输出 | start 登记终端与会话；read 按 stream/offset/limit 返回字节；kill 只终止该会话仍拥有的程序，不接受裸终端地址。记录不完整时保持拒绝。 |
-| `herdr_prompt` | 复用 `prompt.rs` 已有 Core agent 派发与跟踪；已有目标走 `terminal.get` 与带 `if` 的 `terminal.send`。仅在调用合同明确要求创建 agent 时复用既有受控启动链 | 公共 Core 分支目前最终调用 `herdr_core_prompt_refusal`。开放前须保留目标、caller/parent、幂等键、原子状态前提及实际轮次；`status_mismatch` 不投递，送达不代表完成。不能改投新 agent。 |
-| `herdr_since` | 继续拒绝 | `mcp.rs` 使用 cache、workspace 过滤和持久代际转换；`terminal.list` 的两次差异不能证明事件次序、缺口或重启续读。没有等价事件源前不生成游标。 |
+2026-12-04 修订，依据 `ab5a4e64`。非保护路径只替换拓扑来源，沿用 TUI 已有的文件、Git 和原生命令实现。只有提示任务交给明确寻址的 agent。以下是设计与验收条件，当前公共能力不变。
 
 ### 哪些终端可以贡献根
 
-1. 每次调用用同一 admitted client 获取本机 `terminal.list`，保留 socket/peer PID、hello 的 `core.id`、`generation` 和终端 address。`hc schema` 0.1.23 中 id 持久，generation 表示协议代，二者均不能单独检测进程重启。地址作用域与[多终端设计](multi-terminal-backends.md)一致，不用名称、cwd 或相同裸 ID 跨端点匹配。
-2. 建议只纳入**明确属于已授权项目范围**的本机 `state=live` 终端；清单本身不是授权。排除远端、finished、归属未知和 runtime 创建的工具子终端，防止子终端自行扩大根。`Terminal.cwd` 与 OS 提供的 `foreground.cwd` 要能证明当前项目目录；缺失、冲突或无法确认本机时该项不授予根。`identity` 是程序看到的 TERM_PROGRAM 信息，`reported` 只表示曾上报，均不证明项目归属或当前空闲。公共 workspace 无唯一 Core 映射时拒绝，不从 cwd 造一个 workspace。
-3. 将合格 cwd 送入 `projects.rs::derive_inner` 所用的根推导规则，共享 `ProjectTopology`、`validated_roots_from` 和 Git 专用 `managed_roots_from`；按各工具现有规则选择根，不能把任意 cwd 升格成 managed Git 根。让 broker 和租约检查消费同一请求拓扑，不构造虚假的 TUI snapshot；对 busy 检查还须覆盖同根的其他活动 agent，不能因过滤了终端而判空闲。无法证明状态即拒绝变更。
-4. 不跨请求缓存授权。打开前、变更交付前复核端点、终端仍存活、根身份与有效租约；清单不完整、目录迁移、重连漂移即丢弃。复用 `mcp.rs::check_mutating_tool_root_lease` 的真实 store，含别名解析及 store 故障拒绝。检查与实际 open/rename 之间仍可能换目录或链接，TUI 普通工具也只有准入检查；仅在同机同文件视图、相同文件执行路径且拓扑不比 TUI 更宽时属于同类竞态，重复 canonicalize 不构成原子授权。Core 的远端 cwd、清单归属或跨 RPC 的 `terminal.run(cwd)` 会引入额外风险；无法排除时拒绝。若要求提交时不受换根/租约变化影响，须在实际打开与发布侧证明对象绑定和提交检查，不能引用 `text.write` 的专用 fence 证明普通写已有保证。
+1. 不新增项目授权登记。每请求从选定的单一本机 Core 端点重取 `terminal.list`，不合并多端点发现结果。用 admitted socket、peer PID、hello 的 `core.id` 和 `generation` 核对来源；id 持久，generation 是协议代，两者不能单独检测进程重启。地址作用域见[多终端设计](multi-terminal-backends.md)。
+2. 只接受正向确认属于本机的 `state=live` 地址。远端 `on`、`machine/`、finished、来源未知一律排除；没有远端前缀不证明本地。`Terminal.cwd` 和 OS 解析的 `foreground.cwd` 必须都存在且指向同一真实目录。`keep` 恢复后重新取证，不继承旧根、会话或进程所有权。
+3. 与 B1 共用所有权判定：只有创建回执匹配 runtime 的端点、终端和操作记录才认定自建，工具子终端不能贡献新根。标签不授权写入、清理，也不作为排除依据。启动已预留但回执丢失时，暂不采信受影响范围内无法辨明的新终端；不认领或清理它们，不阻断独立证明的终端。
+4. 从合格 cwd 按 `projects.rs::derive_inner` 推导 `ProjectTopology`，共用 `fs_security.rs` 的 managed Git 与 operational 根检查及各工具原有限制。不能从 cwd 猜公共 workspace，也不能借另一个后端的工作树声明。准入规则等价不保证两后端实际根集合相同。
+5. 变更交付前复核端点、根、存活、同根其他 agent 的 busy 状态及 `mcp.rs::check_mutating_tool_root_lease`；租约 store 故障或状态不明即拒绝。只接受可证明不弱于 TUI 的路径。同机同文件视图、相同执行路径仍有从校验到 open、rename 或命令启动的竞态；重新 canonicalize 不提供原子提交保证。
 
-### 终端所有权与无字节游标的会话
+### 执行位置与公共结果
 
-`hc schema` 声明 `terminal.run` 支持 argv/cwd/env/labels/parent/keep/timeout/wait；labels 可修改，只作关联提示。先用既有请求账本预留一次启动，创建时加 runtime 与操作标签，禁止自动恢复为新程序；回执后由 runtime 记录 peer、core、终端、会话与调用者的绑定。读取、等待、终止和清理前逐次核对。响应丢失报 `unknown`，不按标签认领孤儿，不补发、不碰用户终端。`run_durable` 依赖持久结果和 session；如 C3 的超时或大输出分支需要 C4 的能力，先实现共用的最小捕获路径，否则该分支不解封。
-
-| 输出来源 | 判断 |
+| 公共工具 | 路径与边界 |
 |---|---|
-| `terminal.read(lines)` 或 `terminal.attach` | 前者是屏幕历史，后者可观察实时 PTY；回卷、重绘、附着前输出、断开期间字节及 stdout/stderr 分离均无完整证明，不用行数模拟偏移。 |
-| runtime 自有日志（建议） | 在运行用户命令**之前**由受控启动器接管 stdout/stderr，使用私有目录、受限权限、有界保留及真实退出记录，复用 `exec_sessions.rs::ExecRegistry::read` 的字节偏移与截断语义；测试多字节拆分、重读和重连。不得在运行后才读屏补历史。 |
-| 保持拒绝 | 无法证明日志归属、完整性、保留边界、退出证据或 kill 对象绑定时，保留对应会话能力拒绝；绝不把无法续读报作空输出成功。 |
+| `herdr_fs_read/list/grep/image` | runtime 使用现有文件实现，保留 `mcp.rs::route_fs_git` 与图片专用分支。维持凭据子树拒绝、根限制、字节与遍历上限，以及图像返回格式。保护路径见下节。 |
+| `herdr_fs_write/edit/patch` | runtime 执行原写入、匹配编辑及补丁实现；保留只读、busy、租约、幂等及各成员路径校验，broker 交付不明时不重放。 |
+| `herdr_git` | `git_tools::run` 只允许 managed Git 根上的 `status/diff/log/identity`；四个只读动作免写租约，不开放任意 Git 命令。 |
+| `herdr_exec` | 非保护路径沿用 `utility_exec.rs::run_durable` 的根选择、只读/busy、请求账本和超时策略，再走 `run_native_durable`。命令字符串和 argv 走各自既有启动路径，不经 hc 执行，不另起 agent。 |
+| `herdr_exec_start/read/kill` | 非保护路径沿用 `exec_tools.rs` 调用的 `ExecRegistry::start_native` 或 `start_native_program`。`exec_sessions.rs` 以子进程组运行，stdout/stderr 分管道进入现有缓冲；read 按 session、stream、offset、limit 返回字节，kill 使用该会话登记的子进程及既有回收流程。无需 Core 读屏或新的输出存储。 |
+| `herdr_prompt` | 公共 Core 入口目前返回 `herdr_core_prompt_refusal`。C4 复用 `prompt.rs` 已有 agent 派发与任务跟踪，保留 caller/parent、目标、幂等和轮次。`core:` 既有 `report_only` 允许不带 `if` 发送，不因新 `terminal.*` 写入口收紧而改动；要求状态前提的入口仍拒绝不匹配的目标。送达不代表完成，也不能改投新 agent。 |
+| `herdr_since` | 继续拒绝。当前依赖 cache、workspace 过滤和持久代际转换；终端清单无法提供事件次序、丢失范围及重启续读证据。 |
 
-### 公共验收与回退
+### macOS TCC：Documents 下的项目
 
-以下均为待实现测试。入口为隔离 candidate 的 `POST /mcp` → `tools/call`，使用临时项目、真实文件和可记录调用的 Core 对端；核对公共返回、实际副作用及拒绝后零业务投递。各片回退应恢复该工具原拒绝，TUI 对照结果不变，已发出的变更不重放。
+本机多数项目位于 `~/Documents`。普通临时目录测试只能验证原生执行，不能代表这些项目可用。`utility_exec.rs::run_durable` 仅在 `project_path_needs_protected_transport` 为真时按模式走 `run_oneshot_readonly` 或 `run_unix_durable` 的窗格路径；`exec_tools.rs` 对会话启动也单独选择保护路径传输。
+
+**为什么 TUI 走窗格。** 权限取决于 macOS 认定的责任主体。滚动更新的 runtime 直接启动子进程不能假定享有稳定主体获授的目录权限。`tcc_broker.rs` 的稳定 Herdr host 模式仅能启动规范的 `herdr server`，并保持父进程关系，使窗格后代继承稳定 broker 的 TCC 责任。未采用该托管方式时，以实际宿主启动链为准。Core 的同 UID、当前 cwd 和终端标签均不能转移这项授权。
+
+**文件与 Git：推荐复用稳定 broker。** `route_fs_git` 在 `HERDR_MCP_TCC_BROKER=1` 时调用 `run_stable_broker`。#1068 常驻 worker 由 `spawn_disclaimed_broker_mode` 解除滚动 runtime 的 TCC 责任，通过管道接收白名单 op、args 及按指纹更新的 snapshot，在 worker 内执行文件/Git 安全检查。旧 broker 不支持流协议时走同一二进制的单次调用。两条执行通道均不需要 TUI socket 或窗格；TCC 主体是稳定安装的 `tcc-broker/herdr-mcp-broker`，安装不等于已获授权。
+
+C1 仍需将经验证的 Core cwd 证据投影为 broker 可验证的输入，不伪造 workspace，不沿用上次请求的授权。若真实目录比对需要 TCC，应在获权主体内验证；无法证明两个 cwd 指向同一目录就拒绝。保留 `grep_prefers_in_process` 的 linked-worktree 例外，不交给不兼容的旧 broker。broker 未启用、不兼容或无权限时，不宣称保护路径可读；按原权限边界返回结果，不改走 TUI。
+
+**命令与会话启动：建议继续拒绝保护根。** broker 白名单不接受任意命令，稳定 Herdr host 模式也不托管 Core；尚无证据证明 Core 自建终端的后代具有所需 TCC 责任及等价的执行合同。保护根的 exec/start 在启动前拒绝，不用 agent 或 runtime 直接尝试；非保护根的已有会话照常 read/kill。若要解封，须另行在真实 Core 验证实际责任主体、授权和无授权两种结果，以及输出、退出和回收。在此之前不扩大 broker 职责。
+
+### 公共入口验收与回退
+
+以下是待跑的验收，不是实测结果。使用隔离 candidate 的 `POST /mcp` → `tools/call`，核对返回值、文件或进程的实际效果以及拒绝后没有业务投递。
 
 | 切片与依赖 | 成功路径 | 关键拒绝 |
 |---|---|---|
-| C1 拓扑与只读文件 | 对同一已授权终端项目读已知文本、列目录、grep、取图片，与 TUI 的内容和上限对照；不调用 `hc file.*`。 | 终端消失或切到另一项目后再读旧根：不返回旧文件。 |
-| C2 写与 Git，依赖 C1 | 在临时 Git 根依次 write、edit、patch，再用 git diff 检查真实内容；覆盖 Git 只读动作与非 Git 根区别。 | 另一持有者占有写租约：三个变更均拒绝，原文件及补丁成员字节不变。 |
-| C3 同步 exec，依赖 C1 | 用同一请求键运行两次有计数副作用的命令，核对 cwd、输出、退出码与只增加一次的计数；只创建一个自管终端。 | `terminal.run` 已发出后断连：报告 `unknown`，回放不再启动。 |
-| C4 prompt 与会话，依赖 C3 | 对授权 agent 发送一次，核对幂等回执及对应轮次；对另一个自管会话 start、分流分页 read、kill，核对终态与真实输出。 | 更换端点后复用同名地址：旧 prompt 目标与旧 session 均拒绝，不发送或终止新对象。 |
+| C1 拓扑与只读文件 | 本机 live 根上读文本、列目录、grep、取图；在 `~/Documents` 的受控项目用获权 broker 重测，确认 TUI 零连接。依据是上述管道协议与 worker 内验证。 | `keep` 恢复并切目录后，远端同路径或启动回执丢失的新终端不能补授旧根；独立证明的终端仍可贡献根。 |
+| C2 写与 Git，依赖 C1 | 在临时 Git 根依次 write、edit、patch，用 git diff 核对真实内容。 | 其他持有者占有写租约时三种变更均拒绝，原文件及补丁成员不变。 |
+| C3 exec 与会话，依赖 C1 | 非保护根上同一请求键执行两次，核对 cwd、输出、退出码及计数仅增一次；start 另一持续命令、按流和字节偏移分页 read、kill 后观察终态。全程无 `terminal.run`、`machine.exec` 或 TUI 执行调用。 | 在 `~/Documents` 保护根调用 exec/start，启动前拒绝，无命令副作用或残留终端。 |
+| C4 prompt，依赖 C3 | 向明确寻址的 Core agent 发送并重放同一请求键，核对只派发一次、同一任务及对应轮次；旧派发入口行为不变。 | 更换端点后复用同名地址，旧目标拒绝，不发送给新对象。 |
 
-`runtime_adapter.rs::core_public_route` 的 #936 分类和实际 dispatch 必须逐片同时更新；能力投影随同一张表变化。未达标的工具维持原分类和拒绝；不放宽 raw `herdr_call`，不调用 `hc file.*`、`machine.exec`、TUI 或另一个设备。#768 问题 1 可解除对上游文件原语的依赖，本地根授权仍需 C1/C2 证明；问题 2 不再要求 `machine.exec` 对齐，执行时 cwd 与完整持久结果仍是 C3 门槛。问题 5 在本基线已有 `hc_delivery_state` 分阶段判定；本机写也须区分未开始与提交不明。问题 9 的 Unix 入站跨 UID 检查已由 `extension_ipc.rs::verify_extension_ipc_peer_uid` 实现；不据此宣称同 UID 防伪或 Windows 支持。
-
-**请审批的三项边界**：
-
-- 哪些终端能授予项目根？可选本机所有 live 终端，或仅可由既有授权关联证明的项目终端。建议后者；先验证 workspace 映射及 cwd 新鲜度，无法建立关联时 C1 拒绝。
-- 目标要求 TUI 同类准入保证，还是文件提交及命令启动时的强绑定？建议只接受可证明不弱于当前 TUI 的路径；若要求强绑定，拿不到目录对象、租约与实际执行点的一致性证据时保持拒绝，特别是由 Core 重新按字符串解析 cwd 的命令。
-- 是否接受 runtime 私有日志的保留与清理责任？建议接受，并在 C3/C4 用真实 Core 验证启动前捕获、超时、进程重启、清理与精确 kill；无法验证或不同意留存时保留拒绝。协议字段清单只证明形状，不证明上述运行时行为。
+逐片同时更新 `runtime_adapter.rs::core_public_route` 的 #936 分类、能力投影与 dispatch；未通过验收的工具保留拒绝，不扩大 raw `herdr_call` 白名单。回退恢复原拒绝，不重放已经发出的变更。#768 问题 1、2 不再依赖上游文件或 `machine.exec` 原语，本机拓扑及保护路径仍须按片验证。问题 5 已按交付阶段区分，问题 9 的 Unix 入站跨 UID 检查已由 `extension_ipc.rs::verify_extension_ipc_peer_uid` 实现。同 UID 防伪和 Windows IPC 不在本案内。
