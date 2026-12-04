@@ -215,6 +215,25 @@ impl UpdateStore {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", test))]
+    pub fn fail_active_update_job(
+        &self,
+        job_id: &str,
+        detail: &str,
+        now_ms: i64,
+    ) -> Result<bool, String> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE update_jobs
+                 SET state = 'failed', detail = ?2, updated_at = ?3
+                 WHERE job_id = ?1 AND state IN ('queued', 'installing')",
+                params![job_id, bounded_detail(Some(detail)), now_ms],
+            )
+            .map_err(|error| format!("cannot fail active update job: {error}"))?;
+        Ok(changed == 1)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     pub fn set_update_worker_pid(
         &self,
         job_id: &str,
