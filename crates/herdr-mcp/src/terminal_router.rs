@@ -216,8 +216,9 @@ pub fn terminal_readonly_call(
 
 /// Namespace entrypoint used by `herdr_call` dispatch: the three read methods
 /// route across all configured backends; `terminal.{run,send,keys}` route to
-/// the built-in Core backend with strict receipt-based ownership admission (B4)
-/// while non-Core backends and every other write-shaped or unknown verb fail
+/// the built-in Core backend (`run`/`send`/`keys`, B4) and registered Rex
+/// endpoints (`run`/`send` only, B5) with strict receipt-based ownership
+/// admission, while other backends and write-shaped or unknown verbs fail
 /// closed with `write_refused` before any backend interaction.
 pub fn terminal_namespace_call(
     admitted_config: Option<&AdmittedBackendConfig>,
@@ -233,9 +234,10 @@ pub fn terminal_namespace_call(
     terminal_write_refusal(method)
 }
 
-/// Core-only write entrypoint for `herdr_mcp.terminal.{run,send,keys}` (B4).
-/// Non-Core backends and calls without an explicit Core selector fail closed
-/// with `write_refused` before touching any backend or state store.
+/// Receipt-gated write entrypoint for `herdr_mcp.terminal.{run,send,keys}`
+/// (Core in B4, Rex `run`/`send` in B5). Other backends and bare calls without
+/// an explicit selector fail closed with `write_refused` before touching any
+/// backend or state store.
 fn terminal_write_call(
     admitted_config: Option<&AdmittedBackendConfig>,
     method: &str,
@@ -258,19 +260,36 @@ fn terminal_write_call(
             Ok(alias) => alias,
             Err(err) => return router_error_json(method, err.code, err.message),
         };
-        if alias.as_deref() != Some(CORE_BUILTIN_ALIAS) {
+        let Some(alias) = alias else {
             return terminal_write_refusal(method);
-        }
+        };
         let config = match load_config(admitted_config) {
             Ok(config) => config,
             Err(error) => return router_error_json(method, "config_load_failed", error),
         };
-        let core_config = resolve_builtin_core_config(&config);
-        let mut store = match core_terminal::open_default_state_store() {
-            Ok(store) => store,
-            Err(error) => return router_error_json(method, "state_store_unavailable", error),
-        };
-        return core_terminal::handle_run(&core_config, &mut store, object, deadline);
+        if alias == CORE_BUILTIN_ALIAS {
+            let core_config = resolve_builtin_core_config(&config);
+            let mut store = match core_terminal::open_default_state_store() {
+                Ok(store) => store,
+                Err(error) => return router_error_json(method, "state_store_unavailable", error),
+            };
+            return core_terminal::handle_run(&core_config, &mut store, object, deadline);
+        }
+        if let Some(socket_path) = config.terminals.rex.get(&alias) {
+            if config.terminals.tmux.contains_key(&alias) || alias == TUI_BUILTIN_ALIAS {
+                return router_error_json(
+                    method,
+                    "ambiguous_endpoint",
+                    format!("endpoint alias '{alias}' is registered for multiple backends"),
+                );
+            }
+            let endpoint = match rex_endpoint_for(&alias, socket_path) {
+                Ok(endpoint) => endpoint,
+                Err(err) => return router_error_json(method, err.code, err.message),
+            };
+            return rex_terminal::handle_run(&endpoint, object, deadline);
+        }
+        return terminal_write_refusal(method);
     }
 
     // `terminal.send` and `terminal.keys`: refuse bare calls with no backend/target hint.
@@ -306,11 +325,61 @@ fn terminal_write_call(
                 _ => terminal_write_refusal(method),
             }
         }
-        Ok(SingleRoute::Tmux | SingleRoute::Rex(_) | SingleRoute::Tui) => {
-            terminal_write_refusal(method)
+        Ok(SingleRoute::Rex(_)) => {
+            if method != TERMINAL_SEND_METHOD {
+                return terminal_write_refusal(method);
+            }
+            // Rex has no `if` conditional-send primitive: require an explicit
+            // `backend_instance` selector so unconditional writes are never
+            // routed implicitly.
+            let explicit_alias = match optional_endpoint_alias(object, "backend_instance") {
+                Ok(Some(alias)) => alias,
+                Ok(None) => {
+                    return rex_terminal::RexWriteError::not_sent(
+                        "invalid_params",
+                        "herdr_mcp.terminal.send on Rex is unconditional (no 'if' equivalent) and requires an explicit 'backend_instance' selector",
+                    )
+                    .into_json(method);
+                }
+                Err(err) => return router_error_json(method, err.code, err.message),
+            };
+            let Some(socket_path) = config.terminals.rex.get(&explicit_alias) else {
+                return router_error_json(
+                    method,
+                    "endpoint_not_registered",
+                    format!(
+                        "rex endpoint '{explicit_alias}' is not registered in config.terminals.rex"
+                    ),
+                );
+            };
+            let endpoint = match rex_endpoint_for(&explicit_alias, socket_path) {
+                Ok(endpoint) => endpoint,
+                Err(err) => return router_error_json(method, err.code, err.message),
+            };
+            rex_terminal::handle_send(&endpoint, object, deadline)
         }
+        Ok(SingleRoute::Tmux | SingleRoute::Tui) => terminal_write_refusal(method),
         Err(err) if err.code == "invalid_target" => {
             router_error_json(method, err.code, err.message)
+        }
+        Err(err)
+            if method == TERMINAL_SEND_METHOD
+                && err.code == "ambiguous_endpoint"
+                && object.get("backend_instance").is_none_or(Value::is_null)
+                && (object
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.starts_with("rex:"))
+                    || object
+                        .get("terminal_ref")
+                        .and_then(Value::as_str)
+                        .is_some_and(|r| r.starts_with("rex_ref_v1|"))) =>
+        {
+            rex_terminal::RexWriteError::not_sent(
+                "invalid_params",
+                "herdr_mcp.terminal.send on Rex is unconditional (no 'if' equivalent) and requires an explicit 'backend_instance' selector",
+            )
+            .into_json(method)
         }
         Err(_) => terminal_write_refusal(method),
     }
@@ -335,7 +404,7 @@ pub fn terminal_write_refusal(method: &str) -> Value {
         "fallback_allowed": false,
         "delivery_state": "not_delivered",
         "retryable": false,
-        "message": format!("terminal writes are open only for Core terminals created by this runtime (terminal.run/keys/send bound to a durable creation receipt); refusing '{sanitized}'. Non-Core backends and other write verbs (input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
+        "message": format!("terminal writes are open only for runtime-created Core terminals (terminal.run/send/keys) and Rex blocks (terminal.run/send) bound to a durable creation receipt; refusing '{sanitized}'. Other backends and write verbs (keys on Rex, input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
         "incomplete": false,
         "deadline_exceeded": false,
         "capabilities": capabilities_json(),
@@ -1028,7 +1097,7 @@ fn flatten_rex_list_entries(value: &mut Value, alias: &str, socket_path: &str) -
                 "is_terminal": block["is_terminal"],
                 "creator_name": block.get("creator_name").cloned().unwrap_or(Value::Null),
                 "nesting": block["nesting"],
-                "capabilities": capabilities_json(),
+                "capabilities": rex_terminal::capabilities_json(),
             }));
         }
     }
@@ -7052,5 +7121,1107 @@ mod tests {
             saw_ok,
             "fresh re-resolved ref write must reach terminal after Core restart"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Slice B5: Rex write path via `terminal.*` (self-created blocks only)
+    // -----------------------------------------------------------------------
+
+    #[cfg(unix)]
+    struct B5MockRexState {
+        instance_id: String,
+        started_at: String,
+        host_id: String,
+        session_id: String,
+        user_block_id: String,
+        owned_block_id: String,
+        owned_placement: String,
+        owned_created: bool,
+        omit_shell_creator: bool,
+        drop_on_create: bool,
+        drop_on_write: bool,
+        bad_request_on_write: bool,
+        write_calls: usize,
+        paste_calls: usize,
+        last_written_text: Option<String>,
+        last_pasted_text: Option<String>,
+        last_create_payload: Option<Value>,
+    }
+
+    #[cfg(unix)]
+    impl B5MockRexState {
+        fn new() -> Self {
+            Self {
+                instance_id: crate::rex_terminal::mock::MOCK_INSTANCE.to_owned(),
+                started_at: "2026-12-04T01:21:24Z".to_owned(),
+                host_id: "99999999-8888-4777-8666-555555555555".to_owned(),
+                session_id: crate::rex_terminal::mock::SESSION_ID.to_owned(),
+                user_block_id: crate::rex_terminal::mock::BLOCK_ID.to_owned(),
+                owned_block_id: "block:01b50000-0000-7000-8000-000000000002".to_owned(),
+                owned_placement: "placed".to_owned(),
+                owned_created: false,
+                omit_shell_creator: false,
+                drop_on_create: false,
+                drop_on_write: false,
+                bad_request_on_write: false,
+                write_calls: 0,
+                paste_calls: 0,
+                last_written_text: None,
+                last_pasted_text: None,
+                last_create_payload: None,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn b5_block_creator_list_payload(omit_shell: bool) -> Value {
+        if omit_shell {
+            return json!({
+                "creators": [{
+                    "name": "com.superlogical.terminal",
+                    "flavors": []
+                }]
+            });
+        }
+        json!({
+            "creators": [{
+                "name": "com.superlogical.terminal",
+                "flavors": [{
+                    "name": "shell",
+                    "flavor": "com.superlogical.terminal.shell",
+                    "options_schema": {
+                        "type": "object",
+                        "properties": {
+                            "shell": { "type": "string" },
+                            "command": { "type": ["null", "array"], "items": { "type": "string" } },
+                            "cwd": { "type": "string" },
+                            "exit": {
+                                "type": ["null", "object"],
+                                "properties": {
+                                    "on_completion": { "type": ["null", "boolean"] }
+                                }
+                            }
+                        }
+                    }
+                }]
+            }]
+        })
+    }
+
+    #[cfg(unix)]
+    async fn b5_start_stateful_mock_rex(
+        state: std::sync::Arc<std::sync::Mutex<B5MockRexState>>,
+    ) -> crate::rex_terminal::mock::MockServer {
+        use crate::rex_terminal::mock::{MockBehavior, MockServer, Responder};
+
+        MockServer::start(move |socket_path| {
+            let socket_str = socket_path.display().to_string();
+            let state_bg = std::sync::Arc::clone(&state);
+            MockBehavior {
+                server_oldest_revision: 12,
+                server_newest_revision: 31,
+                drop_after_welcome: false,
+                received: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                handler: std::sync::Arc::new(move |method: &str, payload: &Value| -> Responder {
+                    let mut st = state_bg.lock().unwrap();
+                    match method {
+                        "server.status" => Responder::payload(json!({
+                            "pid": 4242,
+                            "instance_id": st.instance_id,
+                            "host_id": st.host_id,
+                            "started_at": st.started_at,
+                            "exit_empty": false,
+                            "session_count": 1,
+                            "api_revision": 31,
+                            "listeners": [{
+                                "endpoint": format!("unix://{socket_str}"),
+                                "addresses": [socket_str],
+                                "transport": "unix",
+                                "admission": "peer_credentials",
+                                "primary": true,
+                            }],
+                        })),
+                        "session.attach_all" | "session.list" => Responder::payload(json!({
+                            "sessions": [{"session_id": st.session_id, "label": "amber-vale"}],
+                        })),
+                        "block_creator.list" => {
+                            Responder::payload(b5_block_creator_list_payload(st.omit_shell_creator))
+                        }
+                        "session.create" => {
+                            st.last_create_payload = Some(payload.clone());
+                            if st.drop_on_create {
+                                return Responder::DropConnection;
+                            }
+                            st.owned_created = true;
+                            Responder::payload(json!({
+                                "session_id": st.session_id,
+                                "initial_windows": [{
+                                    "window_id": "window:01b50000-0000-7000-8000-000000000099",
+                                    "block_ids": [st.owned_block_id],
+                                    "revision": 1,
+                                }],
+                            }))
+                        }
+                        "session.new_window" => {
+                            st.last_create_payload = Some(payload.clone());
+                            if st.drop_on_create {
+                                return Responder::DropConnection;
+                            }
+                            st.owned_created = true;
+                            Responder::payload(json!({
+                                "window_id": "window:01b50000-0000-7000-8000-000000000098",
+                                "block_ids": [st.owned_block_id],
+                                "revision": 2,
+                            }))
+                        }
+                        "session.view" => Responder::payload(json!({
+                            "revision": 3,
+                            "session_id": st.session_id,
+                            "label": "amber-vale",
+                            "active_window_id": "window:01b50000-0000-7000-8000-000000000099",
+                            "windows": [],
+                        })),
+                        "session.list_blocks" => {
+                            let mut blocks = vec![json!({
+                                "block_id": st.user_block_id,
+                                "label": "owned-label",
+                                "creator_name": "com.superlogical.terminal",
+                                "flavor": "com.superlogical.terminal.shell",
+                                "host_id": st.host_id,
+                                "placement": "placed",
+                                "window_id": "window:01b50000-0000-7000-8000-000000000001",
+                            })];
+                            if st.owned_created {
+                                blocks.push(json!({
+                                    "block_id": st.owned_block_id,
+                                    "label": "owned-label",
+                                    "creator_name": "com.superlogical.terminal",
+                                    "flavor": "com.superlogical.terminal.shell",
+                                    "host_id": st.host_id,
+                                    "placement": st.owned_placement,
+                                    "window_id": if st.owned_placement == "placed" {
+                                        json!("window:01b50000-0000-7000-8000-000000000099")
+                                    } else {
+                                        Value::Null
+                                    },
+                                }));
+                            }
+                            Responder::payload(json!({ "blocks": blocks }))
+                        }
+                        "block.method" => {
+                            let block_method =
+                                payload.get("method").and_then(Value::as_str).unwrap_or("");
+                            match block_method {
+                                "write" => {
+                                    st.write_calls += 1;
+                                    if st.drop_on_write {
+                                        return Responder::DropConnection;
+                                    }
+                                    if st.bad_request_on_write {
+                                        return Responder::error(
+                                            "bad_request",
+                                            400,
+                                            "simulated write rejection",
+                                        );
+                                    }
+                                    let data = payload
+                                        .pointer("/args/data")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default();
+                                    st.last_written_text = Some(data.to_owned());
+                                    Responder::payload(json!({
+                                        "bytes_written": data.len() as u64,
+                                    }))
+                                }
+                                "format" => Responder::payload(json!({
+                                    "content": st.last_written_text.clone().unwrap_or_default(),
+                                    "total": st.last_written_text.as_deref().map_or(0, str::len) as u64,
+                                    "eof": true,
+                                })),
+                                other => Responder::error(
+                                    "method_not_found",
+                                    404,
+                                    format!("method not found: \"{other}\""),
+                                ),
+                            }
+                        }
+                        "block.event" => {
+                            let event_type = payload
+                                .pointer("/event/type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if event_type == "paste" {
+                                st.paste_calls += 1;
+                                if st.drop_on_write {
+                                    return Responder::DropConnection;
+                                }
+                                let text = payload
+                                    .pointer("/event/payload/text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                st.last_pasted_text = Some(text.to_owned());
+                                Responder::payload(json!({}))
+                            } else {
+                                Responder::error("bad_request", 400, "unexpected event type")
+                            }
+                        }
+                        other => Responder::error(
+                            "method_not_found",
+                            404,
+                            format!("netapi: no handler for method \"{other}\""),
+                        ),
+                    }
+                }),
+            }
+        })
+        .await
+    }
+
+    #[cfg(unix)]
+    fn b5_setup_env(
+        tag: &str,
+        alias: &str,
+        socket_path: &std::path::Path,
+    ) -> (
+        std::path::PathBuf,
+        AdmittedBackendConfig,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let base = if std::path::Path::new("/private/tmp").is_dir() {
+            std::path::PathBuf::from("/private/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base.join(format!(
+            "hm-b5-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let config_path = root.join("config.json");
+        let mut cfg = Config::default();
+        cfg.terminals
+            .rex
+            .insert(alias.to_owned(), socket_path.to_string_lossy().into_owned());
+        std::fs::write(&config_path, cfg.render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+        (root, admitted, state_dir, work_dir)
+    }
+
+    #[cfg(unix)]
+    fn b5_frame_kinds(frames: &[String]) -> Vec<String> {
+        frames
+            .iter()
+            .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+            .map(|v| {
+                if v["type"] == "hello" {
+                    "hello".to_owned()
+                } else if v["method"] == "block.method" {
+                    format!(
+                        "block.method:{}",
+                        v.pointer("/payload/method")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                    )
+                } else {
+                    v["method"].as_str().unwrap_or("other").to_owned()
+                }
+            })
+            .collect()
+    }
+
+    /// Rex ①: Same attach connection verifies endpoint generation + block identity
+    /// before writing; three-state receipt (`sent` / `not_sent` / `unknown`);
+    /// unconditional Rex `send` requires explicit `backend_instance` and refuses `if`.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b5_rex_1_same_attach_connection_verifies_identity_and_reports_three_state_receipt() {
+        let _env_guard = crate::test_env::lock();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(B5MockRexState::new()));
+        let server = b5_start_stateful_mock_rex(std::sync::Arc::clone(&state)).await;
+        let (root, admitted, state_dir, work_dir) =
+            b5_setup_env("r1", "rex-work", &server.socket_path);
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        // 1. Create a runtime-owned Rex block via `terminal.run` (block_creator verified).
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+                "label": "owned-label",
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(created["runtime"], json!("rex"));
+        assert_eq!(created["delivery_state"], json!("delivered"));
+        assert_eq!(created["receipt_state"], json!("sent"));
+        assert_eq!(created["receipt_recorded"], json!(true));
+        let terminal_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let target = created["target"].as_str().unwrap().to_owned();
+        assert!(terminal_ref.starts_with("rex_ref_v1|rex-work|"));
+        // Verify shell='none' and argv passed via `command` (never raw shell line).
+        {
+            let st = state.lock().unwrap();
+            let create_req = st.last_create_payload.as_ref().expect("create payload");
+            let opts = &create_req["initial_windows"][0]["layout"]["block"]["options"];
+            assert_eq!(opts["shell"], json!("none"), "{create_req}");
+            assert_eq!(opts["command"], json!(["/bin/cat"]), "{create_req}");
+        }
+
+        // 2. Text `send` (`write` mode) verifies generation + block identity AND writes
+        //    on ONE single attach connection -> `sent`.
+        let before_write = server.received.lock().unwrap().len();
+        let sent = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+                "text": "hello rex\n",
+            }),
+        );
+        assert_eq!(sent["ok"], json!(true), "{sent}");
+        assert_eq!(sent["delivery_state"], json!("delivered"));
+        assert_eq!(sent["receipt_state"], json!("sent"));
+        assert_eq!(sent["write_receipt"]["state"], json!("sent"));
+        assert_eq!(sent["conditional"], json!(false));
+        assert_eq!(sent["mode"], json!("write"));
+        assert_eq!(sent["bytes_written"], json!(10));
+        let write_frames = b5_frame_kinds(&server.received.lock().unwrap()[before_write..]);
+        assert_eq!(
+            write_frames,
+            vec![
+                "hello",
+                "server.status",
+                "session.attach_all",
+                "session.list_blocks",
+                "block.method:write",
+            ],
+            "verification and write must happen on ONE single attach connection"
+        );
+
+        // 3. Paste mode (`block.event` paste) on the same attach connection -> `sent`.
+        let before_paste = server.received.lock().unwrap().len();
+        let pasted = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "target": target,
+                "text": "pasted-text\n",
+                "mode": "paste",
+            }),
+        );
+        assert_eq!(pasted["ok"], json!(true), "{pasted}");
+        assert_eq!(pasted["delivery_state"], json!("delivered"));
+        assert_eq!(pasted["receipt_state"], json!("sent"));
+        assert_eq!(pasted["mode"], json!("paste"));
+        let paste_frames = b5_frame_kinds(&server.received.lock().unwrap()[before_paste..]);
+        assert_eq!(
+            paste_frames,
+            vec![
+                "hello",
+                "server.status",
+                "session.attach_all",
+                "session.list_blocks",
+                "block.event",
+            ],
+            "verification and paste must happen on ONE single attach connection"
+        );
+
+        // 4. `not_sent` refusals before any network traffic:
+        //    - missing explicit `backend_instance` on Rex unconditional send
+        //    - supplying `if` on Rex (no `if` equivalent exists)
+        //    - escape sequence / control char in text
+        //    - `terminal.keys` on Rex -> write_refused
+        //    - HERDR_MCP_READONLY=1
+        let frames_before_refusals = server.received.lock().unwrap().len();
+
+        let no_instance = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({"terminal_ref": terminal_ref, "text": "nope"}),
+        );
+        assert_eq!(no_instance["ok"], json!(false), "{no_instance}");
+        assert_eq!(no_instance["code"], json!("invalid_params"));
+        assert_eq!(no_instance["delivery_state"], json!("not_delivered"));
+        assert_eq!(no_instance["receipt_state"], json!("not_sent"));
+
+        let with_if = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+                "text": "nope",
+                "if": "idle",
+            }),
+        );
+        assert_eq!(with_if["ok"], json!(false), "{with_if}");
+        assert_eq!(with_if["code"], json!("unsupported"));
+        assert_eq!(with_if["delivery_state"], json!("not_delivered"));
+        assert_eq!(with_if["receipt_state"], json!("not_sent"));
+
+        let esc_text = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+                "text": "\u{001b}[2J",
+            }),
+        );
+        assert_eq!(esc_text["ok"], json!(false), "{esc_text}");
+        assert_eq!(esc_text["code"], json!("invalid_params"));
+        assert_eq!(esc_text["receipt_state"], json!("not_sent"));
+
+        let rex_keys = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KEYS_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+                "keys": ["a"],
+            }),
+        );
+        assert_eq!(rex_keys["ok"], json!(false), "{rex_keys}");
+        assert_eq!(rex_keys["code"], json!("write_refused"));
+        assert_eq!(rex_keys["delivery_state"], json!("not_delivered"));
+
+        {
+            let _ro_on = RestoreEnvVar::set("HERDR_MCP_READONLY", "1");
+            let ro_send = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_SEND_METHOD,
+                &json!({
+                    "backend_instance": "rex-work",
+                    "terminal_ref": terminal_ref,
+                    "text": "blocked",
+                }),
+            );
+            assert_eq!(ro_send["ok"], json!(false), "{ro_send}");
+            assert_eq!(ro_send["code"], json!("readonly_mode"));
+            assert_eq!(ro_send["receipt_state"], json!("not_sent"));
+        }
+
+        assert_eq!(
+            server.received.lock().unwrap().len(),
+            frames_before_refusals,
+            "all pre-write refusals must touch zero network frames"
+        );
+
+        // 5. Server explicit `bad_request` on write -> definite `not_sent`.
+        state.lock().unwrap().bad_request_on_write = true;
+        let bad_req = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+                "text": "rejected",
+            }),
+        );
+        assert_eq!(bad_req["ok"], json!(false), "{bad_req}");
+        assert_eq!(bad_req["code"], json!("bad_request"));
+        assert_eq!(bad_req["delivery_state"], json!("not_delivered"));
+        assert_eq!(bad_req["receipt_state"], json!("not_sent"));
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Rex ②: Disconnect mid-write, server restart, and detached block ALL return
+    /// `unknown` (`retryable: false`) and NEVER resend (including under durable
+    /// `client_request_id` replay). Lost `terminal.run` receipt leaves the block unclaimed.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b5_rex_2_disconnect_restart_and_detached_return_unknown_and_never_resend() {
+        let _env_guard = crate::test_env::lock();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(B5MockRexState::new()));
+        let server = b5_start_stateful_mock_rex(std::sync::Arc::clone(&state)).await;
+        let (root, admitted, state_dir, work_dir) =
+            b5_setup_env("r2", "rex-work", &server.socket_path);
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        // 1. Lost `terminal.run` receipt on disconnect -> `unknown`, unclaimed.
+        state.lock().unwrap().drop_on_create = true;
+        let lost_run = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(lost_run["ok"], json!(false), "{lost_run}");
+        assert_eq!(lost_run["delivery_state"], json!("unknown"));
+        assert_eq!(lost_run["receipt_state"], json!("unknown"));
+        assert_eq!(lost_run["receipt_recorded"], json!(false));
+        assert_eq!(lost_run["retryable"], json!(false));
+        state.lock().unwrap().drop_on_create = false;
+
+        // 2. Normal `terminal.run` creates owned block + durable receipt.
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let terminal_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let target = created["target"].as_str().unwrap().to_owned();
+
+        // Build full MCP context to test durable `client_request_id` never resends `unknown`.
+        let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::state_store::StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        let client = crate::herdr::HerdrClient::detached();
+        let cache = crate::state_cache::EventCache::detached();
+        let exec = crate::exec_sessions::ExecRegistry::new(root.join("exec")).unwrap();
+        let prompt =
+            crate::prompt::PromptRegistry::with_store_only(std::sync::Arc::clone(&state_store));
+        let skill = crate::skill::SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let ctx = crate::mcp::RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("ws-b5r2"),
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        };
+        let call_body = |req: Value| -> Value {
+            let resp = crate::mcp::handle(&req, &ctx).unwrap();
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // 3. Disconnect mid-write -> `unknown`, and replaying the same key NEVER resends.
+        state.lock().unwrap().drop_on_write = true;
+        let disc_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "herdr_call",
+                "arguments": {
+                    "method": TERMINAL_SEND_METHOD,
+                    "client_request_id": "b5r2-disconnect-0001",
+                    "params": {
+                        "backend_instance": "rex-work",
+                        "terminal_ref": terminal_ref,
+                        "text": "uncertain-write\n",
+                    }
+                }
+            }
+        });
+        let disc_first = call_body(disc_req.clone());
+        assert_eq!(disc_first["ok"], json!(false), "{disc_first}");
+        assert_eq!(disc_first["delivery_state"], json!("unknown"));
+        assert_eq!(disc_first["receipt_state"], json!("unknown"));
+        assert_eq!(disc_first["retryable"], json!(false));
+        assert_eq!(state.lock().unwrap().write_calls, 1);
+
+        let disc_replay = call_body(disc_req);
+        assert_eq!(disc_replay["ok"], json!(false), "{disc_replay}");
+        assert_eq!(
+            state.lock().unwrap().write_calls,
+            1,
+            "disconnect unknown outcome must NEVER be resent on replay"
+        );
+        state.lock().unwrap().drop_on_write = false;
+
+        // 4. Block detached -> `unknown`, zero write frames sent.
+        state.lock().unwrap().owned_placement = "detached".to_owned();
+        let detached = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "target": target,
+                "text": "must-not-write-detached\n",
+            }),
+        );
+        assert_eq!(detached["ok"], json!(false), "{detached}");
+        assert_eq!(detached["code"], json!("block_detached"));
+        assert_eq!(detached["delivery_state"], json!("unknown"));
+        assert_eq!(detached["receipt_state"], json!("unknown"));
+        assert_eq!(detached["retryable"], json!(false));
+        assert_eq!(
+            state.lock().unwrap().write_calls,
+            1,
+            "detached block must receive ZERO write frames"
+        );
+        state.lock().unwrap().owned_placement = "placed".to_owned();
+
+        // 5. Server restart (new instance_id + started_at) -> `unknown`, zero write frames sent.
+        {
+            let mut st = state.lock().unwrap();
+            st.instance_id = "22222222-3333-4444-8555-666666666666".to_owned();
+            st.started_at = "2026-12-04T09:00:00Z".to_owned();
+        }
+        let restarted = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "target": target,
+                "text": "must-not-write-restarted\n",
+            }),
+        );
+        assert_eq!(restarted["ok"], json!(false), "{restarted}");
+        assert_eq!(restarted["code"], json!("server_restarted"));
+        assert_eq!(restarted["delivery_state"], json!("unknown"));
+        assert_eq!(restarted["receipt_state"], json!("unknown"));
+        assert_eq!(restarted["retryable"], json!(false));
+        assert_eq!(
+            state.lock().unwrap().write_calls,
+            1,
+            "restarted server must receive ZERO write frames"
+        );
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Rex ③: Only blocks self-created via `block_creator` with a matching durable
+    /// creation receipt may be written; user blocks (even with identical labels) and
+    /// label-based selectors are refused (G3); missing `block_creator` flavor fails closed.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b5_rex_3_only_block_creator_self_created_blocks_authorized_labels_and_user_blocks_refused()
+     {
+        let _env_guard = crate::test_env::lock();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(B5MockRexState::new()));
+        let server = b5_start_stateful_mock_rex(std::sync::Arc::clone(&state)).await;
+        let (root, admitted, state_dir, work_dir) =
+            b5_setup_env("r3", "rex-work", &server.socket_path);
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        // 1. Missing `com.superlogical.terminal.shell` in `block_creator.list` -> refused.
+        state.lock().unwrap().omit_shell_creator = true;
+        let no_flavor = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(no_flavor["ok"], json!(false), "{no_flavor}");
+        assert_eq!(no_flavor["code"], json!("unsupported"));
+        assert_eq!(no_flavor["receipt_state"], json!("not_sent"));
+        assert!(
+            state.lock().unwrap().last_create_payload.is_none(),
+            "session.create must not be called when block_creator lacks shell flavor"
+        );
+        state.lock().unwrap().omit_shell_creator = false;
+
+        // 2. Self-create owned block with label "owned-label" (identical to user block's label).
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+                "label": "owned-label",
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let owned_target = created["target"].as_str().unwrap().to_owned();
+
+        // 3. User block with IDENTICAL label "owned-label" but NO creation receipt -> refused offline!
+        let frames_before = server.received.lock().unwrap().len();
+        let user_target = crate::rex_terminal::canonical_address(
+            crate::rex_terminal::mock::SESSION_ID,
+            crate::rex_terminal::mock::BLOCK_ID,
+        );
+        let user_refused = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "target": user_target,
+                "text": "must-not-touch-user-block\n",
+            }),
+        );
+        assert_eq!(user_refused["ok"], json!(false), "{user_refused}");
+        assert_eq!(user_refused["code"], json!("creation_receipt_missing"));
+        assert_eq!(user_refused["delivery_state"], json!("not_delivered"));
+        assert_eq!(user_refused["receipt_state"], json!("not_sent"));
+
+        // 4. Human label selector -> refused offline (labels never authorize writes).
+        let label_refused = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "target": "rex:rex-work/amber-vale/owned-label",
+                "text": "must-not-use-label\n",
+            }),
+        );
+        assert_eq!(label_refused["ok"], json!(false), "{label_refused}");
+        assert_eq!(label_refused["code"], json!("invalid_target"));
+        assert_eq!(label_refused["delivery_state"], json!("not_delivered"));
+        assert_eq!(label_refused["receipt_state"], json!("not_sent"));
+        assert_eq!(
+            server.received.lock().unwrap().len(),
+            frames_before,
+            "user-block and label-selector refusals must touch ZERO network frames"
+        );
+        assert_eq!(state.lock().unwrap().write_calls, 0);
+
+        // 5. Owned self-created block succeeds.
+        let ok_send = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "target": owned_target,
+                "text": "authorized-only\n",
+            }),
+        );
+        assert_eq!(ok_send["ok"], json!(true), "{ok_send}");
+        assert_eq!(ok_send["receipt_state"], json!("sent"));
+        assert_eq!(state.lock().unwrap().write_calls, 1);
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Rex ④: Live acceptance test against this Mac's Rex 2256 server in a
+    /// self-created isolated Rex session. Destroys every session/block it creates
+    /// via a RAII guard and never touches any pre-existing user session or block.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires REX_LIVE_SOCKET and REX_LIVE_CLI; runs on real Rex 2256 in an isolated session and cleans up"]
+    fn b5_rex_4_live_rex_2256_isolated_session_roundtrip() {
+        let Ok(socket_raw) = std::env::var("REX_LIVE_SOCKET") else {
+            eprintln!("SKIPPED: REX_LIVE_SOCKET unset");
+            return;
+        };
+        let Ok(rex_cli) = std::env::var("REX_LIVE_CLI") else {
+            eprintln!("SKIPPED: REX_LIVE_CLI unset");
+            return;
+        };
+        let socket_path = std::path::PathBuf::from(&socket_raw);
+        assert!(
+            socket_path.exists(),
+            "REX_LIVE_SOCKET does not exist: {}",
+            socket_path.display()
+        );
+
+        struct LiveSessionCleanup {
+            rex_cli: String,
+            session_ids: Vec<String>,
+            root: std::path::PathBuf,
+        }
+        impl LiveSessionCleanup {
+            fn destroy_sessions(&mut self) {
+                for sid in self.session_ids.drain(..) {
+                    let _ = std::process::Command::new(&self.rex_cli)
+                        .args([
+                            "--autostart=false",
+                            "api",
+                            "call",
+                            "-s",
+                            &sid,
+                            "session.destroy",
+                            &json!({"session_id": sid}).to_string(),
+                        ])
+                        .output();
+                }
+            }
+        }
+        impl Drop for LiveSessionCleanup {
+            fn drop(&mut self) {
+                self.destroy_sessions();
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let _env_guard = crate::test_env::lock();
+        let (root, admitted, state_dir, work_dir) =
+            b5_setup_env("r4live", "local-rex", &socket_path);
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        let mut cleanup = LiveSessionCleanup {
+            rex_cli: rex_cli.clone(),
+            session_ids: Vec::new(),
+            root: root.clone(),
+        };
+
+        // 1. Create an isolated Rex session + placed block via `terminal.run`.
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "local-rex",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+                "session_label": "herdr-b5-live-iso",
+                "label": "b5-owned-1",
+            }),
+        );
+        assert_eq!(
+            created["ok"],
+            json!(true),
+            "live terminal.run failed: {created}"
+        );
+        assert_eq!(created["delivery_state"], json!("delivered"));
+        assert_eq!(created["receipt_state"], json!("sent"));
+        assert_eq!(created["receipt_recorded"], json!(true));
+        let session_id = created["session_id"].as_str().unwrap().to_owned();
+        cleanup.session_ids.push(session_id.clone());
+        let owned_ref_1 = created["terminal_ref"].as_str().unwrap().to_owned();
+        let owned_target_1 = created["target"].as_str().unwrap().to_owned();
+
+        // 2. Open a second runtime-owned block in the SAME isolated session (`session.new_window`, focus=false).
+        let created_2 = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "local-rex",
+                "session_id": session_id,
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+                "label": "b5-owned-2",
+            }),
+        );
+        assert_eq!(
+            created_2["ok"],
+            json!(true),
+            "second live terminal.run failed: {created_2}"
+        );
+        let owned_block_2 = created_2["block_id"].as_str().unwrap().to_owned();
+        let owned_ref_2 = created_2["terminal_ref"].as_str().unwrap().to_owned();
+
+        // 3. Send via `write` AND `paste` to block 1, then read back via `terminal.read`.
+        let write_marker = "B5_LIVE_WRITE_OK_2256";
+        let paste_marker = "B5_LIVE_PASTE_OK_2256";
+        let sent_write = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "backend_instance": "local-rex",
+                "terminal_ref": owned_ref_1,
+                "text": format!("{write_marker}\n"),
+                "mode": "write",
+            }),
+        );
+        assert_eq!(
+            sent_write["ok"],
+            json!(true),
+            "live write failed: {sent_write}"
+        );
+        assert_eq!(sent_write["receipt_state"], json!("sent"));
+
+        let sent_paste = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "backend_instance": "local-rex",
+                "target": owned_target_1,
+                "text": format!("{paste_marker}\n"),
+                "mode": "paste",
+            }),
+        );
+        assert_eq!(
+            sent_paste["ok"],
+            json!(true),
+            "live paste failed: {sent_paste}"
+        );
+        assert_eq!(sent_paste["receipt_state"], json!("sent"));
+
+        let wait_until = Instant::now() + Duration::from_secs(5);
+        let mut saw_both = false;
+        let mut last_content = String::new();
+        while Instant::now() < wait_until {
+            let read = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_READ_METHOD,
+                &json!({ "terminal_ref": owned_ref_1 }),
+            );
+            assert_eq!(read["ok"], json!(true), "live read failed: {read}");
+            last_content = read["content"].as_str().unwrap_or_default().to_owned();
+            if last_content.contains(write_marker) && last_content.contains(paste_marker) {
+                saw_both = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            saw_both,
+            "expected both write and paste markers in live Rex 2256 read output; got: {last_content:?}"
+        );
+
+        // 4. Create an unowned block INSIDE OUR OWN isolated session via rex CLI (no creation receipt)
+        //    and verify `terminal.send` refuses it with `creation_receipt_missing`.
+        let unowned_out = std::process::Command::new(&rex_cli)
+            .args([
+                "--autostart=false",
+                "api",
+                "call",
+                "-s",
+                &session_id,
+                "session.new_window",
+                &json!({
+                    "session_id": session_id,
+                    "focus": false,
+                    "layout": {
+                        "block": {
+                            "flavor": "com.superlogical.terminal.shell",
+                            "label": "b5-owned-1",
+                            "options": {
+                                "shell": "none",
+                                "command": ["/bin/cat"],
+                                "cwd": work_dir.to_string_lossy(),
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            ])
+            .output()
+            .expect("create unowned test block in isolated session");
+        assert!(
+            unowned_out.status.success(),
+            "failed to create unowned test block: {}",
+            String::from_utf8_lossy(&unowned_out.stderr)
+        );
+        let unowned_json: Value = serde_json::from_slice(&unowned_out.stdout).unwrap();
+        let unowned_block = unowned_json["block_ids"][0].as_str().unwrap();
+        let unowned_target = crate::rex_terminal::canonical_address(&session_id, unowned_block);
+        let refused_user = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "backend_instance": "local-rex",
+                "target": unowned_target,
+                "text": "NEVER_IN_UNOWNED_BLOCK\n",
+            }),
+        );
+        assert_eq!(refused_user["ok"], json!(false), "{refused_user}");
+        assert_eq!(refused_user["code"], json!("creation_receipt_missing"));
+        assert_eq!(refused_user["receipt_state"], json!("not_sent"));
+        let unowned_read = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_READ_METHOD,
+            &json!({ "backend_instance": "local-rex", "target": unowned_target }),
+        );
+        assert_eq!(unowned_read["ok"], json!(true), "{unowned_read}");
+        assert!(
+            !unowned_read["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("NEVER_IN_UNOWNED_BLOCK"),
+            "unowned block must receive zero input: {unowned_read}"
+        );
+
+        // 5. Detach owned block 2 on the live Rex 2256 server -> `terminal.send` returns `unknown`!
+        let detach_out = std::process::Command::new(&rex_cli)
+            .args([
+                "--autostart=false",
+                "api",
+                "call",
+                "-s",
+                &session_id,
+                "session.detach_block",
+                &json!({ "session_id": session_id, "block_id": owned_block_2 }).to_string(),
+            ])
+            .output()
+            .expect("detach owned block 2");
+        assert!(
+            detach_out.status.success(),
+            "detach_block failed: {}",
+            String::from_utf8_lossy(&detach_out.stderr)
+        );
+        let detached_send = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "backend_instance": "local-rex",
+                "terminal_ref": owned_ref_2,
+                "text": "NEVER_IN_DETACHED_BLOCK\n",
+            }),
+        );
+        assert_eq!(detached_send["ok"], json!(false), "{detached_send}");
+        assert_eq!(detached_send["code"], json!("block_detached"));
+        assert_eq!(detached_send["delivery_state"], json!("unknown"));
+        assert_eq!(detached_send["receipt_state"], json!("unknown"));
+        assert_eq!(detached_send["retryable"], json!(false));
+
+        // 6. Explicitly destroy our isolated session and confirm zero test sessions remain.
+        cleanup.destroy_sessions();
+        let listed_after = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_LIST_METHOD,
+            &json!({ "backend_instance": "local-rex" }),
+        );
+        assert_eq!(listed_after["ok"], json!(true), "{listed_after}");
+        let remaining_ours = listed_after["terminals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| {
+                t["target"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(&session_id))
+            });
+        assert!(
+            !remaining_ours,
+            "isolated test session {session_id} must be completely cleaned up: {listed_after}"
+        );
+        drop(cleanup);
     }
 }
