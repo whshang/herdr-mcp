@@ -20,18 +20,22 @@ const GIT_STATUS_WAIT_TIMEOUT: Duration = Duration::from_millis(50);
 const GIT_STATUS_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
-static GIT_STATUS_CLOCK_OFFSET_MS: std::sync::atomic::AtomicI64 =
-    std::sync::atomic::AtomicI64::new(0);
+static GIT_STATUS_TEST_EPOCH: OnceLock<Instant> = OnceLock::new();
 
-/// The cache's clock. Tests shift it forward instead of sleeping so TTL
-/// expiry is deterministic and cannot flake on a busy runner.
+#[cfg(test)]
+static GIT_STATUS_CLOCK_OFFSET_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The cache's clock. In tests it is a pure virtual clock shifted only by
+/// [`advance_git_status_clock`], so TTL expiry is deterministic and scheduler
+/// pauses on a busy runner cannot expire a live cache entry mid-test.
 fn cache_now() -> Instant {
     #[cfg(test)]
     {
-        Instant::now()
-            + Duration::from_millis(
-                GIT_STATUS_CLOCK_OFFSET_MS.load(std::sync::atomic::Ordering::Relaxed) as u64,
-            )
+        let base = *GIT_STATUS_TEST_EPOCH.get_or_init(Instant::now);
+        base + Duration::from_millis(
+            GIT_STATUS_CLOCK_OFFSET_MS.load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
     #[cfg(not(test))]
     {
@@ -41,8 +45,54 @@ fn cache_now() -> Instant {
 
 #[cfg(test)]
 pub(crate) fn advance_git_status_clock(by: Duration) {
+    assert!(
+        crate::test_env::lock_is_owned_by_current_thread(),
+        "git-status test clock advance outside a held test_env::lock() guard"
+    );
     GIT_STATUS_CLOCK_OFFSET_MS
-        .fetch_add(by.as_millis() as i64, std::sync::atomic::Ordering::Relaxed);
+        .fetch_add(by.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Reject test invalidations whose target covers the shared temp root (such as
+/// `/`, `/tmp`, `/private/tmp`, or `std::env::temp_dir()`). Because
+/// `invalidate_git_status_cache_matching` drops every entry whose key or
+/// canonical repo identity starts with the invalidated path, passing a shared
+/// temp ancestor evicts unrelated parallel tests' fixtures even when those
+/// tests hold `test_env::lock()`.
+#[cfg(test)]
+fn assert_narrow_test_invalidation(caller: &str, path: &Path, identity: Option<&Path>) {
+    let temp_dir = std::env::temp_dir();
+    let canonical_temp = std::fs::canonicalize(&temp_dir).unwrap_or_else(|_| temp_dir.clone());
+    // Preserve the TCC non-probing invariant: never canonicalize a protected
+    // path just to run this test guard.
+    let canonical_path = if crate::macos_permissions::runtime_must_not_probe(path) {
+        None
+    } else {
+        std::fs::canonicalize(path).ok()
+    };
+    let mut shared_roots = vec![temp_dir, canonical_temp];
+    #[cfg(unix)]
+    {
+        let unix_tmp = PathBuf::from("/tmp");
+        if let Ok(canonical_unix_tmp) = std::fs::canonicalize(&unix_tmp) {
+            shared_roots.push(canonical_unix_tmp);
+        }
+        shared_roots.push(unix_tmp);
+    }
+    let hits_shared_temp = shared_roots.iter().any(|shared| {
+        shared.starts_with(path)
+            || canonical_path
+                .as_ref()
+                .is_some_and(|resolved| shared.starts_with(resolved))
+            || identity.is_some_and(|id| shared.starts_with(id))
+    });
+    assert!(
+        !hits_shared_temp,
+        "{caller} must not invalidate a shared temp ancestor (`{}` / identity `{:?}`); \
+         use a per-test directory under std::env::temp_dir()",
+        path.display(),
+        identity,
+    );
 }
 
 struct GitStatusCacheEntry {
@@ -214,6 +264,10 @@ pub(crate) fn git_status_probe_count(root: &Path) -> usize {
 
 #[cfg(test)]
 fn git_status_cache_has(root: &Path) -> bool {
+    assert!(
+        crate::test_env::lock_is_owned_by_current_thread(),
+        "git_status_cache_has assertion outside a held test_env::lock() guard"
+    );
     GIT_STATUS_CACHE
         .get_or_init(|| Mutex::new(GitStatusCacheState::default()))
         .lock()
@@ -761,6 +815,8 @@ fn cached_git_status(snapshot: &Value, root: &Path) -> Option<GitStatus> {
 /// local write never clears the whole cache and never touches entries recorded
 /// without an identity.
 pub fn invalidate_git_status_cache_for_path(path: &Path) {
+    #[cfg(test)]
+    assert_narrow_test_invalidation("invalidate_git_status_cache_for_path", path, None);
     // Nothing has ever been probed (always true in a broker child), so there
     // is nothing to drop: skip the filesystem resolution entirely.
     if GIT_STATUS_CACHE.get().is_none() {
@@ -809,6 +865,20 @@ pub fn invalidate_git_status_cache_matching(
     repo_identity: Option<&Path>,
     drop_unidentified: bool,
 ) {
+    #[cfg(test)]
+    {
+        assert_narrow_test_invalidation(
+            "invalidate_git_status_cache_matching",
+            root,
+            repo_identity,
+        );
+        if drop_unidentified {
+            assert!(
+                crate::test_env::lock_is_owned_by_current_thread(),
+                "invalidate_git_status_cache_matching(drop_unidentified=true) outside a held test_env::lock() guard"
+            );
+        }
+    }
     let Some(cache) = GIT_STATUS_CACHE.get() else {
         return;
     };
@@ -1319,6 +1389,9 @@ mod tests {
 
     #[test]
     fn write_invalidation_leaves_sibling_root_with_shared_name_prefix() {
+        // Cache-residency assertions must serialize against whole-cache clears
+        // and virtual clock advances that hold the same guard.
+        let _cache_guard = crate::test_env::lock();
         let parent = temp_dir();
         let repo = parent.join("repo");
         let sibling = parent.join("repo-backup");
@@ -1785,5 +1858,45 @@ mod tests {
             .join("feature-not-present");
         assert!(is_herdr_managed_worktree(&checkout));
         assert!(!should_use_broker_for_toplevel(&json!({}), &checkout));
+    }
+
+    #[test]
+    fn git_status_cache_test_guards_reject_unguarded_global_mutations() {
+        // Hold the lock on this thread so the spawned threads observe the real
+        // concurrent case (another thread holds the mutex, they do not own it).
+        let _guard = crate::test_env::lock();
+        let temp_root = std::env::temp_dir();
+        let narrow = temp_dir();
+
+        assert!(
+            std::thread::spawn(|| advance_git_status_clock(Duration::from_millis(1)))
+                .join()
+                .is_err(),
+            "advancing the global test clock without owning test_env::lock() must panic"
+        );
+        assert!(
+            std::thread::spawn({
+                let temp_root = temp_root.clone();
+                move || invalidate_git_status_cache_for_path(&temp_root)
+            })
+            .join()
+            .is_err(),
+            "invalidating std::env::temp_dir() would evict unrelated parallel test fixtures"
+        );
+        #[cfg(unix)]
+        assert!(
+            std::thread::spawn(|| invalidate_git_status_cache_for_path(Path::new("/tmp")))
+                .join()
+                .is_err(),
+            "invalidating /tmp would evict unrelated parallel test fixtures"
+        );
+        assert!(
+            std::thread::spawn(move || {
+                invalidate_git_status_cache_matching(&narrow, None, true);
+            })
+            .join()
+            .is_err(),
+            "drop_unidentified=true invalidation without owning test_env::lock() must panic"
+        );
     }
 }
