@@ -3791,6 +3791,26 @@ impl PromptRegistry {
             .collect()
     }
 
+    /// Core terminal addresses this runtime created, from task receipts.
+    ///
+    /// Labels are not an input. A store failure is returned so a file read
+    /// cannot treat an unreadable receipt set as "nothing was created".
+    pub fn runtime_created_core_terminal_addresses(
+        &self,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        let mut addresses = std::collections::BTreeSet::new();
+        for task in self
+            .list_active_tasks()?
+            .into_iter()
+            .chain(self.list_terminal_tasks()?)
+        {
+            if let Some(address) = task.managed_core_terminal {
+                addresses.insert(address);
+            }
+        }
+        Ok(addresses)
+    }
+
     fn save_task(&self, task: &PromptTaskRecord, request_hash: Option<&str>) -> Result<(), String> {
         let Some(store) = self.inner.store.as_ref() else {
             return Ok(());
