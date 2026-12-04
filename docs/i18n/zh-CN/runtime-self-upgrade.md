@@ -178,7 +178,7 @@ public MCP contract migration
 
 选择一个发布包含两个独立步骤：发现（discovery）与接纳（admission）。
 
-**发现**只回答“这台工作站应该看哪个发布”。它读取 GitHub releases 索引，选出唯一一个同时满足以下条件的最高版本：非 draft 的语义化版本、该 tag 发布了 release manifest、并且当前 update 通道接纳该版本。发现流程不读取 contract identity，所以它既不会退而选择更旧的发布，也不会把选择改写到某个中间 bridge；通道内最高的合格发布就是被选中的发布。
+**发现**回答“这台工作站下一步应该安装哪个发布”。它读取 GitHub releases 索引和当前通道上已证明的发布清单，只使用清单里的 `contract`、`state_schema`、`contract_migration` 和 `state_schema_migration`。本机能一步接纳的最高发布会被选中。最高发布不能一步接纳时，发现改为选中仍能通向该发布的第一跳，并把后续每一步写成精确的 `herdr-mcp update apply --manifest <url>`。一次命令只安装这一跳。如果没有任何已证明的发布能从本机通向最高发布，发现会拒绝，并写明本机 contract epoch、本机 state schema 和目标发布。
 
 **接纳**随后在下载任何东西之前校验被选中的 manifest。所有已发布的 updater 都只实现“完全相等”这一种接纳：manifest 的 `contract` identity `{epoch, hash, tool_count}` 必须等于本机 Runtime 的 contract identity，否则以 `release manifest contract identity mismatch` fail closed。因此任何已发布的 v1.0.x（epoch 4）都无法在任何通道上直接 update 到 epoch 5 的发布，而且结果是拒绝，不是回退到另一个发布。
 

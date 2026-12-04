@@ -12,6 +12,11 @@
 //! worker, service lifecycle, major migration, status, and rollback stay in the
 //! parent `updater` module; this module consumes those primitives through
 //! `super::` instead of duplicating them.
+//!
+//! Discovery selects the highest channel release when this runtime can admit
+//! it. Otherwise it selects the first attested hop on a path to that release
+//! and reports the remaining hops as exact commands. It never applies more
+//! than one hop.
 
 use super::{
     BINARY_MAX_BYTES, current_target, fetch_bounded, parse_update_url, sha256_bytes, update_client,
@@ -23,7 +28,7 @@ use crate::release_trust::{self, ReleaseIdentity};
 use crate::state_store::SCHEMA_VERSION;
 use reqwest::blocking::Client;
 use semver::Version;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::env;
 use url::Url;
 
@@ -101,6 +106,13 @@ pub(super) enum ReleaseDiscovery {
     /// Boxed so the large validated plan does not inflate every `Result`.
     Ready(Box<ReleasePlan>),
     Older(OlderRelease),
+    /// The highest release is not admissible. `plan` is the one hop to install.
+    Bridge {
+        plan: Box<ReleasePlan>,
+        ladder: UpgradeLadder,
+    },
+    /// No attested hop leads from this runtime to the highest release.
+    Unreachable(UpgradeRefusal),
 }
 
 pub(super) fn fetch_release_plan(
@@ -109,45 +121,35 @@ pub(super) fn fetch_release_plan(
     older_release: OlderReleasePolicy,
 ) -> Result<ReleaseDiscovery, String> {
     let client = update_client()?;
-    let (manifest_url, manifest_name) = match manifest_override
+    match manifest_override
         .map(str::to_owned)
         .or_else(|| env::var("HERDR_MCP_UPDATE_MANIFEST_URL").ok())
     {
         Some(raw) => {
             let url = parse_update_url(&raw)?;
             let name = release_manifest_name(&url)?;
-            (url, name)
+            load_pinned_manifest(&client, url, name, channel, older_release)
         }
-        None => discover_default_manifest_url(&client, channel)?,
-    };
-    let bytes = fetch_bounded(
-        &client,
-        manifest_url,
-        MANIFEST_MAX_BYTES,
-        "release manifest",
-    )?;
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("release manifest is invalid JSON: {error}"))?;
-    let discovering =
-        manifest_override.is_none() && env::var("HERDR_MCP_UPDATE_MANIFEST_URL").is_err();
+        None => discover_channel_release(&client, channel, older_release),
+    }
+}
+
+fn load_pinned_manifest(
+    client: &Client,
+    manifest_url: Url,
+    manifest_name: &'static str,
+    channel: UpdateChannel,
+    older_release: OlderReleasePolicy,
+) -> Result<ReleaseDiscovery, String> {
+    let (bytes, value) = fetch_manifest_bytes(client, manifest_url)?;
     if older_release == OlderReleasePolicy::SkipInScheduled
-        && let Some(older) = older_release_for_scheduled(&value, channel, discovering)?
+        && let Some(older) = older_release_for_scheduled(&value, channel, false)?
     {
         // Nothing is staged or activated, so the manifest attestation is not
         // verified: there is no artifact to trust yet.
         return Ok(ReleaseDiscovery::Older(older));
     }
-    let plan = parse_release_plan(&value, current_target()?)?;
-    if discovering && !channel.accepts_version(&plan.version) {
-        return Err(format!(
-            "discovered release {} is outside update channel {}",
-            plan.version,
-            channel.as_str()
-        ));
-    }
-    let manifest_sha256 = sha256_bytes(&bytes);
-    verify_artifact_attestation(&client, manifest_name, &manifest_sha256, &plan.identity)?;
-    Ok(ReleaseDiscovery::Ready(Box::new(plan)))
+    finish_admitted_manifest(client, &bytes, &value, manifest_name, channel, false)
 }
 
 /// Classify a discovered release as older than this build before contract
@@ -233,45 +235,461 @@ fn release_manifest_name(url: &Url) -> Result<&'static str, String> {
     }
 }
 
-fn discover_default_manifest_url(
+struct FetchedManifest {
+    bytes: Vec<u8>,
+    value: Value,
+}
+
+fn fetch_manifest_bytes(client: &Client, manifest_url: Url) -> Result<(Vec<u8>, Value), String> {
+    let bytes = fetch_bounded(client, manifest_url, MANIFEST_MAX_BYTES, "release manifest")?;
+    let value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("release manifest is invalid JSON: {error}"))?;
+    Ok((bytes, value))
+}
+
+fn manifest_download_url(tag: &str, manifest_name: &str) -> Result<Url, String> {
+    parse_update_url(&format!(
+        "https://github.com/{}/releases/download/{tag}/{manifest_name}",
+        release_trust::RELEASE_REPOSITORY
+    ))
+}
+
+fn fetch_tagged_manifest(
+    client: &Client,
+    tag: &str,
+    manifest_name: &str,
+) -> Result<FetchedManifest, String> {
+    let (bytes, value) = fetch_manifest_bytes(client, manifest_download_url(tag, manifest_name)?)?;
+    Ok(FetchedManifest { bytes, value })
+}
+
+fn attest_fetched_manifest(
+    client: &Client,
+    fetched: &FetchedManifest,
+    tag: &str,
+    manifest_name: &str,
+) -> Result<(), String> {
+    let identity = release_trust::parse_manifest_identity(&fetched.value, tag)?;
+    let manifest_sha256 = sha256_bytes(&fetched.bytes);
+    verify_artifact_attestation(client, manifest_name, &manifest_sha256, &identity)
+}
+
+fn parsed_plan(
+    value: &Value,
+    channel: UpdateChannel,
+    discovering: bool,
+) -> Result<ReleasePlan, String> {
+    let plan = parse_release_plan(value, current_target()?)?;
+    if discovering && !channel.accepts_version(&plan.version) {
+        return Err(format!(
+            "discovered release {} is outside update channel {}",
+            plan.version,
+            channel.as_str()
+        ));
+    }
+    Ok(plan)
+}
+
+fn finish_admitted_manifest(
+    client: &Client,
+    bytes: &[u8],
+    value: &Value,
+    manifest_name: &'static str,
+    channel: UpdateChannel,
+    discovering: bool,
+) -> Result<ReleaseDiscovery, String> {
+    let plan = parsed_plan(value, channel, discovering)?;
+    let manifest_sha256 = sha256_bytes(bytes);
+    verify_artifact_attestation(client, manifest_name, &manifest_sha256, &plan.identity)?;
+    Ok(ReleaseDiscovery::Ready(Box::new(plan)))
+}
+
+fn discover_channel_release(
     client: &Client,
     channel: UpdateChannel,
-) -> Result<(Url, &'static str), String> {
+    older_release: OlderReleasePolicy,
+) -> Result<ReleaseDiscovery, String> {
     let releases_url = Url::parse(DEFAULT_RELEASES_API_URL)
         .map_err(|_| "default GitHub releases API URL is invalid".to_owned())?;
-    let bytes = fetch_bounded(
+    let index_bytes = fetch_bounded(
         client,
         releases_url,
         RELEASES_MAX_BYTES,
         "GitHub releases index",
     )?;
-    let value: Value = serde_json::from_slice(&bytes)
+    let index: Value = serde_json::from_slice(&index_bytes)
         .map_err(|error| format!("GitHub releases index is invalid JSON: {error}"))?;
-    for manifest_name in [RUNTIME_MANIFEST_NAME, LEGACY_MANIFEST_NAME] {
-        if let Some(tag) = select_release_tag(&value, channel, manifest_name)? {
-            let url = Url::parse(&format!(
-                "https://github.com/{}/releases/download/{tag}/{manifest_name}",
-                release_trust::RELEASE_REPOSITORY
-            ))
-            .map_err(|_| "cannot construct discovered release manifest URL".to_owned())?;
-            return Ok((url, manifest_name));
+    let mut manifest_name = None;
+    let mut tagged = Vec::new();
+    for name in [RUNTIME_MANIFEST_NAME, LEGACY_MANIFEST_NAME] {
+        let found = matching_channel_releases(&index, channel, name)?;
+        if !found.is_empty() {
+            manifest_name = Some(name);
+            tagged = found;
+            break;
         }
     }
-    Err(format!(
-        "GitHub releases index contains no non-draft semver release with {RUNTIME_MANIFEST_NAME} or {LEGACY_MANIFEST_NAME} for update channel {}",
-        channel.as_str()
-    ))
+    let manifest_name = manifest_name.ok_or_else(|| {
+        format!(
+            "GitHub releases index contains no non-draft semver release with {RUNTIME_MANIFEST_NAME} or {LEGACY_MANIFEST_NAME} for update channel {}",
+            channel.as_str()
+        )
+    })?;
+    let mut best_at = 0;
+    for (index, (version, _)) in tagged.iter().enumerate().skip(1) {
+        if version > &tagged[best_at].0 {
+            best_at = index;
+        }
+    }
+    let (highest_version, highest_tag) = tagged[best_at].clone();
+    let highest = fetch_tagged_manifest(client, &highest_tag, manifest_name)?;
+    if older_release == OlderReleasePolicy::SkipInScheduled
+        && let Some(older) = older_release_for_scheduled(&highest.value, channel, true)?
+    {
+        // Scheduled runs still skip an older highest release before attestation.
+        return Ok(ReleaseDiscovery::Older(older));
+    }
+    // Bridge selection trusts contract claims, so the bytes must be attested
+    // before those claims can redirect discovery away from this release.
+    attest_fetched_manifest(client, &highest, &highest_tag, manifest_name)?;
+    let local = local_contract_identity()?;
+    if admit_release_contract(&highest.value, &local, SCHEMA_VERSION).is_ok()
+        || manifest_node(&highest.value).is_none()
+    {
+        return Ok(ReleaseDiscovery::Ready(Box::new(parsed_plan(
+            &highest.value,
+            channel,
+            true,
+        )?)));
+    }
+
+    let mut loaded = vec![IndexedRelease {
+        version: highest_version,
+        tag: highest_tag,
+        manifest_name,
+        manifest: highest.value,
+    }];
+    for (index, (version, tag)) in tagged.iter().enumerate() {
+        if index == best_at {
+            continue;
+        }
+        let fetched = fetch_tagged_manifest(client, tag, manifest_name)?;
+        attest_fetched_manifest(client, &fetched, tag, manifest_name)?;
+        loaded.push(IndexedRelease {
+            version: version.clone(),
+            tag: tag.clone(),
+            manifest_name,
+            manifest: fetched.value,
+        });
+    }
+    let local_version = super::current_version()?;
+    match select_reachable_release(&local, SCHEMA_VERSION, &local_version, &loaded)? {
+        ReachableChoice::Direct(index) => Ok(ReleaseDiscovery::Ready(Box::new(parsed_plan(
+            &loaded[index].manifest,
+            channel,
+            true,
+        )?))),
+        ReachableChoice::Bridge { index, ladder } => Ok(ReleaseDiscovery::Bridge {
+            plan: Box::new(parsed_plan(&loaded[index].manifest, channel, true)?),
+            ladder,
+        }),
+        ReachableChoice::Unreachable(refusal) => Ok(ReleaseDiscovery::Unreachable(refusal)),
+    }
 }
 
-fn select_release_tag(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UpgradeStep {
+    pub(super) version: String,
+    pub(super) tag: String,
+    pub(super) command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UpgradeLadder {
+    pub(super) target_version: String,
+    pub(super) target_tag: String,
+    pub(super) steps: Vec<UpgradeStep>,
+}
+
+impl UpgradeLadder {
+    pub(super) fn next_command(&self) -> Option<&str> {
+        self.steps.first().map(|step| step.command.as_str())
+    }
+
+    pub(super) fn json(&self) -> Value {
+        Value::Array(
+            self.steps
+                .iter()
+                .map(|step| {
+                    json!({
+                        "version": step.version,
+                        "tag": step.tag,
+                        "command": step.command,
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UpgradeRefusal {
+    pub(super) target_version: String,
+    pub(super) target_tag: String,
+    pub(super) local_epoch: u32,
+    pub(super) local_schema: i64,
+    pub(super) message: String,
+    pub(super) next_action: String,
+}
+
+/// One release whose manifest bytes were already loaded. `manifest_name` is
+/// the asset name used to build an exact `update apply --manifest` command.
+struct IndexedRelease {
+    version: Version,
+    tag: String,
+    manifest_name: &'static str,
+    manifest: Value,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct NodeKey {
+    epoch: u32,
+    hash: String,
+    tool_count: u32,
+    schema: i64,
+}
+
+#[derive(Clone)]
+struct PathRecord {
+    hops: usize,
+    last_version: Version,
+    path: Vec<usize>,
+}
+
+enum ReachableChoice {
+    Direct(usize),
+    Bridge { index: usize, ladder: UpgradeLadder },
+    Unreachable(UpgradeRefusal),
+}
+
+fn manifest_node(value: &Value) -> Option<NodeKey> {
+    let contract = value.get("contract").and_then(parse_contract_identity)?;
+    let schema = value.get("state_schema").and_then(Value::as_i64)?;
+    Some(NodeKey {
+        epoch: contract.epoch,
+        hash: contract.hash,
+        tool_count: contract.tool_count,
+        schema,
+    })
+}
+
+fn node_contract(node: &NodeKey) -> contract::ContractIdentity {
+    contract::ContractIdentity {
+        epoch: node.epoch,
+        hash: node.hash.clone(),
+        tool_count: node.tool_count,
+    }
+}
+
+fn hop_command(tag: &str, manifest_name: &str) -> String {
+    format!(
+        "herdr-mcp update apply --manifest https://github.com/{}/releases/download/{tag}/{manifest_name}",
+        release_trust::RELEASE_REPOSITORY
+    )
+}
+
+fn ladder_for(
+    path: &[usize],
+    releases: &[IndexedRelease],
+    target: &IndexedRelease,
+) -> UpgradeLadder {
+    UpgradeLadder {
+        target_version: target.version.to_string(),
+        target_tag: target.tag.clone(),
+        steps: path
+            .iter()
+            .map(|&index| {
+                let release = &releases[index];
+                UpgradeStep {
+                    version: release.version.to_string(),
+                    tag: release.tag.clone(),
+                    command: hop_command(&release.tag, release.manifest_name),
+                }
+            })
+            .collect(),
+    }
+}
+
+fn unreachable_refusal(
+    local: &contract::ContractIdentity,
+    local_schema: i64,
+    target: &IndexedRelease,
+    target_node: &NodeKey,
+) -> UpgradeRefusal {
+    let message = format!(
+        "no published release admits contract epoch {} state schema {} through to {} (epoch {} state schema {}); refusing to apply",
+        local.epoch, local_schema, target.tag, target_node.epoch, target_node.schema
+    );
+    UpgradeRefusal {
+        target_version: target.version.to_string(),
+        target_tag: target.tag.clone(),
+        local_epoch: local.epoch,
+        local_schema,
+        message: message.clone(),
+        next_action: message,
+    }
+}
+
+fn path_is_better(
+    candidate: &PathRecord,
+    current: &PathRecord,
+    releases: &[IndexedRelease],
+) -> bool {
+    if candidate.hops != current.hops {
+        return candidate.hops < current.hops;
+    }
+    let candidate_versions = candidate.path.iter().map(|&index| &releases[index].version);
+    let current_versions = current.path.iter().map(|&index| &releases[index].version);
+    candidate_versions.cmp(current_versions) == std::cmp::Ordering::Greater
+}
+
+/// Choose the release this runtime can install next.
+///
+/// The highest release is kept when it is admissible. Otherwise the result is
+/// the first hop of the shortest attested path to that release. A release that
+/// does not change contract identity or state schema is not a hop. When no
+/// path exists, nothing is selected.
+fn select_reachable_release(
+    local: &contract::ContractIdentity,
+    local_schema: i64,
+    local_version: &Version,
+    releases: &[IndexedRelease],
+) -> Result<ReachableChoice, String> {
+    let target_index = releases
+        .iter()
+        .enumerate()
+        .max_by(|(_, left), (_, right)| left.version.cmp(&right.version))
+        .map(|(index, _)| index)
+        .ok_or_else(|| "release index has no candidates".to_owned())?;
+    let target = &releases[target_index];
+    let Some(target_node) = manifest_node(&target.manifest) else {
+        return Err("highest release manifest is missing contract or state_schema".to_owned());
+    };
+    if admit_release_contract(&target.manifest, local, local_schema).is_ok() {
+        return Ok(ReachableChoice::Direct(target_index));
+    }
+
+    let start = NodeKey {
+        epoch: local.epoch,
+        hash: local.hash.clone(),
+        tool_count: local.tool_count,
+        schema: local_schema,
+    };
+    let mut best = std::collections::HashMap::from([(
+        start,
+        PathRecord {
+            hops: 0,
+            last_version: local_version.clone(),
+            path: Vec::new(),
+        },
+    )]);
+    for _ in 0..=releases.len() {
+        let snapshot = best
+            .iter()
+            .map(|(node, record)| (node.clone(), record.clone()))
+            .collect::<Vec<_>>();
+        let mut changed = false;
+        for (node, record) in snapshot {
+            for (index, release) in releases.iter().enumerate() {
+                if release.version <= record.last_version {
+                    continue;
+                }
+                if admit_release_contract(&release.manifest, &node_contract(&node), node.schema)
+                    .is_err()
+                {
+                    continue;
+                }
+                let Some(next) = manifest_node(&release.manifest) else {
+                    continue;
+                };
+                // Same identity and schema does not move toward a newer contract.
+                if next == node {
+                    continue;
+                }
+                let mut path = record.path.clone();
+                path.push(index);
+                let candidate = PathRecord {
+                    hops: record.hops + 1,
+                    last_version: release.version.clone(),
+                    path,
+                };
+                let replace = match best.get(&next) {
+                    None => true,
+                    Some(current) => path_is_better(&candidate, current, releases),
+                };
+                if replace {
+                    best.insert(next, candidate);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut winner: Option<PathRecord> = None;
+    for (node, record) in &best {
+        let candidate = if record.path.last() == Some(&target_index) {
+            record.clone()
+        } else if target.version > record.last_version
+            && admit_release_contract(&target.manifest, &node_contract(node), node.schema).is_ok()
+        {
+            let mut path = record.path.clone();
+            path.push(target_index);
+            PathRecord {
+                hops: record.hops + 1,
+                last_version: target.version.clone(),
+                path,
+            }
+        } else {
+            continue;
+        };
+        let replace = match &winner {
+            None => true,
+            Some(current) => path_is_better(&candidate, current, releases),
+        };
+        if replace {
+            winner = Some(candidate);
+        }
+    }
+
+    match winner {
+        Some(record) if record.path.len() == 1 && record.path[0] == target_index => {
+            Ok(ReachableChoice::Direct(target_index))
+        }
+        Some(record) => Ok(ReachableChoice::Bridge {
+            index: record.path[0],
+            ladder: ladder_for(&record.path, releases, target),
+        }),
+        None => Ok(ReachableChoice::Unreachable(unreachable_refusal(
+            local,
+            local_schema,
+            target,
+            &target_node,
+        ))),
+    }
+}
+
+fn matching_channel_releases(
     value: &Value,
     channel: UpdateChannel,
     manifest_name: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Vec<(Version, String)>, String> {
     let releases = value
         .as_array()
         .ok_or_else(|| "GitHub releases index must be a JSON array".to_owned())?;
-    let mut best: Option<(Version, String)> = None;
+    let mut matched = Vec::new();
     for release in releases {
         let Some(object) = release.as_object() else {
             continue;
@@ -302,14 +720,26 @@ fn select_release_tag(
                     .iter()
                     .any(|asset| asset.get("name").and_then(Value::as_str) == Some(manifest_name))
             });
-        if !has_manifest {
-            continue;
+        if has_manifest {
+            matched.push((version, tag.to_owned()));
         }
+    }
+    Ok(matched)
+}
+
+#[cfg(test)]
+fn select_release_tag(
+    value: &Value,
+    channel: UpdateChannel,
+    manifest_name: &str,
+) -> Result<Option<String>, String> {
+    let mut best: Option<(Version, String)> = None;
+    for (version, tag) in matching_channel_releases(value, channel, manifest_name)? {
         if best
             .as_ref()
             .is_none_or(|(best_version, _)| version > *best_version)
         {
-            best = Some((version, tag.to_owned()));
+            best = Some((version, tag));
         }
     }
     Ok(best.map(|(_, tag)| tag))
@@ -1180,5 +1610,158 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    fn identity_of(epoch: u32, hash_byte: char) -> contract::ContractIdentity {
+        contract::ContractIdentity {
+            epoch,
+            hash: format!("sha256:{}", hash_byte.to_string().repeat(64)),
+            tool_count: 18,
+        }
+    }
+
+    fn contract_json(epoch: u32, hash_byte: char) -> Value {
+        json!({
+            "epoch": epoch,
+            "hash": format!("sha256:{}", hash_byte.to_string().repeat(64)),
+            "tool_count": 18,
+        })
+    }
+
+    fn release_fixture(
+        version: &str,
+        contract_value: Value,
+        schema: i64,
+        migration: Option<Value>,
+        schema_migration: Option<Value>,
+    ) -> IndexedRelease {
+        let mut value = manifest_for(current_target().unwrap(), version);
+        value["contract"] = contract_value;
+        value["state_schema"] = json!(schema);
+        match migration {
+            Some(migration) => value["contract_migration"] = migration,
+            None => {
+                value.as_object_mut().unwrap().remove("contract_migration");
+            }
+        }
+        if let Some(schema_migration) = schema_migration {
+            value["state_schema_migration"] = schema_migration;
+        }
+        IndexedRelease {
+            version: Version::parse(version).unwrap(),
+            tag: format!("v{version}"),
+            manifest_name: RUNTIME_MANIFEST_NAME,
+            manifest: value,
+        }
+    }
+
+    fn bridge_fixture() -> Vec<IndexedRelease> {
+        let local = identity_of(4, 'a');
+        vec![
+            release_fixture("1.0.5", contract_json(4, 'a'), 15, None, None),
+            release_fixture(
+                "1.1.1",
+                contract_json(5, 'b'),
+                16,
+                Some(json!({
+                    "from": {
+                        "epoch": local.epoch,
+                        "hash": local.hash,
+                        "tool_count": local.tool_count,
+                    },
+                    "state_schema_from": 15,
+                })),
+                Some(json!({"from": 15, "to": 16, "reversible": false})),
+            ),
+            release_fixture(
+                "1.4.0",
+                contract_json(6, 'c'),
+                16,
+                Some(json!({
+                    "from": {
+                        "epoch": 5,
+                        "hash": format!("sha256:{}", "b".repeat(64)),
+                        "tool_count": 18,
+                    },
+                    "state_schema_from": 16,
+                })),
+                None,
+            ),
+        ]
+    }
+
+    #[test]
+    fn reachable_bridge_is_selected_and_the_ladder_lists_one_command_per_hop() {
+        let releases = bridge_fixture();
+        let local = identity_of(4, 'a');
+        let choice =
+            select_reachable_release(&local, 15, &Version::parse("1.0.3").unwrap(), &releases)
+                .unwrap();
+        let ReachableChoice::Bridge { index, ladder } = choice else {
+            panic!("highest stable was selected instead of the reachable bridge");
+        };
+        assert_eq!(releases[index].tag, "v1.1.1");
+        assert_eq!(
+            ladder
+                .steps
+                .iter()
+                .map(|step| step.tag.as_str())
+                .collect::<Vec<_>>(),
+            vec!["v1.1.1", "v1.4.0"]
+        );
+        assert_eq!(
+            ladder.steps[0].command,
+            "herdr-mcp update apply --manifest https://github.com/whshang/herdr-mcp/releases/download/v1.1.1/runtime-manifest.json"
+        );
+        assert_eq!(
+            ladder.steps[1].command,
+            "herdr-mcp update apply --manifest https://github.com/whshang/herdr-mcp/releases/download/v1.4.0/runtime-manifest.json"
+        );
+        assert_eq!(
+            ladder.next_command(),
+            Some(ladder.steps[0].command.as_str())
+        );
+
+        let direct = select_reachable_release(
+            &identity_of(5, 'b'),
+            16,
+            &Version::parse("1.1.1").unwrap(),
+            &releases,
+        )
+        .unwrap();
+        let ReachableChoice::Direct(index) = direct else {
+            panic!("directly reachable highest release was replaced");
+        };
+        assert_eq!(releases[index].tag, "v1.4.0");
+    }
+
+    #[test]
+    fn unreachable_release_refuses_without_a_command_or_partial_hop() {
+        let releases = bridge_fixture();
+        let choice = select_reachable_release(
+            &identity_of(2, 'd'),
+            5,
+            &Version::parse("0.4.8").unwrap(),
+            &releases,
+        )
+        .unwrap();
+        let ReachableChoice::Unreachable(refusal) = choice else {
+            panic!("unreachable local state selected a release");
+        };
+        assert!(refusal.message.contains("epoch 2"), "{}", refusal.message);
+        assert!(
+            refusal.message.contains("state schema 5"),
+            "{}",
+            refusal.message
+        );
+        assert!(refusal.message.contains("v1.4.0"), "{}", refusal.message);
+        assert!(
+            refusal.message.contains("refusing to apply"),
+            "{}",
+            refusal.message
+        );
+        assert_eq!(refusal.next_action, refusal.message);
+        assert!(!refusal.next_action.contains("--manifest"));
+        assert!(refusal.target_tag == "v1.4.0");
     }
 }
