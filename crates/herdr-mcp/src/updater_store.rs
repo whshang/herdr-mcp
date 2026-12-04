@@ -359,15 +359,23 @@ pub fn maintenance_lock(paths: &RuntimePaths, exclusive: bool) -> Result<fs::Fil
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn refuse_active_job(conn: &Connection) -> Result<(), String> {
-    let active: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM update_jobs WHERE state IN ('queued','installing'))",
-            [],
-            |row| row.get(0),
+    let error = |e| format!("cannot verify update job lease: {e}");
+    let mut statement = conn
+        .prepare(
+            "SELECT worker_pid, updated_at FROM update_jobs WHERE state IN ('queued','installing')",
         )
-        .map_err(|e| format!("cannot verify update job lease: {e}"))?;
-    if active {
-        return Err("an active update job holds the single-writer lease".into());
+        .map_err(error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, Option<u32>>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(error)?;
+    let now = crate::updater::now_ms_i64();
+    for row in rows {
+        let (pid, updated_at) = row.map_err(error)?;
+        if crate::updater::update_job_is_live(pid, updated_at, now) {
+            return Err("an active update job holds the single-writer lease; retry after the worker exits or the 30-second startup window expires".into());
+        }
     }
     Ok(())
 }
@@ -612,9 +620,15 @@ mod tests {
         {
             let db = paths.config_dir.join("update/state.db");
             let conn = Connection::open(&db).unwrap();
-            conn.execute("INSERT INTO update_jobs VALUES ('active','','','','','','queued',NULL,NULL,0,0,15,15)",[]).unwrap();
+            conn.execute("INSERT INTO update_jobs VALUES ('active','','','','','','queued',NULL,NULL,0,?1,15,15)",[crate::updater::now_ms_i64()]).unwrap();
             assert!(repair(&paths).unwrap_err().contains("lease"));
-            conn.execute("UPDATE update_jobs SET state='failed'", [])
+            conn.execute(
+                "UPDATE update_jobs SET state='installing', updated_at=0, worker_pid=?1",
+                [std::process::id()],
+            )
+            .unwrap();
+            assert!(repair(&paths).unwrap_err().contains("lease"));
+            conn.execute("UPDATE update_jobs SET worker_pid=NULL", [])
                 .unwrap();
             drop(conn);
             let archived = repair(&paths).unwrap();
@@ -633,7 +647,7 @@ mod tests {
                     .query_row("SELECT state FROM update_jobs", [], |row| row
                         .get::<_, String>(0))
                     .unwrap(),
-                "failed"
+                "installing"
             );
             assert!(
                 UpdateStore::open(&paths)
