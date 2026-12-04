@@ -315,6 +315,7 @@ impl CoreStatusSnapshot {
 #[derive(Debug, Clone, Default)]
 struct CoreTaskInit {
     managed_terminal: Option<String>,
+    core_id: Option<String>,
     spawn_gap_cwd: Option<String>,
     spawn_gap_since_ms: Option<u64>,
     baseline_turn: Option<u64>,
@@ -455,6 +456,12 @@ struct PromptTaskRecord {
     /// tasks dispatched to pre-existing unmanaged Core terminals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     managed_core_terminal: Option<String>,
+    /// 1.5 slice B4: `core.id` observed at dispatch/spawn time so
+    /// reconciliation detects a wiped/replaced Core reusing bare `core:t7`
+    /// without altering persisted task keys. Absent on older records, which
+    /// keep current reconciliation behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    core_id: Option<String>,
     /// Working directory of a `core:<template>` spawn whose `terminal.run`
     /// delivery outcome was ambiguous (no `managed_core_terminal` receipt).
     /// Scopes the `SpawnGap` in `core_topology` to this directory only until
@@ -636,6 +643,9 @@ impl PromptTaskRecord {
             }
             if let Some(terminal) = &self.managed_core_terminal {
                 object.insert("managed_core_terminal".to_owned(), json!(terminal));
+            }
+            if let Some(core_id) = &self.core_id {
+                object.insert("core_id".to_owned(), json!(core_id));
             }
             if let Some(baseline_turn) = self.core_baseline_turn {
                 object.insert("core_baseline_turn".to_owned(), json!(baseline_turn));
@@ -872,22 +882,12 @@ impl PromptRegistry {
         if_state: Option<&str>,
     ) -> Value {
         let selection = self.core_selection();
-        let mut params = serde_json::Map::new();
-        params.insert("terminal".to_owned(), json!(terminal));
-        params.insert("text".to_owned(), json!(text));
-        params.insert("force".to_owned(), json!(false));
-        params.insert("wait".to_owned(), json!(false));
-        if let Some(if_state) = if_state {
-            params.insert("if".to_owned(), json!(if_state));
-        }
-        if let Some(expected) = expected_core_target {
-            params.insert("expected_core_target".to_owned(), expected.clone());
-        }
-        crate::runtime_adapter::herdr_core_explicit_readonly_call(
+        crate::core_terminal::send_core_terminal_rpc(
             &selection,
-            None,
-            crate::progressive_skills::CORE_TERMINALS_SEND_METHOD,
-            &Value::Object(params),
+            terminal,
+            text,
+            expected_core_target,
+            if_state,
         )
     }
 
@@ -897,21 +897,6 @@ impl PromptRegistry {
     ) -> Value {
         let selection = self.core_selection();
         crate::runtime_adapter::herdr_core_spawn_template_terminal(&selection, input)
-    }
-
-    fn reclaim_core_managed_terminal(
-        &self,
-        terminal: &str,
-        expected_task_id: Option<&str>,
-        expected_core_target: Option<&Value>,
-    ) -> Value {
-        let selection = self.core_selection();
-        crate::runtime_adapter::herdr_core_reclaim_managed_terminal(
-            &selection,
-            terminal,
-            expected_task_id,
-            expected_core_target,
-        )
     }
 
     /// Disable the S5 post-readiness early-exit watch for this registry.
@@ -1289,6 +1274,7 @@ impl PromptRegistry {
             superseded_by: None,
             foreground_blocker,
             managed_core_terminal: core_init.managed_terminal,
+            core_id: core_init.core_id,
             core_spawn_gap_cwd: core_init.spawn_gap_cwd,
             core_spawn_gap_since_ms: core_init.spawn_gap_since_ms,
             core_baseline_turn: core_init.baseline_turn,
@@ -2402,8 +2388,88 @@ impl PromptRegistry {
                 "fallback_allowed": false,
             });
         }
-        let mut reclaimed =
-            self.reclaim_core_managed_terminal(terminal, Some(task_id), expected_core_target);
+        // B4 ownership rule: cleanup admission requires a durable runtime
+        // creation receipt matching endpoint, terminal, and operation record.
+        // Labels never substitute for a creation receipt.
+        let receipt = {
+            let Some(store_arc) = self.inner.store.as_ref() else {
+                return json!({
+                    "ok": false,
+                    "code": "agent_task_store_unavailable",
+                    "message": "cannot verify creation receipt without durable state store",
+                    "task_id": task_id,
+                    "terminal": terminal,
+                    "delivery_state": "not_delivered",
+                    "fallback_allowed": false,
+                });
+            };
+            let Ok(store) = store_arc.lock() else {
+                return json!({
+                    "ok": false,
+                    "code": "agent_task_store_unavailable",
+                    "message": "state store lock unavailable while verifying creation receipt",
+                    "task_id": task_id,
+                    "terminal": terminal,
+                    "delivery_state": "not_delivered",
+                    "fallback_allowed": false,
+                });
+            };
+            match crate::core_terminal::find_creation_receipt_for_task(&store, task_id, terminal) {
+                Ok(Some(receipt)) => receipt,
+                Ok(None) => {
+                    return json!({
+                        "ok": false,
+                        "code": "creation_receipt_missing",
+                        "message": format!(
+                            "refusing to reclaim '{terminal}': no matching runtime creation receipt for task '{task_id}'; labels alone never authorize cleanup"
+                        ),
+                        "task_id": task_id,
+                        "terminal": terminal,
+                        "delivery_state": "not_delivered",
+                        "fallback_allowed": false,
+                        "retryable": false,
+                    });
+                }
+                Err(error) => {
+                    return json!({
+                        "ok": false,
+                        "code": "agent_task_store_unavailable",
+                        "message": error,
+                        "task_id": task_id,
+                        "terminal": terminal,
+                        "delivery_state": "not_delivered",
+                        "fallback_allowed": false,
+                    });
+                }
+            }
+        };
+        let selection = self.core_selection();
+        let verified_target_ref = match crate::core_terminal::verify_owned_terminal_for_reclaim(
+            &selection,
+            &receipt,
+            expected_core_target,
+        ) {
+            Ok(target_ref) => target_ref,
+            Err(mut refusal) => {
+                if let Some(obj) = refusal.as_object_mut() {
+                    obj.insert("task_id".to_owned(), json!(task_id));
+                }
+                return refusal;
+            }
+        };
+        let pinned_target = json!(verified_target_ref);
+        let mut reclaimed = crate::runtime_adapter::herdr_core_reclaim_managed_terminal(
+            &selection,
+            terminal,
+            Some(task_id),
+            Some(&pinned_target),
+        );
+        if reclaimed.get("ok").and_then(Value::as_bool) == Some(true)
+            && let Some(store_arc) = self.inner.store.as_ref()
+            && let Ok(mut store) = store_arc.lock()
+        {
+            let _ = crate::core_terminal::mark_creation_receipt_reclaimed(&mut store, &receipt);
+        }
         if let Some(obj) = reclaimed.as_object_mut() {
             obj.insert("task_id".to_owned(), json!(task_id));
         }
@@ -3509,6 +3575,29 @@ impl PromptRegistry {
         if get_result.get("ok").and_then(Value::as_bool) != Some(true) {
             return false;
         }
+        // B4: detect Core endpoint replacement when a task recorded `core_id`
+        // at dispatch/spawn time, without changing the task key. Legacy rows
+        // with `core_id: None` keep current reconciliation behavior.
+        if let Some(expected_core_id) = task.core_id.as_deref() {
+            let live_core_id = get_result.pointer("/core/core_id").and_then(Value::as_str);
+            if live_core_id != Some(expected_core_id) {
+                let now = self.now_ms();
+                let observed = live_core_id.unwrap_or("missing");
+                let reason = format!(
+                    "core endpoint identity changed (expected core_id={expected_core_id}, observed={observed}); terminal '{core_terminal}' target replaced"
+                );
+                task.lifecycle = PromptTaskLifecycle::Failed;
+                task.terminal_status = Some("core_target_replaced".to_owned());
+                task.terminal_at_ms = Some(now);
+                task.terminal_cursor = None;
+                task.awaiting_children = None;
+                task.notification_state = "pending".to_owned();
+                task.notification_error = Some(truncate_chars(&reason, 512));
+                task.updated_at_ms = now;
+                update_steering(task);
+                return true;
+            }
+        }
         let Some(raw) = get_result.get("terminal") else {
             return false;
         };
@@ -3842,6 +3931,15 @@ impl PromptRegistry {
                     since_ms,
                 });
             }
+        }
+        if let Some(store_arc) = self.inner.store.as_ref() {
+            let store = store_arc
+                .lock()
+                .map_err(|_| "agent task store lock unavailable".to_owned())?;
+            let (receipt_addresses, receipt_gaps) =
+                crate::core_terminal::list_runtime_core_ownership(&store)?;
+            addresses.extend(receipt_addresses);
+            gaps.extend(receipt_gaps);
         }
         Ok((addresses, gaps))
     }
@@ -6741,6 +6839,35 @@ pub fn run_with_parent_session(
                 }),
             )
         };
+        let spawn_core_id = core_spawn
+            .pointer("/core/core_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let (Some(core_id), Some(created_ms), Some(store_arc)) = (
+            spawn_core_id.as_deref(),
+            core_spawn
+                .pointer("/terminal_snapshot/created_ms")
+                .and_then(Value::as_u64),
+            registry.inner.store.as_ref(),
+        ) && let Ok(mut store) = store_arc.lock()
+        {
+            let receipt = crate::core_terminal::CoreCreationReceipt {
+                schema_version: 1,
+                op_id: format!("core_spawn_{task_id}"),
+                source: "agent_task_spawn".to_owned(),
+                task_id: Some(task_id.to_owned()),
+                core_id: core_id.to_owned(),
+                address: address.clone(),
+                created_ms,
+                cwd: core_spawn
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                recorded_at_ms: registry.now_ms(),
+            };
+            let _ = crate::core_terminal::record_creation_receipt(&mut store, &receipt);
+        }
         match registry.register_task_with_core_init(
             RegisterTaskInput {
                 task_id,
@@ -6763,6 +6890,7 @@ pub fn run_with_parent_session(
             },
             CoreTaskInit {
                 managed_terminal: Some(address),
+                core_id: spawn_core_id,
                 baseline_turn,
                 status: initial_snapshot,
                 working_observed: core_spawn
@@ -6980,6 +7108,7 @@ pub fn run_with_parent_session(
             },
             CoreTaskInit {
                 managed_terminal: None,
+                core_id: None,
                 spawn_gap_cwd: None,
                 spawn_gap_since_ms: None,
                 baseline_turn: None,
@@ -7436,8 +7565,14 @@ pub fn run_with_parent_session(
                         if let Some(turn) = send_turn {
                             init_snapshot.turn = Some(turn);
                         }
+                        let dispatch_core_id = core_send
+                            .pointer("/core/core_id")
+                            .or_else(|| baseline_get.pointer("/core/core_id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
                         core_dispatch_init = Some(CoreTaskInit {
                             managed_terminal: None,
+                            core_id: dispatch_core_id,
                             baseline_turn,
                             status: Some(init_snapshot),
                             working_observed: core_send.get("started").and_then(Value::as_bool)
@@ -14050,6 +14185,7 @@ mod tests {
             superseded_by: None,
             foreground_blocker: None,
             managed_core_terminal: None,
+            core_id: None,
             core_spawn_gap_cwd: None,
             core_spawn_gap_since_ms: None,
             core_baseline_turn: None,
@@ -15886,6 +16022,7 @@ mod tests {
             superseded_by: None,
             foreground_blocker: None,
             managed_core_terminal: None,
+            core_id: None,
             core_spawn_gap_cwd: None,
             core_spawn_gap_since_ms: None,
             core_baseline_turn: None,
@@ -20005,6 +20142,7 @@ mod tests {
                                 "generation": 1,
                                 "protocol": 1,
                                 "version": "0.1.22",
+                                "core": {"id": "core_slice2_test"},
                                 "core_id": "core_slice2_test",
                                 "methods": [
                                     "server.status",
@@ -20051,6 +20189,7 @@ mod tests {
                             "result": {
                                 "address": params.get("terminal").cloned().unwrap_or(json!("")),
                                 "state": "live",
+                                "created_ms": 1796100000000u64,
                                 "labels": behavior.terminal_get_labels
                             }
                         }),
@@ -20297,7 +20436,7 @@ mod tests {
         let _g4 = crate::test_env::TempUnixSocketGuard::file(&sock_reclaim);
         let (calls4, srv4) = spawn_mock_herdr_core_for_slice2(
             &sock_reclaim,
-            1,
+            2,
             MockCoreSpawnBehavior {
                 templates: json!([]),
                 live_terminals: json!([]),
@@ -22030,5 +22169,438 @@ exit 2
             }
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// B4: `core_id` is written on Core task records at dispatch without altering
+    /// `task.target` (`core:<address>`). A `core_id` mismatch at reconciliation
+    /// marks the task `core_target_replaced` instead of adopting the new terminal;
+    /// legacy records without `core_id` keep existing reconciliation behavior.
+    #[cfg(unix)]
+    #[test]
+    fn b4_core_task_core_id_detects_target_replacement_and_preserves_legacy_records() {
+        let _env_guard = crate::test_env::lock();
+        let prev_ro = env::var_os("HERDR_MCP_READONLY");
+        unsafe {
+            env::remove_var("HERDR_MCP_READONLY");
+        }
+        struct RestoreRo(Option<std::ffi::OsString>);
+        impl Drop for RestoreRo {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => env::set_var("HERDR_MCP_READONLY", v),
+                        None => env::remove_var("HERDR_MCP_READONLY"),
+                    }
+                }
+            }
+        }
+        let _restore_ro = RestoreRo(prev_ro);
+
+        let tui_sock = portable_tmp_socket("b4-coreid-tui");
+        let _g_tui = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let tui_listener = UnixListener::bind(&tui_sock).unwrap();
+        tui_listener.set_nonblocking(true).unwrap();
+        let tui_client = HerdrClient::new(tui_sock);
+        let (db_path, registry) = task_registry("b4-coreid");
+
+        let spawn_mock_core = |sock: &Path,
+                               max_conns: usize,
+                               core_id: &'static str,
+                               term_state: &'static str,
+                               turn: u64| {
+            let listener = UnixListener::bind(sock).unwrap();
+            std::thread::spawn(move || {
+                for _ in 0..max_conns {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap() == 0 {
+                            break;
+                        }
+                        let req: Value = serde_json::from_str(line.trim()).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let reply = match method {
+                            "hello" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "generation": 1,
+                                    "protocol": 1,
+                                    "version": "0.1.23",
+                                    "core": {"id": core_id},
+                                    "methods": ["terminal.get", "terminal.send"]
+                                }
+                            }),
+                            "terminal.get" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "address": req["params"]["terminal"],
+                                    "state": "live",
+                                    "created_ms": 1_796_200_000_000u64,
+                                    "reported": true,
+                                    "status": {"state": term_state},
+                                    "turn": turn
+                                }
+                            }),
+                            "terminal.send" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"turn": turn, "started": false, "status": "idle"}
+                            }),
+                            _ => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": -32601, "message": "method not found"}
+                            }),
+                        };
+                        writeln!(stream, "{reply}").unwrap();
+                        stream.flush().unwrap();
+                    }
+                }
+            })
+        };
+
+        // 1. Dispatch to `core:t88` on `core_origin_b4`: records `core_id` while keeping key `core:t88`.
+        let sock_orig = portable_tmp_socket("b4-coreid-orig");
+        let _g1 = crate::test_env::TempUnixSocketGuard::file(&sock_orig);
+        let srv1 = spawn_mock_core(&sock_orig, 2, "core_origin_b4", "idle", 1);
+        registry.set_core_socket_for_test(sock_orig);
+
+        let dispatched = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "target": "core:t88",
+                "text": "check core_id replacement",
+                "idempotency_key": "k-b4-coreid-t88"
+            }),
+        );
+        srv1.join().unwrap();
+        assert_eq!(dispatched["ok"], json!(true), "{dispatched}");
+        let tid = dispatched["task"]["task_id"].as_str().unwrap().to_owned();
+        assert_eq!(dispatched["task"]["target"], json!("core:t88"));
+        assert_eq!(dispatched["task"]["core_id"], json!("core_origin_b4"));
+
+        // 2. Core is wiped & replaced (`core_replaced_b4`) reusing `t88` with turn=99 done.
+        //    Reconcile MUST mark the task `core_target_replaced` and keep target key `core:t88`.
+        let sock_repl = portable_tmp_socket("b4-coreid-repl");
+        let _g2 = crate::test_env::TempUnixSocketGuard::file(&sock_repl);
+        let srv2 = spawn_mock_core(&sock_repl, 2, "core_replaced_b4", "done", 99);
+        registry.set_core_socket_for_test(sock_repl);
+
+        // Also register a legacy Core task WITHOUT `core_id` (`core_id: None`) for `core:t89`.
+        let legacy_tid = "dispatch:legacy-no-core-id";
+        let _legacy = registry
+            .register_task_with_core_init(
+                RegisterTaskInput {
+                    task_id: legacy_tid,
+                    target: "core:t89",
+                    requested_target: None,
+                    fingerprint: "fp-legacy-t89",
+                    idempotency_key: Some("k-b4-legacy-t89"),
+                    before: None,
+                    after: None,
+                    submitted: Some(true),
+                    start_cursor: 0,
+                    parent_target: None,
+                    parent_session_ref: None,
+                    stall_after_ms: None,
+                    max_runtime_ms: None,
+                    on_budget: None,
+                    request_id: None,
+                    foreground_blocker: None,
+                    audit: None,
+                },
+                CoreTaskInit {
+                    core_id: None,
+                    baseline_turn: Some(1),
+                    status: Some(CoreStatusSnapshot::from_terminal_json(&json!({
+                        "state": "live",
+                        "reported": true,
+                        "status": {"state": "idle"},
+                        "turn": 1
+                    }))),
+                    ..CoreTaskInit::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+
+        let status_replaced = registry.task_status(&tid);
+        assert_eq!(status_replaced["ok"], json!(true), "{status_replaced}");
+        assert_eq!(
+            status_replaced["task"]["target"],
+            json!("core:t88"),
+            "task key must stay unchanged"
+        );
+        assert_eq!(status_replaced["task"]["lifecycle"], json!("failed"));
+        assert_eq!(
+            status_replaced["task"]["terminal_status"],
+            json!("core_target_replaced"),
+            "{status_replaced}"
+        );
+
+        let status_legacy = registry.task_status(legacy_tid);
+        assert_eq!(status_legacy["ok"], json!(true), "{status_legacy}");
+        assert_eq!(
+            status_legacy["task"]["lifecycle"],
+            json!("completed"),
+            "legacy record without core_id must keep existing reconcile behavior: {status_legacy}"
+        );
+        assert_eq!(
+            status_legacy["task"]["terminal_status"],
+            json!("osc7501_done")
+        );
+
+        srv2.join().unwrap();
+        remove_task_db(&db_path);
+    }
+
+    /// B4 ownership counterexample (`docs/design/multi-terminal-backends.md` §「可测反例」):
+    /// Even when a historical task's address (`core:t7`) and live labels
+    /// (`herdr_mcp_managed=true`, `herdr_mcp_task_id=<task_id>`) both match,
+    /// `task_reclaim` refuses cleanup with ZERO `terminal.kill`/`terminal.rm`
+    /// calls whenever the creation receipt is missing, mismatches `core_id` or
+    /// `created_ms`, or live terminal identity cannot be verified (`terminal.get`
+    /// fails or omits `created_ms`).
+    #[cfg(unix)]
+    #[test]
+    fn b4_task_reclaim_counterexample_refuses_label_only_mismatch_and_unverifiable_identity() {
+        let _env_guard = crate::test_env::lock();
+        let prev_ro = env::var_os("HERDR_MCP_READONLY");
+        unsafe {
+            env::remove_var("HERDR_MCP_READONLY");
+        }
+        struct RestoreRo(Option<std::ffi::OsString>);
+        impl Drop for RestoreRo {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => env::set_var("HERDR_MCP_READONLY", v),
+                        None => env::remove_var("HERDR_MCP_READONLY"),
+                    }
+                }
+            }
+        }
+        let _restore_ro = RestoreRo(prev_ro);
+
+        let (db_path, registry) = task_registry("b4-reclaim-counterexample");
+        let task_id = "dispatch:hist-core-t7";
+        let _task = registry
+            .register_task_with_core_init(
+                RegisterTaskInput {
+                    task_id,
+                    target: "core:t7",
+                    requested_target: None,
+                    fingerprint: "fp-hist-t7",
+                    idempotency_key: Some("k-hist-t7"),
+                    before: None,
+                    after: None,
+                    submitted: Some(true),
+                    start_cursor: 0,
+                    parent_target: None,
+                    parent_session_ref: None,
+                    stall_after_ms: None,
+                    max_runtime_ms: None,
+                    on_budget: None,
+                    request_id: None,
+                    foreground_blocker: None,
+                    audit: None,
+                },
+                CoreTaskInit {
+                    managed_terminal: Some("t7".to_owned()),
+                    core_id: Some("core_expected_b4".to_owned()),
+                    ..CoreTaskInit::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        // Move task to terminal state (`worker_done`) so reclaim passes the active-task gate.
+        let done = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({"task_id": task_id, "dispatch_id": task_id, "kind": "worker_done"}),
+            None,
+        );
+        assert_eq!(done["ok"], json!(true), "{done}");
+        let status_before = registry.task_status(task_id);
+
+        // Case (a): NO creation receipt in StateStore (even though live terminal would carry matching labels).
+        let refused_missing = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_RECLAIM_METHOD,
+            &json!({"task_id": task_id}),
+            None,
+        );
+        assert_eq!(refused_missing["ok"], json!(false), "{refused_missing}");
+        assert_eq!(
+            refused_missing["code"],
+            json!("creation_receipt_missing"),
+            "{refused_missing}"
+        );
+        assert_eq!(refused_missing["delivery_state"], json!("not_delivered"));
+
+        // Seed a creation receipt for `(core_expected_b4, t7, created_ms=1796100000000)`.
+        {
+            let store_arc = registry.inner.store.as_ref().unwrap();
+            let mut store = store_arc.lock().unwrap();
+            crate::core_terminal::record_creation_receipt(
+                &mut store,
+                &crate::core_terminal::CoreCreationReceipt {
+                    schema_version: 1,
+                    op_id: format!("core_spawn_{task_id}"),
+                    source: "agent_task_spawn".to_owned(),
+                    task_id: Some(task_id.to_owned()),
+                    core_id: "core_expected_b4".to_owned(),
+                    address: "t7".to_owned(),
+                    created_ms: 1_796_100_000_000,
+                    cwd: "/tmp".to_owned(),
+                    recorded_at_ms: 1_796_100_000_001,
+                },
+            )
+            .unwrap();
+        }
+
+        let run_mock =
+            |tag: &str, live_core_id: &'static str, get_reply: Value| -> (Value, Vec<String>) {
+                let sock = portable_tmp_socket(tag);
+                let _g = crate::test_env::TempUnixSocketGuard::file(&sock);
+                let listener = UnixListener::bind(&sock).unwrap();
+                let methods = Arc::new(Mutex::new(Vec::<String>::new()));
+                let methods_bg = Arc::clone(&methods);
+                let srv = std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap() == 0 {
+                            break;
+                        }
+                        let req: Value = serde_json::from_str(line.trim()).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        methods_bg.lock().unwrap().push(method.to_owned());
+                        let reply = match method {
+                            "hello" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "generation": 1,
+                                    "protocol": 1,
+                                    "version": "0.1.23",
+                                    "core": {"id": live_core_id},
+                                    "methods": ["terminal.get", "terminal.kill", "terminal.rm"]
+                                }
+                            }),
+                            "terminal.get" => {
+                                let mut obj = get_reply.clone();
+                                obj["id"] = id;
+                                obj
+                            }
+                            _ => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"ok": true}
+                            }),
+                        };
+                        writeln!(stream, "{reply}").unwrap();
+                        stream.flush().unwrap();
+                    }
+                });
+                registry.set_core_socket_for_test(sock);
+                let out = task_call_with_parent_session(
+                    &registry,
+                    AGENT_TASK_RECLAIM_METHOD,
+                    &json!({"task_id": task_id}),
+                    None,
+                );
+                srv.join().unwrap();
+                let called = methods.lock().unwrap().clone();
+                (out, called)
+            };
+
+        // Case (b): live endpoint `core_id` mismatches receipt (even with matching labels!).
+        let (refused_core, calls_core) = run_mock(
+            "b4-rcl-core",
+            "core_different_b4",
+            json!({
+                "jsonrpc": "2.0",
+                "result": {
+                    "address": "t7",
+                    "state": "live",
+                    "created_ms": 1_796_100_000_000u64,
+                    "turn": 3,
+                    "labels": {"herdr_mcp_managed": "true", "herdr_mcp_task_id": task_id}
+                }
+            }),
+        );
+        assert_eq!(refused_core["ok"], json!(false), "{refused_core}");
+        assert_eq!(refused_core["code"], json!("creation_receipt_mismatch"));
+        assert!(
+            !calls_core
+                .iter()
+                .any(|m| m == "terminal.kill" || m == "terminal.rm")
+        );
+
+        // Case (c): `terminal.get` omits `created_ms` (unverifiable identity, matching labels!).
+        let (refused_unverifiable, calls_unverifiable) = run_mock(
+            "b4-rcl-unv",
+            "core_expected_b4",
+            json!({
+                "jsonrpc": "2.0",
+                "result": {
+                    "address": "t7",
+                    "state": "live",
+                    "turn": 3,
+                    "labels": {"herdr_mcp_managed": "true", "herdr_mcp_task_id": task_id}
+                }
+            }),
+        );
+        assert_eq!(
+            refused_unverifiable["ok"],
+            json!(false),
+            "{refused_unverifiable}"
+        );
+        assert_eq!(
+            refused_unverifiable["code"],
+            json!("terminal_identity_unverified")
+        );
+        assert!(
+            !calls_unverifiable
+                .iter()
+                .any(|m| m == "terminal.kill" || m == "terminal.rm")
+        );
+
+        // Case (d): `terminal.get` fails (`not_found`).
+        let (refused_get_fail, calls_get_fail) = run_mock(
+            "b4-rcl-getfail",
+            "core_expected_b4",
+            json!({
+                "jsonrpc": "2.0",
+                "error": {"code": -32000, "data": {"kind": "not_found"}, "message": "not found"}
+            }),
+        );
+        assert_eq!(refused_get_fail["ok"], json!(false), "{refused_get_fail}");
+        assert_eq!(refused_get_fail["code"], json!("not_found"));
+        assert!(
+            !calls_get_fail
+                .iter()
+                .any(|m| m == "terminal.kill" || m == "terminal.rm")
+        );
+
+        // Task terminal state remained completely untouched across all refusals.
+        assert_eq!(
+            registry.task_status(task_id)["task"]["lifecycle"],
+            status_before["task"]["lifecycle"]
+        );
+        assert_eq!(
+            registry.task_status(task_id)["task"]["terminal_status"],
+            status_before["task"]["terminal_status"]
+        );
+
+        remove_task_db(&db_path);
     }
 }

@@ -1,15 +1,33 @@
-//! Read-only Herdr Core (`hc`) terminal backend (`herdr_mcp.terminal.{list,read,search}`,
-//! 1.5 slice B2).
+//! Herdr Core (`hc`) terminal backend (`herdr_mcp.terminal.{list,read,search}`
+//! from 1.5 slice B2, and receipt-gated write verbs `herdr_mcp.terminal.{run,send,keys}`
+//! from 1.5 slice B4).
 //!
 //! Security and contract invariants:
 //! - Built-in local endpoint alias `"core"` (G1): resolved from the process's Core socket
 //!   (`config.runtime.herdr_core_socket`, `HC_SOCKET`, or `<state>/herdr-core/<session>/<session>.sock`)
 //!   with zero new config registration and zero silent fallback to TUI/tmux/Rex.
-//! - Reuses `runtime_adapter::herdr_core_explicit_readonly_call` so every connection inherits
-//!   OS peer UID verification, pre-hello kernel peer PID checks, protocol generation-1 `hello`
+//! - Every Core connection enforces OS peer UID verification, pre-hello kernel peer PID
+//!   checks, listener `(dev, ino)` fingerprint checks, protocol generation-1 `hello`
 //!   negotiation, `framed: false` enforcement, and Windows fail-closed admission.
-//! - Strictly read-only: only invokes `terminal.list`, `terminal.get`, and `terminal.read`.
-//!   Never mutates, never auto-starts a Core server, and never leaks raw socket paths in output.
+//! - Write admission (B4, G3):
+//!   - `terminal.run` starts a terminal with explicit `argv` and canonical `cwd` (`wait=false`,
+//!     `keep=false`, `no_parent=true`, `outlive_parent=true`, `no_notify=true`; no raw `line`,
+//!     `env`, or `on`), reserving a durable spawn gap BEFORE sending the RPC and atomically
+//!     persisting a creation receipt `{core_id, address, created_ms, op_id}` on success.
+//!   - If `terminal.run` loses its response (`delivery_state: "unknown"`), the pending spawn gap
+//!     remains active so unidentified new terminals in that scope are never claimed for writes
+//!     and never contribute roots to C1 `core_topology`.
+//!   - `terminal.send` and `terminal.keys` require a matching durable creation receipt
+//!     `{core_id, address, created_ms}` in `StateStore`; labels NEVER authorize write, cleanup,
+//!     or exclusion.
+//!   - `terminal.send` requires `if` (`"idle"` or `"working"`), refuses terminals that do not
+//!     report OSC 7501, locks `force=false` and `wait=false`, rejects stale `core_ref_v1`
+//!     endpoint generations, and routes through the single shared `send_core_terminal_rpc`
+//!     function also used by legacy `agent.task.dispatch core:`.
+//!   - `terminal.keys` requires explicit `allow_submit: true` for submit keys (`enter`/`return`/
+//!     `ctrl+m`/`ctrl+j`) and `allow_interrupt: true` for interrupt keys (`ctrl+c`/`ctrl+d`/
+//!     `ctrl+z`/`ctrl+\`), and rejects stale `core_ref_v1` endpoint generations.
+//!   - `HERDR_MCP_READONLY` refuses every Core write verb before touching any socket.
 //! - Identity per design table:
 //!   - `endpoint_identity` = `core.id` (permanent random id until state is wiped)
 //!   - `endpoint_generation` = listener fingerprint `unix:<pid>:<dev>:<ino>:<core_id>`
@@ -20,24 +38,29 @@
 //! - Stale `endpoint_generation` on `core_ref_v1`: Core addresses are never reused within one
 //!   `core.id`, so reads re-resolve across a Core restart when `core.id`, `address`, and
 //!   `created_ms` still match, returning the fresh `endpoint_generation` and flagging
-//!   `endpoint_generation_changed: true`. Any `core.id` or `created_ms` mismatch, or an explicit
-//!   `expected_generation` mismatch, fails closed.
+//!   `endpoint_generation_changed: true`. Writes ALWAYS refuse stale `endpoint_generation`.
 
+use std::collections::{BTreeSet, HashSet};
 use std::num::NonZeroI32;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
+use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
     CORE_TERMINALS_GET_METHOD, CORE_TERMINALS_LIST_METHOD, CORE_TERMINALS_READ_METHOD,
-    TERMINAL_READ_METHOD, TERMINAL_SEARCH_METHOD,
+    CORE_TERMINALS_SEND_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_READ_METHOD, TERMINAL_RUN_METHOD,
+    TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
 };
 use crate::runtime_adapter::{
-    HC_TERMINALS_LIST_MAX_ITEMS, RuntimeBackend, RuntimeBackendSelection,
-    herdr_core_explicit_readonly_call,
+    HC_TERMINAL_SEND_MAX_BYTES, HC_TERMINALS_LIST_MAX_ITEMS, HERDR_CORE_PROTOCOL_GENERATION,
+    RuntimeBackend, RuntimeBackendSelection, herdr_core_explicit_readonly_call,
+    validate_core_spawn_cwd,
 };
+use crate::state_store::{OperationLedgerInput, StateStore};
 use crate::tmux_terminal::{
     ReadSource, apply_timeout_flags, optional_endpoint_alias, optional_non_empty_string,
     sanitize_terminal_plain_text, search_literal_lines, truncate_utf8_prefix,
@@ -45,7 +68,18 @@ use crate::tmux_terminal::{
 
 pub(crate) const CORE_BUILTIN_ALIAS: &str = "core";
 pub(crate) const CORE_REF_PREFIX: &str = "core_ref_v1|";
+pub(crate) const CORE_CREATION_RECEIPT_KIND: &str = "terminal_core_creation_receipt";
+pub(crate) const CORE_SPAWN_GAP_KIND: &str = "terminal_core_spawn_gap";
 const SEARCH_LINE_EXCERPT_MAX_BYTES: usize = 512;
+const CORE_RUN_MAX_ARGV_ITEMS: usize = 64;
+const CORE_RUN_MAX_ARG_BYTES: usize = 4096;
+const CORE_RUN_MAX_TOTAL_ARGV_BYTES: usize = 64 * 1024;
+const CORE_RUN_MAX_LABELS: usize = 16;
+const CORE_RUN_MAX_LABEL_BYTES: usize = 128;
+const CORE_KEYS_MAX_ITEMS: usize = 64;
+const CORE_KEYS_MAX_TOKEN_BYTES: usize = 32;
+const CORE_RPC_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const CORE_WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Built-in Core endpoint resolution state supplied to `terminal_router`.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -121,9 +155,11 @@ pub(crate) fn capabilities_json() -> Value {
         "list": "supported",
         "read": "supported",
         "search": "supported",
+        "run": "supported",
+        "send": "supported",
+        "keys": "supported",
         "send_keys": "unsupported",
         "send_text": "unsupported",
-        "run": "unsupported",
         "exec": "unsupported",
     })
 }
@@ -556,7 +592,13 @@ fn parse_terminal_record(raw: &Value) -> Result<CoreTerminalRecord, CoreError> {
         rows: obj.get("rows").and_then(Value::as_u64),
         cols: obj.get("cols").and_then(Value::as_u64),
         turn: obj.get("turn").and_then(Value::as_u64),
-        status: obj.get("status").and_then(Value::as_str).map(str::to_owned),
+        status: obj
+            .get("status")
+            .and_then(|v| {
+                v.as_str()
+                    .or_else(|| v.get("state").and_then(Value::as_str))
+            })
+            .map(str::to_owned),
         reported: obj
             .get("reported")
             .and_then(Value::as_bool)
@@ -1277,6 +1319,1948 @@ pub(crate) fn handle_search_endpoint(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Shared Core `terminal.send` RPC (used by BOTH `terminal.send` and legacy `prompt.rs`)
+// ---------------------------------------------------------------------------
+
+/// Single shared Core `terminal.send` RPC entry used by both the strict
+/// `herdr_mcp.terminal.send` route and the legacy `herdr_mcp.agent.task.dispatch`
+/// `core:` route. Admission differs per caller (`terminal.send` requires `if`,
+/// a matching creation receipt, OSC 7501 reporting, and fresh `core_ref_v1`;
+/// legacy `core:` dispatch preserves its existing `report_only` contract),
+/// while the wire send implementation is shared in one place.
+pub(crate) fn send_core_terminal_rpc(
+    selection: &RuntimeBackendSelection,
+    terminal: &str,
+    text: &str,
+    expected_core_target: Option<&Value>,
+    if_state: Option<&str>,
+) -> Value {
+    let mut params = Map::new();
+    params.insert("terminal".to_owned(), json!(terminal));
+    params.insert("text".to_owned(), json!(text));
+    params.insert("force".to_owned(), json!(false));
+    params.insert("wait".to_owned(), json!(false));
+    if let Some(if_state) = if_state {
+        params.insert("if".to_owned(), json!(if_state));
+    }
+    if let Some(expected) = expected_core_target {
+        params.insert("expected_core_target".to_owned(), expected.clone());
+    }
+    herdr_core_explicit_readonly_call(
+        selection,
+        None,
+        CORE_TERMINALS_SEND_METHOD,
+        &Value::Object(params),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Durable runtime creation receipts & launch-reservation gaps (B4 + C1 shared)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub(crate) struct CoreCreationReceipt {
+    pub(crate) schema_version: u32,
+    pub(crate) op_id: String,
+    pub(crate) source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) task_id: Option<String>,
+    pub(crate) core_id: String,
+    pub(crate) address: String,
+    pub(crate) created_ms: u64,
+    pub(crate) cwd: String,
+    pub(crate) recorded_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+struct CoreSpawnGapRecord {
+    schema_version: u32,
+    op_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    core_id: Option<String>,
+    cwd: String,
+    since_ms: u64,
+}
+
+fn now_epoch_ms_u64() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
+fn now_epoch_ms_i64() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+fn generate_run_op_id() -> String {
+    let mut bytes = [0u8; 16];
+    let _ = getrandom::fill(&mut bytes);
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("core_run_{hex}")
+}
+
+fn receipt_row_id(op_id: &str) -> String {
+    format!("core_receipt:{op_id}")
+}
+
+fn gap_row_id(op_id: &str) -> String {
+    format!("core_run_gap:{op_id}")
+}
+
+/// Opens the canonical runtime `StateStore` (`HERDR_MCP_STATE_DIR` or
+/// `<dev_state_dir>/candidate/state.db`), matching `mcp_http` and `local_agent_cli`.
+pub(crate) fn open_default_state_store() -> Result<StateStore, String> {
+    let state_dir = if let Some(dir) = std::env::var_os("HERDR_MCP_STATE_DIR") {
+        PathBuf::from(dir)
+    } else {
+        let paths = RuntimePaths::discover()?;
+        paths.dev_state_dir.join("candidate")
+    };
+    StateStore::open_in_dir(&state_dir, "state")
+}
+
+/// Persists a runtime creation receipt for a Core terminal (used by `prompt.rs`
+/// template spawns; `terminal.run` writes receipts atomically with clearing its
+/// pre-launch reservation).
+pub(crate) fn record_creation_receipt(
+    store: &mut StateStore,
+    receipt: &CoreCreationReceipt,
+) -> Result<(), String> {
+    let encoded = serde_json::to_string(receipt)
+        .map_err(|error| format!("cannot encode Core creation receipt: {error}"))?;
+    let row_id = receipt_row_id(&receipt.op_id);
+    store.put_operation_ledger(OperationLedgerInput {
+        op_id: &row_id,
+        kind: CORE_CREATION_RECEIPT_KIND,
+        idempotency_key: None,
+        request_hash: None,
+        phase: "active",
+        state: "created",
+        result_json: &encoded,
+        now_ms: now_epoch_ms_i64(),
+        expires_at: None,
+    })
+}
+
+pub(crate) fn mark_creation_receipt_reclaimed(
+    store: &mut StateStore,
+    receipt: &CoreCreationReceipt,
+) -> Result<(), String> {
+    let encoded = serde_json::to_string(receipt)
+        .map_err(|error| format!("cannot encode reclaimed Core creation receipt: {error}"))?;
+    let row_id = receipt_row_id(&receipt.op_id);
+    store.put_operation_ledger(OperationLedgerInput {
+        op_id: &row_id,
+        kind: CORE_CREATION_RECEIPT_KIND,
+        idempotency_key: None,
+        request_hash: None,
+        phase: "reclaimed",
+        state: "reclaimed",
+        result_json: &encoded,
+        now_ms: now_epoch_ms_i64(),
+        expires_at: None,
+    })
+}
+
+/// Finds an active runtime creation receipt matching the exact live identity
+/// `(core_id, address, created_ms)`. Labels are never consulted.
+pub(crate) fn find_matching_creation_receipt(
+    store: &StateStore,
+    core_id: &str,
+    address: &str,
+    created_ms: u64,
+) -> Result<Option<CoreCreationReceipt>, String> {
+    let rows = store.operation_ledgers_by_phase(CORE_CREATION_RECEIPT_KIND, "active")?;
+    for row in rows {
+        let Some(raw) = row.result_json.as_deref() else {
+            continue;
+        };
+        let Ok(receipt) = serde_json::from_str::<CoreCreationReceipt>(raw) else {
+            continue;
+        };
+        if receipt.core_id == core_id
+            && receipt.address == address
+            && receipt.created_ms == created_ms
+        {
+            return Ok(Some(receipt));
+        }
+    }
+    Ok(None)
+}
+
+/// Finds an active creation receipt linked to a `prompt.rs` task id and address.
+pub(crate) fn find_creation_receipt_for_task(
+    store: &StateStore,
+    task_id: &str,
+    address: &str,
+) -> Result<Option<CoreCreationReceipt>, String> {
+    let rows = store.operation_ledgers_by_phase(CORE_CREATION_RECEIPT_KIND, "active")?;
+    for row in rows {
+        let Some(raw) = row.result_json.as_deref() else {
+            continue;
+        };
+        let Ok(receipt) = serde_json::from_str::<CoreCreationReceipt>(raw) else {
+            continue;
+        };
+        if receipt.task_id.as_deref() == Some(task_id) && receipt.address == address {
+            return Ok(Some(receipt));
+        }
+    }
+    Ok(None)
+}
+
+/// Returns all runtime-owned Core terminal addresses (from creation receipts)
+/// and unresolved launch-reservation gaps for C1 `core_topology` root exclusion.
+pub(crate) fn list_runtime_core_ownership(
+    store: &StateStore,
+) -> Result<(BTreeSet<String>, Vec<crate::core_topology::SpawnGap>), String> {
+    let mut addresses = BTreeSet::new();
+    let mut gaps = Vec::new();
+    for row in store.operation_ledgers_by_phase(CORE_CREATION_RECEIPT_KIND, "active")? {
+        let Some(raw) = row.result_json.as_deref() else {
+            continue;
+        };
+        if let Ok(receipt) = serde_json::from_str::<CoreCreationReceipt>(raw) {
+            addresses.insert(receipt.address);
+        }
+    }
+    for row in store.operation_ledgers_by_phase(CORE_SPAWN_GAP_KIND, "pending")? {
+        let Some(raw) = row.result_json.as_deref() else {
+            continue;
+        };
+        if let Ok(gap) = serde_json::from_str::<CoreSpawnGapRecord>(raw) {
+            gaps.push(crate::core_topology::SpawnGap {
+                cwd: PathBuf::from(gap.cwd),
+                since_ms: gap.since_ms,
+            });
+        }
+    }
+    Ok((addresses, gaps))
+}
+
+fn reserve_run_gap(store: &mut StateStore, gap: &CoreSpawnGapRecord) -> Result<(), String> {
+    let encoded = serde_json::to_string(gap)
+        .map_err(|error| format!("cannot encode Core launch reservation: {error}"))?;
+    let row_id = gap_row_id(&gap.op_id);
+    store.put_operation_ledger(OperationLedgerInput {
+        op_id: &row_id,
+        kind: CORE_SPAWN_GAP_KIND,
+        idempotency_key: None,
+        request_hash: None,
+        phase: "pending",
+        state: "reserved",
+        result_json: &encoded,
+        now_ms: now_epoch_ms_i64(),
+        expires_at: None,
+    })
+}
+
+fn update_run_gap(
+    store: &mut StateStore,
+    gap: &CoreSpawnGapRecord,
+    phase: &str,
+    state: &str,
+) -> Result<(), String> {
+    let encoded = serde_json::to_string(gap)
+        .map_err(|error| format!("cannot encode Core launch reservation update: {error}"))?;
+    let row_id = gap_row_id(&gap.op_id);
+    store.put_operation_ledger(OperationLedgerInput {
+        op_id: &row_id,
+        kind: CORE_SPAWN_GAP_KIND,
+        idempotency_key: None,
+        request_hash: None,
+        phase,
+        state,
+        result_json: &encoded,
+        now_ms: now_epoch_ms_i64(),
+        expires_at: None,
+    })
+}
+
+fn commit_run_receipt_atomic(
+    store: &mut StateStore,
+    receipt: &CoreCreationReceipt,
+    gap: &CoreSpawnGapRecord,
+) -> Result<(), String> {
+    let receipt_json = serde_json::to_string(receipt)
+        .map_err(|error| format!("cannot encode Core creation receipt: {error}"))?;
+    let gap_json = serde_json::to_string(gap)
+        .map_err(|error| format!("cannot encode Core launch reservation update: {error}"))?;
+    let receipt_id = receipt_row_id(&receipt.op_id);
+    let gap_id = gap_row_id(&gap.op_id);
+    let now = now_epoch_ms_i64();
+    store.put_operation_ledgers_atomic(&[
+        OperationLedgerInput {
+            op_id: &receipt_id,
+            kind: CORE_CREATION_RECEIPT_KIND,
+            idempotency_key: None,
+            request_hash: None,
+            phase: "active",
+            state: "created",
+            result_json: &receipt_json,
+            now_ms: now,
+            expires_at: None,
+        },
+        OperationLedgerInput {
+            op_id: &gap_id,
+            kind: CORE_SPAWN_GAP_KIND,
+            idempotency_key: None,
+            request_hash: None,
+            phase: "cleared",
+            state: "receipt_recorded",
+            result_json: &gap_json,
+            now_ms: now,
+            expires_at: None,
+        },
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated Unix Core RPC session for `terminal.run`, `terminal.keys`, and reclaim
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct ParsedExpectedUnixTarget {
+    pid: NonZeroI32,
+    dev: u64,
+    ino: u64,
+    core_id: String,
+    raw: String,
+}
+
+fn parse_expected_unix_target(raw: &str) -> Option<ParsedExpectedUnixTarget> {
+    let core_id = parse_core_endpoint_generation(raw)?;
+    let mut parts = raw.splitn(5, ':');
+    let _scheme = parts.next()?;
+    let pid = parts
+        .next()?
+        .parse::<i32>()
+        .ok()
+        .and_then(NonZeroI32::new)?;
+    let dev = parts.next()?.parse::<u64>().ok()?;
+    let ino = parts.next()?.parse::<u64>().ok()?;
+    Some(ParsedExpectedUnixTarget {
+        pid,
+        dev,
+        ino,
+        core_id: core_id.to_owned(),
+        raw: raw.to_owned(),
+    })
+}
+
+fn check_readonly_guard(action: &str) -> Result<(), CoreError> {
+    crate::mutation::check_global(action).map_err(|refusal| {
+        CoreError::new(
+            "readonly_mode",
+            refusal
+                .get("hint")
+                .and_then(Value::as_str)
+                .unwrap_or("all mutating operations are disabled"),
+        )
+    })
+}
+
+#[cfg(unix)]
+struct CoreUnixSession {
+    stream: std::os::unix::net::UnixStream,
+    socket_path: PathBuf,
+    info: CoreEndpointInfo,
+    methods: HashSet<String>,
+    next_id: u64,
+}
+
+#[cfg(unix)]
+impl CoreUnixSession {
+    fn connect(
+        socket_path: &Path,
+        expected_target: Option<&ParsedExpectedUnixTarget>,
+        timeout: Duration,
+    ) -> Result<Self, CoreError> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        use std::os::unix::net::UnixStream;
+
+        let metadata = std::fs::symlink_metadata(socket_path).map_err(|error| {
+            CoreError::new(
+                "herdr_core_unreachable",
+                sanitize_socket_from_message(
+                    &format!("cannot stat herdr-core socket: {error}"),
+                    socket_path,
+                ),
+            )
+        })?;
+        if !metadata.file_type().is_socket() {
+            return Err(CoreError::new(
+                "herdr_core_unreachable",
+                "configured herdr-core path is not a Unix domain socket",
+            ));
+        }
+        let dev = metadata.dev();
+        let ino = metadata.ino();
+        if let Some(expected) = expected_target
+            && (dev != expected.dev || ino != expected.ino)
+        {
+            return Err(CoreError::new(
+                "stale_generation",
+                "herdr-core listener socket fingerprint changed before connect",
+            ));
+        }
+
+        let stream = UnixStream::connect(socket_path).map_err(|error| {
+            CoreError::new(
+                "herdr_core_unreachable",
+                sanitize_socket_from_message(
+                    &format!("cannot connect to herdr-core socket: {error}"),
+                    socket_path,
+                ),
+            )
+        })?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+
+        verify_unix_peer_uid(&stream)?;
+        let peer_pid = read_unix_peer_pid(&stream)?;
+        if let Some(expected) = expected_target
+            && peer_pid != expected.pid.get()
+        {
+            return Err(CoreError::new(
+                "stale_generation",
+                "herdr-core peer PID changed before hello handshake",
+            ));
+        }
+
+        let mut session = Self {
+            stream,
+            socket_path: socket_path.to_path_buf(),
+            info: CoreEndpointInfo {
+                endpoint_identity: String::new(),
+                endpoint_generation: String::new(),
+                core_name: None,
+                version: String::new(),
+                protocol_generation: 0,
+            },
+            methods: HashSet::new(),
+            next_id: 1,
+        };
+
+        let hello_raw = session
+            .rpc_call_raw(
+                "hello",
+                json!({
+                    "generation": HERDR_CORE_PROTOCOL_GENERATION,
+                    "framed": false,
+                    "client": "herdr-mcp",
+                }),
+                timeout,
+            )
+            .map_err(|mut err| {
+                // Handshake happens before any business mutation RPC.
+                err.delivery_state = "not_delivered";
+                err
+            })?;
+
+        let generation_u64 = hello_raw
+            .get("generation")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                CoreError::new("parse_error", "herdr-core hello missing integer generation")
+            })?;
+        let generation = u32::try_from(generation_u64).map_err(|_| {
+            CoreError::new(
+                "unsupported_generation",
+                format!("herdr-core protocol generation {generation_u64} out of range"),
+            )
+        })?;
+        if generation != HERDR_CORE_PROTOCOL_GENERATION {
+            return Err(CoreError::new(
+                "unsupported_generation",
+                format!(
+                    "herdr-core protocol generation {generation} does not match expected {HERDR_CORE_PROTOCOL_GENERATION}"
+                ),
+            ));
+        }
+        if hello_raw.get("framed").and_then(Value::as_bool) == Some(true) {
+            return Err(CoreError::new(
+                "parse_error",
+                "herdr-core hello enabled framed mode despite framed=false request",
+            ));
+        }
+        let core_id = hello_raw
+            .get("core_id")
+            .or_else(|| hello_raw.pointer("/core/id"))
+            .and_then(Value::as_str)
+            .filter(|id| is_valid_token(id, 128))
+            .ok_or_else(|| CoreError::new("parse_error", "herdr-core hello missing valid core_id"))?
+            .to_owned();
+        let endpoint_generation = format!("unix:{peer_pid}:{dev}:{ino}:{core_id}");
+        if let Some(expected) = expected_target
+            && (core_id != expected.core_id || endpoint_generation != expected.raw)
+        {
+            return Err(CoreError::new(
+                "stale_generation",
+                "herdr-core listener identity differs from expected endpoint_generation",
+            ));
+        }
+
+        let methods = hello_raw
+            .get("methods")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<HashSet<_>>()
+            })
+            .unwrap_or_default();
+
+        session.info = CoreEndpointInfo {
+            endpoint_identity: core_id,
+            endpoint_generation,
+            core_name: hello_raw
+                .get("core_name")
+                .or_else(|| hello_raw.pointer("/core/name"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            version: hello_raw
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned(),
+            protocol_generation: generation,
+        };
+        session.methods = methods;
+        Ok(session)
+    }
+
+    fn require_method(&self, method: &str) -> Result<(), CoreError> {
+        if self.methods.contains(method) {
+            Ok(())
+        } else {
+            Err(CoreError::new(
+                "runtime_capability_unsupported",
+                format!("herdr-core hello did not advertise '{method}'"),
+            ))
+        }
+    }
+
+    /// Sends one JSON-RPC request and reads its line-delimited reply.
+    /// Returns `Ok(result)` on JSON-RPC success, or `Err(CoreError)` where
+    /// transport/EOF/timeout/parse failures after writing the request carry
+    /// `delivery_state = "unknown"` and `retryable = false`.
+    fn rpc_call_raw(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, CoreError> {
+        use std::io::{BufReader, Write};
+
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let mut line = serde_json::to_string(&payload).map_err(|error| {
+            CoreError::new("encode_error", format!("encode rpc failed: {error}"))
+        })?;
+        line.push('\n');
+
+        let _ = self.stream.set_write_timeout(Some(timeout));
+        let _ = self.stream.set_read_timeout(Some(timeout));
+
+        self.stream.write_all(line.as_bytes()).map_err(|error| {
+            // Once write_all begins, partial bytes may have reached the peer.
+            CoreError {
+                code: "herdr_core_transport_error".to_owned(),
+                message: sanitize_socket_from_message(
+                    &format!("herdr-core write failed for {method}: {error}"),
+                    &self.socket_path,
+                ),
+                retryable: false,
+                delivery_state: "unknown",
+            }
+        })?;
+        self.stream.flush().map_err(|error| CoreError {
+            code: "herdr_core_transport_error".to_owned(),
+            message: sanitize_socket_from_message(
+                &format!("herdr-core flush failed for {method}: {error}"),
+                &self.socket_path,
+            ),
+            retryable: false,
+            delivery_state: "unknown",
+        })?;
+
+        let mut reader = BufReader::new(&self.stream);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let read = read_bounded_line(&mut reader, &mut buf, CORE_RPC_MAX_LINE_BYTES).map_err(
+                |error| {
+                    let is_timeout = matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    );
+                    CoreError {
+                        code: if is_timeout {
+                            "core_timeout".to_owned()
+                        } else {
+                            "herdr_core_transport_error".to_owned()
+                        },
+                        message: sanitize_socket_from_message(
+                            &format!("herdr-core read failed for {method}: {error}"),
+                            &self.socket_path,
+                        ),
+                        retryable: false,
+                        delivery_state: "unknown",
+                    }
+                },
+            )?;
+            if read == 0 {
+                return Err(CoreError {
+                    code: "herdr_core_eof".to_owned(),
+                    message: format!("herdr-core closed connection before replying to {method}"),
+                    retryable: false,
+                    delivery_state: "unknown",
+                });
+            }
+            let text = std::str::from_utf8(&buf).map_err(|_| CoreError {
+                code: "parse_error".to_owned(),
+                message: format!("herdr-core returned non-UTF-8 response for {method}"),
+                retryable: false,
+                delivery_state: "unknown",
+            })?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let envelope: Value = serde_json::from_str(trimmed).map_err(|error| CoreError {
+                code: "parse_error".to_owned(),
+                message: format!("herdr-core returned malformed JSON for {method}: {error}"),
+                retryable: false,
+                delivery_state: "unknown",
+            })?;
+            // Skip asynchronous notifications that carry no matching `id`.
+            if envelope.get("id").and_then(Value::as_u64) != Some(id) {
+                continue;
+            }
+            if let Some(error) = envelope.get("error") {
+                let kind = error.pointer("/data/kind").and_then(Value::as_str);
+                let message = sanitize_socket_from_message(
+                    error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("herdr-core RPC returned error"),
+                    &self.socket_path,
+                );
+                let (code, delivery_state) = match kind {
+                    Some(
+                        k @ ("invalid_params" | "name_taken" | "invalid_template" | "not_found"
+                        | "finished" | "config" | "spawn_failed" | "machine_unknown"
+                        | "status_mismatch"),
+                    ) => (k.to_owned(), "not_delivered"),
+                    Some("blocked") => ("human_boundary_blocked".to_owned(), "not_delivered"),
+                    Some(other) => (format!("herdr_core_{other}"), "unknown"),
+                    None => ("herdr_core_rpc_error".to_owned(), "unknown"),
+                };
+                return Err(CoreError {
+                    code,
+                    message,
+                    retryable: false,
+                    delivery_state,
+                });
+            }
+            return envelope.get("result").cloned().ok_or_else(|| CoreError {
+                code: "parse_error".to_owned(),
+                message: format!("herdr-core response for {method} missing 'result'"),
+                retryable: false,
+                delivery_state: "unknown",
+            });
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let newline_pos = available.iter().position(|b| *b == b'\n');
+        let take = newline_pos.map_or(available.len(), |idx| idx + 1);
+        if total + take > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "herdr-core response line exceeded size limit",
+            ));
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        total += take;
+        if newline_pos.is_some() {
+            return Ok(total);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn verify_unix_peer_uid(stream: &std::os::unix::net::UnixStream) -> Result<(), CoreError> {
+    use std::os::unix::io::AsRawFd;
+
+    let fd = stream.as_raw_fd();
+    let current_uid = unsafe { libc::geteuid() };
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let peer_uid = {
+        let mut uid: libc::uid_t = 0;
+        let mut gid: libc::gid_t = 0;
+        let rc = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
+        if rc != 0 {
+            return Err(CoreError::new(
+                "herdr_core_peer_uid_unverified",
+                "cannot verify herdr-core peer UID",
+            ));
+        }
+        uid
+    };
+
+    #[cfg(target_os = "linux")]
+    let peer_uid = {
+        let mut cred = std::mem::MaybeUninit::<libc::ucred>::zeroed();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                cred.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 || (len as usize) < std::mem::size_of::<libc::ucred>() {
+            return Err(CoreError::new(
+                "herdr_core_peer_uid_unverified",
+                "cannot verify herdr-core peer UID",
+            ));
+        }
+        unsafe { cred.assume_init() }.uid
+    };
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
+    return Err(CoreError::new(
+        "herdr_core_peer_uid_unverified",
+        "peer UID verification unsupported on this platform",
+    ));
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
+    {
+        if peer_uid != current_uid {
+            return Err(CoreError::new(
+                "herdr_core_peer_uid_mismatch",
+                format!(
+                    "herdr-core peer effective uid {peer_uid} does not match current uid {current_uid}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn read_unix_peer_pid(stream: &std::os::unix::net::UnixStream) -> Result<i32, CoreError> {
+    use std::os::fd::AsRawFd;
+
+    let fd = stream.as_raw_fd();
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&mut pid as *mut libc::pid_t).cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 && len as usize == std::mem::size_of::<libc::pid_t>() && pid > 0 {
+            return Ok(pid);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = std::mem::MaybeUninit::<libc::ucred>::zeroed();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                cred.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 && (len as usize) >= std::mem::size_of::<libc::ucred>() {
+            let pid = unsafe { cred.assume_init() }.pid;
+            if pid > 0 {
+                return Ok(pid);
+            }
+        }
+    }
+
+    Err(CoreError::new(
+        "herdr_core_peer_pid_unverified",
+        "cannot verify connected herdr-core peer PID",
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Strict write target resolution & key validation
+// ---------------------------------------------------------------------------
+
+fn validate_allowed_keys(
+    object: &Map<String, Value>,
+    allowed: &[&str],
+    method: &str,
+) -> Result<(), CoreError> {
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(CoreError::new(
+                "invalid_params",
+                format!("{method} does not accept parameter '{key}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_false_or_omitted(
+    object: &Map<String, Value>,
+    key: &str,
+    method: &str,
+    true_message: &str,
+) -> Result<(), CoreError> {
+    match object.get(key) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(()),
+        Some(Value::Bool(true)) => Err(CoreError::new("invalid_params", true_message)),
+        Some(_) => Err(CoreError::new(
+            "invalid_params",
+            format!("{method} '{key}' must be false or omitted"),
+        )),
+    }
+}
+
+fn optional_bool_default_false(
+    object: &Map<String, Value>,
+    key: &str,
+    method: &str,
+) -> Result<bool, CoreError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(v)) => Ok(*v),
+        Some(_) => Err(CoreError::new(
+            "invalid_params",
+            format!("{method} '{key}' must be a boolean"),
+        )),
+    }
+}
+
+fn validate_core_terminal_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
+}
+
+fn is_approved_named_key(token: &str) -> bool {
+    matches!(
+        token,
+        "enter"
+            | "return"
+            | "kp_enter"
+            | "esc"
+            | "escape"
+            | "tab"
+            | "backtab"
+            | "space"
+            | "backspace"
+            | "bs"
+            | "delete"
+            | "del"
+            | "insert"
+            | "ins"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pgup"
+            | "pagedown"
+            | "pgdn"
+            | "up"
+            | "down"
+            | "left"
+            | "right"
+            | "f1"
+            | "f2"
+            | "f3"
+            | "f4"
+            | "f5"
+            | "f6"
+            | "f7"
+            | "f8"
+            | "f9"
+            | "f10"
+            | "f11"
+            | "f12"
+    )
+}
+
+fn is_single_printable_ascii(token: &str) -> bool {
+    let mut chars = token.chars();
+    let Some(ch) = chars.next() else {
+        return false;
+    };
+    chars.next().is_none() && ch.is_ascii_graphic()
+}
+
+fn is_approved_key_token(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.len() > CORE_KEYS_MAX_TOKEN_BYTES
+        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return false;
+    }
+    if is_single_printable_ascii(raw) {
+        return true;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if is_approved_named_key(&lower) {
+        return true;
+    }
+    if let Some((prefix, base)) = lower.rsplit_once('+') {
+        if base.is_empty() || (!is_single_printable_ascii(base) && !is_approved_named_key(base)) {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        for modifier in prefix.split('+') {
+            if !matches!(modifier, "ctrl" | "alt" | "shift" | "super" | "meta") {
+                return false;
+            }
+            if !seen.insert(modifier) {
+                return false;
+            }
+        }
+        return !seen.is_empty();
+    }
+    false
+}
+
+fn is_submit_key(raw: &str) -> bool {
+    matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "enter" | "return" | "kp_enter" | "ctrl+m" | "ctrl+j"
+    )
+}
+
+fn is_interrupt_key(raw: &str) -> bool {
+    matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "ctrl+c" | "ctrl+d" | "ctrl+z" | "ctrl+\\"
+    )
+}
+
+fn validate_keys_arg(
+    object: &Map<String, Value>,
+    allow_submit: bool,
+    allow_interrupt: bool,
+) -> Result<Vec<String>, CoreError> {
+    let Some(items) = object.get("keys").and_then(Value::as_array) else {
+        return Err(CoreError::new(
+            "invalid_params",
+            "herdr_mcp.terminal.keys requires a non-empty 'keys' string array",
+        ));
+    };
+    if items.is_empty() || items.len() > CORE_KEYS_MAX_ITEMS {
+        return Err(CoreError::new(
+            "invalid_params",
+            format!("herdr_mcp.terminal.keys 'keys' must have 1..={CORE_KEYS_MAX_ITEMS} entries"),
+        ));
+    }
+    let mut keys = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(token) = item.as_str() else {
+            return Err(CoreError::new(
+                "invalid_params",
+                "every entry in 'keys' must be a string",
+            ));
+        };
+        if !is_approved_key_token(token) {
+            return Err(CoreError::new(
+                "invalid_params",
+                format!("unsupported or malformed key token '{token}'"),
+            ));
+        }
+        if is_submit_key(token) && !allow_submit {
+            return Err(CoreError::new(
+                "submit_key_authorization_required",
+                format!(
+                    "submit key '{token}' requires explicit allow_submit=true on herdr_mcp.terminal.keys"
+                ),
+            ));
+        }
+        if is_interrupt_key(token) && !allow_interrupt {
+            return Err(CoreError::new(
+                "interrupt_key_authorization_required",
+                format!(
+                    "interrupt key '{token}' requires explicit allow_interrupt=true on herdr_mcp.terminal.keys"
+                ),
+            ));
+        }
+        keys.push(token.to_owned());
+    }
+    Ok(keys)
+}
+
+/// Strict target resolution for Core writes (`terminal.send` / `terminal.keys`).
+///
+/// Unlike read resolution (`resolve_single_terminal`), a stale `endpoint_generation`
+/// in `core_ref_v1` (e.g. after Core restart) is ALWAYS refused (`stale_generation`).
+fn resolve_single_terminal_for_write(
+    socket_path: &Path,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Result<ResolvedCoreTarget, CoreError> {
+    let resolved = resolve_single_terminal(socket_path, object, deadline)?;
+    if resolved.endpoint_generation_changed {
+        return Err(CoreError::new(
+            "stale_generation",
+            "core terminal_ref endpoint_generation is stale after Core restart; re-resolve with terminal.list/read before writing",
+        ));
+    }
+    if resolved.record.state != "live" {
+        return Err(CoreError::new(
+            "finished",
+            format!(
+                "core terminal '{}' is '{}' (not live); refusing write",
+                resolved.record.address, resolved.record.state
+            ),
+        ));
+    }
+    Ok(resolved)
+}
+
+fn verify_owned_terminal_receipt(
+    store: &StateStore,
+    resolved: &ResolvedCoreTarget,
+) -> Result<CoreCreationReceipt, CoreError> {
+    match find_matching_creation_receipt(
+        store,
+        &resolved.info.endpoint_identity,
+        &resolved.record.address,
+        resolved.record.created_ms,
+    ) {
+        Ok(Some(receipt)) => Ok(receipt),
+        Ok(None) => Err(CoreError::new(
+            "creation_receipt_missing",
+            format!(
+                "refusing write to core terminal '{}': no matching runtime creation receipt for (core_id={}, address={}, created_ms={}); labels never authorize writes",
+                resolved.record.address,
+                resolved.info.endpoint_identity,
+                resolved.record.address,
+                resolved.record.created_ms
+            ),
+        )),
+        Err(error) => Err(CoreError::new(
+            "state_store_unavailable",
+            format!("cannot verify runtime creation receipt: {error}"),
+        )),
+    }
+}
+
+fn map_core_write_rpc_error(resp: &Value, socket_path: &Path, deadline: Instant) -> CoreError {
+    let mut err = map_core_rpc_error(resp, socket_path, deadline, false);
+    let kind = resp.get("kind").and_then(Value::as_str);
+    if kind == Some("status_mismatch") {
+        err.code = "status_mismatch".to_owned();
+        err.delivery_state = "not_delivered";
+        err.retryable = false;
+    } else if kind == Some("blocked") || err.code == "human_boundary_blocked" {
+        err.code = "human_boundary_blocked".to_owned();
+        err.delivery_state = "not_delivered";
+        err.retryable = false;
+    } else if err.delivery_state == "unknown" {
+        // Uncertain writes are NEVER retryable.
+        err.retryable = false;
+    }
+    err
+}
+
+// ---------------------------------------------------------------------------
+// Core write handlers (`terminal.run`, `terminal.send`, `terminal.keys`)
+// ---------------------------------------------------------------------------
+
+/// Handles `herdr_mcp.terminal.run` on the built-in local Core endpoint.
+pub(crate) fn handle_run(
+    core_config: &CoreEndpointConfig,
+    store: &mut StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_RUN_METHOD;
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "argv",
+            "cwd",
+            "name",
+            "labels",
+            "expected_generation",
+            "wait",
+            "keep",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = validate_false_or_omitted(
+        object,
+        "wait",
+        method,
+        "wait=true is unsupported on herdr_mcp.terminal.run; start asynchronously and observe with terminal.read",
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = validate_false_or_omitted(
+        object,
+        "keep",
+        method,
+        "keep=true is unsupported on herdr_mcp.terminal.run; runtime-created terminals disable keep recovery",
+    ) {
+        return err.into_json(method);
+    }
+
+    let Some(argv_items) = object.get("argv").and_then(Value::as_array) else {
+        return CoreError::new(
+            "invalid_params",
+            "herdr_mcp.terminal.run requires a non-empty 'argv' string array",
+        )
+        .into_json(method);
+    };
+    if argv_items.is_empty() || argv_items.len() > CORE_RUN_MAX_ARGV_ITEMS {
+        return CoreError::new(
+            "invalid_params",
+            format!("herdr_mcp.terminal.run 'argv' must have 1..={CORE_RUN_MAX_ARGV_ITEMS} items"),
+        )
+        .into_json(method);
+    }
+    let mut argv = Vec::with_capacity(argv_items.len());
+    let mut total_argv_bytes = 0usize;
+    for (idx, item) in argv_items.iter().enumerate() {
+        let Some(arg) = item.as_str() else {
+            return CoreError::new("invalid_params", "every 'argv' entry must be a string")
+                .into_json(method);
+        };
+        if idx == 0 && arg.trim().is_empty() {
+            return CoreError::new("invalid_params", "'argv[0]' must be a non-empty executable")
+                .into_json(method);
+        }
+        if arg.contains('\0') {
+            return CoreError::new(
+                "invalid_params",
+                "'argv' entries must not contain NUL bytes",
+            )
+            .into_json(method);
+        }
+        if arg.len() > CORE_RUN_MAX_ARG_BYTES {
+            return CoreError::new(
+                "invalid_params",
+                format!("'argv' entry exceeds {CORE_RUN_MAX_ARG_BYTES} bytes"),
+            )
+            .into_json(method);
+        }
+        total_argv_bytes = total_argv_bytes.saturating_add(arg.len());
+        if total_argv_bytes > CORE_RUN_MAX_TOTAL_ARGV_BYTES {
+            return CoreError::new(
+                "invalid_params",
+                format!("total 'argv' size exceeds {CORE_RUN_MAX_TOTAL_ARGV_BYTES} bytes"),
+            )
+            .into_json(method);
+        }
+        argv.push(arg.to_owned());
+    }
+
+    let Some(raw_cwd) = object.get("cwd").and_then(Value::as_str) else {
+        return CoreError::new(
+            "invalid_params",
+            "herdr_mcp.terminal.run requires a non-empty directory path 'cwd'",
+        )
+        .into_json(method);
+    };
+    let canonical_cwd = match validate_core_spawn_cwd(raw_cwd) {
+        Ok(path) => path,
+        Err(refusal) => {
+            let code = refusal
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("invalid_params");
+            let message = refusal
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("invalid cwd for herdr_mcp.terminal.run");
+            return CoreError::new(code, message).into_json(method);
+        }
+    };
+
+    let name = match object.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) if validate_core_terminal_name(raw) => Some(raw.clone()),
+        Some(_) => {
+            return CoreError::new(
+                "invalid_params",
+                "herdr_mcp.terminal.run 'name' must match [a-z0-9_.-]{1,32}",
+            )
+            .into_json(method);
+        }
+    };
+
+    let labels = match object.get("labels") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => {
+            if map.len() > CORE_RUN_MAX_LABELS {
+                return CoreError::new(
+                    "invalid_params",
+                    format!("herdr_mcp.terminal.run 'labels' may have at most {CORE_RUN_MAX_LABELS} entries"),
+                )
+                .into_json(method);
+            }
+            let mut validated = Map::new();
+            for (k, v) in map {
+                let Some(val) = v.as_str() else {
+                    return CoreError::new(
+                        "invalid_params",
+                        "herdr_mcp.terminal.run 'labels' values must be strings",
+                    )
+                    .into_json(method);
+                };
+                if k.is_empty()
+                    || k.len() > CORE_RUN_MAX_LABEL_BYTES
+                    || val.len() > CORE_RUN_MAX_LABEL_BYTES
+                    || k.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+                    || val.chars().any(char::is_control)
+                {
+                    return CoreError::new(
+                        "invalid_params",
+                        "herdr_mcp.terminal.run 'labels' keys/values must be bounded and control-free",
+                    )
+                    .into_json(method);
+                }
+                validated.insert(k.clone(), Value::String(val.to_owned()));
+            }
+            Some(validated)
+        }
+        Some(_) => {
+            return CoreError::new(
+                "invalid_params",
+                "herdr_mcp.terminal.run 'labels' must be an object of string values",
+            )
+            .into_json(method);
+        }
+    };
+
+    let expected_target = match optional_non_empty_string(object, "expected_generation", 256) {
+        Ok(None) => None,
+        Ok(Some(raw)) => match parse_expected_unix_target(&raw) {
+            Some(parsed) => Some(parsed),
+            None => {
+                return CoreError::new(
+                    "invalid_params",
+                    "expected_generation must be unix:<pid>:<dev>:<ino>:<core_id>",
+                )
+                .into_json(method);
+            }
+        },
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+    };
+
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+
+    let socket_path = match core_config {
+        CoreEndpointConfig::Configured(path) => path.as_path(),
+        CoreEndpointConfig::Unconfigured(reason) => {
+            return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
+        }
+        #[cfg(test)]
+        CoreEndpointConfig::Disabled => {
+            return CoreError::new(
+                "endpoint_not_registered",
+                "built-in core endpoint is not enabled in this router context",
+            )
+            .into_json(method);
+        }
+    };
+
+    if Instant::now() >= deadline {
+        return CoreError::deadline_exceeded(
+            "overall deadline exceeded before contacting the core endpoint",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            store,
+            argv,
+            canonical_cwd,
+            name,
+            labels,
+            expected_target,
+            socket_path,
+        );
+        return CoreError::new(
+            "herdr_core_windows_ipc_unverified",
+            "herdr-core terminal.run is fail-closed on non-Unix platforms",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(unix)]
+    {
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CORE_WRITE_RPC_TIMEOUT);
+        let mut session =
+            match CoreUnixSession::connect(socket_path, expected_target.as_ref(), remaining) {
+                Ok(session) => session,
+                Err(err) => return err.into_json(method),
+            };
+        if let Err(err) = session.require_method("terminal.run") {
+            return err.into_json(method);
+        }
+
+        let op_id = generate_run_op_id();
+        let reserved_at_ms = now_epoch_ms_u64();
+        let cwd_string = canonical_cwd.to_string_lossy().into_owned();
+        let gap = CoreSpawnGapRecord {
+            schema_version: 1,
+            op_id: op_id.clone(),
+            core_id: Some(session.info.endpoint_identity.clone()),
+            cwd: cwd_string.clone(),
+            since_ms: reserved_at_ms,
+        };
+        // Core ⑦: persist the launch reservation BEFORE transmitting `terminal.run`
+        // so any response loss or crash leaves an active SpawnGap in C1 topology and
+        // never lets unidentified new terminals be claimed.
+        if let Err(error) = reserve_run_gap(store, &gap) {
+            return CoreError::new(
+                "state_store_unavailable",
+                format!("cannot persist Core launch reservation before terminal.run: {error}"),
+            )
+            .into_json(method);
+        }
+
+        let mut rpc_params = Map::new();
+        rpc_params.insert("argv".to_owned(), json!(argv));
+        rpc_params.insert("cwd".to_owned(), json!(cwd_string));
+        rpc_params.insert("wait".to_owned(), json!(false));
+        rpc_params.insert("keep".to_owned(), json!(false));
+        rpc_params.insert("no_parent".to_owned(), json!(true));
+        rpc_params.insert("outlive_parent".to_owned(), json!(true));
+        rpc_params.insert("no_notify".to_owned(), json!(true));
+        if let Some(name) = name {
+            rpc_params.insert("name".to_owned(), json!(name));
+        }
+        if let Some(labels) = labels {
+            rpc_params.insert("labels".to_owned(), Value::Object(labels));
+        }
+
+        let call_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CORE_WRITE_RPC_TIMEOUT);
+        let raw =
+            match session.rpc_call_raw("terminal.run", Value::Object(rpc_params), call_timeout) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    if err.delivery_state == "not_delivered" {
+                        let _ = update_run_gap(store, &gap, "cleared", "not_delivered");
+                        return err.into_json(method);
+                    }
+                    let _ = update_run_gap(store, &gap, "pending", "receipt_lost");
+                    let mut payload = err.into_json(method);
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("op_id".to_owned(), json!(op_id));
+                        obj.insert("receipt_recorded".to_owned(), json!(false));
+                    }
+                    return payload;
+                }
+            };
+
+        let record = match parse_terminal_record(&raw) {
+            Ok(record) => record,
+            Err(err) => {
+                let _ = update_run_gap(store, &gap, "pending", "receipt_lost");
+                let mut payload = CoreError {
+                    code: err.code,
+                    message: err.message,
+                    retryable: false,
+                    delivery_state: "unknown",
+                }
+                .into_json(method);
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("op_id".to_owned(), json!(op_id));
+                    obj.insert("receipt_recorded".to_owned(), json!(false));
+                }
+                return payload;
+            }
+        };
+
+        let receipt = CoreCreationReceipt {
+            schema_version: 1,
+            op_id: op_id.clone(),
+            source: "terminal_run".to_owned(),
+            task_id: None,
+            core_id: session.info.endpoint_identity.clone(),
+            address: record.address.clone(),
+            created_ms: record.created_ms,
+            cwd: cwd_string.clone(),
+            recorded_at_ms: now_epoch_ms_u64(),
+        };
+        if let Err(error) = commit_run_receipt_atomic(store, &receipt, &gap) {
+            let _ = update_run_gap(store, &gap, "pending", "receipt_lost");
+            let mut payload = CoreError {
+                code: "creation_receipt_persist_failed".to_owned(),
+                message: format!(
+                    "terminal '{}' started on Core, but persisting creation receipt failed: {error}; terminal is not claimed",
+                    record.address
+                ),
+                retryable: false,
+                delivery_state: "unknown",
+            }
+            .into_json(method);
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("op_id".to_owned(), json!(op_id));
+                obj.insert("receipt_recorded".to_owned(), json!(false));
+            }
+            return payload;
+        }
+
+        let target = format!("core:{}", record.address);
+        let terminal_ref = record.terminal_ref(&session.info);
+        let object_generation = record.object_generation(&session.info.endpoint_identity);
+        json!({
+            "ok": true,
+            "runtime": "core",
+            "backend_kind": "core",
+            "backend_instance": CORE_BUILTIN_ALIAS,
+            "delivery_state": "delivered",
+            "fallback_allowed": false,
+            "op_id": op_id,
+            "receipt_recorded": true,
+            "creation_receipt": {
+                "op_id": receipt.op_id,
+                "core_id": receipt.core_id,
+                "address": receipt.address,
+                "created_ms": receipt.created_ms,
+            },
+            "endpoint_identity": session.info.endpoint_identity,
+            "endpoint_generation": session.info.endpoint_generation,
+            "pane_id": record.address,
+            "address": record.address,
+            "target": target,
+            "terminal_ref": terminal_ref,
+            "created_ms": record.created_ms,
+            "cwd": cwd_string,
+            "state": record.state,
+            "reported": record.reported,
+            "keep": record.keep,
+            "turn": record.turn,
+            "identity": {
+                "backend_kind": "core",
+                "backend_instance": CORE_BUILTIN_ALIAS,
+                "endpoint_identity": session.info.endpoint_identity,
+                "endpoint_generation": session.info.endpoint_generation,
+                "object_id": record.address,
+                "object_generation": object_generation,
+            },
+            "capabilities": capabilities_json(),
+        })
+    }
+}
+
+/// Handles `herdr_mcp.terminal.send` for a runtime-created Core terminal.
+pub(crate) fn handle_send(
+    core_config: &CoreEndpointConfig,
+    store: &StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_SEND_METHOD;
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "text",
+            "if",
+            "force",
+            "wait",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = validate_false_or_omitted(
+        object,
+        "force",
+        method,
+        "force=true is prohibited on herdr_mcp.terminal.send (human boundary)",
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = validate_false_or_omitted(
+        object,
+        "wait",
+        method,
+        "wait=true is unsupported on herdr_mcp.terminal.send; send asynchronously and observe with terminal.read",
+    ) {
+        return err.into_json(method);
+    }
+
+    let Some(text) = object.get("text").and_then(Value::as_str) else {
+        return CoreError::new(
+            "invalid_params",
+            "herdr_mcp.terminal.send requires a non-empty string 'text'",
+        )
+        .into_json(method);
+    };
+    if text.trim().is_empty() {
+        return CoreError::new(
+            "invalid_params",
+            "herdr_mcp.terminal.send 'text' must not be empty",
+        )
+        .into_json(method);
+    }
+    if text.len() > HC_TERMINAL_SEND_MAX_BYTES {
+        return CoreError::new(
+            "invalid_params",
+            format!("herdr_mcp.terminal.send 'text' exceeds {HC_TERMINAL_SEND_MAX_BYTES} bytes"),
+        )
+        .into_json(method);
+    }
+    if text.contains('\0') {
+        return CoreError::new(
+            "invalid_params",
+            "herdr_mcp.terminal.send 'text' must not contain NUL bytes",
+        )
+        .into_json(method);
+    }
+
+    let if_state = match object.get("if").and_then(Value::as_str) {
+        Some(state @ ("idle" | "working")) => state,
+        _ => {
+            return CoreError::new(
+                "invalid_params",
+                "herdr_mcp.terminal.send requires 'if' set to 'idle' or 'working'",
+            )
+            .into_json(method);
+        }
+    };
+
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+
+    let socket_path = match core_config {
+        CoreEndpointConfig::Configured(path) => path.as_path(),
+        CoreEndpointConfig::Unconfigured(reason) => {
+            return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
+        }
+        #[cfg(test)]
+        CoreEndpointConfig::Disabled => {
+            return CoreError::new(
+                "endpoint_not_registered",
+                "built-in core endpoint is not enabled in this router context",
+            )
+            .into_json(method);
+        }
+    };
+
+    let resolved = match resolve_single_terminal_for_write(socket_path, object, deadline) {
+        Ok(resolved) => resolved,
+        Err(err) => return err.into_json(method),
+    };
+    let receipt = match verify_owned_terminal_receipt(store, &resolved) {
+        Ok(receipt) => receipt,
+        Err(err) => return err.into_json(method),
+    };
+
+    // Core ②: terminals that do not report OSC 7501 are refused before sending.
+    if !resolved.record.reported {
+        return CoreError::new(
+            "status_mismatch",
+            format!(
+                "core terminal '{}' does not report OSC 7501 status; refusing conditional send",
+                resolved.record.address
+            ),
+        )
+        .into_json(method);
+    }
+
+    if Instant::now() >= deadline {
+        return CoreError::deadline_exceeded(
+            "overall deadline exceeded before sending to core terminal",
+        )
+        .into_json(method);
+    }
+
+    let selection = core_selection(socket_path);
+    let expected_target = json!(resolved.info.endpoint_generation);
+    let send_resp = send_core_terminal_rpc(
+        &selection,
+        &resolved.record.address,
+        text,
+        Some(&expected_target),
+        Some(if_state),
+    );
+    if send_resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        return map_core_write_rpc_error(&send_resp, socket_path, deadline).into_json(method);
+    }
+
+    let target = format!("core:{}", resolved.record.address);
+    let terminal_ref = resolved.record.terminal_ref(&resolved.info);
+    let object_generation = resolved
+        .record
+        .object_generation(&resolved.info.endpoint_identity);
+    json!({
+        "ok": true,
+        "runtime": "core",
+        "backend_kind": "core",
+        "backend_instance": CORE_BUILTIN_ALIAS,
+        "delivery_state": "delivered",
+        "fallback_allowed": false,
+        "endpoint_identity": resolved.info.endpoint_identity,
+        "endpoint_generation": resolved.info.endpoint_generation,
+        "pane_id": resolved.record.address,
+        "address": resolved.record.address,
+        "target": target,
+        "terminal_ref": terminal_ref,
+        "identity": {
+            "backend_kind": "core",
+            "backend_instance": CORE_BUILTIN_ALIAS,
+            "endpoint_identity": resolved.info.endpoint_identity,
+            "endpoint_generation": resolved.info.endpoint_generation,
+            "object_id": resolved.record.address,
+            "object_generation": object_generation,
+        },
+        "if": if_state,
+        "turn": send_resp.get("turn").cloned().unwrap_or(Value::Null),
+        "started": send_resp.get("started").cloned().unwrap_or(Value::Null),
+        "status": send_resp.get("status").cloned().unwrap_or(Value::Null),
+        "creation_receipt_op_id": receipt.op_id,
+        "capabilities": capabilities_json(),
+    })
+}
+
+/// Handles `herdr_mcp.terminal.keys` for a runtime-created Core terminal.
+pub(crate) fn handle_keys(
+    core_config: &CoreEndpointConfig,
+    store: &StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_KEYS_METHOD;
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "keys",
+            "allow_submit",
+            "allow_interrupt",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+
+    let allow_submit = match optional_bool_default_false(object, "allow_submit", method) {
+        Ok(v) => v,
+        Err(err) => return err.into_json(method),
+    };
+    let allow_interrupt = match optional_bool_default_false(object, "allow_interrupt", method) {
+        Ok(v) => v,
+        Err(err) => return err.into_json(method),
+    };
+    let keys = match validate_keys_arg(object, allow_submit, allow_interrupt) {
+        Ok(keys) => keys,
+        Err(err) => return err.into_json(method),
+    };
+
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+
+    let socket_path = match core_config {
+        CoreEndpointConfig::Configured(path) => path.as_path(),
+        CoreEndpointConfig::Unconfigured(reason) => {
+            return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
+        }
+        #[cfg(test)]
+        CoreEndpointConfig::Disabled => {
+            return CoreError::new(
+                "endpoint_not_registered",
+                "built-in core endpoint is not enabled in this router context",
+            )
+            .into_json(method);
+        }
+    };
+
+    let resolved = match resolve_single_terminal_for_write(socket_path, object, deadline) {
+        Ok(resolved) => resolved,
+        Err(err) => return err.into_json(method),
+    };
+    let receipt = match verify_owned_terminal_receipt(store, &resolved) {
+        Ok(receipt) => receipt,
+        Err(err) => return err.into_json(method),
+    };
+
+    if Instant::now() >= deadline {
+        return CoreError::deadline_exceeded(
+            "overall deadline exceeded before sending keys to core terminal",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (keys, receipt, socket_path);
+        return CoreError::new(
+            "herdr_core_windows_ipc_unverified",
+            "herdr-core terminal.keys is fail-closed on non-Unix platforms",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(unix)]
+    {
+        let expected_target = parse_expected_unix_target(&resolved.info.endpoint_generation);
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CORE_WRITE_RPC_TIMEOUT);
+        let mut session =
+            match CoreUnixSession::connect(socket_path, expected_target.as_ref(), remaining) {
+                Ok(session) => session,
+                Err(err) => return err.into_json(method),
+            };
+        if let Err(err) = session.require_method("terminal.keys") {
+            return err.into_json(method);
+        }
+
+        let call_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CORE_WRITE_RPC_TIMEOUT);
+        let raw = match session.rpc_call_raw(
+            "terminal.keys",
+            json!({
+                "terminal": resolved.record.address,
+                "keys": keys,
+            }),
+            call_timeout,
+        ) {
+            Ok(raw) => raw,
+            Err(err) => return err.into_json(method),
+        };
+
+        let target = format!("core:{}", resolved.record.address);
+        let terminal_ref = resolved.record.terminal_ref(&resolved.info);
+        let object_generation = resolved
+            .record
+            .object_generation(&resolved.info.endpoint_identity);
+        json!({
+            "ok": true,
+            "runtime": "core",
+            "backend_kind": "core",
+            "backend_instance": CORE_BUILTIN_ALIAS,
+            "delivery_state": "delivered",
+            "fallback_allowed": false,
+            "endpoint_identity": resolved.info.endpoint_identity,
+            "endpoint_generation": resolved.info.endpoint_generation,
+            "pane_id": resolved.record.address,
+            "address": resolved.record.address,
+            "target": target,
+            "terminal_ref": terminal_ref,
+            "identity": {
+                "backend_kind": "core",
+                "backend_instance": CORE_BUILTIN_ALIAS,
+                "endpoint_identity": resolved.info.endpoint_identity,
+                "endpoint_generation": resolved.info.endpoint_generation,
+                "object_id": resolved.record.address,
+                "object_generation": object_generation,
+            },
+            "keys_sent": keys.len(),
+            "turn": raw.get("turn").cloned().unwrap_or(Value::Null),
+            "status": raw.get("status").cloned().unwrap_or(Value::Null),
+            "creation_receipt_op_id": receipt.op_id,
+            "capabilities": capabilities_json(),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Receipt-verified Core cleanup gate (used by `prompt.rs::task_reclaim`)
+// ---------------------------------------------------------------------------
+
+/// Verifies that a live Core endpoint and terminal match the durable creation
+/// receipt (`core_id`, `address`, `created_ms`) BEFORE any cleanup RPC
+/// (`terminal.kill`/`terminal.rm`) may run. Labels never authorize or substitute
+/// for a creation receipt. Returns the verified listener `target_ref`
+/// (`unix:<pid>:<dev>:<ino>:<core_id>`) so the subsequent reclaim call stays
+/// pinned to the exact same Core listener.
+pub(crate) fn verify_owned_terminal_for_reclaim(
+    selection: &RuntimeBackendSelection,
+    receipt: &CoreCreationReceipt,
+    expected_core_target: Option<&Value>,
+) -> Result<String, Value> {
+    let method = "herdr_mcp.agent.task.reclaim";
+    let fail = |code: &str, message: String| {
+        json!({
+            "ok": false,
+            "code": code,
+            "message": message,
+            "runtime": "herdr-core",
+            "terminal": receipt.address,
+            "delivery_state": "not_delivered",
+            "fallback_allowed": false,
+            "retryable": false,
+        })
+    };
+    if let Err(err) = check_readonly_guard(method) {
+        return Err(fail(&err.code, err.message));
+    }
+    let expected_target = match expected_core_target {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => match parse_expected_unix_target(raw) {
+            Some(parsed) => Some(parsed),
+            None => {
+                return Err(fail(
+                    "invalid_params",
+                    "expected_core_target must be unix:<pid>:<dev>:<ino>:<core_id>".to_owned(),
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(fail(
+                "invalid_params",
+                "expected_core_target must be a string".to_owned(),
+            ));
+        }
+    };
+
+    let socket_path = match selection.herdr_core_socket.as_deref() {
+        Some(path) => path.to_path_buf(),
+        None => match crate::runtime_adapter::EnvOverrides::from_process()
+            .and_then(|env| crate::runtime_adapter::resolve_herdr_core_socket_path(None, &env))
+        {
+            Ok(path) => path,
+            Err(reason) => return Err(fail("herdr_core_socket_unconfigured", reason)),
+        },
+    };
+
+    #[cfg(not(unix))]
+    {
+        let _ = (expected_target, socket_path);
+        return Err(fail(
+            "herdr_core_windows_ipc_unverified",
+            "herdr-core reclaim is fail-closed on non-Unix platforms".to_owned(),
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        let mut session = CoreUnixSession::connect(
+            &socket_path,
+            expected_target.as_ref(),
+            CORE_WRITE_RPC_TIMEOUT,
+        )
+        .map_err(|err| fail(&err.code, err.message))?;
+        session
+            .require_method("terminal.get")
+            .map_err(|err| fail(&err.code, err.message))?;
+        if session.info.endpoint_identity != receipt.core_id {
+            return Err(fail(
+                "creation_receipt_mismatch",
+                format!(
+                    "refusing to reclaim '{}': live core_id '{}' does not match creation receipt core_id '{}'",
+                    receipt.address, session.info.endpoint_identity, receipt.core_id
+                ),
+            ));
+        }
+
+        let live_raw = session
+            .rpc_call_raw(
+                "terminal.get",
+                json!({ "terminal": receipt.address }),
+                CORE_WRITE_RPC_TIMEOUT,
+            )
+            .map_err(|err| fail(&err.code, err.message))?;
+        let live = parse_terminal_record(&live_raw).map_err(|err| {
+            fail(
+                "terminal_identity_unverified",
+                format!(
+                    "refusing to reclaim '{}': cannot verify live terminal identity ({})",
+                    receipt.address, err.message
+                ),
+            )
+        })?;
+        if live.address != receipt.address || live.created_ms != receipt.created_ms {
+            return Err(fail(
+                "creation_receipt_mismatch",
+                format!(
+                    "refusing to reclaim '{}': live terminal ({}, created_ms={}) does not match creation receipt ({}, created_ms={})",
+                    receipt.address,
+                    live.address,
+                    live.created_ms,
+                    receipt.address,
+                    receipt.created_ms
+                ),
+            ));
+        }
+        Ok(session.info.endpoint_generation)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1312,5 +3296,94 @@ mod tests {
         // Zero pid in endpoint_generation is rejected.
         let zero_pid = "core_ref_v1|core|aaaa|unix:0:1:2:aaaa|t1|1796354951470";
         assert!(parse_core_terminal_ref(zero_pid).is_err());
+    }
+
+    #[test]
+    fn validates_keys_and_separate_submit_interrupt_authorization() {
+        let normal = json!({"keys": ["a", "b", "esc", "up", "alt+x"]});
+        let obj = normal.as_object().unwrap();
+        assert_eq!(
+            validate_keys_arg(obj, false, false).unwrap(),
+            vec!["a", "b", "esc", "up", "alt+x"]
+        );
+
+        let submit = json!({"keys": ["a", "enter"]});
+        let submit_err = validate_keys_arg(submit.as_object().unwrap(), false, false).unwrap_err();
+        assert_eq!(submit_err.code, "submit_key_authorization_required");
+        assert!(validate_keys_arg(submit.as_object().unwrap(), true, false).is_ok());
+
+        let ctrl_m = json!({"keys": ["ctrl+m"]});
+        assert_eq!(
+            validate_keys_arg(ctrl_m.as_object().unwrap(), false, false)
+                .unwrap_err()
+                .code,
+            "submit_key_authorization_required"
+        );
+
+        let interrupt = json!({"keys": ["ctrl+c"]});
+        let int_err = validate_keys_arg(interrupt.as_object().unwrap(), false, false).unwrap_err();
+        assert_eq!(int_err.code, "interrupt_key_authorization_required");
+        assert!(validate_keys_arg(interrupt.as_object().unwrap(), false, true).is_ok());
+
+        let bad = json!({"keys": ["ctrl+ctrl+c"]});
+        assert_eq!(
+            validate_keys_arg(bad.as_object().unwrap(), true, true)
+                .unwrap_err()
+                .code,
+            "invalid_params"
+        );
+    }
+
+    #[test]
+    fn creation_receipt_and_spawn_gap_roundtrip_and_c1_projection() {
+        let mut store = StateStore::open(":memory:").unwrap();
+        let gap = CoreSpawnGapRecord {
+            schema_version: 1,
+            op_id: "op_gap_1".to_owned(),
+            core_id: Some("core_a".to_owned()),
+            cwd: "/tmp/proj-a".to_owned(),
+            since_ms: 1_700_000_000_000,
+        };
+        reserve_run_gap(&mut store, &gap).unwrap();
+        let (owned, gaps) = list_runtime_core_ownership(&store).unwrap();
+        assert!(owned.is_empty());
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].cwd, PathBuf::from("/tmp/proj-a"));
+        assert_eq!(gaps[0].since_ms, 1_700_000_000_000);
+
+        let receipt = CoreCreationReceipt {
+            schema_version: 1,
+            op_id: "op_gap_1".to_owned(),
+            source: "terminal_run".to_owned(),
+            task_id: None,
+            core_id: "core_a".to_owned(),
+            address: "t7".to_owned(),
+            created_ms: 1_700_000_000_050,
+            cwd: "/tmp/proj-a".to_owned(),
+            recorded_at_ms: 1_700_000_000_060,
+        };
+        commit_run_receipt_atomic(&mut store, &receipt, &gap).unwrap();
+
+        assert_eq!(
+            find_matching_creation_receipt(&store, "core_a", "t7", 1_700_000_000_050)
+                .unwrap()
+                .as_ref()
+                .map(|r| r.op_id.as_str()),
+            Some("op_gap_1")
+        );
+        // Mismatched core_id or created_ms never matches.
+        assert!(
+            find_matching_creation_receipt(&store, "core_b", "t7", 1_700_000_000_050)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            find_matching_creation_receipt(&store, "core_a", "t7", 1_700_000_000_051)
+                .unwrap()
+                .is_none()
+        );
+        let (owned, gaps) = list_runtime_core_ownership(&store).unwrap();
+        assert!(owned.contains("t7"));
+        assert!(gaps.is_empty());
     }
 }

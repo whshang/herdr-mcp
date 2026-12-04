@@ -20,11 +20,12 @@ use super::{
     GITHUB_STATUS_METHOD, LOCAL_DESCRIBE_METHOD, LOCAL_LIST_METHOD, LOCAL_LOAD_METHOD,
     ORCHESTRATION_LEASE_ACQUIRE_METHOD, ORCHESTRATION_LEASE_LIST_METHOD,
     ORCHESTRATION_LEASE_RELEASE_METHOD, ORCHESTRATION_LEASE_RENEW_METHOD, PLANNING_ADVISE_METHOD,
-    REQUEST_STATUS_METHOD, TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD, TERMINAL_SEARCH_METHOD,
-    TEXT_READ_METHOD, TEXT_WRITE_METHOD, VALIDATION_ADVISE_METHOD,
-    WORK_MEMORY_APPEND_EVIDENCE_METHOD, WORK_MEMORY_APPEND_TURN_METHOD, WORK_MEMORY_BIND_METHOD,
-    WORK_MEMORY_CHECKPOINT_PUT_METHOD, WORK_MEMORY_RESUME_METHOD, WORK_MEMORY_SEARCH_METHOD,
-    WORK_PICKUP_METHOD, WORKSTATION_PREFLIGHT_METHOD, X_SEARCH_POSTS_METHOD, X_THREAD_READ_METHOD,
+    REQUEST_STATUS_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD,
+    TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD, TEXT_READ_METHOD,
+    TEXT_WRITE_METHOD, VALIDATION_ADVISE_METHOD, WORK_MEMORY_APPEND_EVIDENCE_METHOD,
+    WORK_MEMORY_APPEND_TURN_METHOD, WORK_MEMORY_BIND_METHOD, WORK_MEMORY_CHECKPOINT_PUT_METHOD,
+    WORK_MEMORY_RESUME_METHOD, WORK_MEMORY_SEARCH_METHOD, WORK_PICKUP_METHOD,
+    WORKSTATION_PREFLIGHT_METHOD, X_SEARCH_POSTS_METHOD, X_THREAD_READ_METHOD,
 };
 use crate::prompt::{
     AGENT_TASK_ACK_METHOD, AGENT_TASK_DISPATCH_METHOD, AGENT_TASK_INBOX_METHOD,
@@ -1392,12 +1393,12 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "read_only",
-            "description": "Explicit read-only literal substring search over bounded plain-text snapshots of registered local tmux panes and Rex terminal blocks. Without a target it aggregates every registered endpoint under one shared deadline with bounded partial failures; matches carry backend_instance, hashed endpoint_identity, terminal_ref and snapshot ids. fallback_allowed=false.",
+            "description": "Explicit read-only literal substring search over bounded plain-text snapshots of terminal backends. Bare search covers only user-registered tmux/Rex endpoints; built-in Core ('core') and Herdr TUI ('tui') require an explicit backend_instance, target, or terminal_ref. fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
                     "backend_instance": {"type": ["string", "null"], "maxLength": 64},
-                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Optional single-target scope: canonical tmux/rex target or exact human selector; session-wide rex canonical targets are accepted."},
+                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Optional single-target scope: canonical core/tui/tmux/rex target or exact human selector; session-wide rex canonical targets are accepted."},
                     "terminal_ref": {"type": ["string", "null"], "maxLength": 512},
                     "expected_generation": {"type": ["string", "null"], "maxLength": 256},
                     "query": {"type": "string", "minLength": 1, "maxLength": 512},
@@ -1409,6 +1410,82 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                     "max_panes": {"type": ["integer", "null"], "minimum": 1, "maximum": 50}
                 },
                 "required": ["query"],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": TERMINAL_RUN_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "write",
+            "description": "Start a runtime-owned terminal on the built-in local Herdr Core backend ('core') with explicit argv and canonical cwd, persisting a durable creation receipt ({core_id, address, created_ms, op_id}). Labels never authorize ownership. wait=true and keep=true are refused; non-Core backends and missing backend_instance fail closed with write_refused. Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"]},
+                    "backend_instance": {"type": "string", "enum": ["core"], "description": "Must be 'core' in this slice; omitted or non-Core backends fail closed with write_refused."},
+                    "argv": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "items": {"type": "string", "maxLength": 4096},
+                        "description": "Executable and arguments (no raw shell line string)."
+                    },
+                    "cwd": {"type": "string", "minLength": 1, "maxLength": 4096, "description": "Existing non-credential directory path."},
+                    "name": {"type": ["string", "null"], "maxLength": 32},
+                    "labels": {"type": ["object", "null"], "additionalProperties": {"type": "string", "maxLength": 128}},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256},
+                    "wait": {"type": ["boolean", "null"], "enum": [false, null]},
+                    "keep": {"type": ["boolean", "null"], "enum": [false, null]}
+                },
+                "required": ["backend_instance", "argv", "cwd"],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": TERMINAL_SEND_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "write",
+            "description": "Conditional text send to a runtime-created Herdr Core terminal verified by durable creation receipt ({core_id, address, created_ms, op_id}). Requires 'if' ('idle'|'working'), rejects non-OSC-7501 terminals, rejects stale core_ref_v1 endpoint generations, locks force=false and wait=false, respects HERDR_MCP_READONLY, and shares its Core send RPC with legacy core: dispatch. Non-Core backends fail closed with write_refused. fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"]},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64},
+                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'core:<address>'."},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Fresh generation-bound 'core_ref_v1|...' reference; stale endpoint_generation is refused for write."},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256},
+                    "text": {"type": "string", "minLength": 1, "maxLength": 65536},
+                    "if": {"type": "string", "enum": ["idle", "working"], "description": "Required Core conditional state check ('idle' or 'working')."},
+                    "force": {"type": ["boolean", "null"], "enum": [false, null]},
+                    "wait": {"type": ["boolean", "null"], "enum": [false, null]}
+                },
+                "required": ["text", "if"],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": TERMINAL_KEYS_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "write",
+            "description": "Send approved named keys to a runtime-created Herdr Core terminal verified by durable creation receipt ({core_id, address, created_ms, op_id}). Rejects stale core_ref_v1 endpoint generations, requires explicit allow_submit=true for submit keys (enter/return/ctrl+m/ctrl+j) and allow_interrupt=true for interrupt keys (ctrl+c/ctrl+d/ctrl+z/ctrl+\\), respects HERDR_MCP_READONLY. Non-Core backends fail closed with write_refused. fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"]},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64},
+                    "target": {"type": ["string", "null"], "maxLength": 256},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256},
+                    "keys": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 32}
+                    },
+                    "allow_submit": {"type": ["boolean", "null"]},
+                    "allow_interrupt": {"type": ["boolean", "null"]}
+                },
+                "required": ["keys"],
                 "empty": false
             }
         }),
