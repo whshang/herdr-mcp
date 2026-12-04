@@ -55,7 +55,7 @@ pub struct UpdateJobRecord {
 #[derive(Debug)]
 pub struct UpdateStore {
     conn: Connection,
-    _guard: fs::File,
+    _guard: MaintenanceLock,
 }
 
 impl UpdateStore {
@@ -356,7 +356,16 @@ fn read_schema_version(conn: &Connection) -> Result<i64, String> {
     }
 }
 
-pub fn maintenance_lock(paths: &RuntimePaths, exclusive: bool) -> Result<fs::File, String> {
+#[derive(Debug)]
+pub struct MaintenanceLock(fs::File);
+
+impl Drop for MaintenanceLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub fn maintenance_lock(paths: &RuntimePaths, exclusive: bool) -> Result<MaintenanceLock, String> {
     ensure_real_dir(&paths.config_dir)?;
     let dir = paths.config_dir.join("update");
     ensure_real_dir(&dir)?;
@@ -373,7 +382,7 @@ pub fn maintenance_lock(paths: &RuntimePaths, exclusive: bool) -> Result<fs::Fil
         guard.try_lock_shared()
     }
     .map_err(|e| format!("update store is in use; cannot acquire maintenance lock: {e}"))?;
-    Ok(guard)
+    Ok(MaintenanceLock(guard))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -531,6 +540,42 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(unix)]
+    #[test]
+    fn released_maintenance_lock_allows_open_before_forked_child_exits() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (root, paths) = fixture();
+        let guard = maintenance_lock(&paths, true).unwrap();
+        assert!(UpdateStore::open(&paths).is_err());
+        let (parent, child) = UnixStream::pair().unwrap();
+        child
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let parent_fd = parent.as_raw_fd();
+        let child_fd = child.as_raw_fd();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                libc::close(parent_fd);
+                let mut byte = 0u8;
+                let result = libc::read(child_fd, (&mut byte as *mut u8).cast(), 1);
+                libc::_exit(if result == 0 { 0 } else { 1 });
+            }
+        }
+        drop(child);
+        drop(guard);
+        let reopened = UpdateStore::open(&paths);
+        parent.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0);
+        drop(reopened.unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn fixture() -> (std::path::PathBuf, RuntimePaths) {
         let root = std::env::temp_dir().join(format!(
