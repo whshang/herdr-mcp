@@ -82,8 +82,11 @@ pub const CORE_TERMINALS_SEND_METHOD: &str = "herdr_mcp.core.terminals.send";
 pub const TERMINAL_LIST_METHOD: &str = "herdr_mcp.terminal.list";
 pub const TERMINAL_READ_METHOD: &str = "herdr_mcp.terminal.read";
 pub const TERMINAL_SEARCH_METHOD: &str = "herdr_mcp.terminal.search";
+pub const TERMINAL_RUN_METHOD: &str = "herdr_mcp.terminal.run";
+pub const TERMINAL_SEND_METHOD: &str = "herdr_mcp.terminal.send";
+pub const TERMINAL_KEYS_METHOD: &str = "herdr_mcp.terminal.keys";
 
-/// Slice-1 read-only tmux methods. Their admission is local-loopback only, and
+/// Read-only terminal methods. Their admission is local-loopback only, and
 /// that admission runs before any request-ledger replay so a relayed caller
 /// can never read back a settled local result.
 pub fn is_terminal_readonly_method(method: &str) -> bool {
@@ -93,10 +96,19 @@ pub fn is_terminal_readonly_method(method: &str) -> bool {
     )
 }
 
+/// Core-only write verbs currently opened in the `herdr_mcp.terminal.*`
+/// namespace (1.5 slice B4). Non-Core backends and every other write-shaped
+/// verb in this namespace continue to fail closed with `write_refused`.
+pub fn is_terminal_write_method(method: &str) -> bool {
+    matches!(
+        method,
+        TERMINAL_RUN_METHOD | TERMINAL_SEND_METHOD | TERMINAL_KEYS_METHOD
+    )
+}
+
 /// Any method inside the `herdr_mcp.terminal.*` namespace, including write
-/// verbs and unknown verbs. The namespace as a whole is a read-only contract:
-/// everything outside the three read methods is an explicit refusal, and the
-/// loopback admission gate covers the whole namespace identically.
+/// verbs and unknown verbs. The loopback admission gate covers the whole
+/// namespace identically before any ledger lookup or backend interaction.
 pub fn is_terminal_namespace_method(method: &str) -> bool {
     method.starts_with("herdr_mcp.terminal.")
 }

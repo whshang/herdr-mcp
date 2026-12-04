@@ -36,7 +36,8 @@ use crate::config::{Config, TerminalsConfig};
 use crate::core_terminal::{self, CORE_BUILTIN_ALIAS, CORE_REF_PREFIX, CoreEndpointConfig};
 use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
-    TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD, TERMINAL_SEARCH_METHOD,
+    TERMINAL_KEYS_METHOD, TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD, TERMINAL_RUN_METHOD,
+    TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
 };
 use crate::rex_terminal::{self, RexEndpoint};
 use crate::runtime_adapter::{AdmittedBackendConfig, EnvOverrides, resolve_herdr_core_socket_path};
@@ -214,11 +215,10 @@ pub fn terminal_readonly_call(
 }
 
 /// Namespace entrypoint used by `herdr_call` dispatch: the three read methods
-/// route to backends; every other verb in the `herdr_mcp.terminal.*` namespace
-/// — write-shaped or unknown — is an explicit structured refusal shaped BEFORE
-/// any backend process or socket is ever touched. The backends are strictly
-/// read-only: writes, input, resize, attach-mutation, split/kill, data channels
-/// and CLI capture are all out of contract.
+/// route across all configured backends; `terminal.{run,send,keys}` route to
+/// the built-in Core backend with strict receipt-based ownership admission (B4)
+/// while non-Core backends and every other write-shaped or unknown verb fail
+/// closed with `write_refused` before any backend interaction.
 pub fn terminal_namespace_call(
     admitted_config: Option<&AdmittedBackendConfig>,
     method: &str,
@@ -227,7 +227,93 @@ pub fn terminal_namespace_call(
     if crate::progressive_skills::is_terminal_readonly_method(method) {
         return terminal_readonly_call(admitted_config, method, params);
     }
+    if crate::progressive_skills::is_terminal_write_method(method) {
+        return terminal_write_call(admitted_config, method, params);
+    }
     terminal_write_refusal(method)
+}
+
+/// Core-only write entrypoint for `herdr_mcp.terminal.{run,send,keys}` (B4).
+/// Non-Core backends and calls without an explicit Core selector fail closed
+/// with `write_refused` before touching any backend or state store.
+fn terminal_write_call(
+    admitted_config: Option<&AdmittedBackendConfig>,
+    method: &str,
+    params: &Value,
+) -> Value {
+    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+    let Some(object) = params.as_object() else {
+        return router_error_json(
+            method,
+            "invalid_params",
+            format!("{method} params must be a JSON object"),
+        );
+    };
+    if let Err(err) = reject_cross_machine(object) {
+        return router_error_json(method, err.code, err.message);
+    }
+
+    if method == TERMINAL_RUN_METHOD {
+        let alias = match optional_endpoint_alias(object, "backend_instance") {
+            Ok(alias) => alias,
+            Err(err) => return router_error_json(method, err.code, err.message),
+        };
+        if alias.as_deref() != Some(CORE_BUILTIN_ALIAS) {
+            return terminal_write_refusal(method);
+        }
+        let config = match load_config(admitted_config) {
+            Ok(config) => config,
+            Err(error) => return router_error_json(method, "config_load_failed", error),
+        };
+        let core_config = resolve_builtin_core_config(&config);
+        let mut store = match core_terminal::open_default_state_store() {
+            Ok(store) => store,
+            Err(error) => return router_error_json(method, "state_store_unavailable", error),
+        };
+        return core_terminal::handle_run(&core_config, &mut store, object, deadline);
+    }
+
+    // `terminal.send` and `terminal.keys`: refuse bare calls with no backend/target hint.
+    let has_any_selector = object.get("target").is_some_and(|v| !v.is_null())
+        || object.get("terminal_ref").is_some_and(|v| !v.is_null())
+        || object.get("backend_instance").is_some_and(|v| !v.is_null())
+        || object
+            .get("expected_generation")
+            .is_some_and(|v| !v.is_null());
+    if !has_any_selector {
+        return terminal_write_refusal(method);
+    }
+
+    let config = match load_config(admitted_config) {
+        Ok(config) => config,
+        Err(error) => return router_error_json(method, "config_load_failed", error),
+    };
+    let core_config = resolve_builtin_core_config(&config);
+    let tui_config = resolve_builtin_tui_config();
+    match discriminate_single_route(&config.terminals, &core_config, &tui_config, object) {
+        Ok(SingleRoute::Core) => {
+            let store = match core_terminal::open_default_state_store() {
+                Ok(store) => store,
+                Err(error) => return router_error_json(method, "state_store_unavailable", error),
+            };
+            match method {
+                TERMINAL_SEND_METHOD => {
+                    core_terminal::handle_send(&core_config, &store, object, deadline)
+                }
+                TERMINAL_KEYS_METHOD => {
+                    core_terminal::handle_keys(&core_config, &store, object, deadline)
+                }
+                _ => terminal_write_refusal(method),
+            }
+        }
+        Ok(SingleRoute::Tmux | SingleRoute::Rex(_) | SingleRoute::Tui) => {
+            terminal_write_refusal(method)
+        }
+        Err(err) if err.code == "invalid_target" => {
+            router_error_json(method, err.code, err.message)
+        }
+        Err(_) => terminal_write_refusal(method),
+    }
 }
 
 /// Explicit refusal for write-shaped and unknown verbs in the terminal
@@ -249,7 +335,7 @@ pub fn terminal_write_refusal(method: &str) -> Value {
         "fallback_allowed": false,
         "delivery_state": "not_delivered",
         "retryable": false,
-        "message": format!("terminal backends are strictly read-only in this slice; refusing '{sanitized}'. Writes, input, resize, attach-mutation, data channels and CLI capture are out of contract"),
+        "message": format!("terminal writes are open only for Core terminals created by this runtime (terminal.run/keys/send bound to a durable creation receipt); refusing '{sanitized}'. Non-Core backends and other write verbs (input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
         "incomplete": false,
         "deadline_exceeded": false,
         "capabilities": capabilities_json(),
@@ -4349,8 +4435,8 @@ mod tests {
     /// Main-path acceptance on a real isolated `hc` instance (never the user's
     /// live Core): list/read/search through `herdr_mcp.terminal.*`, verify
     /// `core.id` + listener fingerprint + `core_ref_v1`, restart Core and prove
-    /// old refs re-resolve for read with visible generation change while write
-    /// verbs remain refused.
+    /// old refs re-resolve for read with visible generation change while
+    /// Core-only write verbs without a Core selector remain refused.
     #[cfg(unix)]
     #[test]
     fn core_backend_list_read_search_and_restart_reresolve_on_isolated_hc() {
@@ -4561,10 +4647,14 @@ mod tests {
         );
         assert_eq!(obj_pin["ok"], json!(true), "{obj_pin}");
 
-        // 4. Write verbs with old or new core_ref_v1 are refused before touching Core.
+        // 4. Write verbs without a Core selector are refused before touching Core: `terminal.run`
+        // is supported only with `backend_instance: "core"` (it requires the Core creation
+        // receipt), and `terminal.{write,send_text,send_keys}` are not runtime verbs at all, so a
+        // call carrying only `terminal_ref` is refused with `write_refused` and never routed.
+        // `terminal.send` with a stale core_ref_v1 (and no creation receipt / missing `if`) is
+        // refused with `delivery_state: "not_delivered"`.
         for verb in [
             "herdr_mcp.terminal.write",
-            "herdr_mcp.terminal.send",
             "herdr_mcp.terminal.send_text",
             "herdr_mcp.terminal.send_keys",
             "herdr_mcp.terminal.run",
@@ -4578,6 +4668,18 @@ mod tests {
             assert_eq!(refused["code"], json!("write_refused"), "{verb}: {refused}");
             assert_eq!(refused["delivery_state"], json!("not_delivered"));
         }
+        let stale_send = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({"terminal_ref": old_ref, "text": "nope", "if": "idle"}),
+        );
+        assert_eq!(stale_send["ok"], json!(false), "{stale_send}");
+        assert_eq!(
+            stale_send["code"],
+            json!("stale_generation"),
+            "{stale_send}"
+        );
+        assert_eq!(stale_send["delivery_state"], json!("not_delivered"));
     }
 
     /// Key-failure-path & G6 isolation test:
@@ -5814,5 +5916,1141 @@ mod tests {
         let _ = server_thread.join();
         drop(rex_server);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -----------------------------------------------------------------------
+    // 1.5 Slice B4: Core write acceptance tests (isolated hc only)
+    // -----------------------------------------------------------------------
+
+    #[cfg(unix)]
+    struct RestoreEnvVar {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl RestoreEnvVar {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key, previous }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                std::env::remove_var(key);
+            }
+            Self { key, previous }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestoreEnvVar {
+        fn drop(&mut self) {
+            unsafe {
+                match self.previous.take() {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn b4_admitted_for_hc(hc: &IsolatedHcServer) -> (AdmittedBackendConfig, std::path::PathBuf) {
+        let socket_str = hc.socket_path().to_string_lossy().into_owned();
+        let config_path = hc.state_dir.join("config.json");
+        let cfg = Config {
+            runtime_herdr_core_socket: Some(socket_str),
+            ..Default::default()
+        };
+        std::fs::write(&config_path, cfg.render()).unwrap();
+        let state_dir = hc.state_dir.join("mcp-state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+        (admitted, state_dir)
+    }
+
+    #[cfg(unix)]
+    fn wait_core_terminal_status(
+        admitted: &AdmittedBackendConfig,
+        address: &str,
+        expected_status: &str,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let listed = terminal_namespace_call(
+                Some(admitted),
+                TERMINAL_LIST_METHOD,
+                &json!({"backend_instance": "core"}),
+            );
+            if let Some(items) = listed["terminals"].as_array()
+                && items.iter().any(|item| {
+                    item["address"].as_str() == Some(address)
+                        && item["reported"].as_bool() == Some(true)
+                        && item["status"].as_str() == Some(expected_status)
+                })
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("timed out waiting for core:{address} to report OSC 7501 status={expected_status}");
+    }
+
+    #[cfg(unix)]
+    fn read_core_text(admitted: &AdmittedBackendConfig, target: &str) -> String {
+        let resp = terminal_namespace_call(
+            Some(admitted),
+            TERMINAL_READ_METHOD,
+            &json!({"target": target, "lines": 200}),
+        );
+        assert_eq!(resp["ok"], json!(true), "read failed: {resp}");
+        resp["text"].as_str().unwrap_or_default().to_owned()
+    }
+
+    #[cfg(unix)]
+    fn get_core_turn(admitted: &AdmittedBackendConfig, address: &str) -> Option<u64> {
+        let listed = terminal_namespace_call(
+            Some(admitted),
+            TERMINAL_LIST_METHOD,
+            &json!({"backend_instance": "core"}),
+        );
+        listed["terminals"].as_array().and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["address"].as_str() == Some(address))
+                .and_then(|item| item["turn"].as_u64())
+        })
+    }
+
+    /// Core ①: on real isolated `hc`, `terminal.send` with `if` under state flip
+    /// and concurrency never types when status mismatches (verified by readback).
+    #[cfg(unix)]
+    #[test]
+    fn b4_core_1_if_status_flip_concurrency_refuses_mismatch_without_typing() {
+        let Some(hc_bin) = resolve_hc_binary_for_test() else {
+            eprintln!("SKIPPED: hc binary not installed");
+            return;
+        };
+        let _env_guard = crate::test_env::lock();
+        let hc = IsolatedHcServer::start(hc_bin, "b4c1");
+        let (admitted, state_dir) = b4_admitted_for_hc(&hc);
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
+        let work_dir = hc.state_dir.join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let flip_flag = work_dir.join("flip-working");
+        // Emits OSC 7501 idle; when flip-working file appears, flips to working and reads stdin.
+        let script = format!(
+            "printf '\\033]7501;state=idle\\007'; \
+             while [ ! -f '{}' ]; do sleep 0.02; done; \
+             printf '\\033]7501;state=working\\007'; \
+             cat",
+            flip_flag.display()
+        );
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "argv": ["sh", "-c", script],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(created["delivery_state"], json!("delivered"));
+        assert_eq!(created["receipt_recorded"], json!(true));
+        let addr = created["address"].as_str().unwrap().to_owned();
+        let target = format!("core:{addr}");
+        let fresh_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        wait_core_terminal_status(&admitted, &addr, "idle");
+
+        // Mismatch while idle (`if="working"`) -> status_mismatch, zero input typed.
+        let mismatch = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "terminal_ref": fresh_ref,
+                "text": "MUST_NOT_APPEAR_WHILE_IDLE",
+                "if": "working",
+            }),
+        );
+        assert_eq!(mismatch["ok"], json!(false), "{mismatch}");
+        assert_eq!(mismatch["code"], json!("status_mismatch"), "{mismatch}");
+        assert_eq!(mismatch["delivery_state"], json!("not_delivered"));
+        assert!(!read_core_text(&admitted, &target).contains("MUST_NOT_APPEAR_WHILE_IDLE"));
+
+        // Flip to working concurrently and verify `if="idle"` refuses without typing.
+        std::fs::write(&flip_flag, "1").unwrap();
+        wait_core_terminal_status(&admitted, &addr, "working");
+        let after_flip = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "terminal_ref": fresh_ref,
+                "text": "MUST_NOT_APPEAR_AFTER_FLIP",
+                "if": "idle",
+            }),
+        );
+        assert_eq!(after_flip["ok"], json!(false), "{after_flip}");
+        assert_eq!(after_flip["code"], json!("status_mismatch"), "{after_flip}");
+        assert_eq!(after_flip["delivery_state"], json!("not_delivered"));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!read_core_text(&admitted, &target).contains("MUST_NOT_APPEAR_AFTER_FLIP"));
+
+        // Matching `if="working"` succeeds and delivers text to `cat`.
+        let matched = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "terminal_ref": fresh_ref,
+                "text": "B4_MATCHED_WORKING_OK",
+                "if": "working",
+            }),
+        );
+        assert_eq!(matched["ok"], json!(true), "{matched}");
+        assert_eq!(matched["delivery_state"], json!("delivered"));
+        let wait_until = Instant::now() + Duration::from_secs(3);
+        let mut saw_matched = false;
+        while Instant::now() < wait_until {
+            if read_core_text(&admitted, &target).contains("B4_MATCHED_WORKING_OK") {
+                saw_matched = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(saw_matched, "matched conditional send must reach terminal");
+        assert!(!read_core_text(&admitted, &target).contains("MUST_NOT_APPEAR"));
+    }
+
+    /// Core ②: non-OSC-7501 program refuses `terminal.send` (both without `if`
+    /// and with `if`) with zero input, and real `hc` itself returns `status_mismatch`.
+    #[cfg(unix)]
+    #[test]
+    fn b4_core_2_non_7501_terminal_refuses_send_and_proves_real_hc_if_behavior() {
+        let Some(hc_bin) = resolve_hc_binary_for_test() else {
+            eprintln!("SKIPPED: hc binary not installed");
+            return;
+        };
+        let _env_guard = crate::test_env::lock();
+        let hc = IsolatedHcServer::start(hc_bin, "b4c2");
+        let (admitted, state_dir) = b4_admitted_for_hc(&hc);
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
+        let work_dir = hc.state_dir.join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "argv": ["sh", "-c", "cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let addr = created["address"].as_str().unwrap().to_owned();
+        let target = format!("core:{addr}");
+        let fresh_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let initial_turn = get_core_turn(&admitted, &addr);
+
+        // 1. Omitting `if` is rejected before touching Core.
+        let no_if = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({"terminal_ref": fresh_ref, "text": "SILENT_NO_IF"}),
+        );
+        assert_eq!(no_if["ok"], json!(false), "{no_if}");
+        assert_eq!(no_if["code"], json!("invalid_params"), "{no_if}");
+        assert_eq!(no_if["delivery_state"], json!("not_delivered"));
+
+        // 2. Providing `if="idle"` on a non-7501 terminal is refused by `terminal.send`.
+        let with_if = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({"terminal_ref": fresh_ref, "text": "SILENT_WITH_IF", "if": "idle"}),
+        );
+        assert_eq!(with_if["ok"], json!(false), "{with_if}");
+        assert_eq!(with_if["code"], json!("status_mismatch"), "{with_if}");
+        assert_eq!(with_if["delivery_state"], json!("not_delivered"));
+
+        // 3. Prove directly against real `hc` via the shared send RPC that `hc` itself
+        //    returns `status_mismatch` ("silent, not idle/working") and types nothing.
+        let selection = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+            source: "b4_test",
+            herdr_core_socket: Some(hc.socket_path()),
+        };
+        for cond in ["idle", "working"] {
+            let raw = core_terminal::send_core_terminal_rpc(
+                &selection,
+                &addr,
+                "DIRECT_HC_IF_PROBE",
+                None,
+                Some(cond),
+            );
+            assert_eq!(raw["ok"], json!(false), "hc if={cond}: {raw}");
+            assert_eq!(raw["kind"], json!("status_mismatch"), "hc if={cond}: {raw}");
+            assert_eq!(raw["delivery_state"], json!("not_delivered"));
+        }
+
+        std::thread::sleep(Duration::from_millis(150));
+        let text = read_core_text(&admitted, &target);
+        assert!(
+            text.trim().is_empty(),
+            "silent terminal must receive zero input, got: {text:?}"
+        );
+        assert_eq!(get_core_turn(&admitted, &addr), initial_turn);
+    }
+
+    /// Core ③ + same-label counterexample: an external terminal carrying identical
+    /// labels (`herdr_mcp_managed=true`, etc.) to a runtime-created terminal but
+    /// without a durable creation receipt is refused for both `send` and `keys`
+    /// with zero input delivered (readback and `turn` unchanged).
+    #[cfg(unix)]
+    #[test]
+    fn b4_core_3_same_labels_without_creation_receipt_refused_with_zero_input() {
+        let Some(hc_bin) = resolve_hc_binary_for_test() else {
+            eprintln!("SKIPPED: hc binary not installed");
+            return;
+        };
+        let _env_guard = crate::test_env::lock();
+        let hc = IsolatedHcServer::start(hc_bin, "b4c3");
+        let (admitted, state_dir) = b4_admitted_for_hc(&hc);
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
+        let work_dir = hc.state_dir.join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let idle_agent = "printf '\\033]7501;state=idle\\007'; while IFS= read -r line; do printf '\\033]7501;state=working\\007%s\\n' \"$line\"; done";
+
+        // Runtime-created terminal A with labels.
+        let owned = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "argv": ["sh", "-c", idle_agent],
+                "cwd": work_dir.to_string_lossy(),
+                "labels": {
+                    "herdr_mcp_managed": "true",
+                    "role": "b4-worker",
+                },
+            }),
+        );
+        assert_eq!(owned["ok"], json!(true), "{owned}");
+        let owned_addr = owned["address"].as_str().unwrap().to_owned();
+        let owned_ref = owned["terminal_ref"].as_str().unwrap().to_owned();
+        wait_core_terminal_status(&admitted, &owned_addr, "idle");
+
+        // External terminal B started directly via `hc run` with the EXACT same labels,
+        // NO runtime creation receipt.
+        let ext_out = hc.cmd(&[
+            "run",
+            "--bg",
+            "--json",
+            "--label",
+            "herdr_mcp_managed=true",
+            "--label",
+            "role=b4-worker",
+            "--",
+            "sh",
+            "-c",
+            idle_agent,
+        ]);
+        assert!(
+            ext_out.status.success(),
+            "external hc run failed: {}",
+            String::from_utf8_lossy(&ext_out.stderr)
+        );
+        let ext_json: Value = serde_json::from_slice(&ext_out.stdout).unwrap();
+        let ext_addr = ext_json["address"].as_str().unwrap().to_owned();
+        let ext_target = format!("core:{ext_addr}");
+        wait_core_terminal_status(&admitted, &ext_addr, "idle");
+        let ext_turn_before = get_core_turn(&admitted, &ext_addr);
+        let ext_text_before = read_core_text(&admitted, &ext_target);
+
+        // Both `terminal.send` and `terminal.keys` on external terminal B MUST be refused.
+        let refused_send = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "target": ext_target,
+                "text": "UNOWNED_SEND_MUST_NOT_LAND",
+                "if": "idle",
+            }),
+        );
+        assert_eq!(refused_send["ok"], json!(false), "{refused_send}");
+        assert_eq!(
+            refused_send["code"],
+            json!("creation_receipt_missing"),
+            "{refused_send}"
+        );
+        assert_eq!(refused_send["delivery_state"], json!("not_delivered"));
+
+        let refused_keys = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KEYS_METHOD,
+            &json!({
+                "target": ext_target,
+                "keys": ["x", "y"],
+            }),
+        );
+        assert_eq!(refused_keys["ok"], json!(false), "{refused_keys}");
+        assert_eq!(
+            refused_keys["code"],
+            json!("creation_receipt_missing"),
+            "{refused_keys}"
+        );
+        assert_eq!(refused_keys["delivery_state"], json!("not_delivered"));
+
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(read_core_text(&admitted, &ext_target), ext_text_before);
+        assert_eq!(get_core_turn(&admitted, &ext_addr), ext_turn_before);
+
+        // Positive control: runtime-created terminal A with matching creation receipt succeeds.
+        let ok_send = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "terminal_ref": owned_ref,
+                "text": "OWNED_SEND_OK",
+                "if": "idle",
+            }),
+        );
+        assert_eq!(ok_send["ok"], json!(true), "{ok_send}");
+        assert_eq!(ok_send["delivery_state"], json!("delivered"));
+    }
+
+    /// Core ④: `terminal.keys` only works on receipt-owned terminals, and
+    /// `enter` / `ctrl+c` require separate explicit authorization.
+    #[cfg(unix)]
+    #[test]
+    fn b4_core_4_keys_only_on_receipt_owned_and_separates_submit_interrupt_auth() {
+        let Some(hc_bin) = resolve_hc_binary_for_test() else {
+            eprintln!("SKIPPED: hc binary not installed");
+            return;
+        };
+        let _env_guard = crate::test_env::lock();
+        let hc = IsolatedHcServer::start(hc_bin, "b4c4");
+        let (admitted, state_dir) = b4_admitted_for_hc(&hc);
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
+        let work_dir = hc.state_dir.join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "argv": ["sh", "-c", "cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let addr = created["address"].as_str().unwrap().to_owned();
+        let target = format!("core:{addr}");
+        let fresh_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+
+        // 1. Plain keys allowed without submit/interrupt flags.
+        let plain = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KEYS_METHOD,
+            &json!({"terminal_ref": fresh_ref, "keys": ["h", "i"]}),
+        );
+        assert_eq!(plain["ok"], json!(true), "{plain}");
+        assert_eq!(plain["delivery_state"], json!("delivered"));
+
+        // 2. `enter` refused without `allow_submit: true`.
+        let no_submit = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KEYS_METHOD,
+            &json!({"terminal_ref": fresh_ref, "keys": ["enter"]}),
+        );
+        assert_eq!(no_submit["ok"], json!(false), "{no_submit}");
+        assert_eq!(
+            no_submit["code"],
+            json!("submit_key_authorization_required"),
+            "{no_submit}"
+        );
+        assert_eq!(no_submit["delivery_state"], json!("not_delivered"));
+
+        // 3. `enter` allowed WITH `allow_submit: true` -> `cat` echoes `hi`.
+        let with_submit = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KEYS_METHOD,
+            &json!({"terminal_ref": fresh_ref, "keys": ["enter"], "allow_submit": true}),
+        );
+        assert_eq!(with_submit["ok"], json!(true), "{with_submit}");
+        let wait_until = Instant::now() + Duration::from_secs(3);
+        let mut saw_echo = false;
+        while Instant::now() < wait_until {
+            if read_core_text(&admitted, &target).contains("hi") {
+                saw_echo = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(saw_echo, "expected 'hi' echoed after enter");
+
+        // 4. `ctrl+c` refused without `allow_interrupt: true`.
+        let no_interrupt = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KEYS_METHOD,
+            &json!({"terminal_ref": fresh_ref, "keys": ["ctrl+c"]}),
+        );
+        assert_eq!(no_interrupt["ok"], json!(false), "{no_interrupt}");
+        assert_eq!(
+            no_interrupt["code"],
+            json!("interrupt_key_authorization_required"),
+            "{no_interrupt}"
+        );
+        assert_eq!(no_interrupt["delivery_state"], json!("not_delivered"));
+
+        // 5. `ctrl+c` allowed WITH `allow_interrupt: true`.
+        let with_interrupt = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KEYS_METHOD,
+            &json!({"terminal_ref": fresh_ref, "keys": ["ctrl+c"], "allow_interrupt": true}),
+        );
+        assert_eq!(with_interrupt["ok"], json!(true), "{with_interrupt}");
+        assert_eq!(with_interrupt["delivery_state"], json!("delivered"));
+    }
+
+    /// Core ⑤: durable `client_request_id` replays settled success without a
+    /// second Core RPC, and `delivery_state: "unknown"` (post-write EOF) NEVER
+    /// resends on replay.
+    #[cfg(unix)]
+    #[test]
+    fn b4_core_5_unknown_never_resends_and_durable_idempotency_key_replays() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+
+        let _env_guard = crate::test_env::lock();
+        let base = if std::path::Path::new("/private/tmp").is_dir() {
+            std::path::PathBuf::from("/private/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base.join(format!("hm-b4c5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let sock_path = root.join("mock-core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+
+        // Pre-record a durable creation receipt in `state.db` for `(core_b4c5, t1, 1796500000000)`.
+        let state_store = Arc::new(Mutex::new(
+            crate::state_store::StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        {
+            let mut store = state_store.lock().unwrap();
+            core_terminal::record_creation_receipt(
+                &mut store,
+                &core_terminal::CoreCreationReceipt {
+                    schema_version: 1,
+                    op_id: "op_b4c5_seed".to_owned(),
+                    source: "terminal_run".to_owned(),
+                    task_id: None,
+                    core_id: "core_b4c5".to_owned(),
+                    address: "t1".to_owned(),
+                    created_ms: 1_796_500_000_000,
+                    cwd: root.to_string_lossy().into_owned(),
+                    recorded_at_ms: 1_796_500_000_010,
+                },
+            )
+            .unwrap();
+        }
+
+        let send_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let send_calls_bg = Arc::clone(&send_calls);
+        let srv = std::thread::spawn(move || {
+            // 4 connections total:
+            //   conn 1: terminal.get (for first ok send)
+            //   conn 2: terminal.send (returns ok)
+            //   conn 3: terminal.get (for second unknown send)
+            //   conn 4: terminal.send (drops connection after reading -> unknown)
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 {
+                        break;
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap();
+                    let id = req["id"].clone();
+                    let method = req["method"].as_str().unwrap_or("");
+                    match method {
+                        "hello" => {
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "generation": 1,
+                                    "protocol": 1,
+                                    "version": "0.1.23",
+                                    "core": {"id": "core_b4c5"},
+                                    "methods": ["terminal.get", "terminal.send", "terminal.keys"]
+                                }
+                            });
+                            writeln!(stream, "{reply}").unwrap();
+                            stream.flush().unwrap();
+                        }
+                        "terminal.get" => {
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "address": "t1",
+                                    "state": "live",
+                                    "created_ms": 1_796_500_000_000u64,
+                                    "reported": true,
+                                    "status": {"state": "idle"},
+                                    "turn": 1
+                                }
+                            });
+                            writeln!(stream, "{reply}").unwrap();
+                            stream.flush().unwrap();
+                        }
+                        "terminal.send" => {
+                            let n = send_calls_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if n == 0 {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {"turn": 2, "started": true, "status": "working"}
+                                });
+                                writeln!(stream, "{reply}").unwrap();
+                                stream.flush().unwrap();
+                            } else {
+                                // Drop without replying -> post-send transport EOF -> unknown!
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        });
+
+        let config_path = root.join("config.json");
+        let cfg = Config {
+            runtime_herdr_core_socket: Some(sock_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        std::fs::write(&config_path, cfg.render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+        let client = crate::herdr::HerdrClient::detached();
+        let cache = crate::state_cache::EventCache::detached();
+        let exec = crate::exec_sessions::ExecRegistry::new(root.join("exec")).unwrap();
+        let prompt = crate::prompt::PromptRegistry::with_store_only(Arc::clone(&state_store));
+        let skill = crate::skill::SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: Some(sock_path.clone()),
+        };
+        let ctx = crate::mcp::RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("ws-b4c5"),
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        };
+        let call_body = |req: Value| -> Value {
+            let resp = crate::mcp::handle(&req, &ctx).unwrap();
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // 1. Succeeded send with client_request_id replays without hitting Core a second time.
+        let ok_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "herdr_call",
+                "arguments": {
+                    "method": TERMINAL_SEND_METHOD,
+                    "client_request_id": "b4c5-idem-ok-0001",
+                    "params": {"target": "core:t1", "text": "hello", "if": "idle"}
+                }
+            }
+        });
+        let first = call_body(ok_req.clone());
+        assert_eq!(first["ok"], json!(true), "{first}");
+        assert_eq!(send_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let replay_ok = call_body(ok_req);
+        assert_eq!(replay_ok["ok"], json!(true), "{replay_ok}");
+        assert_eq!(replay_ok["deduplicated"], json!(true), "{replay_ok}");
+        assert_eq!(
+            send_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "replayed idempotency key must not re-send to Core"
+        );
+
+        // 2. Post-write EOF produces `unknown`, and replaying the same key NEVER resends!
+        let unk_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "herdr_call",
+                "arguments": {
+                    "method": TERMINAL_SEND_METHOD,
+                    "client_request_id": "b4c5-idem-unk-0002",
+                    "params": {"target": "core:t1", "text": "uncertain", "if": "idle"}
+                }
+            }
+        });
+        let unk_first = call_body(unk_req.clone());
+        assert_eq!(unk_first["ok"], json!(false), "{unk_first}");
+        assert_eq!(unk_first["delivery_state"], json!("unknown"), "{unk_first}");
+        assert_eq!(unk_first["retryable"], json!(false), "{unk_first}");
+        assert_eq!(send_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let unk_replay = call_body(unk_req);
+        assert_eq!(unk_replay["ok"], json!(false), "{unk_replay}");
+        assert_eq!(
+            send_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "unknown outcome must NEVER be resent on replay"
+        );
+
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Core ⑥: `HERDR_MCP_READONLY=1` refuses all Core write verbs before touching Core.
+    #[cfg(unix)]
+    #[test]
+    fn b4_core_6_readonly_mode_refuses_all_core_write_verbs() {
+        let Some(hc_bin) = resolve_hc_binary_for_test() else {
+            eprintln!("SKIPPED: hc binary not installed");
+            return;
+        };
+        let _env_guard = crate::test_env::lock();
+        let hc = IsolatedHcServer::start(hc_bin, "b4c6");
+        let (admitted, state_dir) = b4_admitted_for_hc(&hc);
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let work_dir = hc.state_dir.join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        // Create one owned terminal BEFORE enabling readonly mode.
+        let created = {
+            let _ro_off = RestoreEnvVar::remove("HERDR_MCP_READONLY");
+            terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_RUN_METHOD,
+                &json!({
+                    "backend_instance": "core",
+                    "argv": ["sh", "-c", "printf '\\033]7501;state=idle\\007'; cat"],
+                    "cwd": work_dir.to_string_lossy(),
+                }),
+            )
+        };
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let addr = created["address"].as_str().unwrap().to_owned();
+        let fresh_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        wait_core_terminal_status(&admitted, &addr, "idle");
+
+        // Now enable HERDR_MCP_READONLY=1 and verify run/send/keys are ALL refused.
+        let _ro_on = RestoreEnvVar::set("HERDR_MCP_READONLY", "1");
+
+        let ro_run = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "argv": ["sh", "-c", "cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(ro_run["ok"], json!(false), "{ro_run}");
+        assert_eq!(ro_run["code"], json!("readonly_mode"), "{ro_run}");
+        assert_eq!(ro_run["delivery_state"], json!("not_delivered"));
+
+        let ro_send = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({"terminal_ref": fresh_ref, "text": "BLOCKED_BY_RO", "if": "idle"}),
+        );
+        assert_eq!(ro_send["ok"], json!(false), "{ro_send}");
+        assert_eq!(ro_send["code"], json!("readonly_mode"), "{ro_send}");
+        assert_eq!(ro_send["delivery_state"], json!("not_delivered"));
+
+        let ro_keys = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KEYS_METHOD,
+            &json!({"terminal_ref": fresh_ref, "keys": ["a"]}),
+        );
+        assert_eq!(ro_keys["ok"], json!(false), "{ro_keys}");
+        assert_eq!(ro_keys["code"], json!("readonly_mode"), "{ro_keys}");
+        assert_eq!(ro_keys["delivery_state"], json!("not_delivered"));
+
+        // Confirm no extra terminal was created and zero input landed.
+        let listed = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_LIST_METHOD,
+            &json!({"backend_instance": "core"}),
+        );
+        assert_eq!(listed["terminals"].as_array().unwrap().len(), 1, "{listed}");
+        assert!(
+            read_core_text(&admitted, &format!("core:{addr}"))
+                .trim()
+                .is_empty()
+        );
+    }
+
+    /// Core ⑦: when a reserved `terminal.run` loses its creation receipt (`unknown`),
+    /// unidentified new terminals in that scope are NEVER claimed for writes and
+    /// excluded from C1 `core_topology` root derivation, while independently proven
+    /// existing terminals and other directories remain unaffected.
+    #[cfg(unix)]
+    #[test]
+    fn b4_core_7_lost_run_receipt_leaves_spawn_gap_unclaimed_and_excluded_from_c1() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+
+        let _env_guard = crate::test_env::lock();
+        let base = if std::path::Path::new("/private/tmp").is_dir() {
+            std::path::PathBuf::from("/private/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base.join(format!("hm-b4c7-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let affected_dir = root.join("affected");
+        let other_dir = root.join("other");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&affected_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let sock_path = root.join("drop-run.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &affected_dir);
+
+        let lost_created_ms = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+            + 60_000;
+        let older_created_ms = lost_created_ms.saturating_sub(120_000);
+
+        let srv = std::thread::spawn(move || {
+            // conn 1: terminal.run -> accept, read request, drop before reply (lost receipt!)
+            // conn 2: terminal.get for t9 -> live terminal that started despite lost reply
+            for conn_idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 {
+                        break;
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap();
+                    let id = req["id"].clone();
+                    let method = req["method"].as_str().unwrap_or("");
+                    match method {
+                        "hello" => {
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "generation": 1,
+                                    "protocol": 1,
+                                    "version": "0.1.23",
+                                    "core": {"id": "core_b4c7"},
+                                    "methods": ["terminal.run", "terminal.get", "terminal.send"]
+                                }
+                            });
+                            writeln!(stream, "{reply}").unwrap();
+                            stream.flush().unwrap();
+                        }
+                        "terminal.run" if conn_idx == 0 => {
+                            // Drop connection after receiving terminal.run without sending receipt!
+                            break;
+                        }
+                        "terminal.get" => {
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "address": "t9",
+                                    "state": "live",
+                                    "created_ms": lost_created_ms,
+                                    "reported": true,
+                                    "status": {"state": "idle"},
+                                    "turn": 0
+                                }
+                            });
+                            writeln!(stream, "{reply}").unwrap();
+                            stream.flush().unwrap();
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        });
+
+        let config_path = root.join("config.json");
+        let cfg = Config {
+            runtime_herdr_core_socket: Some(sock_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        std::fs::write(&config_path, cfg.render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        let lost = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "argv": ["sh", "-c", "cat"],
+                "cwd": affected_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(lost["ok"], json!(false), "{lost}");
+        assert_eq!(lost["delivery_state"], json!("unknown"), "{lost}");
+        assert_eq!(lost["receipt_recorded"], json!(false), "{lost}");
+        assert_eq!(lost["retryable"], json!(false), "{lost}");
+
+        // The unidentified terminal t9 MUST NOT be claimed for write.
+        let send_unclaimed = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({"target": "core:t9", "text": "NOPE", "if": "idle"}),
+        );
+        assert_eq!(send_unclaimed["ok"], json!(false), "{send_unclaimed}");
+        assert_eq!(
+            send_unclaimed["code"],
+            json!("creation_receipt_missing"),
+            "{send_unclaimed}"
+        );
+        assert_eq!(send_unclaimed["delivery_state"], json!("not_delivered"));
+
+        srv.join().unwrap();
+
+        // Shared ownership projection with C1 (`core_topology::proven_local_cwds`):
+        // - new terminal t9 in affected_dir (created_ms >= since_ms) is EXCLUDED
+        // - older existing terminal t1 in affected_dir (created_ms < since_ms) REMAINS eligible
+        // - new terminal t10 in other_dir REMAINS eligible
+        let store = Arc::new(Mutex::new(
+            crate::state_store::StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        let prompt = crate::prompt::PromptRegistry::with_store_only(store);
+        let (excluded, gaps) = prompt.runtime_core_terminal_ownership().unwrap();
+        assert!(!excluded.contains("t9"));
+        assert_eq!(gaps.len(), 1, "expected 1 pending spawn gap: {gaps:?}");
+
+        let pid = std::process::id();
+        let affected_canon = std::fs::canonicalize(&affected_dir).unwrap();
+        let other_canon = std::fs::canonicalize(&other_dir).unwrap();
+        let list_payload = json!({
+            "terminals": [
+                {
+                    "address": "t9",
+                    "state": "live",
+                    "created_ms": lost_created_ms,
+                    "cwd": affected_canon.to_string_lossy(),
+                    "foreground": {"pid": pid, "cwd": affected_canon.to_string_lossy()},
+                },
+                {
+                    "address": "t1",
+                    "state": "live",
+                    "created_ms": older_created_ms,
+                    "cwd": affected_canon.to_string_lossy(),
+                    "foreground": {"pid": pid, "cwd": affected_canon.to_string_lossy()},
+                },
+                {
+                    "address": "t10",
+                    "state": "live",
+                    "created_ms": lost_created_ms,
+                    "cwd": other_canon.to_string_lossy(),
+                    "foreground": {"pid": pid, "cwd": other_canon.to_string_lossy()},
+                },
+            ]
+        });
+        let eligible = crate::core_topology::proven_local_cwds(&list_payload, &excluded, &gaps);
+        let eligible_ids: Vec<&str> = eligible.iter().map(|(id, _)| id.as_str()).collect();
+        assert!(
+            !eligible_ids.contains(&"core:t9"),
+            "lost-receipt new terminal must not contribute roots: {eligible_ids:?}"
+        );
+        assert!(
+            eligible_ids.contains(&"core:t1"),
+            "independently proven older terminal must remain eligible: {eligible_ids:?}"
+        );
+        assert!(
+            eligible_ids.contains(&"core:t10"),
+            "terminal in unaffected directory must remain eligible: {eligible_ids:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Core restart: old `core_ref_v1` is refused for write (`stale_generation`)
+    /// while `terminal.read` re-resolves cleanly and the fresh `core_ref_v1`
+    /// succeeds for write against the same receipt-owned terminal.
+    #[cfg(unix)]
+    #[test]
+    fn b4_core_restart_refuses_stale_ref_for_write_while_read_reresolves() {
+        let Some(hc_bin) = resolve_hc_binary_for_test() else {
+            eprintln!("SKIPPED: hc binary not installed");
+            return;
+        };
+        let _env_guard = crate::test_env::lock();
+        let hc = IsolatedHcServer::start(hc_bin, "b4rst");
+        let (admitted, state_dir) = b4_admitted_for_hc(&hc);
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
+        let work_dir = hc.state_dir.join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "argv": ["sh", "-c", "printf '\\033]7501;state=idle\\007'; cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let addr = created["address"].as_str().unwrap().to_owned();
+        let target = format!("core:{addr}");
+        let old_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let old_gen = created["endpoint_generation"].as_str().unwrap().to_owned();
+        wait_core_terminal_status(&admitted, &addr, "idle");
+
+        // Restart the isolated Core server -> listener fingerprint changes.
+        let restart = hc.cmd(&["server", "restart", "--json"]);
+        assert!(
+            restart.status.success(),
+            "isolated hc server restart failed: {}",
+            String::from_utf8_lossy(&restart.stderr)
+        );
+
+        // Old ref re-resolves for READ with `endpoint_generation_changed: true`.
+        let reread = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_READ_METHOD,
+            &json!({"terminal_ref": old_ref, "lines": 50}),
+        );
+        assert_eq!(reread["ok"], json!(true), "{reread}");
+        assert_eq!(reread["endpoint_generation_changed"], json!(true));
+        let new_ref = reread["terminal_ref"].as_str().unwrap().to_owned();
+        let new_gen = reread["endpoint_generation"].as_str().unwrap().to_owned();
+        assert_ne!(new_gen, old_gen);
+        assert_ne!(new_ref, old_ref);
+
+        // Old ref is REFUSED for BOTH `terminal.send` and `terminal.keys`.
+        let stale_send = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({"terminal_ref": old_ref, "text": "STALE_REF_NOPE", "if": "idle"}),
+        );
+        assert_eq!(stale_send["ok"], json!(false), "{stale_send}");
+        assert_eq!(
+            stale_send["code"],
+            json!("stale_generation"),
+            "{stale_send}"
+        );
+        assert_eq!(stale_send["delivery_state"], json!("not_delivered"));
+
+        let stale_keys = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KEYS_METHOD,
+            &json!({"terminal_ref": old_ref, "keys": ["z"]}),
+        );
+        assert_eq!(stale_keys["ok"], json!(false), "{stale_keys}");
+        assert_eq!(
+            stale_keys["code"],
+            json!("stale_generation"),
+            "{stale_keys}"
+        );
+        assert_eq!(stale_keys["delivery_state"], json!("not_delivered"));
+
+        assert!(!read_core_text(&admitted, &target).contains("STALE_REF_NOPE"));
+
+        // Fresh re-resolved ref still matches the durable creation receipt -> write succeeds!
+        let fresh_keys = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KEYS_METHOD,
+            &json!({
+                "terminal_ref": new_ref,
+                "keys": ["o", "k", "enter"],
+                "allow_submit": true,
+            }),
+        );
+        assert_eq!(fresh_keys["ok"], json!(true), "{fresh_keys}");
+        assert_eq!(fresh_keys["delivery_state"], json!("delivered"));
+        let wait_until = Instant::now() + Duration::from_secs(3);
+        let mut saw_ok = false;
+        while Instant::now() < wait_until {
+            if read_core_text(&admitted, &target).contains("ok") {
+                saw_ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            saw_ok,
+            "fresh re-resolved ref write must reach terminal after Core restart"
+        );
     }
 }
