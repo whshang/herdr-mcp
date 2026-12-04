@@ -1112,7 +1112,7 @@ pub fn handle(request: &Value, context: &RuntimeContext<'_>) -> Option<Value> {
 
     let result = match method {
         "initialize" => Ok(initialize_result(request)),
-        "server/discover" => Ok(discover_result()),
+        "server/discover" => Ok(discover_result(context.local_device_id)),
         "tools/list" => contract::tool_catalog().map(|tools| json!({"tools": tools})),
         "tools/call" => tool_call(request, context),
         "ping" => Ok(json!({})),
@@ -1175,7 +1175,18 @@ fn initialize_result(request: &Value) -> Value {
     })
 }
 
-fn discover_result() -> Value {
+/// `x-herdr-expected-instance` / `x-herdr-expected-runtime-generation` are
+/// enforced at `/mcp` ingress before dispatch. A caller enables pinned fast
+/// paths only when discover lists this; an older runtime ignores the headers.
+pub(crate) const RUNTIME_IDENTITY_FENCE_CAPABILITY: &str = "runtime_identity_fence.v1";
+
+fn runtime_capabilities() -> Vec<&'static str> {
+    std::iter::once(RUNTIME_IDENTITY_FENCE_CAPABILITY)
+        .chain(crate::durable_request_ledger::ADVERTISED_CLIENT_REQUEST_KINDS)
+        .collect()
+}
+
+fn discover_result(local_device_id: Option<&str>) -> Value {
     let identity = contract::identity().ok();
     json!({
         "resultType": "complete",
@@ -1194,6 +1205,14 @@ fn discover_result() -> Value {
             },
             "herdr_contract_epoch": identity.as_ref().map(|value| value.epoch),
             "herdr_contract_hash": identity.as_ref().map(|value| value.hash.as_str()),
+            // Same-host callers (design 1.3-direct-connect §4.3/§6) compare
+            // these with their enrolled device and pinned runtime before
+            // trusting the loopback endpoint. None of these fields are part
+            // of the tool catalog, so the contract hash is unaffected.
+            "herdr_device_id": local_device_id,
+            "herdr_instance": crate::runtime_meta::runtime_instance_label(),
+            "herdr_runtime_generation": crate::runtime_meta::runtime_generation(),
+            "herdr_capabilities": runtime_capabilities(),
         }
     })
 }
@@ -18370,11 +18389,30 @@ mod tests {
 
     #[test]
     fn discover_advertises_current_native_identity_and_versions() {
-        let result = discover_result();
+        let result = discover_result(None);
         assert_eq!(result["resultType"], "complete");
         assert_eq!(result["supportedVersions"][0], SDK_WIRE_PROTOCOL);
         assert_eq!(result["capabilities"]["tools"]["listChanged"], false);
         assert_eq!(result["_meta"]["herdr_contract_epoch"], 6);
+        assert!(result["_meta"]["herdr_device_id"].is_null());
+        let result = discover_result(Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+        assert_eq!(
+            result["_meta"]["herdr_device_id"],
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        );
+        assert!(result["_meta"].get("herdr_runtime_generation").is_some());
+        let capabilities = result["_meta"]["herdr_capabilities"].as_array().unwrap();
+        for expected in [
+            RUNTIME_IDENTITY_FENCE_CAPABILITY,
+            "herdr_call.client_request.v1",
+            "herdr_fs_write.client_request.v1",
+            "herdr_fs_edit.client_request.v1",
+            "herdr_fs_patch.client_request.v1",
+            "herdr_prompt.client_request.v1",
+        ] {
+            assert!(capabilities.contains(&json!(expected)), "{expected}");
+        }
+        assert!(!capabilities.contains(&json!("herdr_exec.client_request.v1")));
     }
 
     #[test]
@@ -36943,7 +36981,7 @@ mod durable_client_request_tests {
             initialize["_meta"]["herdr_durable_write_client_request_id"], true,
             "{initialize}"
         );
-        let discover = discover_result();
+        let discover = discover_result(None);
         assert_eq!(
             discover["_meta"]["herdr_durable_write_client_request_id"], true,
             "{discover}"

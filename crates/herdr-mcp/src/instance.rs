@@ -91,7 +91,6 @@ impl InstanceId {
         })
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }
