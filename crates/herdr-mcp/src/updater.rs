@@ -48,8 +48,9 @@ use std::os::unix::process::CommandExt;
 mod release_plan;
 
 use release_plan::{
-    OlderRelease, OlderReleasePolicy, ReleaseAsset, ReleaseDiscovery, ReleasePlan,
-    StateSchemaMigration, UpgradeLadder, UpgradeRefusal, fetch_release_plan,
+    DiscoveredRelease, MANIFEST_CACHE_MAX_AGE_SECS, ManifestSource, OlderRelease,
+    OlderReleasePolicy, ReleaseAsset, ReleaseDiscovery, ReleasePlan, StateSchemaMigration,
+    UpgradeLadder, UpgradeRefusal, fetch_release_plan,
 };
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -272,35 +273,68 @@ fn update_unreachable_payload(channel: UpdateChannel, refusal: &UpgradeRefusal) 
     })
 }
 
+fn attach_manifest_source(payload: &mut Value, source: ManifestSource) {
+    let Some(object) = payload.as_object_mut() else {
+        return;
+    };
+    match source {
+        ManifestSource::Live => {
+            object.insert("source".to_owned(), json!("live"));
+        }
+        ManifestSource::Cached {
+            age_secs,
+            fetched_at_secs,
+        } => {
+            object.insert("source".to_owned(), json!("cached_manifest"));
+            object.insert("cache_age_seconds".to_owned(), json!(age_secs));
+            if let Some(cached_at) = unix_seconds_rfc3339(fetched_at_secs) {
+                object.insert("cached_at".to_owned(), json!(cached_at));
+            }
+        }
+    }
+}
+
 fn check(manifest_override: Option<&str>) -> Result<ExitCode, String> {
-    let channel = load_update_channel()?;
-    let (plan, bridge_ladder) =
-        match fetch_release_plan(manifest_override, channel, OlderReleasePolicy::Refuse)
-            .map_err(|error| update_check_indeterminate_error(&error))?
-        {
-            ReleaseDiscovery::Ready(plan) => (*plan, None),
-            ReleaseDiscovery::Bridge { plan, ladder } => {
-                report_upgrade_ladder(&ladder, false);
-                (*plan, Some(ladder))
-            }
-            // `Refuse` never classifies an older release; keep the operator-facing
-            // downgrade refusal if that policy ever changes.
-            ReleaseDiscovery::Older(older) => {
-                return Err(format!(
-                    "release {} is older than current {}; refusing downgrade",
-                    older.version,
-                    current_version()?
-                ));
-            }
-            ReleaseDiscovery::Unreachable(refusal) => {
-                eprintln!("[herdr-mcp update] {}", refusal.message);
-                print_json(&update_unreachable_payload(channel, &refusal))?;
-                return Ok(ExitCode::FAILURE);
-            }
-        };
+    let paths = RuntimePaths::discover()?;
+    let channel = Config::load(&paths.config_file)?.update_channel;
+    let DiscoveredRelease {
+        discovery,
+        source: manifest_source,
+    } = fetch_release_plan(
+        manifest_override,
+        channel,
+        OlderReleasePolicy::Refuse,
+        Some(&paths.config_dir),
+    )
+    .map_err(|error| update_check_indeterminate_error(&error))?;
+    if let ManifestSource::Cached { age_secs, .. } = manifest_source {
+        eprintln!(
+            "[herdr-mcp update] GitHub API rate limit exhausted; using verified cached manifest (source=cached_manifest, age={age_secs}s, max={MANIFEST_CACHE_MAX_AGE_SECS}s)."
+        );
+    }
+    let (plan, bridge_ladder) = match discovery {
+        ReleaseDiscovery::Ready(plan) => (*plan, None),
+        ReleaseDiscovery::Bridge { plan, ladder } => {
+            report_upgrade_ladder(&ladder, false);
+            (*plan, Some(ladder))
+        }
+        // `Refuse` never classifies an older release; keep the operator-facing
+        // downgrade refusal if that policy ever changes.
+        ReleaseDiscovery::Older(older) => {
+            return Err(format!(
+                "release {} is older than current {}; refusing downgrade",
+                older.version,
+                current_version()?
+            ));
+        }
+        ReleaseDiscovery::Unreachable(refusal) => {
+            eprintln!("[herdr-mcp update] {}", refusal.message);
+            print_json(&update_unreachable_payload(channel, &refusal))?;
+            return Ok(ExitCode::FAILURE);
+        }
+    };
     let current = current_version()?;
     let available = plan.version > current;
-    let paths = RuntimePaths::discover()?;
     let release_version = plan.version.to_string();
     let worker_update = worker_update_status_view(&paths, &release_version);
     let worker_update_required = worker_update_required(&worker_update);
@@ -344,6 +378,7 @@ fn check(manifest_override: Option<&str>) -> Result<ExitCode, String> {
         "notices": worker_update_notices(&worker_update),
         "next_action": next_action,
     });
+    attach_manifest_source(&mut payload, manifest_source);
     if let Some(ladder) = bridge_ladder.as_ref() {
         attach_upgrade_ladder(&mut payload, Some(ladder));
         if let Some(command) = ladder.next_command() {
@@ -1202,9 +1237,10 @@ fn apply_inner(
             }
         };
         crate::update_scheduler::ensure_updates_allowed()?;
+        let paths = RuntimePaths::discover()?;
         let channel = match channel_override {
             Some(channel) => channel,
-            None => load_update_channel()?,
+            None => Config::load(&paths.config_file)?.update_channel,
         };
         let stderr = std::io::stderr();
         let mut progress = UpdateProgress::new(stderr.lock(), progress_enabled);
@@ -1212,7 +1248,10 @@ fn apply_inner(
             "Checking {} release metadata and provenance...",
             channel.as_str()
         ));
-        let (plan, bridge_ladder) = match fetch_release_plan(
+        let DiscoveredRelease {
+            discovery,
+            source: manifest_source,
+        } = fetch_release_plan(
             manifest_override,
             channel,
             if channel_override.is_some() {
@@ -1220,7 +1259,14 @@ fn apply_inner(
             } else {
                 OlderReleasePolicy::Refuse
             },
-        )? {
+            Some(&paths.config_dir),
+        )?;
+        if let ManifestSource::Cached { age_secs, .. } = manifest_source {
+            progress.phase(format!(
+                "GitHub API rate limit exhausted; using verified cached manifest (source=cached_manifest, age={age_secs}s)."
+            ));
+        }
+        let (plan, bridge_ladder) = match discovery {
             ReleaseDiscovery::Ready(plan) => (*plan, None),
             ReleaseDiscovery::Bridge { plan, ladder } => {
                 // A scheduled run must not install a bridge hop on its own.
@@ -1301,7 +1347,6 @@ fn apply_inner(
             "Release {} verified; current version is {}.",
             plan.version, current
         ));
-        let paths = RuntimePaths::discover()?;
         if plan.version < current {
             // A scheduled/automatic run is not an operator request: when the
             // release it discovered is behind the installed runtime (for
@@ -1328,7 +1373,7 @@ fn apply_inner(
             if allow_current {
                 let worker_update = worker_update_status_view(&paths, &target_version);
                 let worker_update_required = worker_update_required(&worker_update);
-                print_json(&json!({
+                let mut payload = json!({
                     "ok": true,
                     "code": "auto_update_current",
                     "update_channel": channel.as_str(),
@@ -1347,7 +1392,9 @@ fn apply_inner(
                     } else {
                         None
                     },
-                }))?;
+                });
+                attach_manifest_source(&mut payload, manifest_source);
+                print_json(&payload)?;
                 return Ok(ExitCode::SUCCESS);
             }
             // Runtime is already on the target release. `update apply` stays
@@ -1369,7 +1416,7 @@ fn apply_inner(
             report_standalone_extension_staging(&staging);
             let staged = staging.as_ref().ok();
             let extension = standalone_extension_report(&paths, Some(&plan.identity.source_commit));
-            let (payload, code) = update_current_result(UpdateCurrentOutcome {
+            let (mut payload, code) = update_current_result(UpdateCurrentOutcome {
                 channel,
                 current_version: &current.to_string(),
                 target_version: &target_version,
@@ -1380,6 +1427,7 @@ fn apply_inner(
                 extension: &extension,
                 extension_staging: staged,
             });
+            attach_manifest_source(&mut payload, manifest_source);
             print_json(&payload)?;
             return Ok(code);
         }
@@ -1531,6 +1579,7 @@ fn apply_inner(
                 // or probe again, or the operator answers a second Documents
                 // prompt. Report what the worker recorded.
                 attach_persisted_tcc_records(&mut payload, &paths.config_dir);
+                attach_manifest_source(&mut payload, manifest_source);
                 attach_upgrade_ladder(&mut payload, bridge_ladder.as_ref());
                 print_json(&payload)?;
                 return Ok(code);
@@ -1569,6 +1618,7 @@ fn apply_inner(
             "notices": with_macos_tcc_prompt_notice(json!([])),
             "next_action": "herdr-mcp update status",
         });
+        attach_manifest_source(&mut payload, manifest_source);
         attach_upgrade_ladder(&mut payload, bridge_ladder.as_ref());
         print_json(&payload)?;
         Ok(ExitCode::SUCCESS)
@@ -2881,11 +2931,6 @@ fn worker(job_id: &str) -> Result<ExitCode, String> {
     }
 }
 
-fn load_update_channel() -> Result<UpdateChannel, String> {
-    let paths = RuntimePaths::discover()?;
-    Ok(Config::load(&paths.config_file)?.update_channel)
-}
-
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn recover_or_reject_active_update(
     store: &UpdateStore,
@@ -2944,7 +2989,7 @@ fn stage_release<W: Write>(
     });
     let client = update_client()?;
     progress.phase(format!("Verifying attestation for {}...", plan.asset.name));
-    verify_artifact_attestation(
+    let _ = verify_artifact_attestation(
         &client,
         &plan.asset.name,
         &plan.asset.sha256,
@@ -3431,10 +3476,10 @@ fn verify_artifact_attestation(
     artifact_name: &str,
     sha256: &str,
     identity: &ReleaseIdentity,
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     if let Some(result) = scheduled_tests::attestation(artifact_name, sha256, identity) {
-        return result;
+        return result.map(|()| Vec::new());
     }
     let url = release_trust::attestation_api_url(sha256)?;
     let token = github_api_token();
@@ -3459,7 +3504,8 @@ fn verify_artifact_attestation(
     if bytes.len() > ATTESTATION_MAX_BYTES {
         return Err("GitHub attestation response is too large".to_owned());
     }
-    release_trust::verify_github_attestations(&bytes, artifact_name, sha256, identity)
+    release_trust::verify_github_attestations(&bytes, artifact_name, sha256, identity)?;
+    Ok(bytes)
 }
 
 fn sha256_bytes(bytes: &[u8]) -> String {
@@ -3581,6 +3627,12 @@ fn header_str<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
 /// A primary rate limit reports `403` (or `429`) with `x-ratelimit-remaining: 0`
 /// plus `x-ratelimit-reset`; a secondary limit reports `429` or a `retry-after`
 /// header. Every other `403` keeps the previous generic message.
+fn is_github_rate_limit_error(error: &str) -> bool {
+    error
+        .strip_prefix(GITHUB_RATE_LIMITED_CODE)
+        .is_some_and(|rest| rest.starts_with(':'))
+}
+
 fn github_rate_limit_error(
     status: u16,
     remaining: Option<&str>,
