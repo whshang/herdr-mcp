@@ -57,7 +57,7 @@ use crate::progressive_skills::{
 };
 use crate::runtime_adapter::{
     HC_TERMINAL_SEND_MAX_BYTES, HC_TERMINALS_LIST_MAX_ITEMS, HERDR_CORE_PROTOCOL_GENERATION,
-    RuntimeBackend, RuntimeBackendSelection, herdr_core_explicit_readonly_call,
+    RuntimeBackend, RuntimeBackendSelection, herdr_core_explicit_readonly_call, parse_hello_result,
     validate_core_spawn_cwd,
 };
 use crate::state_store::{OperationLedgerInput, StateStore};
@@ -1781,39 +1781,22 @@ impl CoreUnixSession {
                 err
             })?;
 
-        let generation_u64 = hello_raw
-            .get("generation")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| {
-                CoreError::new("parse_error", "herdr-core hello missing integer generation")
-            })?;
-        let generation = u32::try_from(generation_u64).map_err(|_| {
-            CoreError::new(
-                "unsupported_generation",
-                format!("herdr-core protocol generation {generation_u64} out of range"),
-            )
+        // Single hello parser: identity here MUST match the adapter's
+        // (`/core/id` via `parse_hello_result`), otherwise `terminal.run`/
+        // `keys`/`send` and the adapter could disagree on endpoint identity.
+        let hello = parse_hello_result(&hello_raw).map_err(|error| CoreError {
+            code: error.code,
+            message: error.message,
+            retryable: false,
+            delivery_state: "not_delivered",
         })?;
-        if generation != HERDR_CORE_PROTOCOL_GENERATION {
-            return Err(CoreError::new(
-                "unsupported_generation",
-                format!(
-                    "herdr-core protocol generation {generation} does not match expected {HERDR_CORE_PROTOCOL_GENERATION}"
-                ),
-            ));
-        }
-        if hello_raw.get("framed").and_then(Value::as_bool) == Some(true) {
-            return Err(CoreError::new(
-                "parse_error",
-                "herdr-core hello enabled framed mode despite framed=false request",
-            ));
-        }
-        let core_id = hello_raw
-            .get("core_id")
-            .or_else(|| hello_raw.pointer("/core/id"))
-            .and_then(Value::as_str)
+        let generation = hello.generation;
+        let core_id = hello
+            .core_id
             .filter(|id| is_valid_token(id, 128))
-            .ok_or_else(|| CoreError::new("parse_error", "herdr-core hello missing valid core_id"))?
-            .to_owned();
+            .ok_or_else(|| {
+                CoreError::new("parse_error", "herdr-core hello missing valid core.id")
+            })?;
         let endpoint_generation = format!("unix:{peer_pid}:{dev}:{ino}:{core_id}");
         if let Some(expected) = expected_target
             && (core_id != expected.core_id || endpoint_generation != expected.raw)
@@ -1824,34 +1807,14 @@ impl CoreUnixSession {
             ));
         }
 
-        let methods = hello_raw
-            .get("methods")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect::<HashSet<_>>()
-            })
-            .unwrap_or_default();
-
         session.info = CoreEndpointInfo {
             endpoint_identity: core_id,
             endpoint_generation,
-            core_name: hello_raw
-                .get("core_name")
-                .or_else(|| hello_raw.pointer("/core/name"))
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            version: hello_raw
-                .get("version")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned(),
+            core_name: hello.core_name,
+            version: hello.version,
             protocol_generation: generation,
         };
-        session.methods = methods;
+        session.methods = hello.methods.into_iter().collect();
         Ok(session)
     }
 
@@ -3394,5 +3357,61 @@ mod tests {
         let (owned, gaps) = list_runtime_core_ownership(&store).unwrap();
         assert!(owned.contains("t7"));
         assert!(gaps.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_session_hello_identity_comes_from_the_single_adapter_parser() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let base = if Path::new("/private/tmp").is_dir() {
+            PathBuf::from("/private/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base.join(format!("hm-b4b-hello-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let sock_path = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        // A hello that carries BOTH a legacy top-level `core_id` and the
+        // adapter's `/core/id`, deliberately different: only one identity may
+        // win, and it is the adapter's.
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(line.trim()).unwrap();
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"].clone(),
+                "result": {
+                    "generation": HERDR_CORE_PROTOCOL_GENERATION,
+                    "version": "0.1.23",
+                    "core_id": "core_legacy_top_level",
+                    "core": {"id": "core_adapter_identity", "name": "mock-core"},
+                    "methods": ["terminal.run", "terminal.keys", "terminal.send"],
+                }
+            });
+            writeln!(stream, "{reply}").unwrap();
+            stream.flush().unwrap();
+        });
+
+        let session = CoreUnixSession::connect(&sock_path, None, Duration::from_secs(5)).unwrap();
+        srv.join().unwrap();
+
+        assert_eq!(session.info.endpoint_identity, "core_adapter_identity");
+        assert!(
+            session
+                .info
+                .endpoint_generation
+                .ends_with(":core_adapter_identity")
+        );
+        assert_eq!(session.info.core_name.as_deref(), Some("mock-core"));
+        assert!(session.methods.contains("terminal.send"));
     }
 }
