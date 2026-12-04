@@ -43,12 +43,14 @@
 //!   `device:<id>` principal there).
 //! - The four write tools (`herdr_fs_write`/`herdr_fs_edit`/`herdr_fs_patch`/
 //!   `herdr_prompt`) forward to Edge until the P0-a durable dedupe capability
-//!   is negotiated. Explicit `timeout_ms > 20_000` on `pane.wait_for_output`
-//!   and `herdr_prompt.wait` is clamped to `20_000` (missing `timeout_ms` is
-//!   left untouched to preserve the caller's original arguments). Note:
-//!   clamping an explicit over-budget `timeout_ms` changes the request
-//!   fingerprint, so replaying the same `client_request_id` across versions or
-//!   paths may return `idempotency_conflict` (it will never double-execute).
+//!   is negotiated. Calls that request waiting (`pane.wait_for_output` and
+//!   `herdr_prompt` with `wait`) apply `min(timeout_ms ?? 20_000, 20_000)` so
+//!   an absent or over-budget `timeout_ms` becomes `20_000`; a prompt without
+//!   `wait` never gets one invented, and non-integer `timeout_ms` values stay
+//!   untouched for runtime validation. Note: rewriting `timeout_ms` changes the
+//!   request fingerprint, so replaying the same `client_request_id` across
+//!   versions or paths may return `idempotency_conflict` (it will never
+//!   double-execute).
 //! - A mutating `herdr_call` without `client_request_id`, or any `herdr_call`
 //!   carrying `idempotency_key`, is refused at the shim: the direct path has
 //!   no Edge replay ledger to dedupe it.
@@ -109,7 +111,7 @@ const EDGE_FORWARD_PREFIXES: [&str; 7] = [
     "herdr_mcp.execution_lane.",
 ];
 
-/// Direct-path wait cap for explicit `timeout_ms` values.
+/// Direct-path wait cap (also the default when a waiting call omits `timeout_ms`).
 const DIRECT_WAIT_TIMEOUT_MS: u64 = 20_000;
 
 struct ShimConfig {
@@ -798,13 +800,14 @@ fn classify_tool_call(request: &Value, local_device_id: &str) -> Route {
     Route::Loopback
 }
 
-/// Clamp explicit `timeout_ms > 20_000` wait budgets to `20_000`:
+/// Enforce `min(timeout_ms ?? 20_000, 20_000)` on calls that request waiting:
 /// - `herdr_call` `pane.wait_for_output` `params.timeout_ms`
-/// - `herdr_prompt` `wait.timeout_ms`
+/// - `herdr_prompt` `wait.timeout_ms` (only when `wait` is present as an object)
 ///
-/// Missing `timeout_ms` fields are left untouched so the caller's original
-/// arguments and request fingerprint are not mutated. Handles both object and
-/// stringified `arguments`/`params`.
+/// Missing `timeout_ms` on a waiting call becomes `20_000`. Prompts without
+/// `wait` (or with `wait: null`) never get a wait added, and non-u64
+/// `timeout_ms` values stay untouched so runtime validation still rejects them.
+/// Handles both object and stringified `arguments`/`params`/`wait`.
 fn clamp_direct_wait(request: &Value) -> Value {
     if request.get("method").and_then(Value::as_str) != Some("tools/call") {
         return request.clone();
@@ -854,17 +857,33 @@ fn clamp_herdr_call_wait_args(args: &mut serde_json::Map<String, Value>) -> bool
     if args.get("method").and_then(Value::as_str) != Some("pane.wait_for_output") {
         return false;
     }
-    if let Some(Value::Object(inner)) = args.get_mut("params") {
-        return clamp_timeout_field(inner);
+    match args.get_mut("params") {
+        None | Some(Value::Null) => {
+            args.insert(
+                "params".to_owned(),
+                json!({"timeout_ms": DIRECT_WAIT_TIMEOUT_MS}),
+            );
+            true
+        }
+        Some(Value::Object(inner)) => clamp_timeout_field(inner),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                *text = json!({"timeout_ms": DIRECT_WAIT_TIMEOUT_MS}).to_string();
+                return true;
+            }
+            let Ok(Value::Object(mut inner)) = serde_json::from_str::<Value>(trimmed) else {
+                return false;
+            };
+            if clamp_timeout_field(&mut inner) {
+                *text = Value::Object(inner).to_string();
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
     }
-    if let Some(Value::String(text)) = args.get_mut("params")
-        && let Ok(Value::Object(mut inner)) = serde_json::from_str::<Value>(text)
-        && clamp_timeout_field(&mut inner)
-    {
-        *text = Value::Object(inner).to_string();
-        return true;
-    }
-    false
 }
 
 fn clamp_prompt_wait_args(args: &mut serde_json::Map<String, Value>) -> bool {
@@ -889,14 +908,22 @@ fn clamp_prompt_wait_args(args: &mut serde_json::Map<String, Value>) -> bool {
 }
 
 fn clamp_timeout_field(params: &mut serde_json::Map<String, Value>) -> bool {
-    let Some(timeout) = params.get("timeout_ms").and_then(Value::as_u64) else {
-        return false;
-    };
-    if timeout <= DIRECT_WAIT_TIMEOUT_MS {
-        return false;
+    match params.get("timeout_ms") {
+        None => {
+            params.insert("timeout_ms".to_owned(), Value::from(DIRECT_WAIT_TIMEOUT_MS));
+            true
+        }
+        Some(value) => {
+            let Some(timeout) = value.as_u64() else {
+                return false;
+            };
+            if timeout <= DIRECT_WAIT_TIMEOUT_MS {
+                return false;
+            }
+            params.insert("timeout_ms".to_owned(), Value::from(DIRECT_WAIT_TIMEOUT_MS));
+            true
+        }
     }
-    params.insert("timeout_ms".to_owned(), Value::from(DIRECT_WAIT_TIMEOUT_MS));
-    true
 }
 
 fn edge_headers(shim: &ShimConfig) -> Option<Vec<(String, String)>> {
@@ -1494,8 +1521,8 @@ mod tests {
     }
 
     #[test]
-    fn explicit_over_budget_waits_are_clamped_without_mutating_missing_timeout() {
-        // herdr_call pane.wait_for_output: object + stringified params.
+    fn direct_wait_clamps_over_budget_and_defaults_missing_timeout() {
+        // herdr_call pane.wait_for_output: explicit >20s (object + stringified params).
         let request = call(
             "herdr_call",
             json!({"method": "pane.wait_for_output", "params": {"timeout_ms": 60_000}}),
@@ -1520,7 +1547,37 @@ mod tests {
         .unwrap();
         assert_eq!(inner["timeout_ms"], Value::from(20_000u64));
 
-        // herdr_prompt wait: explicit >20s clamped to 20s; absent timeout_ms NOT injected.
+        // herdr_call pane.wait_for_output: missing timeout_ms becomes 20_000 (object + stringified).
+        let pane_missing = call(
+            "herdr_call",
+            json!({"method": "pane.wait_for_output", "params": {"pane_id": "w1:p1"}}),
+        );
+        let clamped = clamp_direct_wait(&pane_missing);
+        assert_eq!(
+            clamped.pointer("/params/arguments/params/timeout_ms"),
+            Some(&Value::from(20_000u64))
+        );
+        assert_eq!(
+            clamped.pointer("/params/arguments/params/pane_id"),
+            Some(&json!("w1:p1"))
+        );
+
+        let pane_missing_str = call(
+            "herdr_call",
+            json!({"method": "pane.wait_for_output", "params": "{\"pane_id\":\"w1:p1\"}"}),
+        );
+        let clamped = clamp_direct_wait(&pane_missing_str);
+        let inner: Value = serde_json::from_str(
+            clamped
+                .pointer("/params/arguments/params")
+                .and_then(Value::as_str)
+                .expect("params stays stringified"),
+        )
+        .unwrap();
+        assert_eq!(inner["timeout_ms"], Value::from(20_000u64));
+        assert_eq!(inner["pane_id"], json!("w1:p1"));
+
+        // herdr_prompt wait: explicit >20s clamped to 20s; absent timeout_ms defaults to 20s.
         let prompt_over = call(
             "herdr_prompt",
             json!({"target": "tui:w1:p1", "text": "hi", "wait": {"timeout_ms": 60_000}}),
@@ -1535,18 +1592,34 @@ mod tests {
             "mcp__herdr-mcp__herdr_prompt",
             json!({"target": "tui:w1:p1", "text": "hi", "wait": {}}),
         );
+        let clamped = clamp_direct_wait(&prompt_missing);
         assert_eq!(
-            clamp_direct_wait(&prompt_missing),
-            prompt_missing,
-            "missing timeout_ms must not be injected"
+            clamped.pointer("/params/arguments/wait/timeout_ms"),
+            Some(&Value::from(20_000u64))
         );
 
-        // herdr_prompt within budget is untouched.
+        // herdr_prompt without wait (or with wait: null) stays untouched — never invent a wait.
+        let prompt_no_wait = call("herdr_prompt", json!({"target": "tui:w1:p1", "text": "hi"}));
+        assert_eq!(clamp_direct_wait(&prompt_no_wait), prompt_no_wait);
+
+        let prompt_null_wait = call(
+            "herdr_prompt",
+            json!({"target": "tui:w1:p1", "text": "hi", "wait": null}),
+        );
+        assert_eq!(clamp_direct_wait(&prompt_null_wait), prompt_null_wait);
+
+        // herdr_prompt within budget or with invalid timeout_ms type stays untouched.
         let prompt_ok = call(
             "herdr_prompt",
             json!({"target": "tui:w1:p1", "text": "hi", "wait": {"timeout_ms": 5_000}}),
         );
         assert_eq!(clamp_direct_wait(&prompt_ok), prompt_ok);
+
+        let prompt_bad_timeout = call(
+            "herdr_prompt",
+            json!({"target": "tui:w1:p1", "text": "hi", "wait": {"timeout_ms": "soon"}}),
+        );
+        assert_eq!(clamp_direct_wait(&prompt_bad_timeout), prompt_bad_timeout);
 
         assert!(EDGE_TIMEOUT >= Duration::from_secs(65));
     }
