@@ -95,6 +95,10 @@ import {
 import { createLogger } from "./logger.js";
 import { LINK_APPLICATION_PROTOCOL } from "./auth.js";
 import { filterWebChatGrantsForRuntime } from "./webchat-grant-capability.js";
+import {
+  hasAdvertisedDedupeCapability,
+  requiredDedupeCapability,
+} from "./dedupe-capability.js";
 import { EPOCH2_CONTRACT } from "./contracts/epoch2.js";
 import {
   RUNTIME_EXECUTION_CONTRACT,
@@ -283,6 +287,16 @@ interface EphemeralReadRequest {
   readDedupeKey?: string;
   timer?: ReturnType<typeof setTimeout>;
 }
+
+type BuildWireResult =
+  | { ok: true; wire: ToolRequestMessage }
+  | { ok: false; reason: "unavailable" | "unverified_hello" | "deadline_expired" }
+  | { ok: false; reason: "dedupe_capability_unsupported"; requiredCapability: string };
+
+type SendToolRequestResult =
+  | { sent: true }
+  | { sent: false; reason: "unavailable" | "unverified_hello" | "deadline_expired" | "oversize" }
+  | { sent: false; reason: "dedupe_capability_unsupported"; requiredCapability: string };
 
 export class WorkstationDO {
   private readonly state: DurableObjectState;
@@ -773,18 +787,39 @@ export class WorkstationDO {
     }
 
     const deadlineMs = req.deadlineMs ?? now + this.limits.requestTimeoutMs;
-    // #1119 round 3: nothing about the recipient decides the frame shape
-    // here. The params form (object verbatim vs string for an epoch-2 peer),
+    const opClass = classifyRequestOp(req.op, req.args);
+    const requiredDedupeCap = requiredDedupeCapability(req.op, req.args, opClass);
+    // #1119 round 3: nothing about the recipient decides frame shape or
+    // dedupe admission here. The params form (object verbatim vs string for an
+    // epoch-2 peer), the per-tool `client_request_id` dedupe capability gate,
     // the trace grant projection, and the link timeout are all bound at the
     // actual send point to the socket that carries the frame, using the hello
     // that socket itself validated — never the previous connection's session,
     // and never a guess when the peer's hello is unknown.
-    const buildWireForSocket = (ws: WebSocket): ToolRequestMessage | null => {
+    const buildWireForSocket = (ws: WebSocket): BuildWireResult => {
       const attachment = this.readLinkAttachment(ws);
-      if (!attachment.active || !attachment.registered) return null;
+      if (!attachment.active || !attachment.registered) {
+        return { ok: false, reason: "unavailable" };
+      }
       if (attachment.contractEpoch === undefined) {
         this.logger.warn("ws.send.hello_unverified", { workstationId, requestId });
-        return null;
+        return { ok: false, reason: "unverified_hello" };
+      }
+      if (
+        requiredDedupeCap !== null
+        && !hasAdvertisedDedupeCapability(attachment.capabilities, requiredDedupeCap)
+      ) {
+        this.logger.warn("ws.send.dedupe_capability_unsupported", {
+          workstationId,
+          requestId,
+          op: req.op,
+          requiredCapability: requiredDedupeCap,
+        });
+        return {
+          ok: false,
+          reason: "dedupe_capability_unsupported",
+          requiredCapability: requiredDedupeCap,
+        };
       }
       const sendNowMs = Date.now();
       const remainingMs = deadlineMs - sendNowMs;
@@ -793,7 +828,7 @@ export class WorkstationDO {
       // deadline means zero bytes leave.
       if (remainingMs <= 0) {
         this.logger.warn("ws.send.deadline_expired", { workstationId, requestId, remainingMs });
-        return null;
+        return { ok: false, reason: "deadline_expired" };
       }
       let wireArguments = req.args as Record<string, unknown> | undefined;
       if (wireArguments
@@ -805,21 +840,24 @@ export class WorkstationDO {
         wireArguments = { ...wireArguments, params: JSON.stringify(wireArguments.params) };
       }
       return {
-        protocol_version: RELAY_PROTOCOL_VERSION,
-        kind: "tool_request",
-        workstation_id: workstationId,
-        request_id: requestId,
-        operation: req.op,
-        timeout_ms: Math.min(MAX_LINK_REQUEST_TIMEOUT_MS, remainingMs),
-        contract_epoch: req.contractEpoch,
-        contract_hash: req.contractHash,
-        idempotency_key: req.idempotencyKey,
-        arguments: wireArguments,
-        // Provider "*" WebChat grants only reach runtimes that advertise
-        // support — and the capability set is read from the same verified
-        // hello as the params shape, so a reconnect can never inherit the
-        // previous peer's projection.
-        trace: filterWebChatGrantsForRuntime(req.trace, attachment.capabilities),
+        ok: true,
+        wire: {
+          protocol_version: RELAY_PROTOCOL_VERSION,
+          kind: "tool_request",
+          workstation_id: workstationId,
+          request_id: requestId,
+          operation: req.op,
+          timeout_ms: Math.min(MAX_LINK_REQUEST_TIMEOUT_MS, remainingMs),
+          contract_epoch: req.contractEpoch,
+          contract_hash: req.contractHash,
+          idempotency_key: req.idempotencyKey,
+          arguments: wireArguments,
+          // Provider "*" WebChat grants only reach runtimes that advertise
+          // support — and the capability set is read from the same verified
+          // hello as the params shape, so a reconnect can never inherit the
+          // previous peer's projection.
+          trace: filterWebChatGrantsForRuntime(req.trace, attachment.capabilities),
+        },
       };
     };
 
@@ -858,8 +896,6 @@ export class WorkstationDO {
         413,
       );
     }
-
-    const opClass = classifyRequestOp(req.op, req.args);
 
     // Known reads are safe to retry after ambiguity. Keep their request
     // lifecycle process-local so read-heavy traffic consumes zero Durable
@@ -1125,6 +1161,26 @@ export class WorkstationDO {
           413,
         );
       }
+      if (sendResult.reason === "dedupe_capability_unsupported") {
+        this.activeDurableAdmissions.delete(entry.requestId);
+        this.registry.removeActive(entry.requestId);
+        try {
+          await this.state.storage.delete(PREFIX_PENDING + entry.requestId);
+          await this.armAlarm();
+        } catch (cleanupErr) {
+          this.logger.warn("pending.dedupe_refusal_cleanup_failed", {
+            requestId: entry.requestId,
+            op: req.op,
+            reason: cleanupErr instanceof Error ? cleanupErr.message : "storage_delete_failed",
+          });
+        }
+        return this.dedupeCapabilityUnsupportedResponse({
+          requestId: entry.requestId,
+          workstationId,
+          op: req.op,
+          requiredCapability: sendResult.requiredCapability,
+        });
+      }
       // #1119 round 3: an unverified hello or an expired deadline means zero
       // bytes left — never a frame built for the wrong peer or padded with a
       // fabricated budget.
@@ -1203,7 +1259,7 @@ export class WorkstationDO {
     principalLimit: number;
     op: string;
     deadlineMs: number;
-    buildWire: (ws: WebSocket) => ToolRequestMessage | null;
+    buildWire: (ws: WebSocket) => BuildWireResult;
     now: number;
     routeDeviceId?: string;
     readDedupeKey?: string;
@@ -1266,6 +1322,14 @@ export class WorkstationDO {
           { status: "error", error: errorResult("payload_too_large", { requestId, workstationId, atMs: now }) },
           413,
         );
+      }
+      if (sendResult.reason === "dedupe_capability_unsupported") {
+        return this.dedupeCapabilityUnsupportedResponse({
+          requestId,
+          workstationId,
+          op,
+          requiredCapability: sendResult.requiredCapability,
+        });
       }
       return this.json(
         {
@@ -1609,32 +1673,64 @@ export class WorkstationDO {
     return false;
   }
 
+  private dedupeCapabilityUnsupportedResponse(opts: {
+    requestId: string;
+    workstationId: string;
+    op: string;
+    requiredCapability: string;
+  }): Response {
+    return this.json(
+      {
+        status: "error",
+        error: errorResult("dedupe_capability_unsupported", {
+          requestId: opts.requestId,
+          workstationId: opts.workstationId,
+          atMs: Date.now(),
+          retryable: false,
+          delivery_state: "not_delivered",
+          message: `active workstation link does not advertise ${opts.requiredCapability}; refusing ${opts.op} with client_request_id without sending`,
+          details: {
+            operation: opts.op,
+            required_capability: opts.requiredCapability,
+          },
+        }),
+      },
+      412,
+    );
+  }
+
   /**
    * Shape and send a tool_request against the socket that actually carries
-   * it (#1119 round 3). `buildWire` reads the recipient socket's own verified
-   * hello (contract epoch, capabilities) and recomputes the remaining budget
-   * at this instant; a null result means nothing may leave — no frame shaped
-   * for a stale peer, no fabricated timeout. Distinguishes "no active socket"
-   * (a reconnect race) from a present-but-unusable one and from a frame that
-   * cannot be encoded within the wire budget.
+   * it (#1119 round 3). `buildWire` reads the recipient socket's own
+   * verified hello (contract epoch, capabilities), checks the per-tool dedupe
+   * capability gate for keyed writes, and recomputes the remaining budget at
+   * this instant; a non-ok result means nothing may leave — no frame shaped
+   * for a stale peer, no keyed write to an incapable peer, and no fabricated
+   * timeout. Distinguishes "no active socket" (a reconnect race) from a
+   * present-but-unusable one and from a frame that cannot be encoded within
+   * the wire budget.
    */
   private sendToolRequestToActiveLink(
-    buildWire: (ws: WebSocket) => ToolRequestMessage | null,
-  ): { sent: true } | { sent: false; reason: "unavailable" | "unverified_hello" | "deadline_expired" | "oversize" } {
+    buildWire: (ws: WebSocket) => BuildWireResult,
+  ): SendToolRequestResult {
     for (const ws of this.state.getWebSockets("link")) {
       if (!this.isActiveLink(ws)) continue;
-      const hadVerifiedEpoch = this.readLinkAttachment(ws).contractEpoch !== undefined;
-      const wire = buildWire(ws);
-      if (wire === null) {
-        return {
-          sent: false,
-          reason: hadVerifiedEpoch ? "deadline_expired" : "unverified_hello",
-        };
+      const built = buildWire(ws);
+      if (!built.ok) {
+        if (built.reason === "unavailable") continue;
+        if (built.reason === "dedupe_capability_unsupported") {
+          return {
+            sent: false,
+            reason: "dedupe_capability_unsupported",
+            requiredCapability: built.requiredCapability,
+          };
+        }
+        return { sent: false, reason: built.reason };
       }
       // The exact frame for this recipient — including any epoch-specific
       // params stringification — must fit the wire budget; an oversize frame
       // is a payload error, never a reconnect race.
-      const encoded = encodeWire(wire, this.limits.maxFrameBytes);
+      const encoded = encodeWire(built.wire, this.limits.maxFrameBytes);
       if (!encoded.ok) return { sent: false, reason: "oversize" };
       // Re-read the attachment immediately before the bytes leave: a
       // supersede that landed between build and send invalidates the frame.

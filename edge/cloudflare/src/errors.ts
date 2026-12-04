@@ -30,6 +30,7 @@ export type RelayErrorCode =
   | "idempotency_key_payload_mismatch"
   | "idempotency_replay_unauthorized"
   | "idempotency_replay_unavailable"
+  | "dedupe_capability_unsupported"
   | "edge_mcp_placeholder"
   | "internal_error";
 
