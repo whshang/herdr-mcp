@@ -26,12 +26,13 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use crate::config::{Config, TerminalsConfig};
+use crate::core_terminal::{self, CORE_BUILTIN_ALIAS, CORE_REF_PREFIX, CoreEndpointConfig};
 use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
     TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD, TERMINAL_SEARCH_METHOD,
 };
 use crate::rex_terminal::{self, RexEndpoint};
-use crate::runtime_adapter::AdmittedBackendConfig;
+use crate::runtime_adapter::{AdmittedBackendConfig, EnvOverrides, resolve_herdr_core_socket_path};
 use crate::tmux_terminal::{
     self, EndpointProbe, TmuxError, TmuxPane, apply_timeout_flags, capture_pane_snapshot,
     endpoint_identity_for_socket, optional_bool, optional_endpoint_alias,
@@ -78,6 +79,36 @@ fn runtime_tag(terminals: &TerminalsConfig) -> &'static str {
         (true, false) => "rex",
         (true, true) => "tmux",
         (false, false) => "terminal",
+    }
+}
+
+fn list_runtime_tag(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    backend_instance: Option<&str>,
+) -> &'static str {
+    if !core_config.is_enabled() {
+        return runtime_tag(terminals);
+    }
+    if let Some(alias) = backend_instance {
+        if alias == CORE_BUILTIN_ALIAS
+            && !terminals.tmux.contains_key(alias)
+            && !terminals.rex.contains_key(alias)
+        {
+            return "core";
+        }
+        if terminals.tmux.contains_key(alias) && !terminals.rex.contains_key(alias) {
+            return "tmux";
+        }
+        if terminals.rex.contains_key(alias) && !terminals.tmux.contains_key(alias) {
+            return "rex";
+        }
+        return "terminal";
+    }
+    if terminals.is_empty() {
+        "core"
+    } else {
+        "terminal"
     }
 }
 
@@ -139,11 +170,12 @@ pub fn terminal_readonly_call(
     method: &str,
     params: &Value,
 ) -> Value {
-    let terminals = match load_terminals_config(admitted_config) {
-        Ok(terminals) => terminals,
+    let config = match load_config(admitted_config) {
+        Ok(config) => config,
         Err(error) => return router_error_json(method, "config_load_failed", error),
     };
-    terminal_readonly_call_with_config(&terminals, method, params)
+    let core_config = resolve_builtin_core_config(&config);
+    terminal_readonly_call_with_core(&config.terminals, &core_config, method, params)
 }
 
 /// Namespace entrypoint used by `herdr_call` dispatch: the three read methods
@@ -189,7 +221,8 @@ pub fn terminal_write_refusal(method: &str) -> Value {
     })
 }
 
-/// Pure config-injected entrypoint (also used directly by unit/integration tests).
+/// Pure config-injected entrypoint (used by tmux/rex unit/integration tests).
+#[cfg(test)]
 pub(crate) fn terminal_readonly_call_with_config(
     terminals: &TerminalsConfig,
     method: &str,
@@ -203,16 +236,48 @@ pub(crate) fn terminal_readonly_call_with_config(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn terminal_readonly_call_with_deadline(
     terminals: &TerminalsConfig,
     method: &str,
     params: &Value,
     deadline: Instant,
 ) -> Value {
+    terminal_readonly_call_with_core_and_deadline(
+        terminals,
+        &CoreEndpointConfig::Disabled,
+        method,
+        params,
+        deadline,
+    )
+}
+
+pub(crate) fn terminal_readonly_call_with_core(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    method: &str,
+    params: &Value,
+) -> Value {
+    terminal_readonly_call_with_core_and_deadline(
+        terminals,
+        core_config,
+        method,
+        params,
+        Instant::now() + TERMINAL_OVERALL_DEADLINE,
+    )
+}
+
+pub(crate) fn terminal_readonly_call_with_core_and_deadline(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    method: &str,
+    params: &Value,
+    deadline: Instant,
+) -> Value {
     match method {
-        TERMINAL_LIST_METHOD => handle_list(terminals, params, deadline),
-        TERMINAL_READ_METHOD => handle_read(terminals, params, deadline),
-        TERMINAL_SEARCH_METHOD => handle_search(terminals, params, deadline),
+        TERMINAL_LIST_METHOD => handle_list(terminals, core_config, params, deadline),
+        TERMINAL_READ_METHOD => handle_read(terminals, core_config, params, deadline),
+        TERMINAL_SEARCH_METHOD => handle_search(terminals, core_config, params, deadline),
         _ => router_error_json(
             method,
             "unknown_terminal_method",
@@ -221,15 +286,25 @@ pub(crate) fn terminal_readonly_call_with_deadline(
     }
 }
 
-fn load_terminals_config(
-    admitted_config: Option<&AdmittedBackendConfig>,
-) -> Result<TerminalsConfig, String> {
+fn load_config(admitted_config: Option<&AdmittedBackendConfig>) -> Result<Config, String> {
     if let Some(admitted) = admitted_config {
-        return admitted.read_only_config().map(|cfg| cfg.terminals);
+        return admitted.read_only_config();
     }
     let paths = RuntimePaths::discover()?;
-    Config::read_only_for_instance(&paths.config_file, &paths.instance)
-        .map(|(cfg, _)| cfg.terminals)
+    Config::read_only_for_instance(&paths.config_file, &paths.instance).map(|(cfg, _)| cfg)
+}
+
+fn resolve_builtin_core_config(config: &Config) -> CoreEndpointConfig {
+    let resolved = if config.runtime_herdr_core_socket.is_some() {
+        resolve_herdr_core_socket_path(Some(config), &EnvOverrides::default())
+    } else {
+        EnvOverrides::from_process()
+            .and_then(|env| resolve_herdr_core_socket_path(Some(config), &env))
+    };
+    match resolved {
+        Ok(socket) => CoreEndpointConfig::Configured(socket),
+        Err(reason) => CoreEndpointConfig::Unconfigured(reason),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -240,49 +315,64 @@ fn load_terminals_config(
 enum Backend {
     Tmux,
     Rex,
+    Core,
 }
 
-/// Unified endpoint selection across both registries. `backend_instance` names
-/// exactly one registered endpoint of exactly one backend; collision across
-/// backends is impossible by config validation but is still refused here.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum SelectedEndpoint<'a> {
+    Tmux(&'a str, &'a str),
+    Rex(&'a str, &'a str),
+    Core,
+}
+
+/// Unified endpoint selection across registries plus the built-in Core endpoint.
+/// When `include_builtin_core_in_bare` is true (`list`, G6), bare selection
+/// includes the built-in Core endpoint; when false (`search`, G6), bare
+/// selection only fans out to explicitly registered tmux/Rex endpoints.
 fn select_endpoints<'a>(
     terminals: &'a TerminalsConfig,
+    core_config: &CoreEndpointConfig,
     backend_instance: Option<&'a str>,
-) -> Result<Vec<(Backend, &'a str, &'a str)>, TmuxError> {
+    include_builtin_core_in_bare: bool,
+) -> Result<Vec<SelectedEndpoint<'a>>, TmuxError> {
     if let Some(alias) = backend_instance {
         let in_tmux = terminals.tmux.contains_key(alias);
         let in_rex = terminals.rex.contains_key(alias);
-        match (in_tmux, in_rex) {
-            (true, false) => {
-                let socket = terminals.tmux.get(alias).expect("checked above");
-                return Ok(vec![(Backend::Tmux, alias, socket.as_str())]);
-            }
-            (false, true) => {
-                let socket = terminals.rex.get(alias).expect("checked above");
-                return Ok(vec![(Backend::Rex, alias, socket.as_str())]);
-            }
-            (true, true) => {
-                return Err(TmuxError::new(
-                    "ambiguous_endpoint",
-                    format!("endpoint alias '{alias}' is registered for multiple backends"),
-                ));
-            }
-            (false, false) => {
-                return Err(TmuxError::new(
-                    "endpoint_not_registered",
-                    format!(
-                        "endpoint '{alias}' is not registered in config.terminals.tmux or config.terminals.rex"
-                    ),
-                ));
-            }
+        let in_core = core_config.is_enabled() && alias == CORE_BUILTIN_ALIAS;
+        let matches = usize::from(in_tmux) + usize::from(in_rex) + usize::from(in_core);
+        if matches > 1 {
+            return Err(TmuxError::new(
+                "ambiguous_endpoint",
+                format!("endpoint alias '{alias}' is registered for multiple backends"),
+            ));
         }
+        if in_tmux {
+            let socket = terminals.tmux.get(alias).expect("checked above");
+            return Ok(vec![SelectedEndpoint::Tmux(alias, socket.as_str())]);
+        }
+        if in_rex {
+            let socket = terminals.rex.get(alias).expect("checked above");
+            return Ok(vec![SelectedEndpoint::Rex(alias, socket.as_str())]);
+        }
+        if in_core {
+            return Ok(vec![SelectedEndpoint::Core]);
+        }
+        return Err(TmuxError::new(
+            "endpoint_not_registered",
+            format!(
+                "endpoint '{alias}' is not registered in config.terminals.tmux or config.terminals.rex"
+            ),
+        ));
     }
     let mut selected = Vec::new();
     for (alias, socket) in &terminals.tmux {
-        selected.push((Backend::Tmux, alias.as_str(), socket.as_str()));
+        selected.push(SelectedEndpoint::Tmux(alias.as_str(), socket.as_str()));
     }
     for (alias, socket) in &terminals.rex {
-        selected.push((Backend::Rex, alias.as_str(), socket.as_str()));
+        selected.push(SelectedEndpoint::Rex(alias.as_str(), socket.as_str()));
+    }
+    if include_builtin_core_in_bare && core_config.is_enabled() {
+        selected.push(SelectedEndpoint::Core);
     }
     Ok(selected)
 }
@@ -291,6 +381,7 @@ fn select_endpoints<'a>(
 enum SingleRoute {
     Tmux,
     Rex(String),
+    Core,
 }
 
 /// Discriminates the backend for a single-target read/search before touching
@@ -300,6 +391,7 @@ enum SingleRoute {
 /// disambiguation.
 fn discriminate_single_route(
     terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
     object: &Map<String, Value>,
 ) -> Result<SingleRoute, TmuxError> {
     fn invalid_target_error(message: String) -> TmuxError {
@@ -314,7 +406,7 @@ fn discriminate_single_route(
     if raw_ref.is_none() && raw_target.is_none() {
         return Err(TmuxError::new(
             "invalid_params",
-            "requires 'target' (e.g. 'tmux:%0', 'rex:<session>/<block>') or 'terminal_ref'",
+            "requires 'target' (e.g. 'core:t1', 'tmux:%0', 'rex:<session>/<block>') or 'terminal_ref'",
         ));
     }
 
@@ -324,9 +416,11 @@ fn discriminate_single_route(
             votes.push(Backend::Tmux);
         } else if target.starts_with("rex:") {
             votes.push(Backend::Rex);
+        } else if target.starts_with("core:") {
+            votes.push(Backend::Core);
         } else {
             return Err(invalid_target_error(format!(
-                "target '{target}' is neither a tmux canonical target ('tmux:...') nor a rex canonical target ('rex:...')"
+                "target '{target}' is not a canonical terminal target ('core:...', 'tmux:...', or 'rex:...')"
             )));
         }
     }
@@ -335,13 +429,17 @@ fn discriminate_single_route(
             votes.push(Backend::Tmux);
         } else if reference.starts_with("rex_ref_v1|") {
             votes.push(Backend::Rex);
+        } else if reference.starts_with(CORE_REF_PREFIX) {
+            votes.push(Backend::Core);
         }
         // Unknown opaque refs do not vote: the backend parser rejects them itself.
     }
     if let Some(alias) = explicit_alias.as_deref() {
         let in_tmux = terminals.tmux.contains_key(alias);
         let in_rex = terminals.rex.contains_key(alias);
-        if in_tmux && in_rex {
+        let in_core = core_config.is_enabled() && alias == CORE_BUILTIN_ALIAS;
+        let matches = usize::from(in_tmux) + usize::from(in_rex) + usize::from(in_core);
+        if matches > 1 {
             return Err(TmuxError::new(
                 "ambiguous_endpoint",
                 format!("endpoint alias '{alias}' is registered for multiple backends"),
@@ -353,6 +451,9 @@ fn discriminate_single_route(
         if in_rex {
             votes.push(Backend::Rex);
         }
+        if in_core {
+            votes.push(Backend::Core);
+        }
         // Unregistered alias: the backend resolver reports endpoint_not_registered.
     }
     if let Some(generation) = expected_generation.as_deref() {
@@ -360,16 +461,24 @@ fn discriminate_single_route(
             votes.push(Backend::Tmux);
         } else if generation.starts_with("rexgen_") {
             votes.push(Backend::Rex);
+        } else if generation.starts_with("unix:") {
+            votes.push(Backend::Core);
         }
     }
 
-    let backend = if votes.contains(&Backend::Tmux) && votes.contains(&Backend::Rex) {
+    let backend = if let Some(&first) = votes.first() {
+        if votes.iter().any(|&vote| vote != first) {
+            return Err(invalid_target_error(
+                "conflicting target hints: target/terminal_ref/backend_instance/expected_generation name different backends"
+                    .to_owned(),
+            ));
+        }
+        first
+    } else if core_config.is_enabled() && raw_ref.is_some() {
         return Err(invalid_target_error(
-            "conflicting target hints: target/terminal_ref/backend_instance/expected_generation name different backends"
+            "malformed terminal_ref: expected 'core_ref_v1|...', 'tmux_ref_v1|...', or 'rex_ref_v1|...'"
                 .to_owned(),
         ));
-    } else if let Some(vote) = votes.first() {
-        *vote
     } else {
         // No usable hint: disambiguate by the number of registered endpoints.
         match (terminals.tmux.len(), terminals.rex.len()) {
@@ -390,12 +499,33 @@ fn discriminate_single_route(
         }
     };
 
+    if backend == Backend::Core {
+        if !core_config.is_enabled() {
+            return Err(TmuxError::new(
+                "endpoint_not_registered",
+                "built-in core endpoint is not enabled in this router context",
+            ));
+        }
+        if let Some(alias) = explicit_alias.as_deref()
+            && alias != CORE_BUILTIN_ALIAS
+        {
+            return Err(TmuxError::new(
+                "endpoint_not_registered",
+                format!(
+                    "endpoint '{alias}' is not registered in config.terminals.tmux or config.terminals.rex"
+                ),
+            ));
+        }
+        return Ok(SingleRoute::Core);
+    }
+
     let alias = match explicit_alias.as_deref() {
         Some(alias) => Some(alias.to_owned()),
         None => {
             let registry = match backend {
                 Backend::Tmux => &terminals.tmux,
                 Backend::Rex => &terminals.rex,
+                Backend::Core => unreachable!("handled above"),
             };
             match registry.len() {
                 0 => {
@@ -438,6 +568,7 @@ fn discriminate_single_route(
     Ok(match backend {
         Backend::Tmux => SingleRoute::Tmux,
         Backend::Rex => SingleRoute::Rex(alias.unwrap_or_default()),
+        Backend::Core => unreachable!("handled above"),
     })
 }
 
@@ -689,12 +820,40 @@ fn flatten_rex_list_entries(value: &mut Value, alias: &str, socket_path: &str) -
 // terminal.list
 // ---------------------------------------------------------------------------
 
-fn handle_list(terminals: &TerminalsConfig, params: &Value, deadline: Instant) -> Value {
-    handle_list_with_resolver(terminals, params, deadline, resolve_tmux_binary)
+fn handle_list(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    params: &Value,
+    deadline: Instant,
+) -> Value {
+    handle_list_with_core_and_resolver(
+        terminals,
+        core_config,
+        params,
+        deadline,
+        resolve_tmux_binary,
+    )
 }
 
+#[cfg(test)]
 fn handle_list_with_resolver(
     terminals: &TerminalsConfig,
+    params: &Value,
+    deadline: Instant,
+    tmux_bin_resolver: fn() -> Result<std::path::PathBuf, TmuxError>,
+) -> Value {
+    handle_list_with_core_and_resolver(
+        terminals,
+        &CoreEndpointConfig::Disabled,
+        params,
+        deadline,
+        tmux_bin_resolver,
+    )
+}
+
+fn handle_list_with_core_and_resolver(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
     params: &Value,
     deadline: Instant,
     tmux_bin_resolver: fn() -> Result<std::path::PathBuf, TmuxError>,
@@ -717,11 +876,12 @@ fn handle_list_with_resolver(
             Err(err) => return err.into_json(method),
         };
 
-    let runtime = runtime_tag(terminals);
-    let selected_endpoints = match select_endpoints(terminals, backend_instance.as_deref()) {
-        Ok(endpoints) => endpoints,
-        Err(err) => return err.into_json(method),
-    };
+    let runtime = list_runtime_tag(terminals, core_config, backend_instance.as_deref());
+    let selected_endpoints =
+        match select_endpoints(terminals, core_config, backend_instance.as_deref(), true) {
+            Ok(endpoints) => endpoints,
+            Err(err) => return err.into_json(method),
+        };
     if selected_endpoints.is_empty() {
         return json!({
             "ok": true,
@@ -742,19 +902,19 @@ fn handle_list_with_resolver(
 
     let tmux_bin_needed = selected_endpoints
         .iter()
-        .any(|(backend, _, _)| *backend == Backend::Tmux);
-    let rex_selected = selected_endpoints
+        .any(|ep| matches!(ep, SelectedEndpoint::Tmux(_, _)));
+    let other_backend_selected = selected_endpoints
         .iter()
-        .any(|(backend, _, _)| *backend == Backend::Rex);
-    // A missing tmux executable must not starve rex endpoints: when both
-    // backends are registered the tmux failure degrades into per-endpoint
-    // failure summaries instead of a whole-answer error. With tmux-only
-    // selection the original fail-closed behavior is kept.
+        .any(|ep| !matches!(ep, SelectedEndpoint::Tmux(_, _)));
+    // A missing tmux executable must not starve rex or core endpoints: when other
+    // backends are selected the tmux failure degrades into per-endpoint failure
+    // summaries instead of a whole-answer error. With tmux-only selection the
+    // original fail-closed behavior is kept.
     let tmux_bin = if tmux_bin_needed {
         match tmux_bin_resolver() {
             Ok(bin) => Some(Ok(bin)),
             Err(err) => {
-                if rex_selected {
+                if other_backend_selected {
                     Some(Err(err))
                 } else {
                     return err.into_json(method);
@@ -765,12 +925,13 @@ fn handle_list_with_resolver(
         None
     };
 
-    // Split fan-out: tmux endpoints run inline on this thread; rex endpoints
-    // each run on their own runtime thread, joined within the shared deadline.
+    // Split fan-out: tmux and core endpoints run inline on this thread; rex
+    // endpoints each run on their own runtime thread, joined within the shared deadline.
     let mut endpoint_summaries: Vec<Value> = Vec::with_capacity(selected_endpoints.len());
     let mut all_panes: Vec<Value> = Vec::new();
     let mut partial_failures = 0usize;
     let mut deadline_exceeded = false;
+    let mut upstream_truncated = false;
 
     struct RexJob {
         alias: String,
@@ -779,9 +940,9 @@ fn handle_list_with_resolver(
     let mut rex_jobs: Vec<RexJob> = Vec::new();
     let rex_params = params_without_machine(object);
 
-    for (backend, alias, socket_path) in &selected_endpoints {
-        match backend {
-            Backend::Tmux => {
+    for endpoint in &selected_endpoints {
+        match endpoint {
+            SelectedEndpoint::Tmux(alias, socket_path) => {
                 if Instant::now() >= deadline {
                     deadline_exceeded = true;
                     partial_failures += 1;
@@ -848,11 +1009,87 @@ fn handle_list_with_resolver(
                     }
                 }
             }
-            Backend::Rex => {
+            SelectedEndpoint::Rex(alias, socket_path) => {
                 rex_jobs.push(RexJob {
                     alias: (*alias).to_owned(),
                     socket_path: (*socket_path).to_owned(),
                 });
+            }
+            SelectedEndpoint::Core => {
+                if Instant::now() >= deadline {
+                    deadline_exceeded = true;
+                    partial_failures += 1;
+                    endpoint_summaries.push(json!({
+                        "ok": false,
+                        "backend_kind": "core",
+                        "backend_instance": CORE_BUILTIN_ALIAS,
+                        "endpoint_identity": Value::Null,
+                        "code": "deadline_exceeded",
+                        "retryable": true,
+                        "message": "overall terminal.list deadline exceeded before querying the core endpoint",
+                    }));
+                    continue;
+                }
+                match core_config {
+                    CoreEndpointConfig::Configured(socket_path) => {
+                        match core_terminal::list_endpoint(socket_path, deadline) {
+                            Ok(listed) => {
+                                if listed.truncated {
+                                    upstream_truncated = true;
+                                }
+                                endpoint_summaries.push(json!({
+                                    "ok": true,
+                                    "backend_kind": "core",
+                                    "backend_instance": CORE_BUILTIN_ALIAS,
+                                    "endpoint_identity": listed.info.endpoint_identity,
+                                    "endpoint_generation": listed.info.endpoint_generation,
+                                    "core_name": listed.info.core_name,
+                                    "core_version": listed.info.version,
+                                    "protocol_generation": listed.info.protocol_generation,
+                                    "terminal_count": listed.terminals.len(),
+                                    "total_count": listed.total_count,
+                                    "hidden_finished": listed.hidden_finished,
+                                    "truncated": listed.truncated,
+                                    "capabilities": core_terminal::capabilities_json(),
+                                }));
+                                for record in listed.terminals {
+                                    all_panes.push(record.to_list_json(&listed.info));
+                                }
+                            }
+                            Err(err) => {
+                                if err.code == "deadline_exceeded" {
+                                    deadline_exceeded = true;
+                                }
+                                partial_failures += 1;
+                                endpoint_summaries.push(json!({
+                                    "ok": false,
+                                    "backend_kind": "core",
+                                    "backend_instance": CORE_BUILTIN_ALIAS,
+                                    "endpoint_identity": Value::Null,
+                                    "code": err.code,
+                                    "retryable": err.retryable,
+                                    "delivery_state": err.delivery_state,
+                                    "message": err.message,
+                                }));
+                            }
+                        }
+                    }
+                    CoreEndpointConfig::Unconfigured(reason) => {
+                        partial_failures += 1;
+                        endpoint_summaries.push(json!({
+                            "ok": false,
+                            "backend_kind": "core",
+                            "backend_instance": CORE_BUILTIN_ALIAS,
+                            "endpoint_identity": Value::Null,
+                            "code": "herdr_core_socket_unconfigured",
+                            "retryable": false,
+                            "delivery_state": "not_delivered",
+                            "message": reason,
+                        }));
+                    }
+                    #[cfg(test)]
+                    CoreEndpointConfig::Disabled => {}
+                }
             }
         }
     }
@@ -956,13 +1193,22 @@ fn handle_list_with_resolver(
     // If a single explicit endpoint was requested and failed, fail closed at the top level.
     if backend_instance.is_some() && partial_failures == endpoint_summaries.len() {
         let first = &endpoint_summaries[0];
+        let failed_runtime = match first["backend_kind"].as_str() {
+            Some("rex") => "rex",
+            Some("core") => "core",
+            _ => runtime,
+        };
+        let delivery_state = first
+            .get("delivery_state")
+            .and_then(Value::as_str)
+            .unwrap_or("not_delivered");
         let mut response = json!({
             "ok": false,
             "code": first["code"],
             "method": method,
-            "runtime": if first["backend_kind"] == json!("rex") { "rex" } else { runtime },
+            "runtime": failed_runtime,
             "fallback_allowed": false,
-            "delivery_state": "not_delivered",
+            "delivery_state": delivery_state,
             "retryable": first["retryable"],
             "message": first["message"],
             "endpoints": endpoint_summaries,
@@ -976,7 +1222,7 @@ fn handle_list_with_resolver(
     }
 
     let total_count = all_panes.len();
-    let truncated = total_count > limit;
+    let truncated = upstream_truncated || total_count > limit;
     let returned: Vec<Value> = all_panes.into_iter().take(limit).collect();
     let returned_count = returned.len();
     let incomplete = deadline_exceeded || partial_failures > 0 || truncated;
@@ -1001,7 +1247,12 @@ fn handle_list_with_resolver(
 // terminal.read
 // ---------------------------------------------------------------------------
 
-fn handle_read(terminals: &TerminalsConfig, params: &Value, deadline: Instant) -> Value {
+fn handle_read(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    params: &Value,
+    deadline: Instant,
+) -> Value {
     let method = TERMINAL_READ_METHOD;
     let object = match validate_params_object(
         params,
@@ -1042,12 +1293,15 @@ fn handle_read(terminals: &TerminalsConfig, params: &Value, deadline: Instant) -
         Err(err) => return err.into_json(method),
     };
 
-    let route = match discriminate_single_route(terminals, object) {
+    let route = match discriminate_single_route(terminals, core_config, object) {
         Ok(route) => route,
         Err(err) => return err.into_json(method),
     };
 
     match route {
+        SingleRoute::Core => {
+            core_terminal::handle_read(core_config, object, source, lines, max_bytes, deadline)
+        }
         SingleRoute::Tmux => {
             let tmux_bin = match resolve_tmux_binary() {
                 Ok(bin) => bin,
@@ -1200,7 +1454,12 @@ fn rewrite_rex_target_params(
 // terminal.search
 // ---------------------------------------------------------------------------
 
-fn handle_search(terminals: &TerminalsConfig, params: &Value, deadline: Instant) -> Value {
+fn handle_search(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    params: &Value,
+    deadline: Instant,
+) -> Value {
     let method = TERMINAL_SEARCH_METHOD;
     let object = match validate_params_object(
         params,
@@ -1285,6 +1544,7 @@ fn handle_search(terminals: &TerminalsConfig, params: &Value, deadline: Instant)
     if has_single_target {
         return handle_search_single(
             terminals,
+            core_config,
             object,
             &query,
             case_sensitive,
@@ -1309,6 +1569,7 @@ fn handle_search(terminals: &TerminalsConfig, params: &Value, deadline: Instant)
 
     handle_search_aggregate(
         terminals,
+        core_config,
         object,
         &query,
         case_sensitive,
@@ -1324,6 +1585,7 @@ fn handle_search(terminals: &TerminalsConfig, params: &Value, deadline: Instant)
 #[allow(clippy::too_many_arguments)]
 fn handle_search_single(
     terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
     object: &Map<String, Value>,
     query: &str,
     case_sensitive: bool,
@@ -1334,12 +1596,23 @@ fn handle_search_single(
     deadline: Instant,
 ) -> Value {
     let method = TERMINAL_SEARCH_METHOD;
-    let route = match discriminate_single_route(terminals, object) {
+    let route = match discriminate_single_route(terminals, core_config, object) {
         Ok(route) => route,
         Err(err) => return err.into_json(method),
     };
 
     match route {
+        SingleRoute::Core => core_terminal::handle_search_single(
+            core_config,
+            object,
+            query,
+            case_sensitive,
+            source,
+            lines,
+            max_bytes,
+            max_matches,
+            deadline,
+        ),
         SingleRoute::Tmux => {
             let tmux_bin = match resolve_tmux_binary() {
                 Ok(bin) => bin,
@@ -1452,6 +1725,7 @@ fn handle_search_single(
 #[allow(clippy::too_many_arguments)]
 fn handle_search_aggregate(
     terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
     object: &Map<String, Value>,
     query: &str,
     case_sensitive: bool,
@@ -1462,8 +1736,9 @@ fn handle_search_aggregate(
     max_panes: usize,
     deadline: Instant,
 ) -> Value {
-    handle_search_aggregate_with_resolver(
+    handle_search_aggregate_with_core_and_resolver(
         terminals,
+        core_config,
         object,
         query,
         case_sensitive,
@@ -1477,9 +1752,41 @@ fn handle_search_aggregate(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn handle_search_aggregate_with_resolver(
     terminals: &TerminalsConfig,
+    object: &Map<String, Value>,
+    query: &str,
+    case_sensitive: bool,
+    source: tmux_terminal::ReadSource,
+    lines: usize,
+    max_bytes: usize,
+    max_matches: usize,
+    max_panes: usize,
+    deadline: Instant,
+    tmux_bin_resolver: fn() -> Result<std::path::PathBuf, TmuxError>,
+) -> Value {
+    handle_search_aggregate_with_core_and_resolver(
+        terminals,
+        &CoreEndpointConfig::Disabled,
+        object,
+        query,
+        case_sensitive,
+        source,
+        lines,
+        max_bytes,
+        max_matches,
+        max_panes,
+        deadline,
+        tmux_bin_resolver,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_search_aggregate_with_core_and_resolver(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
     object: &Map<String, Value>,
     query: &str,
     case_sensitive: bool,
@@ -1497,17 +1804,55 @@ fn handle_search_aggregate_with_resolver(
         Ok(alias) => alias,
         Err(err) => return err.into_json(method),
     };
-    let selected_endpoints = match select_endpoints(terminals, backend_instance.as_deref()) {
-        Ok(endpoints) => endpoints,
-        Err(err) => return err.into_json(method),
-    };
+    // G6: bare `search` never includes built-in Core; only an explicit
+    // `backend_instance: "core"` (or single-target selector) reads Core bodies.
+    let selected_endpoints =
+        match select_endpoints(terminals, core_config, backend_instance.as_deref(), false) {
+            Ok(endpoints) => endpoints,
+            Err(err) => return err.into_json(method),
+        };
+
+    if matches!(selected_endpoints.as_slice(), [SelectedEndpoint::Core]) {
+        return core_terminal::handle_search_endpoint(
+            core_config,
+            query,
+            case_sensitive,
+            source,
+            lines,
+            max_bytes,
+            max_matches,
+            max_panes,
+            deadline,
+        );
+    }
+
+    if selected_endpoints.is_empty() && backend_instance.is_none() && core_config.is_enabled() {
+        return json!({
+            "ok": true,
+            "runtime": "terminal",
+            "fallback_allowed": false,
+            "query": query,
+            "case_sensitive": case_sensitive,
+            "requested_source": source.as_str(),
+            "matches": [],
+            "match_count": 0,
+            "matches_truncated": false,
+            "searched_panes": 0,
+            "panes_truncated": false,
+            "truncated_panes": 0,
+            "incomplete": false,
+            "deadline_exceeded": false,
+            "errors": [],
+            "search_scope_note": "no registered tmux/rex endpoints; built-in endpoints (such as 'core') are excluded from bare search — call herdr_mcp.terminal.list first and pass backend_instance, target, or terminal_ref to search a specific endpoint",
+        });
+    }
 
     let tmux_bin_needed = selected_endpoints
         .iter()
-        .any(|(backend, _, _)| *backend == Backend::Tmux);
+        .any(|ep| matches!(ep, SelectedEndpoint::Tmux(_, _)));
     let rex_selected = selected_endpoints
         .iter()
-        .any(|(backend, _, _)| *backend == Backend::Rex);
+        .any(|ep| matches!(ep, SelectedEndpoint::Rex(_, _)));
     let tmux_bin = if tmux_bin_needed {
         match tmux_bin_resolver() {
             Ok(bin) => Some(Ok(bin)),
@@ -1534,9 +1879,9 @@ fn handle_search_aggregate_with_resolver(
     }
     let mut rex_jobs: Vec<RexSearchJob> = Vec::new();
 
-    for (backend, alias, socket_path) in &selected_endpoints {
-        match backend {
-            Backend::Tmux => {
+    for endpoint in &selected_endpoints {
+        match endpoint {
+            SelectedEndpoint::Tmux(alias, socket_path) => {
                 if panes_truncated || targets.len() >= max_panes {
                     // The pane budget is already filled by earlier endpoints:
                     // skip probing further tmux servers, but keep iterating so
@@ -1617,11 +1962,14 @@ fn handle_search_aggregate_with_resolver(
                     }
                 }
             }
-            Backend::Rex => {
+            SelectedEndpoint::Rex(alias, socket_path) => {
                 rex_jobs.push(RexSearchJob {
                     alias: (*alias).to_owned(),
                     socket_path: (*socket_path).to_owned(),
                 });
+            }
+            SelectedEndpoint::Core => {
+                unreachable!("core-only search handled above; bare search excludes core")
             }
         }
     }
@@ -3642,5 +3990,676 @@ mod tests {
             !message.chars().any(|c| c.is_control() && c != '\n'),
             "message must not echo control characters: {message:?}"
         );
+    }
+
+    #[cfg(unix)]
+    fn resolve_hc_binary_for_test() -> Option<std::path::PathBuf> {
+        if let Ok(path_env) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                let candidate = dir.join("hc");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let candidate = std::path::PathBuf::from(home).join(".local/bin/hc");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    struct IsolatedHcServer {
+        hc_bin: std::path::PathBuf,
+        state_dir: std::path::PathBuf,
+        session: String,
+    }
+
+    #[cfg(unix)]
+    impl IsolatedHcServer {
+        fn start(hc_bin: std::path::PathBuf, tag: &str) -> Self {
+            let base = if std::path::Path::new("/private/tmp").is_dir() {
+                std::path::PathBuf::from("/private/tmp")
+            } else {
+                std::env::temp_dir()
+            };
+            let state_dir = base.join(format!("hm-hc-{}-{}", std::process::id(), tag));
+            let _ = std::fs::remove_dir_all(&state_dir);
+            std::fs::create_dir_all(&state_dir).unwrap();
+            let session = format!("b2{tag}");
+            let server = Self {
+                hc_bin,
+                state_dir,
+                session,
+            };
+            let out = server.cmd(&["server", "start", "--json"]);
+            assert!(
+                out.status.success(),
+                "isolated hc server start failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            server
+        }
+
+        fn socket_path(&self) -> std::path::PathBuf {
+            self.state_dir
+                .join("herdr-core")
+                .join(&self.session)
+                .join(format!("{}.sock", self.session))
+        }
+
+        fn cmd(&self, args: &[&str]) -> std::process::Output {
+            std::process::Command::new(&self.hc_bin)
+                .env_remove("HC_SOCKET")
+                .env("XDG_STATE_HOME", &self.state_dir)
+                .env("HC_SESSION", &self.session)
+                .args(args)
+                .output()
+                .expect("spawn isolated hc")
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for IsolatedHcServer {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new(&self.hc_bin)
+                .env_remove("HC_SOCKET")
+                .env("XDG_STATE_HOME", &self.state_dir)
+                .env("HC_SESSION", &self.session)
+                .args(["server", "stop"])
+                .output();
+            let _ = std::fs::remove_dir_all(&self.state_dir);
+        }
+    }
+
+    /// Main-path acceptance on a real isolated `hc` instance (never the user's
+    /// live Core): list/read/search through `herdr_mcp.terminal.*`, verify
+    /// `core.id` + listener fingerprint + `core_ref_v1`, restart Core and prove
+    /// old refs re-resolve for read with visible generation change while write
+    /// verbs remain refused.
+    #[cfg(unix)]
+    #[test]
+    fn core_backend_list_read_search_and_restart_reresolve_on_isolated_hc() {
+        let Some(hc_bin) = resolve_hc_binary_for_test() else {
+            eprintln!("SKIPPED: hc binary not installed");
+            return;
+        };
+        let hc = IsolatedHcServer::start(hc_bin, "main");
+        let run_out = hc.cmd(&[
+            "run",
+            "--bg",
+            "--keep",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "echo B2_CORE_MARKER_ALPHA; sleep 30",
+        ]);
+        assert!(
+            run_out.status.success(),
+            "isolated hc run failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+
+        let socket_path = hc.socket_path();
+        let socket_str = socket_path.to_string_lossy().into_owned();
+        let config_path = hc.state_dir.join("config.json");
+        let cfg = Config {
+            runtime_herdr_core_socket: Some(socket_str.clone()),
+            ..Default::default()
+        };
+        std::fs::write(&config_path, cfg.render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        // 1. Bare list includes built-in `core` endpoint with metadata only (no body/preview, no raw socket path).
+        let listed = terminal_namespace_call(Some(&admitted), TERMINAL_LIST_METHOD, &json!({}));
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        assert_eq!(listed["runtime"], json!("core"), "{listed}");
+        assert_eq!(listed["fallback_allowed"], json!(false));
+        assert!(
+            !listed.to_string().contains(&socket_str),
+            "list output must never leak raw socket path: {listed}"
+        );
+        let terminals = listed["terminals"].as_array().expect("terminals array");
+        assert_eq!(terminals.len(), 1, "{listed}");
+        let entry = &terminals[0];
+        assert_eq!(entry["backend_kind"], json!("core"));
+        assert_eq!(entry["backend_instance"], json!("core"));
+        assert_eq!(entry["target"], json!("core:t1"));
+        assert!(
+            entry.get("text").is_none()
+                && entry.get("body").is_none()
+                && entry.get("preview").is_none()
+        );
+        let core_id = entry["endpoint_identity"]
+            .as_str()
+            .expect("core_id")
+            .to_owned();
+        let old_endpoint_gen = entry["endpoint_generation"]
+            .as_str()
+            .expect("endpoint_generation")
+            .to_owned();
+        let object_gen = entry["identity"]["object_generation"]
+            .as_str()
+            .expect("object_generation")
+            .to_owned();
+        let old_ref = entry["terminal_ref"]
+            .as_str()
+            .expect("terminal_ref")
+            .to_owned();
+        assert!(old_endpoint_gen.starts_with("unix:"), "{old_endpoint_gen}");
+        assert!(
+            old_endpoint_gen.ends_with(&format!(":{core_id}")),
+            "{old_endpoint_gen}"
+        );
+        assert!(old_ref.starts_with("core_ref_v1|core|"), "{old_ref}");
+        assert!(
+            object_gen.starts_with(&format!("{core_id}:t1:")),
+            "{object_gen}"
+        );
+
+        // 2. Wait briefly for the spawned shell to print the marker, then verify read & explicit search.
+        let mut read_res = Value::Null;
+        let wait_until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait_until {
+            read_res = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_READ_METHOD,
+                &json!({"terminal_ref": old_ref, "lines": 50}),
+            );
+            if read_res["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("B2_CORE_MARKER_ALPHA"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(read_res["ok"], json!(true), "{read_res}");
+        assert_eq!(read_res["runtime"], json!("core"));
+        assert_eq!(read_res["endpoint_generation_changed"], json!(false));
+        assert!(
+            read_res["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("B2_CORE_MARKER_ALPHA"),
+            "{read_res}"
+        );
+        assert!(
+            read_res["snapshot_id"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("core_snap_"),
+            "{read_res}"
+        );
+
+        let searched = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEARCH_METHOD,
+            &json!({"backend_instance": "core", "query": "B2_CORE_MARKER_ALPHA"}),
+        );
+        assert_eq!(searched["ok"], json!(true), "{searched}");
+        assert_eq!(searched["runtime"], json!("core"));
+        assert_eq!(searched["searched_panes"], json!(1));
+        assert_eq!(searched["match_count"], json!(1), "{searched}");
+
+        // 3. Restart the isolated Core: listener fingerprint changes while core.id + object_generation stay stable.
+        let restart_out = hc.cmd(&["server", "restart", "--json"]);
+        assert!(
+            restart_out.status.success(),
+            "isolated hc server restart failed: {}",
+            String::from_utf8_lossy(&restart_out.stderr)
+        );
+
+        // Old `core_ref_v1` re-resolves for read and visibly reports the changed endpoint_generation.
+        let reread = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_READ_METHOD,
+            &json!({"terminal_ref": old_ref, "lines": 50}),
+        );
+        assert_eq!(reread["ok"], json!(true), "{reread}");
+        assert_eq!(reread["runtime"], json!("core"));
+        assert_eq!(reread["endpoint_identity"], json!(core_id));
+        assert_eq!(reread["identity"]["object_generation"], json!(object_gen));
+        let new_endpoint_gen = reread["endpoint_generation"]
+            .as_str()
+            .expect("new endpoint_generation");
+        assert_ne!(
+            new_endpoint_gen, old_endpoint_gen,
+            "Core restart must change listener fingerprint: {reread}"
+        );
+        assert_eq!(
+            reread["endpoint_generation_changed"],
+            json!(true),
+            "{reread}"
+        );
+        assert_eq!(
+            reread["previous_endpoint_generation"],
+            json!(old_endpoint_gen),
+            "{reread}"
+        );
+        let new_ref = reread["terminal_ref"].as_str().expect("new terminal_ref");
+        assert_ne!(new_ref, old_ref);
+        assert!(
+            reread["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("B2_CORE_MARKER_ALPHA"),
+            "{reread}"
+        );
+
+        // Explicit expected_generation pinned to old endpoint fingerprint fails closed,
+        // while object_generation still matches across restart.
+        let stale_pin = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_READ_METHOD,
+            &json!({"target": "core:t1", "expected_generation": old_endpoint_gen}),
+        );
+        assert_eq!(stale_pin["ok"], json!(false), "{stale_pin}");
+        assert_eq!(stale_pin["code"], json!("stale_generation"), "{stale_pin}");
+
+        let obj_pin = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_READ_METHOD,
+            &json!({"target": "core:t1", "expected_generation": object_gen}),
+        );
+        assert_eq!(obj_pin["ok"], json!(true), "{obj_pin}");
+
+        // 4. Write verbs with old or new core_ref_v1 are refused before touching Core.
+        for verb in [
+            "herdr_mcp.terminal.write",
+            "herdr_mcp.terminal.send",
+            "herdr_mcp.terminal.send_text",
+            "herdr_mcp.terminal.send_keys",
+            "herdr_mcp.terminal.run",
+        ] {
+            let refused = terminal_namespace_call(
+                Some(&admitted),
+                verb,
+                &json!({"terminal_ref": old_ref, "text": "nope"}),
+            );
+            assert_eq!(refused["ok"], json!(false), "{verb}: {refused}");
+            assert_eq!(refused["code"], json!("write_refused"), "{verb}: {refused}");
+            assert_eq!(refused["delivery_state"], json!("not_delivered"));
+        }
+    }
+
+    /// Key-failure-path & G6 isolation test:
+    /// - Bare `search` reads ZERO Core bodies (both with registered Rex and with
+    ///   no registered endpoints, under both `runtime.backend=tui` and `herdr-core`).
+    /// - Explicit `backend_instance: "core"` reads ONLY Core.
+    /// - Mixed Core + Rex + absent tmux `list` degrades partial failures cleanly.
+    /// - Cross-machine, cross-backend hint conflicts, stale `core.id`/`created_ms`,
+    ///   and unreachable explicit Core fail closed without leaking socket paths.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn core_backend_g6_bare_search_zero_reads_and_mixed_failure_isolation() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let base = if std::path::Path::new("/private/tmp").is_dir() {
+            std::path::PathBuf::from("/private/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base.join(format!("hm-core-g6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let core_sock = root.join("mock-core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let listener = UnixListener::bind(&core_sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let thread_stop = Arc::clone(&stop);
+        let t_list = Arc::clone(&list_calls);
+        let t_get = Arc::clone(&get_calls);
+        let t_read = Arc::clone(&read_calls);
+        let core_id = "0123456789abcdef0123456789abcdef";
+        let server_thread = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        loop {
+                            let mut line = String::new();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                                        break;
+                                    };
+                                    let id = req["id"].clone();
+                                    let method = req["method"].as_str().unwrap_or_default();
+                                    let reply = match method {
+                                        "hello" => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "generation": 1,
+                                                "version": "0.1.23-mock",
+                                                "core": {"id": core_id, "name": "mock-core"},
+                                                "framed": false,
+                                                "methods": ["hello", "server.status", "terminal.list", "terminal.get", "terminal.read"],
+                                                "features": []
+                                            }
+                                        }),
+                                        "terminal.list" => {
+                                            t_list.fetch_add(1, Ordering::SeqCst);
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": {
+                                                    "hidden_finished": 0,
+                                                    "machines": [],
+                                                    "terminals": [{
+                                                        "address": "t1",
+                                                        "created_ms": 1700000000001_u64,
+                                                        "cwd": "/tmp",
+                                                        "pid": 4242,
+                                                        "rows": 40,
+                                                        "cols": 120,
+                                                        "state": "live",
+                                                        "title": "mock-shell",
+                                                        "turn": 0,
+                                                        "reported": false,
+                                                        "keep": true
+                                                    }]
+                                                }
+                                            })
+                                        }
+                                        "terminal.get" => {
+                                            t_get.fetch_add(1, Ordering::SeqCst);
+                                            let addr =
+                                                req["params"]["terminal"].as_str().unwrap_or("");
+                                            if addr == "t1" {
+                                                json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": id,
+                                                    "result": {
+                                                        "address": "t1",
+                                                        "created_ms": 1700000000001_u64,
+                                                        "cwd": "/tmp",
+                                                        "pid": 4242,
+                                                        "rows": 40,
+                                                        "cols": 120,
+                                                        "state": "live",
+                                                        "title": "mock-shell",
+                                                        "turn": 0,
+                                                        "reported": false,
+                                                        "keep": true
+                                                    }
+                                                })
+                                            } else {
+                                                json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": id,
+                                                    "error": {
+                                                        "code": -32000,
+                                                        "message": "terminal not found",
+                                                        "data": {"kind": "not_found"}
+                                                    }
+                                                })
+                                            }
+                                        }
+                                        "terminal.read" => {
+                                            t_read.fetch_add(1, Ordering::SeqCst);
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": {
+                                                    "complete": true,
+                                                    "how": "history",
+                                                    "text": "CORE_SECRET_NEEDLE\nline2"
+                                                }
+                                            })
+                                        }
+                                        _ => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": {"code": -32601, "message": "unknown"}
+                                        }),
+                                    };
+                                    let _ = writeln!(stream, "{reply}");
+                                    let _ = stream.flush();
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::park_timeout(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let (rex_server, rex_socket) = start_mock_rex("REX_ONLY_NEEDLE\nother").await;
+        let absent_tmux = root.join("absent-tmux.sock");
+        let mut mixed_terminals = TerminalsConfig::default();
+        mixed_terminals.rex.insert("work".to_owned(), rex_socket);
+        mixed_terminals.tmux.insert(
+            "dead".to_owned(),
+            absent_tmux.to_string_lossy().into_owned(),
+        );
+        let core_cfg = CoreEndpointConfig::Configured(core_sock.clone());
+
+        // 1. Mixed bare list: Core + Rex succeed while absent tmux degrades to partial failure; zero Core reads.
+        let mixed_list = terminal_readonly_call_with_core(
+            &mixed_terminals,
+            &core_cfg,
+            TERMINAL_LIST_METHOD,
+            &json!({}),
+        );
+        assert_eq!(mixed_list["ok"], json!(true), "{mixed_list}");
+        assert_eq!(mixed_list["runtime"], json!("terminal"));
+        assert_eq!(mixed_list["partial_failures"], json!(1), "{mixed_list}");
+        assert_eq!(read_calls.load(Ordering::SeqCst), 0);
+        let listed_terminals = mixed_list["terminals"].as_array().expect("terminals");
+        assert!(
+            listed_terminals
+                .iter()
+                .any(|t| t["backend_kind"] == json!("core"))
+        );
+        assert!(
+            listed_terminals
+                .iter()
+                .any(|t| t["backend_kind"] == json!("rex"))
+        );
+        let core_entry = listed_terminals
+            .iter()
+            .find(|t| t["backend_kind"] == json!("core"))
+            .expect("core entry");
+        let core_ref = core_entry["terminal_ref"]
+            .as_str()
+            .expect("core_ref")
+            .to_owned();
+
+        // 2. G6: Bare search with registered Rex + absent tmux MUST read zero Core bodies and never list Core.
+        let list_before_search = list_calls.load(Ordering::SeqCst);
+        let bare_mixed_search = terminal_readonly_call_with_core(
+            &mixed_terminals,
+            &core_cfg,
+            TERMINAL_SEARCH_METHOD,
+            &json!({"query": "NEEDLE"}),
+        );
+        assert_eq!(bare_mixed_search["ok"], json!(true), "{bare_mixed_search}");
+        assert_eq!(
+            read_calls.load(Ordering::SeqCst),
+            0,
+            "bare search must read 0 Core bodies"
+        );
+        assert_eq!(
+            list_calls.load(Ordering::SeqCst),
+            list_before_search,
+            "bare search must not list Core"
+        );
+        let bare_matches = bare_mixed_search["matches"].as_array().expect("matches");
+        assert_eq!(bare_matches.len(), 1, "{bare_mixed_search}");
+        assert_eq!(bare_matches[0]["backend_instance"], json!("work"));
+
+        // 3. G6: Bare search with no registered endpoints under BOTH runtime.backend=tui and herdr-core reads 0 Core bodies.
+        for backend in [
+            crate::config::RuntimeBackend::Tui,
+            crate::config::RuntimeBackend::HerdrCore,
+        ] {
+            let cfg_path = root.join(format!("cfg-{}.json", backend.as_str()));
+            let cfg = Config {
+                runtime_backend: backend,
+                runtime_herdr_core_socket: Some(core_sock.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            std::fs::write(&cfg_path, cfg.render()).unwrap();
+            let admitted = AdmittedBackendConfig::from_parts(
+                cfg_path,
+                crate::instance::InstanceId::default_instance(),
+                EnvOverrides::default(),
+            );
+            let bare_empty = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_SEARCH_METHOD,
+                &json!({"query": "CORE_SECRET_NEEDLE"}),
+            );
+            assert_eq!(bare_empty["ok"], json!(true), "{bare_empty}");
+            assert_eq!(bare_empty["searched_panes"], json!(0), "{bare_empty}");
+            assert_eq!(bare_empty["incomplete"], json!(false), "{bare_empty}");
+            assert_eq!(bare_empty["errors"], json!([]), "{bare_empty}");
+            assert!(
+                bare_empty["search_scope_note"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("terminal.list"),
+                "{bare_empty}"
+            );
+            assert_eq!(read_calls.load(Ordering::SeqCst), 0);
+        }
+
+        // 4. Explicit Core selector reads ONLY Core.
+        let explicit_core_search = terminal_readonly_call_with_core(
+            &mixed_terminals,
+            &core_cfg,
+            TERMINAL_SEARCH_METHOD,
+            &json!({"backend_instance": "core", "query": "CORE_SECRET_NEEDLE"}),
+        );
+        assert_eq!(
+            explicit_core_search["ok"],
+            json!(true),
+            "{explicit_core_search}"
+        );
+        assert_eq!(explicit_core_search["runtime"], json!("core"));
+        assert_eq!(explicit_core_search["match_count"], json!(1));
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+
+        // 5. Fail-closed paths: cross-machine, conflicting backend hints, stale core.id/created_ms, missing target, unreachable socket.
+        let cross_machine = terminal_readonly_call_with_core(
+            &mixed_terminals,
+            &core_cfg,
+            TERMINAL_READ_METHOD,
+            &json!({"machine": "remote", "target": "core:t1"}),
+        );
+        assert_eq!(cross_machine["code"], json!("cross_machine_unsupported"));
+
+        let conflict = terminal_readonly_call_with_core(
+            &mixed_terminals,
+            &core_cfg,
+            TERMINAL_READ_METHOD,
+            &json!({"target": "core:t1", "backend_instance": "work"}),
+        );
+        assert_eq!(conflict["code"], json!("invalid_target"), "{conflict}");
+
+        let gen_conflict = terminal_readonly_call_with_core(
+            &mixed_terminals,
+            &core_cfg,
+            TERMINAL_READ_METHOD,
+            &json!({"target": "core:t1", "expected_generation": "tmuxgen_1_2_3_4"}),
+        );
+        assert_eq!(
+            gen_conflict["code"],
+            json!("invalid_target"),
+            "{gen_conflict}"
+        );
+
+        let stale_core_id_ref = "core_ref_v1|core|ffffffffffffffffffffffffffffffff|unix:99:1:2:ffffffffffffffffffffffffffffffff|t1|1700000000001";
+        let stale_id_res = terminal_readonly_call_with_core(
+            &mixed_terminals,
+            &core_cfg,
+            TERMINAL_READ_METHOD,
+            &json!({"terminal_ref": stale_core_id_ref}),
+        );
+        assert_eq!(
+            stale_id_res["code"],
+            json!("stale_generation"),
+            "{stale_id_res}"
+        );
+
+        let stale_created_ref = core_ref.replace("1700000000001", "1700000099999");
+        let stale_obj_res = terminal_readonly_call_with_core(
+            &mixed_terminals,
+            &core_cfg,
+            TERMINAL_READ_METHOD,
+            &json!({"terminal_ref": stale_created_ref}),
+        );
+        assert_eq!(
+            stale_obj_res["code"],
+            json!("stale_target"),
+            "{stale_obj_res}"
+        );
+
+        let missing_res = terminal_readonly_call_with_core(
+            &mixed_terminals,
+            &core_cfg,
+            TERMINAL_READ_METHOD,
+            &json!({"target": "core:t999"}),
+        );
+        assert_eq!(
+            missing_res["code"],
+            json!("target_not_found"),
+            "{missing_res}"
+        );
+
+        let absent_core = root.join("absent-core-endpoint.sock");
+        let absent_str = absent_core.to_string_lossy().into_owned();
+        let unreachable_res = terminal_readonly_call_with_core(
+            &mixed_terminals,
+            &CoreEndpointConfig::Configured(absent_core),
+            TERMINAL_LIST_METHOD,
+            &json!({"backend_instance": "core"}),
+        );
+        assert_eq!(unreachable_res["ok"], json!(false), "{unreachable_res}");
+        assert_eq!(unreachable_res["code"], json!("herdr_core_unreachable"));
+        assert_eq!(unreachable_res["runtime"], json!("core"));
+        assert!(
+            !unreachable_res.to_string().contains(&absent_str),
+            "error must not leak raw socket path: {unreachable_res}"
+        );
+
+        assert_eq!(
+            read_calls.load(Ordering::SeqCst),
+            1,
+            "failed paths must not trigger extra Core reads"
+        );
+        stop.store(true, Ordering::SeqCst);
+        server_thread.thread().unpark();
+        let _ = server_thread.join();
+        drop(rex_server);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
