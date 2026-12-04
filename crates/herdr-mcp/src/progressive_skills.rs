@@ -96,9 +96,10 @@ pub fn is_terminal_readonly_method(method: &str) -> bool {
     )
 }
 
-/// Core-only write verbs currently opened in the `herdr_mcp.terminal.*`
-/// namespace (1.5 slice B4). Non-Core backends and every other write-shaped
-/// verb in this namespace continue to fail closed with `write_refused`.
+/// Controlled write verbs opened in the `herdr_mcp.terminal.*` namespace
+/// (Core `run`/`send`/`keys` in slice B4; Rex `run`/`send` in slice B5).
+/// Unsupported backends and every other write-shaped verb in this namespace
+/// continue to fail closed with `write_refused`.
 pub fn is_terminal_write_method(method: &str) -> bool {
     matches!(
         method,

@@ -1418,21 +1418,24 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Start a runtime-owned terminal on the built-in local Herdr Core backend ('core') with explicit argv and canonical cwd, persisting a durable creation receipt ({core_id, address, created_ms, op_id}). Labels never authorize ownership. wait=true and keep=true are refused; non-Core backends and missing backend_instance fail closed with write_refused. Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
+            "description": "Start a runtime-owned terminal on the built-in local Herdr Core backend ('core') or a registered local Rex endpoint (config.terminals.rex alias via com.superlogical.terminal.shell verified against block_creator.list) with explicit argv and canonical cwd, persisting a durable creation receipt. Labels never authorize ownership. wait=true and keep=true are refused; other backends and missing backend_instance fail closed with write_refused. Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
-                    "backend_instance": {"type": "string", "enum": ["core"], "description": "Must be 'core' in this slice; omitted or non-Core backends fail closed with write_refused."},
+                    "backend_instance": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Required explicit endpoint selector: 'core' or a registered config.terminals.rex alias; omitted or unsupported backends fail closed with write_refused."},
                     "argv": {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": 64,
                         "items": {"type": "string", "maxLength": 4096},
-                        "description": "Executable and arguments (no raw shell line string)."
+                        "description": "Executable and arguments (no raw shell line string; on Rex runs directly with shell='none')."
                     },
                     "cwd": {"type": "string", "minLength": 1, "maxLength": 4096, "description": "Existing non-credential directory path."},
-                    "name": {"type": ["string", "null"], "maxLength": 32},
-                    "labels": {"type": ["object", "null"], "additionalProperties": {"type": "string", "maxLength": 128}},
+                    "name": {"type": ["string", "null"], "maxLength": 128},
+                    "label": {"type": ["string", "null"], "maxLength": 128, "description": "Optional Rex block/window label (Rex only)."},
+                    "session_id": {"type": ["string", "null"], "maxLength": 128, "description": "Optional existing canonical Rex session ('session:<uuid>') to open a non-focused window in; omitted creates an isolated Rex session (Rex only)."},
+                    "session_label": {"type": ["string", "null"], "maxLength": 128, "description": "Optional label for a newly created Rex session when session_id is omitted (Rex only)."},
+                    "labels": {"type": ["object", "null"], "additionalProperties": {"type": "string", "maxLength": 128}, "description": "Optional Core terminal labels (Core only; never grants ownership)."},
                     "expected_generation": {"type": ["string", "null"], "maxLength": 256},
                     "wait": {"type": ["boolean", "null"], "enum": [false, null]},
                     "keep": {"type": ["boolean", "null"], "enum": [false, null]}
@@ -1446,20 +1449,21 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Conditional text send to a runtime-created Herdr Core terminal verified by durable creation receipt ({core_id, address, created_ms, op_id}). Requires 'if' ('idle'|'working'), rejects non-OSC-7501 terminals, rejects stale core_ref_v1 endpoint generations, locks force=false and wait=false, respects HERDR_MCP_READONLY, and shares its Core send RPC with legacy core: dispatch. Non-Core backends fail closed with write_refused. fallback_allowed=false.",
+            "description": "Send text to a runtime-created terminal verified by durable creation receipt. On Core: conditional send requiring 'if' ('idle'|'working'), rejecting non-OSC-7501 terminals and stale core_ref_v1 generations. On Rex: UNCONDITIONAL text write or paste (Rex has no 'if' equivalent; passing 'if' is refused), requiring an explicit 'backend_instance' selector and canonical target or rex_ref_v1; endpoint generation and block placement are verified on the same attach connection before sending, returning a three-state receipt (sent/not_sent/unknown) where disconnect, server restart, or detached block always returns unknown and never resends. Labels never authorize writes; user blocks are refused. Locks force=false and wait=false, respects HERDR_MCP_READONLY, fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
-                    "backend_instance": {"type": ["string", "null"], "maxLength": 64},
-                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'core:<address>'."},
-                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Fresh generation-bound 'core_ref_v1|...' reference; stale endpoint_generation is refused for write."},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64, "description": "Required explicit registered alias for Rex unconditional sends; optional for Core when target/terminal_ref identifies Core."},
+                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'core:<address>' or 'rex:session:<uuid>/block:<uuid>' (human label selectors are refused for writes)."},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Fresh generation-bound 'core_ref_v1|...' or 'rex_ref_v1|...' reference; stale endpoint_generation is refused for write."},
                     "expected_generation": {"type": ["string", "null"], "maxLength": 256},
                     "text": {"type": "string", "minLength": 1, "maxLength": 65536},
-                    "if": {"type": "string", "enum": ["idle", "working"], "description": "Required Core conditional state check ('idle' or 'working')."},
+                    "mode": {"type": ["string", "null"], "enum": ["write", "paste", null], "description": "Rex send mode: 'write' (default, block.method write) or 'paste' (block.event paste)."},
+                    "if": {"type": ["string", "null"], "enum": ["idle", "working", null], "description": "Required on Core ('idle' or 'working'); unsupported and refused on Rex because Rex has no conditional send equivalent."},
                     "force": {"type": ["boolean", "null"], "enum": [false, null]},
                     "wait": {"type": ["boolean", "null"], "enum": [false, null]}
                 },
-                "required": ["text", "if"],
+                "required": ["text"],
                 "empty": false
             }
         }),
