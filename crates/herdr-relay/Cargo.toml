@@ -1,6 +1,6 @@
 [package]
 name = "herdr-relay"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2024"
 license = "MIT"
 description = "Provider-independent Relay Protocol v1 foundation for herdr-mcp"
