@@ -177,3 +177,55 @@ AI 生成的设计草案，基于 b8d660a02f5d501f625b89ec5a91aa40414c3f8c（ori
   - `HerdrClient::detached()` 与 `serve_candidate` 彻底移除 `herdr-core` 对 `paths.herdr_socket` 的依赖；Unix `candidate_startup` 放行已隔离的 `herdr-core` 启动（非 Unix / Windows 继续 fail-closed 返回 `herdr_core_windows_ipc_unverified`）；`/health` 暴露已准入 `runtime_backend`；`tests/candidate_startup_isolation.rs` 以真实 `herdr-mcp candidate` 子进程验证 TUI socket 零连接、loopback HTTP / trusted IPC / relay 三入口一致性、TUI 路由 409 拒绝与配置漂移 fail-closed。
   - `status` / `doctor` 通过只读 `GET /health` 观测进程真实 admission（`matched` / `drifted` / `not_observed`），修复 `herdr-core` 模式下因缺 TUI 导致的 `service_health` 假失败，并更新过时的 `v1.1` 共存告警文案。
 - **仍阻塞项（保持 fail-closed）**：核查本机 `hc 0.1.22` OpenRPC 1.3.2 schema（36 方法）确认 `file.read/write/edit` 与 `machine.exec` 均为纯路径/无租约接口，缺 root/dirfd 打开与提交耦合原语、执行时 cwd/租约绑定及 runtime-owned 终端会话游标；切片 4–6、`herdr_exec_start/read/kill`、`herdr_prompt` 与 Windows Core IPC 继续保持拒绝。
+
+## 1.5 补案：Core 提供拓扑，herdr-mcp 执行本机工具（2026-12-04，待批准）
+
+**建议**：文件和 Git 由本机 Rust runtime 执行；命令在 runtime 专门创建的 Core 终端执行；只有提示任务交给明确寻址的 agent。agent 自述无法证明文件字节、退出码、租约或交付状态，不能代做已拒绝的操作。本节基线 `ab5a4e64`，替代上文切片 4–6 等待上游增加路径授权原语的方案，不改变当前能力或公共合同。
+
+### 执行位置与结果
+
+| 公共工具 | 批准后的路径 | 必须保留的结果或拒绝 |
+|---|---|---|
+| `herdr_fs_read/list/grep/image` | runtime 从同一份已验证拓扑调用现有文件实现，保留 `mcp.rs::route_fs_git` 与图片分支的 TCC broker 判定 | 仍按各工具原有根规则、敏感目录、字节和遍历限制返回文本、列表、匹配或图像；不能委托时沿用权限拒绝。 |
+| `herdr_fs_write/edit/patch` | runtime 执行原写入、匹配编辑和补丁路径 | 对实际目标执行原有根、只读、busy、租约和工具特有校验；补丁不能只检查外层 root 而漏掉成员路径。保留幂等账本及 broker 交付不明语义。 |
+| `herdr_git` | runtime 调 `git_tools::run`，只在 managed Git 根上运行 | `status/diff/log/identity` 是当前全部动作；`check_mutating_tool_root_lease` 对它们明确免写租约。分类表的保守 `mutates` 不开放任意 git 子命令。 |
+| `herdr_exec` | 承接 `utility_exec::run_durable` 的策略、账本和结果构造，以一次 `terminal.run` 替代 `pane.split` | 绑定已授权 workspace/root 与 cwd；使用明确 argv、受控环境和超时，不把 argv 拼成 shell 文本。只认创建回执与登记匹配的私有终端；真实输出、退出码、超时后可观察状态、幂等回放均须对齐。不能表达的调用在启动前拒绝。 |
+| `herdr_exec_start/read/kill` | 同类私有终端，runtime 管 session 和输出 | start 登记终端与会话；read 按 stream/offset/limit 返回字节；kill 只终止该会话仍拥有的程序，不接受裸终端地址。记录不完整时保持拒绝。 |
+| `herdr_prompt` | 复用 `prompt.rs` 已有 Core agent 派发与跟踪；已有目标走 `terminal.get` 与带 `if` 的 `terminal.send`。仅在调用合同明确要求创建 agent 时复用既有受控启动链 | 公共 Core 分支目前最终调用 `herdr_core_prompt_refusal`。开放前须保留目标、caller/parent、幂等键、原子状态前提及实际轮次；`status_mismatch` 不投递，送达不代表完成。不能改投新 agent。 |
+| `herdr_since` | 继续拒绝 | `mcp.rs` 使用 cache、workspace 过滤和持久代际转换；`terminal.list` 的两次差异不能证明事件次序、缺口或重启续读。没有等价事件源前不生成游标。 |
+
+### 哪些终端可以贡献根
+
+1. 每次调用用同一 admitted client 获取本机 `terminal.list`，保留 socket/peer PID、hello 的 `core.id`、`generation` 和终端 address。`hc schema` 0.1.23 中 id 持久，generation 表示协议代，二者均不能单独检测进程重启。地址作用域与[多终端设计](multi-terminal-backends.md)一致，不用名称、cwd 或相同裸 ID 跨端点匹配。
+2. 建议只纳入**明确属于已授权项目范围**的本机 `state=live` 终端；清单本身不是授权。排除远端、finished、归属未知和 runtime 创建的工具子终端，防止子终端自行扩大根。`Terminal.cwd` 与 OS 提供的 `foreground.cwd` 要能证明当前项目目录；缺失、冲突或无法确认本机时该项不授予根。`identity` 是程序看到的 TERM_PROGRAM 信息，`reported` 只表示曾上报，均不证明项目归属或当前空闲。公共 workspace 无唯一 Core 映射时拒绝，不从 cwd 造一个 workspace。
+3. 将合格 cwd 送入 `projects.rs::derive_inner` 所用的根推导规则，共享 `ProjectTopology`、`validated_roots_from` 和 Git 专用 `managed_roots_from`；按各工具现有规则选择根，不能把任意 cwd 升格成 managed Git 根。让 broker 和租约检查消费同一请求拓扑，不构造虚假的 TUI snapshot；对 busy 检查还须覆盖同根的其他活动 agent，不能因过滤了终端而判空闲。无法证明状态即拒绝变更。
+4. 不跨请求缓存授权。打开前、变更交付前复核端点、终端仍存活、根身份与有效租约；清单不完整、目录迁移、重连漂移即丢弃。复用 `mcp.rs::check_mutating_tool_root_lease` 的真实 store，含别名解析及 store 故障拒绝。检查与实际 open/rename 之间仍可能换目录或链接，TUI 普通工具也只有准入检查；仅在同机同文件视图、相同文件执行路径且拓扑不比 TUI 更宽时属于同类竞态，重复 canonicalize 不构成原子授权。Core 的远端 cwd、清单归属或跨 RPC 的 `terminal.run(cwd)` 会引入额外风险；无法排除时拒绝。若要求提交时不受换根/租约变化影响，须在实际打开与发布侧证明对象绑定和提交检查，不能引用 `text.write` 的专用 fence 证明普通写已有保证。
+
+### 终端所有权与无字节游标的会话
+
+`hc schema` 声明 `terminal.run` 支持 argv/cwd/env/labels/parent/keep/timeout/wait；labels 可修改，只作关联提示。先用既有请求账本预留一次启动，创建时加 runtime 与操作标签，禁止自动恢复为新程序；回执后由 runtime 记录 peer、core、终端、会话与调用者的绑定。读取、等待、终止和清理前逐次核对。响应丢失报 `unknown`，不按标签认领孤儿，不补发、不碰用户终端。`run_durable` 依赖持久结果和 session；如 C3 的超时或大输出分支需要 C4 的能力，先实现共用的最小捕获路径，否则该分支不解封。
+
+| 输出来源 | 判断 |
+|---|---|
+| `terminal.read(lines)` 或 `terminal.attach` | 前者是屏幕历史，后者可观察实时 PTY；回卷、重绘、附着前输出、断开期间字节及 stdout/stderr 分离均无完整证明，不用行数模拟偏移。 |
+| runtime 自有日志（建议） | 在运行用户命令**之前**由受控启动器接管 stdout/stderr，使用私有目录、受限权限、有界保留及真实退出记录，复用 `exec_sessions.rs::ExecRegistry::read` 的字节偏移与截断语义；测试多字节拆分、重读和重连。不得在运行后才读屏补历史。 |
+| 保持拒绝 | 无法证明日志归属、完整性、保留边界、退出证据或 kill 对象绑定时，保留对应会话能力拒绝；绝不把无法续读报作空输出成功。 |
+
+### 公共验收与回退
+
+以下均为待实现测试。入口为隔离 candidate 的 `POST /mcp` → `tools/call`，使用临时项目、真实文件和可记录调用的 Core 对端；核对公共返回、实际副作用及拒绝后零业务投递。各片回退应恢复该工具原拒绝，TUI 对照结果不变，已发出的变更不重放。
+
+| 切片与依赖 | 成功路径 | 关键拒绝 |
+|---|---|---|
+| C1 拓扑与只读文件 | 对同一已授权终端项目读已知文本、列目录、grep、取图片，与 TUI 的内容和上限对照；不调用 `hc file.*`。 | 终端消失或切到另一项目后再读旧根：不返回旧文件。 |
+| C2 写与 Git，依赖 C1 | 在临时 Git 根依次 write、edit、patch，再用 git diff 检查真实内容；覆盖 Git 只读动作与非 Git 根区别。 | 另一持有者占有写租约：三个变更均拒绝，原文件及补丁成员字节不变。 |
+| C3 同步 exec，依赖 C1 | 用同一请求键运行两次有计数副作用的命令，核对 cwd、输出、退出码与只增加一次的计数；只创建一个自管终端。 | `terminal.run` 已发出后断连：报告 `unknown`，回放不再启动。 |
+| C4 prompt 与会话，依赖 C3 | 对授权 agent 发送一次，核对幂等回执及对应轮次；对另一个自管会话 start、分流分页 read、kill，核对终态与真实输出。 | 更换端点后复用同名地址：旧 prompt 目标与旧 session 均拒绝，不发送或终止新对象。 |
+
+`runtime_adapter.rs::core_public_route` 的 #936 分类和实际 dispatch 必须逐片同时更新；能力投影随同一张表变化。未达标的工具维持原分类和拒绝；不放宽 raw `herdr_call`，不调用 `hc file.*`、`machine.exec`、TUI 或另一个设备。#768 问题 1 可解除对上游文件原语的依赖，本地根授权仍需 C1/C2 证明；问题 2 不再要求 `machine.exec` 对齐，执行时 cwd 与完整持久结果仍是 C3 门槛。问题 5 在本基线已有 `hc_delivery_state` 分阶段判定；本机写也须区分未开始与提交不明。问题 9 的 Unix 入站跨 UID 检查已由 `extension_ipc.rs::verify_extension_ipc_peer_uid` 实现；不据此宣称同 UID 防伪或 Windows 支持。
+
+**请审批的三项边界**：
+
+- 哪些终端能授予项目根？可选本机所有 live 终端，或仅可由既有授权关联证明的项目终端。建议后者；先验证 workspace 映射及 cwd 新鲜度，无法建立关联时 C1 拒绝。
+- 目标要求 TUI 同类准入保证，还是文件提交及命令启动时的强绑定？建议只接受可证明不弱于当前 TUI 的路径；若要求强绑定，拿不到目录对象、租约与实际执行点的一致性证据时保持拒绝，特别是由 Core 重新按字符串解析 cwd 的命令。
+- 是否接受 runtime 私有日志的保留与清理责任？建议接受，并在 C3/C4 用真实 Core 验证启动前捕获、超时、进程重启、清理与精确 kill；无法验证或不同意留存时保留拒绝。协议字段清单只证明形状，不证明上述运行时行为。
