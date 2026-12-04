@@ -190,6 +190,14 @@ AI 生成的设计草案，基于 b8d660a02f5d501f625b89ec5a91aa40414c3f8c（ori
 4. 从合格 cwd 按 `projects.rs::derive_inner` 推导 `ProjectTopology`，共用 `fs_security.rs` 的 managed Git 与 operational 根检查及各工具原有限制。不能从 cwd 猜公共 workspace，也不能借另一个后端的工作树声明。准入规则等价不保证两后端实际根集合相同。
 5. 变更交付前复核端点、根、存活、同根其他 agent 的 busy 状态及 `mcp.rs::check_mutating_tool_root_lease`；租约 store 故障或状态不明即拒绝。只接受可证明不弱于 TUI 的路径。同机同文件视图、相同执行路径仍有从校验到 open、rename 或命令启动的竞态；重新 canonicalize 不提供原子提交保证。
 
+### 公共 workspace 的来源与放行条件
+
+`utility_exec.rs::run_durable` 先解析公共 `workspace`，再从其项目中选择根。Core 使用 Herdr App 的 space ID：按 `herdr-app ls` 的 `spaces[].id` 和 `machine` 定位本机空间，从其 `tabs[].terminals[].terminal` 读取当前布局成员，与同一已准入 Core 端点的合格终端求交，再推导该空间的候选根。清单本身不含 `core.id`；不能仅凭相同裸地址关联端点。空间名称、焦点、`recent`、`folder` 和 `herdr.space` 标签均不决定成员关系。
+
+- 正例：终端在空间 A 的当前成员清单内，已独立绑定到该本机 Core 且双 cwd 合格，即使没有标签，其根也可供 `workspace=A` 选择。未在 App 清单内的终端不参与 workspace 请求，但仍可按前节规则为无 workspace 的请求贡献根。
+- 反例：仅属于 B 的终端被标成 A，不能让 A 显式选择 B 的根，也不能在省略 `project_root` 时默认选中它。已验证的清单中没有该 ID 才返回 `workspace_not_found`；已知空间没有合格根返回 `project_root_required`，指定不属于它的根返回 `project_root_not_in_workspace`。
+- 放行条件：先证明 App 清单来自布局关系，再用隔离实例验证单改标签不改变候选根、另一 Core 的同名裸地址不能入选。上述证据不全、App 不可达或无法绑定同一端点时，依赖 workspace 的 Core exec 在执行前拒绝；不回退到标签或全机根集合。
+
 ### 执行位置与公共结果
 
 | 公共工具 | 路径与边界 |
@@ -212,9 +220,11 @@ AI 生成的设计草案，基于 b8d660a02f5d501f625b89ec5a91aa40414c3f8c（ori
 
 C1 仍需将经验证的 Core cwd 证据投影为 broker 可验证的输入，不伪造 workspace，不沿用上次请求的授权。若真实目录比对需要 TCC，应在获权主体内验证；无法证明两个 cwd 指向同一目录就拒绝。保留 `grep_prefers_in_process` 的 linked-worktree 例外，不交给不兼容的旧 broker。broker 未启用、不兼容或无权限时，不宣称保护路径可读；按原权限边界返回结果，不改走 TUI。
 
-**保护根的命令与会话由 Herdr Core 执行。** 通过根、busy 和租约检查后，runtime 为这次操作调用一次 `terminal.run`，在已验证的 cwd 创建专用 Core 终端。此路径以 Herdr Core 为 TCC 责任主体；文件与 Git 仍沿用上述 broker 路径，非保护根命令仍用原生 `ExecRegistry`。不借用现有终端，不经 agent。只读核对 `hc get t7j` 显示该终端 live，cwd 与 foreground.cwd 均为 `~/Documents/herdr-mcp`；这证明本机 Core 终端正在该目录工作，未验证公共 exec 入口或其他目录的授权。
+**保护根命令默认拒绝。** 在任何 `terminal.run` 之前拒绝公共 exec/start，不借用现有终端或 agent。现有终端的 cwd、父进程链和 broker 探测都不能证明新终端可读取目标文件，更不能确定哪个应用持有 TCC 授权。`doctor` 应分别报告 broker 文件访问的实际探测结果和「Core 命令路径未验证」；前者通过不能把后者标为就绪，也不应建议给滚动 runtime 增权。
 
-只凭与端点及操作记录匹配的创建回执认定所有权，读、等待、终止或清理均限于该对象。输出取自 `terminal.read` 或 `terminal.wait`；读屏行数不能证明完整字节偏移或 stdout/stderr 分流，等待超时也不能证明进程退出。仅报告实际观测到的输出和退出状态，要求精确分流或偏移而无法满足时明确拒绝。启动响应丢失报 `unknown`，不重新启动、不按标签认领，不改走其他执行路径。
+**C3 解锁实验，仅限同步命令。** 另获授权后，在隔离环境用与生产一致的 LaunchAgent 方式启动 managed runtime，经公共 `herdr_exec` 读取 `~/Documents` 专用样本，核对预期文件内容和实际退出码。以相同启动方式在未授权环境复验：必须如实拒绝，不报成功、不重试。仅在 workspace 放行条件及两组实验均通过后才可开放已验证的调用形态；不能保住其超时及后续读取合同的仍在启动前拒绝。成功只证明该启动方式下的目录访问；认定 TCC 主体另需系统归属证据。
+
+实验自建终端禁用 `keep` 恢复。只凭匹配端点、终端和操作记录的创建回执认定所有权；观察到恢复或进程身份不明时，不再等待、终止或清理替代进程。启动响应丢失报 `unknown`，不重发、不按标签认领。内部 `terminal.read` 提供屏幕文本，`terminal.wait` 提供结束状态，等待超时不代表退出。二者及实时 attach 均不能替代公共 `herdr_exec_read` 的分流字节、偏移和长度合同。启动前完整捕获是另一种方案，本片不引入；保护根字节会话 `herdr_exec_start/read/kill` 即使同步实验通过也保持拒绝，不先创建再拒绝读取。
 
 ### 公共入口验收与回退
 
@@ -224,7 +234,7 @@ C1 仍需将经验证的 Core cwd 证据投影为 broker 可验证的输入，�
 |---|---|---|
 | C1 拓扑与只读文件 | 本机 live 根上读文本、列目录、grep、取图；在 `~/Documents` 的受控项目用获权 broker 重测，确认 TUI 零连接。依据是上述管道协议与 worker 内验证。 | `keep` 恢复并切目录后，远端同路径或启动回执丢失的新终端不能补授旧根；独立证明的终端仍可贡献根。 |
 | C2 写与 Git，依赖 C1 | 在临时 Git 根依次 write、edit、patch，用 git diff 核对真实内容。 | 其他持有者占有写租约时三种变更均拒绝，原文件及补丁成员不变。 |
-| C3 exec 与会话，依赖 C1 | 在 `~/Documents` 受控项目经公共 exec/start 运行有可核对输出的命令：只创建一次 Core 终端，按回执绑定会话，经 read/wait 核对 cwd、输出及实际退出状态；非保护项目作对照，保持原生字节分页与 kill，不发 `terminal.run`。 | 在 Core 已接受 `terminal.run` 后丢弃创建响应：返回 `unknown`；重放同一请求键不能再次启动，拒绝按标签读取、终止或清理未确认归属的终端。 |
+| C3 非保护根 exec 与会话，依赖 C1 | workspace 成员放行条件通过后，经公共 `herdr_exec` 在该空间的非保护根核对 cwd、输出及退出码；再用 `herdr_exec_start` 启动持续命令，以公共 `herdr_exec_read` 按非零偏移读取预期 stderr 字节，`herdr_exec_kill` 后观察终态。执行使用原生 `ExecRegistry`，不发 `terminal.run`。 | 默认对保护根的 exec/start 在启动前拒绝，确认 `terminal.run` 调用数为零。同步命令的独立解锁实验见上节，不能用它解封字节会话。 |
 | C4 prompt，依赖 C3 | 向明确寻址的 Core agent 发送并重放同一请求键，核对只派发一次、同一任务及对应轮次；旧派发入口行为不变。 | 更换端点后复用同名地址，旧目标拒绝，不发送给新对象。 |
 
 逐片同时更新 `runtime_adapter.rs::core_public_route` 的 #936 分类、能力投影与 dispatch；未通过验收的工具保留拒绝，不扩大 raw `herdr_call` 白名单。回退恢复原拒绝，不重放已经发出的变更。#768 问题 1、2 不再依赖上游文件或 `machine.exec` 原语，本机拓扑及保护路径仍须按片验证。问题 5 已按交付阶段区分，问题 9 的 Unix 入站跨 UID 检查已由 `extension_ipc.rs::verify_extension_ipc_peer_uid` 实现。同 UID 防伪和 Windows IPC 不在本案内。
