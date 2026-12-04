@@ -1,8 +1,7 @@
 # Changelog
 
-## Unreleased (post-v1.4.0)
+## Unreleased (post-v1.4.1)
 
-- 更新状态库保留旧格式直至新运行时安装并通过健康检查。`herdr-mcp update repair` 可在没有存活更新任务时归档版本过高的更新库。`herdr-mcp update cleanup-major-backup` 可归档过期备份；仍有效的回滚点仅在指定 `--confirm` 时归档，并返回所放弃的回滚点。两条命令都保留原数据并报告归档位置。
 - **`herdr_call` 幂等指纹跨路径统一（#1119）：** Edge 不再把对象 `params` 序列化为字符串转发，也不解码字符串 `params`（此前解码会让超过 2^53 的整数经 `JSON.parse` 舍入，两个相差 1 的 `cursor` 合并成同一请求）；对象与字符串形态都按调用方原始形态转发，仅当对端 runtime 契约 epoch 为 2（其已公布 schema 只收字符串）时对象才被序列化。指纹统一只在 runtime `normalize_herdr_call_params` 归一化一次后计算，同一 `client_request_id` 无论走 loopback 还是 Edge、无论用对象还是等价字符串，都命中同一条幂等记录；`pane.wait_for_output` 的 Edge 超时钳制改为文本级原位改写，不动其余字节。
 
   **升级兼容说明（durable `client_request_id` 账本）：** 升级后指纹按归一化后的对象计算，以下旧形态落库的记录在升级后重试时会因指纹不匹配返回 `idempotency_conflict`（fail-closed，**绝不重复执行**）：
@@ -16,6 +15,19 @@
   **安全处理方式：** 收到 `idempotency_conflict` 时先用 `herdr_mcp.request.status`（带同一 `client_request_id`）查询原请求的执行结果与状态，确认原请求已完成或失败后再决定下一步；**不要用新键直接重发写操作**，否则同一逻辑操作可能执行两次。对象形态（本机 loopback 直发）落库的记录不受影响，升级前后指纹一致。
 
   **部署顺序：** 本变更同时改动 runtime 指纹计算与 Edge 转发形态，两个方向独立成立（Edge 只保证形态保真，指纹归一化只在 runtime）；但跨路径去重只有在新 runtime 上生效，旧 runtime 上仍按原始线形哈希。改动触及 `edge/cloudflare/src/**`，生产 Edge 部署按流程需人工批准。兼容窗口内 epoch-2 runtime（仅收字符串 params）由 Edge 按对端 epoch 序列化，不受本变更影响。
+
+## v1.4.1 — 2026-12-04
+
+1.4.1 维护版发布说明见 [docs/releases/v1.4.1.md](docs/releases/v1.4.1.md)（升级路径、行为变更、兼容性与已知问题以该文件为准）；本节汇总 `v1.4.0..release/1.4.1` 范围内的 6 项合入变更（不含 `#1100` shim 与 1.5 切片/文档）。
+
+带签名验收实测范围：在隔离命名实例与独立用户目录中完成 `v1.4.0` → `v1.4.1-rc.1` → `v1.4.0` 的 Sigstore 升级/回滚（代际切换、`/health`、18 工具、F1 错配身份钉 409、`doctor --local`），`update/state.db` 在成功库与 schema v1 pending/failed 库双向读取且未提前抬升 `schema_version`，Link 侧覆盖本地控制面与 Edge `/health` 契约校验；Link 到真实 Edge 的 `wss://` 双向往返未在隔离环境内执行（本版未改动该路径）。`v1.4.1` 内容与 `v1.4.1-rc.1` 一致，仅版本字符串不同。
+
+- **运行时身份声明与 `/mcp` 身份钉围栏（F1，#1140）：** `server/discover` `_meta` 新增 `herdr_device_id`、`herdr_instance`、`herdr_runtime_generation` 与 `herdr_capabilities`（包含 `runtime_identity_fence.v1` 与已接线的持久化 `client_request` 种类，不影响 `herdr_contract_hash`）；`/mcp` 入口在派发前校验可选头 `x-herdr-expected-instance` / `x-herdr-expected-runtime-generation`，错配、空值或重复头以 **HTTP 409**（`runtime_identity_mismatch` / `delivery_state="not_delivered"`）拒绝，无头请求不受影响。
+- **更新状态库延后升级、`update repair` 与 `cleanup-major-backup`（D1，#1142）：** `update/state.db` 保留旧格式直至新运行时安装并通过健康检查，避免失败升级阻断旧二进制读取历史；新增 `herdr-mcp update repair` 在无存活更新任务时归档版本过高的更新库；新增 `herdr-mcp update cleanup-major-backup [--confirm]` 归档过期大版本备份，仍有效的自动回滚点默认受保护、仅在显式指定 `--confirm` 时归档（主动放弃该自动回滚点并返回所放弃的回滚点与归档位置）。
+- **可达 bridge 升级发现与多跳升级阶梯（D2，#1145）：** 最高已发布版本无法一步接纳时，自动选择最高可达的中间 bridge 作为第一跳并输出后续每一步的精确 `herdr-mcp update apply --manifest <url>` 升级阶梯命令，无可达路径时拒绝且不安装；同步更新 `docs/release-model.md` 与三语 `runtime-self-upgrade.md`。
+- **升级限流已校验缓存降级、worker 硬超时与 `doctor` 修复命令（D3，#1149）：** GitHub API 限流时降级使用 24 小时 TTL 内且重新通过 GitHub Sigstore 证明校验的本地 manifest 缓存（提示 `source=cached_manifest`）；后台更新 worker 新增 300 秒硬超时自退出（退出码 `124`）并标记任务失败、释放更新租约；`herdr-mcp doctor` 新增统一修复清单（`repair_guide` / `major-upgrade-backup` 层），汇总 TCC broker（含残留 `.previous` 备份）、Agent Skill、Link 所有权与大版本备份的逐条可执行修复命令。
+- **直连基线实测与采样脚本（#1141）：** `docs/design/1.3-direct-connect.md` 补充 §11.1 Loopback vs Edge 交错采样基线，`scripts/perf/direct-connect-baseline.sh` 新增可选 `HERDR_EDGE_WORKSTATION` 支持 Edge 设备凭据回落采样（无运行时变更）。
+- **v1.4.0 运行时支持矩阵、三语 README 与变更日志同步（#1139）：** 同步三语 `README` 与 `docs/i18n/{en,zh-CN,ja}/platform-support-matrix.md` 至 `v1.4.0` 实际状态（Edge epoch 8 / Runtime epoch 6、Herdr TUI + Core 显式跨运行时 + 本机只读 `tmux`/`Rex`、回环 `/mcp`），并补全 `CHANGELOG.md` 中 `v1.4.0` 小节的 `#1137`/`#1135`/`#1136` 记录。
 
 ## v1.4.0 — 2026-12-03
 
