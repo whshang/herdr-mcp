@@ -542,6 +542,35 @@ test("user sees not_delivered instead of rounded data when lossless rewrite fail
   }
 });
 
+test("user sees not_delivered when ref inspection cannot finish | Given valid JSON string params nested deeper than the inspection bound with no device ref anywhere | When Edge cannot prove the payload needs no unwrap | Then Edge forwards zero frames and returns not_delivered", async () => {
+  // 129 nested `spawn` objects: valid JSON, no device ref at all, and deeper
+  // than both the span parser and the ref walk may look. Uncertainty about the
+  // refs — not a found ref — must still refuse.
+  const nestedSpawn = (levels) => `${'{"spawn":'.repeat(levels)}{}${"}".repeat(levels)}`;
+  const deepNoRef = nestedSpawn(129);
+  for (const [id, method, params] of [
+    [823, "pane.read", `{"cursor":9007199254740993,"spawn":${deepNoRef}}`],
+    [824, "work.pickup", `{"spawn":${deepNoRef}}`],
+  ]) {
+    const d = deps({
+      devices: [{ device_id: DEVICE_A, name: "mac" }],
+      resolveDevice: async () => ({
+        ok: true,
+        device_id: DEVICE_A,
+        workstation_id: "w1",
+        routing_reason: "explicit_device_id",
+      }),
+    });
+    const r = await handleMcp(req(id, "tools/call", {
+      name: "herdr_call",
+      arguments: { method, params },
+    }), "w1", d.value);
+    assert.equal(d.calls.length, 0, `${method} must forward zero frames when ref inspection is incomplete`);
+    assert.equal(r.body.result.isError, true);
+    assert.equal(r.body.result.structuredContent.delivery_state, "not_delivered");
+  }
+});
+
 test("user gets one idempotency fingerprint across Edge and loopback paths | Given herdr_call carries object params like the local loopback path | When the Edge forwards the call | Then forwarded params stay an object equal to the input instead of a JSON string", async () => {
   const d = deps();
   const inputParams = {
