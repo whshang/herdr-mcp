@@ -155,11 +155,11 @@ Cloudflare 同时承担公网 MCP/OAuth 地址、设备路由、重连协调，�
 
 其它传输方式只有在同时提供公网 HTTPS MCP 地址、可信 TLS、认证/OAuth、安全设备路由、可靠重连和明确的 mutation 交付语义时，才可以完整替代当前路径。
 
-私网 IP 或仅 Tailscale 可见的地址无法直接被 ChatGPT 云端访问；裸端口映射会扩大暴露面。Cloudflare 是当前正式支持并完成验证的方案。LAN / Tailscale 直连在 1.1 不支持，属于后续版本的评估方向，尚非现有能力，也未列入已确定范围；设计必须明确认证、加密、设备身份与授权、网络暴露和交付语义，面向 ChatGPT 云端时仍需可访问的公网入口。
+私网 IP 或仅 Tailscale 可见的地址无法直接被 ChatGPT 云端访问；裸端口映射会扩大暴露面。Cloudflare 是当前公网远程访问正式支持并完成验证的方案。本机客户端已可通过回环 `/mcp` 直连当前主机（`loopback_open`），而 LAN / Tailscale 跨机直连仍在 `#1094` 演进中，尚未成为正式能力；面向 ChatGPT 云端时仍需可访问的公网入口。
 
 ### 支持哪个 Herdr？
 
-只支持 **Herdr TUI**（`herdr` CLI 与 `herdr server`）。CI 固定使用 Herdr TUI `0.9.5`。新的 Herdr app 及其 herdr-core 运行时（`hc`）是独立的运行时，与 TUI 不共享 Agent，herdr-mcp v1.1 不支持它们。Herdr TUI 文档已迁移到 <https://herdr.dev/tui/docs/>。详见[平台支持矩阵](docs/i18n/zh-CN/platform-support-matrix.md)。
+默认全能力主后端为 **Herdr TUI**（`herdr` CLI 与 `herdr server`，CI 固定 `0.9.5`，支持 `--machine=<label>` 原生远端转发）。自 `v1.3.0` / `v1.4.0` 起，已通过显式寻址（`tui:` / `core:`，错配失败关闭、不静默回退）支持 **Herdr app / `herdr-core`（`hc`）** 的观测、跨机派发、OSC 7501 状态完结与受控模板拉起/回收，并支持本机 `tmux` / `Rex` 的只读终端聚合（写路径与跨机聚合由 `#1120` / `#1122` 跟踪；纯 Core 完整隔离由 `#768` / `#935` 跟踪）。Herdr TUI 文档位于 <https://herdr.dev/tui/docs/>，详见[平台支持矩阵](docs/i18n/zh-CN/platform-support-matrix.md)。
 
 ### 首次安装后找不到 Herdr 窗口或 Server 怎么办？
 

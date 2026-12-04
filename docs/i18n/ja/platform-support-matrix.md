@@ -11,28 +11,29 @@ Herdr-MCP には互いに独立した複数のプロトコル層があります�
 | 層 | 現在のプロダクション identity | 有界な互換性 | fail-closed ルール |
 | --- | --- | --- | --- |
 | 公開 MCP クライアントプロトコル | `2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`、`2024-10-07` が `initialize` ネゴシエーションで受け入れられます | ChatGPT/OpenAI discovery は probe バージョン `2026-07-28` を advertise する場合がありますが、その probe 値は追加の `initialize` プロトコルではありません | 欠落または未認識の `initialize` プロトコル値は、明示的な legacy baseline `2025-11-25` までネゴシエートダウンします。リストにないプロトコルがサポート済みとして advertise されることはありません |
-| 公開 Edge ツール契約 | epoch **7**、**19** actions | クライアント会話が古いツールスナップショットを保持している場合がありますが、Edge は現在の DEV/PROD 公開 catalog を publish します。epoch 3 identity は、保守的な非 DEV/PROD フォールバックおよび rollback ベースラインとしてのみ残ります | 現在の公開契約の外にあるツールは拒否されます |
-| Workstation Runtime Execution Contract | epoch **4**、**18** tools | 直前の凍結された epoch **3**、**18** tools が有界な rollback ベースラインとして、また凍結された epoch **2**、**18** ツール catalog とともに受け入れられます | それ以外の epoch/hash の組み合わせは、ワークステーション実行の前に拒否されます |
+| 公開 Edge ツール契約 | epoch **8**、**19** actions | クライアント会話が古いツールスナップショットを保持している場合がありますが、Edge は現在の DEV/PROD 公開 catalog を publish します。epoch **3** identity は、保守的な非 DEV/PROD フォールバックおよび rollback ベースラインとしてのみ残ります | 現在の公開契約の外にあるツールは拒否されます |
+| Workstation Runtime Execution Contract | epoch **6**、**18** tools | Edge 互換許可リストは epoch **6**、epoch **5**、epoch **4**、および凍結された epoch **2**（**18** ツール）を epoch と hash で検証して受け入れます | それ以外の epoch/hash の組み合わせは、ワークステーション実行の前に拒否されます |
 | Relay wire protocol | 数値の `protocol_version = 1` | なし | 欠落、文字列値、または未知のプロトコルバージョンは、Relay 状態が書き込まれる前に拒否されます |
 | 永続 runtime 状態 | 現在のバイナリ schema。Release は自動アクティベーションのために同じ rollback 互換の状態 schema を宣言しなければなりません | 古い store は append-only マイグレーションを通じてトランザクショナルに前方移行します | 実行中のバイナリより新しい store は拒否されます。自動 updater は、状態 schema または runtime contract identity が自身の rollback-safe なアクティベーション要件と正確に一致しない Release を拒否します |
 
 現在の ChatGPT 経路はステートレスな Streamable HTTP クライアントとしてテストされています。`openai-mcp` の `initialize` と `tools/list` の応答は必須の SSE framing を使用し、`notifications/initialized` が受け入れられ、Connector の再接続は古い `Mcp-Session-Id` の保持に依存しません。ワークステーションの再接続、Durable Object の rehydration、heartbeat hibernation、reconnect grace はそれぞれ独立にカバーされているため、ブラウザが再接続できたことはワークステーションの mutation を安全に再生してよい証明とは扱われません。
 
-## Herdr runtime のサポート
+## Herdr runtime と端末バックエンドのサポート
 
-herdr-mcp が操作する Herdr runtime は **Herdr TUI** の一つだけです。以下のバージョンは 2026-10-30 に確認しました。
+デフォルトの主バックエンドは引き続き **Herdr TUI** です。`v1.3.0` / `v1.4.0` から **Herdr app / `herdr-core`** の明示的なクロスランタイム対応およびローカル読み取り専用の `tmux` / `Rex` 集約に対応しています。以下は `v1.4.0`（2026-12-03）時点の確認結果です。
 
-| Herdr runtime | herdr-mcp v1.1 での状態 | 備考 |
+| runtime / バックエンド | herdr-mcp v1.4.0 での状態 | 備考 |
 | --- | --- | --- |
-| Herdr TUI（`herdr` CLI + `herdr server`） | **サポート** | herdr-mcp が操作する唯一の runtime です。Herdr TUI socket API を通じて workspace、tab、pane、agent を扱います。CI と release gate は Herdr TUI `0.9.5` に固定しています。ドキュメント: [Herdr TUI docs](https://herdr.dev/tui/docs/)。 |
-| Herdr app（`0.1.9`）と herdr-core（`hc` `0.1.14`） | **非サポート** | 独自の JSON-RPC/OpenRPC socket を持つ別の runtime です。workspace/tab ではなく terminal を単位とし、Agent の状態は OSC 7501 でのみ報告され、Herdr TUI と Agent を共有しません。そこで起動した Agent は herdr-mcp から見えません。 |
+| Herdr TUI（`herdr` CLI + `herdr server`） | **デフォルトでフルサポート** | 主バックエンド。Herdr TUI socket API を通じて workspace、tab、pane、agent を扱い、`tui:<pane>` + `--machine=<label>` のリモート読み取り/派発にも対応します。CI と release gate は Herdr TUI `0.9.5` に固定しています。ドキュメント: [Herdr TUI docs](https://herdr.dev/tui/docs/)。 |
+| Herdr app と herdr-core（`hc`） | **明示クロスランタイム対応（一部）** | TUI と Agent を共有しない別 runtime。明示的な `core:<t>` / `core:<machine>/<t>` と `herdr_mcp.core.*` により観測、派発、OSC 7501 構造化完了判定、親端末アイドル再送、`--spawn-kind core:<template>` 起動/回収に対応します（TUI への暗黙フォールバックなし）。純粋 Core モードでの `herdr_fs_*`/`herdr_exec*` 完全分離は `#768`/`#935` で追跡中。 |
+| ローカル `tmux` / `Rex` 端末 | **ローカル読み取り専用集約** | `config.json` の任意 `terminals` セクションで登録し、ローカルの `terminal.list` / `terminal.read` / `terminal.search` に対応。端末書き込みやクロスホスト集約は未実装（`#1120` / `#1122` で追跡）。 |
 
 ## N、N-1、N+1 ポリシー
 
 `N` は、現在デプロイされている Edge 契約と、現在 qualified な runtime generation を意味します。
 
 - **N → N** は通常のプロダクション経路です。Candidate のアクティベーションは、トラフィックを移す前にヘルスと正確な runtime execution contract を確認します。Release 更新のアクティベーションではさらに、release manifest がローカルの durable-state schema と一致することが要求されます。
-- **N-1 runtime execution** は有界な rollback 経路であり、一般的な互換性の約束ではありません。現時点では、直前の凍結された epoch-4 runtime contract、および現場にまだ存在する凍結された epoch-2 catalog が、現在の epoch 5 と並んで受け入れられます。この組は epoch と hash によって検証され、任意の古い catalog が受け入れられるわけではありません。
+- **N-1 runtime execution** は有界な rollback 経路であり、一般的な互換性の約束ではありません。現時点では Edge は `[epoch 6, epoch 5, epoch 4, epoch 2]` を epoch と hash で検証して受け入れます。任意の古い catalog が受け入れられるわけではありません。
 - **N+1 runtime または control plane** は推測されません。将来の epoch、relay protocol、durable-state schema は、対応する Edge/runtime マイグレーションが明示的に出荷され qualified になるまで互換ではありません。現在のコードは、ベストエフォートのダウングレードを試みる代わりに、未知の contract pair と将来の durable-state schema を拒否します。
 - **durable state の移行はアップグレード時に一方向です。** 各 SQLite migration は append-only かつトランザクショナルです。rollback が安全なのは、先行するバイナリがその結果の状態をまだ読める場合だけであり、これが自動 Release アクティベーションで宣言された state schema の rollback 互換維持を要求する理由です。runtime の rollback は実行の所有権を変えるものであり、ツール呼び出しによってすでに行われた Git/ファイル/サービスへの副作用を取り消すものではありません。
 
