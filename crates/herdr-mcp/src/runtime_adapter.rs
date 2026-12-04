@@ -1475,11 +1475,6 @@ fn public_tool_route_for_selection(
     }
 }
 
-/// Public tools whose only implementation is the TUI snapshot/socket path.
-///
-/// These six have no `hc` primitive at all (no listing, search, image, patch,
-/// git or event-cursor surface), so `herdr-core` keeps failing them closed with
-/// `runtime_capability_unsupported` (#935).
 /// Public tools whose `herdr-core` semantics cannot be preserved safely (#936).
 ///
 /// `hc terminal.run` creates a pty terminal (`t7`, a name, or `machine/t7`) in a

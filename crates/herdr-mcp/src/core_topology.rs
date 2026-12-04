@@ -28,8 +28,8 @@ pub(crate) struct SpawnGap {
 /// An empty eligible set is a successful snapshot with no roots.
 pub fn fs_snapshot(client: &HerdrCoreClient, prompt: &PromptRegistry) -> Result<Value, Value> {
     let listed = client.list_terminals_for_topology()?;
-    let excluded = prompt
-        .runtime_created_core_terminal_addresses()
+    let (excluded, gaps) = prompt
+        .runtime_core_terminal_ownership()
         .map_err(|message| {
             json!({
                 "ok": false,
@@ -42,7 +42,7 @@ pub fn fs_snapshot(client: &HerdrCoreClient, prompt: &PromptRegistry) -> Result<
                 "message": message,
             })
         })?;
-    let cwds = proven_local_cwds(&listed, &excluded, &[]);
+    let cwds = proven_local_cwds(&listed, &excluded, &gaps);
     Ok(projects::proven_cwd_broker_snapshot(&cwds))
 }
 

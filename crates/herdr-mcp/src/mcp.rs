@@ -2806,7 +2806,12 @@ fn admitted_tool_output(
             };
             match fs_snapshot_for_backend(herdr_core, snapshot.as_ref(), context.prompt) {
                 Ok(fs_snapshot) => route_fs_git(op, fs_snapshot.as_ref(), &arguments),
-                Err(error) => error,
+                Err(error) => {
+                    return Ok(AdmittedToolResult::Raw {
+                        output: error,
+                        is_error: true,
+                    });
+                }
             }
         }
         "herdr_fs_image" => {
