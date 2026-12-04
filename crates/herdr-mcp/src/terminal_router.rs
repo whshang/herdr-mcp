@@ -335,7 +335,7 @@ pub fn terminal_write_refusal(method: &str) -> Value {
         "fallback_allowed": false,
         "delivery_state": "not_delivered",
         "retryable": false,
-        "message": format!("terminal backends are strictly read-only in this slice; refusing '{sanitized}'. Writes, input, resize, attach-mutation, data channels and CLI capture are out of contract"),
+        "message": format!("terminal writes are open only for Core terminals created by this runtime (terminal.run/keys/send bound to a durable creation receipt); refusing '{sanitized}'. Non-Core backends and other write verbs (input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
         "incomplete": false,
         "deadline_exceeded": false,
         "capabilities": capabilities_json(),
@@ -4435,8 +4435,8 @@ mod tests {
     /// Main-path acceptance on a real isolated `hc` instance (never the user's
     /// live Core): list/read/search through `herdr_mcp.terminal.*`, verify
     /// `core.id` + listener fingerprint + `core_ref_v1`, restart Core and prove
-    /// old refs re-resolve for read with visible generation change while write
-    /// verbs remain refused.
+    /// old refs re-resolve for read with visible generation change while
+    /// Core-only write verbs without a Core selector remain refused.
     #[cfg(unix)]
     #[test]
     fn core_backend_list_read_search_and_restart_reresolve_on_isolated_hc() {
@@ -4647,8 +4647,11 @@ mod tests {
         );
         assert_eq!(obj_pin["ok"], json!(true), "{obj_pin}");
 
-        // 4. Unsupported write verbs with old or new core_ref_v1 are refused before touching Core,
-        // and `terminal.send` with a stale core_ref_v1 (and no creation receipt / missing `if`) is
+        // 4. Write verbs without a Core selector are refused before touching Core: `terminal.run`
+        // is supported only with `backend_instance: "core"` (it requires the Core creation
+        // receipt), and `terminal.{write,send_text,send_keys}` are not runtime verbs at all, so a
+        // call carrying only `terminal_ref` is refused with `write_refused` and never routed.
+        // `terminal.send` with a stale core_ref_v1 (and no creation receipt / missing `if`) is
         // refused with `delivery_state: "not_delivered"`.
         for verb in [
             "herdr_mcp.terminal.write",
