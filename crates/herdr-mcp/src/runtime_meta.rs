@@ -45,6 +45,26 @@ pub fn runtime_version() -> &'static str {
     }
 }
 
+/// This process's managed runtime generation, normalized once here: the
+/// `HERDR_MCP_RUNTIME_GENERATION` value trimmed, with empty treated as absent.
+/// Every ingress fence, response header, and discover advertisement reads this
+/// so a whitespace-padded value can never advertise one identity and enforce
+/// another.
+pub fn runtime_generation() -> Option<String> {
+    env::var("HERDR_MCP_RUNTIME_GENERATION")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// This process's instance label: the named instance, or `default`.
+pub fn runtime_instance_label() -> String {
+    crate::instance::InstanceId::discover()
+        .ok()
+        .and_then(|id| id.name().map(str::to_owned))
+        .unwrap_or_else(|| "default".to_owned())
+}
+
 pub fn compiled_source_commit() -> Option<&'static str> {
     match option_env!("HERDR_MCP_BUILD_COMMIT") {
         Some(value) if !value.is_empty() => Some(value),
@@ -358,10 +378,7 @@ fn health_fields_base(exec: Option<&ExecRegistry>) -> Map<String, Value> {
     );
     output.insert("version".to_owned(), json!(runtime_version()));
     output.insert("channel".to_owned(), json!(runtime_channel()));
-    if let Some(generation) = env::var_os("HERDR_MCP_RUNTIME_GENERATION")
-        .and_then(|value| value.into_string().ok())
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(generation) = runtime_generation() {
         output.insert("runtime_generation".to_owned(), json!(generation));
     }
     output.insert("build".to_owned(), build_info());

@@ -49,6 +49,16 @@ pub const HERDR_FS_WRITE_CLIENT_REQUEST_KIND: &str = "herdr_fs_write.client_requ
 pub const HERDR_FS_EDIT_CLIENT_REQUEST_KIND: &str = "herdr_fs_edit.client_request.v1";
 pub const HERDR_FS_PATCH_CLIENT_REQUEST_KIND: &str = "herdr_fs_patch.client_request.v1";
 pub const HERDR_PROMPT_CLIENT_REQUEST_KIND: &str = "herdr_prompt.client_request.v1";
+/// Kinds whose `client_request_id` dedupe is wired into a tool today, in the
+/// order advertised by `server/discover` `_meta.herdr_capabilities`. The
+/// reserved `herdr_exec` kind is excluded until that tool honors the key.
+pub const ADVERTISED_CLIENT_REQUEST_KINDS: [&str; 5] = [
+    HERDR_CALL_CLIENT_REQUEST_KIND,
+    HERDR_FS_WRITE_CLIENT_REQUEST_KIND,
+    HERDR_FS_EDIT_CLIENT_REQUEST_KIND,
+    HERDR_FS_PATCH_CLIENT_REQUEST_KIND,
+    HERDR_PROMPT_CLIENT_REQUEST_KIND,
+];
 /// All durable client-request kinds; shared by cleanup and status scans.
 pub const CLIENT_REQUEST_KINDS: [&str; 6] = [
     HERDR_CALL_CLIENT_REQUEST_KIND,

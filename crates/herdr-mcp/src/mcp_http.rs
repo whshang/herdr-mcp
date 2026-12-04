@@ -65,6 +65,10 @@ const EDGE_CALLER_BROWSER_ON_OTHER_DEVICE_HEADER: &str =
     "x-herdr-edge-caller-browser-on-other-device";
 const EDGE_RELAYED_SOURCE_TURN_HEADER: &str = "x-herdr-edge-relayed-source-turn";
 const EDGE_EXPECTED_RUNTIME_GENERATION_HEADER: &str = "x-herdr-edge-expected-runtime-generation";
+/// Optional caller identity pins checked at `/mcp` ingress before dispatch;
+/// advertised as `runtime_identity_fence.v1` in `server/discover`.
+pub(crate) const EXPECTED_INSTANCE_HEADER: &str = "x-herdr-expected-instance";
+pub(crate) const EXPECTED_RUNTIME_GENERATION_HEADER: &str = "x-herdr-expected-runtime-generation";
 const LEASE_HOLDER_HEADER: &str = "x-herdr-lease-holder";
 const LEASE_EPOCH_HEADER: &str = "x-herdr-lease-epoch";
 const LEASE_TOKEN_HEADER: &str = "x-herdr-lease-token";
@@ -417,9 +421,7 @@ pub fn serve_candidate(
             bearer_token: Arc::<[u8]>::from(token.into_bytes()),
             trusted_extension_ipc: false,
             listen_port: bound_address.port(),
-            runtime_generation: env::var("HERDR_MCP_RUNTIME_GENERATION")
-                .ok()
-                .filter(|value| !value.is_empty()),
+            runtime_generation: runtime_meta::runtime_generation(),
             local_device_id,
             browser_actuation: BrowserActuationBroker::default(),
             browser_mutation_gate: Arc::new(RwLock::new(())),
@@ -3229,6 +3231,26 @@ async fn post_mcp(
         attach_runtime_generation_header(&mut response);
         return response;
     }
+    if let Err(reason) = expected_runtime_identity_fence(&state, &headers) {
+        let mut response = json_response(
+            StatusCode::CONFLICT,
+            &json!({
+                "jsonrpc": "2.0",
+                "error": {
+                    "code": -32002,
+                    "message": reason,
+                    "data": {
+                        "code": "runtime_identity_mismatch",
+                        "delivery_state": "not_delivered",
+                        "retryable": false,
+                    }
+                },
+                "id": null
+            }),
+        );
+        attach_runtime_generation_header(&mut response);
+        return response;
+    }
     let caller_webchat_control_grants = match trusted_edge_webchat_control_grants(&state, &headers)
     {
         Ok(grants) => grants,
@@ -4011,6 +4033,52 @@ fn trusted_edge_runtime_generation_fence(state: &AppState, headers: &HeaderMap) 
     }
 }
 
+/// Reads one optional identity pin. Absent → `Ok(None)`. Present → exactly one
+/// value, visible ASCII after trimming surrounding whitespace, non-empty;
+/// anything else is rejected rather than first-value-wins.
+fn expected_identity_header<'a>(
+    headers: &'a HeaderMap,
+    name: &str,
+) -> Result<Option<&'a str>, &'static str> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err("Expected runtime identity header must not repeat");
+    }
+    first
+        .to_str()
+        .ok()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(Some)
+        .ok_or("Expected runtime identity header must be a non-empty value")
+}
+
+/// Fails closed with `delivery_state=not_delivered` when a caller pinned an
+/// instance or runtime generation this process is not. Requests without the
+/// headers are unaffected.
+fn expected_runtime_identity_fence(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), &'static str> {
+    let expected_instance = expected_identity_header(headers, EXPECTED_INSTANCE_HEADER)?;
+    let expected_generation =
+        expected_identity_header(headers, EXPECTED_RUNTIME_GENERATION_HEADER)?;
+    if let Some(expected) = expected_instance
+        && runtime_meta::runtime_instance_label() != expected
+    {
+        return Err("Runtime instance mismatch");
+    }
+    if let Some(expected) = expected_generation
+        && state.runtime_generation.as_deref() != Some(expected)
+    {
+        return Err("Runtime generation mismatch");
+    }
+    Ok(())
+}
+
 fn valid_browser_grant_ref(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
 }
@@ -4182,10 +4250,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 }
 
 fn attach_runtime_generation_header(response: &mut Response) {
-    let Some(generation) = env::var_os("HERDR_MCP_RUNTIME_GENERATION")
-        .and_then(|value| value.into_string().ok())
-        .filter(|value| !value.is_empty())
-    else {
+    let Some(generation) = runtime_meta::runtime_generation() else {
         return;
     };
     if let Ok(value) = HeaderValue::from_str(&generation) {
@@ -8053,6 +8118,84 @@ mod tests {
         );
         assert_eq!(health_json["mcp"]["local_auth"], json!("loopback_open"));
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn pinned_identity_ping(pins: &[(&str, &str)]) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(CONTENT_TYPE, "application/json")
+            .header(HOST, "127.0.0.1:8772");
+        for (name, value) in pins {
+            builder = builder.header(*name, *value);
+        }
+        let mut req = builder
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#,
+            ))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            54321,
+        )));
+        req
+    }
+
+    /// Unpinned requests and a whitespace-padded matching generation pin are
+    /// admitted; the pin is trimmed once at ingress.
+    #[tokio::test]
+    async fn expected_identity_fence_admits_unpinned_and_trimmed_match() {
+        let root = test_root("expected-identity-fence-match");
+        let app = candidate_router(test_state(&root));
+        for pins in [
+            &[][..],
+            &[(
+                EXPECTED_RUNTIME_GENERATION_HEADER,
+                " rust-caller-grant-proof\t",
+            )][..],
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(pinned_identity_ping(pins))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{pins:?}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Repeated, blank, or mismatched pins fail closed before dispatch with
+    /// `runtime_identity_mismatch` / `not_delivered`.
+    #[tokio::test]
+    async fn expected_identity_fence_rejects_repeated_blank_and_mismatched_pins() {
+        let root = test_root("expected-identity-fence-reject");
+        let app = candidate_router(test_state(&root));
+        let generation = "rust-caller-grant-proof";
+        for pins in [
+            &[
+                (EXPECTED_RUNTIME_GENERATION_HEADER, generation),
+                (EXPECTED_RUNTIME_GENERATION_HEADER, generation),
+            ][..],
+            &[(EXPECTED_INSTANCE_HEADER, "   ")][..],
+            &[(EXPECTED_RUNTIME_GENERATION_HEADER, "")][..],
+            &[(EXPECTED_RUNTIME_GENERATION_HEADER, "rust-other")][..],
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(pinned_identity_ping(pins))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "{pins:?}");
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["error"]["data"]["code"], "runtime_identity_mismatch");
+            assert_eq!(body["error"]["data"]["delivery_state"], "not_delivered");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
