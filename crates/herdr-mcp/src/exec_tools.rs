@@ -518,12 +518,30 @@ mod tests {
     #[test]
     fn exec_wait_requests_the_backoff_ladder_until_ready() {
         use std::time::Duration;
+        // Isolate the operational root under its own temp directory: passing
+        // bare `/tmp` triggers `invalidate_git_status_cache_for_path("/tmp")`
+        // on startup, which prefix-matches and evicts every parallel test's
+        // fixture cache entry under `/tmp` / `std::env::temp_dir()`.
+        let root = std::env::temp_dir().join(format!(
+            "herdr-mcp-exec-wait-backoff-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _root_guard = DirGuard(root.clone());
+
         let registry = registry("wait-backoff");
         let started = start(
             &HerdrClient::new(PathBuf::from("/nonexistent-herdr.sock")),
-            &json!({"panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": "/tmp"}], "agents": []}),
+            &json!({"panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": root}], "agents": []}),
             &registry,
-            &json!({"root": "/tmp", "command": "sleep 0.05; printf done"}),
+            &json!({"root": root, "command": "sleep 0.05; printf done"}),
         );
         assert_eq!(started["ok"], true, "{started}");
         let session_id = started["session_id"].as_str().unwrap().to_owned();
