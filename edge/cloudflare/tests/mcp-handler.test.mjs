@@ -466,6 +466,10 @@ test("user keeps clamped waits byte-safe under hostile keys | Given string param
     // Duplicate keys resolve last-wins: a small effective value must not be
     // overwritten by clamping the shadowed earlier occurrence.
     ['{"timeout_ms":30000,"timeout_ms":5000,"cursor":9007199254740993}', '{"timeout_ms":30000,"timeout_ms":5000,"cursor":9007199254740993}'],
+    // Duplicate over-budget keys: only the effective (last) occurrence changes;
+    // shadowed earlier bytes stay verbatim.
+    ['{"timeout_ms":30001,"timeout_ms":30002}', '{"timeout_ms":30001,"timeout_ms":20000}'],
+    ['{"timeout_ms":30001,"timeout\\u005fms":30002,"cursor":9007199254740993}', '{"timeout_ms":30001,"timeout\\u005fms":20000,"cursor":9007199254740993}'],
     // A non-numeric effective occurrence is the runtime's validation
     // problem; the clamp must not rewrite around it.
     ['{"timeout_ms":30000,"timeout_ms":"soon"}', '{"timeout_ms":30000,"timeout_ms":"soon"}'],
@@ -483,6 +487,58 @@ test("user keeps clamped waits byte-safe under hostile keys | Given string param
     assert.equal(r.body.result.isError, undefined, `case ${input} must forward`);
     assert.equal(d.calls.length, 1);
     assert.equal(d.calls[0].args.params, expected, `clamp rewrite mismatch for ${input}`);
+  }
+});
+
+test("user preserves big integers across device-ref unwrap and wait clamp | Given string params with a device-bound pane ref, a cursor beyond 2^53, and an over-budget timeout | When Edge unwraps and clamps the call | Then only the ref and effective timeout tokens change", async () => {
+  const paneRef = encodeDeviceRef(DEVICE_A, undefined, "w1:p2");
+  const d = deps({
+    devices: [{ device_id: DEVICE_A, name: "mac" }],
+    resolveDevice: async () => ({
+      ok: true,
+      device_id: DEVICE_A,
+      workstation_id: "w1",
+      routing_reason: "explicit_device_id",
+    }),
+  });
+  const r = await handleMcp(req(820, "tools/call", {
+    name: "herdr_call",
+    arguments: {
+      method: "pane.wait_for_output",
+      params: `{"pane_id":"${paneRef}","cursor":9007199254740993,"timeout_ms":30000}`,
+    },
+  }), "w1", d.value);
+  assert.equal(r.body.result.isError, undefined);
+  assert.equal(d.calls.length, 1);
+  assert.equal(
+    d.calls[0].args.params,
+    '{"pane_id":"w1:p2","cursor":9007199254740993,"timeout_ms":20000}',
+  );
+});
+
+test("user sees not_delivered instead of rounded data when lossless rewrite fails | Given deeply nested string params requiring a device-ref unwrap or timeout clamp | When Edge cannot rewrite the tokens losslessly | Then Edge forwards nothing and returns not_delivered", async () => {
+  const deep = "[".repeat(130) + "]".repeat(130);
+  const paneRef = encodeDeviceRef(DEVICE_A, undefined, "w1:p2");
+  for (const [id, method, params] of [
+    [821, "pane.read", `{"pane_id":"${paneRef}","cursor":9007199254740993,"deep":${deep}}`],
+    [822, "pane.wait_for_output", `{"timeout_ms":30000,"cursor":9007199254740993,"deep":${deep}}`],
+  ]) {
+    const d = deps({
+      devices: [{ device_id: DEVICE_A, name: "mac" }],
+      resolveDevice: async () => ({
+        ok: true,
+        device_id: DEVICE_A,
+        workstation_id: "w1",
+        routing_reason: "explicit_device_id",
+      }),
+    });
+    const r = await handleMcp(req(id, "tools/call", {
+      name: "herdr_call",
+      arguments: { method, params },
+    }), "w1", d.value);
+    assert.equal(d.calls.length, 0, `${method} must forward zero frames when lossless rewrite fails`);
+    assert.equal(r.body.result.isError, true);
+    assert.equal(r.body.result.structuredContent.delivery_state, "not_delivered");
   }
 });
 

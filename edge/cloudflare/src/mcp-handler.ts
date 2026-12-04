@@ -24,6 +24,7 @@ import {
 } from "./mcp-chatgpt-transport.js";
 import { callToolResult, normalizeSuccessfulToolResult } from "./mcp-result.js";
 import { isPageScopedLocalMethod } from "./page-scoped-methods.js";
+import { applyTextReplacements, parseJsonRootObject, type JsonObjectMember } from "./json-text.js";
 
 export const MCP_SERVER_NAME = "herdr-mcp";
 export const MCP_LEGACY_PROTOCOL = "2025-11-25";
@@ -307,129 +308,36 @@ const TRANSIENT_EDGE_HTTP_RETRY_AFTER_MAX_MS = 2_000;
  */
 const REMOTE_PANE_WAIT_TIMEOUT_MS = 20_000;
 
-/** Decode one JSON string literal starting at `start` (the opening quote). */
-function decodeJsonStringLiteral(text: string, start: number): { value: string; end: number } | null {
-  const len = text.length;
-  let cursor = start + 1;
-  let value = "";
-  while (cursor < len) {
-    const ch = text[cursor];
-    if (ch === '"') return { value, end: cursor + 1 };
-    if (ch !== "\\") {
-      value += ch;
-      cursor += 1;
-      continue;
-    }
-    const esc = text[cursor + 1];
-    if (esc === undefined) return null;
-    const simple: Record<string, string> = {
-      '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t",
-    };
-    if (esc === "u") {
-      const hex = text.slice(cursor + 2, cursor + 6);
-      if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
-      const first = parseInt(hex, 16);
-      // Lone halves of a surrogate pair never spell ASCII characters; decoding
-      // them exactly is irrelevant for ASCII key comparison, but keep them
-      // lossless enough that a surrogate pair decodes to its code point.
-      if (first >= 0xd800 && first <= 0xdbff && text[cursor + 6] === "\\" && text[cursor + 7] === "u") {
-        const hex2 = text.slice(cursor + 8, cursor + 12);
-        if (/^[0-9a-fA-F]{4}$/.test(hex2)) {
-          const second = parseInt(hex2, 16);
-          if (second >= 0xdc00 && second <= 0xdfff) {
-            value += String.fromCodePoint(0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00));
-            cursor += 12;
-            continue;
-          }
-        }
-      }
-      value += String.fromCharCode(first);
-      cursor += 6;
-      continue;
-    }
-    if (!(esc in simple)) return null;
-    value += simple[esc];
-    cursor += 2;
-  }
-  return null;
-}
-
 /**
  * Clamp the effective `timeout_ms` of a `pane.wait_for_output` params string
- * to `timeoutMs` by rewriting only the timeout value bytes in place (#1119).
- * Keys are matched by JSON *semantics* — escape sequences decode before
- * comparison, so `"timeout\u005fms"` is the same key as `"timeout_ms"`, and
- * duplicate keys follow the last-wins resolution every JSON decoder applies
- * (including serde_json on the runtime). Occurrences clamped are exactly the
- * ones that can affect the effective timeout: the clamped last occurrence
- * decides the wait, and clamping earlier occurrences never changes behavior
- * because any surviving earlier value is shadowed. Every other byte —
- * including integers beyond 2^53 in any field — is never decoded. Returns
- * `null` when a needed rewrite cannot be performed losslessly; the caller
- * must then refuse rather than reserialize (a reserialization would round
- * big integers and silently rewrite the caller's request).
+ * to `timeoutMs` by rewriting only the effective timeout value bytes in place
+ * (#1119). Keys are matched by JSON *semantics* — escape sequences decode
+ * before comparison, so `"timeout\u005fms"` is the same key as `"timeout_ms"`,
+ * and duplicate keys follow the last-wins resolution every JSON decoder applies
+ * (including serde_json on the runtime). Only the last (effective) occurrence
+ * may change; earlier shadowed occurrences and every other byte — including
+ * integers beyond 2^53 in any field — stay untouched. Returns `null` when the
+ * payload cannot be parsed/rewritten losslessly; the caller must then refuse
+ * rather than reserialize (a reserialization would round big integers and
+ * silently rewrite the caller's request).
  */
 function clampTimeoutMsInParamsText(text: string, timeoutMs: number): string | null {
-  const len = text.length;
-  // Every top-level timeout_ms occurrence, in order. `numeric` spans can be
-  // rewritten losslessly; a non-numeric literal (or a string/object/array
-  // value) only matters when it is the effective — last — occurrence,
-  // because JSON duplicate keys resolve last-wins in every decoder.
-  const occurrences: Array<{ start: number; end: number; value: number } | "non-numeric"> = [];
-  let index = 0;
-  let depth = 0;
-  let pendingKeyIsTimeout = false;
-  while (index < len) {
-    const ch = text[index];
-    if (ch === '"') {
-      const decoded = decodeJsonStringLiteral(text, index);
-      if (!decoded) return null;
-      if (depth === 1) {
-        pendingKeyIsTimeout = decoded.value === "timeout_ms";
-      }
-      index = decoded.end;
-      continue;
-    }
-    if (ch === ":" && depth === 1 && pendingKeyIsTimeout) {
-      let cursor = index + 1;
-      while (cursor < len && /\s/.test(text[cursor])) cursor += 1;
-      const valueStart = cursor;
-      if (text[cursor] !== '"') {
-        while (cursor < len && /[-0-9.eE+]/.test(text[cursor])) cursor += 1;
-      }
-      const literal = text.slice(valueStart, cursor);
-      if (literal.length > 0 && Number.isFinite(Number(literal))) {
-        occurrences.push({ start: valueStart, end: cursor, value: Number(literal) });
-      } else {
-        // Non-numeric timeout value (string/bool/null/object/array or a
-        // malformed number): not the clamp's concern unless it is the
-        // effective occurrence; the runtime validates it and fails closed.
-        occurrences.push("non-numeric");
-      }
-      pendingKeyIsTimeout = false;
-      index = cursor;
-      continue;
-    }
-    if (ch === "{" || ch === "[") depth += 1;
-    else if (ch === "}" || ch === "]") depth -= 1;
-    else if (ch !== "," && !/\s/.test(ch)) pendingKeyIsTimeout = false;
-    index += 1;
+  if (text.trim().length === 0) return text;
+  const parsed = parseJsonRootObject(text);
+  if (!parsed.ok) return null;
+  if (parsed.kind === "non_object") return text;
+  let effective: JsonObjectMember | null = null;
+  for (const member of parsed.object.members) {
+    if (member.key === "timeout_ms") effective = member;
   }
-  const effective = occurrences[occurrences.length - 1];
-  if (effective === undefined || effective === "non-numeric") return text;
-  if (!(effective.value > timeoutMs)) return text;
-  // Clamp every numeric occurrence: the effective (last) one must not exceed
-  // the budget, and earlier ones are semantics-neutral rewrites because a
-  // surviving earlier value is shadowed by the clamped last occurrence.
-  const outOfBudget = occurrences.filter((span): span is { start: number; end: number; value: number } => span !== "non-numeric" && span.value > timeoutMs);
-  let result = "";
-  let cursor = 0;
-  for (const span of outOfBudget) {
-    result += text.slice(cursor, span.start) + String(timeoutMs);
-    cursor = span.end;
-  }
-  result += text.slice(cursor);
-  return result;
+  if (effective === null || effective.value.kind !== "number") return text;
+  const numeric = Number(text.slice(effective.value.start, effective.value.end));
+  if (!(numeric > timeoutMs)) return text;
+  return applyTextReplacements(text, [{
+    start: effective.value.start,
+    end: effective.value.end,
+    replacement: String(timeoutMs),
+  }]);
 }
 
 type NormalizedHerdrCallArgs =
@@ -1710,8 +1618,20 @@ export async function handleMcp(
 
     // Unwrap device-aware opaque refs before forwarding to the runtime;
     // the runtime contract remains epoch 2 without device metadata.
-    const { unwrapDeviceRefs, wrapResultWithDevice } = await import("./device-refs.js");
-    const normalized = normalizeRemoteHerdrCallArgs(unwrapDeviceRefs(args));
+    const { unwrapDeviceRefsLossless, wrapResultWithDevice } = await import("./device-refs.js");
+    const unwrapped = unwrapDeviceRefsLossless(args);
+    if (!unwrapped.ok) {
+      return rpcResult(id, callToolResult({
+        ok: false,
+        code: "invalid_params",
+        retryable: false,
+        delivery_state: "not_delivered",
+        failure_layer: "edge_routing",
+        field: "params",
+        message: unwrapped.reason,
+      }, true));
+    }
+    const normalized = normalizeRemoteHerdrCallArgs(unwrapped.args);
     if (!normalized.ok) {
       return rpcResult(id, callToolResult({
         ok: false,
