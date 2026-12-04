@@ -1263,13 +1263,53 @@ pub fn image_tool_result_from_broker(value: &Value) -> Result<Value, String> {
     }))
 }
 
+/// Structured failure at the TCC broker boundary.
+///
+/// Distinguishes failures that prove no broker child ran (and no request frame
+/// entered a resident worker pipe) from failures after a child started or a
+/// request write began. Mutating tools map `NotStarted` to
+/// `delivery_state: "not_delivered"` so the durable `client_request_id` ledger
+/// releases the reservation key, while `AfterStart` stays `delivery_unknown`
+/// with no automatic replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrokerError {
+    /// Missing binary, pre-spawn validation/serialization/size refusal, pipe
+    /// setup failure, or `spawn`/`posix_spawn` failure: proves no broker
+    /// process executed this request.
+    NotStarted(String),
+    /// Failure after the one-shot child was spawned or after writing the
+    /// request frame to a resident worker began (write failure, timeout,
+    /// non-zero exit, EOF, oversized/malformed response, seq mismatch).
+    AfterStart(String),
+}
+
+impl BrokerError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::NotStarted(message) | Self::AfterStart(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for BrokerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotStarted(message) | Self::AfterStart(message) => f.write_str(message),
+        }
+    }
+}
+
 /// Route a single focused fs/git MCP tool through the broker when
 /// `HERDR_MCP_TCC_BROKER=1` is set. Returns `None` when broker routing is not
 /// enabled (caller falls back to direct execution). macOS linked-worktree grep
 /// stays in the current runtime so it cannot re-enter protected Git metadata
 /// through an older stable broker implementation. The broker is otherwise
 /// spawned as a one-shot child of the current executable's stable broker path.
-pub fn route_fs_git(op: &str, snapshot: &Value, args: &Value) -> Option<Result<Value, String>> {
+pub fn route_fs_git(
+    op: &str,
+    snapshot: &Value,
+    args: &Value,
+) -> Option<Result<Value, BrokerError>> {
     if op == "fs_grep" && fs_tools::grep_prefers_in_process(args) {
         return None;
     }
@@ -1340,6 +1380,7 @@ pub(crate) fn git_identity_via_stable_broker(
             "action": "identity",
         }),
     )
+    .map_err(BrokerError::into_message)
 }
 
 /// Read bounded repository metadata through the already-installed stable TCC
@@ -1364,6 +1405,7 @@ pub(crate) fn fs_read_via_stable_broker(
             "max_bytes": max_bytes,
         }),
     )
+    .map_err(BrokerError::into_message)
 }
 
 /// List one bounded directory level through the already-installed stable TCC
@@ -1388,6 +1430,7 @@ pub(crate) fn fs_list_via_stable_broker(
             "max_entries": max_entries,
         }),
     )
+    .map_err(BrokerError::into_message)
 }
 
 /// Read one bounded line window through the existing `fs_read` wire operation.
@@ -1412,6 +1455,7 @@ pub(crate) fn fs_read_window_via_stable_broker(
             "max_bytes": max_bytes,
         }),
     )
+    .map_err(BrokerError::into_message)
 }
 
 /// Run the already-supported `git status` broker operation even when a direct
@@ -1428,6 +1472,7 @@ pub(crate) fn git_status_via_stable_broker(snapshot: &Value, root: &Path) -> Res
             "max_bytes": 65_536,
         }),
     )
+    .map_err(BrokerError::into_message)
 }
 
 /// Fence recursive protected-path routing when the installed one-shot broker
@@ -1452,18 +1497,20 @@ fn validate_broker_file(broker: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn run_stable_broker(op: &str, snapshot: &Value, args: &Value) -> Result<Value, String> {
-    let config_dir = crate::paths::RuntimePaths::discover()?.config_dir;
+fn run_stable_broker(op: &str, snapshot: &Value, args: &Value) -> Result<Value, BrokerError> {
+    let config_dir = crate::paths::RuntimePaths::discover()
+        .map_err(BrokerError::NotStarted)?
+        .config_dir;
     let broker = broker_path(&config_dir);
     if !broker.is_file() {
-        return Err(format!(
+        return Err(BrokerError::NotStarted(format!(
             "tcc-broker not installed at {} (run `herdr-mcp tcc-broker install`)",
             broker.display()
-        ));
+        )));
     }
     // Regular-file (non-symlink) gate before either execution path: the
     // streaming pool used to spawn past this check entirely.
-    validate_broker_file(&broker)?;
+    validate_broker_file(&broker).map_err(BrokerError::NotStarted)?;
     #[cfg(target_os = "macos")]
     {
         // Prefer the resident streaming worker (#1068): zero spawn/env copies
@@ -1483,17 +1530,23 @@ fn run_stable_broker(op: &str, snapshot: &Value, args: &Value) -> Result<Value, 
     });
     let request_bytes = match serde_json::to_vec(&request) {
         Ok(bytes) => bytes,
-        Err(message) => return Err(format!("cannot serialize broker request: {message}")),
+        Err(message) => {
+            return Err(BrokerError::NotStarted(format!(
+                "cannot serialize broker request: {message}"
+            )));
+        }
     };
     if request_bytes.len() > MAX_REQUEST_BYTES {
-        return Err(format!("broker request exceeds {MAX_REQUEST_BYTES} bytes"));
+        return Err(BrokerError::NotStarted(format!(
+            "broker request exceeds {MAX_REQUEST_BYTES} bytes"
+        )));
     }
     run_broker_child(&broker, &request_bytes)
 }
 
-fn run_broker_child(broker: &Path, request_bytes: &[u8]) -> Result<Value, String> {
+fn run_broker_child(broker: &Path, request_bytes: &[u8]) -> Result<Value, BrokerError> {
     // Re-check at the actual exec boundary (the entry already gated this).
-    validate_broker_file(broker)?;
+    validate_broker_file(broker).map_err(BrokerError::NotStarted)?;
 
     #[cfg(target_os = "macos")]
     {
@@ -1506,7 +1559,7 @@ fn run_broker_child(broker: &Path, request_bytes: &[u8]) -> Result<Value, String
 }
 
 #[cfg(not(target_os = "macos"))]
-fn run_broker_child_standard(broker: &Path, request_bytes: &[u8]) -> Result<Value, String> {
+fn run_broker_child_standard(broker: &Path, request_bytes: &[u8]) -> Result<Value, BrokerError> {
     use crate::child_process;
     use std::process::{Command, Stdio};
 
@@ -1518,22 +1571,22 @@ fn run_broker_child_standard(broker: &Path, request_bytes: &[u8]) -> Result<Valu
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     child_process::configure_process_group(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("cannot spawn broker {}: {error}", broker.display()))?;
+    let mut child = command.spawn().map_err(|error| {
+        BrokerError::NotStarted(format!("cannot spawn broker {}: {error}", broker.display()))
+    })?;
     let _registration = child_process::register_owned_child("tcc-broker", &child);
     let mut stdin = child
         .stdin
         .take()
-        .ok_or_else(|| "broker stdin unavailable".to_owned())?;
+        .ok_or_else(|| BrokerError::AfterStart("broker stdin unavailable".to_owned()))?;
     let mut stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "broker stdout unavailable".to_owned())?;
+        .ok_or_else(|| BrokerError::AfterStart("broker stdout unavailable".to_owned()))?;
     let mut stderr = child
         .stderr
         .take()
-        .ok_or_else(|| "broker stderr unavailable".to_owned())?;
+        .ok_or_else(|| BrokerError::AfterStart("broker stderr unavailable".to_owned()))?;
 
     let request_owned = request_bytes.to_vec();
     let write_handle = std::thread::spawn(move || {
@@ -1545,22 +1598,24 @@ fn run_broker_child_standard(broker: &Path, request_bytes: &[u8]) -> Result<Valu
     let stderr_handle = std::thread::spawn(move || read_capped(&mut stderr, 64 * 1024));
 
     let status = child_process::wait_bounded(&mut child, REQUEST_TIMEOUT)
-        .map_err(|error| format!("broker wait failed: {error}"))?;
+        .map_err(|error| BrokerError::AfterStart(format!("broker wait failed: {error}")))?;
     let _ = write_handle.join();
     let out = stdout_handle
         .join()
-        .map_err(|_| "broker stdout reader panicked".to_owned())?;
+        .map_err(|_| BrokerError::AfterStart("broker stdout reader panicked".to_owned()))?;
     let err = stderr_handle
         .join()
-        .map_err(|_| "broker stderr reader panicked".to_owned())?;
+        .map_err(|_| BrokerError::AfterStart("broker stderr reader panicked".to_owned()))?;
 
     let Some(status) = status else {
         // wait_bounded already terminated and reaped the child on timeout.
-        return Err("broker request timed out".to_owned());
+        return Err(BrokerError::AfterStart(
+            "broker request timed out".to_owned(),
+        ));
     };
     if !status.success() {
         let detail = String::from_utf8_lossy(&err).trim().to_owned();
-        return Err(format!(
+        return Err(BrokerError::AfterStart(format!(
             "broker exited with {}: {}",
             status.code().unwrap_or(-1),
             if detail.is_empty() {
@@ -1568,14 +1623,15 @@ fn run_broker_child_standard(broker: &Path, request_bytes: &[u8]) -> Result<Valu
             } else {
                 detail
             }
-        ));
+        )));
     }
     if out.len() > MAX_RESPONSE_BYTES {
-        return Err(format!(
+        return Err(BrokerError::AfterStart(format!(
             "broker response exceeds {MAX_RESPONSE_BYTES} bytes"
-        ));
+        )));
     }
-    serde_json::from_slice(&out).map_err(|error| format!("invalid broker response JSON: {error}"))
+    serde_json::from_slice(&out)
+        .map_err(|error| BrokerError::AfterStart(format!("invalid broker response JSON: {error}")))
 }
 
 #[cfg(target_os = "macos")]
@@ -1903,7 +1959,7 @@ pub fn run_herdr_host() -> Result<ExitCode, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn run_broker_child_disclaimed(broker: &Path, request_bytes: &[u8]) -> Result<Value, String> {
+fn run_broker_child_disclaimed(broker: &Path, request_bytes: &[u8]) -> Result<Value, BrokerError> {
     use crate::child_process;
     use std::fs::File;
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -1933,9 +1989,9 @@ fn run_broker_child_disclaimed(broker: &Path, request_bytes: &[u8]) -> Result<Va
         Ok(unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) })
     }
 
-    let (stdin_read, mut stdin_write) = pipe_pair()?;
-    let (mut stdout_read, stdout_write) = pipe_pair()?;
-    let (mut stderr_read, stderr_write) = pipe_pair()?;
+    let (stdin_read, mut stdin_write) = pipe_pair().map_err(BrokerError::NotStarted)?;
+    let (mut stdout_read, stdout_write) = pipe_pair().map_err(BrokerError::NotStarted)?;
+    let (mut stderr_read, stderr_write) = pipe_pair().map_err(BrokerError::NotStarted)?;
     let pid = spawn_disclaimed_broker_mode(
         broker,
         "__tcc-broker",
@@ -1943,7 +1999,8 @@ fn run_broker_child_disclaimed(broker: &Path, request_bytes: &[u8]) -> Result<Va
         stdout_write.as_raw_fd(),
         stderr_write.as_raw_fd(),
         true,
-    )?;
+    )
+    .map_err(BrokerError::NotStarted)?;
     let _registration = child_process::register_owned_pid("tcc-broker", pid as u32);
 
     drop(stdin_read);
@@ -1958,21 +2015,23 @@ fn run_broker_child_disclaimed(broker: &Path, request_bytes: &[u8]) -> Result<Va
         std::thread::spawn(move || read_capped(&mut stdout_read, MAX_RESPONSE_BYTES));
     let stderr_handle = std::thread::spawn(move || read_capped(&mut stderr_read, 64 * 1024));
 
-    let status = wait_pid_bounded(pid, REQUEST_TIMEOUT)?;
+    let status = wait_pid_bounded(pid, REQUEST_TIMEOUT).map_err(BrokerError::AfterStart)?;
     let _ = write_handle.join();
     let out = stdout_handle
         .join()
-        .map_err(|_| "broker stdout reader panicked".to_owned())?;
+        .map_err(|_| BrokerError::AfterStart("broker stdout reader panicked".to_owned()))?;
     let err = stderr_handle
         .join()
-        .map_err(|_| "broker stderr reader panicked".to_owned())?;
+        .map_err(|_| BrokerError::AfterStart("broker stderr reader panicked".to_owned()))?;
 
     let Some(status) = status else {
-        return Err("broker request timed out".to_owned());
+        return Err(BrokerError::AfterStart(
+            "broker request timed out".to_owned(),
+        ));
     };
     if !status.success() {
         let detail = String::from_utf8_lossy(&err).trim().to_owned();
-        return Err(format!(
+        return Err(BrokerError::AfterStart(format!(
             "broker exited with {}: {}",
             status.code().unwrap_or(-1),
             if detail.is_empty() {
@@ -1980,14 +2039,15 @@ fn run_broker_child_disclaimed(broker: &Path, request_bytes: &[u8]) -> Result<Va
             } else {
                 detail
             }
-        ));
+        )));
     }
     if out.len() > MAX_RESPONSE_BYTES {
-        return Err(format!(
+        return Err(BrokerError::AfterStart(format!(
             "broker response exceeds {MAX_RESPONSE_BYTES} bytes"
-        ));
+        )));
     }
-    serde_json::from_slice(&out).map_err(|error| format!("invalid broker response JSON: {error}"))
+    serde_json::from_slice(&out)
+        .map_err(|error| BrokerError::AfterStart(format!("invalid broker response JSON: {error}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -2506,11 +2566,10 @@ impl PoolLease {
     /// Drive one request frame. On success the worker stays healthy and the
     /// reply carries the tool envelope; any transport failure marks the worker
     /// dead so `Drop` kills the process and frees its pool slot.
-    fn request(&mut self, op: &str, snapshot: &Value, args: &Value) -> Result<Value, String> {
-        let worker = self
-            .worker
-            .as_mut()
-            .ok_or_else(|| "broker stream lease has no worker".to_owned())?;
+    fn request(&mut self, op: &str, snapshot: &Value, args: &Value) -> Result<Value, BrokerError> {
+        let worker = self.worker.as_mut().ok_or_else(|| {
+            BrokerError::NotStarted("broker stream lease has no worker".to_owned())
+        })?;
         let fingerprint = topology_fingerprint(snapshot);
         let mut frame = json!({
             "op": op,
@@ -2523,10 +2582,16 @@ impl PoolLease {
         }
         let bytes = match serde_json::to_vec(&frame) {
             Ok(bytes) => bytes,
-            Err(error) => return Err(format!("cannot serialize stream frame: {error}")),
+            Err(error) => {
+                return Err(BrokerError::NotStarted(format!(
+                    "cannot serialize stream frame: {error}"
+                )));
+            }
         };
         if bytes.len() > MAX_REQUEST_BYTES {
-            return Err(format!("broker request exceeds {MAX_REQUEST_BYTES} bytes"));
+            return Err(BrokerError::NotStarted(format!(
+                "broker request exceeds {MAX_REQUEST_BYTES} bytes"
+            )));
         }
         // One deadline covers the write AND the reply: a stuck read end used
         // to pin this thread in write_all forever with no kill and no slot
@@ -2536,34 +2601,42 @@ impl PoolLease {
         payload.push(b'\n');
         if let Err(error) = write_stream_request(&worker.stdin, &payload, deadline) {
             worker.kill();
-            return Err(format!("broker stream worker write failed: {error}"));
+            return Err(BrokerError::AfterStart(format!(
+                "broker stream worker write failed: {error}"
+            )));
         }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         match read_stream_reply(&worker.stdout, remaining) {
             Ok(Some(line)) => {
                 let reply: Value = serde_json::from_slice(&line).map_err(|error| {
                     worker.kill();
-                    format!("invalid broker stream reply JSON: {error}")
+                    BrokerError::AfterStart(format!("invalid broker stream reply JSON: {error}"))
                 })?;
                 if reply.get("seq").and_then(Value::as_i64) != Some(worker.next_seq as i64) {
                     worker.kill();
-                    return Err("broker stream reply seq mismatch".to_owned());
+                    return Err(BrokerError::AfterStart(
+                        "broker stream reply seq mismatch".to_owned(),
+                    ));
                 }
                 worker.next_seq += 1;
                 worker.fingerprint = fingerprint;
                 worker.last_used = std::time::Instant::now();
                 reply.get("result").cloned().ok_or_else(|| {
                     worker.kill();
-                    "broker stream reply missing result".to_owned()
+                    BrokerError::AfterStart("broker stream reply missing result".to_owned())
                 })
             }
             Ok(None) => {
                 worker.kill();
-                Err("broker stream worker closed or produced an oversized reply".to_owned())
+                Err(BrokerError::AfterStart(
+                    "broker stream worker closed or produced an oversized reply".to_owned(),
+                ))
             }
             Err(error) => {
                 worker.kill();
-                Err(format!("broker request timed out: {error}"))
+                Err(BrokerError::AfterStart(format!(
+                    "broker request timed out: {error}"
+                )))
             }
         }
     }
@@ -2629,9 +2702,9 @@ fn run_broker_stream_pool(
     op: &str,
     snapshot: &Value,
     args: &Value,
-) -> Result<Option<Value>, String> {
-    let pool = current_stream_pool(broker)?;
-    let Some(mut lease) = pool.acquire()? else {
+) -> Result<Option<Value>, BrokerError> {
+    let pool = current_stream_pool(broker).map_err(BrokerError::NotStarted)?;
+    let Some(mut lease) = pool.acquire().map_err(BrokerError::NotStarted)? else {
         return Ok(None);
     };
     lease.request(op, snapshot, args).map(Some)
@@ -3638,7 +3711,10 @@ mod tests {
         };
         let start = std::time::Instant::now();
         let result = lease.request("exec", &json!({}), &json!({"text": "x".repeat(1 << 20)}));
-        assert!(result.is_err(), "a wedged worker must fail the request");
+        assert!(
+            matches!(result, Err(BrokerError::AfterStart(_))),
+            "a wedged worker timeout must classify as AfterStart, got: {result:?}"
+        );
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "write must return bounded by the shared deadline: {:?}",
@@ -3721,5 +3797,104 @@ mod tests {
         // Leave the process slot clean for other tests.
         let mut slot = STREAM_POOL.lock().unwrap();
         *slot = None;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broker_error_distinguishes_pre_spawn_from_post_start_failures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_guard = crate::test_env::lock();
+        let dir = temp_dir("broker-error-kind");
+        let config_dir = dir.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let previous_config = std::env::var_os("HERDR_MCP_CONFIG_DIR");
+        let previous_broker = std::env::var_os("HERDR_MCP_TCC_BROKER");
+        unsafe {
+            std::env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
+            std::env::set_var("HERDR_MCP_TCC_BROKER", "1");
+        }
+
+        // 1. Missing broker binary -> NotStarted.
+        let missing = route_fs_git("fs_write", &json!({}), &json!({})).unwrap();
+        assert!(
+            matches!(missing, Err(BrokerError::NotStarted(_))),
+            "missing broker must be NotStarted: {missing:?}"
+        );
+
+        let broker_dir = config_dir.join("tcc-broker");
+        fs::create_dir_all(&broker_dir).unwrap();
+        let broker = broker_dir.join("herdr-mcp-broker");
+
+        // 2. Symlink at broker path (pre-spawn validation) -> NotStarted.
+        let target = dir.join("target-broker");
+        fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+        std::os::unix::fs::symlink(&target, &broker).unwrap();
+        let symlink = route_fs_git("fs_write", &json!({}), &json!({})).unwrap();
+        assert!(
+            matches!(symlink, Err(BrokerError::NotStarted(_))),
+            "symlink broker must be NotStarted: {symlink:?}"
+        );
+        fs::remove_file(&broker).unwrap();
+
+        // 3. Non-executable regular file (spawn EACCES) -> NotStarted.
+        fs::write(&broker, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut ro_perms = fs::metadata(&broker).unwrap().permissions();
+        ro_perms.set_mode(0o644);
+        fs::set_permissions(&broker, ro_perms).unwrap();
+        let spawn_err = route_fs_git("fs_write", &json!({}), &json!({})).unwrap();
+        assert!(
+            matches!(spawn_err, Err(BrokerError::NotStarted(_))),
+            "non-executable spawn failure must be NotStarted: {spawn_err:?}"
+        );
+        fs::remove_file(&broker).unwrap();
+
+        // 4. Child started then produced truncated/partial JSON -> AfterStart.
+        fs::write(
+            &broker,
+            "#!/bin/sh\nif [ \"$1\" = \"__tcc-broker-stream\" ]; then exit 2; fi\ncat >/dev/null\nprintf '{\"ok\":'\n",
+        )
+        .unwrap();
+        let mut exec_perms = fs::metadata(&broker).unwrap().permissions();
+        exec_perms.set_mode(0o755);
+        fs::set_permissions(&broker, exec_perms).unwrap();
+        let partial = route_fs_git("fs_write", &json!({}), &json!({})).unwrap();
+        assert!(
+            matches!(partial, Err(BrokerError::AfterStart(_))),
+            "partial response after start must be AfterStart: {partial:?}"
+        );
+
+        // 5. Child started then killed by SIGKILL -> AfterStart.
+        fs::remove_file(&broker).unwrap();
+        fs::write(
+            &broker,
+            "#!/bin/sh\nif [ \"$1\" = \"__tcc-broker-stream\" ]; then exit 2; fi\ncat >/dev/null\nkill -9 $$\n",
+        )
+        .unwrap();
+        let mut exec_perms = fs::metadata(&broker).unwrap().permissions();
+        exec_perms.set_mode(0o755);
+        fs::set_permissions(&broker, exec_perms).unwrap();
+        let killed = route_fs_git("fs_write", &json!({}), &json!({})).unwrap();
+        assert!(
+            matches!(killed, Err(BrokerError::AfterStart(_))),
+            "killed child after start must be AfterStart: {killed:?}"
+        );
+
+        unsafe {
+            match previous_config {
+                Some(value) => std::env::set_var("HERDR_MCP_CONFIG_DIR", value),
+                None => std::env::remove_var("HERDR_MCP_CONFIG_DIR"),
+            }
+            match previous_broker {
+                Some(value) => std::env::set_var("HERDR_MCP_TCC_BROKER", value),
+                None => std::env::remove_var("HERDR_MCP_TCC_BROKER"),
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut slot = STREAM_POOL.lock().unwrap();
+            *slot = None;
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -7312,24 +7312,96 @@ mod tests {
             assert_eq!(symlink_refused["ok"], false, "{symlink_refused}");
             assert_eq!(std::fs::read_to_string(&outside_target).unwrap(), "untouched\n");
 
-            // 4. Broker unavailable refuses instead of falling back to TUI or direct write.
+            // 4. Broker unavailable (missing binary / symlink refusal) is a
+            //    pre-spawn refusal -> `not_delivered`, never `delivery_unknown`,
+            //    no TUI/direct fallback, and the ledger releases the key so
+            //    the same `client_request_id` retries cleanly once installed.
             unsafe { env::set_var("HERDR_MCP_TCC_BROKER", "1") };
-            let missing_broker = call_public_tool(
-                &app,
-                "herdr_fs_write",
-                json!({"path": target.to_string_lossy(), "content": "via-missing\n", "overwrite": true}),
-            )
-            .await;
+            let missing_args = json!({
+                "path": target.to_string_lossy(),
+                "content": "via-missing\n",
+                "overwrite": true,
+                "client_request_id": "c2-missing-broker-1",
+            });
+            let missing_broker = call_public_tool(&app, "herdr_fs_write", missing_args.clone()).await;
+            assert_eq!(missing_broker["ok"], false, "{missing_broker}");
             assert_eq!(missing_broker["code"], "broker_failed", "{missing_broker}");
+            assert_eq!(
+                missing_broker["delivery_state"], "not_delivered",
+                "{missing_broker}"
+            );
             assert_eq!(missing_broker["fallback_allowed"], false, "{missing_broker}");
+            assert_ne!(
+                missing_broker["safe_retry_mode"], "inspect_before_retry",
+                "{missing_broker}"
+            );
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "alpha\n");
+
+            // Retrying with the same client_request_id while broker is still
+            // missing stays `not_delivered`, never a `delivery_unknown` tombstone.
+            let missing_retry = call_public_tool(&app, "herdr_fs_write", missing_args.clone()).await;
+            assert_eq!(missing_retry["ok"], false, "{missing_retry}");
+            assert_eq!(missing_retry["code"], "broker_failed", "{missing_retry}");
+            assert_eq!(
+                missing_retry["delivery_state"], "not_delivered",
+                "{missing_retry}"
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "alpha\n");
+
+            // Pre-spawn validation refusal (symlink at broker path) also stays
+            // `not_delivered` and keeps the key reusable.
+            let broker_dir = config_dir.join("tcc-broker");
+            std::fs::create_dir_all(&broker_dir).unwrap();
+            let broker_bin = broker_dir.join("herdr-mcp-broker");
+            let decoy_broker = root.join("decoy-broker");
+            std::fs::write(&decoy_broker, "#!/bin/sh\nexit 0\n").unwrap();
+            std::os::unix::fs::symlink(&decoy_broker, &broker_bin).unwrap();
+            let symlink_broker = call_public_tool(&app, "herdr_fs_write", missing_args.clone()).await;
+            assert_eq!(symlink_broker["ok"], false, "{symlink_broker}");
+            assert_eq!(symlink_broker["code"], "broker_failed", "{symlink_broker}");
+            assert_eq!(
+                symlink_broker["delivery_state"], "not_delivered",
+                "{symlink_broker}"
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "alpha\n");
+            std::fs::remove_file(&broker_bin).unwrap();
+
+            // Once a working broker binary is present, retrying the exact same
+            // `client_request_id` executes normally and settles as complete.
+            let canonical_project = std::fs::canonicalize(&project).unwrap();
+            let ok_runs = root.join("broker-ok-runs.log");
+            std::fs::write(
+                &broker_bin,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"__tcc-broker-stream\" ]; then exit 2; fi\ncat >/dev/null\nprintf 'ok\\n' >> '{}'\nprintf 'via-missing\\n' > '{}'\nprintf '{{\"ok\":true,\"path\":\"{}\",\"root\":\"{}\",\"repo_identity\":\"{}\",\"bytes\":12}}\\n'\n",
+                    ok_runs.display(),
+                    target.display(),
+                    target.display(),
+                    project.display(),
+                    canonical_project.display(),
+                ),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&broker_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&broker_bin, perms).unwrap();
+
+            let retried_ok = call_public_tool(&app, "herdr_fs_write", missing_args.clone()).await;
+            assert_eq!(retried_ok["ok"], true, "{retried_ok}");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "via-missing\n");
+            let replayed_ok = call_public_tool(&app, "herdr_fs_write", missing_args).await;
+            assert_eq!(replayed_ok["ok"], true, "{replayed_ok}");
+            assert_eq!(replayed_ok["deduplicated"], true, "{replayed_ok}");
+            assert_eq!(
+                std::fs::read_to_string(&ok_runs).unwrap().lines().count(),
+                1,
+                "post-recovery replay must deduplicate without running broker twice"
+            );
+            std::fs::remove_file(&broker_bin).unwrap();
 
             // 5. Simulated committed-but-response-lost via broker: writes disk,
             //    increments counter, then exits non-zero without replying ->
             //    unknown delivery and zero replay on same client_request_id.
-            let broker_dir = config_dir.join("tcc-broker");
-            std::fs::create_dir_all(&broker_dir).unwrap();
-            let broker_bin = broker_dir.join("herdr-mcp-broker");
             let counter_file = root.join("broker-runs.log");
             let committed_file = project.join("committed-lost.txt");
             std::fs::write(
@@ -7375,6 +7447,52 @@ mod tests {
                 .lines()
                 .count();
             assert_eq!(runs, 1, "unknown delivery must never replay");
+
+            // 6. Child started then killed by SIGKILL -> still `delivery_unknown`,
+            //    no replay on same `client_request_id`.
+            std::fs::remove_file(&broker_bin).unwrap();
+            let killed_counter = root.join("broker-killed-runs.log");
+            let killed_file = project.join("killed-midflight.txt");
+            std::fs::write(
+                &broker_bin,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"__tcc-broker-stream\" ]; then exit 2; fi\ncat >/dev/null\nprintf 'run\\n' >> '{}'\nkill -9 $$\n",
+                    killed_counter.display(),
+                ),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&broker_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&broker_bin, perms).unwrap();
+
+            let killed_args = json!({
+                "path": killed_file.to_string_lossy(),
+                "content": "killed\n",
+                "client_request_id": "c2-killed-child-1",
+            });
+            let killed_first = call_public_tool(&app, "herdr_fs_write", killed_args.clone()).await;
+            assert_eq!(killed_first["ok"], false, "{killed_first}");
+            assert_eq!(killed_first["code"], "broker_failed", "{killed_first}");
+            assert_eq!(
+                killed_first["delivery_state"], "delivery_unknown",
+                "{killed_first}"
+            );
+            assert_eq!(
+                killed_first["safe_retry_mode"], "inspect_before_retry",
+                "{killed_first}"
+            );
+            let killed_second = call_public_tool(&app, "herdr_fs_write", killed_args).await;
+            assert_eq!(killed_second["code"], "delivery_unknown", "{killed_second}");
+            assert_eq!(killed_second["state"], "unknown", "{killed_second}");
+            assert_eq!(killed_second["retry_safe"], false, "{killed_second}");
+            assert_eq!(
+                std::fs::read_to_string(&killed_counter)
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1,
+                "killed child must stay unknown with zero replay"
+            );
         });
         unsafe {
             match previous_config_dir {
