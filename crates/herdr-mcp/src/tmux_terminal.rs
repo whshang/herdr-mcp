@@ -418,7 +418,7 @@ impl TmuxPane {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-enum TmuxTargetSelector {
+pub(crate) enum TmuxTargetSelector {
     PaneId(String),
     SessionWindowPane {
         session_name: String,
@@ -428,12 +428,12 @@ enum TmuxTargetSelector {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-struct ParsedTerminalRef {
-    backend_instance: String,
-    endpoint_identity: String,
-    endpoint_generation: String,
-    pane_id: String,
-    pane_pid: u64,
+pub(crate) struct ParsedTerminalRef {
+    pub(crate) backend_instance: String,
+    pub(crate) endpoint_identity: String,
+    pub(crate) endpoint_generation: String,
+    pub(crate) pane_id: String,
+    pub(crate) pane_pid: u64,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -1833,7 +1833,7 @@ fn is_valid_selector_session_name(name: &str) -> bool {
         })
 }
 
-fn parse_tmux_target(raw: &str) -> Result<TmuxTargetSelector, TmuxError> {
+pub(crate) fn parse_tmux_target(raw: &str) -> Result<TmuxTargetSelector, TmuxError> {
     if raw.chars().any(char::is_control) {
         return Err(TmuxError::new(
             "invalid_target",
@@ -1896,7 +1896,7 @@ fn parse_tmux_target(raw: &str) -> Result<TmuxTargetSelector, TmuxError> {
     })
 }
 
-fn parse_terminal_ref(raw: &str) -> Result<ParsedTerminalRef, TmuxError> {
+pub(crate) fn parse_terminal_ref(raw: &str) -> Result<ParsedTerminalRef, TmuxError> {
     if raw.chars().any(char::is_control) {
         return Err(TmuxError::new(
             "invalid_target",

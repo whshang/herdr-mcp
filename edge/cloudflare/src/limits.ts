@@ -218,10 +218,24 @@ export function classifyOp(op: string): OpClass {
   return "mutating";
 }
 
+/**
+ * Read-only `herdr_call` methods that may be retried after connection
+ * ambiguity. All terminal write/mutation verbs (`run`, `send`, `keys`, etc.)
+ * and unknown `herdr_call` methods stay conservatively classified as
+ * `mutating`.
+ */
+const READ_HERDR_CALL_METHODS: ReadonlySet<string> = new Set([
+  "herdr_mcp.exec.wait",
+  "pane.wait_for_output",
+  "herdr_mcp.terminal.list",
+  "herdr_mcp.terminal.read",
+  "herdr_mcp.terminal.search",
+]);
+
 export function classifyRequestOp(op: string, args: unknown): OpClass {
   if (op === "herdr_call" && args !== null && typeof args === "object" && !Array.isArray(args)) {
     const method = (args as Record<string, unknown>).method;
-    if (method === "herdr_mcp.exec.wait" || method === "pane.wait_for_output") return "read";
+    if (typeof method === "string" && READ_HERDR_CALL_METHODS.has(method)) return "read";
   }
   return classifyOp(op);
 }
