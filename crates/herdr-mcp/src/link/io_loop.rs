@@ -431,7 +431,7 @@ where
 
         let now_ms = self.now_ms();
         let hello = if matches!(event, WebSocketEvent::Opened { .. }) {
-            match self.runner.hello_message(now_ms) {
+            match self.runner.hello_message(now_ms).await {
                 RelayMessage::Hello(hello) => Some(hello),
                 _ => unreachable!("hello_message always returns hello"),
             }

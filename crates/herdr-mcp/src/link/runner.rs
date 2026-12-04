@@ -115,18 +115,35 @@ impl<T: LinkRuntimeTransport> LinkRunnerCore<T> {
         self.runtime.runtime_info()
     }
 
-    pub fn hello_message(&self, connected_at_ms: i64) -> RelayMessage {
+    /// Hello for the runtime bound at this call. Fixed transport capabilities
+    /// stay in front. Dedupe kinds come only from that runtime's discover
+    /// projection. A generation change during the read is fetched again; if
+    /// the binding is still moving, the hello carries no dedupe kinds.
+    pub async fn hello_message(&self, connected_at_ms: i64) -> RelayMessage {
+        let dedupe = self.projected_dedupe_kinds().await;
         RelayMessage::Hello(build_hello_message(
             self.config.workstation_id.clone(),
             self.config.boot_id.clone(),
             super::request_core::LINK_VERSION,
-            super::request_core::DEFAULT_CAPABILITIES
-                .iter()
-                .map(|value| (*value).to_owned())
-                .collect(),
+            super::request_core::project_hello_capabilities(&dedupe),
             self.runtime.runtime_info(),
             number(connected_at_ms),
         ))
+    }
+
+    async fn projected_dedupe_kinds(&self) -> Vec<String> {
+        let bound = self.runtime.runtime_info().runtime_generation;
+        let kinds = self.runtime.discover_dedupe_kinds().await;
+        if self.runtime.runtime_info().runtime_generation == bound {
+            return kinds;
+        }
+        let rebound = self.runtime.runtime_info().runtime_generation;
+        let kinds = self.runtime.discover_dedupe_kinds().await;
+        if self.runtime.runtime_info().runtime_generation == rebound {
+            kinds
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn heartbeat_message(&self, now_ms: i64) -> RelayMessage {
@@ -610,15 +627,24 @@ fn runtime_failure_delivery_state(code: &str) -> DeliveryState {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use serde_json::{Map, Number, json};
+    use serde_json::{Map, Number, Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     use super::{LinkRunnerCore, RunnerConfig, runtime_failure_delivery_state};
-    use crate::link::local_mcp::{LinkRuntimeTransport, RuntimeHealth, RuntimeToolResult};
-    use crate::link::request_core::RuntimeRequest;
+    use crate::link::local_mcp::{
+        LinkRuntimeTransport, LocalMcpConfig, LocalMcpTransport, RuntimeHealth, RuntimeToolResult,
+    };
+    use crate::link::request_core::{DEFAULT_CAPABILITIES, RuntimeRequest};
+    use crate::link::runtime_generation::{
+        RuntimeGenerationManager, RuntimeGenerationManagerOptions, RuntimeGenerationSpec,
+    };
+    use crate::relay::contract::compute_contract_hash;
     use crate::relay::protocol::{
-        CancelMessage, DeliveryState, OptionalNullable, RelayEnvelope, RelayMessage,
+        CancelMessage, DeliveryState, HelloMessage, OptionalNullable, RelayEnvelope, RelayMessage,
         RuntimeContractInfo, StatusFields, StatusMessage, ToolRequestMessage,
     };
+    use crate::relay::wire::{decode_relay_frame, encode_relay_message};
 
     #[test]
     fn predispatch_runtime_failures_are_not_marked_delivered() {
@@ -1108,6 +1134,291 @@ mod tests {
         assert!(
             started.elapsed() < std::time::Duration::from_millis(200),
             "status query must not await a slow get_health on the inbound path"
+        );
+    }
+
+    fn fixed_capabilities() -> Vec<String> {
+        DEFAULT_CAPABILITIES
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn catalog() -> Vec<Value> {
+        vec![json!({
+            "name": "herdr_inspect",
+            "description": "inspect",
+            "inputSchema": { "type": "object", "properties": {} },
+        })]
+    }
+
+    struct DiscoverFixture {
+        status: u16,
+        generation_header: Option<String>,
+        capabilities: Option<Vec<Value>>,
+        version: String,
+        contract_epoch: u64,
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            let read = stream.read(&mut buffer).await.ok()?;
+            if read == 0 {
+                return if bytes.is_empty() { None } else { Some(bytes) };
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+            let header_end = bytes.windows(4).position(|window| window == b"\r\n\r\n")?;
+            let headers = String::from_utf8_lossy(&bytes[..header_end + 4]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if bytes.len() >= header_end + 4 + content_length {
+                return Some(bytes);
+            }
+        }
+    }
+
+    async fn serve_runtime(fixture: DiscoverFixture) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let tools = catalog();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let fixture_status = fixture.status;
+                let generation_header = fixture.generation_header.clone();
+                let capabilities = fixture.capabilities.clone();
+                let version = fixture.version.clone();
+                let contract_epoch = fixture.contract_epoch;
+                let tools = tools.clone();
+                tokio::spawn(async move {
+                    let Some(bytes) = read_http_request(&mut stream).await else {
+                        return;
+                    };
+                    let text = String::from_utf8_lossy(&bytes);
+                    let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let parsed: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                    let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+                    let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                    let payload = if !(200..300).contains(&fixture_status) {
+                        json!({"error": "down"})
+                    } else if method == "tools/list" {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "tools": tools },
+                        })
+                    } else if method == "server/discover" {
+                        let mut meta = serde_json::Map::new();
+                        meta.insert("herdr_contract_epoch".to_owned(), json!(contract_epoch));
+                        meta.insert(
+                            "io.modelcontextprotocol/serverInfo".to_owned(),
+                            json!({"name": "herdr-mcp", "version": version}),
+                        );
+                        if let Some(capabilities) = capabilities {
+                            meta.insert(
+                                "herdr_capabilities".to_owned(),
+                                Value::Array(capabilities),
+                            );
+                        }
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "_meta": meta,
+                                "serverInfo": {"name": "herdr-mcp", "version": version},
+                            }
+                        })
+                    } else {
+                        json!({"error": "unexpected"})
+                    };
+                    let encoded = payload.to_string();
+                    let header = generation_header
+                        .map(|generation| format!("X-Herdr-Runtime-Generation: {generation}\r\n"))
+                        .unwrap_or_default();
+                    let reason = if (200..300).contains(&fixture_status) {
+                        "OK"
+                    } else {
+                        "ERR"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {fixture_status} {reason}\r\nContent-Type: application/json\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{encoded}",
+                        encoded.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        format!("http://{address}/mcp")
+    }
+
+    fn transport_for(endpoint: &str, generation: &str) -> Arc<LocalMcpTransport> {
+        let mut config = LocalMcpConfig::new("token", "sha256:test");
+        config.endpoint = endpoint.to_owned();
+        config.runtime_generation = Some(generation.to_owned());
+        config.default_timeout_ms = 500;
+        config.max_timeout_ms = 500;
+        Arc::new(LocalMcpTransport::new(config).expect("loopback transport"))
+    }
+
+    async fn hello_from<T: LinkRuntimeTransport>(runner: &LinkRunnerCore<T>) -> HelloMessage {
+        match runner.hello_message(1_000).await {
+            RelayMessage::Hello(hello) => {
+                let frame = encode_relay_message(&RelayMessage::Hello(hello.clone()), None)
+                    .expect("hello remains a relay wire v1 frame");
+                assert_eq!(
+                    decode_relay_frame(&frame, None).expect("frame decodes"),
+                    RelayMessage::Hello(hello.clone())
+                );
+                hello
+            }
+            other => panic!("expected hello, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn hello_projects_only_the_bound_runtime_dedupe_kind_and_follows_rebind() {
+        let edit = "herdr_fs_edit.client_request.v1";
+        let patch = "herdr_fs_patch.client_request.v1";
+        let endpoint_a = serve_runtime(DiscoverFixture {
+            status: 200,
+            generation_header: Some("gen-a".to_owned()),
+            capabilities: Some(vec![
+                json!("runtime_identity_fence.v1"),
+                json!(edit),
+                json!(edit),
+                json!(7),
+                json!("not-a-dedupe"),
+            ]),
+            version: "1.5.0".to_owned(),
+            contract_epoch: 6,
+        })
+        .await;
+        let endpoint_b = serve_runtime(DiscoverFixture {
+            status: 200,
+            generation_header: Some("gen-b".to_owned()),
+            capabilities: Some(vec![json!("runtime_identity_fence.v1"), json!(patch)]),
+            version: "1.5.0".to_owned(),
+            contract_epoch: 6,
+        })
+        .await;
+        let hash = compute_contract_hash(&catalog()).unwrap();
+        let mut options = RuntimeGenerationManagerOptions::new(
+            RuntimeGenerationSpec {
+                generation: "gen-a".to_owned(),
+                endpoint: endpoint_a,
+                expected_runtime_version: None,
+                runtime_commit: None,
+            },
+            "runtime-token",
+            hash,
+        );
+        options.observation_checks = 1;
+        options.observation_interval_ms = 0;
+        options.default_timeout_ms = 1_000;
+        options.max_timeout_ms = 1_000;
+        let manager = Arc::new(RuntimeGenerationManager::new(options).expect("manager"));
+        let runner = LinkRunnerCore::new(
+            RunnerConfig::new("ws1", "boot1", 1_000),
+            Arc::clone(&manager),
+        );
+
+        let first = hello_from(&runner).await;
+        let mut expected = fixed_capabilities();
+        expected.push(edit.to_owned());
+        assert_eq!(first.capabilities, expected);
+        assert_eq!(
+            first
+                .runtime
+                .as_ref()
+                .and_then(|runtime| runtime.runtime_generation.as_deref()),
+            Some("gen-a")
+        );
+
+        let registered = manager
+            .register_generation(RuntimeGenerationSpec {
+                generation: "gen-b".to_owned(),
+                endpoint: endpoint_b,
+                expected_runtime_version: None,
+                runtime_commit: None,
+            })
+            .await
+            .expect("register");
+        assert!(registered.ok, "{registered:?}");
+        let activated = manager.activate_generation("gen-b", Some(1), Some(0)).await;
+        assert!(activated.ok, "{activated:?}");
+
+        let second = hello_from(&runner).await;
+        let mut expected = fixed_capabilities();
+        expected.push(patch.to_owned());
+        assert_eq!(second.capabilities, expected);
+        assert_eq!(
+            second
+                .runtime
+                .as_ref()
+                .and_then(|runtime| runtime.runtime_generation.as_deref()),
+            Some("gen-b")
+        );
+        assert!(!second.capabilities.iter().any(|kind| kind == edit));
+    }
+
+    #[tokio::test]
+    async fn hello_omits_dedupe_kinds_when_discover_lacks_the_field_or_fails() {
+        let endpoint = serve_runtime(DiscoverFixture {
+            status: 200,
+            generation_header: Some("gen-a".to_owned()),
+            capabilities: None,
+            version: "9.9.9".to_owned(),
+            contract_epoch: 6,
+        })
+        .await;
+        let runner = LinkRunnerCore::new(
+            RunnerConfig::new("ws1", "boot1", 1_000),
+            transport_for(&endpoint, "gen-a"),
+        );
+        let hello = hello_from(&runner).await;
+        assert_eq!(hello.capabilities, fixed_capabilities());
+
+        let mismatched = serve_runtime(DiscoverFixture {
+            status: 200,
+            generation_header: Some("gen-other".to_owned()),
+            capabilities: Some(vec![json!("herdr_fs_edit.client_request.v1")]),
+            version: "1.5.0".to_owned(),
+            contract_epoch: 99,
+        })
+        .await;
+        let runner = LinkRunnerCore::new(
+            RunnerConfig::new("ws1", "boot1", 1_000),
+            transport_for(&mismatched, "gen-a"),
+        );
+        let hello = hello_from(&runner).await;
+        assert_eq!(hello.capabilities, fixed_capabilities());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refused = listener.local_addr().unwrap();
+        drop(listener);
+        let runner = LinkRunnerCore::new(
+            RunnerConfig::new("ws1", "boot1", 1_000),
+            transport_for(&format!("http://{refused}/mcp"), "gen-a"),
+        );
+        let hello = hello_from(&runner).await;
+        assert_eq!(hello.capabilities, fixed_capabilities());
+        assert!(
+            hello
+                .capabilities
+                .iter()
+                .all(|capability| !capability.contains("client_request"))
         );
     }
 }
