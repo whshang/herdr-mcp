@@ -4,6 +4,8 @@
 
 1.4.1 维护版发布说明见 [docs/releases/v1.4.1.md](docs/releases/v1.4.1.md)（升级路径、行为变更、兼容性与已知问题以该文件为准）；本节汇总 `v1.4.0..release/1.4.1` 范围内的 6 项合入变更（不含 `#1100` shim 与 1.5 切片/文档）。
 
+带签名验收实测范围：在隔离命名实例与独立用户目录中完成 `v1.4.0` → `v1.4.1-rc.1` → `v1.4.0` 的 Sigstore 升级/回滚（代际切换、`/health`、18 工具、F1 错配身份钉 409、`doctor --local`），`update/state.db` 在成功库与 schema v1 pending/failed 库双向读取且未提前抬升 `schema_version`，Link 侧覆盖本地控制面与 Edge `/health` 契约校验；Link 到真实 Edge 的 `wss://` 双向往返未在隔离环境内执行（本版未改动该路径）。`v1.4.1` 内容与 `v1.4.1-rc.1` 一致，仅版本字符串不同。
+
 - **运行时身份声明与 `/mcp` 身份钉围栏（F1，#1140）：** `server/discover` `_meta` 新增 `herdr_device_id`、`herdr_instance`、`herdr_runtime_generation` 与 `herdr_capabilities`（包含 `runtime_identity_fence.v1` 与已接线的持久化 `client_request` 种类，不影响 `herdr_contract_hash`）；`/mcp` 入口在派发前校验可选头 `x-herdr-expected-instance` / `x-herdr-expected-runtime-generation`，错配、空值或重复头以 **HTTP 409**（`runtime_identity_mismatch` / `delivery_state="not_delivered"`）拒绝，无头请求不受影响。
 - **更新状态库延后升级、`update repair` 与 `cleanup-major-backup`（D1，#1142）：** `update/state.db` 保留旧格式直至新运行时安装并通过健康检查，避免失败升级阻断旧二进制读取历史；新增 `herdr-mcp update repair` 在无存活更新任务时归档版本过高的更新库；新增 `herdr-mcp update cleanup-major-backup [--confirm]` 归档过期大版本备份，仍有效的自动回滚点默认受保护、仅在显式指定 `--confirm` 时归档（主动放弃该自动回滚点并返回所放弃的回滚点与归档位置）。
 - **可达 bridge 升级发现与多跳升级阶梯（D2，#1145）：** 最高已发布版本无法一步接纳时，自动选择最高可达的中间 bridge 作为第一跳并输出后续每一步的精确 `herdr-mcp update apply --manifest <url>` 升级阶梯命令，无可达路径时拒绝且不安装；同步更新 `docs/release-model.md` 与三语 `runtime-self-upgrade.md`。
