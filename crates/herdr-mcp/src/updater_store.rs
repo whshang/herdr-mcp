@@ -4,6 +4,8 @@ use rusqlite::params;
 use rusqlite::{Connection, OptionalExtension};
 use std::fs::{self, OpenOptions};
 use std::path::Path;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -53,13 +55,24 @@ pub struct UpdateJobRecord {
 #[derive(Debug)]
 pub struct UpdateStore {
     conn: Connection,
+    _guard: fs::File,
 }
 
 impl UpdateStore {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn finish_install(&self, job_id: &str, detail: &str, now: i64) -> Result<(), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        self.update_update_job(job_id, "succeeded", Some(detail), None, now)?;
+        migrate(&tx)?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     pub fn open(paths: &RuntimePaths) -> Result<Self, String> {
-        ensure_real_dir(&paths.config_dir)?;
+        let guard = maintenance_lock(paths, false)?;
         let dir = paths.config_dir.join("update");
-        ensure_real_dir(&dir)?;
         let path = dir.join("state.db");
         prepare_database_file(&path)?;
         let mut conn = Connection::open(&path)
@@ -68,8 +81,50 @@ impl UpdateStore {
             .map_err(|error| format!("cannot configure update state timeout: {error}"))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
             .map_err(|error| format!("cannot configure update state database: {error}"))?;
-        migrate(&mut conn)?;
-        Ok(Self { conn })
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        )
+        .map_err(|e| e.to_string())?;
+        let version = read_schema_version(&tx)?;
+        if version == 0 {
+            migrate(&tx)?;
+        } else if !(1..=UPDATE_STORE_SCHEMA_VERSION).contains(&version) {
+            return Err(format!(
+                "update state schema version {version} is newer than this binary supports ({UPDATE_STORE_SCHEMA_VERSION}); run herdr-mcp update repair"
+            ));
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(Self {
+            conn,
+            _guard: guard,
+        })
+    }
+
+    fn job_query(&self, filter: &str) -> Result<String, String> {
+        let version = read_schema_version(&self.conn)?;
+        let source = if version >= 3 {
+            "state_schema_source"
+        } else {
+            "coalesce(json_extract(meta.value, '$[0]'),15)"
+        };
+        let target = if version >= 2 {
+            "state_schema_target"
+        } else {
+            "coalesce(json_extract(meta.value, '$[1]'),15)"
+        };
+        let join = if version < 3 {
+            "LEFT JOIN meta ON meta.key='job-schema:' || job_id"
+        } else {
+            ""
+        };
+        Ok(format!(
+            "SELECT job_id, version, target, asset_name, sha256, binary_path,
+                          {source}, {target}, state, detail, worker_pid, created_at, updated_at
+                    FROM update_jobs {join} {filter}"
+        ))
     }
 
     #[cfg(test)]
@@ -79,30 +134,52 @@ impl UpdateStore {
 
     #[cfg(any(target_os = "macos", target_os = "linux", test))]
     pub fn create_update_job(&self, record: &UpdateJobRecord) -> Result<(), String> {
-        self.conn
-            .execute(
-                "INSERT INTO update_jobs (
-                    job_id, version, target, asset_name, sha256, binary_path,
-                    state_schema_source, state_schema_target, state, detail, worker_pid, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        let version = read_schema_version(&tx)?;
+        let (columns, values) = match version {
+            1 => ("", ""),
+            2 => ("state_schema_target,", "?8,"),
+            _ => ("state_schema_source, state_schema_target,", "?7, ?8,"),
+        };
+        if version < 3 {
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES ('job-schema:' || ?1,json_array(?2,?3))",
                 params![
                     record.job_id,
-                    record.version,
-                    record.target,
-                    record.asset_name,
-                    record.sha256,
-                    record.binary_path,
                     record.state_schema_source,
-                    record.state_schema_target,
-                    record.state,
-                    bounded_detail(record.detail.as_deref()),
-                    record.worker_pid.map(i64::from),
-                    record.created_at,
-                    record.updated_at,
+                    record.state_schema_target
                 ],
             )
-            .map_err(|error| format!("cannot create update job: {error}"))?;
-        Ok(())
+            .map_err(|e| e.to_string())?;
+        }
+        tx.execute(
+            &format!(
+                "INSERT INTO update_jobs (
+                    job_id, version, target, asset_name, sha256, binary_path,
+                    {columns} state, detail, worker_pid, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, {values} ?9, ?10, ?11, ?12, ?13)"
+            ),
+            params![
+                record.job_id,
+                record.version,
+                record.target,
+                record.asset_name,
+                record.sha256,
+                record.binary_path,
+                record.state_schema_source,
+                record.state_schema_target,
+                record.state,
+                bounded_detail(record.detail.as_deref()),
+                record.worker_pid.map(i64::from),
+                record.created_at,
+                record.updated_at,
+            ],
+        )
+        .map_err(|error| format!("cannot create update job: {error}"))?;
+        tx.commit().map_err(|e| e.to_string())
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", test))]
@@ -164,9 +241,7 @@ impl UpdateStore {
     pub fn update_job(&self, job_id: &str) -> Result<Option<UpdateJobRecord>, String> {
         self.conn
             .query_row(
-                "SELECT job_id, version, target, asset_name, sha256, binary_path,
-                        state_schema_source, state_schema_target, state, detail, worker_pid, created_at, updated_at
-                 FROM update_jobs WHERE job_id = ?1",
+                &self.job_query("WHERE job_id = ?1")?,
                 [job_id],
                 decode_update_job,
             )
@@ -177,9 +252,7 @@ impl UpdateStore {
     pub fn latest_update_job(&self) -> Result<Option<UpdateJobRecord>, String> {
         self.conn
             .query_row(
-                "SELECT job_id, version, target, asset_name, sha256, binary_path,
-                        state_schema_source, state_schema_target, state, detail, worker_pid, created_at, updated_at
-                 FROM update_jobs ORDER BY created_at DESC LIMIT 1",
+                &self.job_query("ORDER BY created_at DESC LIMIT 1")?,
                 [],
                 decode_update_job,
             )
@@ -191,11 +264,9 @@ impl UpdateStore {
     pub fn active_update_job(&self) -> Result<Option<UpdateJobRecord>, String> {
         self.conn
             .query_row(
-                "SELECT job_id, version, target, asset_name, sha256, binary_path,
-                        state_schema_source, state_schema_target, state, detail, worker_pid, created_at, updated_at
-                 FROM update_jobs
-                 WHERE state IN ('queued', 'installing')
-                 ORDER BY created_at DESC LIMIT 1",
+                &self.job_query(
+                    "WHERE state IN ('queued', 'installing') ORDER BY created_at DESC LIMIT 1",
+                )?,
                 [],
                 decode_update_job,
             )
@@ -204,21 +275,9 @@ impl UpdateStore {
     }
 }
 
-fn migrate(conn: &mut Connection) -> Result<(), String> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
-    )
-    .map_err(|error| format!("cannot bootstrap update state meta table: {error}"))?;
-    let current = read_schema_version(conn)?;
-    if current > UPDATE_STORE_SCHEMA_VERSION {
-        return Err(format!(
-            "update state schema version {current} is newer than this binary supports ({UPDATE_STORE_SCHEMA_VERSION})"
-        ));
-    }
+fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    let current = read_schema_version(tx)?;
     if current == 0 {
-        let tx = conn
-            .transaction()
-            .map_err(|error| format!("cannot begin update state migration: {error}"))?;
         tx.execute_batch(UPDATE_STORE_MIGRATION_V1)
             .map_err(|error| format!("update state migration v1 failed: {error}"))?;
         tx.execute(
@@ -227,14 +286,8 @@ fn migrate(conn: &mut Connection) -> Result<(), String> {
             [META_SCHEMA_VERSION],
         )
         .map_err(|error| format!("cannot record update state schema version: {error}"))?;
-        tx.commit()
-            .map_err(|error| format!("cannot commit update state migration: {error}"))?;
     }
-    let current = read_schema_version(conn)?;
     if current < 2 {
-        let tx = conn
-            .transaction()
-            .map_err(|error| format!("cannot begin update state migration v2: {error}"))?;
         tx.execute(
             "ALTER TABLE update_jobs ADD COLUMN state_schema_target INTEGER NOT NULL DEFAULT 15",
             [],
@@ -245,14 +298,8 @@ fn migrate(conn: &mut Connection) -> Result<(), String> {
             [META_SCHEMA_VERSION],
         )
         .map_err(|error| format!("cannot record update state schema version 2: {error}"))?;
-        tx.commit()
-            .map_err(|error| format!("cannot commit update state migration v2: {error}"))?;
     }
-    let current = read_schema_version(conn)?;
     if current < 3 {
-        let tx = conn
-            .transaction()
-            .map_err(|error| format!("cannot begin update state migration v3: {error}"))?;
         tx.execute(
             "ALTER TABLE update_jobs ADD COLUMN state_schema_source INTEGER NOT NULL DEFAULT 15",
             [],
@@ -263,8 +310,12 @@ fn migrate(conn: &mut Connection) -> Result<(), String> {
             [META_SCHEMA_VERSION],
         )
         .map_err(|error| format!("cannot record update state schema version 3: {error}"))?;
-        tx.commit()
-            .map_err(|error| format!("cannot commit update state migration v3: {error}"))?;
+        tx.execute_batch(
+            "UPDATE update_jobs SET state_schema_source=json_extract(meta.value,'$[0]'),
+                            state_schema_target=json_extract(meta.value,'$[1]')
+                          FROM meta WHERE meta.key='job-schema:' || job_id",
+        )
+        .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -284,6 +335,94 @@ fn read_schema_version(conn: &Connection) -> Result<i64, String> {
             .parse::<i64>()
             .map_err(|_| format!("invalid update state schema version {value:?}")),
     }
+}
+
+pub fn maintenance_lock(paths: &RuntimePaths, exclusive: bool) -> Result<fs::File, String> {
+    ensure_real_dir(&paths.config_dir)?;
+    let dir = paths.config_dir.join("update");
+    ensure_real_dir(&dir)?;
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let guard = options
+        .open(dir.join("maintenance.lock"))
+        .map_err(|e| e.to_string())?;
+    if exclusive {
+        guard.try_lock()
+    } else {
+        guard.try_lock_shared()
+    }
+    .map_err(|e| format!("update store is in use; cannot acquire maintenance lock: {e}"))?;
+    Ok(guard)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn refuse_active_job(conn: &Connection) -> Result<(), String> {
+    let error = |e| format!("cannot verify update job lease: {e}");
+    let mut statement = conn
+        .prepare(
+            "SELECT worker_pid, updated_at FROM update_jobs WHERE state IN ('queued','installing')",
+        )
+        .map_err(error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, Option<u32>>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(error)?;
+    let now = crate::updater::now_ms_i64();
+    for row in rows {
+        let (pid, updated_at) = row.map_err(error)?;
+        if crate::updater::update_job_is_live(pid, updated_at, now) {
+            return Err("an active update job holds the single-writer lease; retry after the worker exits or the 30-second startup window expires".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn archive_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    let dir = parent.join(format!("{name}-{stamp}"));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("cannot create private archive: {e}"))?;
+    Ok(dir)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn repair(paths: &RuntimePaths) -> Result<PathBuf, String> {
+    let _guard = maintenance_lock(paths, true)?;
+    let dir = paths.config_dir.join("update");
+    let db = fs::canonicalize(&dir)
+        .map_err(|e| e.to_string())?
+        .join("state.db");
+    let conn = Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|e| format!("cannot open existing update store: {e}"))?;
+    if read_schema_version(&conn)? <= UPDATE_STORE_SCHEMA_VERSION {
+        return Err("update store is not newer than this binary; nothing archived".into());
+    }
+    refuse_active_job(&conn)?;
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+        .map_err(|e| format!("cannot consolidate update store journal: {e}"))?;
+    if mode != "delete" {
+        return Err("cannot consolidate update store journal".into());
+    }
+    conn.execute_batch("BEGIN EXCLUSIVE")
+        .map_err(|e| e.to_string())?;
+    refuse_active_job(&conn)?;
+    let archive = archive_dir(&dir, "state-archive")?.join("state.db");
+    fs::rename(db, &archive).map_err(|e| format!("cannot archive update store: {e}"))?;
+    Ok(archive)
 }
 
 fn prepare_database_file(path: &Path) -> Result<(), String> {
@@ -477,7 +616,116 @@ mod tests {
                 .unwrap();
         }
         assert!(UpdateStore::open(&paths).unwrap_err().contains("newer"));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let db = paths.config_dir.join("update/state.db");
+            let conn = Connection::open(&db).unwrap();
+            conn.execute("INSERT INTO update_jobs VALUES ('active','','','','','','queued',NULL,NULL,0,?1,15,15)",[crate::updater::now_ms_i64()]).unwrap();
+            assert!(repair(&paths).unwrap_err().contains("lease"));
+            conn.execute(
+                "UPDATE update_jobs SET state='installing', updated_at=0, worker_pid=?1",
+                [std::process::id()],
+            )
+            .unwrap();
+            assert!(repair(&paths).unwrap_err().contains("lease"));
+            conn.execute("UPDATE update_jobs SET worker_pid=NULL", [])
+                .unwrap();
+            drop(conn);
+            let archived = repair(&paths).unwrap();
+            assert_eq!(
+                fs::metadata(archived.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            let archived = Connection::open(archived).unwrap();
+            assert_eq!(read_schema_version(&archived).unwrap(), 4);
+            assert_eq!(
+                archived
+                    .query_row("SELECT state FROM update_jobs", [], |row| row
+                        .get::<_, String>(0))
+                    .unwrap(),
+                "installing"
+            );
+            assert!(
+                UpdateStore::open(&paths)
+                    .unwrap()
+                    .latest_update_job()
+                    .unwrap()
+                    .is_none()
+            );
+        }
         fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn failed_candidate_preserves_old_store_until_successful_install() {
+        for version in [1, 2] {
+            let (root, paths) = fixture();
+            let dir = paths.config_dir.join("update");
+            fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("state.db");
+            let old = Connection::open(&db).unwrap();
+            old.execute_batch(UPDATE_STORE_MIGRATION_V1).unwrap();
+            old.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+                .unwrap();
+            if version == 2 {
+                old.execute_batch("ALTER TABLE update_jobs ADD COLUMN state_schema_target INTEGER NOT NULL DEFAULT 15").unwrap();
+            }
+            old.execute(
+                "INSERT INTO meta VALUES ('schema_version',?1)",
+                [version.to_string()],
+            )
+            .unwrap();
+            let store = UpdateStore::open(&paths).unwrap();
+            let mut first = job("first", "queued", 1);
+            first.state_schema_target = 16;
+            store.create_update_job(&first).unwrap();
+            assert_eq!(
+                store
+                    .active_update_job()
+                    .unwrap()
+                    .unwrap()
+                    .state_schema_target,
+                16
+            );
+            store
+                .update_update_job("first", "failed", None, None, 2)
+                .unwrap();
+            assert_eq!(read_schema_version(&old).unwrap(), version);
+            assert_eq!(
+                old.query_row("SELECT state FROM update_jobs", [], |row| row
+                    .get::<_, String>(0))
+                    .unwrap(),
+                "failed"
+            );
+            store
+                .create_update_job(&job("second", "installing", 3))
+                .unwrap();
+            store.finish_install("second", "healthy", 4).unwrap();
+            let current = UpdateStore::open(&paths).unwrap();
+            assert_eq!(
+                current.schema_version().unwrap(),
+                UPDATE_STORE_SCHEMA_VERSION
+            );
+            assert_eq!(
+                current
+                    .update_job("first")
+                    .unwrap()
+                    .unwrap()
+                    .state_schema_target,
+                16
+            );
+            assert_eq!(
+                current.latest_update_job().unwrap().unwrap().state,
+                "succeeded"
+            );
+            drop((current, store, old));
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[cfg(unix)]

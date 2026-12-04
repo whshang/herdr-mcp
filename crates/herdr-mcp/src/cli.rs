@@ -576,6 +576,10 @@ pub enum UpdateCommand {
     },
     MajorApply,
     MajorRollback,
+    CleanupMajorBackup {
+        confirm: bool,
+    },
+    Repair,
     Auto,
     Status,
     Worker {
@@ -3059,6 +3063,17 @@ fn parse_update(args: &[String]) -> Result<Command, String> {
         [subcommand] if subcommand == "major-rollback" => {
             Ok(Command::Update(UpdateCommand::MajorRollback))
         }
+        [subcommand] if subcommand == "cleanup-major-backup" => {
+            Ok(Command::Update(UpdateCommand::CleanupMajorBackup {
+                confirm: false,
+            }))
+        }
+        [subcommand, flag] if subcommand == "cleanup-major-backup" && flag == "--confirm" => {
+            Ok(Command::Update(UpdateCommand::CleanupMajorBackup {
+                confirm: true,
+            }))
+        }
+        [subcommand] if subcommand == "repair" => Ok(Command::Update(UpdateCommand::Repair)),
         [subcommand] if subcommand == "auto" => Ok(Command::Update(UpdateCommand::Auto)),
         [subcommand] if subcommand == "status" => Ok(Command::Update(UpdateCommand::Status)),
         [subcommand, flag, value] if subcommand == "worker" && flag == "--job" => {
@@ -3328,7 +3343,9 @@ User path:\n\
   herdr-mcp automation list\n\
   herdr-mcp automation rotate <client-id> --confirm\n\
   herdr-mcp automation revoke <client-id> --confirm\n\
-  herdr-mcp update [check [--manifest URL]|apply [--manifest URL] [--with-worker]|major-apply|major-rollback|auto|status]\n\
+  herdr-mcp update [check [--manifest URL]|apply [--manifest URL] [--with-worker]|major-apply|major-rollback|cleanup-major-backup [--confirm]|repair|auto|status]\n\
+  herdr-mcp update cleanup-major-backup [--confirm]  Archive a major-upgrade backup; --confirm relinquishes an active rollback point\n\
+  herdr-mcp update repair  Archive a newer incompatible update store\n\
       apply updates the Runtime only; Worker updates stay a separate operator-run `herdr-mcp worker update`.\n\
       --with-worker chains that Worker update, but only from an interactive terminal.\n\
   herdr-mcp extension standalone <install [--ref REF] [--path PATH]|status>\n\
