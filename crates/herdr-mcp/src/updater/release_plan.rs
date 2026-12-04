@@ -19,18 +19,27 @@
 //! than one hop.
 
 use super::{
-    BINARY_MAX_BYTES, current_target, fetch_bounded, parse_update_url, sha256_bytes, update_client,
+    ATTESTATION_MAX_BYTES, BINARY_MAX_BYTES, current_target, fetch_bounded,
+    is_github_rate_limit_error, now_unix_seconds, parse_update_url, sha256_bytes, update_client,
     valid_asset_name, valid_sha256, verify_artifact_attestation,
 };
 use crate::config::UpdateChannel;
 use crate::contract;
 use crate::release_trust::{self, ReleaseIdentity};
 use crate::state_store::SCHEMA_VERSION;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::blocking::Client;
 use semver::Version;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use url::Url;
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 const DEFAULT_RELEASES_API_URL: &str =
     "https://api.github.com/repos/whshang/herdr-mcp/releases?per_page=20";
@@ -38,6 +47,9 @@ const RUNTIME_MANIFEST_NAME: &str = "runtime-manifest.json";
 const LEGACY_MANIFEST_NAME: &str = "release-manifest.json";
 const RELEASES_MAX_BYTES: usize = 1024 * 1024;
 const MANIFEST_MAX_BYTES: usize = 1024 * 1024;
+const MANIFEST_CACHE_SCHEMA_VERSION: u64 = 1;
+const MANIFEST_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MANIFEST_CACHE_MAX_AGE_SECS: i64 = 24 * 60 * 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReleaseAsset {
@@ -115,11 +127,34 @@ pub(super) enum ReleaseDiscovery {
     Unreachable(UpgradeRefusal),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ManifestSource {
+    Live,
+    Cached { age_secs: i64, fetched_at_secs: i64 },
+}
+
+pub(super) struct DiscoveredRelease {
+    pub(super) discovery: ReleaseDiscovery,
+    pub(super) source: ManifestSource,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedManifestRecord {
+    schema_version: u64,
+    channel: String,
+    manifest_name: String,
+    tag: String,
+    fetched_at_secs: i64,
+    manifest_b64: String,
+    attestation_b64: String,
+}
+
 pub(super) fn fetch_release_plan(
     manifest_override: Option<&str>,
     channel: UpdateChannel,
     older_release: OlderReleasePolicy,
-) -> Result<ReleaseDiscovery, String> {
+    cache_config_dir: Option<&Path>,
+) -> Result<DiscoveredRelease, String> {
     let client = update_client()?;
     match manifest_override
         .map(str::to_owned)
@@ -128,9 +163,58 @@ pub(super) fn fetch_release_plan(
         Some(raw) => {
             let url = parse_update_url(&raw)?;
             let name = release_manifest_name(&url)?;
-            load_pinned_manifest(&client, url, name, channel, older_release)
+            let discovery = load_pinned_manifest(&client, url, name, channel, older_release)?;
+            Ok(DiscoveredRelease {
+                discovery,
+                source: ManifestSource::Live,
+            })
         }
-        None => discover_channel_release(&client, channel, older_release),
+        None => discover_channel_release_with_cache_fallback(
+            cache_config_dir,
+            channel,
+            older_release,
+            now_unix_seconds(),
+            || discover_channel_release(&client, channel, older_release, cache_config_dir),
+            release_trust::verify_github_attestations,
+        ),
+    }
+}
+
+fn discover_channel_release_with_cache_fallback<Live, Verify>(
+    cache_config_dir: Option<&Path>,
+    channel: UpdateChannel,
+    older_release: OlderReleasePolicy,
+    now_secs: i64,
+    live_discover: Live,
+    verify_attestation: Verify,
+) -> Result<DiscoveredRelease, String>
+where
+    Live: FnOnce() -> Result<ReleaseDiscovery, String>,
+    Verify: Fn(&[u8], &str, &str, &ReleaseIdentity) -> Result<(), String>,
+{
+    match live_discover() {
+        Ok(discovery) => Ok(DiscoveredRelease {
+            discovery,
+            source: ManifestSource::Live,
+        }),
+        Err(error) if is_github_rate_limit_error(&error) => {
+            let Some(config_dir) = cache_config_dir else {
+                return Err(error);
+            };
+            match load_verified_cached_manifest_with(
+                config_dir,
+                channel,
+                older_release,
+                now_secs,
+                verify_attestation,
+            ) {
+                Ok(cached) => Ok(cached),
+                Err(cache_error) => Err(format!(
+                    "{error}; verified local manifest cache unavailable: {cache_error}"
+                )),
+            }
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -268,7 +352,7 @@ fn attest_fetched_manifest(
     fetched: &FetchedManifest,
     tag: &str,
     manifest_name: &str,
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
     let identity = release_trust::parse_manifest_identity(&fetched.value, tag)?;
     let manifest_sha256 = sha256_bytes(&fetched.bytes);
     verify_artifact_attestation(client, manifest_name, &manifest_sha256, &identity)
@@ -300,7 +384,7 @@ fn finish_admitted_manifest(
 ) -> Result<ReleaseDiscovery, String> {
     let plan = parsed_plan(value, channel, discovering)?;
     let manifest_sha256 = sha256_bytes(bytes);
-    verify_artifact_attestation(client, manifest_name, &manifest_sha256, &plan.identity)?;
+    let _ = verify_artifact_attestation(client, manifest_name, &manifest_sha256, &plan.identity)?;
     Ok(ReleaseDiscovery::Ready(Box::new(plan)))
 }
 
@@ -308,6 +392,7 @@ fn discover_channel_release(
     client: &Client,
     channel: UpdateChannel,
     older_release: OlderReleasePolicy,
+    cache_config_dir: Option<&Path>,
 ) -> Result<ReleaseDiscovery, String> {
     let releases_url = Url::parse(DEFAULT_RELEASES_API_URL)
         .map_err(|_| "default GitHub releases API URL is invalid".to_owned())?;
@@ -351,16 +436,27 @@ fn discover_channel_release(
     }
     // Bridge selection trusts contract claims, so the bytes must be attested
     // before those claims can redirect discovery away from this release.
-    attest_fetched_manifest(client, &highest, &highest_tag, manifest_name)?;
+    let highest_attestation =
+        attest_fetched_manifest(client, &highest, &highest_tag, manifest_name)?;
     let local = local_contract_identity()?;
     if admit_release_contract(&highest.value, &local, SCHEMA_VERSION).is_ok()
         || manifest_node(&highest.value).is_none()
     {
-        return Ok(ReleaseDiscovery::Ready(Box::new(parsed_plan(
-            &highest.value,
-            channel,
-            true,
-        )?)));
+        let plan = parsed_plan(&highest.value, channel, true)?;
+        if let Some(config_dir) = cache_config_dir
+            && !highest_attestation.is_empty()
+        {
+            let _ = save_verified_manifest_cache(
+                config_dir,
+                channel,
+                manifest_name,
+                &highest_tag,
+                &highest.bytes,
+                &highest_attestation,
+                now_unix_seconds(),
+            );
+        }
+        return Ok(ReleaseDiscovery::Ready(Box::new(plan)));
     }
 
     let mut loaded = vec![IndexedRelease {
@@ -374,7 +470,7 @@ fn discover_channel_release(
             continue;
         }
         let fetched = fetch_tagged_manifest(client, tag, manifest_name)?;
-        attest_fetched_manifest(client, &fetched, tag, manifest_name)?;
+        let _ = attest_fetched_manifest(client, &fetched, tag, manifest_name)?;
         loaded.push(IndexedRelease {
             version: version.clone(),
             tag: tag.clone(),
@@ -395,6 +491,221 @@ fn discover_channel_release(
         }),
         ReachableChoice::Unreachable(refusal) => Ok(ReleaseDiscovery::Unreachable(refusal)),
     }
+}
+
+fn manifest_cache_path(config_dir: &Path, channel: UpdateChannel) -> PathBuf {
+    config_dir
+        .join("update")
+        .join(format!("manifest-cache-{}.json", channel.as_str()))
+}
+
+fn ensure_cache_dir(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err("manifest cache directory is not a real directory".to_owned());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(path)
+                .map_err(|error| format!("cannot create manifest cache directory: {error}"))?;
+        }
+        Err(error) => return Err(format!("cannot inspect manifest cache directory: {error}")),
+    }
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("cannot secure manifest cache directory: {error}"))?;
+    Ok(())
+}
+
+fn save_verified_manifest_cache(
+    config_dir: &Path,
+    channel: UpdateChannel,
+    manifest_name: &str,
+    tag: &str,
+    manifest_bytes: &[u8],
+    attestation_bytes: &[u8],
+    fetched_at_secs: i64,
+) -> Result<PathBuf, String> {
+    if manifest_bytes.is_empty()
+        || manifest_bytes.len() > MANIFEST_MAX_BYTES
+        || attestation_bytes.is_empty()
+        || attestation_bytes.len() > ATTESTATION_MAX_BYTES
+        || fetched_at_secs <= 0
+    {
+        return Err("manifest cache record is invalid".to_owned());
+    }
+    ensure_cache_dir(config_dir)?;
+    let update_dir = config_dir.join("update");
+    ensure_cache_dir(&update_dir)?;
+    let target = manifest_cache_path(config_dir, channel);
+    if let Ok(metadata) = fs::symlink_metadata(&target)
+        && (metadata.file_type().is_symlink() || !metadata.is_file())
+    {
+        return Err("manifest cache target is not a regular file".to_owned());
+    }
+
+    let record = CachedManifestRecord {
+        schema_version: MANIFEST_CACHE_SCHEMA_VERSION,
+        channel: channel.as_str().to_owned(),
+        manifest_name: manifest_name.to_owned(),
+        tag: tag.to_owned(),
+        fetched_at_secs,
+        manifest_b64: STANDARD.encode(manifest_bytes),
+        attestation_b64: STANDARD.encode(attestation_bytes),
+    };
+    let encoded = serde_json::to_vec(&record)
+        .map_err(|error| format!("cannot encode manifest cache record: {error}"))?;
+    if encoded.len() > MANIFEST_CACHE_MAX_BYTES {
+        return Err("manifest cache record exceeds maximum size".to_owned());
+    }
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let temp = update_dir.join(format!(
+        ".manifest-cache-{}.tmp-{}-{stamp}",
+        channel.as_str(),
+        std::process::id()
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let mut file = options
+        .open(&temp)
+        .map_err(|error| format!("cannot create manifest cache temp file: {error}"))?;
+    if let Err(error) = file.write_all(&encoded).and_then(|()| file.flush()) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("cannot write manifest cache temp file: {error}"));
+    }
+    drop(file);
+    if let Err(error) = fs::rename(&temp, &target) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("cannot commit manifest cache file: {error}"));
+    }
+    Ok(target)
+}
+
+fn load_verified_cached_manifest_with<Verify>(
+    config_dir: &Path,
+    channel: UpdateChannel,
+    older_release: OlderReleasePolicy,
+    now_secs: i64,
+    verify_attestation: Verify,
+) -> Result<DiscoveredRelease, String>
+where
+    Verify: Fn(&[u8], &str, &str, &ReleaseIdentity) -> Result<(), String>,
+{
+    let update_dir = config_dir.join("update");
+    for dir in [config_dir, update_dir.as_path()] {
+        let meta = fs::symlink_metadata(dir)
+            .map_err(|error| format!("manifest cache directory unavailable: {error}"))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("manifest cache directory is not a real directory".to_owned());
+        }
+    }
+    let path = manifest_cache_path(config_dir, channel);
+    let meta = fs::symlink_metadata(&path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            "no cached manifest present".to_owned()
+        } else {
+            format!("cannot inspect cached manifest: {error}")
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("cached manifest is not a regular file".to_owned());
+    }
+    if meta.len() > MANIFEST_CACHE_MAX_BYTES as u64 {
+        return Err("cached manifest exceeds maximum size".to_owned());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    let file = options
+        .open(&path)
+        .map_err(|error| format!("cannot open cached manifest: {error}"))?;
+    let mut raw = Vec::new();
+    file.take(MANIFEST_CACHE_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|error| format!("cannot read cached manifest: {error}"))?;
+    if raw.len() > MANIFEST_CACHE_MAX_BYTES {
+        return Err("cached manifest exceeds maximum size".to_owned());
+    }
+
+    let record: CachedManifestRecord = serde_json::from_slice(&raw)
+        .map_err(|error| format!("cached manifest is invalid JSON: {error}"))?;
+    if record.schema_version != MANIFEST_CACHE_SCHEMA_VERSION {
+        return Err("unsupported cached manifest schema".to_owned());
+    }
+    if record.channel != channel.as_str() {
+        return Err(format!(
+            "cached manifest channel {} does not match requested channel {}",
+            record.channel,
+            channel.as_str()
+        ));
+    }
+    let manifest_name = match record.manifest_name.as_str() {
+        RUNTIME_MANIFEST_NAME => RUNTIME_MANIFEST_NAME,
+        LEGACY_MANIFEST_NAME => LEGACY_MANIFEST_NAME,
+        _ => return Err("cached manifest name is invalid".to_owned()),
+    };
+    if record.fetched_at_secs <= 0 || now_secs < record.fetched_at_secs {
+        return Err("cached manifest timestamp is invalid or in the future".to_owned());
+    }
+    let age_secs = now_secs - record.fetched_at_secs;
+    if age_secs > MANIFEST_CACHE_MAX_AGE_SECS {
+        return Err(format!(
+            "cached manifest is stale (age {age_secs}s exceeds max {MANIFEST_CACHE_MAX_AGE_SECS}s)"
+        ));
+    }
+
+    let manifest_bytes = STANDARD
+        .decode(record.manifest_b64.as_bytes())
+        .map_err(|_| "cached manifest payload is invalid base64".to_owned())?;
+    if manifest_bytes.is_empty() || manifest_bytes.len() > MANIFEST_MAX_BYTES {
+        return Err("cached manifest payload size is invalid".to_owned());
+    }
+    let attestation_bytes = STANDARD
+        .decode(record.attestation_b64.as_bytes())
+        .map_err(|_| "cached manifest attestation is invalid base64".to_owned())?;
+    if attestation_bytes.is_empty() || attestation_bytes.len() > ATTESTATION_MAX_BYTES {
+        return Err("cached manifest is missing a verified attestation bundle".to_owned());
+    }
+
+    let value: Value = serde_json::from_slice(&manifest_bytes)
+        .map_err(|error| format!("cached release manifest is invalid JSON: {error}"))?;
+    let identity = release_trust::parse_manifest_identity(&value, &record.tag)?;
+    let manifest_sha256 = sha256_bytes(&manifest_bytes);
+    verify_attestation(
+        &attestation_bytes,
+        manifest_name,
+        &manifest_sha256,
+        &identity,
+    )?;
+
+    let source = ManifestSource::Cached {
+        age_secs,
+        fetched_at_secs: record.fetched_at_secs,
+    };
+    if older_release == OlderReleasePolicy::SkipInScheduled
+        && let Some(older) = older_release_for_scheduled(&value, channel, true)?
+    {
+        return Ok(DiscoveredRelease {
+            discovery: ReleaseDiscovery::Older(older),
+            source,
+        });
+    }
+    let plan = parsed_plan(&value, channel, true)?;
+    if plan.tag != record.tag {
+        return Err("cached manifest tag mismatch".to_owned());
+    }
+    Ok(DiscoveredRelease {
+        discovery: ReleaseDiscovery::Ready(Box::new(plan)),
+        source,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1763,5 +2074,191 @@ mod tests {
         assert_eq!(refusal.next_action, refusal.message);
         assert!(!refusal.next_action.contains("--manifest"));
         assert!(refusal.target_tag == "v1.4.0");
+    }
+
+    #[test]
+    fn rate_limit_falls_back_to_verified_fresh_cached_manifest_with_source_marker() {
+        let root = env::temp_dir().join(format!(
+            "herdr-manifest-cache-ok-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let target = current_target().unwrap();
+        let manifest = manifest_for(target, "9.9.9");
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let expected_sha = sha256_bytes(&manifest_bytes);
+        let expected_identity =
+            release_trust::parse_manifest_identity(&manifest, "v9.9.9").unwrap();
+        let fake_attestation = br#"{"attestations":[{"bundle":"verified-fixture"}]}"#;
+        let fetched_at = 1_760_000_000;
+        let now = fetched_at + 120;
+
+        let saved = save_verified_manifest_cache(
+            &root,
+            UpdateChannel::Stable,
+            RUNTIME_MANIFEST_NAME,
+            "v9.9.9",
+            &manifest_bytes,
+            fake_attestation,
+            fetched_at,
+        )
+        .unwrap();
+        assert!(saved.is_file());
+
+        let verified_calls = std::cell::Cell::new(0usize);
+        let discovered = discover_channel_release_with_cache_fallback(
+            Some(&root),
+            UpdateChannel::Stable,
+            OlderReleasePolicy::Refuse,
+            now,
+            || Err("github_rate_limited: GitHub API rate limit exhausted (HTTP 403)".to_owned()),
+            |attestation, name, sha, identity| {
+                verified_calls.set(verified_calls.get() + 1);
+                assert_eq!(attestation, fake_attestation);
+                assert_eq!(name, RUNTIME_MANIFEST_NAME);
+                assert_eq!(sha, expected_sha);
+                assert_eq!(identity, &expected_identity);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(verified_calls.get(), 1);
+        assert_eq!(
+            discovered.source,
+            ManifestSource::Cached {
+                age_secs: 120,
+                fetched_at_secs: fetched_at,
+            }
+        );
+        let ReleaseDiscovery::Ready(plan) = discovered.discovery else {
+            panic!("expected cached Ready plan");
+        };
+        assert_eq!(plan.tag, "v9.9.9");
+
+        let mut payload = json!({"ok": true, "code": "update_check"});
+        crate::updater::attach_manifest_source(&mut payload, discovered.source);
+        assert_eq!(payload["source"], "cached_manifest");
+        assert_eq!(payload["cache_age_seconds"], 120);
+        assert!(payload["cached_at"].as_str().is_some());
+
+        // Non-rate-limit errors must never silently fall back to cache.
+        let non_rate_limit = discover_channel_release_with_cache_fallback(
+            Some(&root),
+            UpdateChannel::Stable,
+            OlderReleasePolicy::Refuse,
+            now,
+            || Err("release download returned HTTP 500".to_owned()),
+            |_, _, _, _| Ok(()),
+        );
+        assert!(
+            non_rate_limit
+                .err()
+                .unwrap()
+                .contains("release download returned HTTP 500")
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rate_limit_refuses_unverified_and_stale_cached_manifest() {
+        let root = env::temp_dir().join(format!(
+            "herdr-manifest-cache-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let target = current_target().unwrap();
+        let manifest = manifest_for(target, "9.9.9");
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let fetched_at = 1_760_000_000;
+        let real_bundle_wrong_subject =
+            include_bytes!("../../testdata/github-attestation-alpha3.json");
+
+        save_verified_manifest_cache(
+            &root,
+            UpdateChannel::Stable,
+            RUNTIME_MANIFEST_NAME,
+            "v9.9.9",
+            &manifest_bytes,
+            real_bundle_wrong_subject,
+            fetched_at,
+        )
+        .unwrap();
+
+        // 1. Real Sigstore/release_trust check refuses an unverified/mismatched cache.
+        let unverified = discover_channel_release_with_cache_fallback(
+            Some(&root),
+            UpdateChannel::Stable,
+            OlderReleasePolicy::Refuse,
+            fetched_at + 60,
+            || Err("github_rate_limited: GitHub API rate limit exhausted (HTTP 429)".to_owned()),
+            release_trust::verify_github_attestations,
+        );
+        let unverified_err = unverified.err().unwrap();
+        assert!(
+            unverified_err.contains("github_rate_limited"),
+            "{unverified_err}"
+        );
+        assert!(
+            unverified_err.contains("attestation"),
+            "expected real release_trust failure, got: {unverified_err}"
+        );
+
+        // 2. Stale-beyond-bound cache is refused even when attestation would pass.
+        let stale = discover_channel_release_with_cache_fallback(
+            Some(&root),
+            UpdateChannel::Stable,
+            OlderReleasePolicy::Refuse,
+            fetched_at + MANIFEST_CACHE_MAX_AGE_SECS + 1,
+            || Err("github_rate_limited: GitHub API rate limit exhausted (HTTP 403)".to_owned()),
+            |_, _, _, _| Ok(()),
+        );
+        assert!(stale.err().unwrap().contains("stale"));
+
+        // 3. Future-timestamped cache is refused.
+        let future = discover_channel_release_with_cache_fallback(
+            Some(&root),
+            UpdateChannel::Stable,
+            OlderReleasePolicy::Refuse,
+            fetched_at - 10,
+            || Err("github_rate_limited: GitHub API rate limit exhausted (HTTP 403)".to_owned()),
+            |_, _, _, _| Ok(()),
+        );
+        assert!(future.err().unwrap().contains("future"));
+
+        // 4. Symlinked cache file is refused.
+        #[cfg(unix)]
+        {
+            let cache_path = manifest_cache_path(&root, UpdateChannel::Stable);
+            let outside = root.join("outside.json");
+            fs::rename(&cache_path, &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &cache_path).unwrap();
+            let symlinked = discover_channel_release_with_cache_fallback(
+                Some(&root),
+                UpdateChannel::Stable,
+                OlderReleasePolicy::Refuse,
+                fetched_at + 60,
+                || {
+                    Err(
+                        "github_rate_limited: GitHub API rate limit exhausted (HTTP 403)"
+                            .to_owned(),
+                    )
+                },
+                |_, _, _, _| Ok(()),
+            );
+            assert!(symlinked.err().unwrap().contains("not a regular file"));
+        }
+
+        let _ = fs::remove_dir_all(root);
     }
 }

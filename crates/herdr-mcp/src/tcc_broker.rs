@@ -447,6 +447,11 @@ pub fn upgrade_status(config_dir: &Path) -> BrokerUpgradeStatus {
     }
 }
 
+pub fn has_pending_migration_backup(config_dir: &Path) -> bool {
+    std::fs::symlink_metadata(previous_broker_path(config_dir)).is_ok()
+        || std::fs::symlink_metadata(previous_broker_metadata_path(config_dir)).is_ok()
+}
+
 pub fn doctor_line(config_dir: &Path) -> String {
     let upgrade = upgrade_status(config_dir);
     let identity = upgrade.installed_identity.as_ref();
