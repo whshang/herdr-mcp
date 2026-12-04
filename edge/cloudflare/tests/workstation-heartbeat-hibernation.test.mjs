@@ -72,7 +72,7 @@ test("steady-state heartbeats avoid DO storage writes and status replies", async
   const storage = new FakeStorage([["session", serializeSession(session)]]);
   const sent = [];
   const ws = {
-    deserializeAttachment: () => ({ active: true, registered: true }),
+    deserializeAttachment: () => ({ active: true, registered: true, contractEpoch: 6 }),
     send: (frame) => sent.push(JSON.parse(frame)),
   };
   const subject = new WorkstationDO(fakeState(storage, [ws]), {});
@@ -107,7 +107,7 @@ test("runtime change on heartbeat persists immediately and replies status", asyn
   const storage = new FakeStorage([["session", serializeSession(session)]]);
   const sent = [];
   const ws = {
-    deserializeAttachment: () => ({ active: true, registered: true }),
+    deserializeAttachment: () => ({ active: true, registered: true, contractEpoch: 6 }),
     send: (frame) => sent.push(JSON.parse(frame)),
   };
   const subject = new WorkstationDO(fakeState(storage, [ws]), {});
@@ -141,7 +141,7 @@ test("heartbeat persistence throttle still applies without runtime change", asyn
   });
   const storage = new FakeStorage([["session", serializeSession(session)]]);
   const ws = {
-    deserializeAttachment: () => ({ active: true, registered: true }),
+    deserializeAttachment: () => ({ active: true, registered: true, contractEpoch: 6 }),
     send: () => {},
   };
   const subject = new WorkstationDO(fakeState(storage, [ws]), {});
@@ -181,7 +181,7 @@ async function registeredSubject() {
   const storage = new FakeStorage([["session", serializeSession(session)]]);
   const sent = [];
   const ws = {
-    deserializeAttachment: () => ({ active: true, registered: true }),
+    deserializeAttachment: () => ({ active: true, registered: true, contractEpoch: 6 }),
     send: (frame) => sent.push(JSON.parse(frame)),
   };
   const subject = new WorkstationDO(fakeState(storage, [ws]), {});

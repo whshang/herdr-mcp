@@ -50,7 +50,6 @@ import {
   classifyRequestOp,
   makeLimits,
   MAX_LINK_REQUEST_TIMEOUT_MS,
-  MIN_REQUEST_TIMEOUT_MS,
   HEARTBEAT_PERSIST_THROTTLE_MS,
   EDGE_STATUS_REPLY_INTERVAL_MS,
 } from "./limits.js";
@@ -262,6 +261,14 @@ interface LinkAttachment {
   active: boolean;
   registered: boolean;
   bootId?: string;
+  /**
+   * Contract epoch and capabilities from the hello this exact socket
+   * validated. Frames are shaped against these at send time — never from the
+   * session's latest hello, which may belong to a different connection
+   * (#1119 round 3).
+   */
+  contractEpoch?: number;
+  capabilities?: string[];
 }
 
 interface EphemeralReadRequest {
@@ -766,39 +773,54 @@ export class WorkstationDO {
     }
 
     const deadlineMs = req.deadlineMs ?? now + this.limits.requestTimeoutMs;
-    const linkTimeoutMs = Math.min(
-      MAX_LINK_REQUEST_TIMEOUT_MS,
-      Math.max(MIN_REQUEST_TIMEOUT_MS, deadlineMs - now),
-    );
-    // #1119: the Edge forwards `herdr_call` params in the caller's exact shape
-    // so one `normalize_herdr_call_params` pass at the runtime produces one
-    // `client_request_id` fingerprint across paths. The epoch-2 catalog in the
-    // hello acceptance window publishes params as a JSON object *string*
-    // only, so object params are serialized when the peer runtime is epoch 2
-    // — or when no validated epoch is recorded yet, which keeps the
-    // pre-#1119 string shape as the conservative default. Newer runtimes
-    // (epoch 3+, union since #908) receive the object verbatim.
-    const wireArguments = (() => {
-      const args = req.args as Record<string, unknown> | undefined;
-      if (!args || req.op !== "herdr_call") return args;
-      const peerEpoch = this.session?.hello?.contractEpoch;
-      if (peerEpoch !== undefined && peerEpoch !== EPOCH2_CONTRACT.contract_epoch) return args;
-      if (args.params === null || typeof args.params !== "object" || Array.isArray(args.params)) return args;
-      return { ...args, params: JSON.stringify(args.params) };
-    })();
-    const wire: ToolRequestMessage = {
-      protocol_version: RELAY_PROTOCOL_VERSION,
-      kind: "tool_request",
-      workstation_id: workstationId,
-      request_id: requestId,
-      operation: req.op,
-      timeout_ms: linkTimeoutMs,
-      contract_epoch: req.contractEpoch,
-      contract_hash: req.contractHash,
-      idempotency_key: req.idempotencyKey,
-      arguments: wireArguments,
-      // Provider "*" WebChat grants only reach runtimes that advertise support.
-      trace: filterWebChatGrantsForRuntime(req.trace, this.session?.hello?.capabilities),
+    // #1119 round 3: nothing about the recipient decides the frame shape
+    // here. The params form (object verbatim vs string for an epoch-2 peer),
+    // the trace grant projection, and the link timeout are all bound at the
+    // actual send point to the socket that carries the frame, using the hello
+    // that socket itself validated — never the previous connection's session,
+    // and never a guess when the peer's hello is unknown.
+    const buildWireForSocket = (ws: WebSocket): ToolRequestMessage | null => {
+      const attachment = this.readLinkAttachment(ws);
+      if (!attachment.active || !attachment.registered) return null;
+      if (attachment.contractEpoch === undefined) {
+        this.logger.warn("ws.send.hello_unverified", { workstationId, requestId });
+        return null;
+      }
+      const sendNowMs = Date.now();
+      const remainingMs = deadlineMs - sendNowMs;
+      // Send-time budget recompute: the frame carries the
+      // real remaining milliseconds, never a padded minimum. An expired
+      // deadline means zero bytes leave.
+      if (remainingMs <= 0) {
+        this.logger.warn("ws.send.deadline_expired", { workstationId, requestId, remainingMs });
+        return null;
+      }
+      let wireArguments = req.args as Record<string, unknown> | undefined;
+      if (wireArguments
+        && req.op === "herdr_call"
+        && attachment.contractEpoch === EPOCH2_CONTRACT.contract_epoch
+        && wireArguments.params !== null
+        && typeof wireArguments.params === "object"
+        && !Array.isArray(wireArguments.params)) {
+        wireArguments = { ...wireArguments, params: JSON.stringify(wireArguments.params) };
+      }
+      return {
+        protocol_version: RELAY_PROTOCOL_VERSION,
+        kind: "tool_request",
+        workstation_id: workstationId,
+        request_id: requestId,
+        operation: req.op,
+        timeout_ms: Math.min(MAX_LINK_REQUEST_TIMEOUT_MS, remainingMs),
+        contract_epoch: req.contractEpoch,
+        contract_hash: req.contractHash,
+        idempotency_key: req.idempotencyKey,
+        arguments: wireArguments,
+        // Provider "*" WebChat grants only reach runtimes that advertise
+        // support — and the capability set is read from the same verified
+        // hello as the params shape, so a reconnect can never inherit the
+        // previous peer's projection.
+        trace: filterWebChatGrantsForRuntime(req.trace, attachment.capabilities),
+      };
     };
 
     if (this.session?.status === "draining") {
@@ -829,7 +851,7 @@ export class WorkstationDO {
       }
     }
 
-    const budget = checkArgsBudget(wire.arguments, this.limits.maxFrameBytes);
+    const budget = checkArgsBudget(req.args as Record<string, unknown> | undefined, this.limits.maxFrameBytes);
     if (!budget.ok) {
       return this.json(
         { status: "error", error: errorResult("payload_too_large", { requestId, workstationId, atMs: now }) },
@@ -850,7 +872,7 @@ export class WorkstationDO {
         principalLimit,
         op: req.op,
         deadlineMs,
-        wire,
+        buildWire: buildWireForSocket,
         now,
         routeDeviceId: req.routeDeviceId,
         readDedupeKey: req.readDedupeKey,
@@ -1005,15 +1027,6 @@ export class WorkstationDO {
     const entry = add.entry;
     this.activeDurableAdmissions.add(entry.requestId);
 
-    const encoded = encodeWire(wire, this.limits.maxFrameBytes);
-    if (!encoded.ok) {
-      this.activeDurableAdmissions.delete(entry.requestId);
-      this.registry.removeActive(entry.requestId);
-      return this.json(
-        { status: "error", error: errorResult("payload_too_large", { requestId: entry.requestId, workstationId, atMs: now }) },
-        413,
-      );
-    }
 
     // Pre-send durability fence: persist the request conservatively as "sent"
     // and arm its deadline before any Link delivery is attempted. If Durable
@@ -1098,10 +1111,39 @@ export class WorkstationDO {
       );
     }
 
-    const sent = this.sendToActiveLink(wire);
-    if (!sent) {
-      await this.handleLinkGone("ws.send.race", { requestId: entry.requestId });
-      return this.json({ status: "error", error: offlineResult({ requestId: entry.requestId, workstationId, atMs: now }) }, 503);
+    const sendResult = this.sendToolRequestToActiveLink(buildWireForSocket);
+    if (!sendResult.sent) {
+      if (sendResult.reason === "unavailable") {
+        await this.handleLinkGone("ws.send.race", { requestId: entry.requestId });
+        return this.json({ status: "error", error: offlineResult({ requestId: entry.requestId, workstationId, atMs: Date.now() }) }, 503);
+      }
+      if (sendResult.reason === "oversize") {
+        this.activeDurableAdmissions.delete(entry.requestId);
+        this.registry.removeActive(entry.requestId);
+        return this.json(
+          { status: "error", error: errorResult("payload_too_large", { requestId: entry.requestId, workstationId, atMs: now }) },
+          413,
+        );
+      }
+      // #1119 round 3: an unverified hello or an expired deadline means zero
+      // bytes left — never a frame built for the wrong peer or padded with a
+      // fabricated budget.
+      return this.json(
+        {
+          status: "error",
+          error: errorResult("workstation_reconnecting", {
+            requestId: entry.requestId,
+            workstationId,
+            atMs: Date.now(),
+            retryable: true,
+            delivery_state: "not_delivered",
+            message: sendResult.reason === "unverified_hello"
+              ? "the active link has no verified contract hello; nothing was sent"
+              : "the request deadline expired before the link send; nothing was sent",
+          }),
+        },
+        503,
+      );
     }
     const completion = await this.awaitCompletion(entry.requestId, deadlineMs);
     return this.successfulForwardResponse(completion, req.routeDeviceId);
@@ -1161,12 +1203,12 @@ export class WorkstationDO {
     principalLimit: number;
     op: string;
     deadlineMs: number;
-    wire: ToolRequestMessage;
+    buildWire: (ws: WebSocket) => ToolRequestMessage | null;
     now: number;
     routeDeviceId?: string;
     readDedupeKey?: string;
   }): Promise<Response> {
-    const { requestId, workstationId, resourcePrincipalRef, principalLimit, op, deadlineMs, wire, now, readDedupeKey } = opts;
+    const { requestId, workstationId, resourcePrincipalRef, principalLimit, op, deadlineMs, buildWire, now, readDedupeKey } = opts;
     this.pruneRecentReadDedupe(now);
     if (readDedupeKey) {
       const inFlight = this.inFlightReadDedupe.get(readDedupeKey);
@@ -1211,19 +1253,36 @@ export class WorkstationDO {
     };
     this.ephemeralReads.set(requestId, entry);
 
-    const encoded = encodeWire(wire, this.limits.maxFrameBytes);
-    if (!encoded.ok) {
-      this.ephemeralReads.delete(requestId);
-      return this.json(
-        { status: "error", error: errorResult("payload_too_large", { requestId, workstationId, atMs: now }) },
-        413,
-      );
-    }
 
-    if (!this.sendToActiveLink(wire)) {
+    const sendResult = this.sendToolRequestToActiveLink(buildWire);
+    if (!sendResult.sent) {
       this.ephemeralReads.delete(requestId);
-      await this.handleLinkGone("ws.send.race", { requestId });
-      return this.json({ status: "error", error: offlineResult({ requestId, workstationId, atMs: now }) }, 503);
+      if (sendResult.reason === "unavailable") {
+        await this.handleLinkGone("ws.send.race", { requestId });
+        return this.json({ status: "error", error: offlineResult({ requestId, workstationId, atMs: now }) }, 503);
+      }
+      if (sendResult.reason === "oversize") {
+        return this.json(
+          { status: "error", error: errorResult("payload_too_large", { requestId, workstationId, atMs: now }) },
+          413,
+        );
+      }
+      return this.json(
+        {
+          status: "error",
+          error: errorResult("workstation_reconnecting", {
+            requestId,
+            workstationId,
+            atMs: Date.now(),
+            retryable: true,
+            delivery_state: "not_delivered",
+            message: sendResult.reason === "unverified_hello"
+              ? "the active link has no verified contract hello; nothing was sent"
+              : "the request deadline expired before the link send; nothing was sent",
+          }),
+        },
+        503,
+      );
     }
     entry.state = "sent";
     entry.sentAtMs = now;
@@ -1512,6 +1571,8 @@ export class WorkstationDO {
         active: value?.active === true,
         registered: value?.registered === true,
         ...(typeof value?.bootId === "string" ? { bootId: value.bootId } : {}),
+        ...(typeof value?.contractEpoch === "number" ? { contractEpoch: value.contractEpoch } : {}),
+        ...(Array.isArray(value?.capabilities) ? { capabilities: value.capabilities.filter((entry): entry is string => typeof entry === "string") } : {}),
       };
     } catch {
       return { active: false, registered: false };
@@ -1547,6 +1608,48 @@ export class WorkstationDO {
     }
     return false;
   }
+
+  /**
+   * Shape and send a tool_request against the socket that actually carries
+   * it (#1119 round 3). `buildWire` reads the recipient socket's own verified
+   * hello (contract epoch, capabilities) and recomputes the remaining budget
+   * at this instant; a null result means nothing may leave — no frame shaped
+   * for a stale peer, no fabricated timeout. Distinguishes "no active socket"
+   * (a reconnect race) from a present-but-unusable one and from a frame that
+   * cannot be encoded within the wire budget.
+   */
+  private sendToolRequestToActiveLink(
+    buildWire: (ws: WebSocket) => ToolRequestMessage | null,
+  ): { sent: true } | { sent: false; reason: "unavailable" | "unverified_hello" | "deadline_expired" | "oversize" } {
+    for (const ws of this.state.getWebSockets("link")) {
+      if (!this.isActiveLink(ws)) continue;
+      const hadVerifiedEpoch = this.readLinkAttachment(ws).contractEpoch !== undefined;
+      const wire = buildWire(ws);
+      if (wire === null) {
+        return {
+          sent: false,
+          reason: hadVerifiedEpoch ? "deadline_expired" : "unverified_hello",
+        };
+      }
+      // The exact frame for this recipient — including any epoch-specific
+      // params stringification — must fit the wire budget; an oversize frame
+      // is a payload error, never a reconnect race.
+      const encoded = encodeWire(wire, this.limits.maxFrameBytes);
+      if (!encoded.ok) return { sent: false, reason: "oversize" };
+      // Re-read the attachment immediately before the bytes leave: a
+      // supersede that landed between build and send invalidates the frame.
+      if (!this.isActiveLink(ws)) return { sent: false, reason: "unavailable" };
+      try {
+        ws.send(encoded.text);
+        return { sent: true };
+      } catch {
+        this.logger.warn("ws.send.failed", { workstationId: this.session?.workstationId });
+        return { sent: false, reason: "unavailable" };
+      }
+    }
+    return { sent: false, reason: "unavailable" };
+  }
+
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     await this.ensureInit();
@@ -1639,7 +1742,16 @@ export class WorkstationDO {
     }
 
     // Exactly one active link per workstation.
-    ws.serializeAttachment({ active: true, registered: true, bootId: hello.boot_id } satisfies LinkAttachment);
+    ws.serializeAttachment({
+      active: true,
+      registered: true,
+      bootId: hello.boot_id,
+      // The contract facts this exact connection validated. They travel with
+      // the socket so a later reconnect of a different runtime generation can
+      // never inherit them.
+      ...(typeof hello.runtime?.contract_epoch === "number" ? { contractEpoch: hello.runtime.contract_epoch } : {}),
+      ...(Array.isArray(hello.capabilities) ? { capabilities: [...hello.capabilities] } : {}),
+    } satisfies LinkAttachment);
     for (const other of this.state.getWebSockets("link")) {
       if (other === ws) continue;
       other.serializeAttachment({ ...this.readLinkAttachment(other), active: false });

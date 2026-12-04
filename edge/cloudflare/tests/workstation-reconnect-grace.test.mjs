@@ -314,3 +314,107 @@ test("user with an old runtime keeps working | Given a herdr_call with object pa
   });
   await stringPending;
 });
+
+test("user request shape follows the connection that actually carries it | Given a mutation submitted while the link is down inside the reconnect grace | When the returning link validates a different contract epoch | Then the outbound frame is shaped by the new peer's verified hello, never the previous one", async () => {
+  for (const [previous, next, expectString] of [
+    [RUNTIME_EXECUTION_CONTRACT, EPOCH2_CONTRACT, true],
+    [EPOCH2_CONTRACT, RUNTIME_EXECUTION_CONTRACT, false],
+  ]) {
+    const { subject, sockets } = makeSubject();
+    await init(subject);
+    const helloFor = (contract) => ({
+      protocol_version: 1,
+      kind: "hello",
+      workstation_id: "prod-real-runtime",
+      link_version: "0.4.6",
+      boot_id: `boot-reconnect-${contract.contract_epoch}`,
+      connected_at_ms: Date.now(),
+      runtime: {
+        runtime_version: "1.0.0",
+        runtime_generation: `rust-${contract.contract_epoch}`,
+        contract_epoch: contract.contract_epoch,
+        contract_hash: contract.contract_hash,
+      },
+      capabilities: [],
+    });
+    const connect = async (contract) => {
+      const frames = [];
+      let attachment = { active: true, registered: true };
+      const ws = {
+        deserializeAttachment: () => attachment,
+        serializeAttachment: (value) => { attachment = value; },
+        close: () => {},
+        send: (frame) => frames.push(JSON.parse(frame)),
+      };
+      sockets.push(ws);
+      await subject.handleHello(helloFor(contract), ws);
+      assert.equal(frames.find((frame) => frame.kind === "hello_ack")?.ok, true);
+      return { ws, frames };
+    };
+
+    await connect(previous);
+    // The previous link drops. The mutation is submitted while no socket is
+    // present but the session still sits inside the reconnect grace window.
+    sockets.length = 0;
+    const pending = subject.forwardInternal({
+      kind: "request",
+      requestId: `reconnect-shape-${previous.contract_epoch}-to-${next.contract_epoch}`,
+      op: "herdr_call",
+      args: { method: "work.pickup", params: { worktree: "/repo" } },
+      deadlineMs: Date.now() + 5_000,
+    });
+    const { frames } = await connect(next);
+    // Wait for the send continuation to run rather than a fixed timer: poll
+    // the captured frames briefly.
+    let wire;
+    for (let attempt = 0; attempt < 50 && !wire; attempt += 1) {
+      wire = frames.find((frame) => frame.kind === "tool_request");
+      if (!wire) await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.ok(wire, `the mutation must reach the reconnected epoch-${next.contract_epoch} link`);
+    if (expectString) {
+      assert.equal(typeof wire.arguments.params, "string",
+        `6 -> 2 reconnect: the epoch-2 peer must receive the string form, not the previous peer's object shape`);
+      assert.deepEqual(JSON.parse(wire.arguments.params), { worktree: "/repo" });
+    } else {
+      assert.deepEqual(wire.arguments.params, { worktree: "/repo" },
+        `2 -> 6 reconnect: the modern peer must receive the object form, not the previous peer's string shape`);
+    }
+    await subject.handleToolResult({
+      protocol_version: 1,
+      kind: "tool_result",
+      workstation_id: "prod-real-runtime",
+      request_id: wire.request_id,
+      result: { ok: true },
+      served_at_ms: Date.now(),
+    });
+    await pending;
+  }
+});
+
+test("user request is never delivered to an unverified peer | Given a link socket that never completed a contract hello | When a call is forwarded | Then zero bytes reach the socket and the response reports not_delivered", async () => {
+  const { subject, sockets } = makeSubject();
+  await init(subject);
+  const frames = [];
+  // A socket that is active+registered but carries no validated hello facts —
+  // the pre-hello window shape the acceptance window must never trust.
+  const ws = {
+    deserializeAttachment: () => ({ active: true, registered: true }),
+    serializeAttachment: () => {},
+    close: () => {},
+    send: (frame) => frames.push(JSON.parse(frame)),
+  };
+  sockets.push(ws);
+  const response = await subject.forwardInternal({
+    kind: "request",
+    requestId: "unverified-hello-zero-send",
+    op: "herdr_call",
+    args: { method: "work.pickup", params: { worktree: "/repo" } },
+    deadlineMs: Date.now() + 5_000,
+  });
+  const body = await response.json();
+  assert.equal(frames.length, 0, "no frame may leave for a peer whose hello was never validated");
+  assert.equal(body.status, "error");
+  assert.equal(body.error.delivery_state, "not_delivered");
+  assert.match(body.error.message, /verified contract hello/);
+});

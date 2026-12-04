@@ -60,7 +60,7 @@ function makeSubject() {
   const events = [];
   const storage = new FakeStorage();
   const socket = {
-    deserializeAttachment: () => ({ active: true, registered: true }),
+    deserializeAttachment: () => ({ active: true, registered: true, contractEpoch: 6 }),
     send: (frame) => events.push(["send", JSON.parse(frame)]),
     serializeAttachment: () => {},
     close: () => {},

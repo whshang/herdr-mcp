@@ -458,6 +458,34 @@ test("user keeps long waits bounded without losing integer precision | Given a s
     "clamping rewrites only the timeout literal — the >2^53 cursor must not round to 9007199254740992");
 });
 
+test("user keeps clamped waits byte-safe under hostile keys | Given string params whose timeout key is escaped, duplicated, or shadowed | When the timeout is clamped | Then the rewrite preserves big integers and never invents a timeout", async () => {
+  const cases = [
+    // Escaped key spelling: JSON strings decode escapes, so `timeout\\u005fms`
+    // IS the timeout key; the clamp must recognize it instead of missing it.
+    ['{"cursor":9007199254740993,"timeout\\u005fms":30000}', '{"cursor":9007199254740993,"timeout\\u005fms":20000}'],
+    // Duplicate keys resolve last-wins: a small effective value must not be
+    // overwritten by clamping the shadowed earlier occurrence.
+    ['{"timeout_ms":30000,"timeout_ms":5000,"cursor":9007199254740993}', '{"timeout_ms":30000,"timeout_ms":5000,"cursor":9007199254740993}'],
+    // A non-numeric effective occurrence is the runtime's validation
+    // problem; the clamp must not rewrite around it.
+    ['{"timeout_ms":30000,"timeout_ms":"soon"}', '{"timeout_ms":30000,"timeout_ms":"soon"}'],
+    // Nested occurrences are not top-level and must stay untouched.
+    ['{"nested":{"timeout_ms":30000},"timeout_ms":30000}', '{"nested":{"timeout_ms":30000},"timeout_ms":20000}'],
+  ];
+  let id = 801;
+  for (const [input, expected] of cases) {
+    const d = deps();
+    const r = await handleMcp(req(id, "tools/call", {
+      name: "herdr_call",
+      arguments: { method: "pane.wait_for_output", params: input },
+    }), "w1", d.value);
+    id += 1;
+    assert.equal(r.body.result.isError, undefined, `case ${input} must forward`);
+    assert.equal(d.calls.length, 1);
+    assert.equal(d.calls[0].args.params, expected, `clamp rewrite mismatch for ${input}`);
+  }
+});
+
 test("user gets one idempotency fingerprint across Edge and loopback paths | Given herdr_call carries object params like the local loopback path | When the Edge forwards the call | Then forwarded params stay an object equal to the input instead of a JSON string", async () => {
   const d = deps();
   const inputParams = {

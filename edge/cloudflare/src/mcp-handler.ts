@@ -307,69 +307,140 @@ const TRANSIENT_EDGE_HTTP_RETRY_AFTER_MAX_MS = 2_000;
  */
 const REMOTE_PANE_WAIT_TIMEOUT_MS = 20_000;
 
-/**
- * Rewrite the numeric value of a top-level `timeout_ms` key inside a JSON
- * object string without decoding the payload. A scanner walks the text with
- * string-escape awareness, so every other byte — including integers beyond
- * 2^53 that `JSON.parse` would round — survives verbatim (#1119). Returns
- * `null` when the shape is not a plain object with a plain numeric value;
- * the caller then falls back to lossy whole-string reserialization, which
- * still preserves the clamp semantics that bound the Edge budget.
- */
-function replaceTimeoutMsInParamsText(text: string, timeoutMs: number): string | null {
-  // Single pass with string-escape awareness. At object depth 1 a string
-  // literal followed by ':' is a key; when it spells timeout_ms the numeric
-  // literal right after the colon is rewritten in place. Every other byte —
-  // including integers beyond 2^53 in any field — is never decoded.
+/** Decode one JSON string literal starting at `start` (the opening quote). */
+function decodeJsonStringLiteral(text: string, start: number): { value: string; end: number } | null {
   const len = text.length;
-  let index = 0;
-  let depth = 0;
-  let keyCandidate = "";
-  while (index < len) {
-    const ch = text[index];
-    if (ch === '"') {
-      // Track the raw literal span so the key comparison below is exact.
-      const literalStart = index;
-      let cursor = index + 1;
-      let terminated = false;
-      while (cursor < len) {
-        if (text[cursor] === "\\") {
-          cursor += 2;
-          continue;
-        }
-        if (text[cursor] === '"') {
-          terminated = true;
-          break;
-        }
-        cursor += 1;
-      }
-      if (!terminated) return null;
-      keyCandidate = depth === 1 ? text.slice(literalStart, cursor + 1) : "";
-      index = cursor + 1;
+  let cursor = start + 1;
+  let value = "";
+  while (cursor < len) {
+    const ch = text[cursor];
+    if (ch === '"') return { value, end: cursor + 1 };
+    if (ch !== "\\") {
+      value += ch;
+      cursor += 1;
       continue;
     }
-    if (ch === ":" && depth === 1 && keyCandidate === '"timeout_ms"') {
-      let cursor = index + 1;
-      while (cursor < len && /\s/.test(text[cursor])) cursor += 1;
-      const valueStart = cursor;
-      while (cursor < len && /[-0-9.eE+]/.test(text[cursor])) cursor += 1;
-      const numberText = text.slice(valueStart, cursor);
-      if (numberText.length === 0 || !Number.isFinite(Number(numberText))) return null;
-      return text.slice(0, valueStart) + String(timeoutMs) + text.slice(cursor);
+    const esc = text[cursor + 1];
+    if (esc === undefined) return null;
+    const simple: Record<string, string> = {
+      '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t",
+    };
+    if (esc === "u") {
+      const hex = text.slice(cursor + 2, cursor + 6);
+      if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+      const first = parseInt(hex, 16);
+      // Lone halves of a surrogate pair never spell ASCII characters; decoding
+      // them exactly is irrelevant for ASCII key comparison, but keep them
+      // lossless enough that a surrogate pair decodes to its code point.
+      if (first >= 0xd800 && first <= 0xdbff && text[cursor + 6] === "\\" && text[cursor + 7] === "u") {
+        const hex2 = text.slice(cursor + 8, cursor + 12);
+        if (/^[0-9a-fA-F]{4}$/.test(hex2)) {
+          const second = parseInt(hex2, 16);
+          if (second >= 0xdc00 && second <= 0xdfff) {
+            value += String.fromCodePoint(0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00));
+            cursor += 12;
+            continue;
+          }
+        }
+      }
+      value += String.fromCharCode(first);
+      cursor += 6;
+      continue;
     }
-    if (ch === "{" || ch === "[") depth += 1;
-    else if (ch === "}" || ch === "]") depth -= 1;
-    else if (ch !== "," && !/\s/.test(ch)) keyCandidate = "";
-    index += 1;
+    if (!(esc in simple)) return null;
+    value += simple[esc];
+    cursor += 2;
   }
   return null;
 }
 
-function normalizeRemoteHerdrCallArgs(args: Record<string, unknown>): Record<string, unknown> {
+/**
+ * Clamp the effective `timeout_ms` of a `pane.wait_for_output` params string
+ * to `timeoutMs` by rewriting only the timeout value bytes in place (#1119).
+ * Keys are matched by JSON *semantics* — escape sequences decode before
+ * comparison, so `"timeout\u005fms"` is the same key as `"timeout_ms"`, and
+ * duplicate keys follow the last-wins resolution every JSON decoder applies
+ * (including serde_json on the runtime). Occurrences clamped are exactly the
+ * ones that can affect the effective timeout: the clamped last occurrence
+ * decides the wait, and clamping earlier occurrences never changes behavior
+ * because any surviving earlier value is shadowed. Every other byte —
+ * including integers beyond 2^53 in any field — is never decoded. Returns
+ * `null` when a needed rewrite cannot be performed losslessly; the caller
+ * must then refuse rather than reserialize (a reserialization would round
+ * big integers and silently rewrite the caller's request).
+ */
+function clampTimeoutMsInParamsText(text: string, timeoutMs: number): string | null {
+  const len = text.length;
+  // Every top-level timeout_ms occurrence, in order. `numeric` spans can be
+  // rewritten losslessly; a non-numeric literal (or a string/object/array
+  // value) only matters when it is the effective — last — occurrence,
+  // because JSON duplicate keys resolve last-wins in every decoder.
+  const occurrences: Array<{ start: number; end: number; value: number } | "non-numeric"> = [];
+  let index = 0;
+  let depth = 0;
+  let pendingKeyIsTimeout = false;
+  while (index < len) {
+    const ch = text[index];
+    if (ch === '"') {
+      const decoded = decodeJsonStringLiteral(text, index);
+      if (!decoded) return null;
+      if (depth === 1) {
+        pendingKeyIsTimeout = decoded.value === "timeout_ms";
+      }
+      index = decoded.end;
+      continue;
+    }
+    if (ch === ":" && depth === 1 && pendingKeyIsTimeout) {
+      let cursor = index + 1;
+      while (cursor < len && /\s/.test(text[cursor])) cursor += 1;
+      const valueStart = cursor;
+      if (text[cursor] !== '"') {
+        while (cursor < len && /[-0-9.eE+]/.test(text[cursor])) cursor += 1;
+      }
+      const literal = text.slice(valueStart, cursor);
+      if (literal.length > 0 && Number.isFinite(Number(literal))) {
+        occurrences.push({ start: valueStart, end: cursor, value: Number(literal) });
+      } else {
+        // Non-numeric timeout value (string/bool/null/object/array or a
+        // malformed number): not the clamp's concern unless it is the
+        // effective occurrence; the runtime validates it and fails closed.
+        occurrences.push("non-numeric");
+      }
+      pendingKeyIsTimeout = false;
+      index = cursor;
+      continue;
+    }
+    if (ch === "{" || ch === "[") depth += 1;
+    else if (ch === "}" || ch === "]") depth -= 1;
+    else if (ch !== "," && !/\s/.test(ch)) pendingKeyIsTimeout = false;
+    index += 1;
+  }
+  const effective = occurrences[occurrences.length - 1];
+  if (effective === undefined || effective === "non-numeric") return text;
+  if (!(effective.value > timeoutMs)) return text;
+  // Clamp every numeric occurrence: the effective (last) one must not exceed
+  // the budget, and earlier ones are semantics-neutral rewrites because a
+  // surviving earlier value is shadowed by the clamped last occurrence.
+  const outOfBudget = occurrences.filter((span): span is { start: number; end: number; value: number } => span !== "non-numeric" && span.value > timeoutMs);
+  let result = "";
+  let cursor = 0;
+  for (const span of outOfBudget) {
+    result += text.slice(cursor, span.start) + String(timeoutMs);
+    cursor = span.end;
+  }
+  result += text.slice(cursor);
+  return result;
+}
+
+type NormalizedHerdrCallArgs =
+  | { ok: true; args: Record<string, unknown> }
+  | { ok: false; reason: string };
+
+function normalizeRemoteHerdrCallArgs(args: Record<string, unknown>): NormalizedHerdrCallArgs {
   if (args.params === null) {
     const next = { ...args };
     delete next.params;
-    return next;
+    return { ok: true, args: next };
   }
   // #1119: forward `params` in the exact shape the caller submitted — objects
   // stay objects, strings stay verbatim strings. The runtime normalizes both
@@ -377,39 +448,34 @@ function normalizeRemoteHerdrCallArgs(args: Record<string, unknown>): Record<str
   // fingerprint is identical across the Edge and loopback paths without the
   // Edge ever decoding the payload (which would round integers beyond 2^53
   // and silently rewrite the caller's request). Only
-  // `pane.wait_for_output`'s Edge-budget clamp rewrites anything.
-  if (args.method !== "pane.wait_for_output") return args;
+  // `pane.wait_for_output`'s Edge-budget clamp rewrites anything, and only
+  // the timeout value bytes themselves.
+  if (args.method !== "pane.wait_for_output") return { ok: true, args };
   if (isRecord(args.params)) {
     const requested = args.params.timeout_ms;
     if (typeof requested !== "number" || !Number.isFinite(requested)
-      || requested <= REMOTE_PANE_WAIT_TIMEOUT_MS) return args;
+      || requested <= REMOTE_PANE_WAIT_TIMEOUT_MS) return { ok: true, args };
     return {
-      ...args,
-      params: { ...args.params, timeout_ms: REMOTE_PANE_WAIT_TIMEOUT_MS },
+      ok: true,
+      args: {
+        ...args,
+        params: { ...args.params, timeout_ms: REMOTE_PANE_WAIT_TIMEOUT_MS },
+      },
     };
   }
-  if (typeof args.params !== "string") return args;
-  // Decide the clamp from the numeric parse — `timeout_ms` is a small
-  // millisecond integer by contract, so a precision-losing read of this one
-  // field cannot flip the comparison.
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(args.params);
-  } catch {
-    return args;
+  if (typeof args.params !== "string") return { ok: true, args };
+  const clamped = clampTimeoutMsInParamsText(args.params, REMOTE_PANE_WAIT_TIMEOUT_MS);
+  if (clamped === null) {
+    // A needed clamp could not be applied without reserializing the payload
+    // (which rounds integers beyond 2^53). Never send data the caller did not
+    // write: refuse here, before anything is delivered.
+    return {
+      ok: false,
+      reason: "pane.wait_for_output params exceed the Edge wait budget and could not be clamped losslessly; resubmit with timeout_ms of at most 20000 or as object params",
+    };
   }
-  if (!isRecord(parsed)) return args;
-  const requested = parsed.timeout_ms;
-  if (typeof requested !== "number" || !Number.isFinite(requested)
-    || requested <= REMOTE_PANE_WAIT_TIMEOUT_MS) return args;
-  const rewritten = replaceTimeoutMsInParamsText(args.params, REMOTE_PANE_WAIT_TIMEOUT_MS);
-  if (rewritten !== null) {
-    return { ...args, params: rewritten };
-  }
-  return {
-    ...args,
-    params: JSON.stringify({ ...parsed, timeout_ms: REMOTE_PANE_WAIT_TIMEOUT_MS }),
-  };
+  if (clamped === args.params) return { ok: true, args };
+  return { ok: true, args: { ...args, params: clamped } };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1645,7 +1711,19 @@ export async function handleMcp(
     // Unwrap device-aware opaque refs before forwarding to the runtime;
     // the runtime contract remains epoch 2 without device metadata.
     const { unwrapDeviceRefs, wrapResultWithDevice } = await import("./device-refs.js");
-    const runtimeArgs = normalizeRemoteHerdrCallArgs(unwrapDeviceRefs(args));
+    const normalized = normalizeRemoteHerdrCallArgs(unwrapDeviceRefs(args));
+    if (!normalized.ok) {
+      return rpcResult(id, callToolResult({
+        ok: false,
+        code: "invalid_params",
+        retryable: false,
+        delivery_state: "not_delivered",
+        failure_layer: "edge_routing",
+        field: "params",
+        message: normalized.reason,
+      }, true));
+    }
+    const runtimeArgs = normalized.args;
     // runtimeArgs already strips device and binding fields
 
     const now = deps.now?.() ?? Date.now();
