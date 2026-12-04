@@ -42,8 +42,10 @@ pub fn fs_snapshot(client: &HerdrCoreClient, prompt: &PromptRegistry) -> Result<
                 "message": message,
             })
         })?;
-    let cwds = proven_local_cwds(&listed, &excluded, &gaps);
-    Ok(projects::proven_cwd_broker_snapshot(&cwds))
+    let (cwds, agents) = proven_local_topology(&listed, &excluded, &gaps);
+    Ok(projects::proven_cwd_broker_snapshot_with_agents(
+        &cwds, &agents,
+    ))
 }
 
 /// Directories a Core `terminal.list` result may contribute.
@@ -51,6 +53,7 @@ pub fn fs_snapshot(client: &HerdrCoreClient, prompt: &PromptRegistry) -> Result<
 /// `excluded_addresses` come from runtime creation receipts (and their
 /// recorded children via `parent`). Labels are ignored, including a managed
 /// label on a terminal this runtime did not create.
+#[cfg(test)]
 pub(crate) fn proven_local_cwds(
     list_result: &Value,
     excluded_addresses: &BTreeSet<String>,
@@ -59,7 +62,81 @@ pub(crate) fn proven_local_cwds(
     let Some(terminals) = list_result.get("terminals").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let mut cwds = Vec::new();
+    eligible_local_terminals(terminals, excluded_addresses, gaps)
+        .into_iter()
+        .map(|(pane_id, cwd, _real, _working)| (pane_id, cwd))
+        .collect()
+}
+
+fn proven_local_topology(
+    list_result: &Value,
+    excluded_addresses: &BTreeSet<String>,
+    gaps: &[SpawnGap],
+) -> (Vec<(String, PathBuf)>, Vec<Value>) {
+    let Some(terminals) = list_result.get("terminals").and_then(Value::as_array) else {
+        return (Vec::new(), Vec::new());
+    };
+    let eligible = eligible_local_terminals(terminals, excluded_addresses, gaps);
+    let mut eligible_addrs = BTreeSet::new();
+    let mut cwds = Vec::with_capacity(eligible.len());
+    let mut agents = Vec::new();
+    for (pane_id, cwd, _real, working_agent) in &eligible {
+        if let Some(addr) = pane_id.strip_prefix("core:") {
+            eligible_addrs.insert(addr.to_owned());
+        }
+        cwds.push((pane_id.clone(), cwd.clone()));
+        if let Some(agent_row) = working_agent {
+            agents.push(agent_row.clone());
+        }
+    }
+    if eligible.is_empty() {
+        return (cwds, agents);
+    }
+    // A runtime-owned or spawn-gap terminal never contributes a new root, but
+    // when it is actively working inside a root already proven by an eligible
+    // terminal, surface it to `mutation::check_with_topology` so writes still
+    // see the busy agent. Binding it to the eligible terminal's own cwd keeps
+    // the derived root set byte-for-byte identical.
+    for terminal in terminals {
+        let Some(address) = local_live_address(terminal) else {
+            continue;
+        };
+        if eligible_addrs.contains(address) || !core_terminal_is_working(terminal) {
+            continue;
+        }
+        if !foreground_pid_is_local(terminal) {
+            continue;
+        }
+        let Some(terminal_cwd) = terminal.get("cwd").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(foreground_cwd) = terminal.pointer("/foreground/cwd").and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let Some(real) = same_real_directory(Path::new(terminal_cwd), Path::new(foreground_cwd))
+        else {
+            continue;
+        };
+        let Some((_, eligible_cwd, _, _)) = eligible
+            .iter()
+            .find(|(_, _, eligible_real, _)| same_root_scope(&real, eligible_real))
+        else {
+            continue;
+        };
+        let pane_id = format!("core:{address}");
+        cwds.push((pane_id.clone(), eligible_cwd.clone()));
+        agents.push(working_agent_row(&pane_id, terminal));
+    }
+    (cwds, agents)
+}
+
+fn eligible_local_terminals(
+    terminals: &[Value],
+    excluded_addresses: &BTreeSet<String>,
+    gaps: &[SpawnGap],
+) -> Vec<(String, PathBuf, PathBuf, Option<Value>)> {
+    let mut eligible = Vec::new();
     for terminal in terminals {
         let Some(address) = local_live_address(terminal) else {
             continue;
@@ -95,9 +172,66 @@ pub(crate) fn proven_local_cwds(
         // lexical prefix before it canonicalizes, and macOS `/var` is
         // `/private/var`. Substituting the canonical path would reject the
         // path the terminal itself reported.
-        cwds.push((format!("core:{address}"), PathBuf::from(terminal_cwd)));
+        let pane_id = format!("core:{address}");
+        let working =
+            core_terminal_is_working(terminal).then(|| working_agent_row(&pane_id, terminal));
+        eligible.push((pane_id, PathBuf::from(terminal_cwd), real, working));
     }
-    cwds
+    eligible
+}
+
+fn core_terminal_is_working(terminal: &Value) -> bool {
+    if terminal.get("reported").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    terminal
+        .pointer("/status/state")
+        .and_then(Value::as_str)
+        .or_else(|| terminal.get("status").and_then(Value::as_str))
+        == Some("working")
+}
+
+fn working_agent_row(pane_id: &str, terminal: &Value) -> Value {
+    let agent = terminal
+        .pointer("/status/app")
+        .and_then(Value::as_str)
+        .or_else(|| terminal.get("template").and_then(Value::as_str))
+        .or_else(|| terminal.pointer("/foreground/name").and_then(Value::as_str))
+        .map(|name| json!(name))
+        .unwrap_or(Value::Null);
+    json!({
+        "pane_id": pane_id,
+        "agent": agent,
+        "agent_status": "working",
+    })
+}
+
+fn same_root_scope(worker_real: &Path, eligible_real: &Path) -> bool {
+    if worker_real == eligible_real {
+        return true;
+    }
+    match (
+        unprotected_git_toplevel(worker_real),
+        unprotected_git_toplevel(eligible_real),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn unprotected_git_toplevel(dir: &Path) -> Option<PathBuf> {
+    let mut current = dir.to_path_buf();
+    loop {
+        if crate::macos_permissions::runtime_must_not_probe(&current) {
+            return None;
+        }
+        if current.join(".git").exists() {
+            return Some(current);
+        }
+        if !current.pop() {
+            return None;
+        }
+    }
 }
 
 fn local_live_address(terminal: &Value) -> Option<&str> {

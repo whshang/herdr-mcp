@@ -349,11 +349,15 @@ pub fn derive_routing(snapshot: &Value) -> ProjectTopology {
 /// Broker input for directories a non-TUI source has already proven.
 ///
 /// `derive_inner` and the TCC broker both read pane cwds from a snapshot.
-/// This projection is only those cwds: no workspace id, no agent row, and no
-/// worktree declaration. Callers must not put a TUI observation in here.
-/// [`derive_routing`] then applies the same Git and operational-root rules
-/// the TUI path uses.
-pub fn proven_cwd_broker_snapshot(cwds: &[(String, PathBuf)]) -> Value {
+/// This projection carries only proven cwds and optional busy-agent rows
+/// referencing those panes (never `cwd` or `workspace_id` on an agent row,
+/// and never a worktree declaration). Callers must not put a TUI observation
+/// in here. [`derive_routing`] then applies the same Git and operational-root
+/// rules the TUI path uses.
+pub fn proven_cwd_broker_snapshot_with_agents(
+    cwds: &[(String, PathBuf)],
+    agents: &[Value],
+) -> Value {
     let panes = cwds
         .iter()
         .map(|(id, cwd)| {
@@ -365,9 +369,15 @@ pub fn proven_cwd_broker_snapshot(cwds: &[(String, PathBuf)]) -> Value {
         .collect::<Vec<_>>();
     json!({
         "panes": panes,
-        "agents": [],
+        "agents": agents,
         "workspaces": [],
     })
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn proven_cwd_broker_snapshot(cwds: &[(String, PathBuf)]) -> Value {
+    proven_cwd_broker_snapshot_with_agents(cwds, &[])
 }
 
 #[cfg(test)]

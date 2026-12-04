@@ -2909,46 +2909,38 @@ fn admitted_tool_output(
                 },
             ));
         }
-        "herdr_fs_edit" => {
-            if herdr_core.is_some() {
-                crate::runtime_adapter::herdr_core_unsupported(
-                    "herdr_fs_edit",
-                    "public_tool_policy_parity",
-                    "the selected herdr-core backend cannot enforce the public tool's access and safety policies and result contract",
-                )
-            } else if let Some(conflict) =
-                check_mutating_tool_root_lease(context, "herdr_fs_edit", &arguments, None)
+        "herdr_fs_edit" | "herdr_fs_write" | "herdr_fs_patch" => {
+            let op = match name {
+                "herdr_fs_edit" => "fs_edit",
+                "herdr_fs_write" => "fs_write",
+                _ => "fs_patch",
+            };
+            if let Some(conflict) = check_mutating_tool_root_lease(context, name, &arguments, None)
             {
                 conflict
             } else {
-                let clean = strip_lease_credential_fields(&arguments);
-                route_fs_git("fs_edit", snapshot.as_ref(), &clean)
-            }
-        }
-        "herdr_fs_write" => {
-            if herdr_core.is_some() {
-                crate::runtime_adapter::herdr_core_unsupported(
-                    "herdr_fs_write",
-                    "public_tool_policy_parity",
-                    "the selected herdr-core backend cannot enforce the public tool's access and safety policies and result contract",
-                )
-            } else if let Some(conflict) =
-                check_mutating_tool_root_lease(context, "herdr_fs_write", &arguments, None)
-            {
-                conflict
-            } else {
-                let clean = strip_lease_credential_fields(&arguments);
-                route_fs_git("fs_write", snapshot.as_ref(), &clean)
-            }
-        }
-        "herdr_fs_patch" => {
-            if let Some(conflict) =
-                check_mutating_tool_root_lease(context, "herdr_fs_patch", &arguments, None)
-            {
-                conflict
-            } else {
-                let clean = strip_lease_credential_fields(&arguments);
-                route_fs_git("fs_patch", snapshot.as_ref(), &clean)
+                let fs_snapshot =
+                    match fs_snapshot_for_backend(herdr_core, snapshot.as_ref(), context.prompt) {
+                        Ok(fs_snapshot) => fs_snapshot,
+                        Err(error) => {
+                            return Ok(AdmittedToolResult::Raw {
+                                output: error,
+                                is_error: true,
+                            });
+                        }
+                    };
+                // On Core, `fs_snapshot_for_backend` queried `terminal.list` over
+                // IPC; re-check the root lease right before committing so a lease
+                // acquired while topology was fetched still blocks.
+                if herdr_core.is_some()
+                    && let Some(conflict) =
+                        check_mutating_tool_root_lease(context, name, &arguments, None)
+                {
+                    conflict
+                } else {
+                    let clean = strip_lease_credential_fields(&arguments);
+                    route_fs_git(op, fs_snapshot.as_ref(), &clean)
+                }
             }
         }
         "herdr_git" => {
@@ -2957,8 +2949,18 @@ fn admitted_tool_output(
             {
                 conflict
             } else {
+                let fs_snapshot =
+                    match fs_snapshot_for_backend(herdr_core, snapshot.as_ref(), context.prompt) {
+                        Ok(fs_snapshot) => fs_snapshot,
+                        Err(error) => {
+                            return Ok(AdmittedToolResult::Raw {
+                                output: error,
+                                is_error: true,
+                            });
+                        }
+                    };
                 let clean = strip_lease_credential_fields(&arguments);
-                route_fs_git("git", snapshot.as_ref(), &clean)
+                route_fs_git("git", fs_snapshot.as_ref(), &clean)
             }
         }
         "herdr_exec_start" => {
@@ -16807,12 +16809,12 @@ fn artifact_import_call(config_dir: &std::path::Path, snapshot: &Value, params: 
     }
 }
 
-/// Snapshot the file tools validate against.
+/// Snapshot the file and read-only git tools validate against.
 ///
-/// On `herdr-core` this is a fresh projection of proven terminal cwds. Path
-/// reads do not consult `workspace`. The TUI snapshot is not used, so a Core
-/// selection cannot inherit a TUI pane root. Writes, git, exec, prompt and
-/// since do not call this.
+/// On `herdr-core` this is a fresh projection of proven terminal cwds (and any
+/// working agents inside those already-proven roots). Path tools do not consult
+/// `workspace`. The TUI snapshot is not used, so a Core selection cannot
+/// inherit a TUI pane root. Exec, prompt and since do not call this.
 fn fs_snapshot_for_backend<'a>(
     herdr_core: Option<&crate::runtime_adapter::HerdrCoreClient>,
     tui_snapshot: &'a Value,
@@ -16869,6 +16871,8 @@ fn route_fs_git(op: &str, snapshot: &Value, arguments: &Value) -> Value {
             });
             if matches!(op, "fs_write" | "fs_edit" | "fs_patch") {
                 value["delivery_state"] = json!("delivery_unknown");
+                value["retryable"] = json!(false);
+                value["fallback_allowed"] = json!(false);
             }
             value
         }
