@@ -27,12 +27,16 @@
 //! - **Local machine only.** Any non-empty `machine` is rejected (`cross_machine_unsupported`)
 //!   before any endpoint is touched. Cross-machine routing is issue #1122 scope, not this slice.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
-use crate::config::{Config, TerminalsConfig};
+use crate::config::{
+    Config, TerminalsConfig, normalize_remote_allowlist_object_id,
+    resolve_remote_allowlist_backend_kind,
+};
 use crate::core_terminal::{self, CORE_BUILTIN_ALIAS, CORE_REF_PREFIX, CoreEndpointConfig};
 use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
@@ -171,9 +175,9 @@ fn rex_error_json(method: &str, err: &rex_terminal::RexError) -> Value {
     obj
 }
 
-/// Explicit refusal for remote/Edge/relay callers. The terminal read-only
-/// contract is local-loopback-only in this slice; cross-machine admission is
-/// #1122 scope. Backend-neutral runtime tag: no backend is ever chosen.
+/// Explicit refusal for remote/Edge/relay callers when no remote read
+/// allowlist applies (empty allowlist, or any non-read verb). Backend-neutral
+/// runtime tag: no backend is ever chosen.
 pub fn terminal_remote_caller_refusal(method: &str) -> Value {
     json!({
         "ok": false,
@@ -183,21 +187,695 @@ pub fn terminal_remote_caller_refusal(method: &str) -> Value {
         "fallback_allowed": false,
         "delivery_state": "not_delivered",
         "retryable": false,
-        "message": "herdr_mcp.terminal.* read-only endpoints are restricted to local loopback callers; remote and Edge/relay callers are refused",
+        "message": "herdr_mcp.terminal.* read-only endpoints are restricted to local loopback callers unless explicitly granted in config.terminals.remote_read_allowlist; terminal writes remain local-loopback-only",
         "incomplete": false,
         "deadline_exceeded": false,
     })
+}
+
+fn remote_endpoint_not_allowed_json(method: &str, alias: &str) -> Value {
+    let sanitized: String = alias.chars().filter(|c| !c.is_control()).take(64).collect();
+    json!({
+        "ok": false,
+        "code": "remote_endpoint_not_allowed",
+        "method": method,
+        "runtime": "terminal",
+        "fallback_allowed": false,
+        "delivery_state": "not_delivered",
+        "retryable": false,
+        "incomplete": false,
+        "deadline_exceeded": false,
+        "message": format!(
+            "remote caller is not allowed to access terminal endpoint '{sanitized}'"
+        ),
+    })
+}
+
+fn remote_object_not_allowed_json(method: &str, alias: &str, object_hint: &str) -> Value {
+    let sanitized_alias: String = alias.chars().filter(|c| !c.is_control()).take(64).collect();
+    let sanitized_obj: String = object_hint
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    json!({
+        "ok": false,
+        "code": "remote_object_not_allowed",
+        "method": method,
+        "runtime": "terminal",
+        "fallback_allowed": false,
+        "delivery_state": "not_delivered",
+        "retryable": false,
+        "incomplete": false,
+        "deadline_exceeded": false,
+        "message": format!(
+            "remote caller is not allowed to access terminal object '{sanitized_obj}' on endpoint '{sanitized_alias}'"
+        ),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Remote caller allowlist & pre-ledger / pre-backend admission (#1122 / B6)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) enum EndpointObjectScope {
+    /// Wildcard `"*"`: every object on this endpoint is readable by remote callers.
+    AllObjects,
+    /// Explicit set of normalized canonical object IDs on this endpoint.
+    Objects(BTreeSet<String>),
+}
+
+impl EndpointObjectScope {
+    fn allows(&self, object_id: &str) -> bool {
+        match self {
+            Self::AllObjects => true,
+            Self::Objects(set) => set.contains(object_id),
+        }
+    }
+
+    fn allows_rex_session(&self, session_id: &str) -> bool {
+        match self {
+            Self::AllObjects => true,
+            Self::Objects(set) => {
+                let prefix = format!("{session_id}/");
+                set.iter().any(|entry| entry.starts_with(&prefix))
+            }
+        }
+    }
+
+    fn explicit_objects(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Self::AllObjects => None,
+            Self::Objects(set) => Some(set),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub(crate) struct RemoteTerminalAllowlist {
+    endpoints: BTreeMap<String, EndpointObjectScope>,
+}
+
+impl RemoteTerminalAllowlist {
+    pub(crate) fn from_config(terminals: &TerminalsConfig) -> Result<Self, String> {
+        let mut endpoints = BTreeMap::new();
+        for (alias, grant) in &terminals.remote_read_allowlist {
+            let kind = resolve_remote_allowlist_backend_kind(terminals, alias)?;
+            if grant.objects.is_empty() {
+                return Err(format!(
+                    "terminals.remote_read_allowlist.{alias}.objects must not be empty"
+                ));
+            }
+            if grant.objects.iter().any(|entry| entry == "*") {
+                if grant.objects.len() > 1 {
+                    return Err(format!(
+                        "terminals.remote_read_allowlist.{alias}.objects wildcard '*' must be the sole entry"
+                    ));
+                }
+                endpoints.insert(alias.clone(), EndpointObjectScope::AllObjects);
+                continue;
+            }
+            let mut objects = BTreeSet::new();
+            for raw in &grant.objects {
+                let normalized = normalize_remote_allowlist_object_id(kind, alias, raw)?;
+                objects.insert(normalized);
+            }
+            endpoints.insert(alias.clone(), EndpointObjectScope::Objects(objects));
+        }
+        Ok(Self { endpoints })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.endpoints.is_empty()
+    }
+
+    pub(crate) fn allows_endpoint(&self, alias: &str) -> bool {
+        self.endpoints.contains_key(alias)
+    }
+
+    pub(crate) fn endpoint_scope(&self, alias: &str) -> Option<&EndpointObjectScope> {
+        self.endpoints.get(alias)
+    }
+
+    pub(crate) fn allows_object(&self, alias: &str, object_id: &str) -> bool {
+        self.endpoints
+            .get(alias)
+            .is_some_and(|scope| scope.allows(object_id))
+    }
+
+    pub(crate) fn explicit_objects_for(&self, alias: &str) -> Option<&BTreeSet<String>> {
+        self.endpoints
+            .get(alias)
+            .and_then(EndpointObjectScope::explicit_objects)
+    }
+
+    /// Deterministic non-secret fingerprint of the normalized allowlist,
+    /// folded into remote `client_request_id` ledger scopes so remote callers
+    /// never replay loopback summaries or stale pre-revocation summaries.
+    pub(crate) fn scope_fingerprint(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"herdr_terminal_remote_allowlist_v1\n");
+        for (alias, scope) in &self.endpoints {
+            hasher.update(alias.as_bytes());
+            hasher.update(b"=");
+            match scope {
+                EndpointObjectScope::AllObjects => hasher.update(b"*"),
+                EndpointObjectScope::Objects(set) => {
+                    for item in set {
+                        hasher.update(item.as_bytes());
+                        hasher.update(b"\x1f");
+                    }
+                }
+            }
+            hasher.update(b"\n");
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(32);
+        for byte in &digest[..16] {
+            hex.push_str(&format!("{byte:02x}"));
+        }
+        hex
+    }
+
+    /// Projects `terminals` down to only endpoints listed in this allowlist so
+    /// unlisted endpoints cannot be enumerated, disambiguated, or leaked.
+    pub(crate) fn project_terminals(&self, terminals: &TerminalsConfig) -> TerminalsConfig {
+        let tmux = terminals
+            .tmux
+            .iter()
+            .filter(|(alias, _)| self.allows_endpoint(alias))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let rex = terminals
+            .rex
+            .iter()
+            .filter(|(alias, _)| self.allows_endpoint(alias))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        TerminalsConfig {
+            tmux,
+            rex,
+            remote_read_allowlist: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum TerminalReadAccess<'a> {
+    /// Local loopback / trusted local IPC: unrestricted across endpoints and objects.
+    LoopbackUnrestricted,
+    /// Non-loopback / remote / Edge / relay caller: restricted by allowlist.
+    RemoteAllowlist(&'a RemoteTerminalAllowlist),
+}
+
+impl<'a> TerminalReadAccess<'a> {
+    fn allows_endpoint(&self, alias: &str) -> bool {
+        match self {
+            Self::LoopbackUnrestricted => true,
+            Self::RemoteAllowlist(allowlist) => allowlist.allows_endpoint(alias),
+        }
+    }
+
+    fn allows_object(&self, alias: &str, object_id: &str) -> bool {
+        match self {
+            Self::LoopbackUnrestricted => true,
+            Self::RemoteAllowlist(allowlist) => allowlist.allows_object(alias, object_id),
+        }
+    }
+
+    fn explicit_objects_for(&self, alias: &str) -> Option<&'a BTreeSet<String>> {
+        match self {
+            Self::LoopbackUnrestricted => None,
+            Self::RemoteAllowlist(allowlist) => allowlist.explicit_objects_for(alias),
+        }
+    }
+}
+
+/// Validates a remote caller's `herdr_mcp.terminal.{list,read,search}` request
+/// against `allowlist` purely locally (zero backend I/O, zero ledger lookup).
+///
+/// Enforces acceptance ②, ④, and ⑤: unlisted endpoints and unlisted objects
+/// fail closed before any `client_request_id` ledger replay and before touching
+/// any terminal socket or subprocess.
+pub(crate) fn admit_remote_terminal_read_request(
+    terminals: &TerminalsConfig,
+    allowlist: &RemoteTerminalAllowlist,
+    method: &str,
+    params: &Value,
+) -> Result<(), Value> {
+    if !crate::progressive_skills::is_terminal_readonly_method(method) {
+        return Err(terminal_remote_caller_refusal(method));
+    }
+    if allowlist.is_empty() {
+        return Err(terminal_remote_caller_refusal(method));
+    }
+    let Some(object) = params.as_object() else {
+        return Err(router_error_json(
+            method,
+            "invalid_params",
+            format!("{method} params must be a JSON object"),
+        ));
+    };
+    if let Err(err) = reject_cross_machine(object) {
+        return Err(err.into_json(method));
+    }
+    let explicit_alias = match optional_endpoint_alias(object, "backend_instance") {
+        Ok(alias) => alias,
+        Err(err) => return Err(err.into_json(method)),
+    };
+    if let Some(alias) = explicit_alias.as_deref()
+        && !allowlist.allows_endpoint(alias)
+    {
+        return Err(remote_endpoint_not_allowed_json(method, alias));
+    }
+
+    if method == TERMINAL_LIST_METHOD {
+        return Ok(());
+    }
+
+    let raw_ref = match optional_non_empty_string(object, "terminal_ref", 512) {
+        Ok(value) => value,
+        Err(err) => return Err(err.into_json(method)),
+    };
+    let raw_target = match optional_non_empty_string(object, "target", 256) {
+        Ok(value) => value,
+        Err(err) => return Err(err.into_json(method)),
+    };
+    let expected_generation = match optional_non_empty_string(object, "expected_generation", 256) {
+        Ok(value) => value,
+        Err(err) => return Err(err.into_json(method)),
+    };
+
+    let is_search = method == TERMINAL_SEARCH_METHOD;
+    if raw_ref.is_none() && raw_target.is_none() {
+        if is_search {
+            if expected_generation.is_some() {
+                return Err(TmuxError::new(
+                    "invalid_params",
+                    "expected_generation requires a single target or terminal_ref",
+                )
+                .into_json(method));
+            }
+            return Ok(());
+        }
+        return Err(TmuxError::new(
+            "invalid_params",
+            "requires 'target' (e.g. 'core:t1', 'tui:w1:p1', 'tmux:%0', 'rex:<session>/<block>') or 'terminal_ref'",
+        )
+        .into_json(method));
+    }
+
+    let visible_terminals = allowlist.project_terminals(terminals);
+    let mut resolved_backend: Option<Backend> = None;
+    let mut ref_identity: Option<(Backend, String, String)> = None;
+
+    if let Some(reference) = raw_ref.as_deref() {
+        let (backend, alias, object_id) = if reference.starts_with(CORE_REF_PREFIX) {
+            let parsed = core_terminal::parse_core_terminal_ref(reference)
+                .map_err(|err| err.into_json(method))?;
+            (Backend::Core, parsed.backend_instance, parsed.address)
+        } else if reference.starts_with(TUI_REF_PREFIX) {
+            let parsed = tui_terminal::parse_tui_terminal_ref(reference)
+                .map_err(|err| err.into_json(method))?;
+            (Backend::Tui, parsed.backend_instance, parsed.pane_id)
+        } else if reference.starts_with("tmux_ref_v1|") {
+            let parsed = tmux_terminal::parse_terminal_ref(reference)
+                .map_err(|err| err.into_json(method))?;
+            (Backend::Tmux, parsed.backend_instance, parsed.pane_id)
+        } else if reference.starts_with("rex_ref_v1|") {
+            let parsed = rex_terminal::parse_terminal_ref(reference)
+                .map_err(|err| rex_error_json(method, &err))?;
+            (
+                Backend::Rex,
+                parsed.backend_instance,
+                format!("{}/{}", parsed.session_id, parsed.block_id),
+            )
+        } else {
+            return Err(TmuxError::new(
+                "invalid_target",
+                "malformed terminal_ref: expected 'core_ref_v1|...', 'tui_ref_v1|...', 'tmux_ref_v1|...', or 'rex_ref_v1|...'",
+            )
+            .into_json(method));
+        };
+
+        let Some(scope) = allowlist.endpoint_scope(&alias) else {
+            return Err(remote_endpoint_not_allowed_json(method, &alias));
+        };
+        if !scope.allows(&object_id) {
+            return Err(remote_object_not_allowed_json(method, &alias, &object_id));
+        }
+        if let Some(ea) = explicit_alias.as_deref()
+            && ea != alias
+        {
+            return Err(TmuxError::new(
+                "invalid_params",
+                "backend_instance conflicts with terminal_ref endpoint",
+            )
+            .into_json(method));
+        }
+        resolved_backend = Some(backend);
+        ref_identity = Some((backend, alias, object_id));
+    }
+
+    if let Some(target) = raw_target.as_deref() {
+        if target.starts_with("core:") {
+            let address =
+                core_terminal::parse_core_target(target).map_err(|err| err.into_json(method))?;
+            if let Some(ea) = explicit_alias.as_deref()
+                && ea != CORE_BUILTIN_ALIAS
+            {
+                return Err(TmuxError::new(
+                    "invalid_target",
+                    "conflicting target hints: target/terminal_ref/backend_instance/expected_generation name different backends",
+                )
+                .into_json(method));
+            }
+            let Some(scope) = allowlist.endpoint_scope(CORE_BUILTIN_ALIAS) else {
+                return Err(remote_endpoint_not_allowed_json(method, CORE_BUILTIN_ALIAS));
+            };
+            if !scope.allows(&address) {
+                return Err(remote_object_not_allowed_json(
+                    method,
+                    CORE_BUILTIN_ALIAS,
+                    &address,
+                ));
+            }
+            if let Some((ref_backend, _, ref_obj)) = ref_identity.as_ref() {
+                if *ref_backend != Backend::Core {
+                    return Err(TmuxError::new(
+                        "invalid_target",
+                        "conflicting target hints: target/terminal_ref/backend_instance/expected_generation name different backends",
+                    )
+                    .into_json(method));
+                }
+                if ref_obj != &address {
+                    return Err(TmuxError::new(
+                        "invalid_params",
+                        "target conflicts with terminal_ref object",
+                    )
+                    .into_json(method));
+                }
+            }
+            resolved_backend = Some(Backend::Core);
+        } else if target.starts_with("tui:") {
+            let pane_id =
+                tui_terminal::parse_tui_target(target).map_err(|err| err.into_json(method))?;
+            if let Some(ea) = explicit_alias.as_deref()
+                && ea != TUI_BUILTIN_ALIAS
+            {
+                return Err(TmuxError::new(
+                    "invalid_target",
+                    "conflicting target hints: target/terminal_ref/backend_instance/expected_generation name different backends",
+                )
+                .into_json(method));
+            }
+            let Some(scope) = allowlist.endpoint_scope(TUI_BUILTIN_ALIAS) else {
+                return Err(remote_endpoint_not_allowed_json(method, TUI_BUILTIN_ALIAS));
+            };
+            if !scope.allows(&pane_id) {
+                return Err(remote_object_not_allowed_json(
+                    method,
+                    TUI_BUILTIN_ALIAS,
+                    &pane_id,
+                ));
+            }
+            if let Some((ref_backend, _, ref_obj)) = ref_identity.as_ref() {
+                if *ref_backend != Backend::Tui {
+                    return Err(TmuxError::new(
+                        "invalid_target",
+                        "conflicting target hints: target/terminal_ref/backend_instance/expected_generation name different backends",
+                    )
+                    .into_json(method));
+                }
+                if ref_obj != &pane_id {
+                    return Err(TmuxError::new(
+                        "invalid_params",
+                        "target conflicts with terminal_ref object",
+                    )
+                    .into_json(method));
+                }
+            }
+            resolved_backend = Some(Backend::Tui);
+        } else if target.starts_with("tmux:") {
+            let parsed_target =
+                tmux_terminal::parse_tmux_target(target).map_err(|err| err.into_json(method))?;
+            if let Some((ref_backend, _, _)) = ref_identity.as_ref()
+                && *ref_backend != Backend::Tmux
+            {
+                return Err(TmuxError::new(
+                    "invalid_target",
+                    "conflicting target hints: target/terminal_ref/backend_instance/expected_generation name different backends",
+                )
+                .into_json(method));
+            }
+            let alias = if let Some(ea) = explicit_alias.as_deref() {
+                if !visible_terminals.tmux.contains_key(ea) {
+                    return Err(TmuxError::new(
+                        "invalid_target",
+                        "conflicting target hints: target/terminal_ref/backend_instance/expected_generation name different backends",
+                    )
+                    .into_json(method));
+                }
+                ea.to_owned()
+            } else if let Some((_, ref_alias, _)) = ref_identity.as_ref() {
+                ref_alias.clone()
+            } else {
+                match visible_terminals.tmux.len() {
+                    0 => return Err(remote_endpoint_not_allowed_json(method, "tmux")),
+                    1 => visible_terminals
+                        .tmux
+                        .keys()
+                        .next()
+                        .cloned()
+                        .unwrap_or_default(),
+                    _ => {
+                        return Err(TmuxError::new(
+                            "ambiguous_endpoint",
+                            "multiple allowed tmux endpoints are registered; specify 'backend_instance' or pass 'terminal_ref'",
+                        )
+                        .into_json(method));
+                    }
+                }
+            };
+            let Some(scope) = allowlist.endpoint_scope(&alias) else {
+                return Err(remote_endpoint_not_allowed_json(method, &alias));
+            };
+            match parsed_target {
+                tmux_terminal::TmuxTargetSelector::PaneId(pane_id) => {
+                    if !scope.allows(&pane_id) {
+                        return Err(remote_object_not_allowed_json(method, &alias, &pane_id));
+                    }
+                    if let Some((_, _, ref_obj)) = ref_identity.as_ref()
+                        && ref_obj != &pane_id
+                    {
+                        return Err(TmuxError::new(
+                            "invalid_params",
+                            "target conflicts with terminal_ref pane_id",
+                        )
+                        .into_json(method));
+                    }
+                }
+                tmux_terminal::TmuxTargetSelector::SessionWindowPane { .. } => {
+                    if ref_identity.is_none() && *scope != EndpointObjectScope::AllObjects {
+                        return Err(remote_object_not_allowed_json(method, &alias, target));
+                    }
+                }
+            }
+            resolved_backend = Some(Backend::Tmux);
+        } else if target.starts_with("rex:") {
+            let selector = rex_terminal::parse_rex_target_selector(target)
+                .map_err(|err| rex_error_json(method, &err))?;
+            if let Some((ref_backend, _, _)) = ref_identity.as_ref()
+                && *ref_backend != Backend::Rex
+            {
+                return Err(TmuxError::new(
+                    "invalid_target",
+                    "conflicting target hints: target/terminal_ref/backend_instance/expected_generation name different backends",
+                )
+                .into_json(method));
+            }
+            let resolve_rex_alias = |embedded: Option<&str>| -> Result<String, Value> {
+                if let Some(embedded_alias) = embedded {
+                    if let Some(ea) = explicit_alias.as_deref()
+                        && ea != embedded_alias
+                    {
+                        return Err(TmuxError::new(
+                            "invalid_params",
+                            "target alias conflicts with backend_instance",
+                        )
+                        .into_json(method));
+                    }
+                    return Ok(embedded_alias.to_owned());
+                }
+                if let Some(ea) = explicit_alias.as_deref() {
+                    if !visible_terminals.rex.contains_key(ea) {
+                        return Err(TmuxError::new(
+                            "invalid_target",
+                            "conflicting target hints: target/terminal_ref/backend_instance/expected_generation name different backends",
+                        )
+                        .into_json(method));
+                    }
+                    return Ok(ea.to_owned());
+                }
+                if let Some((_, ref_alias, _)) = ref_identity.as_ref() {
+                    return Ok(ref_alias.clone());
+                }
+                match visible_terminals.rex.len() {
+                    0 => Err(remote_endpoint_not_allowed_json(method, "rex")),
+                    1 => Ok(visible_terminals
+                        .rex
+                        .keys()
+                        .next()
+                        .cloned()
+                        .unwrap_or_default()),
+                    _ => Err(TmuxError::new(
+                        "ambiguous_endpoint",
+                        "multiple allowed rex endpoints are registered; specify 'backend_instance' or pass 'terminal_ref'",
+                    )
+                    .into_json(method)),
+                }
+            };
+            match selector {
+                rex_terminal::RexTargetSelector::CanonicalBlock {
+                    session_id,
+                    block_id,
+                } => {
+                    let alias = resolve_rex_alias(None)?;
+                    let Some(scope) = allowlist.endpoint_scope(&alias) else {
+                        return Err(remote_endpoint_not_allowed_json(method, &alias));
+                    };
+                    let object_id = format!("{session_id}/{block_id}");
+                    if !scope.allows(&object_id) {
+                        return Err(remote_object_not_allowed_json(method, &alias, &object_id));
+                    }
+                    if let Some((_, _, ref_obj)) = ref_identity.as_ref()
+                        && ref_obj != &object_id
+                    {
+                        return Err(TmuxError::new(
+                            "invalid_params",
+                            "target conflicts with terminal_ref object",
+                        )
+                        .into_json(method));
+                    }
+                }
+                rex_terminal::RexTargetSelector::CanonicalSession { session_id } => {
+                    if !is_search {
+                        return Err(TmuxError::new(
+                            "invalid_target",
+                            "read requires a block component: rex:session:<uuid>/block:<uuid>",
+                        )
+                        .into_json(method));
+                    }
+                    let alias = resolve_rex_alias(None)?;
+                    let Some(scope) = allowlist.endpoint_scope(&alias) else {
+                        return Err(remote_endpoint_not_allowed_json(method, &alias));
+                    };
+                    if !scope.allows_rex_session(&session_id) {
+                        return Err(remote_object_not_allowed_json(method, &alias, &session_id));
+                    }
+                }
+                rex_terminal::RexTargetSelector::HumanSession { alias, .. } => {
+                    if !is_search {
+                        return Err(TmuxError::new(
+                            "invalid_target",
+                            "read requires a block component: rex:<alias>/<session-label>/<block-label>",
+                        )
+                        .into_json(method));
+                    }
+                    let alias = resolve_rex_alias(Some(&alias))?;
+                    let Some(scope) = allowlist.endpoint_scope(&alias) else {
+                        return Err(remote_endpoint_not_allowed_json(method, &alias));
+                    };
+                    if *scope != EndpointObjectScope::AllObjects {
+                        return Err(remote_object_not_allowed_json(method, &alias, target));
+                    }
+                }
+                rex_terminal::RexTargetSelector::HumanBlock { alias, .. } => {
+                    let alias = resolve_rex_alias(Some(&alias))?;
+                    let Some(scope) = allowlist.endpoint_scope(&alias) else {
+                        return Err(remote_endpoint_not_allowed_json(method, &alias));
+                    };
+                    if ref_identity.is_none() && *scope != EndpointObjectScope::AllObjects {
+                        return Err(remote_object_not_allowed_json(method, &alias, target));
+                    }
+                }
+            }
+            resolved_backend = Some(Backend::Rex);
+        } else {
+            return Err(TmuxError::new(
+                "invalid_target",
+                format!(
+                    "target '{target}' is not a canonical terminal target ('core:...', 'tui:...', 'tmux:...', or 'rex:...')"
+                ),
+            )
+            .into_json(method));
+        }
+    }
+
+    if let (Some(expected_gen), Some(backend)) = (expected_generation.as_deref(), resolved_backend)
+    {
+        let gen_backend = if expected_gen.starts_with("tmuxgen_") {
+            Some(Backend::Tmux)
+        } else if expected_gen.starts_with("rexgen_") {
+            Some(Backend::Rex)
+        } else if expected_gen.starts_with("unix:") {
+            Some(Backend::Core)
+        } else if expected_gen.starts_with(TUI_GENERATION_PREFIX) {
+            Some(Backend::Tui)
+        } else {
+            None
+        };
+        if let Some(gb) = gen_backend
+            && gb != backend
+        {
+            return Err(TmuxError::new(
+                "invalid_target",
+                "conflicting target hints: target/terminal_ref/backend_instance/expected_generation name different backends",
+            )
+            .into_json(method));
+        }
+    }
+
+    Ok(())
+}
+
+/// Pre-ledger admission check invoked by `mcp.rs` for non-loopback callers of
+/// `herdr_mcp.terminal.*`.
+///
+/// Returns `Ok(allowlist_fingerprint)` when the request is admitted under
+/// `config.terminals.remote_read_allowlist`, or `Err(refusal_json)` when it
+/// must be refused before any ledger lookup/replay and before touching any
+/// backend.
+pub fn terminal_remote_read_admission_check(
+    admitted_config: Option<&AdmittedBackendConfig>,
+    method: &str,
+    params: &Value,
+) -> Result<String, Value> {
+    if !crate::progressive_skills::is_terminal_readonly_method(method) {
+        return Err(terminal_remote_caller_refusal(method));
+    }
+    let config = match load_config(admitted_config) {
+        Ok(config) => config,
+        Err(error) => return Err(router_error_json(method, "config_load_failed", error)),
+    };
+    let allowlist = match RemoteTerminalAllowlist::from_config(&config.terminals) {
+        Ok(allowlist) => allowlist,
+        Err(error) => return Err(router_error_json(method, "config_load_failed", error)),
+    };
+    admit_remote_terminal_read_request(&config.terminals, &allowlist, method, params)?;
+    Ok(allowlist.scope_fingerprint())
 }
 
 // ---------------------------------------------------------------------------
 // Entry points
 // ---------------------------------------------------------------------------
 
-/// Entrypoint wired from `herdr_call` in `mcp.rs`.
-pub fn terminal_readonly_call(
+fn terminal_readonly_call_for_caller(
     admitted_config: Option<&AdmittedBackendConfig>,
     method: &str,
     params: &Value,
+    is_remote_caller: bool,
 ) -> Value {
     let config = match load_config(admitted_config) {
         Ok(config) => config,
@@ -205,12 +883,27 @@ pub fn terminal_readonly_call(
     };
     let core_config = resolve_builtin_core_config(&config);
     let tui_config = resolve_builtin_tui_config();
-    terminal_readonly_call_with_builtins(
+    if !is_remote_caller {
+        return terminal_readonly_call_with_builtins(
+            &config.terminals,
+            &core_config,
+            &tui_config,
+            method,
+            params,
+        );
+    }
+    let allowlist = match RemoteTerminalAllowlist::from_config(&config.terminals) {
+        Ok(allowlist) => allowlist,
+        Err(error) => return router_error_json(method, "config_load_failed", error),
+    };
+    terminal_readonly_call_with_access_and_deadline(
         &config.terminals,
         &core_config,
         &tui_config,
+        TerminalReadAccess::RemoteAllowlist(&allowlist),
         method,
         params,
+        Instant::now() + TERMINAL_OVERALL_DEADLINE,
     )
 }
 
@@ -220,18 +913,38 @@ pub fn terminal_readonly_call(
 /// endpoints (`run`/`send` only, B5) with strict receipt-based ownership
 /// admission, while other backends and write-shaped or unknown verbs fail
 /// closed with `write_refused` before any backend interaction.
-pub fn terminal_namespace_call(
+///
+/// For non-loopback/remote callers, only read methods admitted by
+/// `config.terminals.remote_read_allowlist` execute; writes always fail closed
+/// with `local_loopback_required`.
+pub fn terminal_namespace_call_for_caller(
     admitted_config: Option<&AdmittedBackendConfig>,
     method: &str,
     params: &Value,
+    is_remote_caller: bool,
 ) -> Value {
+    if is_remote_caller {
+        if !crate::progressive_skills::is_terminal_readonly_method(method) {
+            return terminal_remote_caller_refusal(method);
+        }
+        return terminal_readonly_call_for_caller(admitted_config, method, params, true);
+    }
     if crate::progressive_skills::is_terminal_readonly_method(method) {
-        return terminal_readonly_call(admitted_config, method, params);
+        return terminal_readonly_call_for_caller(admitted_config, method, params, false);
     }
     if crate::progressive_skills::is_terminal_write_method(method) {
         return terminal_write_call(admitted_config, method, params);
     }
     terminal_write_refusal(method)
+}
+
+#[allow(dead_code)]
+pub fn terminal_namespace_call(
+    admitted_config: Option<&AdmittedBackendConfig>,
+    method: &str,
+    params: &Value,
+) -> Value {
+    terminal_namespace_call_for_caller(admitted_config, method, params, false)
 }
 
 /// Receipt-gated write entrypoint for `herdr_mcp.terminal.{run,send,keys}`
@@ -502,12 +1215,74 @@ pub(crate) fn terminal_readonly_call_with_builtins_and_deadline(
     params: &Value,
     deadline: Instant,
 ) -> Value {
-    match method {
-        TERMINAL_LIST_METHOD => handle_list(terminals, core_config, tui_config, params, deadline),
-        TERMINAL_READ_METHOD => handle_read(terminals, core_config, tui_config, params, deadline),
-        TERMINAL_SEARCH_METHOD => {
-            handle_search(terminals, core_config, tui_config, params, deadline)
+    terminal_readonly_call_with_access_and_deadline(
+        terminals,
+        core_config,
+        tui_config,
+        TerminalReadAccess::LoopbackUnrestricted,
+        method,
+        params,
+        deadline,
+    )
+}
+
+pub(crate) fn terminal_readonly_call_with_access_and_deadline(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
+    access: TerminalReadAccess<'_>,
+    method: &str,
+    params: &Value,
+    deadline: Instant,
+) -> Value {
+    let projected_terminals;
+    let (effective_terminals, effective_core, effective_tui) = match access {
+        TerminalReadAccess::LoopbackUnrestricted => (terminals, core_config, tui_config),
+        TerminalReadAccess::RemoteAllowlist(allowlist) => {
+            if let Err(refusal) =
+                admit_remote_terminal_read_request(terminals, allowlist, method, params)
+            {
+                return refusal;
+            }
+            projected_terminals = allowlist.project_terminals(terminals);
+            let eff_core = if allowlist.allows_endpoint(CORE_BUILTIN_ALIAS) {
+                core_config
+            } else {
+                &CoreEndpointConfig::Disabled
+            };
+            let eff_tui = if allowlist.allows_endpoint(TUI_BUILTIN_ALIAS) {
+                tui_config
+            } else {
+                &TuiEndpointConfig::Disabled
+            };
+            (&projected_terminals, eff_core, eff_tui)
         }
+    };
+    match method {
+        TERMINAL_LIST_METHOD => handle_list(
+            effective_terminals,
+            effective_core,
+            effective_tui,
+            access,
+            params,
+            deadline,
+        ),
+        TERMINAL_READ_METHOD => handle_read(
+            effective_terminals,
+            effective_core,
+            effective_tui,
+            access,
+            params,
+            deadline,
+        ),
+        TERMINAL_SEARCH_METHOD => handle_search(
+            effective_terminals,
+            effective_core,
+            effective_tui,
+            access,
+            params,
+            deadline,
+        ),
         _ => router_error_json(
             method,
             "unknown_terminal_method",
@@ -872,6 +1647,15 @@ enum RexOutcome {
     Stuck,
 }
 
+#[cfg(unix)]
+#[derive(Clone)]
+struct RexFanoutJob {
+    alias: String,
+    socket_path: String,
+    params_override: Option<Value>,
+    allowed_objects: Option<BTreeSet<String>>,
+}
+
 /// Runs one rex operation on the endpoint, inside the thread's own
 /// single-threaded Tokio runtime. The MCP dispatcher is synchronous and there
 /// is no ambient runtime in this process, so each rex endpoint operation gets
@@ -883,6 +1667,7 @@ fn run_rex_thread(
     operation: &'static str,
     params: Value,
     budget: Duration,
+    allowed_objects: Option<BTreeSet<String>>,
 ) -> Result<Value, rex_terminal::RexError> {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -896,8 +1681,12 @@ fn run_rex_thread(
             ));
         }
     };
-    runtime.block_on(rex_terminal::rex_terminal_call_result(
-        &endpoint, operation, params, budget,
+    runtime.block_on(rex_terminal::rex_terminal_call_result_with_scope(
+        &endpoint,
+        operation,
+        params,
+        budget,
+        allowed_objects.as_ref(),
     ))
 }
 
@@ -905,16 +1694,20 @@ fn run_rex_thread(
 /// `REX_FANOUT_MAX_THREADS` per chunk. Returns the spawned handles in order.
 #[cfg(unix)]
 fn spawn_rex_jobs(
-    jobs: &[(String, String, Option<Value>)],
+    jobs: &[RexFanoutJob],
     operation: &'static str,
     params: &Value,
     deadline: Instant,
 ) -> Vec<std::thread::JoinHandle<Result<Value, rex_terminal::RexError>>> {
     let mut handles = Vec::with_capacity(jobs.len());
-    for (alias, socket_path, params_override) in jobs {
-        let alias = alias.clone();
-        let socket_path = socket_path.clone();
-        let params = params_override.clone().unwrap_or_else(|| params.clone());
+    for job in jobs {
+        let alias = job.alias.clone();
+        let socket_path = job.socket_path.clone();
+        let params = job
+            .params_override
+            .clone()
+            .unwrap_or_else(|| params.clone());
+        let allowed_objects = job.allowed_objects.clone();
         let budget = deadline.saturating_duration_since(Instant::now());
         handles.push(std::thread::spawn(move || {
             let endpoint = match RexEndpoint::new(&alias, std::path::PathBuf::from(&socket_path)) {
@@ -923,7 +1716,7 @@ fn spawn_rex_jobs(
                     return Err(rex_terminal::RexError::new("invalid_endpoint", err.message));
                 }
             };
-            run_rex_thread(endpoint, operation, params, budget)
+            run_rex_thread(endpoint, operation, params, budget, allowed_objects)
         }));
     }
     handles
@@ -935,14 +1728,14 @@ fn spawn_rex_jobs(
 /// that thread and drop when the operation unwinds).
 #[cfg(unix)]
 fn join_rex_jobs(
-    jobs: &[(String, String, Option<Value>)],
+    jobs: &[RexFanoutJob],
     handles: Vec<std::thread::JoinHandle<Result<Value, rex_terminal::RexError>>>,
     deadline: Instant,
 ) -> Vec<(String, Result<Value, RexOutcome>)> {
     let grace = deadline + Duration::from_secs(2);
     let mut pending: Vec<(String, _)> = jobs
         .iter()
-        .map(|(alias, _, _)| alias.clone())
+        .map(|job| job.alias.clone())
         .zip(handles)
         .collect();
     let mut done: Vec<(String, Result<Value, RexOutcome>)> = Vec::new();
@@ -993,17 +1786,23 @@ fn run_rex_single(
     operation: &'static str,
     params: Value,
     budget: Duration,
+    allowed_objects: Option<BTreeSet<String>>,
 ) -> Value {
     #[cfg(not(unix))]
     {
-        let _ = (endpoint, operation, params, budget, method);
+        let _ = (endpoint, operation, params, budget, method, allowed_objects);
         return rex_unsupported_json();
     }
     #[cfg(unix)]
     {
         let alias = endpoint.alias.clone();
         let socket_path = endpoint.socket_path.display().to_string();
-        let jobs = vec![(alias.clone(), socket_path, None)];
+        let jobs = vec![RexFanoutJob {
+            alias: alias.clone(),
+            socket_path,
+            params_override: None,
+            allowed_objects,
+        }];
         let deadline = Instant::now() + budget;
         let handles = spawn_rex_jobs(&jobs, operation, &params, deadline);
         // Drop the pre-constructed endpoint — validation happens inside the job.
@@ -1112,6 +1911,7 @@ fn handle_list(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
     tui_config: &TuiEndpointConfig,
+    access: TerminalReadAccess<'_>,
     params: &Value,
     deadline: Instant,
 ) -> Value {
@@ -1119,6 +1919,7 @@ fn handle_list(
         terminals,
         core_config,
         tui_config,
+        access,
         params,
         deadline,
         resolve_tmux_binary,
@@ -1136,6 +1937,7 @@ fn handle_list_with_resolver(
         terminals,
         &CoreEndpointConfig::Disabled,
         &TuiEndpointConfig::Disabled,
+        TerminalReadAccess::LoopbackUnrestricted,
         params,
         deadline,
         tmux_bin_resolver,
@@ -1146,6 +1948,7 @@ fn handle_list_with_builtins_and_resolver(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
     tui_config: &TuiEndpointConfig,
+    access: TerminalReadAccess<'_>,
     params: &Value,
     deadline: Instant,
     tmux_bin_resolver: fn() -> Result<std::path::PathBuf, TmuxError>,
@@ -1280,6 +2083,10 @@ fn handle_list_with_builtins_and_resolver(
                 };
                 match probe_and_list_endpoint(tmux_bin, alias, socket_path, deadline) {
                     Ok((probe, panes)) => {
+                        let visible_panes: Vec<TmuxPane> = panes
+                            .into_iter()
+                            .filter(|pane| access.allows_object(alias, &pane.pane_id))
+                            .collect();
                         endpoint_summaries.push(json!({
                             "ok": true,
                             "backend_kind": "tmux",
@@ -1287,10 +2094,10 @@ fn handle_list_with_builtins_and_resolver(
                             "endpoint_identity": probe.endpoint_identity,
                             "endpoint_generation": probe.endpoint_generation,
                             "tmux_version": probe.tmux_version,
-                            "pane_count": panes.len(),
+                            "pane_count": visible_panes.len(),
                             "capabilities": capabilities_json(),
                         }));
-                        for pane in panes {
+                        for pane in visible_panes {
                             all_panes.push(pane.to_json(&probe));
                         }
                     }
@@ -1336,9 +2143,28 @@ fn handle_list_with_builtins_and_resolver(
                     CoreEndpointConfig::Configured(socket_path) => {
                         match core_terminal::list_endpoint(socket_path, deadline) {
                             Ok(listed) => {
-                                if listed.truncated {
+                                let allowed_scope = access.explicit_objects_for(CORE_BUILTIN_ALIAS);
+                                let visible_records: Vec<_> = listed
+                                    .terminals
+                                    .into_iter()
+                                    .filter(|record| {
+                                        access.allows_object(CORE_BUILTIN_ALIAS, &record.address)
+                                    })
+                                    .collect();
+                                let endpoint_truncated = match allowed_scope {
+                                    Some(allowed) => {
+                                        listed.truncated && visible_records.len() < allowed.len()
+                                    }
+                                    None => listed.truncated,
+                                };
+                                if endpoint_truncated {
                                     upstream_truncated = true;
                                 }
+                                let (endpoint_total_count, endpoint_hidden_finished) =
+                                    match allowed_scope {
+                                        Some(_) => (visible_records.len(), 0u64),
+                                        None => (listed.total_count, listed.hidden_finished),
+                                    };
                                 endpoint_summaries.push(json!({
                                     "ok": true,
                                     "backend_kind": "core",
@@ -1348,13 +2174,13 @@ fn handle_list_with_builtins_and_resolver(
                                     "core_name": listed.info.core_name,
                                     "core_version": listed.info.version,
                                     "protocol_generation": listed.info.protocol_generation,
-                                    "terminal_count": listed.terminals.len(),
-                                    "total_count": listed.total_count,
-                                    "hidden_finished": listed.hidden_finished,
-                                    "truncated": listed.truncated,
+                                    "terminal_count": visible_records.len(),
+                                    "total_count": endpoint_total_count,
+                                    "hidden_finished": endpoint_hidden_finished,
+                                    "truncated": endpoint_truncated,
                                     "capabilities": core_terminal::capabilities_json(),
                                 }));
-                                for record in listed.terminals {
+                                for record in visible_records {
                                     all_panes.push(record.to_list_json(&listed.info));
                                 }
                             }
@@ -1389,7 +2215,6 @@ fn handle_list_with_builtins_and_resolver(
                             "message": reason,
                         }));
                     }
-                    #[cfg(test)]
                     CoreEndpointConfig::Disabled => {}
                 }
             }
@@ -1418,6 +2243,13 @@ fn handle_list_with_builtins_and_resolver(
                     TuiEndpointConfig::Configured(socket_path) => {
                         match tui_terminal::list_endpoint(socket_path, deadline) {
                             Ok(listed) => {
+                                let visible_panes: Vec<_> = listed
+                                    .panes
+                                    .into_iter()
+                                    .filter(|record| {
+                                        access.allows_object(TUI_BUILTIN_ALIAS, &record.pane_id)
+                                    })
+                                    .collect();
                                 endpoint_summaries.push(json!({
                                     "ok": true,
                                     "backend_kind": "tui",
@@ -1427,10 +2259,10 @@ fn handle_list_with_builtins_and_resolver(
                                     "generation_established": listed.info.generation_established(),
                                     "tui_version": listed.info.version,
                                     "protocol_version": listed.info.protocol,
-                                    "pane_count": listed.panes.len(),
+                                    "pane_count": visible_panes.len(),
                                     "capabilities": tui_terminal::capabilities_json(),
                                 }));
-                                for record in listed.panes {
+                                for record in visible_panes {
                                     all_panes.push(record.to_list_json(&listed.info));
                                 }
                             }
@@ -1465,7 +2297,6 @@ fn handle_list_with_builtins_and_resolver(
                             "message": reason,
                         }));
                     }
-                    #[cfg(test)]
                     TuiEndpointConfig::Disabled => {}
                 }
             }
@@ -1496,9 +2327,14 @@ fn handle_list_with_builtins_and_resolver(
                 }
                 continue;
             }
-            let chunk_jobs: Vec<(String, String, Option<Value>)> = chunk
+            let chunk_jobs: Vec<RexFanoutJob> = chunk
                 .iter()
-                .map(|(alias, socket)| (alias.clone(), socket.clone(), None))
+                .map(|(alias, socket)| RexFanoutJob {
+                    alias: alias.clone(),
+                    socket_path: socket.clone(),
+                    params_override: None,
+                    allowed_objects: access.explicit_objects_for(alias).cloned(),
+                })
                 .collect();
             let handles = spawn_rex_jobs(&chunk_jobs, "list", &rex_params, deadline);
             for (alias, outcome) in join_rex_jobs(&chunk_jobs, handles, deadline) {
@@ -1509,7 +2345,17 @@ fn handle_list_with_builtins_and_resolver(
                     .unwrap_or_default();
                 match outcome {
                     Ok(mut value) => {
-                        let entries = flatten_rex_list_entries(&mut value, &alias, &socket_path);
+                        let entries: Vec<Value> =
+                            flatten_rex_list_entries(&mut value, &alias, &socket_path)
+                                .into_iter()
+                                .filter(|entry| {
+                                    entry
+                                        .get("canonical")
+                                        .and_then(Value::as_str)
+                                        .and_then(|c| c.strip_prefix("rex:"))
+                                        .is_some_and(|obj_id| access.allows_object(&alias, obj_id))
+                                })
+                                .collect();
                         endpoint_summaries.push(json!({
                             "ok": true,
                             "backend_kind": "rex",
@@ -1630,6 +2476,7 @@ fn handle_read(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
     tui_config: &TuiEndpointConfig,
+    access: TerminalReadAccess<'_>,
     params: &Value,
     deadline: Instant,
 ) -> Value {
@@ -1694,6 +2541,9 @@ fn handle_read(
                 Ok(resolved) => resolved,
                 Err(err) => return err.into_json(method),
             };
+            if !access.allows_object(&probe.alias, &pane.pane_id) {
+                return remote_object_not_allowed_json(method, &probe.alias, &pane.pane_id);
+            }
             let snapshot = match capture_pane_snapshot(
                 &tmux_bin, &probe, &pane, source, lines, max_bytes, deadline,
             ) {
@@ -1763,7 +2613,14 @@ fn handle_read(
                 response["deadline_exceeded"] = json!(true);
                 return response;
             }
-            run_rex_single(method, endpoint, "read", rex_object.1, budget)
+            run_rex_single(
+                method,
+                endpoint,
+                "read",
+                rex_object.1,
+                budget,
+                access.explicit_objects_for(&rex_object.0).cloned(),
+            )
         }
     }
 }
@@ -1841,6 +2698,7 @@ fn handle_search(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
     tui_config: &TuiEndpointConfig,
+    access: TerminalReadAccess<'_>,
     params: &Value,
     deadline: Instant,
 ) -> Value {
@@ -1930,6 +2788,7 @@ fn handle_search(
             terminals,
             core_config,
             tui_config,
+            access,
             object,
             &query,
             case_sensitive,
@@ -1956,6 +2815,7 @@ fn handle_search(
         terminals,
         core_config,
         tui_config,
+        access,
         object,
         &query,
         case_sensitive,
@@ -1973,6 +2833,7 @@ fn handle_search_single(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
     tui_config: &TuiEndpointConfig,
+    access: TerminalReadAccess<'_>,
     object: &Map<String, Value>,
     query: &str,
     case_sensitive: bool,
@@ -2020,6 +2881,9 @@ fn handle_search_single(
                 Ok(resolved) => resolved,
                 Err(err) => return err.into_json(method),
             };
+            if !access.allows_object(&probe.alias, &pane.pane_id) {
+                return remote_object_not_allowed_json(method, &probe.alias, &pane.pane_id);
+            }
             let mut errors: Vec<Value> = Vec::new();
             let mut deadline_exceeded = false;
             let mut matches: Vec<Value> = Vec::new();
@@ -2115,7 +2979,14 @@ fn handle_search_single(
                 response["deadline_exceeded"] = json!(true);
                 return response;
             }
-            run_rex_single(method, endpoint, "search", rex_object.1, budget)
+            run_rex_single(
+                method,
+                endpoint,
+                "search",
+                rex_object.1,
+                budget,
+                access.explicit_objects_for(&rex_object.0).cloned(),
+            )
         }
     }
 }
@@ -2125,6 +2996,7 @@ fn handle_search_aggregate(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
     tui_config: &TuiEndpointConfig,
+    access: TerminalReadAccess<'_>,
     object: &Map<String, Value>,
     query: &str,
     case_sensitive: bool,
@@ -2139,6 +3011,7 @@ fn handle_search_aggregate(
         terminals,
         core_config,
         tui_config,
+        access,
         object,
         query,
         case_sensitive,
@@ -2171,6 +3044,7 @@ fn handle_search_aggregate_with_resolver(
         terminals,
         &CoreEndpointConfig::Disabled,
         &TuiEndpointConfig::Disabled,
+        TerminalReadAccess::LoopbackUnrestricted,
         object,
         query,
         case_sensitive,
@@ -2189,6 +3063,7 @@ fn handle_search_aggregate_with_builtins_and_resolver(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
     tui_config: &TuiEndpointConfig,
+    access: TerminalReadAccess<'_>,
     object: &Map<String, Value>,
     query: &str,
     case_sensitive: bool,
@@ -2231,6 +3106,7 @@ fn handle_search_aggregate_with_builtins_and_resolver(
             max_matches,
             max_panes,
             deadline,
+            access.explicit_objects_for(CORE_BUILTIN_ALIAS),
         );
     }
 
@@ -2245,13 +3121,14 @@ fn handle_search_aggregate_with_builtins_and_resolver(
             max_matches,
             max_panes,
             deadline,
+            access.explicit_objects_for(TUI_BUILTIN_ALIAS),
         );
     }
 
-    if selected_endpoints.is_empty()
-        && backend_instance.is_none()
-        && (core_config.is_enabled() || tui_config.is_enabled())
-    {
+    let any_visible_builtin = (core_config.is_enabled()
+        && access.allows_endpoint(CORE_BUILTIN_ALIAS))
+        || (tui_config.is_enabled() && access.allows_endpoint(TUI_BUILTIN_ALIAS));
+    if selected_endpoints.is_empty() && backend_instance.is_none() && any_visible_builtin {
         return json!({
             "ok": true,
             "runtime": "terminal",
@@ -2366,6 +3243,9 @@ fn handle_search_aggregate_with_builtins_and_resolver(
                 match probe_and_list_endpoint(tmux_bin, alias, socket_path, deadline) {
                     Ok((probe, panes)) => {
                         for pane in panes {
+                            if !access.allows_object(alias, &pane.pane_id) {
+                                continue;
+                            }
                             if targets.len() >= max_panes {
                                 panes_truncated = true;
                                 break;
@@ -2547,12 +3427,18 @@ fn handle_search_aggregate_with_builtins_and_resolver(
                     allocations.push(share);
                     remaining_budget_panes = remaining_budget_panes.saturating_sub(share);
                 }
-                let jobs: Vec<(String, String, Option<Value>)> = rex_jobs
+                let jobs: Vec<RexFanoutJob> = rex_jobs
                     .iter()
                     .zip(allocations.iter())
                     .map(|(job, allocation)| {
+                        let allowed_objects = access.explicit_objects_for(&job.alias).cloned();
                         if *allocation == 0 {
-                            (job.alias.clone(), job.socket_path.clone(), None)
+                            RexFanoutJob {
+                                alias: job.alias.clone(),
+                                socket_path: job.socket_path.clone(),
+                                params_override: None,
+                                allowed_objects,
+                            }
                         } else {
                             let mut per_endpoint = object.clone();
                             per_endpoint.remove("machine");
@@ -2560,11 +3446,12 @@ fn handle_search_aggregate_with_builtins_and_resolver(
                                 "max_panes".to_owned(),
                                 Value::Number((*allocation as u64).into()),
                             );
-                            (
-                                job.alias.clone(),
-                                job.socket_path.clone(),
-                                Some(Value::Object(per_endpoint)),
-                            )
+                            RexFanoutJob {
+                                alias: job.alias.clone(),
+                                socket_path: job.socket_path.clone(),
+                                params_override: Some(Value::Object(per_endpoint)),
+                                allowed_objects,
+                            }
                         }
                     })
                     .collect();
@@ -2580,9 +3467,9 @@ fn handle_search_aggregate_with_builtins_and_resolver(
                         }));
                     }
                 }
-                let funded_jobs: Vec<(String, String, Option<Value>)> = jobs
+                let funded_jobs: Vec<RexFanoutJob> = jobs
                     .into_iter()
-                    .filter(|(_, _, params)| params.is_some())
+                    .filter(|job| job.params_override.is_some())
                     .collect();
                 let base_params = {
                     let mut base = object.clone();
@@ -2595,10 +3482,10 @@ fn handle_search_aggregate_with_builtins_and_resolver(
                 {
                     if Instant::now() >= deadline {
                         deadline_exceeded = true;
-                        for (alias, socket_path, _) in &chunk {
+                        for job in &chunk {
                             errors.push(json!({
-                                "backend_instance": alias,
-                                "endpoint_identity": rex_terminal::hashed_endpoint_identity(socket_path),
+                                "backend_instance": job.alias,
+                                "endpoint_identity": rex_terminal::hashed_endpoint_identity(&job.socket_path),
                                 "code": "deadline_exceeded",
                                 "message": "overall terminal.search deadline exceeded before querying this endpoint",
                             }));
@@ -2609,8 +3496,8 @@ fn handle_search_aggregate_with_builtins_and_resolver(
                     for (alias, outcome) in join_rex_jobs(&chunk, handles, deadline) {
                         let socket_path = chunk
                             .iter()
-                            .find(|(a, _, _)| a == &alias)
-                            .map(|(_, s, _)| s.clone())
+                            .find(|job| job.alias == alias)
+                            .map(|job| job.socket_path.clone())
                             .unwrap_or_default();
                         match outcome {
                             Ok(value) => {
@@ -8223,5 +9110,242 @@ mod tests {
             "isolated test session {session_id} must be completely cleaned up: {listed_after}"
         );
         drop(cleanup);
+    }
+
+    #[cfg(all(test, unix))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn remote_allowlist_filters_rex_bare_search_and_endpoint_budget() {
+        use crate::rex_terminal::mock::{
+            BLOCK_ID, MockBehavior, MockServer, Responder, SESSION_ID,
+        };
+        use std::sync::{Arc, Mutex};
+
+        const BLOCK_B_ID: &str = "block:01a23511-92d6-7eff-9bfd-42dd4bb4a999";
+        const SECRET_SESSION_ID: &str = "session:01a23511-92d6-7a87-880e-8d4fe7c77999";
+        const SECRET_BLOCK_ID: &str = "block:01a23511-92d6-7eff-9bfd-42dd4bb4a888";
+
+        let format_blocks = Arc::new(Mutex::new(Vec::<String>::new()));
+        let format_blocks_cb = Arc::clone(&format_blocks);
+        let work_server = MockServer::start(move |socket_path| {
+            let status = json!({
+                "pid": 4242,
+                "instance_id": crate::rex_terminal::mock::MOCK_INSTANCE,
+                "host_id": "99999999-8888-4777-8666-555555555555",
+                "started_at": "2026-12-02T04:00:00Z",
+                "exit_empty": true,
+                "session_count": 2,
+                "tailscale": {"state": "disabled", "allow_tailnet_members": false},
+                "api_revision": 24,
+                "listeners": [{
+                    "endpoint": format!("unix://{}", socket_path.display()),
+                    "addresses": [socket_path.display().to_string()],
+                    "transport": "unix",
+                    "admission": "peer_credentials",
+                    "primary": true,
+                }],
+            });
+            MockBehavior {
+                server_oldest_revision: 0,
+                server_newest_revision: 24,
+                drop_after_welcome: false,
+                received: Arc::new(Mutex::new(Vec::new())),
+                handler: Arc::new(move |method: &str, payload: &Value| match method {
+                    "server.status" => Responder::payload(status.clone()),
+                    "session.attach_all" | "session.list" => Responder::payload(json!({
+                        "sessions": [
+                            {"session_id": SECRET_SESSION_ID, "label": "hidden-session"},
+                            {"session_id": SESSION_ID, "label": "work-session"},
+                        ],
+                    })),
+                    "session.view" => {
+                        let sid = payload
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(SESSION_ID);
+                        Responder::payload(json!({
+                            "revision": 3,
+                            "session_id": sid,
+                            "label": "work-session",
+                            "active_window_id": "window:01a23511-92d6-7090-9d65-6ea2dc728588",
+                            "windows": [],
+                        }))
+                    }
+                    "session.list_blocks" => {
+                        let sid = payload
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(SESSION_ID);
+                        let blocks = if sid == SECRET_SESSION_ID {
+                            vec![json!({
+                                "block_id": SECRET_BLOCK_ID,
+                                "label": "secret",
+                                "creator_name": "com.superlogical.terminal",
+                                "flavor": "com.superlogical.terminal.shell",
+                                "host_id": "99999999-8888-4777-8666-555555555555",
+                                "placement": "placed",
+                                "window_id": "window:01a23511-92d6-7090-9d65-6ea2dc728588",
+                            })]
+                        } else {
+                            // Unlisted B intentionally precedes allowed A.
+                            vec![
+                                json!({
+                                    "block_id": BLOCK_B_ID,
+                                    "label": "shell-b",
+                                    "creator_name": "com.superlogical.terminal",
+                                    "flavor": "com.superlogical.terminal.shell",
+                                    "host_id": "99999999-8888-4777-8666-555555555555",
+                                    "placement": "placed",
+                                    "window_id": "window:01a23511-92d6-7090-9d65-6ea2dc728588",
+                                }),
+                                json!({
+                                    "block_id": BLOCK_ID,
+                                    "label": "shell-a",
+                                    "creator_name": "com.superlogical.terminal",
+                                    "flavor": "com.superlogical.terminal.shell",
+                                    "host_id": "99999999-8888-4777-8666-555555555555",
+                                    "placement": "placed",
+                                    "window_id": "window:01a23511-92d6-7090-9d65-6ea2dc728588",
+                                }),
+                            ]
+                        };
+                        Responder::payload(json!({ "blocks": blocks }))
+                    }
+                    "block.method" => {
+                        let block_method =
+                            payload.get("method").and_then(Value::as_str).unwrap_or("");
+                        let bid = payload
+                            .get("block_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        match block_method {
+                            "format" => {
+                                format_blocks_cb.lock().unwrap().push(bid.to_owned());
+                                let content = if bid == BLOCK_ID {
+                                    "REX_NEEDLE REX_ALLOWED_A"
+                                } else {
+                                    "REX_NEEDLE REX_SECRET_B"
+                                };
+                                Responder::payload(json!({
+                                    "content": content,
+                                    "total": content.len() as u64,
+                                    "eof": true,
+                                }))
+                            }
+                            _ => Responder::payload(json!({})),
+                        }
+                    }
+                    other => Responder::error("method_not_found", 404, other),
+                }),
+            }
+        })
+        .await;
+        let (secret_server, secret_socket) =
+            start_mock_rex("REX_NEEDLE REX_UNLISTED_ENDPOINT").await;
+
+        let mut terminals = TerminalsConfig::default();
+        terminals.rex.insert(
+            "work".to_owned(),
+            work_server.socket_path.to_string_lossy().into_owned(),
+        );
+        terminals.rex.insert("secret_rex".to_owned(), secret_socket);
+        terminals.remote_read_allowlist.insert(
+            "work".to_owned(),
+            crate::config::TerminalRemoteReadGrant {
+                objects: vec![format!("{SESSION_ID}/{BLOCK_ID}")],
+            },
+        );
+        let allowlist = RemoteTerminalAllowlist::from_config(&terminals).unwrap();
+        let access = TerminalReadAccess::RemoteAllowlist(&allowlist);
+        let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+
+        // Remote read of B is refused before any WebSocket frame is sent.
+        let frames_before_b = work_server.received.lock().unwrap().len();
+        let refused_b = terminal_readonly_call_with_access_and_deadline(
+            &terminals,
+            &CoreEndpointConfig::Disabled,
+            &TuiEndpointConfig::Disabled,
+            access,
+            TERMINAL_READ_METHOD,
+            &json!({"target": format!("rex:{SESSION_ID}/{BLOCK_B_ID}")}),
+            deadline,
+        );
+        assert_eq!(refused_b["ok"], json!(false), "{refused_b}");
+        assert_eq!(refused_b["code"], json!("remote_object_not_allowed"));
+        assert_eq!(work_server.received.lock().unwrap().len(), frames_before_b);
+
+        // Remote bare list & bare search (max_panes=1) include only A on `work`,
+        // never read B, and never touch `secret_rex`.
+        let list_res = terminal_readonly_call_with_access_and_deadline(
+            &terminals,
+            &CoreEndpointConfig::Disabled,
+            &TuiEndpointConfig::Disabled,
+            access,
+            TERMINAL_LIST_METHOD,
+            &json!({"limit": 1}),
+            deadline,
+        );
+        assert_eq!(list_res["ok"], json!(true), "{list_res}");
+        assert_eq!(list_res["endpoints"].as_array().unwrap().len(), 1);
+        assert_eq!(list_res["endpoints"][0]["backend_instance"], json!("work"));
+        assert_eq!(list_res["endpoints"][0]["block_count"], json!(1));
+        assert_eq!(list_res["returned_count"], json!(1));
+        assert_eq!(list_res["total_count"], json!(1));
+        assert_eq!(
+            list_res["terminals"][0]["canonical"],
+            json!(format!("rex:{SESSION_ID}/{BLOCK_ID}"))
+        );
+
+        let search_res = terminal_readonly_call_with_access_and_deadline(
+            &terminals,
+            &CoreEndpointConfig::Disabled,
+            &TuiEndpointConfig::Disabled,
+            access,
+            TERMINAL_SEARCH_METHOD,
+            &json!({"query": "REX_NEEDLE", "max_panes": 1}),
+            deadline,
+        );
+        assert_eq!(search_res["ok"], json!(true), "{search_res}");
+        assert_eq!(search_res["searched_panes"], json!(1));
+        assert_eq!(search_res["panes_truncated"], json!(false));
+        assert_eq!(search_res["match_count"], json!(1));
+        assert!(
+            search_res["matches"][0]["line"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("REX_ALLOWED_A")
+        );
+        assert_eq!(
+            *format_blocks.lock().unwrap(),
+            vec![BLOCK_ID.to_owned()],
+            "unlisted Rex blocks must never be read"
+        );
+        assert_eq!(
+            secret_server.received.lock().unwrap().len(),
+            0,
+            "unlisted Rex endpoint must never be contacted"
+        );
+
+        // Explicit read of A without `backend_instance` disambiguates cleanly
+        // because `secret_rex` is invisible to the remote caller.
+        let read_a = terminal_readonly_call_with_access_and_deadline(
+            &terminals,
+            &CoreEndpointConfig::Disabled,
+            &TuiEndpointConfig::Disabled,
+            access,
+            TERMINAL_READ_METHOD,
+            &json!({"target": format!("rex:{SESSION_ID}/{BLOCK_ID}")}),
+            deadline,
+        );
+        assert_eq!(read_a["ok"], json!(true), "{read_a}");
+        assert!(
+            read_a["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("REX_ALLOWED_A"),
+            "{read_a}"
+        );
+
+        drop(work_server);
+        drop(secret_server);
     }
 }

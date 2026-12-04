@@ -84,8 +84,8 @@ const CORE_WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Built-in Core endpoint resolution state supplied to `terminal_router`.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) enum CoreEndpointConfig {
-    /// Omitted by legacy tmux/rex-only test entrypoints (`terminal_readonly_call_with_config`).
-    #[cfg(test)]
+    /// Omitted by callers where built-in Core is excluded (e.g., remote
+    /// allowlist projection or tmux/rex-only test entrypoints).
     Disabled,
     /// Built-in Core endpoint bound to a resolved local socket path.
     Configured(PathBuf),
@@ -96,7 +96,6 @@ pub(crate) enum CoreEndpointConfig {
 impl CoreEndpointConfig {
     pub(crate) fn is_enabled(&self) -> bool {
         match self {
-            #[cfg(test)]
             Self::Disabled => false,
             Self::Configured(_) | Self::Unconfigured(_) => true,
         }
@@ -965,7 +964,6 @@ pub(crate) fn handle_read(
         CoreEndpointConfig::Unconfigured(reason) => {
             return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
         }
-        #[cfg(test)]
         CoreEndpointConfig::Disabled => {
             return CoreError::new(
                 "endpoint_not_registered",
@@ -1066,7 +1064,6 @@ pub(crate) fn handle_search_single(
         CoreEndpointConfig::Unconfigured(reason) => {
             return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
         }
-        #[cfg(test)]
         CoreEndpointConfig::Disabled => {
             return CoreError::new(
                 "endpoint_not_registered",
@@ -1190,6 +1187,7 @@ pub(crate) fn handle_search_endpoint(
     max_matches: usize,
     max_panes: usize,
     deadline: Instant,
+    allowed_objects: Option<&std::collections::BTreeSet<String>>,
 ) -> Value {
     let method = TERMINAL_SEARCH_METHOD;
     let socket_path = match core_config {
@@ -1197,7 +1195,6 @@ pub(crate) fn handle_search_endpoint(
         CoreEndpointConfig::Unconfigured(reason) => {
             return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
         }
-        #[cfg(test)]
         CoreEndpointConfig::Disabled => {
             return CoreError::new(
                 "endpoint_not_registered",
@@ -1212,15 +1209,30 @@ pub(crate) fn handle_search_endpoint(
         Err(err) => return err.into_json(method),
     };
 
+    // Filter unlisted objects before applying `max_panes` or reading any body
+    // so remote-inaccessible terminals never consume budget or appear in summaries.
+    let visible_terminals: Vec<CoreTerminalRecord> = match allowed_objects {
+        Some(allowed) => listed
+            .terminals
+            .into_iter()
+            .filter(|record| allowed.contains(&record.address))
+            .collect(),
+        None => listed.terminals,
+    };
+
     let mut matches: Vec<Value> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
     let mut searched_panes = 0usize;
     let mut truncated_panes = 0usize;
     let mut matches_truncated = false;
-    let mut panes_truncated = listed.truncated || listed.terminals.len() > max_panes;
+    let upstream_may_hide_allowed = match allowed_objects {
+        Some(allowed) => listed.truncated && visible_terminals.len() < allowed.len(),
+        None => listed.truncated,
+    };
+    let mut panes_truncated = upstream_may_hide_allowed || visible_terminals.len() > max_panes;
     let mut deadline_exceeded = false;
 
-    for record in listed.terminals.into_iter().take(max_panes) {
+    for record in visible_terminals.into_iter().take(max_panes) {
         if Instant::now() >= deadline {
             deadline_exceeded = true;
             panes_truncated = true;
@@ -2615,7 +2627,6 @@ pub(crate) fn handle_run(
         CoreEndpointConfig::Unconfigured(reason) => {
             return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
         }
-        #[cfg(test)]
         CoreEndpointConfig::Disabled => {
             return CoreError::new(
                 "endpoint_not_registered",
@@ -2904,7 +2915,6 @@ pub(crate) fn handle_send(
         CoreEndpointConfig::Unconfigured(reason) => {
             return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
         }
-        #[cfg(test)]
         CoreEndpointConfig::Disabled => {
             return CoreError::new(
                 "endpoint_not_registered",
@@ -3037,7 +3047,6 @@ pub(crate) fn handle_keys(
         CoreEndpointConfig::Unconfigured(reason) => {
             return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
         }
-        #[cfg(test)]
         CoreEndpointConfig::Disabled => {
             return CoreError::new(
                 "endpoint_not_registered",

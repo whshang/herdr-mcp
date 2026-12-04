@@ -280,19 +280,38 @@ fn terminal_caller_is_remote_or_relay(context: &RuntimeContext<'_>) -> bool {
         || context.caller_relayed_source_turn.is_some()
 }
 
-/// The single local-loopback admission rule for the slice-1 tmux read methods.
+/// Admission gate for `herdr_mcp.terminal.*` (#1121 A1 + #1122 / B6).
 ///
-/// #1121 A1: it is applied twice on purpose — once in `tool_call` *before* any
-/// `client_request_id` ledger lookup, reservation, or replay, and once at the
-/// dispatch site. Without the early gate a relayed/Edge caller presenting a key
-/// that a local loopback read already settled would receive that read's
-/// recorded summary without ever passing backend admission.
-fn terminal_local_loopback_refusal(method: &str, context: &RuntimeContext<'_>) -> Option<Value> {
+/// Applied twice on purpose — once in `tool_call` *before* `public_tool_route`
+/// and *before* any `client_request_id` ledger lookup, reservation, or replay,
+/// and once at the dispatch site.
+///
+/// - Local loopback callers are unrestricted (`Ok(None)`).
+/// - Non-loopback/Edge/relay callers are checked purely locally (zero backend
+///   I/O) against `config.terminals.remote_read_allowlist`. Writes and empty
+///   allowlists fail closed with `local_loopback_required`; unlisted endpoints
+///   and objects fail closed before touching any backend or replaying any
+///   settled ledger record.
+/// - Admitted remote reads return `Ok(Some(allowlist_fingerprint))` so the
+///   request ledger isolates their scope from loopback and from prior
+///   allowlist revisions.
+fn terminal_caller_admission_check(
+    method: &str,
+    params: &Value,
+    context: &RuntimeContext<'_>,
+) -> Result<Option<String>, Value> {
     if !crate::progressive_skills::is_terminal_namespace_method(method) {
-        return None;
+        return Ok(None);
     }
-    terminal_caller_is_remote_or_relay(context)
-        .then(|| crate::terminal_router::terminal_remote_caller_refusal(method))
+    if !terminal_caller_is_remote_or_relay(context) {
+        return Ok(None);
+    }
+    crate::terminal_router::terminal_remote_read_admission_check(
+        context.admitted_config,
+        method,
+        params,
+    )
+    .map(Some)
 }
 
 /// The parent-session binding decision for one `agent.task.dispatch`.
@@ -1492,6 +1511,21 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
             | crate::runtime_adapter::CoreExecutionRoute::NotExecution => {}
         }
     }
+    // #1121 A1 + #1122 B6: remote admission for `herdr_mcp.terminal.*` runs
+    // BEFORE `public_tool_route` (no backend socket contact on refusal) and
+    // BEFORE the `client_request_id` ledger below (no replay of settled local
+    // or prior-allowlist summaries for unlisted endpoints/objects).
+    let terminal_remote_scope = if name == "herdr_call"
+        && let Some(method) = arguments.get("method").and_then(Value::as_str)
+    {
+        let normalized_params = herdr_call_params.as_ref().unwrap_or(&Value::Null);
+        match terminal_caller_admission_check(method, normalized_params, context) {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(tool_result(refusal, true)),
+        }
+    } else {
+        None
+    };
     let route = match crate::runtime_adapter::public_tool_route(
         name,
         context.runtime_backend,
@@ -1501,17 +1535,6 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
         Ok(route) => route,
         Err(rejection) => return Ok(tool_result(rejection, true)),
     };
-    // #1121 A1: the local-loopback admission for the tmux read methods runs
-    // BEFORE the `client_request_id` ledger below. A relayed/Edge caller
-    // replaying a key that a local loopback read already settled would
-    // otherwise receive that read's recorded summary (durable or in-memory
-    // ledger) without ever reaching backend admission.
-    if name == "herdr_call"
-        && let Some(method) = arguments.get("method").and_then(Value::as_str)
-        && let Some(refusal) = terminal_local_loopback_refusal(method, context)
-    {
-        return Ok(tool_result(refusal, true));
-    }
     // 1.2/S2: `client_request_id` dedupe wraps the whole admitted dispatch.
     // D-1: one call never holds both idempotency slots; two ledgers would
     // each reserve and one side could re-execute silently.
@@ -1545,6 +1568,7 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
                     herdr_call_params,
                     context,
                     route,
+                    terminal_remote_scope.as_deref(),
                 );
             }
         }
@@ -1944,6 +1968,7 @@ fn herdr_call_with_request_ledger(
     herdr_call_params: Option<Value>,
     context: &RuntimeContext<'_>,
     route: crate::runtime_adapter::PublicToolRoute,
+    terminal_remote_scope: Option<&str>,
 ) -> Result<Value, String> {
     let now_ms = mutation_lease_now_ms();
     let method = arguments
@@ -1969,7 +1994,7 @@ fn herdr_call_with_request_ledger(
         .state_store
         .lock()
         .map_err(|_| "state store lock is poisoned".to_owned())?;
-    let Some(scope) = durable_caller_scope(context, &store) else {
+    let Some(base_scope) = durable_caller_scope(context, &store) else {
         if read_only {
             return herdr_call_memory_request_ledger(
                 store,
@@ -1981,12 +2006,17 @@ fn herdr_call_with_request_ledger(
                 route,
                 &method,
                 now_ms,
+                terminal_remote_scope,
             );
         }
         return Ok(tool_result(
             crate::durable_request_ledger::durable_scope_unavailable_response(client_request_id),
             true,
         ));
+    };
+    let scope = match terminal_remote_scope {
+        Some(fp) => format!("{base_scope}|terminal_remote:{fp}"),
+        None => base_scope,
     };
     let request_id =
         crate::durable_request_ledger::preferred_client_request_id(context.wire_request_id);
@@ -2050,8 +2080,13 @@ fn herdr_call_memory_request_ledger(
     route: crate::runtime_adapter::PublicToolRoute,
     method: &str,
     now_ms: i64,
+    terminal_remote_scope: Option<&str>,
 ) -> Result<Value, String> {
-    let caller_scope = request_ledger_caller_scope(context);
+    let mut caller_scope = request_ledger_caller_scope(context);
+    if let Some(fp) = terminal_remote_scope {
+        caller_scope.push_str("|terminal_remote:");
+        caller_scope.push_str(fp);
+    }
     // #1119: same normalized fingerprint as the durable path — the raw wire
     // shape (object vs equivalent string) must not decide the digest here
     // either, or the memory fallback would still split cross-path retries.
@@ -2405,12 +2440,13 @@ fn admitted_tool_output(
                     &params,
                 )
             } else if crate::progressive_skills::is_terminal_namespace_method(method) {
-                match terminal_local_loopback_refusal(method, context) {
-                    Some(refusal) => refusal,
-                    None => crate::terminal_router::terminal_namespace_call(
+                match terminal_caller_admission_check(method, &params, context) {
+                    Err(refusal) => refusal,
+                    Ok(remote_scope) => crate::terminal_router::terminal_namespace_call_for_caller(
                         context.admitted_config,
                         method,
                         &params,
+                        remote_scope.is_some(),
                     ),
                 }
             } else if method == crate::progressive_skills::REQUEST_STATUS_METHOD {
@@ -30799,6 +30835,616 @@ mod tests {
             "loopback admission must precede write refusal: {relayed}"
         );
 
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// B6 (#1122) end-to-end acceptance ①–⑤ & ⑦:
+    /// On one endpoint containing object B (unlisted, ordered first) and object
+    /// A (allowlisted), plus an unlisted tmux endpoint and unlisted TUI:
+    /// ① Remote read of A succeeds (canonical target + terminal_ref).
+    /// ② Remote read of B is refused without touching the backend (0 connections).
+    /// ③ Remote bare/explicit `list` and `search` exclude B from results,
+    ///   endpoint summaries (`terminal_count`, `total_count`, `hidden_finished`),
+    ///   and budgets (`limit: 1`, `max_panes: 1`), reading B zero times.
+    /// ④ Replaying a settled `client_request_id` for B (settled by loopback or
+    ///   by a previously authorized remote caller) is refused before ledger
+    ///   lookup/replay and never returns a ledger summary; loopback `list`
+    ///   ledger entries also never leak to remote callers.
+    /// ⑤ Explicitly selecting an unlisted endpoint fails closed with no fallback.
+    /// ⑦ Local loopback behavior is unchanged (sees all endpoints and A + B),
+    ///   and terminal writes remain loopback-only even for allowlisted endpoints.
+    #[cfg(unix)]
+    #[test]
+    fn terminal_remote_allowlist_enforces_b6_acceptance_1_2_3_4_5_7() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let _env_guard = crate::test_env::lock();
+        let base = if std::path::Path::new("/private/tmp").is_dir() {
+            std::path::PathBuf::from("/private/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let temp_root = base.join(format!("hm-b6-accept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
+
+        let previous_herdr_socket = std::env::var_os("HERDR_SOCKET_PATH");
+        unsafe {
+            std::env::set_var("HERDR_SOCKET_PATH", temp_root.join("absent-tui.sock"));
+        }
+        struct RestoreHerdrSocket(Option<std::ffi::OsString>);
+        impl Drop for RestoreHerdrSocket {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var("HERDR_SOCKET_PATH", v),
+                        None => std::env::remove_var("HERDR_SOCKET_PATH"),
+                    }
+                }
+            }
+        }
+        let _restore_herdr_socket = RestoreHerdrSocket(previous_herdr_socket);
+
+        let core_sock = temp_root.join("mock-core.sock");
+        let _core_sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let listener = UnixListener::bind(&core_sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let connections = Arc::new(AtomicUsize::new(0));
+        let read_a_calls = Arc::new(AtomicUsize::new(0));
+        let read_b_calls = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let t_conns = Arc::clone(&connections);
+        let t_read_a = Arc::clone(&read_a_calls);
+        let t_read_b = Arc::clone(&read_b_calls);
+        let t_stop = Arc::clone(&stop);
+        let core_id = "0123456789abcdef0123456789abcdef";
+
+        let server_thread = std::thread::spawn(move || {
+            let term_b = json!({
+                "address": "t2",
+                "created_ms": 1700000000002_u64,
+                "cwd": "/tmp",
+                "pid": 4202,
+                "rows": 40,
+                "cols": 120,
+                "state": "live",
+                "title": "secret-b",
+                "turn": 0,
+                "reported": false,
+                "keep": true
+            });
+            let term_a = json!({
+                "address": "t1",
+                "created_ms": 1700000000001_u64,
+                "cwd": "/tmp",
+                "pid": 4201,
+                "rows": 40,
+                "cols": 120,
+                "state": "live",
+                "title": "allowed-a",
+                "turn": 0,
+                "reported": false,
+                "keep": true
+            });
+            while !t_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        t_conns.fetch_add(1, Ordering::SeqCst);
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                            .unwrap();
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        loop {
+                            let mut line = String::new();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                                        break;
+                                    };
+                                    let id = req["id"].clone();
+                                    let method = req["method"].as_str().unwrap_or_default();
+                                    let reply = match method {
+                                        "hello" => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "generation": 1,
+                                                "version": "0.1.23-mock",
+                                                "core": {"id": core_id, "name": "mock-core"},
+                                                "framed": false,
+                                                "methods": ["hello", "server.status", "terminal.list", "terminal.get", "terminal.read"],
+                                                "features": []
+                                            }
+                                        }),
+                                        "terminal.list" => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "hidden_finished": 3,
+                                                "machines": [],
+                                                // B (t2) intentionally precedes A (t1) to test budget isolation.
+                                                "terminals": [term_b, term_a]
+                                            }
+                                        }),
+                                        "terminal.get" => {
+                                            let addr =
+                                                req["params"]["terminal"].as_str().unwrap_or("");
+                                            if addr == "t1" {
+                                                json!({"jsonrpc": "2.0", "id": id, "result": term_a})
+                                            } else if addr == "t2" {
+                                                json!({"jsonrpc": "2.0", "id": id, "result": term_b})
+                                            } else {
+                                                json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": id,
+                                                    "error": {"code": -32000, "message": "not found", "data": {"kind": "not_found"}}
+                                                })
+                                            }
+                                        }
+                                        "terminal.read" => {
+                                            let addr =
+                                                req["params"]["terminal"].as_str().unwrap_or("");
+                                            if addr == "t1" {
+                                                t_read_a.fetch_add(1, Ordering::SeqCst);
+                                                json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": id,
+                                                    "result": {
+                                                        "complete": true,
+                                                        "how": "screen",
+                                                        "text": "B6_SHARED_NEEDLE B6_ALLOWED_A_TOKEN\n"
+                                                    }
+                                                })
+                                            } else if addr == "t2" {
+                                                t_read_b.fetch_add(1, Ordering::SeqCst);
+                                                json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": id,
+                                                    "result": {
+                                                        "complete": true,
+                                                        "how": "screen",
+                                                        "text": "B6_SHARED_NEEDLE B6_SECRET_B_TOKEN\n"
+                                                    }
+                                                })
+                                            } else {
+                                                json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": id,
+                                                    "error": {"code": -32000, "message": "not found", "data": {"kind": "not_found"}}
+                                                })
+                                            }
+                                        }
+                                        _ => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": {"code": -32601, "message": "method not found"}
+                                        }),
+                                    };
+                                    let _ = writeln!(stream, "{reply}");
+                                    let _ = stream.flush();
+                                }
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::park_timeout(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let config_path = temp_root.join("config.json");
+        let write_config = |allowed_core_objects: Vec<&str>| {
+            let mut cfg = crate::config::Config {
+                runtime_herdr_core_socket: Some(core_sock.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            cfg.terminals.tmux.insert(
+                "secret".to_owned(),
+                temp_root
+                    .join("absent-secret-tmux.sock")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            cfg.terminals.remote_read_allowlist.insert(
+                "core".to_owned(),
+                crate::config::TerminalRemoteReadGrant {
+                    objects: allowed_core_objects
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                },
+            );
+            std::fs::write(&config_path, cfg.render()).unwrap();
+        };
+        write_config(vec!["t1"]);
+
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(temp_root.join("exec")).unwrap();
+        let state_store = Arc::new(std::sync::Mutex::new(
+            StateStore::open(temp_root.join("state.sqlite")).unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only(state_store.clone());
+        let skill = SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_path.clone(),
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let local_ctx = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("ws-b6-local"),
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        };
+        let relay_ctx = RuntimeContext {
+            caller_transport_is_relay: true,
+            ..local_ctx
+        };
+        let invoke = |ctx: &RuntimeContext<'_>,
+                      method: &str,
+                      params: Value,
+                      cr_id: Option<&str>| {
+            let mut arguments = json!({"method": method, "params": params});
+            if let Some(key) = cr_id {
+                arguments["client_request_id"] = json!(key);
+            }
+            let resp = handle(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1122,
+                    "method": "tools/call",
+                    "params": {"name": "herdr_call", "arguments": arguments}
+                }),
+                ctx,
+            )
+            .unwrap();
+            serde_json::from_str::<Value>(resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+
+        // ⑦ Loopback baseline: sees BOTH t2 and t1 plus unlisted endpoints.
+        let local_list = invoke(
+            &local_ctx,
+            crate::progressive_skills::TERMINAL_LIST_METHOD,
+            json!({}),
+            Some("cr-b6-list-local"),
+        );
+        assert_eq!(local_list["ok"], json!(true), "{local_list}");
+        let local_targets: Vec<&str> = local_list["terminals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["target"].as_str())
+            .collect();
+        assert_eq!(local_targets, vec!["core:t2", "core:t1"], "{local_list}");
+        let ref_b = local_list["terminals"][0]["terminal_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ref_a = local_list["terminals"][1]["terminal_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let local_ep_aliases: Vec<&str> = local_list["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["backend_instance"].as_str())
+            .collect();
+        assert!(
+            local_ep_aliases.contains(&"secret") && local_ep_aliases.contains(&"core"),
+            "loopback must remain unrestricted: {local_list}"
+        );
+
+        // ① Remote read of authorized object A succeeds (by target and by ref).
+        let remote_read_a = invoke(
+            &relay_ctx,
+            crate::progressive_skills::TERMINAL_READ_METHOD,
+            json!({"target": "core:t1"}),
+            None,
+        );
+        assert_eq!(remote_read_a["ok"], json!(true), "{remote_read_a}");
+        assert!(
+            remote_read_a["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("B6_ALLOWED_A_TOKEN"),
+            "{remote_read_a}"
+        );
+        let remote_read_a_ref = invoke(
+            &relay_ctx,
+            crate::progressive_skills::TERMINAL_READ_METHOD,
+            json!({"terminal_ref": ref_a}),
+            None,
+        );
+        assert_eq!(remote_read_a_ref["ok"], json!(true), "{remote_read_a_ref}");
+        assert_eq!(read_b_calls.load(Ordering::SeqCst), 0);
+
+        // ② Remote read of unlisted object B is refused without touching Core.
+        let conns_before_b = connections.load(Ordering::SeqCst);
+        let remote_read_b = invoke(
+            &relay_ctx,
+            crate::progressive_skills::TERMINAL_READ_METHOD,
+            json!({"target": "core:t2"}),
+            None,
+        );
+        assert_eq!(remote_read_b["ok"], json!(false), "{remote_read_b}");
+        assert_eq!(remote_read_b["code"], json!("remote_object_not_allowed"));
+        assert_eq!(remote_read_b["fallback_allowed"], json!(false));
+        assert_eq!(remote_read_b["delivery_state"], json!("not_delivered"));
+        let remote_read_b_ref = invoke(
+            &relay_ctx,
+            crate::progressive_skills::TERMINAL_READ_METHOD,
+            json!({"terminal_ref": ref_b}),
+            None,
+        );
+        assert_eq!(remote_read_b_ref["ok"], json!(false), "{remote_read_b_ref}");
+        assert_eq!(
+            remote_read_b_ref["code"],
+            json!("remote_object_not_allowed")
+        );
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            conns_before_b,
+            "refused remote read of B must never touch the backend socket"
+        );
+        assert_eq!(read_b_calls.load(Ordering::SeqCst), 0);
+
+        // ③ Remote bare/explicit list & search omit B from results, summaries, and budgets.
+        for list_params in [
+            json!({"limit": 1}),
+            json!({"backend_instance": "core", "limit": 1}),
+        ] {
+            let remote_list = invoke(
+                &relay_ctx,
+                crate::progressive_skills::TERMINAL_LIST_METHOD,
+                list_params.clone(),
+                None,
+            );
+            assert_eq!(
+                remote_list["ok"],
+                json!(true),
+                "{list_params}: {remote_list}"
+            );
+            assert_eq!(remote_list["partial_failures"], json!(0));
+            assert_eq!(remote_list["returned_count"], json!(1));
+            assert_eq!(remote_list["total_count"], json!(1));
+            assert_eq!(remote_list["truncated"], json!(false));
+            let eps = remote_list["endpoints"].as_array().unwrap();
+            assert_eq!(
+                eps.len(),
+                1,
+                "unlisted endpoints must be invisible: {remote_list}"
+            );
+            assert_eq!(eps[0]["backend_instance"], json!("core"));
+            assert_eq!(eps[0]["terminal_count"], json!(1));
+            assert_eq!(eps[0]["total_count"], json!(1));
+            assert_eq!(eps[0]["hidden_finished"], json!(0));
+            let terms = remote_list["terminals"].as_array().unwrap();
+            assert_eq!(terms.len(), 1);
+            assert_eq!(terms[0]["target"], json!("core:t1"));
+            assert!(
+                !remote_list.to_string().contains("core:t2"),
+                "{remote_list}"
+            );
+        }
+
+        // Explicit search on Core with max_panes=1: B precedes A in Core's list,
+        // yet B is filtered before budget and before any read RPC.
+        let remote_search_core = invoke(
+            &relay_ctx,
+            crate::progressive_skills::TERMINAL_SEARCH_METHOD,
+            json!({"backend_instance": "core", "query": "B6_SHARED_NEEDLE", "max_panes": 1}),
+            None,
+        );
+        assert_eq!(
+            remote_search_core["ok"],
+            json!(true),
+            "{remote_search_core}"
+        );
+        assert_eq!(remote_search_core["searched_panes"], json!(1));
+        assert_eq!(remote_search_core["panes_truncated"], json!(false));
+        assert_eq!(remote_search_core["match_count"], json!(1));
+        assert_eq!(remote_search_core["matches"][0]["target"], json!("core:t1"));
+        assert!(!remote_search_core.to_string().contains("B6_SECRET_B_TOKEN"));
+        assert_eq!(
+            read_b_calls.load(Ordering::SeqCst),
+            0,
+            "search must never read unlisted object B"
+        );
+
+        // Bare search respects G6 (Core excluded from bare search, unlisted tmux invisible).
+        let conns_before_bare_search = connections.load(Ordering::SeqCst);
+        let remote_bare_search = invoke(
+            &relay_ctx,
+            crate::progressive_skills::TERMINAL_SEARCH_METHOD,
+            json!({"query": "B6_SHARED_NEEDLE"}),
+            None,
+        );
+        assert_eq!(
+            remote_bare_search["ok"],
+            json!(true),
+            "{remote_bare_search}"
+        );
+        assert_eq!(remote_bare_search["searched_panes"], json!(0));
+        assert_eq!(remote_bare_search["matches"], json!([]));
+        assert_eq!(remote_bare_search["errors"], json!([]));
+        assert_eq!(connections.load(Ordering::SeqCst), conns_before_bare_search);
+
+        // ④ Settled client_request_id replay for B is refused BEFORE ledger lookup/replay.
+        let local_read_b = invoke(
+            &local_ctx,
+            crate::progressive_skills::TERMINAL_READ_METHOD,
+            json!({"target": "core:t2"}),
+            Some("cr-b6-obj-b"),
+        );
+        assert_eq!(local_read_b["ok"], json!(true), "{local_read_b}");
+        assert!(
+            local_read_b["text"]
+                .as_str()
+                .unwrap()
+                .contains("B6_SECRET_B_TOKEN")
+        );
+        let local_replay_b = invoke(
+            &local_ctx,
+            crate::progressive_skills::TERMINAL_READ_METHOD,
+            json!({"target": "core:t2"}),
+            Some("cr-b6-obj-b"),
+        );
+        assert_eq!(
+            local_replay_b["deduplicated"],
+            json!(true),
+            "{local_replay_b}"
+        );
+
+        let conns_before_replay = connections.load(Ordering::SeqCst);
+        let remote_replay_b = invoke(
+            &relay_ctx,
+            crate::progressive_skills::TERMINAL_READ_METHOD,
+            json!({"target": "core:t2"}),
+            Some("cr-b6-obj-b"),
+        );
+        assert_eq!(remote_replay_b["ok"], json!(false), "{remote_replay_b}");
+        assert_eq!(remote_replay_b["code"], json!("remote_object_not_allowed"));
+        assert!(remote_replay_b.get("deduplicated").is_none());
+        assert!(remote_replay_b.get("request_id").is_none());
+        assert!(remote_replay_b.get("text").is_none());
+        assert_eq!(connections.load(Ordering::SeqCst), conns_before_replay);
+
+        // Previously authorized remote caller whose B grant is later revoked also
+        // cannot replay its own settled client_request_id for B.
+        write_config(vec!["t1", "t2"]);
+        let remote_grant_b = invoke(
+            &relay_ctx,
+            crate::progressive_skills::TERMINAL_READ_METHOD,
+            json!({"target": "core:t2"}),
+            Some("cr-b6-revoked"),
+        );
+        assert_eq!(remote_grant_b["ok"], json!(true), "{remote_grant_b}");
+        write_config(vec!["t1"]);
+        let conns_before_revoked = connections.load(Ordering::SeqCst);
+        let remote_revoked_replay = invoke(
+            &relay_ctx,
+            crate::progressive_skills::TERMINAL_READ_METHOD,
+            json!({"target": "core:t2"}),
+            Some("cr-b6-revoked"),
+        );
+        assert_eq!(
+            remote_revoked_replay["code"],
+            json!("remote_object_not_allowed"),
+            "{remote_revoked_replay}"
+        );
+        assert!(remote_revoked_replay.get("deduplicated").is_none());
+        assert!(remote_revoked_replay.get("text").is_none());
+        assert_eq!(connections.load(Ordering::SeqCst), conns_before_revoked);
+
+        // Remote caller presenting loopback's settled `list` key must never
+        // receive loopback's B-containing summary.
+        let remote_local_list_key = invoke(
+            &relay_ctx,
+            crate::progressive_skills::TERMINAL_LIST_METHOD,
+            json!({}),
+            Some("cr-b6-list-local"),
+        );
+        assert!(
+            !remote_local_list_key.to_string().contains("core:t2"),
+            "remote caller must never receive loopback list summary: {remote_local_list_key}"
+        );
+
+        // ⑤ Explicitly selecting an unlisted endpoint fails closed with no fallback.
+        let conns_before_ep = connections.load(Ordering::SeqCst);
+        for alias in ["secret", "tui", "nonexistent"] {
+            for (method, params) in [
+                (
+                    crate::progressive_skills::TERMINAL_LIST_METHOD,
+                    json!({"backend_instance": alias}),
+                ),
+                (
+                    crate::progressive_skills::TERMINAL_READ_METHOD,
+                    json!({"backend_instance": alias, "target": "tmux:%0"}),
+                ),
+                (
+                    crate::progressive_skills::TERMINAL_SEARCH_METHOD,
+                    json!({"backend_instance": alias, "query": "B6_"}),
+                ),
+            ] {
+                let refused = invoke(&relay_ctx, method, params, None);
+                assert_eq!(refused["ok"], json!(false), "{alias}/{method}: {refused}");
+                assert_eq!(
+                    refused["code"],
+                    json!("remote_endpoint_not_allowed"),
+                    "{alias}/{method}: {refused}"
+                );
+                assert_eq!(refused["fallback_allowed"], json!(false));
+            }
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), conns_before_ep);
+
+        // ⑦ Non-goal guard: writes stay loopback-only even when targeting an
+        // allowlisted endpoint/object.
+        let conns_before_write = connections.load(Ordering::SeqCst);
+        for (verb, params) in [
+            (
+                crate::progressive_skills::TERMINAL_RUN_METHOD,
+                json!({"backend_instance": "core", "argv": ["echo", "hi"], "cwd": "/tmp"}),
+            ),
+            (
+                crate::progressive_skills::TERMINAL_SEND_METHOD,
+                json!({"target": "core:t1", "text": "hi", "if": "idle"}),
+            ),
+            (
+                crate::progressive_skills::TERMINAL_KEYS_METHOD,
+                json!({"target": "core:t1", "keys": ["a"]}),
+            ),
+        ] {
+            let refused = invoke(&relay_ctx, verb, params, None);
+            assert_eq!(refused["ok"], json!(false), "{verb}: {refused}");
+            assert_eq!(
+                refused["code"],
+                json!("local_loopback_required"),
+                "remote writes must stay loopback-only: {verb}: {refused}"
+            );
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), conns_before_write);
+
+        stop.store(true, Ordering::SeqCst);
+        server_thread.thread().unpark();
+        let _ = server_thread.join();
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 

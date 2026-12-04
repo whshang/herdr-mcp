@@ -1972,10 +1972,34 @@ pub(crate) async fn rex_terminal_readonly_call_within(
     params: Value,
     overall: Duration,
 ) -> Value {
-    match rex_terminal_readonly_call_inner(endpoint, operation, params, overall).await {
+    match rex_terminal_readonly_call_inner(endpoint, operation, params, overall, None).await {
         Ok(value) => value,
         Err(err) => err.to_terminal_json(operation),
     }
+}
+
+#[cfg(unix)]
+fn rex_session_has_allowed_object(
+    allowed_objects: Option<&std::collections::BTreeSet<String>>,
+    session_id: &str,
+) -> bool {
+    let Some(allowed) = allowed_objects else {
+        return true;
+    };
+    let prefix = format!("{session_id}/");
+    allowed.iter().any(|entry| entry.starts_with(&prefix))
+}
+
+#[cfg(unix)]
+fn rex_block_is_allowed(
+    allowed_objects: Option<&std::collections::BTreeSet<String>>,
+    session_id: &str,
+    block_id: &str,
+) -> bool {
+    let Some(allowed) = allowed_objects else {
+        return true;
+    };
+    allowed.contains(&format!("{session_id}/{block_id}"))
 }
 
 #[cfg(unix)]
@@ -1984,6 +2008,7 @@ async fn rex_terminal_readonly_call_inner(
     operation: &str,
     params: Value,
     overall: Duration,
+    allowed_objects: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<Value, RexError> {
     let machine = params.get("machine").and_then(Value::as_str);
     let result = match operation {
@@ -1991,10 +2016,26 @@ async fn rex_terminal_readonly_call_inner(
         // list is not exempt.
         "list" => {
             check_local_only(machine)?;
-            tokio::time::timeout(overall, op_list(endpoint, &params)).await
+            tokio::time::timeout(
+                overall,
+                op_list_with_scope(endpoint, &params, allowed_objects),
+            )
+            .await
         }
-        "read" => tokio::time::timeout(overall, op_read(endpoint, &params)).await,
-        "search" => tokio::time::timeout(overall, op_search(endpoint, &params)).await,
+        "read" => {
+            tokio::time::timeout(
+                overall,
+                op_read_with_scope(endpoint, &params, allowed_objects),
+            )
+            .await
+        }
+        "search" => {
+            tokio::time::timeout(
+                overall,
+                op_search_with_scope(endpoint, &params, allowed_objects),
+            )
+            .await
+        }
         other => return Err(refuse_write(other)),
     };
     match result {
@@ -2082,11 +2123,20 @@ fn generation_json(generation: &EndpointGeneration) -> Value {
     })
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 async fn op_list(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexError> {
+    op_list_with_scope(endpoint, params, None).await
+}
+
+#[cfg(unix)]
+async fn op_list_with_scope(
+    endpoint: &RexEndpoint,
+    params: &Value,
+    allowed_objects: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Value, RexError> {
     check_local_only(params.get("machine").and_then(Value::as_str))?;
     let mut session = open_read_session(endpoint).await?;
-    let result = op_list_inner(endpoint, &mut session).await;
+    let result = op_list_inner(endpoint, &mut session, allowed_objects).await;
     session.close().await;
     result
 }
@@ -2095,10 +2145,11 @@ async fn op_list(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexErr
 async fn op_list_inner(
     endpoint: &RexEndpoint,
     session: &mut ReadSession,
+    allowed_objects: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<Value, RexError> {
     let sessions = session.list_sessions().await?;
     let sessions_total = sessions.len();
-    let session_cap_hit = sessions_total > MAX_SESSIONS_PER_ENDPOINT;
+    let session_cap_hit = allowed_objects.is_none() && sessions_total > MAX_SESSIONS_PER_ENDPOINT;
     let mut out_sessions = Vec::new();
     // Block caps count across the whole endpoint, not per session: a server
     // with many small sessions must hit the same ceiling as one with a few
@@ -2109,7 +2160,23 @@ async fn op_list_inner(
     // the block cap stops enumeration early. Conflating them would exit
     // after the first session whenever a server has more than 32 sessions.
     let mut block_cap_hit = false;
-    for session_entry in sessions.iter().take(MAX_SESSIONS_PER_ENDPOINT) {
+    let candidate_sessions: Vec<&Value> = sessions
+        .iter()
+        .filter(|entry| {
+            let sid = entry
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            !sid.is_empty() && rex_session_has_allowed_object(allowed_objects, sid)
+        })
+        .collect();
+    let visible_sessions_total = candidate_sessions.len();
+    let filtered_session_cap_hit =
+        allowed_objects.is_some() && visible_sessions_total > MAX_SESSIONS_PER_ENDPOINT;
+    for session_entry in candidate_sessions
+        .into_iter()
+        .take(MAX_SESSIONS_PER_ENDPOINT)
+    {
         let session_id = session_entry
             .get("session_id")
             .and_then(Value::as_str)
@@ -2132,16 +2199,19 @@ async fn op_list_inner(
         let blocks = session.list_blocks(&session_id).await?;
         let mut out_blocks = Vec::new();
         for block in &blocks {
-            if total_blocks >= MAX_BLOCKS_PER_ENDPOINT || total_blocks >= MAX_BLOCKS_GLOBAL {
-                block_cap_hit = true;
-                break;
-            }
-            total_blocks += 1;
             let block_id = block
                 .get("block_id")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            if !rex_block_is_allowed(allowed_objects, &session_id, &block_id) {
+                continue;
+            }
+            if total_blocks >= MAX_BLOCKS_PER_ENDPOINT || total_blocks >= MAX_BLOCKS_GLOBAL {
+                block_cap_hit = true;
+                break;
+            }
+            total_blocks += 1;
             let block_json = json!({
                 "block_id": block_id,
                 "label": block.get("label").cloned().unwrap_or(Value::Null),
@@ -2159,13 +2229,15 @@ async fn op_list_inner(
         }
         // Hitting the block cap inside this session means every later
         // session would enumerate to nothing; stop the enumeration here.
-        out_sessions.push(json!({
-            "session_id": session_id,
-            "label": session_entry.get("label").cloned().unwrap_or(Value::Null),
-            "revision": revision,
-            "active_window_id": view.get("active_window_id").cloned().unwrap_or(Value::Null),
-            "blocks": out_blocks,
-        }));
+        if allowed_objects.is_none() || !out_blocks.is_empty() {
+            out_sessions.push(json!({
+                "session_id": session_id,
+                "label": session_entry.get("label").cloned().unwrap_or(Value::Null),
+                "revision": revision,
+                "active_window_id": view.get("active_window_id").cloned().unwrap_or(Value::Null),
+                "blocks": out_blocks,
+            }));
+        }
         if block_cap_hit {
             break;
         }
@@ -2182,8 +2254,8 @@ async fn op_list_inner(
         "host_id": session.host_id,
         "negotiated_revision": session.negotiated_revision,
         "sessions": out_sessions,
-        "truncated": session_cap_hit || block_cap_hit,
-        "sessions_total": sessions_total,
+        "truncated": session_cap_hit || filtered_session_cap_hit || block_cap_hit,
+        "sessions_total": if allowed_objects.is_some() { visible_sessions_total } else { sessions_total },
         "capabilities": capabilities_json(),
         "caps": {
             "max_blocks_per_endpoint": MAX_BLOCKS_PER_ENDPOINT,
@@ -2198,13 +2270,14 @@ async fn op_list_inner(
 /// merger can combine success payloads instead of flattening already-shaped
 /// errors.
 #[cfg(unix)]
-pub(crate) async fn rex_terminal_call_result(
+pub(crate) async fn rex_terminal_call_result_with_scope(
     endpoint: &RexEndpoint,
     operation: &str,
     params: Value,
     overall: Duration,
+    allowed_objects: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<Value, RexError> {
-    rex_terminal_readonly_call_inner(endpoint, operation, params, overall).await
+    rex_terminal_readonly_call_inner(endpoint, operation, params, overall, allowed_objects).await
 }
 
 // ---------------------------------------------------------------------------
@@ -2520,8 +2593,17 @@ pub(crate) async fn resolve_rex_target(
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 async fn op_read(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexError> {
+    op_read_with_scope(endpoint, params, None).await
+}
+
+#[cfg(unix)]
+async fn op_read_with_scope(
+    endpoint: &RexEndpoint,
+    params: &Value,
+    allowed_objects: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Value, RexError> {
     check_local_only(params.get("machine").and_then(Value::as_str))?;
     let object = params.as_object().cloned().unwrap_or_default();
     let read_params = clamp_read_params(
@@ -2542,6 +2624,15 @@ async fn op_read(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexErr
                 "read requires a block component: rex:session:<uuid>/block:<uuid>",
             )
         })?;
+        if !rex_block_is_allowed(allowed_objects, &target.session_id, &block_id) {
+            return Err(RexError::new(
+                "remote_object_not_allowed",
+                format!(
+                    "remote caller is not allowed to read object '{}/{}' on endpoint '{}'",
+                    target.session_id, block_id, endpoint.alias
+                ),
+            ));
+        }
         validate_expected_generation(
             &session,
             expected_generation,
@@ -2625,26 +2716,40 @@ async fn search_session_blocks(
     case_sensitive: bool,
     max_matches: usize,
     pane_cap: usize,
+    allowed_objects: Option<&std::collections::BTreeSet<String>>,
     matches_out: &mut Vec<Value>,
 ) -> Result<SessionSearchOutcome, RexError> {
     let blocks = session.list_blocks(session_id).await?;
-    let block_ids: Vec<String> = match block_id {
-        Some(block_id) => vec![block_id.to_owned()],
-        None => blocks
-            .iter()
-            .filter(|b| b.get("creator_name").and_then(Value::as_str) == Some(TERMINAL_CREATOR))
-            .filter_map(|b| {
-                b.get("block_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .take(pane_cap)
-            .collect(),
-    };
-    let terminal_blocks_total = blocks
+    let visible_terminal_block_ids: Vec<String> = blocks
         .iter()
         .filter(|b| b.get("creator_name").and_then(Value::as_str) == Some(TERMINAL_CREATOR))
-        .count();
+        .filter_map(|b| {
+            b.get("block_id")
+                .and_then(Value::as_str)
+                .filter(|bid| rex_block_is_allowed(allowed_objects, session_id, bid))
+                .map(str::to_string)
+        })
+        .collect();
+    let block_ids: Vec<String> = match block_id {
+        Some(block_id) => {
+            if !rex_block_is_allowed(allowed_objects, session_id, block_id) {
+                return Err(RexError::new(
+                    "remote_object_not_allowed",
+                    format!(
+                        "remote caller is not allowed to search object '{session_id}/{block_id}' on endpoint '{}'",
+                        endpoint.alias
+                    ),
+                ));
+            }
+            vec![block_id.to_owned()]
+        }
+        None => visible_terminal_block_ids
+            .iter()
+            .take(pane_cap)
+            .cloned()
+            .collect(),
+    };
+    let terminal_blocks_total = visible_terminal_block_ids.len();
     let panes_truncated = block_id.is_none() && terminal_blocks_total > block_ids.len();
 
     let mut matches_truncated = false;
@@ -2713,8 +2818,17 @@ async fn search_session_blocks(
     })
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 async fn op_search(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexError> {
+    op_search_with_scope(endpoint, params, None).await
+}
+
+#[cfg(unix)]
+async fn op_search_with_scope(
+    endpoint: &RexEndpoint,
+    params: &Value,
+    allowed_objects: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Value, RexError> {
     check_local_only(params.get("machine").and_then(Value::as_str))?;
     let object = params.as_object().cloned().unwrap_or_default();
     // Unified contract: `query` is a literal substring (never a regex),
@@ -2798,17 +2912,26 @@ async fn op_search(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexE
             let mut truncated_panes = 0usize;
             let mut panes_truncated = false;
             let mut searched_panes = 0usize;
-            let sessions_total = sessions.len();
-            let session_ids: Vec<String> = sessions
+            let candidate_session_ids: Vec<String> = sessions
                 .iter()
-                .take(MAX_SESSIONS_PER_ENDPOINT)
                 .filter_map(|entry| {
                     let session_id = entry
                         .get("session_id")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    (!session_id.is_empty()).then(|| session_id.to_string())
+                    (!session_id.is_empty()
+                        && rex_session_has_allowed_object(allowed_objects, session_id))
+                    .then(|| session_id.to_string())
                 })
+                .collect();
+            let sessions_total = if allowed_objects.is_some() {
+                candidate_session_ids.len()
+            } else {
+                sessions.len()
+            };
+            let session_ids: Vec<String> = candidate_session_ids
+                .into_iter()
+                .take(MAX_SESSIONS_PER_ENDPOINT)
                 .collect();
             let mut searched_sessions = 0usize;
             'outer: for session_id in &session_ids {
@@ -2825,6 +2948,7 @@ async fn op_search(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexE
                     case_sensitive,
                     max_matches,
                     max_panes.saturating_sub(searched_panes).max(1),
+                    allowed_objects,
                     &mut matches_out,
                 )
                 .await?;
@@ -2894,6 +3018,7 @@ async fn op_search(endpoint: &RexEndpoint, params: &Value) -> Result<Value, RexE
             case_sensitive,
             max_matches,
             max_panes,
+            allowed_objects,
             &mut matches_out,
         )
         .await?;

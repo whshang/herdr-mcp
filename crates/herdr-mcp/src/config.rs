@@ -82,6 +82,28 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalRemoteReadGrant {
+    /// Allowed canonical object IDs on this endpoint, or `["*"]` to allow
+    /// every object on this endpoint. Must be non-empty.
+    ///
+    /// Canonical forms (optional scheme prefix accepted):
+    /// - `core`: `<address>` or `core:<address>` (e.g. `t7`)
+    /// - `tui`: `<pane_id>` or `tui:<pane_id>` (e.g. `w1:p1`)
+    /// - `tmux`: `%<N>` or `tmux:%<N>` (e.g. `%0`)
+    /// - `rex`: `session:<id>/block:<id>` or `rex:session:<id>/block:<id>`
+    pub objects: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum TerminalBackendKind {
+    Core,
+    Tui,
+    Tmux,
+    Rex,
+}
+
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TerminalsConfig {
     /// Registered local tmux endpoints: alias -> absolute Unix socket path.
@@ -93,11 +115,19 @@ pub struct TerminalsConfig {
     /// in both backends (enforced by validation).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rex: BTreeMap<String, String>,
+    /// Config-declared endpoint/object allowlist for non-loopback (Edge/relay)
+    /// callers of `herdr_mcp.terminal.{list,read,search}` (#1122 / B6).
+    ///
+    /// Empty by default (non-loopback callers are refused fail-closed with
+    /// `local_loopback_required`). Terminal writes are never admitted by this
+    /// allowlist and remain local-loopback-only.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub remote_read_allowlist: BTreeMap<String, TerminalRemoteReadGrant>,
 }
 
 impl TerminalsConfig {
     pub fn is_empty(&self) -> bool {
-        self.tmux.is_empty() && self.rex.is_empty()
+        self.tmux.is_empty() && self.rex.is_empty() && self.remote_read_allowlist.is_empty()
     }
 }
 
@@ -694,6 +724,140 @@ fn validate_config(config: &Config) -> Result<(), String> {
             return Err(format!(
                 "terminal endpoint alias '{alias}' is registered in both terminals.tmux and terminals.rex; aliases must be unique across backends"
             ));
+        }
+    }
+    validate_terminal_remote_read_allowlist(&config.terminals)?;
+    Ok(())
+}
+
+pub(crate) const TERMINAL_REMOTE_ALLOWLIST_MAX_OBJECTS: usize = 256;
+
+pub(crate) fn resolve_remote_allowlist_backend_kind(
+    terminals: &TerminalsConfig,
+    alias: &str,
+) -> Result<TerminalBackendKind, String> {
+    let in_core = alias == crate::core_terminal::CORE_BUILTIN_ALIAS;
+    let in_tui = alias == crate::tui_terminal::TUI_BUILTIN_ALIAS;
+    let in_tmux = terminals.tmux.contains_key(alias);
+    let in_rex = terminals.rex.contains_key(alias);
+    let matches =
+        usize::from(in_core) + usize::from(in_tui) + usize::from(in_tmux) + usize::from(in_rex);
+    if matches == 0 {
+        return Err(format!(
+            "terminals.remote_read_allowlist endpoint '{alias}' is not a built-in ('core'/'tui') or registered tmux/rex endpoint"
+        ));
+    }
+    if matches > 1 {
+        return Err(format!(
+            "terminals.remote_read_allowlist endpoint '{alias}' is ambiguous across multiple backends"
+        ));
+    }
+    if in_core {
+        Ok(TerminalBackendKind::Core)
+    } else if in_tui {
+        Ok(TerminalBackendKind::Tui)
+    } else if in_tmux {
+        Ok(TerminalBackendKind::Tmux)
+    } else {
+        Ok(TerminalBackendKind::Rex)
+    }
+}
+
+pub(crate) fn normalize_remote_allowlist_object_id(
+    kind: TerminalBackendKind,
+    alias: &str,
+    raw: &str,
+) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > 256 || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!(
+            "terminals.remote_read_allowlist.{alias} object entry '{raw}' must be 1..=256 bytes without whitespace or control characters"
+        ));
+    }
+    match kind {
+        TerminalBackendKind::Core => {
+            let stripped = raw.strip_prefix("core:").unwrap_or(raw);
+            crate::core_terminal::parse_core_target(&format!("core:{stripped}")).map_err(|err| {
+                format!(
+                    "terminals.remote_read_allowlist.{alias} invalid core object '{raw}': {}",
+                    err.message
+                )
+            })
+        }
+        TerminalBackendKind::Tui => {
+            let stripped = raw.strip_prefix("tui:").unwrap_or(raw);
+            crate::tui_terminal::parse_tui_target(&format!("tui:{stripped}")).map_err(|err| {
+                format!(
+                    "terminals.remote_read_allowlist.{alias} invalid tui object '{raw}': {}",
+                    err.message
+                )
+            })
+        }
+        TerminalBackendKind::Tmux => {
+            let stripped = raw.strip_prefix("tmux:").unwrap_or(raw);
+            let Some(digits) = stripped.strip_prefix('%') else {
+                return Err(format!(
+                    "terminals.remote_read_allowlist.{alias} tmux object '{raw}' must be a canonical pane id ('%<N>' or 'tmux:%<N>')"
+                ));
+            };
+            if digits.is_empty() || digits.len() > 20 || !digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(format!(
+                    "terminals.remote_read_allowlist.{alias} tmux object '{raw}' must be a canonical pane id ('%<N>' or 'tmux:%<N>')"
+                ));
+            }
+            Ok(stripped.to_owned())
+        }
+        TerminalBackendKind::Rex => {
+            let stripped = raw.strip_prefix("rex:").unwrap_or(raw);
+            match crate::rex_terminal::parse_rex_target_selector(&format!("rex:{stripped}")) {
+                Ok(crate::rex_terminal::RexTargetSelector::CanonicalBlock {
+                    session_id,
+                    block_id,
+                }) => Ok(format!("{session_id}/{block_id}")),
+                Ok(_) => Err(format!(
+                    "terminals.remote_read_allowlist.{alias} rex object '{raw}' must be a canonical block id ('session:<id>/block:<id>' or 'rex:session:<id>/block:<id>')"
+                )),
+                Err(err) => Err(format!(
+                    "terminals.remote_read_allowlist.{alias} invalid rex object '{raw}': {}",
+                    err.message
+                )),
+            }
+        }
+    }
+}
+
+fn validate_terminal_remote_read_allowlist(terminals: &TerminalsConfig) -> Result<(), String> {
+    for (alias, grant) in &terminals.remote_read_allowlist {
+        validate_terminal_endpoint_alias(alias, "terminals.remote_read_allowlist")?;
+        let kind = resolve_remote_allowlist_backend_kind(terminals, alias)?;
+        if grant.objects.is_empty() {
+            return Err(format!(
+                "terminals.remote_read_allowlist.{alias}.objects must not be empty; declare canonical object ids or ['*']"
+            ));
+        }
+        if grant.objects.len() > TERMINAL_REMOTE_ALLOWLIST_MAX_OBJECTS {
+            return Err(format!(
+                "terminals.remote_read_allowlist.{alias}.objects exceeds {TERMINAL_REMOTE_ALLOWLIST_MAX_OBJECTS} entries"
+            ));
+        }
+        let has_wildcard = grant.objects.iter().any(|entry| entry == "*");
+        if has_wildcard {
+            if grant.objects.len() > 1 {
+                return Err(format!(
+                    "terminals.remote_read_allowlist.{alias}.objects wildcard '*' must be the sole entry"
+                ));
+            }
+            continue;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in &grant.objects {
+            let normalized = normalize_remote_allowlist_object_id(kind, alias, entry)?;
+            if !seen.insert(normalized) {
+                return Err(format!(
+                    "terminals.remote_read_allowlist.{alias}.objects contains duplicate object '{entry}'"
+                ));
+            }
         }
     }
     Ok(())
@@ -1465,6 +1629,79 @@ device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
             assert!(
                 parse_json(unknown_top, &InstanceId::default_instance()).is_err(),
                 "expected unknown top-level config to fail closed: {unknown_top}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminals_remote_read_allowlist_round_trips_and_validates_endpoints_and_objects() {
+        let mut cfg = Config::default();
+        cfg.terminals
+            .tmux
+            .insert("work".to_owned(), "/tmp/tmux-work.sock".to_owned());
+        cfg.terminals
+            .rex
+            .insert("local".to_owned(), "/tmp/rex-local.sock".to_owned());
+        cfg.terminals.remote_read_allowlist.insert(
+            "core".to_owned(),
+            TerminalRemoteReadGrant {
+                objects: vec!["t1".to_owned(), "core:machine/t2".to_owned()],
+            },
+        );
+        cfg.terminals.remote_read_allowlist.insert(
+            "tui".to_owned(),
+            TerminalRemoteReadGrant {
+                objects: vec!["w1:p1".to_owned()],
+            },
+        );
+        cfg.terminals.remote_read_allowlist.insert(
+            "work".to_owned(),
+            TerminalRemoteReadGrant {
+                objects: vec!["%0".to_owned(), "tmux:%12".to_owned()],
+            },
+        );
+        cfg.terminals.remote_read_allowlist.insert(
+            "local".to_owned(),
+            TerminalRemoteReadGrant {
+                objects: vec![
+                    "session:11111111-1111-1111-1111-111111111111/block:22222222-2222-2222-2222-222222222222"
+                        .to_owned(),
+                ],
+            },
+        );
+        let rendered = cfg.render();
+        assert!(rendered.contains("\"remote_read_allowlist\""));
+        assert_eq!(
+            parse_json(&rendered, &InstanceId::default_instance()).unwrap(),
+            cfg
+        );
+
+        // Endpoint-level wildcard `["*"]` is valid on built-in and registered endpoints.
+        let wildcard_json = r#"{"terminals":{"remote_read_allowlist":{"core":{"objects":["*"]}}}}"#;
+        assert!(parse_json(wildcard_json, &InstanceId::default_instance()).is_ok());
+
+        for invalid in [
+            // Unregistered endpoint alias fails closed.
+            r#"{"terminals":{"remote_read_allowlist":{"ghost":{"objects":["*"]}}}}"#,
+            // Empty objects list fails closed.
+            r#"{"terminals":{"remote_read_allowlist":{"core":{"objects":[]}}}}"#,
+            // Mixing wildcard with explicit ids fails closed.
+            r#"{"terminals":{"remote_read_allowlist":{"core":{"objects":["*","t1"]}}}}"#,
+            // Duplicate after canonical normalization fails closed.
+            r#"{"terminals":{"remote_read_allowlist":{"core":{"objects":["t1","core:t1"]}}}}"#,
+            // Mutable tmux human selector is rejected in allowlist.
+            r#"{"terminals":{"tmux":{"work":"/tmp/tmux.sock"},"remote_read_allowlist":{"work":{"objects":["dev:0.1"]}}}}"#,
+            // Non-canonical TUI object is rejected.
+            r#"{"terminals":{"remote_read_allowlist":{"tui":{"objects":["@role"]}}}}"#,
+            // Session-only or human-label Rex entry is rejected.
+            r#"{"terminals":{"rex":{"local":"/tmp/rex.sock"},"remote_read_allowlist":{"local":{"objects":["session:11111111-1111-1111-1111-111111111111"]}}}}"#,
+            r#"{"terminals":{"rex":{"local":"/tmp/rex.sock"},"remote_read_allowlist":{"local":{"objects":["local/my-session/my-block"]}}}}"#,
+            // Unknown field inside grant fails closed (deny_unknown_fields).
+            r#"{"terminals":{"remote_read_allowlist":{"core":{"objects":["t1"],"allow_write":true}}}}"#,
+        ] {
+            assert!(
+                parse_json(invalid, &InstanceId::default_instance()).is_err(),
+                "expected invalid remote_read_allowlist config: {invalid}"
             );
         }
     }

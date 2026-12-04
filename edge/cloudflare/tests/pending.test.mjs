@@ -396,3 +396,37 @@ test("limits: classifyOp only marks known-read ops retryable", () => {
   assert.equal(classifyRequestOp("herdr_call", { method: "pane.wait_for_output.extra" }), "mutating");
   assert.equal(classifyRequestOp("herdr_call", { method: "workspace.list" }), "mutating");
 });
+
+test("user sees terminal reads classified as read and writes kept mutating | Given Edge classifyRequestOp for herdr_call terminal methods | When classifying terminal list/read/search versus write and unknown verbs | Then only the three read methods return read and all writes stay mutating", () => {
+  for (const readMethod of [
+    "herdr_mcp.terminal.list",
+    "herdr_mcp.terminal.read",
+    "herdr_mcp.terminal.search",
+  ]) {
+    assert.equal(
+      classifyRequestOp("herdr_call", { method: readMethod, params: {} }),
+      "read",
+      `${readMethod} should classify as read`,
+    );
+  }
+  for (const writeOrUnknownMethod of [
+    "herdr_mcp.terminal.run",
+    "herdr_mcp.terminal.send",
+    "herdr_mcp.terminal.keys",
+    "herdr_mcp.terminal.write",
+    "herdr_mcp.terminal.send_keys",
+    "herdr_mcp.terminal.send_text",
+    "herdr_mcp.terminal.exec",
+    "herdr_mcp.terminal.close",
+    "herdr_mcp.terminal.kill",
+    "herdr_mcp.terminal.read.extra",
+    "herdr_mcp.terminal.list.extra",
+    "herdr_mcp.terminal.search.extra",
+  ]) {
+    assert.equal(
+      classifyRequestOp("herdr_call", { method: writeOrUnknownMethod, params: {} }),
+      "mutating",
+      `${writeOrUnknownMethod} must stay mutating`,
+    );
+  }
+});

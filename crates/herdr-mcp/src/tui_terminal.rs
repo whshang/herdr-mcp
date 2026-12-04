@@ -56,8 +56,8 @@ const SEARCH_LINE_EXCERPT_MAX_BYTES: usize = 512;
 /// Built-in Herdr TUI endpoint resolution state supplied to `terminal_router`.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) enum TuiEndpointConfig {
-    /// Omitted by legacy tmux/rex/core-only test entrypoints.
-    #[cfg(test)]
+    /// Omitted by callers where built-in TUI is excluded (e.g., remote
+    /// allowlist projection or core/tmux/rex-only test entrypoints).
     Disabled,
     /// Built-in TUI endpoint bound to a resolved local socket path (`paths.rs`).
     Configured(PathBuf),
@@ -68,7 +68,6 @@ pub(crate) enum TuiEndpointConfig {
 impl TuiEndpointConfig {
     pub(crate) fn is_enabled(&self) -> bool {
         match self {
-            #[cfg(test)]
             Self::Disabled => false,
             Self::Configured(_) | Self::Unconfigured(_) => true,
         }
@@ -1053,7 +1052,6 @@ pub(crate) fn handle_read(
         TuiEndpointConfig::Unconfigured(reason) => {
             return TuiError::new("herdr_tui_socket_unconfigured", reason).into_json(method);
         }
-        #[cfg(test)]
         TuiEndpointConfig::Disabled => {
             return TuiError::new(
                 "endpoint_not_registered",
@@ -1156,7 +1154,6 @@ pub(crate) fn handle_search_single(
         TuiEndpointConfig::Unconfigured(reason) => {
             return TuiError::new("herdr_tui_socket_unconfigured", reason).into_json(method);
         }
-        #[cfg(test)]
         TuiEndpointConfig::Disabled => {
             return TuiError::new(
                 "endpoint_not_registered",
@@ -1282,6 +1279,7 @@ pub(crate) fn handle_search_endpoint(
     max_matches: usize,
     max_panes: usize,
     deadline: Instant,
+    allowed_objects: Option<&std::collections::BTreeSet<String>>,
 ) -> Value {
     let method = TERMINAL_SEARCH_METHOD;
     let socket_path = match tui_config {
@@ -1289,7 +1287,6 @@ pub(crate) fn handle_search_endpoint(
         TuiEndpointConfig::Unconfigured(reason) => {
             return TuiError::new("herdr_tui_socket_unconfigured", reason).into_json(method);
         }
-        #[cfg(test)]
         TuiEndpointConfig::Disabled => {
             return TuiError::new(
                 "endpoint_not_registered",
@@ -1304,15 +1301,26 @@ pub(crate) fn handle_search_endpoint(
         Err(err) => return err.into_json(method),
     };
 
+    // Filter unlisted panes before applying `max_panes` or reading any body
+    // so remote-inaccessible panes never consume budget or appear in summaries.
+    let visible_panes: Vec<TuiPaneRecord> = match allowed_objects {
+        Some(allowed) => listed
+            .panes
+            .into_iter()
+            .filter(|record| allowed.contains(&record.pane_id))
+            .collect(),
+        None => listed.panes,
+    };
+
     let mut matches: Vec<Value> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
     let mut searched_panes = 0usize;
     let mut truncated_panes = 0usize;
     let mut matches_truncated = false;
-    let mut panes_truncated = listed.panes.len() > max_panes;
+    let mut panes_truncated = visible_panes.len() > max_panes;
     let mut deadline_exceeded = false;
 
-    for record in listed.panes.into_iter().take(max_panes) {
+    for record in visible_panes.into_iter().take(max_panes) {
         if Instant::now() >= deadline {
             deadline_exceeded = true;
             panes_truncated = true;
