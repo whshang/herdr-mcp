@@ -2,7 +2,7 @@
 
 ## Unreleased (post-v1.4.0)
 
-（暂无内容——下一个版本周期开始累计）
+- 更新状态库保留旧格式直至新运行时安装并通过健康检查。`herdr-mcp update repair` 可归档版本过高的更新库，`herdr-mcp update cleanup-major-backup` 可归档已失效的大版本回滚备份；两条命令都会报告归档位置并保留原数据。
 
 ## v1.4.0 — 2026-12-03
 

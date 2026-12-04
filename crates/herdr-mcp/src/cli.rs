@@ -576,6 +576,8 @@ pub enum UpdateCommand {
     },
     MajorApply,
     MajorRollback,
+    CleanupMajorBackup,
+    Repair,
     Auto,
     Status,
     Worker {
@@ -3059,6 +3061,10 @@ fn parse_update(args: &[String]) -> Result<Command, String> {
         [subcommand] if subcommand == "major-rollback" => {
             Ok(Command::Update(UpdateCommand::MajorRollback))
         }
+        [subcommand] if subcommand == "cleanup-major-backup" => {
+            Ok(Command::Update(UpdateCommand::CleanupMajorBackup))
+        }
+        [subcommand] if subcommand == "repair" => Ok(Command::Update(UpdateCommand::Repair)),
         [subcommand] if subcommand == "auto" => Ok(Command::Update(UpdateCommand::Auto)),
         [subcommand] if subcommand == "status" => Ok(Command::Update(UpdateCommand::Status)),
         [subcommand, flag, value] if subcommand == "worker" && flag == "--job" => {
@@ -3329,6 +3335,8 @@ User path:\n\
   herdr-mcp automation rotate <client-id> --confirm\n\
   herdr-mcp automation revoke <client-id> --confirm\n\
   herdr-mcp update [check [--manifest URL]|apply [--manifest URL] [--with-worker]|major-apply|major-rollback|auto|status]\n\
+  herdr-mcp update cleanup-major-backup  Archive obsolete major-upgrade rollback material\n\
+  herdr-mcp update repair                Archive a newer incompatible update store\n\
       apply updates the Runtime only; Worker updates stay a separate operator-run `herdr-mcp worker update`.\n\
       --with-worker chains that Worker update, but only from an interactive terminal.\n\
   herdr-mcp extension standalone <install [--ref REF] [--path PATH]|status>\n\

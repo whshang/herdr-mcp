@@ -202,6 +202,21 @@ pub fn run(command: UpdateCommand) -> Result<ExitCode, String> {
         } => apply(manifest_url.as_deref(), with_worker),
         UpdateCommand::MajorApply => major_apply(),
         UpdateCommand::MajorRollback => major_rollback(),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        UpdateCommand::CleanupMajorBackup | UpdateCommand::Repair => {
+            let paths = RuntimePaths::discover()?;
+            let archived = if command == UpdateCommand::Repair {
+                crate::updater_store::repair(&paths)?
+            } else {
+                cleanup_major_backup(&paths)?
+            };
+            print_json(&json!({"ok": true, "archived": archived}))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        UpdateCommand::CleanupMajorBackup | UpdateCommand::Repair => {
+            Err("update maintenance requires macOS or Linux".into())
+        }
         UpdateCommand::Auto => auto(),
         UpdateCommand::Status => status(),
         UpdateCommand::Worker { job_id } => worker(&job_id),
@@ -1460,6 +1475,7 @@ fn major_apply() -> Result<ExitCode, String> {
         }
         let paths = RuntimePaths::discover()?;
         let state_path = paths.config_dir.join("state.db");
+        let _guard = crate::updater_store::maintenance_lock(&paths, false)?;
         let live_schema = read_raw_state_schema(&state_path)?
             .ok_or_else(|| format!("state database is missing: {}", state_path.display()))?;
         if live_schema == SCHEMA_VERSION {
@@ -1566,6 +1582,7 @@ fn major_rollback() -> Result<ExitCode, String> {
     {
         refuse_major_upgrade_inside_managed_exec()?;
         let paths = RuntimePaths::discover()?;
+        let _guard = crate::updater_store::maintenance_lock(&paths, false)?;
         let record = load_major_upgrade_record(&paths)?
             .ok_or_else(|| "no major-upgrade rollback backup is available".to_owned())?;
         validate_major_upgrade_record(&paths, &record)?;
@@ -1607,6 +1624,52 @@ fn refuse_major_upgrade_inside_managed_exec() -> Result<(), String> {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn major_upgrade_dir(paths: &RuntimePaths) -> PathBuf {
     paths.config_dir.join("backups").join("major-upgrade-v1")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn cleanup_major_backup(paths: &RuntimePaths) -> Result<PathBuf, String> {
+    let _guard = crate::updater_store::maintenance_lock(paths, true)?;
+    let db = fs::canonicalize(paths.config_dir.join("update"))
+        .map_err(|e| e.to_string())?
+        .join("state.db");
+    if db.try_exists().map_err(|e| e.to_string())? {
+        let conn = Connection::open_with_flags(
+            db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|e| e.to_string())?;
+        crate::updater_store::refuse_active_job(&conn)?;
+    }
+    let dir = major_upgrade_dir(paths);
+    let parent = paths.config_dir.join("backups");
+    for path in [&parent, &dir] {
+        if !fs::symlink_metadata(path)
+            .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?
+            .is_dir()
+        {
+            return Err("expected a real backup directory".into());
+        }
+    }
+    let record_path = major_upgrade_record_path(paths);
+    match fs::symlink_metadata(&record_path) {
+        Ok(meta) if meta.is_file() => {
+            let refusal = |detail: String| format!("cannot verify rollback eligibility: {detail}; inspect before using herdr-mcp update major-rollback");
+            let record = load_major_upgrade_record(paths).map_err(refusal)?.ok_or_else(|| refusal("rollback record unavailable".into()))?;
+            let live = read_raw_state_schema(&paths.config_dir.join("state.db")).map_err(refusal)?;
+            if record.record_version != MAJOR_UPGRADE_RECORD_VERSION
+                || record.source_state_schema <= 0
+                || record.target_state_schema <= record.source_state_schema
+                || live.is_none_or(|live| live <= record.target_state_schema) {
+                return Err("rollback may still be possible; use herdr-mcp update major-rollback".into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        _ => return Err("cannot verify major-upgrade rollback record; inspect before using herdr-mcp update major-rollback".into()),
+    }
+    let archive = crate::updater_store::archive_dir(&parent, "major-upgrade-archive")?
+        .join("major-upgrade-v1");
+    fs::rename(dir, &archive).map_err(|e| format!("cannot archive major-upgrade backup: {e}"))?;
+    Ok(archive)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1789,7 +1852,7 @@ fn prepare_schema_upgrade_record(
         || major_upgrade_record_path(paths).exists()
     {
         return Err(format!(
-            "major-upgrade rollback material already exists under {}; run major-rollback or inspect it before retrying",
+            "major-upgrade rollback material already exists under {}; run herdr-mcp update cleanup-major-backup to archive obsolete material",
             dir.display()
         ));
     }
@@ -1837,7 +1900,7 @@ fn snapshot_schema_upgrade_record(
     let source_binary = major_upgrade_source_binary_path(paths);
     if backup.exists() || source_binary.exists() || major_upgrade_record_path(paths).exists() {
         return Err(format!(
-            "major-upgrade rollback material already exists under {}; run major-rollback or inspect it before retrying",
+            "major-upgrade rollback material already exists under {}; run herdr-mcp update cleanup-major-backup to archive obsolete material",
             dir.display()
         ));
     }
@@ -2663,7 +2726,7 @@ fn worker(job_id: &str) -> Result<ExitCode, String> {
                     "[herdr-mcp update] The macOS Documents prompt is still unanswered; the Chrome load-path alias was not probed again, so the extension may report load_path_ready=false until `herdr-mcp extension standalone status` can confirm it."
                 );
             }
-            store.update_update_job(job_id, "succeeded", Some(&detail), None, now_ms_i64())?;
+            store.finish_install(job_id, &detail, now_ms_i64())?;
             crate::local_agent_skill::sync_after_install_best_effort();
             cleanup_staging(&binary);
             Ok(ExitCode::SUCCESS)
@@ -4049,7 +4112,16 @@ mod tests {
         let live = Connection::open(&state).unwrap();
         live.execute("UPDATE sentinel SET value='later-write'", [])
             .unwrap();
-        assert!(prepare_major_upgrade_record(&paths, &state).is_err());
+        assert!(
+            prepare_major_upgrade_record(&paths, &state)
+                .unwrap_err()
+                .contains("herdr-mcp update cleanup-major-backup")
+        );
+        assert!(
+            cleanup_major_backup(&paths)
+                .unwrap_err()
+                .contains("herdr-mcp update major-rollback")
+        );
         let value: String = live
             .query_row("SELECT value FROM sentinel", [], |row| row.get(0))
             .unwrap();
@@ -4058,6 +4130,20 @@ mod tests {
             "a retry must not stop or reuse old material"
         );
         drop(live);
+        Connection::open(&state)
+            .unwrap()
+            .execute(
+                "UPDATE meta SET value=?1 WHERE key='schema_version'",
+                [(SCHEMA_VERSION + 1).to_string()],
+            )
+            .unwrap();
+        let archived = cleanup_major_backup(&paths).unwrap();
+        assert!(archived.join("rollback.json").is_file());
+        assert_eq!(
+            sha256_file(&archived.join("source-herdr-mcp"), BINARY_MAX_BYTES).unwrap(),
+            active_sha256
+        );
+        assert!(!major_upgrade_dir(&paths).exists());
         fs::remove_dir_all(root).ok();
     }
 
