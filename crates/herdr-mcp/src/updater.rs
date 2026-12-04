@@ -49,7 +49,7 @@ mod release_plan;
 
 use release_plan::{
     OlderRelease, OlderReleasePolicy, ReleaseAsset, ReleaseDiscovery, ReleasePlan,
-    StateSchemaMigration, fetch_release_plan,
+    StateSchemaMigration, UpgradeLadder, UpgradeRefusal, fetch_release_plan,
 };
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -223,22 +223,81 @@ pub fn run(command: UpdateCommand) -> Result<ExitCode, String> {
     }
 }
 
+fn report_upgrade_ladder(ladder: &UpgradeLadder, installing: bool) {
+    let Some(first) = ladder.steps.first() else {
+        return;
+    };
+    if installing {
+        eprintln!(
+            "[herdr-mcp update] {} is not reachable in one hop. This command installs {} only.",
+            ladder.target_tag, first.tag
+        );
+    } else {
+        eprintln!(
+            "[herdr-mcp update] {} is not reachable in one hop. The next reachable release is {}.",
+            ladder.target_tag, first.tag
+        );
+    }
+    eprintln!("[herdr-mcp update] Upgrade ladder, one command at a time:");
+    for (index, step) in ladder.steps.iter().enumerate() {
+        eprintln!("[herdr-mcp update] {}. {}", index + 1, step.command);
+    }
+}
+
+fn attach_upgrade_ladder(payload: &mut Value, ladder: Option<&UpgradeLadder>) {
+    let Some(ladder) = ladder else {
+        return;
+    };
+    let Some(object) = payload.as_object_mut() else {
+        return;
+    };
+    object.insert("target_version".to_owned(), json!(ladder.target_version));
+    object.insert("target_tag".to_owned(), json!(ladder.target_tag));
+    object.insert("upgrade_ladder".to_owned(), ladder.json());
+}
+
+fn update_unreachable_payload(channel: UpdateChannel, refusal: &UpgradeRefusal) -> Value {
+    json!({
+        "ok": false,
+        "code": "update_unreachable",
+        "update_channel": channel.as_str(),
+        "target_version": refusal.target_version,
+        "target_tag": refusal.target_tag,
+        "local_contract_epoch": refusal.local_epoch,
+        "local_state_schema": refusal.local_schema,
+        "message": refusal.message,
+        "upgrade_ladder": [],
+        "update_queued": false,
+        "next_action": refusal.next_action,
+    })
+}
+
 fn check(manifest_override: Option<&str>) -> Result<ExitCode, String> {
     let channel = load_update_channel()?;
-    let plan = match fetch_release_plan(manifest_override, channel, OlderReleasePolicy::Refuse)
-        .map_err(|error| update_check_indeterminate_error(&error))?
-    {
-        ReleaseDiscovery::Ready(plan) => *plan,
-        // `Refuse` never classifies an older release; keep the operator-facing
-        // downgrade refusal if that policy ever changes.
-        ReleaseDiscovery::Older(older) => {
-            return Err(format!(
-                "release {} is older than current {}; refusing downgrade",
-                older.version,
-                current_version()?
-            ));
-        }
-    };
+    let (plan, bridge_ladder) =
+        match fetch_release_plan(manifest_override, channel, OlderReleasePolicy::Refuse)
+            .map_err(|error| update_check_indeterminate_error(&error))?
+        {
+            ReleaseDiscovery::Ready(plan) => (*plan, None),
+            ReleaseDiscovery::Bridge { plan, ladder } => {
+                report_upgrade_ladder(&ladder, false);
+                (*plan, Some(ladder))
+            }
+            // `Refuse` never classifies an older release; keep the operator-facing
+            // downgrade refusal if that policy ever changes.
+            ReleaseDiscovery::Older(older) => {
+                return Err(format!(
+                    "release {} is older than current {}; refusing downgrade",
+                    older.version,
+                    current_version()?
+                ));
+            }
+            ReleaseDiscovery::Unreachable(refusal) => {
+                eprintln!("[herdr-mcp update] {}", refusal.message);
+                print_json(&update_unreachable_payload(channel, &refusal))?;
+                return Ok(ExitCode::FAILURE);
+            }
+        };
     let current = current_version()?;
     let available = plan.version > current;
     let paths = RuntimePaths::discover()?;
@@ -259,7 +318,7 @@ fn check(manifest_override: Option<&str>) -> Result<ExitCode, String> {
     } else {
         None
     };
-    print_json(&json!({
+    let mut payload = json!({
         "ok": true,
         "code": "update_check",
         "update_channel": channel.as_str(),
@@ -284,7 +343,14 @@ fn check(manifest_override: Option<&str>) -> Result<ExitCode, String> {
         "worker_update": worker_update,
         "notices": worker_update_notices(&worker_update),
         "next_action": next_action,
-    }))?;
+    });
+    if let Some(ladder) = bridge_ladder.as_ref() {
+        attach_upgrade_ladder(&mut payload, Some(ladder));
+        if let Some(command) = ladder.next_command() {
+            payload["next_action"] = json!(command);
+        }
+    }
+    print_json(&payload)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1146,7 +1212,7 @@ fn apply_inner(
             "Checking {} release metadata and provenance...",
             channel.as_str()
         ));
-        let plan = match fetch_release_plan(
+        let (plan, bridge_ladder) = match fetch_release_plan(
             manifest_override,
             channel,
             if channel_override.is_some() {
@@ -1155,7 +1221,54 @@ fn apply_inner(
                 OlderReleasePolicy::Refuse
             },
         )? {
-            ReleaseDiscovery::Ready(plan) => *plan,
+            ReleaseDiscovery::Ready(plan) => (*plan, None),
+            ReleaseDiscovery::Bridge { plan, ladder } => {
+                // A scheduled run must not install a bridge hop on its own.
+                // The operator runs one exact command, then repeats for the next hop.
+                if channel_override.is_some() {
+                    print_json(&json!({
+                        "ok": true,
+                        "code": "auto_update_skipped",
+                        "reason": "bridge_requires_explicit_apply",
+                        "update_channel": channel.as_str(),
+                        "release_version": plan.version.to_string(),
+                        "tag": plan.tag,
+                        "target_version": ladder.target_version,
+                        "target_tag": ladder.target_tag,
+                        "upgrade_ladder": ladder.json(),
+                        "provenance_verified": true,
+                        "network_checked": true,
+                        "update_queued": false,
+                        "next_action": ladder.next_command(),
+                    }))?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                report_upgrade_ladder(&ladder, true);
+                (*plan, Some(ladder))
+            }
+            ReleaseDiscovery::Unreachable(refusal) => {
+                if channel_override.is_some() {
+                    print_json(&json!({
+                        "ok": true,
+                        "code": "auto_update_skipped",
+                        "reason": "no_reachable_bridge",
+                        "update_channel": channel.as_str(),
+                        "target_version": refusal.target_version,
+                        "target_tag": refusal.target_tag,
+                        "local_contract_epoch": refusal.local_epoch,
+                        "local_state_schema": refusal.local_schema,
+                        "message": refusal.message,
+                        "upgrade_ladder": [],
+                        "network_checked": true,
+                        "update_queued": false,
+                        "next_action": refusal.next_action,
+                    }))?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                eprintln!("[herdr-mcp update] {}", refusal.message);
+                print_json(&update_unreachable_payload(channel, &refusal))?;
+                return Ok(ExitCode::FAILURE);
+            }
             ReleaseDiscovery::Older(older) => {
                 // Scheduled/automatic runs have nothing to install, so an older
                 // release is a successful no-op instead of the contract-identity
@@ -1418,6 +1531,7 @@ fn apply_inner(
                 // or probe again, or the operator answers a second Documents
                 // prompt. Report what the worker recorded.
                 attach_persisted_tcc_records(&mut payload, &paths.config_dir);
+                attach_upgrade_ladder(&mut payload, bridge_ladder.as_ref());
                 print_json(&payload)?;
                 return Ok(code);
             }
@@ -1432,7 +1546,7 @@ fn apply_inner(
             .flatten()
             .and_then(|record| record.worker_pid)
             .or(child.pid());
-        print_json(&json!({
+        let mut payload = json!({
             "ok": true,
             "code": "update_queued",
             "job_id": job_id,
@@ -1454,7 +1568,9 @@ fn apply_inner(
             },
             "notices": with_macos_tcc_prompt_notice(json!([])),
             "next_action": "herdr-mcp update status",
-        }))?;
+        });
+        attach_upgrade_ladder(&mut payload, bridge_ladder.as_ref());
+        print_json(&payload)?;
         Ok(ExitCode::SUCCESS)
     }
 }

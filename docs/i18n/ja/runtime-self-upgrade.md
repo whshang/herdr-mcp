@@ -153,7 +153,7 @@ contract migration は ChatGPT の tool snapshot、Edge compatibility、Link の
 
 Release の選択は 2 つの独立した段階、discovery と admission から成ります。
 
-**Discovery** は「このワークステーションがどの Release を見るべきか」だけを決めます。GitHub releases インデックスを読み、非 draft の semver であり、release manifest を公開しており、かつ設定された update チャネルが受理するもののうち、最も高い 1 つを選びます。Discovery は contract identity を読まないため、より古い Release に差し替えることも、選択を中間 bridge に書き換えることもありません。チャネル内で適格な最も高い Release がそのまま選択された Release です。
+**Discovery** は「このワークステーションが次にインストールすべき Release はどれか」を決めます。GitHub releases インデックスと、設定されたチャネル上の attestation 済み manifest を読み、各 manifest の `contract`、`state_schema`、`contract_migration`、`state_schema_migration` を使用します。この Runtime が受理できる最も高い Release を選択します。その Release を受理できない場合、引き続きその最も高い Release へ到達できる最初の attestation 済みホップを選択し、残りのホップを正確な `herdr-mcp update apply --manifest <url>` コマンドとして出力します。1 つのコマンドでインストールされるのは、そのホップのみです。最も高い Release へ到達できる attestation 済みホップが存在しない場合、discovery は拒否し、ローカルの contract epoch、ローカルの state schema、対象 Release を明示します。
 
 **Admission** は、何かをダウンロードする前にその選択された manifest を検証します。公開済みのすべてのアップデータは admission を「完全一致」としてのみ実装しています。manifest の `contract` identity `{epoch, hash, tool_count}` が実行中 Runtime の contract identity と一致しなければ、`release manifest contract identity mismatch` で fail closed します。したがって公開済みの v1.0.x（epoch 4）は、どのチャネルでも epoch 5 の Release へ直接 update できず、その結果は拒否であって別の Release へのフォールバックではありません。
 
