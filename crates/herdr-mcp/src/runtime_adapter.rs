@@ -931,7 +931,12 @@ fn hc_mutation_guard(action: &str) -> Result<(), HerdrCoreError> {
     })
 }
 
-fn parse_hello_result(raw: &Value) -> Result<HerdrCoreHello, HerdrCoreError> {
+/// The single herdr-core `hello` parser.
+///
+/// Endpoint identity is `core.id` (nested under `core`); the adapter, the
+/// runtime probe and `core_terminal`'s Core RPC session all agree through this
+/// one function so they can never disagree on which endpoint they talk to.
+pub(crate) fn parse_hello_result(raw: &Value) -> Result<HerdrCoreHello, HerdrCoreError> {
     let generation_u64 = raw
         .get("generation")
         .and_then(Value::as_u64)
