@@ -147,11 +147,11 @@ Cloudflare also provides the public MCP/OAuth endpoint, device routing, reconnec
 
 Another transport is a complete substitute only if it also provides a public HTTPS MCP endpoint reachable by ChatGPT, trusted TLS, authentication/OAuth, safe device routing, reliable reconnect behavior, and explicit mutation-delivery semantics.
 
-Private IPs and Tailscale-only addresses are not directly reachable from ChatGPT's cloud service. Raw port forwarding increases exposure. Cloudflare is the currently supported and qualified path. Direct LAN / Tailscale connections are not supported in 1.1 and are under evaluation for a later release, not an existing capability and not a committed scope; their design would have to address authentication, encryption, device identity and authorization, network exposure, and delivery semantics. ChatGPT cloud would still need a reachable public endpoint.
+Private IPs and Tailscale-only addresses are not directly reachable from ChatGPT's cloud service. Raw port forwarding increases exposure. Cloudflare is the currently supported and qualified public remote path. Local clients on the same machine can reach loopback `/mcp` directly (`loopback_open`), while cross-machine LAN / Tailscale direct transport remains in progress under `#1094` and is not yet a shipped capability; ChatGPT cloud still requires a reachable public endpoint.
 
 ### Which Herdr does herdr-mcp support?
 
-Only the **Herdr TUI** (the `herdr` CLI and `herdr server`). CI pins Herdr TUI `0.9.5`. The new Herdr app and its herdr-core runtime (`hc`) are a separate runtime that does not share agents with the TUI, and herdr-mcp v1.1 does not support them. Herdr TUI documentation now lives at <https://herdr.dev/tui/docs/>. Details: [platform support matrix](docs/i18n/en/platform-support-matrix.md).
+The default full-capability backend is **Herdr TUI** (`herdr` CLI and `herdr server`, pinned to `0.9.5` in CI, with native `--machine=<label>` remote forwarding). Starting in `v1.3.0` / `v1.4.0`, **Herdr app / `herdr-core` (`hc`)** is supported through explicit addressing (`tui:` / `core:`, fail-closed with no silent fallback) for observation, local/remote dispatch, OSC 7501 structured completion, and controlled template spawn/reclaim, alongside local read-only `tmux` / `Rex` terminal aggregation (terminal writes and cross-machine aggregation are tracked under `#1120` / `#1122`; full pure-Core isolation under `#768` / `#935`). Herdr TUI documentation lives at <https://herdr.dev/tui/docs/>. Details: [platform support matrix](docs/i18n/en/platform-support-matrix.md).
 
 ### What if the first install cannot find Herdr windows or the Herdr Server?
 

@@ -11,28 +11,29 @@ Herdr-MCP has several independent protocol layers. They intentionally do not sha
 | Layer | Current production identity | Bounded compatibility | Fail-closed rule |
 | --- | --- | --- | --- |
 | Public MCP client protocol | `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`, `2024-10-07` are accepted by `initialize` negotiation | ChatGPT/OpenAI discovery may advertise probe version `2026-07-28`; that probe value is not an extra `initialize` protocol | Missing or unrecognized `initialize` protocol values negotiate down to the explicit legacy baseline `2025-11-25`; no unlisted protocol is advertised as supported |
-| Public Edge tool contract | epoch **7**, **19** actions | A client conversation may retain an older tool snapshot, but Edge publishes the current DEV/PROD public catalog; the epoch-3 identity remains only as the conservative non-DEV/PROD fallback and rollback baseline | Tools outside the current public contract are rejected |
-| Workstation Runtime Execution Contract | epoch **4**, **18** tools | The immediately previous frozen epoch **3**, **18** tools is accepted as the bounded rollback baseline, together with the frozen epoch **2**, **18** tool catalog | Any other epoch/hash pair is rejected before workstation execution |
+| Public Edge tool contract | epoch **8**, **19** actions | A client conversation may retain an older tool snapshot, but Edge publishes the current DEV/PROD public catalog; the epoch **3** identity remains only as the conservative non-DEV/PROD fallback and rollback baseline | Tools outside the current public contract are rejected |
+| Workstation Runtime Execution Contract | epoch **6**, **18** tools | Edge accepts epoch **6**, epoch **5**, epoch **4**, and frozen epoch **2** (**18** tools), validated by epoch and hash | Any other epoch/hash pair is rejected before workstation execution |
 | Relay wire protocol | numeric `protocol_version = 1` | None | Missing, string-valued, or unknown protocol versions are rejected before relay state is written |
 | Durable runtime state | Current binary schema; exactly one declared, irreversible forward step (N→N+1) is admitted through explicit `herdr-mcp update` with a state backup | Older stores migrate forward transactionally through append-only migrations | Downgrade, multi-step, or undeclared schema changes are refused; scheduled updates refuse migrations and a store newer than the running binary is fail-closed |
 
 The current ChatGPT path is tested as a stateless Streamable HTTP client: `openai-mcp` `initialize` and `tools/list` responses use the required SSE framing, `notifications/initialized` is accepted, and Connector reconnect does not depend on preserving an obsolete `Mcp-Session-Id`. Workstation reconnect, Durable Object rehydration, heartbeat hibernation, and reconnect grace are covered independently so a browser reconnect is not treated as proof that a workstation mutation is safe to replay.
 
-## Herdr runtime support
+## Herdr runtime and terminal backend support
 
-herdr-mcp drives exactly one Herdr runtime: the **Herdr TUI**. Versions below were checked on 2026-10-30.
+The default primary backend remains **Herdr TUI**; starting in `v1.3.0` / `v1.4.0`, explicit cross-runtime support for **Herdr app / `herdr-core`** and local read-only `tmux`/`Rex` aggregation are available. Verified for `v1.4.0` (2026-12-03).
 
-| Herdr runtime | herdr-mcp v1.1 status | Notes |
+| Runtime / backend | herdr-mcp v1.4.0 status | Notes |
 | --- | --- | --- |
-| Herdr TUI (`herdr` CLI + `herdr server`) | **Supported** | The only runtime herdr-mcp drives: workspaces, tabs, panes and agents through the Herdr TUI socket API. CI and the release gate pin Herdr TUI `0.9.5`. Documentation: [Herdr TUI docs](https://herdr.dev/tui/docs/). |
-| Herdr app (`0.1.9`) on herdr-core (`hc` `0.1.14`) | **Unsupported** | A separate runtime with its own JSON-RPC/OpenRPC socket. It models terminals instead of workspaces/tabs, reports agent status only through OSC 7501, and does not share agents with the Herdr TUI. Agents started there are invisible to herdr-mcp. |
+| Herdr TUI (`herdr` CLI + `herdr server`) | **Default full support** | Primary backend: workspaces, tabs, panes, and agents through the Herdr TUI socket API, plus remote `tui:<pane>` + `--machine=<label>` read/dispatch. CI and the release gate pin Herdr TUI `0.9.5`. Documentation: [Herdr TUI docs](https://herdr.dev/tui/docs/). |
+| Herdr app on herdr-core (`hc`) | **Explicit cross-runtime (partial)** | Separate runtime that does not share agents with TUI; explicit `core:<t>` / `core:<machine>/<t>` and `herdr_mcp.core.*` support observation, dispatch, OSC 7501 structured completion, parent idle delivery, and `--spawn-kind core:<template>` spawn/reclaim (no silent fallback to TUI). Full `herdr_fs_*`/`herdr_exec*` isolation in pure Core mode remains tracked under `#768`/`#935`. |
+| Local `tmux` / `Rex` terminals | **Local read-only aggregation** | Configured via optional `terminals` section in `config.json` for local `terminal.list` / `terminal.read` / `terminal.search`; no terminal writes or cross-machine aggregation yet (tracked under `#1120` / `#1122`). |
 
 ## N, N-1 and N+1 policy
 
 `N` means the currently deployed Edge contract and the currently qualified runtime generation.
 
 - **N → N** is the normal production path. Candidate activation checks health plus the exact runtime execution contract before traffic moves. Release update activation additionally requires the release manifest to match the local durable-state schema.
-- **N-1 runtime execution** is a bounded rollback path, not a general compatibility promise. Today that means the immediately previous frozen epoch-4 runtime contract, plus the frozen epoch-2 catalog still present in the field, remain accepted beside current epoch 5. The pair is validated by epoch and hash; arbitrary older catalogs are not accepted.
+- **N-1 runtime execution** is a bounded rollback path, not a general compatibility promise. Today Edge accepts `[epoch 6, epoch 5, epoch 4, epoch 2]`, validated by epoch and hash; arbitrary older catalogs are not accepted.
 - **N+1 runtime or control plane** is not guessed. A future epoch, relay protocol, or durable-state schema remains incompatible until the corresponding Edge/runtime migration is explicitly shipped and qualified. Current code rejects unknown contract pairs and future durable-state schemas instead of attempting a best-effort downgrade.
 - **Durable state migration is one-way during upgrade.** Exactly one declared, irreversible forward state-schema step (N→N+1) is admitted through explicit `herdr-mcp update` with a state backup. Downgrade, multi-step, and undeclared changes are refused; scheduled updates refuse migrations. Rollback restores the backup before an older binary is started. Runtime rollback changes execution ownership; it does not undo Git/files/service side effects already performed by a tool call.
 

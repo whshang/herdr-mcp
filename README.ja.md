@@ -147,11 +147,11 @@ Cloudflare は公開 MCP/OAuth endpoint、device routing、再接続調整、複
 
 代替 transport が完全な代替になるには、ChatGPT から到達できる公開 HTTPS MCP endpoint、信頼できる TLS、認証/OAuth、安全な device routing、確実な再接続、明確な mutation delivery semantics を同時に提供する必要があります。
 
-private IP や Tailscale-only address は ChatGPT cloud から直接到達できません。現時点で正式にサポート・検証している経路は Cloudflare です。LAN / Tailscale 直接接続は 1.1 ではサポートされておらず、今後のリリースで評価中の項目です。現行機能ではなく、確定したスコープでもありません。設計には認証、暗号化、device identity と権限、ネットワーク公開範囲、配送セマンティクスが必要で、ChatGPT cloud 向けには到達可能な公開 endpoint も必要です。
+private IP や Tailscale-only address は ChatGPT cloud から直接到達できません。現時点で公衆ネットワーク経由のリモートアクセスとして正式にサポート・検証している経路は Cloudflare です。同一マシン上のクライアントは loopback `/mcp` へ直接接続できます（`loopback_open`）。一方、マシン間の LAN / Tailscale 直接接続は `#1094` で検討・進行中であり、まだ正式機能ではありません。ChatGPT cloud 向けには引き続き到達可能な公開 endpoint が必要です。
 
 ### どの Herdr をサポートしていますか？
 
-サポートするのは **Herdr TUI**（`herdr` CLI と `herdr server`）だけです。CI は Herdr TUI `0.9.5` に固定しています。新しい Herdr app とその herdr-core runtime（`hc`）は TUI と Agent を共有しない別の runtime であり、herdr-mcp v1.1 はサポートしません。Herdr TUI のドキュメントは <https://herdr.dev/tui/docs/> に移動しました。詳細は [プラットフォームサポートマトリクス](docs/i18n/ja/platform-support-matrix.md) を参照してください。
+デフォルトのフル機能バックエンドは **Herdr TUI**（`herdr` CLI と `herdr server`、CI は `0.9.5` に固定、`--machine=<label>` によるネイティブリモート転送対応）です。`v1.3.0` / `v1.4.0` からは明示アドレッシング（`tui:` / `core:`、不一致時は fail-closed で暗黙フォールバックなし）により **Herdr app / `herdr-core`（`hc`）** の観測、ローカル/リモート派発、OSC 7501 構造化完了判定、テンプレート制御起動/回収に対応し、あわせてローカル読み取り専用の `tmux` / `Rex` 端末集約にも対応しています（端末書き込み・クロスホスト集約は `#1120` / `#1122`、純粋な Core 完全分離は `#768` / `#935` で追跡）。Herdr TUI のドキュメントは <https://herdr.dev/tui/docs/>、詳細は [プラットフォームサポートマトリクス](docs/i18n/ja/platform-support-matrix.md) を参照してください。
 
 ### 初回インストール後に Herdr window / Server が見つからない場合は？
 
