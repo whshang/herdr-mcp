@@ -212,7 +212,9 @@ AI 生成的设计草案，基于 b8d660a02f5d501f625b89ec5a91aa40414c3f8c（ori
 
 C1 仍需将经验证的 Core cwd 证据投影为 broker 可验证的输入，不伪造 workspace，不沿用上次请求的授权。若真实目录比对需要 TCC，应在获权主体内验证；无法证明两个 cwd 指向同一目录就拒绝。保留 `grep_prefers_in_process` 的 linked-worktree 例外，不交给不兼容的旧 broker。broker 未启用、不兼容或无权限时，不宣称保护路径可读；按原权限边界返回结果，不改走 TUI。
 
-**命令与会话启动：建议继续拒绝保护根。** broker 白名单不接受任意命令，稳定 Herdr host 模式也不托管 Core；尚无证据证明 Core 自建终端的后代具有所需 TCC 责任及等价的执行合同。保护根的 exec/start 在启动前拒绝，不用 agent 或 runtime 直接尝试；非保护根的已有会话照常 read/kill。若要解封，须另行在真实 Core 验证实际责任主体、授权和无授权两种结果，以及输出、退出和回收。在此之前不扩大 broker 职责。
+**保护根的命令与会话由 Herdr Core 执行。** 通过根、busy 和租约检查后，runtime 为这次操作调用一次 `terminal.run`，在已验证的 cwd 创建专用 Core 终端。此路径以 Herdr Core 为 TCC 责任主体；文件与 Git 仍沿用上述 broker 路径，非保护根命令仍用原生 `ExecRegistry`。不借用现有终端，不经 agent。只读核对 `hc get t7j` 显示该终端 live，cwd 与 foreground.cwd 均为 `~/Documents/herdr-mcp`；这证明本机 Core 终端正在该目录工作，未验证公共 exec 入口或其他目录的授权。
+
+只凭与端点及操作记录匹配的创建回执认定所有权，读、等待、终止或清理均限于该对象。输出取自 `terminal.read` 或 `terminal.wait`；读屏行数不能证明完整字节偏移或 stdout/stderr 分流，等待超时也不能证明进程退出。仅报告实际观测到的输出和退出状态，要求精确分流或偏移而无法满足时明确拒绝。启动响应丢失报 `unknown`，不重新启动、不按标签认领，不改走其他执行路径。
 
 ### 公共入口验收与回退
 
@@ -222,7 +224,7 @@ C1 仍需将经验证的 Core cwd 证据投影为 broker 可验证的输入，�
 |---|---|---|
 | C1 拓扑与只读文件 | 本机 live 根上读文本、列目录、grep、取图；在 `~/Documents` 的受控项目用获权 broker 重测，确认 TUI 零连接。依据是上述管道协议与 worker 内验证。 | `keep` 恢复并切目录后，远端同路径或启动回执丢失的新终端不能补授旧根；独立证明的终端仍可贡献根。 |
 | C2 写与 Git，依赖 C1 | 在临时 Git 根依次 write、edit、patch，用 git diff 核对真实内容。 | 其他持有者占有写租约时三种变更均拒绝，原文件及补丁成员不变。 |
-| C3 exec 与会话，依赖 C1 | 非保护根上同一请求键执行两次，核对 cwd、输出、退出码及计数仅增一次；start 另一持续命令、按流和字节偏移分页 read、kill 后观察终态。全程无 `terminal.run`、`machine.exec` 或 TUI 执行调用。 | 在 `~/Documents` 保护根调用 exec/start，启动前拒绝，无命令副作用或残留终端。 |
+| C3 exec 与会话，依赖 C1 | 在 `~/Documents` 受控项目经公共 exec/start 运行有可核对输出的命令：只创建一次 Core 终端，按回执绑定会话，经 read/wait 核对 cwd、输出及实际退出状态；非保护项目作对照，保持原生字节分页与 kill，不发 `terminal.run`。 | 在 Core 已接受 `terminal.run` 后丢弃创建响应：返回 `unknown`；重放同一请求键不能再次启动，拒绝按标签读取、终止或清理未确认归属的终端。 |
 | C4 prompt，依赖 C3 | 向明确寻址的 Core agent 发送并重放同一请求键，核对只派发一次、同一任务及对应轮次；旧派发入口行为不变。 | 更换端点后复用同名地址，旧目标拒绝，不发送给新对象。 |
 
 逐片同时更新 `runtime_adapter.rs::core_public_route` 的 #936 分类、能力投影与 dispatch；未通过验收的工具保留拒绝，不扩大 raw `herdr_call` 白名单。回退恢复原拒绝，不重放已经发出的变更。#768 问题 1、2 不再依赖上游文件或 `machine.exec` 原语，本机拓扑及保护路径仍须按片验证。问题 5 已按交付阶段区分，问题 9 的 Unix 入站跨 UID 检查已由 `extension_ipc.rs::verify_extension_ipc_peer_uid` 实现。同 UID 防伪和 Windows IPC 不在本案内。
