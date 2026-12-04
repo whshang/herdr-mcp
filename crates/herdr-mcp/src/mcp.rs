@@ -1217,7 +1217,7 @@ fn discover_result(local_device_id: Option<&str>) -> Value {
     })
 }
 
-fn canonical_tool_name(raw_name: &str) -> &str {
+pub(crate) fn canonical_tool_name(raw_name: &str) -> &str {
     const NAMESPACE_PREFIXES: [&str; 10] = [
         "mcp__herdr-mcp__",
         "mcp__herdr_mcp__",
