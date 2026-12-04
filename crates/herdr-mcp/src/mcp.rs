@@ -30485,9 +30485,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_root);
         std::fs::create_dir_all(&temp_root).unwrap();
         let config_path = temp_root.join("config.json");
-        // No registered tmux endpoint: the loopback list succeeds with an empty
-        // endpoint set, so the ledger settles a real successful summary.
-        std::fs::write(&config_path, crate::config::Config::default().render()).unwrap();
+        // No registered tmux/rex endpoint and an isolated absent Core socket so
+        // the test never touches a developer's live Core while settling a real
+        // empty loopback list summary in the ledger.
+        let ledger_cfg = crate::config::Config {
+            runtime_herdr_core_socket: Some(
+                temp_root
+                    .join("absent-core.sock")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..Default::default()
+        };
+        std::fs::write(&config_path, ledger_cfg.render()).unwrap();
 
         let client = HerdrClient::detached();
         let cache = EventCache::detached();

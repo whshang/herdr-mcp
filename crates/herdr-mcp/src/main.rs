@@ -15,6 +15,7 @@ mod codex_history;
 mod codex_paths;
 mod config;
 mod contract;
+mod core_terminal;
 mod credential_store;
 mod dev;
 mod device_name;

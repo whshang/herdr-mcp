@@ -241,7 +241,7 @@ impl TmuxError {
 pub(crate) fn timeout_flags(code: &str) -> (bool, bool) {
     match code {
         "deadline_exceeded" => (true, true),
-        "tmux_timeout" => (true, false),
+        "tmux_timeout" | "core_timeout" => (true, false),
         _ => (false, false),
     }
 }
@@ -1940,7 +1940,7 @@ fn parse_terminal_ref(raw: &str) -> Result<ParsedTerminalRef, TmuxError> {
 
 /// Strip ANSI CSI/OSC/DCS/ESC sequences and non-whitespace control chars over
 /// `Vec<char>` so multi-byte UTF-8 characters following ESC never slice mid-character.
-fn sanitize_terminal_plain_text(raw: &str) -> String {
+pub(crate) fn sanitize_terminal_plain_text(raw: &str) -> String {
     let chars: Vec<char> = raw.chars().collect();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
