@@ -1,22 +1,29 @@
-//! Unified read-only terminal router (`herdr_mcp.terminal.{list,read,search}`, issue #1120 slices B+C).
+//! Unified read-only terminal router (`herdr_mcp.terminal.{list,read,search}`).
 //!
-//! One public contract fans out over every registered read-only terminal backend:
-//! tmux (`config.terminals.tmux`, slice A) and Rex (`config.terminals.rex`, slice C).
+//! One public contract fans out over every read-only terminal backend:
+//! built-in Herdr Core (`core`, 1.5 slice B2), built-in Herdr TUI (`tui`, 1.5
+//! slice B3), registered tmux (`config.terminals.tmux`, slice A), and
+//! registered Rex (`config.terminals.rex`, slice C).
 //!
 //! Contract invariants:
 //! - **Backends are strictly read-only.** This module never routes write-shaped verbs;
 //!   `write_refusal` shapes explicit refusals for callers probing mutation methods.
-//! - **Unified identity.** tmux canonical targets `tmux:%<pane>` / `tmux:<session>:<window>.<pane>`
-//!   and rex canonical targets `rex:<session>/<block>` are both parseable; opaque generation-bound
-//!   references `tmux_ref_v1:*` / `rex_ref_v1:*` pin endpoint identity, endpoint generation and
-//!   object identity. `endpoint_identity` is always the hashed form (`tmux_ep_*` / `rex_ep_*`);
-//!   raw socket paths never appear in output. `expected_generation` matches the endpoint generation
-//!   string or the object generation string of the resolved object.
-//! - **Aggregate fan-out.** `list`/`search` without a single target fan out over all registered
-//!   endpoints of all backends under one shared 15s deadline. A single endpoint failure degrades to
-//!   a partial result (other endpoints still answer); a single explicitly selected endpoint fails
-//!   closed. Rex fan-out runs one single-threaded runtime per endpoint on a bounded blocking pool so
-//!   the synchronous MCP dispatcher is never blocked by rex waits.
+//! - **Unified identity.** Canonical targets `core:<address>`, `tui:<w:p>`,
+//!   `tmux:%<pane>` / `tmux:<session>:<window>.<pane>`, and
+//!   `rex:<session>/<block>` are parseable; opaque generation-bound references
+//!   `core_ref_v1|*` / `tui_ref_v1|*` / `tmux_ref_v1|*` / `rex_ref_v1|*` pin
+//!   endpoint identity, endpoint generation and object identity. Raw socket
+//!   paths never appear in output. `expected_generation` matches the endpoint
+//!   generation string or the object generation string of the resolved object.
+//! - **Aggregate fan-out (G6).** Bare `list` discovers built-in Core/TUI plus
+//!   all registered tmux/Rex endpoints (metadata only, no pane bodies) under one
+//!   shared 15s deadline. Bare `search` searches only registered tmux/Rex
+//!   endpoints and never reads built-in Core/TUI bodies unless explicitly
+//!   selected. A single endpoint failure degrades to a partial result (other
+//!   endpoints still answer); a single explicitly selected endpoint fails
+//!   closed. Rex fan-out runs one single-threaded runtime per endpoint on a
+//!   bounded blocking pool so the synchronous MCP dispatcher is never blocked by
+//!   rex waits.
 //! - **Local machine only.** Any non-empty `machine` is rejected (`cross_machine_unsupported`)
 //!   before any endpoint is touched. Cross-machine routing is issue #1122 scope, not this slice.
 
@@ -39,6 +46,9 @@ use crate::tmux_terminal::{
     optional_non_empty_string, optional_read_source, optional_usize_in_range,
     probe_and_list_endpoint, reject_cross_machine, required_search_query, resolve_single_pane,
     resolve_tmux_binary, search_literal_lines, truncate_utf8_prefix, validate_params_object,
+};
+use crate::tui_terminal::{
+    self, TUI_BUILTIN_ALIAS, TUI_GENERATION_PREFIX, TUI_REF_PREFIX, TuiEndpointConfig,
 };
 
 /// Shared overall deadline for one routed call, identical to the tmux slice.
@@ -85,31 +95,49 @@ fn runtime_tag(terminals: &TerminalsConfig) -> &'static str {
 fn list_runtime_tag(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
     backend_instance: Option<&str>,
 ) -> &'static str {
-    if !core_config.is_enabled() {
+    if !core_config.is_enabled() && !tui_config.is_enabled() {
         return runtime_tag(terminals);
     }
     if let Some(alias) = backend_instance {
-        if alias == CORE_BUILTIN_ALIAS
-            && !terminals.tmux.contains_key(alias)
-            && !terminals.rex.contains_key(alias)
-        {
-            return "core";
-        }
-        if terminals.tmux.contains_key(alias) && !terminals.rex.contains_key(alias) {
-            return "tmux";
-        }
-        if terminals.rex.contains_key(alias) && !terminals.tmux.contains_key(alias) {
-            return "rex";
+        let in_tmux = terminals.tmux.contains_key(alias);
+        let in_rex = terminals.rex.contains_key(alias);
+        let in_core = core_config.is_enabled() && alias == CORE_BUILTIN_ALIAS;
+        let in_tui = tui_config.is_enabled() && alias == TUI_BUILTIN_ALIAS;
+        let matches =
+            usize::from(in_tmux) + usize::from(in_rex) + usize::from(in_core) + usize::from(in_tui);
+        if matches == 1 {
+            if in_core {
+                return "core";
+            }
+            if in_tui {
+                return "tui";
+            }
+            if in_tmux {
+                return "tmux";
+            }
+            if in_rex {
+                return "rex";
+            }
         }
         return "terminal";
     }
-    if terminals.is_empty() {
-        "core"
-    } else {
-        "terminal"
+    let active_backends = usize::from(!terminals.tmux.is_empty())
+        + usize::from(!terminals.rex.is_empty())
+        + usize::from(core_config.is_enabled())
+        + usize::from(tui_config.is_enabled());
+    if active_backends == 1 {
+        if core_config.is_enabled() {
+            return "core";
+        }
+        if tui_config.is_enabled() {
+            return "tui";
+        }
+        return runtime_tag(terminals);
     }
+    "terminal"
 }
 
 /// Router-level parameter error. Shape matches the tmux slice errors, with the
@@ -175,7 +203,14 @@ pub fn terminal_readonly_call(
         Err(error) => return router_error_json(method, "config_load_failed", error),
     };
     let core_config = resolve_builtin_core_config(&config);
-    terminal_readonly_call_with_core(&config.terminals, &core_config, method, params)
+    let tui_config = resolve_builtin_tui_config();
+    terminal_readonly_call_with_builtins(
+        &config.terminals,
+        &core_config,
+        &tui_config,
+        method,
+        params,
+    )
 }
 
 /// Namespace entrypoint used by `herdr_call` dispatch: the three read methods
@@ -252,21 +287,24 @@ pub(crate) fn terminal_readonly_call_with_deadline(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn terminal_readonly_call_with_core(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
     method: &str,
     params: &Value,
 ) -> Value {
-    terminal_readonly_call_with_core_and_deadline(
+    terminal_readonly_call_with_builtins_and_deadline(
         terminals,
         core_config,
+        &TuiEndpointConfig::Disabled,
         method,
         params,
         Instant::now() + TERMINAL_OVERALL_DEADLINE,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn terminal_readonly_call_with_core_and_deadline(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
@@ -274,10 +312,47 @@ pub(crate) fn terminal_readonly_call_with_core_and_deadline(
     params: &Value,
     deadline: Instant,
 ) -> Value {
+    terminal_readonly_call_with_builtins_and_deadline(
+        terminals,
+        core_config,
+        &TuiEndpointConfig::Disabled,
+        method,
+        params,
+        deadline,
+    )
+}
+
+pub(crate) fn terminal_readonly_call_with_builtins(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
+    method: &str,
+    params: &Value,
+) -> Value {
+    terminal_readonly_call_with_builtins_and_deadline(
+        terminals,
+        core_config,
+        tui_config,
+        method,
+        params,
+        Instant::now() + TERMINAL_OVERALL_DEADLINE,
+    )
+}
+
+pub(crate) fn terminal_readonly_call_with_builtins_and_deadline(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
+    method: &str,
+    params: &Value,
+    deadline: Instant,
+) -> Value {
     match method {
-        TERMINAL_LIST_METHOD => handle_list(terminals, core_config, params, deadline),
-        TERMINAL_READ_METHOD => handle_read(terminals, core_config, params, deadline),
-        TERMINAL_SEARCH_METHOD => handle_search(terminals, core_config, params, deadline),
+        TERMINAL_LIST_METHOD => handle_list(terminals, core_config, tui_config, params, deadline),
+        TERMINAL_READ_METHOD => handle_read(terminals, core_config, tui_config, params, deadline),
+        TERMINAL_SEARCH_METHOD => {
+            handle_search(terminals, core_config, tui_config, params, deadline)
+        }
         _ => router_error_json(
             method,
             "unknown_terminal_method",
@@ -307,6 +382,18 @@ fn resolve_builtin_core_config(config: &Config) -> CoreEndpointConfig {
     }
 }
 
+fn resolve_builtin_tui_config() -> TuiEndpointConfig {
+    match RuntimePaths::discover() {
+        Ok(paths) => match paths.herdr_socket {
+            Some(socket) if !socket.as_os_str().is_empty() => TuiEndpointConfig::Configured(socket),
+            _ => TuiEndpointConfig::Unconfigured(
+                "Herdr TUI socket path is not configured".to_owned(),
+            ),
+        },
+        Err(reason) => TuiEndpointConfig::Unconfigured(reason),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Endpoint selection and backend discrimination
 // ---------------------------------------------------------------------------
@@ -316,6 +403,7 @@ enum Backend {
     Tmux,
     Rex,
     Core,
+    Tui,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -323,23 +411,27 @@ enum SelectedEndpoint<'a> {
     Tmux(&'a str, &'a str),
     Rex(&'a str, &'a str),
     Core,
+    Tui,
 }
 
-/// Unified endpoint selection across registries plus the built-in Core endpoint.
-/// When `include_builtin_core_in_bare` is true (`list`, G6), bare selection
-/// includes the built-in Core endpoint; when false (`search`, G6), bare
+/// Unified endpoint selection across registries plus the built-in Core and TUI
+/// endpoints. When `include_builtins_in_bare` is true (`list`, G6), bare
+/// selection includes built-in Core and TUI; when false (`search`, G6), bare
 /// selection only fans out to explicitly registered tmux/Rex endpoints.
 fn select_endpoints<'a>(
     terminals: &'a TerminalsConfig,
     core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
     backend_instance: Option<&'a str>,
-    include_builtin_core_in_bare: bool,
+    include_builtins_in_bare: bool,
 ) -> Result<Vec<SelectedEndpoint<'a>>, TmuxError> {
     if let Some(alias) = backend_instance {
         let in_tmux = terminals.tmux.contains_key(alias);
         let in_rex = terminals.rex.contains_key(alias);
         let in_core = core_config.is_enabled() && alias == CORE_BUILTIN_ALIAS;
-        let matches = usize::from(in_tmux) + usize::from(in_rex) + usize::from(in_core);
+        let in_tui = tui_config.is_enabled() && alias == TUI_BUILTIN_ALIAS;
+        let matches =
+            usize::from(in_tmux) + usize::from(in_rex) + usize::from(in_core) + usize::from(in_tui);
         if matches > 1 {
             return Err(TmuxError::new(
                 "ambiguous_endpoint",
@@ -357,6 +449,9 @@ fn select_endpoints<'a>(
         if in_core {
             return Ok(vec![SelectedEndpoint::Core]);
         }
+        if in_tui {
+            return Ok(vec![SelectedEndpoint::Tui]);
+        }
         return Err(TmuxError::new(
             "endpoint_not_registered",
             format!(
@@ -371,8 +466,13 @@ fn select_endpoints<'a>(
     for (alias, socket) in &terminals.rex {
         selected.push(SelectedEndpoint::Rex(alias.as_str(), socket.as_str()));
     }
-    if include_builtin_core_in_bare && core_config.is_enabled() {
-        selected.push(SelectedEndpoint::Core);
+    if include_builtins_in_bare {
+        if core_config.is_enabled() {
+            selected.push(SelectedEndpoint::Core);
+        }
+        if tui_config.is_enabled() {
+            selected.push(SelectedEndpoint::Tui);
+        }
     }
     Ok(selected)
 }
@@ -382,6 +482,7 @@ enum SingleRoute {
     Tmux,
     Rex(String),
     Core,
+    Tui,
 }
 
 /// Discriminates the backend for a single-target read/search before touching
@@ -392,6 +493,7 @@ enum SingleRoute {
 fn discriminate_single_route(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
     object: &Map<String, Value>,
 ) -> Result<SingleRoute, TmuxError> {
     fn invalid_target_error(message: String) -> TmuxError {
@@ -406,7 +508,7 @@ fn discriminate_single_route(
     if raw_ref.is_none() && raw_target.is_none() {
         return Err(TmuxError::new(
             "invalid_params",
-            "requires 'target' (e.g. 'core:t1', 'tmux:%0', 'rex:<session>/<block>') or 'terminal_ref'",
+            "requires 'target' (e.g. 'core:t1', 'tui:w1:p1', 'tmux:%0', 'rex:<session>/<block>') or 'terminal_ref'",
         ));
     }
 
@@ -418,9 +520,11 @@ fn discriminate_single_route(
             votes.push(Backend::Rex);
         } else if target.starts_with("core:") {
             votes.push(Backend::Core);
+        } else if target.starts_with("tui:") {
+            votes.push(Backend::Tui);
         } else {
             return Err(invalid_target_error(format!(
-                "target '{target}' is not a canonical terminal target ('core:...', 'tmux:...', or 'rex:...')"
+                "target '{target}' is not a canonical terminal target ('core:...', 'tui:...', 'tmux:...', or 'rex:...')"
             )));
         }
     }
@@ -431,6 +535,8 @@ fn discriminate_single_route(
             votes.push(Backend::Rex);
         } else if reference.starts_with(CORE_REF_PREFIX) {
             votes.push(Backend::Core);
+        } else if reference.starts_with(TUI_REF_PREFIX) {
+            votes.push(Backend::Tui);
         }
         // Unknown opaque refs do not vote: the backend parser rejects them itself.
     }
@@ -438,7 +544,9 @@ fn discriminate_single_route(
         let in_tmux = terminals.tmux.contains_key(alias);
         let in_rex = terminals.rex.contains_key(alias);
         let in_core = core_config.is_enabled() && alias == CORE_BUILTIN_ALIAS;
-        let matches = usize::from(in_tmux) + usize::from(in_rex) + usize::from(in_core);
+        let in_tui = tui_config.is_enabled() && alias == TUI_BUILTIN_ALIAS;
+        let matches =
+            usize::from(in_tmux) + usize::from(in_rex) + usize::from(in_core) + usize::from(in_tui);
         if matches > 1 {
             return Err(TmuxError::new(
                 "ambiguous_endpoint",
@@ -454,6 +562,9 @@ fn discriminate_single_route(
         if in_core {
             votes.push(Backend::Core);
         }
+        if in_tui {
+            votes.push(Backend::Tui);
+        }
         // Unregistered alias: the backend resolver reports endpoint_not_registered.
     }
     if let Some(generation) = expected_generation.as_deref() {
@@ -463,6 +574,8 @@ fn discriminate_single_route(
             votes.push(Backend::Rex);
         } else if generation.starts_with("unix:") {
             votes.push(Backend::Core);
+        } else if generation.starts_with(TUI_GENERATION_PREFIX) {
+            votes.push(Backend::Tui);
         }
     }
 
@@ -474,9 +587,9 @@ fn discriminate_single_route(
             ));
         }
         first
-    } else if core_config.is_enabled() && raw_ref.is_some() {
+    } else if (core_config.is_enabled() || tui_config.is_enabled()) && raw_ref.is_some() {
         return Err(invalid_target_error(
-            "malformed terminal_ref: expected 'core_ref_v1|...', 'tmux_ref_v1|...', or 'rex_ref_v1|...'"
+            "malformed terminal_ref: expected 'core_ref_v1|...', 'tui_ref_v1|...', 'tmux_ref_v1|...', or 'rex_ref_v1|...'"
                 .to_owned(),
         ));
     } else {
@@ -519,13 +632,33 @@ fn discriminate_single_route(
         return Ok(SingleRoute::Core);
     }
 
+    if backend == Backend::Tui {
+        if !tui_config.is_enabled() {
+            return Err(TmuxError::new(
+                "endpoint_not_registered",
+                "built-in tui endpoint is not enabled in this router context",
+            ));
+        }
+        if let Some(alias) = explicit_alias.as_deref()
+            && alias != TUI_BUILTIN_ALIAS
+        {
+            return Err(TmuxError::new(
+                "endpoint_not_registered",
+                format!(
+                    "endpoint '{alias}' is not registered in config.terminals.tmux or config.terminals.rex"
+                ),
+            ));
+        }
+        return Ok(SingleRoute::Tui);
+    }
+
     let alias = match explicit_alias.as_deref() {
         Some(alias) => Some(alias.to_owned()),
         None => {
             let registry = match backend {
                 Backend::Tmux => &terminals.tmux,
                 Backend::Rex => &terminals.rex,
-                Backend::Core => unreachable!("handled above"),
+                Backend::Core | Backend::Tui => unreachable!("handled above"),
             };
             match registry.len() {
                 0 => {
@@ -568,7 +701,7 @@ fn discriminate_single_route(
     Ok(match backend {
         Backend::Tmux => SingleRoute::Tmux,
         Backend::Rex => SingleRoute::Rex(alias.unwrap_or_default()),
-        Backend::Core => unreachable!("handled above"),
+        Backend::Core | Backend::Tui => unreachable!("handled above"),
     })
 }
 
@@ -823,12 +956,14 @@ fn flatten_rex_list_entries(value: &mut Value, alias: &str, socket_path: &str) -
 fn handle_list(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
     params: &Value,
     deadline: Instant,
 ) -> Value {
-    handle_list_with_core_and_resolver(
+    handle_list_with_builtins_and_resolver(
         terminals,
         core_config,
+        tui_config,
         params,
         deadline,
         resolve_tmux_binary,
@@ -842,18 +977,20 @@ fn handle_list_with_resolver(
     deadline: Instant,
     tmux_bin_resolver: fn() -> Result<std::path::PathBuf, TmuxError>,
 ) -> Value {
-    handle_list_with_core_and_resolver(
+    handle_list_with_builtins_and_resolver(
         terminals,
         &CoreEndpointConfig::Disabled,
+        &TuiEndpointConfig::Disabled,
         params,
         deadline,
         tmux_bin_resolver,
     )
 }
 
-fn handle_list_with_core_and_resolver(
+fn handle_list_with_builtins_and_resolver(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
     params: &Value,
     deadline: Instant,
     tmux_bin_resolver: fn() -> Result<std::path::PathBuf, TmuxError>,
@@ -876,12 +1013,22 @@ fn handle_list_with_core_and_resolver(
             Err(err) => return err.into_json(method),
         };
 
-    let runtime = list_runtime_tag(terminals, core_config, backend_instance.as_deref());
-    let selected_endpoints =
-        match select_endpoints(terminals, core_config, backend_instance.as_deref(), true) {
-            Ok(endpoints) => endpoints,
-            Err(err) => return err.into_json(method),
-        };
+    let runtime = list_runtime_tag(
+        terminals,
+        core_config,
+        tui_config,
+        backend_instance.as_deref(),
+    );
+    let selected_endpoints = match select_endpoints(
+        terminals,
+        core_config,
+        tui_config,
+        backend_instance.as_deref(),
+        true,
+    ) {
+        Ok(endpoints) => endpoints,
+        Err(err) => return err.into_json(method),
+    };
     if selected_endpoints.is_empty() {
         return json!({
             "ok": true,
@@ -1091,6 +1238,82 @@ fn handle_list_with_core_and_resolver(
                     CoreEndpointConfig::Disabled => {}
                 }
             }
+            SelectedEndpoint::Tui => {
+                if Instant::now() >= deadline {
+                    deadline_exceeded = true;
+                    partial_failures += 1;
+                    let endpoint_identity = match tui_config {
+                        TuiEndpointConfig::Configured(path) => {
+                            json!(tui_terminal::endpoint_identity_for_path(path))
+                        }
+                        _ => Value::Null,
+                    };
+                    endpoint_summaries.push(json!({
+                        "ok": false,
+                        "backend_kind": "tui",
+                        "backend_instance": TUI_BUILTIN_ALIAS,
+                        "endpoint_identity": endpoint_identity,
+                        "code": "deadline_exceeded",
+                        "retryable": true,
+                        "message": "overall terminal.list deadline exceeded before querying the tui endpoint",
+                    }));
+                    continue;
+                }
+                match tui_config {
+                    TuiEndpointConfig::Configured(socket_path) => {
+                        match tui_terminal::list_endpoint(socket_path, deadline) {
+                            Ok(listed) => {
+                                endpoint_summaries.push(json!({
+                                    "ok": true,
+                                    "backend_kind": "tui",
+                                    "backend_instance": TUI_BUILTIN_ALIAS,
+                                    "endpoint_identity": listed.info.endpoint_identity,
+                                    "endpoint_generation": listed.info.endpoint_generation,
+                                    "generation_established": listed.info.generation_established(),
+                                    "tui_version": listed.info.version,
+                                    "protocol_version": listed.info.protocol,
+                                    "pane_count": listed.panes.len(),
+                                    "capabilities": tui_terminal::capabilities_json(),
+                                }));
+                                for record in listed.panes {
+                                    all_panes.push(record.to_list_json(&listed.info));
+                                }
+                            }
+                            Err(err) => {
+                                if err.code == "deadline_exceeded" {
+                                    deadline_exceeded = true;
+                                }
+                                partial_failures += 1;
+                                endpoint_summaries.push(json!({
+                                    "ok": false,
+                                    "backend_kind": "tui",
+                                    "backend_instance": TUI_BUILTIN_ALIAS,
+                                    "endpoint_identity": tui_terminal::endpoint_identity_for_path(socket_path),
+                                    "code": err.code,
+                                    "retryable": err.retryable,
+                                    "delivery_state": err.delivery_state,
+                                    "message": err.message,
+                                }));
+                            }
+                        }
+                    }
+                    TuiEndpointConfig::Unconfigured(reason) => {
+                        partial_failures += 1;
+                        endpoint_summaries.push(json!({
+                            "ok": false,
+                            "backend_kind": "tui",
+                            "backend_instance": TUI_BUILTIN_ALIAS,
+                            "endpoint_identity": Value::Null,
+                            "code": "herdr_tui_socket_unconfigured",
+                            "retryable": false,
+                            "delivery_state": "not_delivered",
+                            "message": reason,
+                        }));
+                    }
+                    #[cfg(test)]
+                    TuiEndpointConfig::Disabled => {}
+                }
+            }
         }
     }
 
@@ -1196,6 +1419,7 @@ fn handle_list_with_core_and_resolver(
         let failed_runtime = match first["backend_kind"].as_str() {
             Some("rex") => "rex",
             Some("core") => "core",
+            Some("tui") => "tui",
             _ => runtime,
         };
         let delivery_state = first
@@ -1250,6 +1474,7 @@ fn handle_list_with_core_and_resolver(
 fn handle_read(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
     params: &Value,
     deadline: Instant,
 ) -> Value {
@@ -1293,7 +1518,7 @@ fn handle_read(
         Err(err) => return err.into_json(method),
     };
 
-    let route = match discriminate_single_route(terminals, core_config, object) {
+    let route = match discriminate_single_route(terminals, core_config, tui_config, object) {
         Ok(route) => route,
         Err(err) => return err.into_json(method),
     };
@@ -1301,6 +1526,9 @@ fn handle_read(
     match route {
         SingleRoute::Core => {
             core_terminal::handle_read(core_config, object, source, lines, max_bytes, deadline)
+        }
+        SingleRoute::Tui => {
+            tui_terminal::handle_read(tui_config, object, source, lines, max_bytes, deadline)
         }
         SingleRoute::Tmux => {
             let tmux_bin = match resolve_tmux_binary() {
@@ -1457,6 +1685,7 @@ fn rewrite_rex_target_params(
 fn handle_search(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
     params: &Value,
     deadline: Instant,
 ) -> Value {
@@ -1545,6 +1774,7 @@ fn handle_search(
         return handle_search_single(
             terminals,
             core_config,
+            tui_config,
             object,
             &query,
             case_sensitive,
@@ -1570,6 +1800,7 @@ fn handle_search(
     handle_search_aggregate(
         terminals,
         core_config,
+        tui_config,
         object,
         &query,
         case_sensitive,
@@ -1586,6 +1817,7 @@ fn handle_search(
 fn handle_search_single(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
     object: &Map<String, Value>,
     query: &str,
     case_sensitive: bool,
@@ -1596,7 +1828,7 @@ fn handle_search_single(
     deadline: Instant,
 ) -> Value {
     let method = TERMINAL_SEARCH_METHOD;
-    let route = match discriminate_single_route(terminals, core_config, object) {
+    let route = match discriminate_single_route(terminals, core_config, tui_config, object) {
         Ok(route) => route,
         Err(err) => return err.into_json(method),
     };
@@ -1604,6 +1836,17 @@ fn handle_search_single(
     match route {
         SingleRoute::Core => core_terminal::handle_search_single(
             core_config,
+            object,
+            query,
+            case_sensitive,
+            source,
+            lines,
+            max_bytes,
+            max_matches,
+            deadline,
+        ),
+        SingleRoute::Tui => tui_terminal::handle_search_single(
+            tui_config,
             object,
             query,
             case_sensitive,
@@ -1726,6 +1969,7 @@ fn handle_search_single(
 fn handle_search_aggregate(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
     object: &Map<String, Value>,
     query: &str,
     case_sensitive: bool,
@@ -1736,9 +1980,10 @@ fn handle_search_aggregate(
     max_panes: usize,
     deadline: Instant,
 ) -> Value {
-    handle_search_aggregate_with_core_and_resolver(
+    handle_search_aggregate_with_builtins_and_resolver(
         terminals,
         core_config,
+        tui_config,
         object,
         query,
         case_sensitive,
@@ -1767,9 +2012,10 @@ fn handle_search_aggregate_with_resolver(
     deadline: Instant,
     tmux_bin_resolver: fn() -> Result<std::path::PathBuf, TmuxError>,
 ) -> Value {
-    handle_search_aggregate_with_core_and_resolver(
+    handle_search_aggregate_with_builtins_and_resolver(
         terminals,
         &CoreEndpointConfig::Disabled,
+        &TuiEndpointConfig::Disabled,
         object,
         query,
         case_sensitive,
@@ -1784,9 +2030,10 @@ fn handle_search_aggregate_with_resolver(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_search_aggregate_with_core_and_resolver(
+fn handle_search_aggregate_with_builtins_and_resolver(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
     object: &Map<String, Value>,
     query: &str,
     case_sensitive: bool,
@@ -1804,13 +2051,19 @@ fn handle_search_aggregate_with_core_and_resolver(
         Ok(alias) => alias,
         Err(err) => return err.into_json(method),
     };
-    // G6: bare `search` never includes built-in Core; only an explicit
-    // `backend_instance: "core"` (or single-target selector) reads Core bodies.
-    let selected_endpoints =
-        match select_endpoints(terminals, core_config, backend_instance.as_deref(), false) {
-            Ok(endpoints) => endpoints,
-            Err(err) => return err.into_json(method),
-        };
+    // G6: bare `search` never includes built-in Core or TUI; only an explicit
+    // `backend_instance: "core" | "tui"` (or single-target selector) reads
+    // built-in bodies.
+    let selected_endpoints = match select_endpoints(
+        terminals,
+        core_config,
+        tui_config,
+        backend_instance.as_deref(),
+        false,
+    ) {
+        Ok(endpoints) => endpoints,
+        Err(err) => return err.into_json(method),
+    };
 
     if matches!(selected_endpoints.as_slice(), [SelectedEndpoint::Core]) {
         return core_terminal::handle_search_endpoint(
@@ -1826,7 +2079,24 @@ fn handle_search_aggregate_with_core_and_resolver(
         );
     }
 
-    if selected_endpoints.is_empty() && backend_instance.is_none() && core_config.is_enabled() {
+    if matches!(selected_endpoints.as_slice(), [SelectedEndpoint::Tui]) {
+        return tui_terminal::handle_search_endpoint(
+            tui_config,
+            query,
+            case_sensitive,
+            source,
+            lines,
+            max_bytes,
+            max_matches,
+            max_panes,
+            deadline,
+        );
+    }
+
+    if selected_endpoints.is_empty()
+        && backend_instance.is_none()
+        && (core_config.is_enabled() || tui_config.is_enabled())
+    {
         return json!({
             "ok": true,
             "runtime": "terminal",
@@ -1843,7 +2113,7 @@ fn handle_search_aggregate_with_core_and_resolver(
             "incomplete": false,
             "deadline_exceeded": false,
             "errors": [],
-            "search_scope_note": "no registered tmux/rex endpoints; built-in endpoints (such as 'core') are excluded from bare search — call herdr_mcp.terminal.list first and pass backend_instance, target, or terminal_ref to search a specific endpoint",
+            "search_scope_note": "no registered tmux/rex endpoints; built-in endpoints (such as 'core' and 'tui') are excluded from bare search — call herdr_mcp.terminal.list first and pass backend_instance, target, or terminal_ref to search a specific endpoint",
         });
     }
 
@@ -1968,8 +2238,8 @@ fn handle_search_aggregate_with_core_and_resolver(
                     socket_path: (*socket_path).to_owned(),
                 });
             }
-            SelectedEndpoint::Core => {
-                unreachable!("core-only search handled above; bare search excludes core")
+            SelectedEndpoint::Core | SelectedEndpoint::Tui => {
+                unreachable!("builtin-only search handled above; bare search excludes builtins")
             }
         }
     }
@@ -4119,10 +4389,28 @@ mod tests {
             EnvOverrides::default(),
         );
 
+        let _env_guard = crate::test_env::lock();
+        let previous_herdr_socket = std::env::var_os("HERDR_SOCKET_PATH");
+        unsafe {
+            std::env::set_var("HERDR_SOCKET_PATH", hc.state_dir.join("absent-tui.sock"));
+        }
+        struct RestoreHerdrSocket(Option<std::ffi::OsString>);
+        impl Drop for RestoreHerdrSocket {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var("HERDR_SOCKET_PATH", v),
+                        None => std::env::remove_var("HERDR_SOCKET_PATH"),
+                    }
+                }
+            }
+        }
+        let _restore_herdr_socket = RestoreHerdrSocket(previous_herdr_socket);
+
         // 1. Bare list includes built-in `core` endpoint with metadata only (no body/preview, no raw socket path).
         let listed = terminal_namespace_call(Some(&admitted), TERMINAL_LIST_METHOD, &json!({}));
         assert_eq!(listed["ok"], json!(true), "{listed}");
-        assert_eq!(listed["runtime"], json!("core"), "{listed}");
+        assert_eq!(listed["runtime"], json!("terminal"), "{listed}");
         assert_eq!(listed["fallback_allowed"], json!(false));
         assert!(
             !listed.to_string().contains(&socket_str),
@@ -4655,6 +4943,871 @@ mod tests {
             read_calls.load(Ordering::SeqCst),
             1,
             "failed paths must not trigger extra Core reads"
+        );
+        stop.store(true, Ordering::SeqCst);
+        server_thread.thread().unpark();
+        let _ = server_thread.join();
+        drop(rex_server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn resolve_herdr_binary_for_test() -> Option<std::path::PathBuf> {
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                let candidate = dir.join("herdr");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let candidate = std::path::PathBuf::from(home).join(".local/bin/herdr");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    struct IsolatedHerdrTuiServer {
+        herdr_bin: std::path::PathBuf,
+        root_dir: std::path::PathBuf,
+        socket_path: std::path::PathBuf,
+        workspace_dir: std::path::PathBuf,
+        child: Option<std::process::Child>,
+    }
+
+    #[cfg(unix)]
+    impl IsolatedHerdrTuiServer {
+        fn new(herdr_bin: std::path::PathBuf, label: &str) -> Self {
+            let base = std::env::var_os("TMPDIR")
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| {
+                    if std::path::Path::new("/private/tmp").is_dir() {
+                        std::path::PathBuf::from("/private/tmp")
+                    } else {
+                        std::env::temp_dir()
+                    }
+                });
+            let root_dir = base.join(format!("hm-tui-{}-{label}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root_dir);
+            let herdr_dir = root_dir.join("herdr");
+            let workspace_dir = root_dir.join("ws");
+            std::fs::create_dir_all(&herdr_dir).unwrap();
+            std::fs::create_dir_all(&workspace_dir).unwrap();
+            let socket_path = herdr_dir.join("herdr.sock");
+            let mut server = Self {
+                herdr_bin,
+                root_dir,
+                socket_path,
+                workspace_dir,
+                child: None,
+            };
+            server.start_daemon();
+            server
+        }
+
+        fn start_daemon(&mut self) {
+            let _ = std::fs::remove_file(&self.socket_path);
+            let log_file = std::fs::File::create(self.root_dir.join("server.log")).unwrap();
+            let log_err = log_file.try_clone().unwrap();
+            let child = std::process::Command::new(&self.herdr_bin)
+                .env("XDG_CONFIG_HOME", &self.root_dir)
+                .env("HERDR_SOCKET_PATH", &self.socket_path)
+                .arg("server")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::from(log_file))
+                .stderr(std::process::Stdio::from(log_err))
+                .spawn()
+                .expect("spawn isolated herdr server");
+            self.child = Some(child);
+
+            let client = crate::herdr::HerdrClient::new(&self.socket_path);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut ready = false;
+            while Instant::now() < deadline {
+                if self.socket_path.exists()
+                    && client
+                        .call_with_timeout("ping", json!({}), Duration::from_millis(500))
+                        .is_ok()
+                {
+                    ready = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                ready,
+                "isolated herdr server did not become ready at {}",
+                self.socket_path.display()
+            );
+
+            let ws_out = std::process::Command::new(&self.herdr_bin)
+                .env("XDG_CONFIG_HOME", &self.root_dir)
+                .env("HERDR_SOCKET_PATH", &self.socket_path)
+                .args([
+                    "workspace",
+                    "create",
+                    "--cwd",
+                    self.workspace_dir.to_str().unwrap(),
+                    "--label",
+                    "b3",
+                    "--focus",
+                ])
+                .output()
+                .expect("create isolated herdr workspace");
+            assert!(
+                ws_out.status.success(),
+                "isolated herdr workspace create failed: {}",
+                String::from_utf8_lossy(&ws_out.stderr)
+            );
+        }
+
+        fn stop_daemon(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let pid = child.id() as libc::pid_t;
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+
+        fn restart_daemon(&mut self) {
+            self.stop_daemon();
+            self.start_daemon();
+        }
+
+        fn send_marker(&self, pane_id: &str, marker: &str) {
+            let client = crate::herdr::HerdrClient::new(&self.socket_path);
+            client
+                .call_with_timeout(
+                    "pane.send_input",
+                    json!({"pane_id": pane_id, "text": format!("echo {marker}\n")}),
+                    Duration::from_secs(3),
+                )
+                .expect("send marker to isolated herdr pane");
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for IsolatedHerdrTuiServer {
+        fn drop(&mut self) {
+            self.stop_daemon();
+            let _ = std::fs::remove_dir_all(&self.root_dir);
+        }
+    }
+
+    /// Main-path acceptance on a real isolated Herdr TUI (`herdr server`, never
+    /// the user's live server): list/read/search through `herdr_mcp.terminal.*`,
+    /// verify socket-hash `endpoint_identity` + peer-PID/dev/ino
+    /// `endpoint_generation` + `tui_ref_v1`, verify `runtime.backend=herdr-core`
+    /// still reads TUI, restart the server and prove old refs re-resolve for
+    /// read with visible generation change while write verbs remain refused.
+    #[cfg(unix)]
+    #[test]
+    fn tui_backend_list_read_search_and_restart_reresolve_on_isolated_herdr() {
+        let Some(herdr_bin) = resolve_herdr_binary_for_test() else {
+            eprintln!("SKIPPED: herdr binary not installed");
+            return;
+        };
+        let _env_guard = crate::test_env::lock();
+        let mut tui = IsolatedHerdrTuiServer::new(herdr_bin, "main");
+        tui.send_marker("w1:p1", "B3_TUI_MARKER_ALPHA");
+
+        let socket_str = tui.socket_path.to_string_lossy().into_owned();
+        let expected_ep_id = tui_terminal::endpoint_identity_for_socket(&socket_str);
+        let previous_herdr_socket = std::env::var_os("HERDR_SOCKET_PATH");
+        unsafe {
+            std::env::set_var("HERDR_SOCKET_PATH", &tui.socket_path);
+        }
+        struct RestoreHerdrSocket(Option<std::ffi::OsString>);
+        impl Drop for RestoreHerdrSocket {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var("HERDR_SOCKET_PATH", v),
+                        None => std::env::remove_var("HERDR_SOCKET_PATH"),
+                    }
+                }
+            }
+        }
+        let _restore_herdr_socket = RestoreHerdrSocket(previous_herdr_socket);
+
+        let config_path = tui.root_dir.join("config.json");
+        let cfg = Config {
+            runtime_backend: crate::config::RuntimeBackend::HerdrCore,
+            runtime_herdr_core_socket: Some(
+                tui.root_dir
+                    .join("absent-core.sock")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..Default::default()
+        };
+        std::fs::write(&config_path, cfg.render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        // 1. Bare list includes built-in `tui` endpoint with metadata only (no body/preview, no raw socket path),
+        //    even when `runtime.backend = herdr-core`.
+        let listed = terminal_namespace_call(Some(&admitted), TERMINAL_LIST_METHOD, &json!({}));
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        assert_eq!(listed["runtime"], json!("terminal"), "{listed}");
+        assert_eq!(listed["fallback_allowed"], json!(false));
+        assert!(
+            !listed.to_string().contains(&socket_str),
+            "list output must never leak raw socket path: {listed}"
+        );
+        let terminals = listed["terminals"].as_array().expect("terminals array");
+        assert_eq!(terminals.len(), 1, "{listed}");
+        let entry = &terminals[0];
+        assert_eq!(entry["backend_kind"], json!("tui"));
+        assert_eq!(entry["backend_instance"], json!("tui"));
+        assert_eq!(entry["target"], json!("tui:w1:p1"));
+        assert_eq!(entry["endpoint_identity"], json!(expected_ep_id));
+        assert_eq!(entry["generation_established"], json!(true));
+        assert!(
+            entry.get("text").is_none()
+                && entry.get("body").is_none()
+                && entry.get("preview").is_none()
+                && entry.get("content").is_none()
+        );
+        let old_endpoint_gen = entry["endpoint_generation"]
+            .as_str()
+            .expect("endpoint_generation")
+            .to_owned();
+        let object_gen = entry["identity"]["object_generation"]
+            .as_str()
+            .expect("object_generation")
+            .to_owned();
+        let old_ref = entry["terminal_ref"]
+            .as_str()
+            .expect("terminal_ref")
+            .to_owned();
+        assert!(
+            old_endpoint_gen.starts_with("tuigen_"),
+            "{old_endpoint_gen}"
+        );
+        assert!(
+            old_ref.starts_with(&format!("tui_ref_v1|tui|{expected_ep_id}|")),
+            "{old_ref}"
+        );
+        assert!(
+            object_gen.starts_with(&format!("{old_endpoint_gen}:w1:p1")),
+            "{object_gen}"
+        );
+
+        // 2. Wait briefly for shell to print marker, then verify read via tui_ref_v1 and explicit search.
+        let mut read_res = Value::Null;
+        let wait_until = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < wait_until {
+            read_res = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_READ_METHOD,
+                &json!({"terminal_ref": old_ref, "source": "history", "lines": 50}),
+            );
+            if read_res["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("B3_TUI_MARKER_ALPHA"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(read_res["ok"], json!(true), "{read_res}");
+        assert_eq!(read_res["runtime"], json!("tui"));
+        assert_eq!(read_res["endpoint_generation_changed"], json!(false));
+        assert_eq!(read_res["generation_established"], json!(true));
+        assert_eq!(read_res["requested_source"], json!("history"));
+        assert_eq!(read_res["captured_source"], json!("recent"));
+        assert!(
+            read_res["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("B3_TUI_MARKER_ALPHA"),
+            "{read_res}"
+        );
+        assert!(
+            read_res["snapshot_id"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("tui_snap_"),
+            "{read_res}"
+        );
+
+        let searched = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEARCH_METHOD,
+            &json!({"backend_instance": "tui", "source": "history", "query": "B3_TUI_MARKER_ALPHA"}),
+        );
+        assert_eq!(searched["ok"], json!(true), "{searched}");
+        assert_eq!(searched["runtime"], json!("tui"));
+        assert_eq!(searched["searched_panes"], json!(1));
+        assert!(
+            searched["match_count"].as_u64().unwrap_or(0) >= 1,
+            "{searched}"
+        );
+
+        // 3. Restart the isolated Herdr TUI server: peer PID + socket inode change.
+        tui.restart_daemon();
+        tui.send_marker("w1:p1", "B3_TUI_MARKER_BETA");
+
+        let mut reread = Value::Null;
+        let wait_until = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < wait_until {
+            reread = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_READ_METHOD,
+                &json!({"terminal_ref": old_ref, "source": "history", "lines": 50}),
+            );
+            if reread["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("B3_TUI_MARKER_BETA"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(reread["ok"], json!(true), "{reread}");
+        assert_eq!(reread["runtime"], json!("tui"));
+        assert_eq!(reread["endpoint_identity"], json!(expected_ep_id));
+        let new_endpoint_gen = reread["endpoint_generation"]
+            .as_str()
+            .expect("new endpoint_generation");
+        assert_ne!(
+            new_endpoint_gen, old_endpoint_gen,
+            "Herdr TUI restart must change endpoint_generation: {reread}"
+        );
+        assert_eq!(
+            reread["endpoint_generation_changed"],
+            json!(true),
+            "{reread}"
+        );
+        assert_eq!(
+            reread["previous_endpoint_generation"],
+            json!(old_endpoint_gen),
+            "{reread}"
+        );
+        let new_ref = reread["terminal_ref"].as_str().expect("new terminal_ref");
+        assert_ne!(new_ref, old_ref);
+        assert!(
+            reread["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("B3_TUI_MARKER_BETA"),
+            "{reread}"
+        );
+
+        // Explicit expected_generation pinned to old server generation fails closed.
+        let stale_pin = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_READ_METHOD,
+            &json!({"target": "tui:w1:p1", "expected_generation": old_endpoint_gen}),
+        );
+        assert_eq!(stale_pin["ok"], json!(false), "{stale_pin}");
+        assert_eq!(stale_pin["code"], json!("stale_generation"), "{stale_pin}");
+
+        // 4. Write verbs with old or new tui_ref_v1 are refused before touching TUI.
+        for verb in [
+            "herdr_mcp.terminal.write",
+            "herdr_mcp.terminal.send",
+            "herdr_mcp.terminal.send_text",
+            "herdr_mcp.terminal.send_keys",
+            "herdr_mcp.terminal.run",
+        ] {
+            let refused = terminal_namespace_call(
+                Some(&admitted),
+                verb,
+                &json!({"terminal_ref": old_ref, "text": "nope"}),
+            );
+            assert_eq!(refused["ok"], json!(false), "{verb}: {refused}");
+            assert_eq!(refused["code"], json!("write_refused"), "{verb}: {refused}");
+            assert_eq!(refused["delivery_state"], json!("not_delivered"));
+        }
+    }
+
+    /// Key-failure-path & G6 isolation test for built-in Herdr TUI:
+    /// - Bare `search` reads ZERO TUI bodies (both with registered Rex and with
+    ///   no registered endpoints, under both `runtime.backend=tui` and `herdr-core`).
+    /// - Explicit `backend_instance: "tui"` reads ONLY TUI.
+    /// - Bare pane IDs (`w1:p1`), agent names (`tui:claude`), and `@role`
+    ///   selectors (`tui:@planner`, `@planner`) are rejected as non-identity.
+    /// - Cross-machine, cross-backend hint conflicts, mismatched socket identity,
+    ///   same-generation `terminal_id` replacement, unestablished generation
+    ///   (`tuigen_unknown` re-resolves for read, fails `expected_generation`,
+    ///   refuses writes), missing pane, and unreachable explicit TUI fail closed
+    ///   without leaking raw socket paths.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tui_backend_g6_bare_search_zero_reads_and_failure_isolation() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let _env_guard = crate::test_env::lock();
+        let base = std::env::var_os("TMPDIR")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| {
+                if std::path::Path::new("/private/tmp").is_dir() {
+                    std::path::PathBuf::from("/private/tmp")
+                } else {
+                    std::env::temp_dir()
+                }
+            });
+        let root = base.join(format!("hm-tui-g6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let tui_sock = root.join("mock-tui.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let listener = UnixListener::bind(&tui_sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let thread_stop = Arc::clone(&stop);
+        let t_list = Arc::clone(&list_calls);
+        let t_get = Arc::clone(&get_calls);
+        let t_read = Arc::clone(&read_calls);
+        let server_thread = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_ok()
+                            && let Ok(req) = serde_json::from_str::<Value>(&line)
+                        {
+                            let id = req["id"].clone();
+                            let method = req["method"].as_str().unwrap_or_default();
+                            let reply = match method {
+                                "ping" => json!({
+                                    "id": id,
+                                    "result": {
+                                        "type": "pong",
+                                        "version": "0.9.5-mock",
+                                        "protocol": 22,
+                                        "capabilities": {}
+                                    }
+                                }),
+                                "pane.list" => {
+                                    t_list.fetch_add(1, Ordering::SeqCst);
+                                    json!({
+                                        "id": id,
+                                        "result": {
+                                            "type": "pane_list",
+                                            "panes": [{
+                                                "pane_id": "w1:p1",
+                                                "terminal_id": "term_mock_1",
+                                                "workspace_id": "w1",
+                                                "tab_id": "w1:t1",
+                                                "focused": true,
+                                                "cwd": "/tmp",
+                                                "foreground_cwd": "/tmp",
+                                                "agent_status": "idle",
+                                                "scroll": {"viewport_rows": 40},
+                                                "revision": 3
+                                            }]
+                                        }
+                                    })
+                                }
+                                "pane.get" => {
+                                    t_get.fetch_add(1, Ordering::SeqCst);
+                                    let pane_id =
+                                        req["params"]["pane_id"].as_str().unwrap_or_default();
+                                    if pane_id == "w1:p1" {
+                                        json!({
+                                            "id": id,
+                                            "result": {
+                                                "type": "pane_info",
+                                                "pane": {
+                                                    "pane_id": "w1:p1",
+                                                    "terminal_id": "term_mock_1",
+                                                    "workspace_id": "w1",
+                                                    "tab_id": "w1:t1",
+                                                    "focused": true,
+                                                    "cwd": "/tmp",
+                                                    "foreground_cwd": "/tmp",
+                                                    "agent_status": "idle",
+                                                    "scroll": {"viewport_rows": 40},
+                                                    "revision": 3
+                                                }
+                                            }
+                                        })
+                                    } else {
+                                        json!({
+                                            "id": id,
+                                            "error": {
+                                                "code": "pane_not_found",
+                                                "message": format!("pane {pane_id} not found")
+                                            }
+                                        })
+                                    }
+                                }
+                                "pane.read" => {
+                                    t_read.fetch_add(1, Ordering::SeqCst);
+                                    let pane_id =
+                                        req["params"]["pane_id"].as_str().unwrap_or_default();
+                                    let src = req["params"]["source"].as_str().unwrap_or("visible");
+                                    if pane_id == "w1:p1" {
+                                        json!({
+                                            "id": id,
+                                            "result": {
+                                                "type": "pane_read",
+                                                "read": {
+                                                    "pane_id": "w1:p1",
+                                                    "workspace_id": "w1",
+                                                    "tab_id": "w1:t1",
+                                                    "source": src,
+                                                    "format": "text",
+                                                    "text": "TUI_SECRET_NEEDLE\nline2",
+                                                    "revision": 3,
+                                                    "truncated": false
+                                                }
+                                            }
+                                        })
+                                    } else {
+                                        json!({
+                                            "id": id,
+                                            "error": {
+                                                "code": "pane_not_found",
+                                                "message": format!("pane {pane_id} not found")
+                                            }
+                                        })
+                                    }
+                                }
+                                _ => json!({
+                                    "id": id,
+                                    "error": {"code": "unknown_method", "message": "unknown"}
+                                }),
+                            };
+                            let _ = writeln!(stream, "{reply}");
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::park_timeout(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let (rex_server, rex_socket) = start_mock_rex("REX_ONLY_NEEDLE\nother").await;
+        let absent_tmux = root.join("absent-tmux.sock");
+        let absent_core = root.join("absent-core.sock");
+        let mut mixed_terminals = TerminalsConfig::default();
+        mixed_terminals.rex.insert("work".to_owned(), rex_socket);
+        mixed_terminals.tmux.insert(
+            "dead".to_owned(),
+            absent_tmux.to_string_lossy().into_owned(),
+        );
+        let core_cfg = CoreEndpointConfig::Configured(absent_core.clone());
+        let tui_cfg = TuiEndpointConfig::Configured(tui_sock.clone());
+
+        // 1. Mixed bare list: TUI + Rex succeed while absent tmux + absent Core degrade; zero TUI reads.
+        let mixed_list = terminal_readonly_call_with_builtins(
+            &mixed_terminals,
+            &core_cfg,
+            &tui_cfg,
+            TERMINAL_LIST_METHOD,
+            &json!({}),
+        );
+        assert_eq!(mixed_list["ok"], json!(true), "{mixed_list}");
+        assert_eq!(mixed_list["runtime"], json!("terminal"));
+        assert_eq!(mixed_list["partial_failures"], json!(2), "{mixed_list}");
+        assert_eq!(read_calls.load(Ordering::SeqCst), 0);
+        let listed_terminals = mixed_list["terminals"].as_array().expect("terminals");
+        let tui_entry = listed_terminals
+            .iter()
+            .find(|t| t["backend_kind"] == json!("tui"))
+            .expect("tui entry");
+        assert!(
+            listed_terminals
+                .iter()
+                .any(|t| t["backend_kind"] == json!("rex"))
+        );
+        let tui_ref = tui_entry["terminal_ref"]
+            .as_str()
+            .expect("tui_ref")
+            .to_owned();
+        let tui_ep = tui_entry["endpoint_identity"]
+            .as_str()
+            .expect("tui_ep")
+            .to_owned();
+
+        // 2. G6: Bare search with registered Rex + absent tmux MUST read zero TUI bodies and never list TUI.
+        let list_before_search = list_calls.load(Ordering::SeqCst);
+        let bare_mixed_search = terminal_readonly_call_with_builtins(
+            &mixed_terminals,
+            &core_cfg,
+            &tui_cfg,
+            TERMINAL_SEARCH_METHOD,
+            &json!({"query": "NEEDLE"}),
+        );
+        assert_eq!(bare_mixed_search["ok"], json!(true), "{bare_mixed_search}");
+        assert_eq!(
+            read_calls.load(Ordering::SeqCst),
+            0,
+            "bare search must read 0 TUI bodies"
+        );
+        assert_eq!(
+            list_calls.load(Ordering::SeqCst),
+            list_before_search,
+            "bare search must not list TUI"
+        );
+        let bare_matches = bare_mixed_search["matches"].as_array().expect("matches");
+        assert_eq!(bare_matches.len(), 1, "{bare_mixed_search}");
+        assert_eq!(bare_matches[0]["backend_instance"], json!("work"));
+
+        // 3. G6: Bare search with no registered endpoints under BOTH runtime.backend=tui and herdr-core reads 0 TUI bodies.
+        let previous_herdr_socket = std::env::var_os("HERDR_SOCKET_PATH");
+        unsafe {
+            std::env::set_var("HERDR_SOCKET_PATH", &tui_sock);
+        }
+        struct RestoreHerdrSocket(Option<std::ffi::OsString>);
+        impl Drop for RestoreHerdrSocket {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var("HERDR_SOCKET_PATH", v),
+                        None => std::env::remove_var("HERDR_SOCKET_PATH"),
+                    }
+                }
+            }
+        }
+        let _restore_herdr_socket = RestoreHerdrSocket(previous_herdr_socket);
+
+        for backend in [
+            crate::config::RuntimeBackend::Tui,
+            crate::config::RuntimeBackend::HerdrCore,
+        ] {
+            let cfg_path = root.join(format!("cfg-{}.json", backend.as_str()));
+            let cfg = Config {
+                runtime_backend: backend,
+                runtime_herdr_core_socket: Some(absent_core.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            std::fs::write(&cfg_path, cfg.render()).unwrap();
+            let admitted = AdmittedBackendConfig::from_parts(
+                cfg_path,
+                crate::instance::InstanceId::default_instance(),
+                EnvOverrides::default(),
+            );
+            let bare_empty = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_SEARCH_METHOD,
+                &json!({"query": "TUI_SECRET_NEEDLE"}),
+            );
+            assert_eq!(bare_empty["ok"], json!(true), "{bare_empty}");
+            assert_eq!(bare_empty["searched_panes"], json!(0), "{bare_empty}");
+            assert_eq!(bare_empty["incomplete"], json!(false), "{bare_empty}");
+            assert_eq!(bare_empty["errors"], json!([]), "{bare_empty}");
+            assert!(
+                bare_empty["search_scope_note"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("terminal.list"),
+                "{bare_empty}"
+            );
+            assert_eq!(read_calls.load(Ordering::SeqCst), 0);
+        }
+
+        // 4. Explicit TUI selector reads ONLY TUI.
+        let explicit_tui_search = terminal_readonly_call_with_builtins(
+            &mixed_terminals,
+            &core_cfg,
+            &tui_cfg,
+            TERMINAL_SEARCH_METHOD,
+            &json!({"backend_instance": "tui", "query": "TUI_SECRET_NEEDLE"}),
+        );
+        assert_eq!(
+            explicit_tui_search["ok"],
+            json!(true),
+            "{explicit_tui_search}"
+        );
+        assert_eq!(explicit_tui_search["runtime"], json!("tui"));
+        assert_eq!(explicit_tui_search["match_count"], json!(1));
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+
+        // 5. Unestablished-generation ref (`tuigen_unknown`) re-resolves for read,
+        //    fails strict expected_generation, and writes are refused.
+        let unknown_gen_ref = format!("tui_ref_v1|tui|{tui_ep}|tuigen_unknown|w1:p1|none");
+        let reresolved = terminal_readonly_call_with_builtins(
+            &mixed_terminals,
+            &core_cfg,
+            &tui_cfg,
+            TERMINAL_READ_METHOD,
+            &json!({"terminal_ref": unknown_gen_ref}),
+        );
+        assert_eq!(reresolved["ok"], json!(true), "{reresolved}");
+        assert_eq!(reresolved["endpoint_generation_changed"], json!(true));
+        assert_eq!(read_calls.load(Ordering::SeqCst), 2);
+
+        let pin_unknown = terminal_readonly_call_with_builtins(
+            &mixed_terminals,
+            &core_cfg,
+            &tui_cfg,
+            TERMINAL_READ_METHOD,
+            &json!({"target": "tui:w1:p1", "expected_generation": "tuigen_unknown"}),
+        );
+        assert_eq!(
+            pin_unknown["code"],
+            json!("stale_generation"),
+            "{pin_unknown}"
+        );
+
+        // 6. Fail-closed paths: bare IDs, agent names, @roles, cross-machine,
+        //    hint conflicts, wrong socket identity, same-gen terminal_id swap,
+        //    missing targets, and unreachable explicit TUI.
+        for rejected_target in ["w1:p1", "tui:claude", "tui:@planner", "@planner", "claude"] {
+            let res = terminal_readonly_call_with_builtins(
+                &mixed_terminals,
+                &core_cfg,
+                &tui_cfg,
+                TERMINAL_READ_METHOD,
+                &json!({"target": rejected_target}),
+            );
+            assert_eq!(
+                res["code"],
+                json!("invalid_target"),
+                "{rejected_target}: {res}"
+            );
+        }
+
+        let cross_machine = terminal_readonly_call_with_builtins(
+            &mixed_terminals,
+            &core_cfg,
+            &tui_cfg,
+            TERMINAL_READ_METHOD,
+            &json!({"machine": "remote", "target": "tui:w1:p1"}),
+        );
+        assert_eq!(cross_machine["code"], json!("cross_machine_unsupported"));
+
+        let conflict = terminal_readonly_call_with_builtins(
+            &mixed_terminals,
+            &core_cfg,
+            &tui_cfg,
+            TERMINAL_READ_METHOD,
+            &json!({"target": "tui:w1:p1", "backend_instance": "work"}),
+        );
+        assert_eq!(conflict["code"], json!("invalid_target"), "{conflict}");
+
+        let gen_conflict = terminal_readonly_call_with_builtins(
+            &mixed_terminals,
+            &core_cfg,
+            &tui_cfg,
+            TERMINAL_READ_METHOD,
+            &json!({"target": "tui:w1:p1", "expected_generation": "tmuxgen_1_2_3_4"}),
+        );
+        assert_eq!(
+            gen_conflict["code"],
+            json!("invalid_target"),
+            "{gen_conflict}"
+        );
+
+        let wrong_ep_ref = "tui_ref_v1|tui|tui_ep_0000000000000000|tuigen_99_1_2|w1:p1|term_mock_1";
+        let wrong_ep_res = terminal_readonly_call_with_builtins(
+            &mixed_terminals,
+            &core_cfg,
+            &tui_cfg,
+            TERMINAL_READ_METHOD,
+            &json!({"terminal_ref": wrong_ep_ref}),
+        );
+        assert_eq!(
+            wrong_ep_res["code"],
+            json!("stale_generation"),
+            "{wrong_ep_res}"
+        );
+
+        let swapped_tid_ref = tui_ref.replace("term_mock_1", "term_mock_replaced");
+        let swapped_tid_res = terminal_readonly_call_with_builtins(
+            &mixed_terminals,
+            &core_cfg,
+            &tui_cfg,
+            TERMINAL_READ_METHOD,
+            &json!({"terminal_ref": swapped_tid_ref}),
+        );
+        assert_eq!(
+            swapped_tid_res["code"],
+            json!("stale_target"),
+            "{swapped_tid_res}"
+        );
+
+        let missing_target = terminal_readonly_call_with_builtins(
+            &mixed_terminals,
+            &core_cfg,
+            &tui_cfg,
+            TERMINAL_READ_METHOD,
+            &json!({"target": "tui:w99:p99"}),
+        );
+        assert_eq!(
+            missing_target["code"],
+            json!("target_not_found"),
+            "{missing_target}"
+        );
+
+        let missing_ref = tui_ref.replace("w1:p1", "w99:p99");
+        let missing_ref_res = terminal_readonly_call_with_builtins(
+            &mixed_terminals,
+            &core_cfg,
+            &tui_cfg,
+            TERMINAL_READ_METHOD,
+            &json!({"terminal_ref": missing_ref}),
+        );
+        assert_eq!(
+            missing_ref_res["code"],
+            json!("stale_target"),
+            "{missing_ref_res}"
+        );
+
+        let absent_tui = root.join("absent-tui-endpoint.sock");
+        let absent_str = absent_tui.to_string_lossy().into_owned();
+        let unreachable_res = terminal_readonly_call_with_builtins(
+            &mixed_terminals,
+            &core_cfg,
+            &TuiEndpointConfig::Configured(absent_tui),
+            TERMINAL_LIST_METHOD,
+            &json!({"backend_instance": "tui"}),
+        );
+        assert_eq!(unreachable_res["ok"], json!(false), "{unreachable_res}");
+        assert_eq!(unreachable_res["code"], json!("herdr_tui_unreachable"));
+        assert_eq!(unreachable_res["runtime"], json!("tui"));
+        assert!(
+            !unreachable_res.to_string().contains(&absent_str),
+            "error must not leak raw socket path: {unreachable_res}"
+        );
+
+        assert_eq!(
+            read_calls.load(Ordering::SeqCst),
+            2,
+            "failed paths must not trigger extra TUI reads"
         );
         stop.store(true, Ordering::SeqCst);
         server_thread.thread().unpark();

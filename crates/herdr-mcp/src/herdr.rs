@@ -88,6 +88,26 @@ impl HerdrClient {
         )
     }
 
+    /// Invokes a Herdr TUI JSON-RPC method while also reporting the connected
+    /// server's OS peer PID when the platform exposes it (macOS `LOCAL_PEERPID`,
+    /// Linux `SO_PEERCRED`) and verifying same-UID ownership on Unix.
+    pub(crate) fn call_with_timeout_and_peer_pid(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<(Value, Option<i32>), HerdrError> {
+        if self.detached {
+            return Err(Self::detached_error());
+        }
+        call_socket_with_peer_pid(
+            &self.socket_path,
+            timeout.min(MAX_RPC_TIMEOUT),
+            method,
+            params,
+        )
+    }
+
     fn detached_error() -> HerdrError {
         HerdrError {
             code: "tui_client_detached".to_owned(),
@@ -119,6 +139,145 @@ fn call_socket(
         .map_err(|error| io_error(error, socket_path))?;
 
     call_stream(&mut stream, socket_path, method, params)
+}
+
+#[cfg(unix)]
+fn call_socket_with_peer_pid(
+    socket_path: &Path,
+    timeout: Duration,
+    method: &str,
+    params: Value,
+) -> Result<(Value, Option<i32>), HerdrError> {
+    use std::os::unix::net::UnixStream;
+
+    let mut stream =
+        UnixStream::connect(socket_path).map_err(|error| io_error(error, socket_path))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|error| io_error(error, socket_path))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|error| io_error(error, socket_path))?;
+
+    verify_peer_same_uid(&stream, socket_path)?;
+    let peer_pid = peer_pid_for_unix_stream(&stream);
+    let result = call_stream(&mut stream, socket_path, method, params)?;
+    Ok((result, peer_pid))
+}
+
+#[cfg(unix)]
+fn verify_peer_same_uid(
+    stream: &std::os::unix::net::UnixStream,
+    socket_path: &Path,
+) -> Result<(), HerdrError> {
+    let expected_uid = unsafe { libc::geteuid() };
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut uid: libc::uid_t = 0;
+        let mut gid: libc::gid_t = 0;
+        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+        if rc == 0 && uid != expected_uid {
+            return Err(HerdrError {
+                code: "tui_peer_uid_mismatch".to_owned(),
+                message: format!(
+                    "Herdr TUI socket peer UID ({uid}) does not match current user UID ({expected_uid}) at {}",
+                    socket_path.display()
+                ),
+            });
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut credential = std::mem::MaybeUninit::<libc::ucred>::zeroed();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                credential.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 && len as usize >= std::mem::size_of::<libc::ucred>() {
+            let uid = unsafe { credential.assume_init() }.uid;
+            if uid != expected_uid {
+                return Err(HerdrError {
+                    code: "tui_peer_uid_mismatch".to_owned(),
+                    message: format!(
+                        "Herdr TUI socket peer UID ({uid}) does not match current user UID ({expected_uid}) at {}",
+                        socket_path.display()
+                    ),
+                });
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
+    {
+        let _ = (stream, socket_path, expected_uid);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn peer_pid_for_unix_stream(stream: &std::os::unix::net::UnixStream) -> Option<i32> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&mut pid as *mut libc::pid_t).cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 && len as usize == std::mem::size_of::<libc::pid_t>() && pid > 0 {
+            return Some(pid);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut credential = std::mem::MaybeUninit::<libc::ucred>::zeroed();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                credential.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 && len as usize >= std::mem::size_of::<libc::ucred>() {
+            let pid = unsafe { credential.assume_init() }.pid;
+            if pid > 0 {
+                return Some(pid);
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
+    {
+        let _ = stream;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn call_socket_with_peer_pid(
+    socket_path: &Path,
+    timeout: Duration,
+    method: &str,
+    params: Value,
+) -> Result<(Value, Option<i32>), HerdrError> {
+    let result = call_socket(socket_path, timeout, method, params)?;
+    Ok((result, None))
 }
 
 #[cfg(windows)]

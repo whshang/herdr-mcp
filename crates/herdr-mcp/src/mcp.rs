@@ -30510,12 +30510,31 @@ mod tests {
     /// boundary.
     #[test]
     fn terminal_readonly_loopback_admission_precedes_client_request_ledger_replay() {
+        let _env_guard = crate::test_env::lock();
         let temp_root = std::env::temp_dir().join(format!(
             "herdr-mcp-terminal-ledger-order-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&temp_root);
         std::fs::create_dir_all(&temp_root).unwrap();
+        let previous_herdr_socket = std::env::var_os("HERDR_SOCKET_PATH");
+        // Isolate the built-in TUI socket alongside the built-in Core socket so
+        // this test never touches a developer's live Herdr TUI session.
+        unsafe {
+            std::env::set_var("HERDR_SOCKET_PATH", temp_root.join("absent-tui.sock"));
+        }
+        struct RestoreHerdrSocket(Option<std::ffi::OsString>);
+        impl Drop for RestoreHerdrSocket {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var("HERDR_SOCKET_PATH", v),
+                        None => std::env::remove_var("HERDR_SOCKET_PATH"),
+                    }
+                }
+            }
+        }
+        let _restore_herdr_socket = RestoreHerdrSocket(previous_herdr_socket);
         let config_path = temp_root.join("config.json");
         // No registered tmux/rex endpoint and an isolated absent Core socket so
         // the test never touches a developer's live Core while settling a real
