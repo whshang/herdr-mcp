@@ -315,6 +315,8 @@ impl CoreStatusSnapshot {
 #[derive(Debug, Clone, Default)]
 struct CoreTaskInit {
     managed_terminal: Option<String>,
+    spawn_gap_cwd: Option<String>,
+    spawn_gap_since_ms: Option<u64>,
     baseline_turn: Option<u64>,
     status: Option<CoreStatusSnapshot>,
     working_observed: bool,
@@ -453,6 +455,16 @@ struct PromptTaskRecord {
     /// tasks dispatched to pre-existing unmanaged Core terminals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     managed_core_terminal: Option<String>,
+    /// Working directory of a `core:<template>` spawn whose `terminal.run`
+    /// delivery outcome was ambiguous (no `managed_core_terminal` receipt).
+    /// Scopes the `SpawnGap` in `core_topology` to this directory only until
+    /// a receipt is recorded or the task row expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    core_spawn_gap_cwd: Option<String>,
+    /// Millisecond reservation timestamp captured right before `terminal.run`,
+    /// paired with `core_spawn_gap_cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    core_spawn_gap_since_ms: Option<u64>,
     /// #1113 F1: baseline `turn` captured from `herdr-core` at dispatch time
     /// so OSC 7501 completion only fires once `turn > core_baseline_turn`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1277,6 +1289,8 @@ impl PromptRegistry {
             superseded_by: None,
             foreground_blocker,
             managed_core_terminal: core_init.managed_terminal,
+            core_spawn_gap_cwd: core_init.spawn_gap_cwd,
+            core_spawn_gap_since_ms: core_init.spawn_gap_since_ms,
             core_baseline_turn: core_init.baseline_turn,
             status_source: if is_core_target {
                 match core_init.status.as_ref().and_then(|s| s.reported) {
@@ -1323,6 +1337,9 @@ impl PromptRegistry {
         &self,
         task: &PromptTaskRecord,
     ) -> Result<Vec<PromptTaskRecord>, String> {
+        if task.core_spawn_gap_cwd.is_some() && task.managed_core_terminal.is_none() {
+            return Ok(Vec::new());
+        }
         let mut priors = Vec::new();
         for prior in self.list_active_tasks()? {
             if prior.task_id == task.task_id
@@ -3791,6 +3808,44 @@ impl PromptRegistry {
             .collect()
     }
 
+    /// Core terminal addresses this runtime created (from task receipts) plus
+    /// cwd-scoped `SpawnGap`s for receipt-lost `core:` spawns.
+    ///
+    /// Labels are not an input. A store failure is returned so a file read
+    /// cannot treat an unreadable receipt set as "nothing was created".
+    /// A task that carries a `managed_core_terminal` receipt contributes its
+    /// exact address and no gap; expired task rows are already filtered out by
+    /// `list_active_tasks` / `list_terminal_tasks` TTL queries.
+    pub(crate) fn runtime_core_terminal_ownership(
+        &self,
+    ) -> Result<
+        (
+            std::collections::BTreeSet<String>,
+            Vec<crate::core_topology::SpawnGap>,
+        ),
+        String,
+    > {
+        let mut addresses = std::collections::BTreeSet::new();
+        let mut gaps = Vec::new();
+        for task in self
+            .list_active_tasks()?
+            .into_iter()
+            .chain(self.list_terminal_tasks()?)
+        {
+            if let Some(address) = task.managed_core_terminal {
+                addresses.insert(address);
+            } else if let (Some(cwd), Some(since_ms)) =
+                (task.core_spawn_gap_cwd, task.core_spawn_gap_since_ms)
+            {
+                gaps.push(crate::core_topology::SpawnGap {
+                    cwd: PathBuf::from(cwd),
+                    since_ms,
+                });
+            }
+        }
+        Ok((addresses, gaps))
+    }
+
     fn save_task(&self, task: &PromptTaskRecord, request_hash: Option<&str>) -> Result<(), String> {
         let Some(store) = self.inner.store.as_ref() else {
             return Ok(());
@@ -3937,6 +3992,8 @@ const KNOWN_TASK_KEYS: &[&str] = &[
     "superseded_by",
     "foreground_blocker",
     "managed_core_terminal",
+    "core_spawn_gap_cwd",
+    "core_spawn_gap_since_ms",
     "core_baseline_turn",
     "core_status",
     "status_source",
@@ -6515,6 +6572,7 @@ pub fn run_with_parent_session(
                 "\n[herdr-task task_id={task_id} dispatch_id={dispatch_id}]\nReport completion exactly once: herdr-mcp agent report --task-id {task_id} --dispatch-id {dispatch_id} --kind worker_done. For long tasks, report --kind heartbeat periodically."
             ));
         }
+        let reserved_at_ms = registry.now_ms();
         let core_spawn = registry.spawn_core_template_terminal(
             &crate::runtime_adapter::CoreTemplateSpawnInput {
                 template: core_template.to_owned(),
@@ -6547,6 +6605,69 @@ pub fn run_with_parent_session(
                 );
                 if delivery_state != "not_delivered" {
                     obj.insert("delivery_uncertain".to_owned(), json!(true));
+                }
+            }
+            if delivery_state != "not_delivered" {
+                let start_cursor = registry.current_task_cursor();
+                let gap_cwd = if crate::macos_permissions::runtime_must_not_probe(
+                    std::path::Path::new(spawn_cwd),
+                ) {
+                    spawn_cwd.to_owned()
+                } else {
+                    std::fs::canonicalize(spawn_cwd)
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| spawn_cwd.to_owned())
+                };
+                let uncertain_target = format!("core:spawn:{task_id}");
+                match registry.register_task_with_core_init(
+                    RegisterTaskInput {
+                        task_id,
+                        target: &uncertain_target,
+                        requested_target: Some(core_spawn_req.kind.as_str()),
+                        fingerprint: &fingerprint,
+                        idempotency_key,
+                        before: None,
+                        after: None,
+                        submitted: None,
+                        start_cursor,
+                        parent_target,
+                        parent_session_ref,
+                        stall_after_ms,
+                        max_runtime_ms,
+                        on_budget,
+                        request_id,
+                        foreground_blocker: None,
+                        audit: None,
+                    },
+                    CoreTaskInit {
+                        managed_terminal: None,
+                        spawn_gap_cwd: Some(gap_cwd),
+                        spawn_gap_since_ms: Some(reserved_at_ms),
+                        ..CoreTaskInit::default()
+                    },
+                ) {
+                    Ok(Some(task)) => {
+                        if let Some(object) = failure.as_object_mut() {
+                            object.insert("task_tracking".to_owned(), json!(true));
+                            object.insert("turn_id".to_owned(), json!(task.turn_id));
+                            object
+                                .insert("task".to_owned(), task.public_json_at(registry.now_ms()));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        if let Some(object) = failure.as_object_mut() {
+                            object.insert("task_tracking".to_owned(), json!(false));
+                            object.insert(
+                                "task_persistence".to_owned(),
+                                json!({
+                                    "ok": false,
+                                    "code": "agent_task_store_unavailable",
+                                    "message": error,
+                                }),
+                            );
+                        }
+                    }
                 }
             }
             return finish_spawn_failure(registry, idempotency_key, &fingerprint, task_id, failure);
@@ -6859,6 +6980,8 @@ pub fn run_with_parent_session(
             },
             CoreTaskInit {
                 managed_terminal: None,
+                spawn_gap_cwd: None,
+                spawn_gap_since_ms: None,
                 baseline_turn: None,
                 status: None,
                 working_observed: after_snapshot.agent_status.as_deref() == Some("working"),
@@ -13927,6 +14050,8 @@ mod tests {
             superseded_by: None,
             foreground_blocker: None,
             managed_core_terminal: None,
+            core_spawn_gap_cwd: None,
+            core_spawn_gap_since_ms: None,
             core_baseline_turn: None,
             core_status: None,
             status_source: None,
@@ -15761,6 +15886,8 @@ mod tests {
             superseded_by: None,
             foreground_blocker: None,
             managed_core_terminal: None,
+            core_spawn_gap_cwd: None,
+            core_spawn_gap_since_ms: None,
             core_baseline_turn: None,
             core_status: None,
             status_source: None,
@@ -17463,6 +17590,9 @@ mod tests {
         task.steering_state = Some("x".to_owned());
         task.superseded_by = Some("x".to_owned());
         task.foreground_blocker = Some(json!({"pane_id": "w1:p1"}));
+        task.managed_core_terminal = Some("t1".to_owned());
+        task.core_spawn_gap_cwd = Some("/tmp/spawn-gap".to_owned());
+        task.core_spawn_gap_since_ms = Some(1);
         let value: Value = serde_json::from_str(&serde_json::to_string(&task).unwrap()).unwrap();
         let keys = value.as_object().unwrap();
         for key in keys.keys() {

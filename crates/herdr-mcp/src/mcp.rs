@@ -2798,22 +2798,35 @@ fn admitted_tool_output(
                 )
             }
         }
-        "herdr_fs_read" => {
-            if herdr_core.is_some() {
-                crate::runtime_adapter::herdr_core_unsupported(
-                    "herdr_fs_read",
-                    "public_tool_policy_parity",
-                    "the selected herdr-core backend cannot enforce the public tool's access and safety policies and result contract",
-                )
-            } else {
-                route_fs_git("fs_read", snapshot.as_ref(), &arguments)
+        "herdr_fs_read" | "herdr_fs_list" | "herdr_fs_grep" => {
+            let op = match name {
+                "herdr_fs_read" => "fs_read",
+                "herdr_fs_list" => "fs_list",
+                _ => "fs_grep",
+            };
+            match fs_snapshot_for_backend(herdr_core, snapshot.as_ref(), context.prompt) {
+                Ok(fs_snapshot) => route_fs_git(op, fs_snapshot.as_ref(), &arguments),
+                Err(error) => {
+                    return Ok(AdmittedToolResult::Raw {
+                        output: error,
+                        is_error: true,
+                    });
+                }
             }
         }
-        "herdr_fs_list" => route_fs_git("fs_list", snapshot.as_ref(), &arguments),
-        "herdr_fs_grep" => route_fs_git("fs_grep", snapshot.as_ref(), &arguments),
         "herdr_fs_image" => {
+            let fs_snapshot =
+                match fs_snapshot_for_backend(herdr_core, snapshot.as_ref(), context.prompt) {
+                    Ok(fs_snapshot) => fs_snapshot,
+                    Err(error) => {
+                        return Ok(AdmittedToolResult::Raw {
+                            output: error,
+                            is_error: true,
+                        });
+                    }
+                };
             return Ok(AdmittedToolResult::Envelope(
-                match tcc_broker::route_fs_git("fs_image", snapshot.as_ref(), &arguments) {
+                match tcc_broker::route_fs_git("fs_image", fs_snapshot.as_ref(), &arguments) {
                     Some(Ok(value)) => {
                         let value = crate::macos_permissions::map_fs_git_result(value);
                         match tcc_broker::image_tool_result_from_broker(&value) {
@@ -2838,7 +2851,7 @@ fn admitted_tool_output(
                         })),
                         true,
                     ),
-                    None => match fs_tools::image(snapshot.as_ref(), &arguments) {
+                    None => match fs_tools::image(fs_snapshot.as_ref(), &arguments) {
                         Ok(image) => image_tool_result(image),
                         Err(error) => {
                             tool_result(crate::macos_permissions::map_fs_git_result(error), false)
@@ -16742,6 +16755,25 @@ fn artifact_import_call(config_dir: &std::path::Path, snapshot: &Value, params: 
             "message": "artifact write was rejected by managed-root gates",
             "write": result,
         })
+    }
+}
+
+/// Snapshot the file tools validate against.
+///
+/// On `herdr-core` this is a fresh projection of proven terminal cwds. Path
+/// reads do not consult `workspace`. The TUI snapshot is not used, so a Core
+/// selection cannot inherit a TUI pane root. Writes, git, exec, prompt and
+/// since do not call this.
+fn fs_snapshot_for_backend<'a>(
+    herdr_core: Option<&crate::runtime_adapter::HerdrCoreClient>,
+    tui_snapshot: &'a Value,
+    prompt: &crate::prompt::PromptRegistry,
+) -> Result<std::borrow::Cow<'a, Value>, Value> {
+    match herdr_core {
+        Some(client) => Ok(std::borrow::Cow::Owned(crate::core_topology::fs_snapshot(
+            client, prompt,
+        )?)),
+        None => Ok(std::borrow::Cow::Borrowed(tui_snapshot)),
     }
 }
 

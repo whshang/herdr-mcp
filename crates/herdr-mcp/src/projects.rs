@@ -1,5 +1,5 @@
 use crate::child_process;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -290,6 +290,30 @@ pub fn derive_routing(snapshot: &Value) -> ProjectTopology {
     #[cfg(test)]
     DERIVE_ROUTING_CALLS.with(|count| count.set(count.get() + 1));
     derive_inner(snapshot, false)
+}
+
+/// Broker input for directories a non-TUI source has already proven.
+///
+/// `derive_inner` and the TCC broker both read pane cwds from a snapshot.
+/// This projection is only those cwds: no workspace id, no agent row, and no
+/// worktree declaration. Callers must not put a TUI observation in here.
+/// [`derive_routing`] then applies the same Git and operational-root rules
+/// the TUI path uses.
+pub fn proven_cwd_broker_snapshot(cwds: &[(String, PathBuf)]) -> Value {
+    let panes = cwds
+        .iter()
+        .map(|(id, cwd)| {
+            json!({
+                "pane_id": id,
+                "cwd": cwd.to_string_lossy(),
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "panes": panes,
+        "agents": [],
+        "workspaces": [],
+    })
 }
 
 #[cfg(test)]

@@ -301,6 +301,9 @@ pub struct RuntimeCapabilities {
     pub file_write: bool,
     pub file_edit: bool,
     pub fs_list_grep_image_patch: bool,
+    /// `hello.methods` contains `terminal.list`. Public read-only file tools
+    /// use that listing as topology; they do not call `file.read`.
+    pub terminal_list: bool,
     pub structured_git: bool,
     pub events_subscribe: bool,
     pub fenced_idempotent_prompt: bool,
@@ -329,6 +332,7 @@ impl RuntimeCapabilities {
             file_write: methods.contains("file.write"),
             file_edit: methods.contains("file.edit"),
             fs_list_grep_image_patch: false,
+            terminal_list: methods.contains("terminal.list"),
             structured_git: false,
             events_subscribe: methods.contains("events.subscribe"),
             fenced_idempotent_prompt: false,
@@ -348,6 +352,7 @@ impl RuntimeCapabilities {
             "file_write": self.file_write,
             "file_edit": self.file_edit,
             "fs_list_grep_image_patch": self.fs_list_grep_image_patch,
+            "terminal_list": self.terminal_list,
             "structured_git": self.structured_git,
             "events_subscribe": self.events_subscribe,
             "fenced_idempotent_prompt": self.fenced_idempotent_prompt,
@@ -359,12 +364,12 @@ impl RuntimeCapabilities {
             "herdr_skill" | "herdr_call" => return Ok(()),
             "herdr_methods" | "herdr_inspect" => ("server_status", self.server_status),
             "herdr_since" => ("events_subscribe", self.events_subscribe),
-            "herdr_fs_read" => ("file_read", self.file_read),
+            "herdr_fs_read" | "herdr_fs_list" | "herdr_fs_grep" | "herdr_fs_image" => {
+                ("terminal_list", self.terminal_list)
+            }
             "herdr_fs_write" => ("file_write", self.file_write),
             "herdr_fs_edit" => ("file_edit", self.file_edit),
-            "herdr_fs_list" | "herdr_fs_grep" | "herdr_fs_image" | "herdr_fs_patch" => {
-                ("fs_list_grep_image_patch", self.fs_list_grep_image_patch)
-            }
+            "herdr_fs_patch" => ("fs_list_grep_image_patch", self.fs_list_grep_image_patch),
             "herdr_git" => ("structured_git", self.structured_git),
             "herdr_exec" => ("machine_exec", self.machine_exec),
             "herdr_exec_start" | "herdr_exec_read" | "herdr_exec_kill" => {
@@ -592,6 +597,38 @@ impl HerdrCoreClient {
         self.admitted_hello = Some(hello);
         self.admitted_peer_pid = peer_pid;
         Ok(())
+    }
+
+    /// Fresh `terminal.list` for project-root topology.
+    ///
+    /// `all` is false so finished terminals stay out of the default page, and
+    /// no label filter is sent. The caller still drops anything that is not
+    /// a positively local live terminal. This never calls `file.*`.
+    pub fn list_terminals_for_topology(&self) -> Result<Value, Value> {
+        let timeout = self.timeout;
+        self.with_negotiated_session_budget_with_phase(
+            timeout,
+            false,
+            |hello, _peer_pid, stream| {
+                hc_require_method(&hello, "terminal.list")
+                    .map_err(HcSessionFailure::pre_business)?;
+                rpc_call_line(
+                    stream,
+                    &self.socket_path,
+                    "terminal.list",
+                    json!({"all": false}),
+                    timeout,
+                )
+                .map_err(HcSessionFailure::business_transport)
+            },
+        )
+        .map_err(|failure| {
+            herdr_core_error_json(
+                &failure.error,
+                "terminal.list",
+                hc_delivery_state(&failure.error, failure.phase),
+            )
+        })
     }
 
     pub fn probe_status(&self) -> Result<HerdrCoreSessionReport, HerdrCoreError> {
@@ -1411,10 +1448,9 @@ fn public_tool_route_for_selection(
             ) {
                 return Err(herdr_core_exec_session_unsupported(tool_name));
             }
-            // A capability name in `hello` is necessary, never sufficient: the
-            // in-process implementation of these tools still reads the live TUI
-            // snapshot/socket, so admitting them would silently run on the TUI
-            // runtime the operator did not select (#922).
+            // A capability name in `hello` is necessary, never sufficient: these
+            // tools still read the live TUI snapshot, so admitting them would
+            // silently run on the TUI runtime the operator did not select.
             if matches!(
                 core_public_route(tool_name).map(|route| route.kind),
                 Some(CorePublicRouteKind::TuiRouted)
@@ -1439,11 +1475,6 @@ fn public_tool_route_for_selection(
     }
 }
 
-/// Public tools whose only implementation is the TUI snapshot/socket path.
-///
-/// These six have no `hc` primitive at all (no listing, search, image, patch,
-/// git or event-cursor surface), so `herdr-core` keeps failing them closed with
-/// `runtime_capability_unsupported` (#935).
 /// Public tools whose `herdr-core` semantics cannot be preserved safely (#936).
 ///
 /// `hc terminal.run` creates a pty terminal (`t7`, a name, or `machine/t7`) in a
@@ -1462,16 +1493,16 @@ fn public_tool_route_for_selection(
 /// Phase 2 slice 1 (#768 / #950): the complete `herdr-core` public route table
 /// for the frozen 18-tool catalog.
 ///
-/// Exactly three read-only tools are servable on Core; every other tool is
-/// enumerated here with the reason it stays closed, so a new tool can never
-/// become servable by falling through a lookup. The refusal reason and the
-/// mutation attribute are deliberately separate fields: a read-only tool can be
-/// refused (for now) without being classified as mutating, and a mutating tool
-/// can be TUI-routed without changing the capability projected by the existing
-/// admission order.
+/// Every frozen tool is classified here, so a new tool can never become
+/// servable by falling through a lookup. Read-only file tools are served by
+/// this runtime from the admitted Core terminal list. The refusal reason and
+/// the mutation attribute stay separate: a read-only tool can be refused
+/// without being classified as mutating, and a mutating tool can be
+/// TUI-routed without changing that projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CorePublicRouteKind {
-    /// Served by the same admitted Core client; read-only.
+    /// Served on the selected backend. Read-only. File tools run in this
+    /// runtime; the admitted client only supplies `terminal.list`.
     ServableReadOnly,
     /// Access/mutation policy parity cannot be proven on Core (#936).
     PolicyBlockedParity,
@@ -1479,7 +1510,7 @@ pub enum CorePublicRouteKind {
     PromptTrackingUnsupported,
     /// `hc` terminals have no runtime-owned session identity, cursor or cleanup.
     SessionOwnershipUnsupported,
-    /// Implemented on the TUI snapshot/socket only (list/grep/image/patch/git/since).
+    /// Implemented on the TUI snapshot/socket only (patch/git/since).
     TuiRouted,
     /// Local skill documents: refused by the local-method gate in `mcp.rs`.
     LocalMethodUnsupported,
@@ -1522,21 +1553,16 @@ impl CorePublicRoute {
 pub fn core_public_route(tool_name: &str) -> Option<CorePublicRoute> {
     use CorePublicRouteKind as Kind;
     let (kind, mutates) = match tool_name {
-        // Servable: same admitted client, read-only.
-        "herdr_methods" | "herdr_inspect" | "herdr_call" => (Kind::ServableReadOnly, false),
-        // Access/mutation policy parity is missing (#936). `fs_read` is
-        // read-only; it is refused for now because Core cannot couple the
-        // authorization to the object it actually opens (design slice 4).
-        "herdr_fs_read" => (Kind::PolicyBlockedParity, false),
+        // Servable and read-only. File tools execute here; Core supplies cwd
+        // topology via `terminal.list` and is not asked to read the file.
+        "herdr_methods" | "herdr_inspect" | "herdr_call" | "herdr_fs_read" | "herdr_fs_list"
+        | "herdr_fs_grep" | "herdr_fs_image" => (Kind::ServableReadOnly, false),
         "herdr_fs_write" | "herdr_fs_edit" | "herdr_exec" => (Kind::PolicyBlockedParity, true),
         "herdr_prompt" => (Kind::PromptTrackingUnsupported, true),
         "herdr_exec_start" | "herdr_exec_kill" => (Kind::SessionOwnershipUnsupported, true),
         "herdr_exec_read" => (Kind::SessionOwnershipUnsupported, false),
-        // TUI snapshot/socket only. `fs_patch` and `git` can mutate; the other
-        // four are read-only.
-        "herdr_fs_list" | "herdr_fs_grep" | "herdr_fs_image" | "herdr_since" => {
-            (Kind::TuiRouted, false)
-        }
+        // Still TUI snapshot/socket only. `fs_patch` and `git` can mutate.
+        "herdr_since" => (Kind::TuiRouted, false),
         "herdr_fs_patch" | "herdr_git" => (Kind::TuiRouted, true),
         "herdr_skill" => (Kind::LocalMethodUnsupported, false),
         _ => return None,
@@ -4603,12 +4629,7 @@ mod tests {
             source: "test",
             herdr_core_socket: None,
         };
-        for tool in [
-            "herdr_fs_read",
-            "herdr_fs_write",
-            "herdr_fs_edit",
-            "herdr_exec",
-        ] {
+        for tool in ["herdr_fs_write", "herdr_fs_edit", "herdr_exec"] {
             let rejection = match public_tool_route_for_selection(tool, &core, None) {
                 Err(rejection) => rejection,
                 Ok(_) => panic!("{tool} was admitted on herdr-core"),
@@ -4726,17 +4747,14 @@ mod tests {
         assert!(caps.check_public_tool("herdr_inspect").is_ok());
         assert!(caps.check_public_tool("herdr_exec").is_ok());
         assert!(caps.check_public_tool("herdr_fs_read").is_ok());
+        assert!(caps.check_public_tool("herdr_fs_list").is_ok());
+        assert!(caps.check_public_tool("herdr_fs_grep").is_ok());
+        assert!(caps.check_public_tool("herdr_fs_image").is_ok());
         assert!(caps.check_public_tool("herdr_fs_edit").is_ok());
         assert!(caps.check_public_tool("herdr_prompt").is_ok());
+        assert!(caps.terminal_list);
 
-        for unservable in [
-            "herdr_fs_list",
-            "herdr_fs_grep",
-            "herdr_fs_image",
-            "herdr_fs_patch",
-            "herdr_git",
-            "herdr_since",
-        ] {
+        for unservable in ["herdr_fs_patch", "herdr_git", "herdr_since"] {
             let err = caps.check_public_tool(unservable).unwrap_err();
             assert_eq!(err["ok"], false);
             assert_eq!(err["code"], "runtime_capability_unsupported");
@@ -4744,6 +4762,21 @@ mod tests {
             assert_eq!(err["fallback_allowed"], false);
             assert_eq!(err["retryable"], false);
             assert_eq!(err["delivery_state"], "not_delivered");
+        }
+
+        let mut without_list = methods;
+        without_list.remove("terminal.list");
+        let caps = RuntimeCapabilities::from_herdr_core_methods(&without_list);
+        assert!(!caps.terminal_list);
+        for tool in [
+            "herdr_fs_read",
+            "herdr_fs_list",
+            "herdr_fs_grep",
+            "herdr_fs_image",
+        ] {
+            let err = caps.check_public_tool(tool).unwrap_err();
+            assert_eq!(err["required_capability"], "terminal_list", "{tool}");
+            assert_eq!(err["delivery_state"], "not_delivered", "{tool}");
         }
     }
 
@@ -5300,11 +5333,9 @@ mod tests {
             server.finish();
         }
     }
-    /// #768 Phase 2 slice 1: the route table is total over the frozen catalog,
-    /// servable only for the three read-only tools, and the mutation attribute is
-    /// independent of the refusal reason (a read-only tool may be refused without
-    /// being classified as mutating). Nothing here adds a gate: the existing
-    /// admission order still produces every envelope.
+    /// The route table is total over the frozen catalog. Servable routes are
+    /// read-only, including the four file tools this runtime executes from
+    /// Core topology. A mutating tool stays refused.
     #[test]
     fn core_public_route_table_is_total_and_never_serves_a_mutating_tool() {
         let catalog = crate::contract::tool_names();
@@ -5332,8 +5363,16 @@ mod tests {
         servable.sort_unstable();
         assert_eq!(
             servable,
-            vec!["herdr_call", "herdr_inspect", "herdr_methods"],
-            "only the three read-only Core routes are servable"
+            vec![
+                "herdr_call",
+                "herdr_fs_grep",
+                "herdr_fs_image",
+                "herdr_fs_list",
+                "herdr_fs_read",
+                "herdr_inspect",
+                "herdr_methods",
+            ],
+            "read-only Core routes, including runtime file tools"
         );
         // Read-only refusals stay read-only: the future slice-4 file read is not
         // pre-classified as a write, and TUI-routed read tools are not either.

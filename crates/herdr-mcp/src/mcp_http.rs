@@ -5445,27 +5445,31 @@ mod tests {
                 json!({"path": project.to_string_lossy()}),
             )
             .await;
-            assert_eq!(fs_list["ok"], false);
-            assert_eq!(fs_list["code"], "runtime_capability_unsupported");
-            assert_eq!(fs_list["runtime_backend"], "herdr-core");
-            assert_eq!(fs_list["retryable"], false);
-            assert_eq!(fs_list["delivery_state"], "not_delivered");
-            assert_eq!(fs_list["fallback_allowed"], false);
+            // The fixture terminal has no proven local cwd, so the TUI pane
+            // in the snapshot must not authorize this directory.
+            assert_eq!(fs_list["ok"], false, "{fs_list}");
+            assert_eq!(fs_list["reason"], "outside_managed_roots", "{fs_list}");
 
-            // Even when `hello` advertises overlapping file/machine/terminal
-            // methods, the TUI-only public tools must not run: they have no
-            // herdr-core primitive at all (#935).
-            for (tool, arguments, capability) in [
+            for (tool, arguments) in [
                 (
                     "herdr_fs_grep",
-                    json!({"path": project.to_string_lossy(), "pattern": "fixture"}),
-                    "fs_list_grep_image_patch",
+                    json!({"root": project.to_string_lossy(), "pattern": "fixture"}),
                 ),
                 (
                     "herdr_fs_image",
                     json!({"path": project.join("tui-only-marker.txt").to_string_lossy()}),
-                    "fs_list_grep_image_patch",
                 ),
+            ] {
+                let rejected = call_public_tool(&app, tool, arguments).await;
+                assert_eq!(rejected["ok"], false, "{tool}: {rejected}");
+                assert_eq!(
+                    rejected["reason"], "outside_managed_roots",
+                    "{tool}: {rejected}"
+                );
+            }
+
+            // Patch, git and since still have no Core route.
+            for (tool, arguments, capability) in [
                 (
                     "herdr_fs_patch",
                     json!({"root": project.to_string_lossy(), "patch": ""}),
@@ -5974,7 +5978,6 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             for (tool, arguments) in [
-                ("herdr_fs_read", json!({"path": file.to_string_lossy()})),
                 ("herdr_fs_write", json!({"path": file.to_string_lossy(), "content": "changed"})),
                 ("herdr_fs_edit", json!({"path": file.to_string_lossy(), "old_string": "original", "new_string": "changed"})),
                 ("herdr_exec", json!({"root": project.to_string_lossy(), "command": "true", "steps": []})),
@@ -6009,6 +6012,26 @@ mod tests {
             }
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "original\n");
             assert!(recorded.lock().unwrap().is_empty(), "refused calls must not reach herdr-core");
+            let fs_read = call_public_tool(
+                &app,
+                "herdr_fs_read",
+                json!({"path": file.to_string_lossy()}),
+            )
+            .await;
+            assert_eq!(fs_read["ok"], false, "{fs_read}");
+            assert_eq!(fs_read["reason"], "outside_managed_roots", "{fs_read}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "original\n");
+            let fs_methods: Vec<String> = recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(method, _)| method.clone())
+                .collect();
+            assert_eq!(
+                fs_methods,
+                vec!["terminal.list".to_owned()],
+                "file read must ask Core for topology only: {fs_methods:?}"
+            );
             let status = call_public_tool(&app, "herdr_call", json!({"method": "server.status", "params": {}})).await;
             assert_eq!(status["ok"], true, "{status}");
 
@@ -6047,6 +6070,717 @@ mod tests {
             match previous_backend {
                 Some(value) => env::set_var("HERDR_MCP_RUNTIME_BACKEND", value),
                 None => env::remove_var("HERDR_MCP_RUNTIME_BACKEND"),
+            }
+        }
+        std::fs::remove_file(&core_socket).ok();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(unix)]
+    fn spawn_mutable_terminal_fixture(
+        socket: &std::path::Path,
+        terminals: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::thread;
+
+        let listener = UnixListener::bind(socket).unwrap();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = recorded.clone();
+        thread::spawn(move || {
+            for _ in 0..256 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let id = request["id"].clone();
+                    let method = request["method"].as_str().unwrap_or_default().to_owned();
+                    if method != "hello" {
+                        sink.lock().unwrap().push(method.clone());
+                    }
+                    let result = match method.as_str() {
+                        "hello" => json!({
+                            "generation": 1,
+                            "version": "fixture-c1",
+                            "framed": false,
+                            "core": {"id": "core-c1", "name": "fixture"},
+                            "methods": [
+                                "hello",
+                                "server.status",
+                                "terminal.list",
+                                "file.read",
+                                "file.write",
+                                "file.edit"
+                            ],
+                            "features": []
+                        }),
+                        "terminal.list" => json!({
+                            "terminals": terminals.lock().unwrap().clone(),
+                            "hidden_finished": 0,
+                            "machines": []
+                        }),
+                        "server.status" => json!({"live": 1, "finished": 0}),
+                        _ => json!({"unexpected_method": method}),
+                    };
+                    writeln!(
+                        stream,
+                        "{}",
+                        json!({"jsonrpc": "2.0", "id": id, "result": result})
+                    )
+                    .unwrap();
+                    let _ = stream.flush();
+                }
+            }
+        });
+        recorded
+    }
+
+    #[cfg(unix)]
+    fn live_core_terminal(address: &str, cwd: &std::path::Path, pid: u32) -> Value {
+        let cwd = cwd.to_string_lossy().to_string();
+        json!({
+            "address": address,
+            "state": "live",
+            "cwd": cwd,
+            "created_ms": 10,
+            "keep": true,
+            "labels": {
+                "herdr_mcp_managed": "true",
+                "herdr.space": "label-is-not-membership"
+            },
+            "foreground": {"pid": pid, "name": "test", "argv": [], "cwd": cwd}
+        })
+    }
+
+    /// Core read-only file tools run in this runtime against a temp project
+    /// whose cwd was proven by `terminal.list`. `file.*` is not called, and a
+    /// managed label does not decide the root.
+    #[cfg(unix)]
+    #[test]
+    fn core_fs_read_list_grep_image_use_terminal_topology_not_hc_files() {
+        let _guard = crate::test_env::lock();
+        let root = test_root("core-fs-read");
+        let project = root.join("project");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&project)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let notes = project.join("notes.txt");
+        std::fs::write(&notes, "alpha-marker\n").unwrap();
+        let image_path = project.join("dot.png");
+        {
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+                .unwrap();
+            std::fs::write(&image_path, bytes).unwrap();
+        }
+        let outside = outside_dir.join("secret.txt");
+        std::fs::write(&outside, "nope\n").unwrap();
+        let config_dir = root.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let core_socket = std::path::PathBuf::from(format!(
+            "/tmp/herdr-c1-read-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _sock_guard_core_socket = crate::test_env::TempUnixSocketGuard::file(&core_socket);
+        let terminals = std::sync::Arc::new(std::sync::Mutex::new(vec![live_core_terminal(
+            "t-live",
+            &project,
+            std::process::id(),
+        )]));
+        let recorded = spawn_mutable_terminal_fixture(&core_socket, terminals);
+        std::fs::write(
+            config_dir.join("config.json"),
+            json!({
+                "runtime": {
+                    "backend": "herdr-core",
+                    "herdr_core_socket": core_socket.to_string_lossy(),
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let previous_config_dir = env::var_os("HERDR_MCP_CONFIG_DIR");
+        let previous_backend = env::var_os("HERDR_MCP_RUNTIME_BACKEND");
+        let previous_broker = env::var_os("HERDR_MCP_TCC_BROKER");
+        unsafe {
+            env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
+            env::remove_var("HERDR_MCP_RUNTIME_BACKEND");
+            env::remove_var("HERDR_MCP_TCC_BROKER");
+        }
+        let mut state = test_state_with_snapshot(
+            &root.join("tcp"),
+            json!({
+                "workspaces": [{"workspace_id": "w_tui", "cwd": outside_dir.to_string_lossy()}],
+                "panes": [{"pane_id": "p_tui", "workspace_id": "w_tui", "cwd": outside_dir.to_string_lossy()}],
+                "agents": [],
+                "tabs": []
+            }),
+        );
+        adopt_env_admitted_backend(&mut state);
+        let app = candidate_router(state);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let read = call_public_tool(
+                &app,
+                "herdr_fs_read",
+                json!({"path": notes.to_string_lossy()}),
+            )
+            .await;
+            assert_eq!(read["ok"], true, "{read}");
+            assert_eq!(read["content"], "alpha-marker\n", "{read}");
+
+            let listed = call_public_tool(
+                &app,
+                "herdr_fs_list",
+                json!({"path": project.to_string_lossy()}),
+            )
+            .await;
+            assert_eq!(listed["ok"], true, "{listed}");
+            let names = listed["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|entry| entry["name"].as_str())
+                .collect::<Vec<_>>();
+            assert!(names.contains(&"notes.txt"), "{listed}");
+
+            let grep = call_public_tool(
+                &app,
+                "herdr_fs_grep",
+                json!({"root": project.to_string_lossy(), "pattern": "alpha-marker"}),
+            )
+            .await;
+            assert_eq!(grep["ok"], true, "{grep}");
+            assert!(grep.to_string().contains("alpha-marker"), "{grep}");
+
+            let image = call_public_tool(
+                &app,
+                "herdr_fs_image",
+                json!({"path": image_path.to_string_lossy()}),
+            )
+            .await;
+            assert_eq!(image["ok"], true, "{image}");
+            assert_eq!(image["mime_type"], "image/png", "{image}");
+
+            let denied = call_public_tool(
+                &app,
+                "herdr_fs_read",
+                json!({"path": outside.to_string_lossy()}),
+            )
+            .await;
+            let tui_snapshot = json!({
+                "panes": [{"pane_id": "w1:p1", "cwd": project.to_string_lossy()}],
+                "agents": [],
+                "workspaces": []
+            });
+            let tui_denied =
+                crate::fs_tools::read(&tui_snapshot, &json!({"path": outside.to_string_lossy()}));
+            assert_eq!(denied["ok"], false, "{denied}");
+            assert_eq!(
+                denied["reason"], tui_denied["reason"],
+                "{denied} vs {tui_denied}"
+            );
+            assert_eq!(denied["reason"], "outside_managed_roots");
+
+            let write = call_public_tool(
+                &app,
+                "herdr_fs_write",
+                json!({"path": notes.to_string_lossy(), "content": "changed"}),
+            )
+            .await;
+            assert_eq!(write["code"], "runtime_capability_unsupported", "{write}");
+            assert_eq!(
+                write["required_capability"], "public_tool_policy_parity",
+                "{write}"
+            );
+            assert_eq!(std::fs::read_to_string(&notes).unwrap(), "alpha-marker\n");
+
+            let methods = recorded.lock().unwrap().clone();
+            assert!(
+                methods.iter().all(|method| method == "terminal.list"),
+                "Core file tools must not call file.*: {methods:?}"
+            );
+            assert_eq!(methods.len(), 5, "{methods:?}");
+        });
+        unsafe {
+            match previous_config_dir {
+                Some(value) => env::set_var("HERDR_MCP_CONFIG_DIR", value),
+                None => env::remove_var("HERDR_MCP_CONFIG_DIR"),
+            }
+            match previous_backend {
+                Some(value) => env::set_var("HERDR_MCP_RUNTIME_BACKEND", value),
+                None => env::remove_var("HERDR_MCP_RUNTIME_BACKEND"),
+            }
+            match previous_broker {
+                Some(value) => env::set_var("HERDR_MCP_TCC_BROKER", value),
+                None => env::remove_var("HERDR_MCP_TCC_BROKER"),
+            }
+        }
+        std::fs::remove_file(&core_socket).ok();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// A terminal that leaves a project, disappears, or is remote, finished,
+    /// or label-only does not keep the old root readable.
+    #[cfg(unix)]
+    #[test]
+    fn core_fs_read_refuses_when_terminal_root_changes_or_is_ineligible() {
+        let _guard = crate::test_env::lock();
+        let root = test_root("core-fs-refuse");
+        let project_a = root.join("project-a");
+        let project_b = root.join("project-b");
+        for project in [&project_a, &project_b] {
+            std::fs::create_dir_all(project).unwrap();
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "-q"])
+                    .current_dir(project)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let file_a = project_a.join("a.txt");
+        let file_b = project_b.join("b.txt");
+        std::fs::write(&file_a, "aaa\n").unwrap();
+        std::fs::write(&file_b, "bbb\n").unwrap();
+        let config_dir = root.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let core_socket = std::path::PathBuf::from(format!(
+            "/tmp/herdr-c1-refuse-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _sock_guard_core_socket = crate::test_env::TempUnixSocketGuard::file(&core_socket);
+        let pid = std::process::id();
+        let terminals = std::sync::Arc::new(std::sync::Mutex::new(vec![live_core_terminal(
+            "t-live", &project_a, pid,
+        )]));
+        let _recorded = spawn_mutable_terminal_fixture(&core_socket, terminals.clone());
+        std::fs::write(
+            config_dir.join("config.json"),
+            json!({
+                "runtime": {
+                    "backend": "herdr-core",
+                    "herdr_core_socket": core_socket.to_string_lossy(),
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let previous_config_dir = env::var_os("HERDR_MCP_CONFIG_DIR");
+        let previous_backend = env::var_os("HERDR_MCP_RUNTIME_BACKEND");
+        let previous_broker = env::var_os("HERDR_MCP_TCC_BROKER");
+        unsafe {
+            env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
+            env::remove_var("HERDR_MCP_RUNTIME_BACKEND");
+            env::remove_var("HERDR_MCP_TCC_BROKER");
+        }
+        let mut state = test_state_with_snapshot(
+            &root.join("tcp"),
+            json!({"workspaces": [], "panes": [], "agents": [], "tabs": []}),
+        );
+        adopt_env_admitted_backend(&mut state);
+        let app = candidate_router(state);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let first = call_public_tool(
+                &app,
+                "herdr_fs_read",
+                json!({"path": file_a.to_string_lossy()}),
+            )
+            .await;
+            assert_eq!(first["ok"], true, "{first}");
+
+            *terminals.lock().unwrap() = vec![live_core_terminal("t-live", &project_b, pid)];
+            let moved = call_public_tool(
+                &app,
+                "herdr_fs_read",
+                json!({"path": file_a.to_string_lossy()}),
+            )
+            .await;
+            assert_eq!(moved["reason"], "outside_managed_roots", "{moved}");
+            let moved_to = call_public_tool(
+                &app,
+                "herdr_fs_read",
+                json!({"path": file_b.to_string_lossy()}),
+            )
+            .await;
+            assert_eq!(moved_to["ok"], true, "{moved_to}");
+
+            terminals.lock().unwrap().clear();
+            let gone = call_public_tool(
+                &app,
+                "herdr_fs_read",
+                json!({"path": file_b.to_string_lossy()}),
+            )
+            .await;
+            assert_eq!(gone["reason"], "outside_managed_roots", "{gone}");
+
+            let mut remote = live_core_terminal("rohan/t9", &project_a, pid);
+            remote["created_ms"] = json!(10);
+            let mut finished = live_core_terminal("t-finished", &project_a, pid);
+            finished["state"] = json!("finished");
+            finished["foreground"] = Value::Null;
+            let label_only = json!({
+                "address": "t-label",
+                "state": "live",
+                "labels": {"herdr.space": "project-a", "herdr_mcp_managed": "true"},
+                "foreground": {"pid": pid, "name": "test", "argv": [], "cwd": project_a.to_string_lossy()}
+            });
+            *terminals.lock().unwrap() = vec![
+                remote,
+                finished,
+                label_only,
+                live_core_terminal("t-other", &project_b, pid),
+            ];
+            let remote_root = call_public_tool(
+                &app,
+                "herdr_fs_read",
+                json!({"path": file_a.to_string_lossy()}),
+            )
+            .await;
+            assert_eq!(remote_root["reason"], "outside_managed_roots", "{remote_root}");
+            let other = call_public_tool(
+                &app,
+                "herdr_fs_read",
+                json!({"path": file_b.to_string_lossy()}),
+            )
+            .await;
+            assert_eq!(other["ok"], true, "{other}");
+        });
+
+        let mut owned = live_core_terminal("t-owned", &project_a, pid);
+        owned["labels"] = json!({});
+        let mut older = live_core_terminal("t-old", &project_a, pid);
+        older["created_ms"] = json!(1);
+        let mut spawned = live_core_terminal("t-new", &project_a, pid);
+        spawned["created_ms"] = json!(50);
+        let independent = live_core_terminal("t-other", &project_b, pid);
+        let excluded = std::collections::BTreeSet::from(["t-owned".to_owned()]);
+        let gaps = [crate::core_topology::SpawnGap {
+            cwd: project_a.clone(),
+            since_ms: 20,
+        }];
+        let list = json!({
+            "terminals": [owned, older, spawned, independent]
+        });
+        let cwds = crate::core_topology::proven_local_cwds(&list, &excluded, &gaps);
+        let ids = cwds.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, vec!["core:t-old", "core:t-other"], "{cwds:?}");
+
+        unsafe {
+            match previous_config_dir {
+                Some(value) => env::set_var("HERDR_MCP_CONFIG_DIR", value),
+                None => env::remove_var("HERDR_MCP_CONFIG_DIR"),
+            }
+            match previous_backend {
+                Some(value) => env::set_var("HERDR_MCP_RUNTIME_BACKEND", value),
+                None => env::remove_var("HERDR_MCP_RUNTIME_BACKEND"),
+            }
+            match previous_broker {
+                Some(value) => env::set_var("HERDR_MCP_TCC_BROKER", value),
+                None => env::remove_var("HERDR_MCP_TCC_BROKER"),
+            }
+        }
+        std::fs::remove_file(&core_socket).ok();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// A receipt-lost `core:<template>` spawn persists a cwd-scoped `SpawnGap`
+    /// on the existing task record so public `POST /mcp herdr_fs_read` and
+    /// `core_topology::fs_snapshot` distrust unprovable new terminals in that
+    /// directory while still admitting older terminals there and terminals in
+    /// other directories.
+    #[cfg(unix)]
+    #[test]
+    fn core_fs_read_excludes_new_terminal_in_receipt_lost_spawn_gap_via_public_entry() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::thread;
+
+        let _guard = crate::test_env::lock();
+        let root = test_root("core-fs-spawn-gap");
+        let dir_x = root.join("project-x");
+        let dir_y = root.join("project-y");
+        for project in [&dir_x, &dir_y] {
+            std::fs::create_dir_all(project).unwrap();
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "-q"])
+                    .current_dir(project)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let file_x = dir_x.join("x.txt");
+        let file_y = dir_y.join("y.txt");
+        std::fs::write(&file_x, "xxx\n").unwrap();
+        std::fs::write(&file_y, "yyy\n").unwrap();
+
+        let config_dir = root.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let core_socket = std::path::PathBuf::from(format!(
+            "/tmp/herdr-c1-gap-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _sock_guard_core_socket = crate::test_env::TempUnixSocketGuard::file(&core_socket);
+        let terminals: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let run_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let listener = UnixListener::bind(&core_socket).unwrap();
+            let terminals = terminals.clone();
+            let run_calls = run_calls.clone();
+            thread::spawn(move || {
+                for _ in 0..128 {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let request: Value = serde_json::from_str(&line).unwrap();
+                        let id = request["id"].clone();
+                        let method = request["method"].as_str().unwrap_or_default().to_owned();
+                        if method == "terminal.run" {
+                            run_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            // Simulate receipt loss: drop connection after receiving terminal.run.
+                            break;
+                        }
+                        let result = match method.as_str() {
+                            "hello" => json!({
+                                "generation": 1,
+                                "version": "fixture-c1-gap",
+                                "framed": false,
+                                "core": {"id": "core-c1-gap", "name": "fixture"},
+                                "methods": [
+                                    "hello",
+                                    "server.status",
+                                    "templates.list",
+                                    "terminal.list",
+                                    "terminal.run"
+                                ],
+                                "features": []
+                            }),
+                            "templates.list" => json!({
+                                "templates": [
+                                    {"name": "reviewer", "description": "rev", "command": "pi", "error": null}
+                                ]
+                            }),
+                            "terminal.list" => json!({
+                                "terminals": terminals.lock().unwrap().clone(),
+                                "hidden_finished": 0,
+                                "machines": []
+                            }),
+                            "server.status" => json!({"live": 1, "finished": 0}),
+                            _ => json!({"unexpected_method": method}),
+                        };
+                        writeln!(
+                            stream,
+                            "{}",
+                            json!({"jsonrpc": "2.0", "id": id, "result": result})
+                        )
+                        .unwrap();
+                        let _ = stream.flush();
+                    }
+                }
+            });
+        }
+
+        std::fs::write(
+            config_dir.join("config.json"),
+            json!({
+                "runtime": {
+                    "backend": "herdr-core",
+                    "herdr_core_socket": core_socket.to_string_lossy(),
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let previous_config_dir = env::var_os("HERDR_MCP_CONFIG_DIR");
+        let previous_backend = env::var_os("HERDR_MCP_RUNTIME_BACKEND");
+        let previous_broker = env::var_os("HERDR_MCP_TCC_BROKER");
+        let previous_write_roots = env::var_os("HERDR_MCP_WRITE_ROOTS");
+        unsafe {
+            env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
+            env::remove_var("HERDR_MCP_RUNTIME_BACKEND");
+            env::remove_var("HERDR_MCP_TCC_BROKER");
+            env::set_var(
+                "HERDR_MCP_WRITE_ROOTS",
+                format!("{},{}", dir_x.display(), dir_y.display()),
+            );
+        }
+
+        let mut state = test_state_with_snapshot(
+            &root.join("tcp"),
+            json!({"workspaces": [], "panes": [], "agents": [], "tabs": []}),
+        );
+        adopt_env_admitted_backend(&mut state);
+        state.prompt.set_core_socket_for_test(core_socket.clone());
+
+        let before_spawn_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let spawn_args = json!({
+            "spawn": {"kind": "core:reviewer", "cwd": dir_x},
+            "text": "audit dir X",
+            "idempotency_key": "k-c1-receipt-lost-x",
+        });
+        let lost = crate::prompt::run(&state.client, &state.prompt, &spawn_args);
+        assert_eq!(lost["ok"], false, "{lost}");
+        assert_eq!(lost["delivery_state"], "unknown", "{lost}");
+        assert_eq!(lost["delivery_uncertain"], true, "{lost}");
+        assert!(lost["submitted"].is_null(), "{lost}");
+        assert_eq!(lost["task"]["lifecycle"], "delivery_uncertain", "{lost}");
+        assert!(
+            lost["task"].get("managed_core_terminal").is_none(),
+            "{lost}"
+        );
+        // Delivery semantics after `terminal.run` stay unchanged: same-key replay does not re-send.
+        let replay = crate::prompt::run(&state.client, &state.prompt, &spawn_args);
+        assert_eq!(replay["delivery_state"], "unknown", "{replay}");
+        assert_eq!(run_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A pre-spawn `not_delivered` failure in dir Y must NOT create a SpawnGap.
+        let not_delivered = crate::prompt::run(
+            &state.client,
+            &state.prompt,
+            &json!({
+                "spawn": {"kind": "core:nonexistent", "cwd": dir_y},
+                "text": "never sent",
+                "idempotency_key": "k-c1-not-delivered-y",
+            }),
+        );
+        assert_eq!(not_delivered["ok"], false, "{not_delivered}");
+        assert_eq!(
+            not_delivered["delivery_state"], "not_delivered",
+            "{not_delivered}"
+        );
+
+        let prompt_for_snapshot = state.prompt.clone();
+        let app = candidate_router(state);
+        let pid = std::process::id();
+        let after_spawn_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 1_000;
+        let older_ms = before_spawn_ms.saturating_sub(10_000);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut new_in_x = live_core_terminal("t-new-x", &dir_x, pid);
+            new_in_x["created_ms"] = json!(after_spawn_ms);
+            let mut new_in_y = live_core_terminal("t-new-y", &dir_y, pid);
+            new_in_y["created_ms"] = json!(after_spawn_ms);
+            *terminals.lock().unwrap() = vec![new_in_x.clone(), new_in_y.clone()];
+
+            // Public entry: new terminal in dir X is excluded by the persisted SpawnGap.
+            let denied_x = call_public_tool(
+                &app,
+                "herdr_fs_read",
+                json!({"path": file_x.to_string_lossy()}),
+            )
+            .await;
+            assert_eq!(denied_x["ok"], false, "{denied_x}");
+            assert_eq!(denied_x["reason"], "outside_managed_roots", "{denied_x}");
+
+            // Public entry: terminal in other dir Y still contributes.
+            let allowed_y = call_public_tool(
+                &app,
+                "herdr_fs_read",
+                json!({"path": file_y.to_string_lossy()}),
+            )
+            .await;
+            assert_eq!(allowed_y["ok"], true, "{allowed_y}");
+            assert_eq!(allowed_y["content"], "yyy\n", "{allowed_y}");
+
+            // Add an older terminal in dir X (created_ms < reservation time): X is now readable.
+            let mut old_in_x = live_core_terminal("t-old-x", &dir_x, pid);
+            old_in_x["created_ms"] = json!(older_ms);
+            *terminals.lock().unwrap() = vec![new_in_x, old_in_x, new_in_y];
+
+            let allowed_x = call_public_tool(
+                &app,
+                "herdr_fs_read",
+                json!({"path": file_x.to_string_lossy()}),
+            )
+            .await;
+            assert_eq!(allowed_x["ok"], true, "{allowed_x}");
+            assert_eq!(allowed_x["content"], "xxx\n", "{allowed_x}");
+        });
+
+        // Verify `fs_snapshot` directly excludes `t-new-x` while keeping `t-old-x` and `t-new-y`.
+        let core_client = crate::runtime_adapter::HerdrCoreClient::new(&core_socket);
+        let snapshot =
+            crate::core_topology::fs_snapshot(&core_client, &prompt_for_snapshot).unwrap();
+        let pane_ids = snapshot["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|pane| pane["pane_id"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(pane_ids, vec!["core:t-old-x", "core:t-new-y"], "{snapshot}");
+
+        unsafe {
+            match previous_config_dir {
+                Some(value) => env::set_var("HERDR_MCP_CONFIG_DIR", value),
+                None => env::remove_var("HERDR_MCP_CONFIG_DIR"),
+            }
+            match previous_backend {
+                Some(value) => env::set_var("HERDR_MCP_RUNTIME_BACKEND", value),
+                None => env::remove_var("HERDR_MCP_RUNTIME_BACKEND"),
+            }
+            match previous_broker {
+                Some(value) => env::set_var("HERDR_MCP_TCC_BROKER", value),
+                None => env::remove_var("HERDR_MCP_TCC_BROKER"),
+            }
+            match previous_write_roots {
+                Some(value) => env::set_var("HERDR_MCP_WRITE_ROOTS", value),
+                None => env::remove_var("HERDR_MCP_WRITE_ROOTS"),
             }
         }
         std::fs::remove_file(&core_socket).ok();
