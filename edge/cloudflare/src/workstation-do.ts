@@ -96,6 +96,7 @@ import {
 import { createLogger } from "./logger.js";
 import { LINK_APPLICATION_PROTOCOL } from "./auth.js";
 import { filterWebChatGrantsForRuntime } from "./webchat-grant-capability.js";
+import { EPOCH2_CONTRACT } from "./contracts/epoch2.js";
 import {
   RUNTIME_EXECUTION_CONTRACT,
   isCompatibleRuntimeContract,
@@ -769,6 +770,22 @@ export class WorkstationDO {
       MAX_LINK_REQUEST_TIMEOUT_MS,
       Math.max(MIN_REQUEST_TIMEOUT_MS, deadlineMs - now),
     );
+    // #1119: the Edge forwards `herdr_call` params in the caller's exact shape
+    // so one `normalize_herdr_call_params` pass at the runtime produces one
+    // `client_request_id` fingerprint across paths. The epoch-2 catalog in the
+    // hello acceptance window publishes params as a JSON object *string*
+    // only, so object params are serialized when the peer runtime is epoch 2
+    // — or when no validated epoch is recorded yet, which keeps the
+    // pre-#1119 string shape as the conservative default. Newer runtimes
+    // (epoch 3+, union since #908) receive the object verbatim.
+    const wireArguments = (() => {
+      const args = req.args as Record<string, unknown> | undefined;
+      if (!args || req.op !== "herdr_call") return args;
+      const peerEpoch = this.session?.hello?.contractEpoch;
+      if (peerEpoch !== undefined && peerEpoch !== EPOCH2_CONTRACT.contract_epoch) return args;
+      if (args.params === null || typeof args.params !== "object" || Array.isArray(args.params)) return args;
+      return { ...args, params: JSON.stringify(args.params) };
+    })();
     const wire: ToolRequestMessage = {
       protocol_version: RELAY_PROTOCOL_VERSION,
       kind: "tool_request",
@@ -779,7 +796,7 @@ export class WorkstationDO {
       contract_epoch: req.contractEpoch,
       contract_hash: req.contractHash,
       idempotency_key: req.idempotencyKey,
-      arguments: (req.args ?? undefined) as Record<string, unknown> | undefined,
+      arguments: wireArguments,
       // Provider "*" WebChat grants only reach runtimes that advertise support.
       trace: filterWebChatGrantsForRuntime(req.trace, this.session?.hello?.capabilities),
     };

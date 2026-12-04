@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { WorkstationDO } from "../dist/workstation-do.js";
 import { EPOCH2_CONTRACT } from "../dist/contracts/epoch2.js";
+import { RUNTIME_EXECUTION_CONTRACT } from "../dist/contracts/runtime.js";
 
 const RETIRED_EPOCH1_IDENTITY = {
   contract_epoch: 1,
@@ -209,4 +210,107 @@ test("validated hello records disconnect recovery duration and count in durable 
   assert.equal(sent.at(-1).workstation_id, "prod-real-runtime");
   assert.equal(sent.at(-1).query, true);
   assert.equal(typeof sent.at(-1).sent_at_ms, "number");
+});
+
+test("user with an old runtime keeps working | Given a herdr_call with object params | When the peer runtime validates as epoch 2 vs epoch 6 | Then the wire carries the string form only for the epoch-2 peer and the object form otherwise", async () => {
+  const helloFor = (contract) => ({
+    protocol_version: 1,
+    kind: "hello",
+    workstation_id: "prod-real-runtime",
+    link_version: "0.4.6",
+    boot_id: `boot-epoch-${contract.contract_epoch}`,
+    connected_at_ms: Date.now(),
+    runtime: {
+      runtime_version: "1.0.0",
+      runtime_generation: `rust-epoch-${contract.contract_epoch}`,
+      contract_epoch: contract.contract_epoch,
+      contract_hash: contract.contract_hash,
+    },
+    capabilities: [],
+  });
+  const connectPeer = async (subject, sockets, contract) => {
+    const ws = activeSocket();
+    sockets.push(ws);
+    const helloSent = [];
+    ws.send = (frame) => helloSent.push(JSON.parse(frame));
+    ws.serializeAttachment = () => {};
+    let attachment = { active: true, registered: true };
+    ws.deserializeAttachment = () => attachment;
+    ws.serializeAttachment = (value) => { attachment = value; };
+    await subject.handleHello(helloFor(contract), ws);
+    assert.equal(helloSent.find((frame) => frame.kind === "hello_ack")?.ok, true);
+    ws.send = () => {};
+    return ws;
+  };
+  const forwardObjectParams = async (subject, sockets) => {
+    const wireFrames = [];
+    for (const ws of sockets) {
+      ws.send = (frame) => wireFrames.push(JSON.parse(frame));
+    }
+    const pending = subject.forwardInternal({
+      kind: "request",
+      requestId: `wire-epoch-${crypto.randomUUID()}`,
+      op: "herdr_call",
+      args: { method: "work.pickup", params: { worktree: "/repo" } },
+      deadlineMs: Date.now() + 5_000,
+    });
+    // The send happens inside the forward's async continuation; yield once so
+    // the tool_request frame lands before we look for it.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const toolRequest = wireFrames.find((frame) => frame.kind === "tool_request");
+    assert.ok(toolRequest, "the request must reach the link socket");
+    // Settle it so the forward promise resolves and the ledger does not leak
+    // into the next scenario.
+    await subject.handleToolResult({
+      protocol_version: 1,
+      kind: "tool_result",
+      workstation_id: "prod-real-runtime",
+      request_id: toolRequest.request_id,
+      result: { ok: true },
+      served_at_ms: Date.now(),
+    });
+    await pending;
+    return toolRequest;
+  };
+
+  const epoch2 = makeSubject();
+  await init(epoch2.subject);
+  await connectPeer(epoch2.subject, epoch2.sockets, EPOCH2_CONTRACT);
+  const epoch2Wire = await forwardObjectParams(epoch2.subject, epoch2.sockets);
+  assert.equal(typeof epoch2Wire.arguments.params, "string",
+    "epoch 2 publishes params as a JSON object string only, so objects serialize for that peer");
+  assert.deepEqual(JSON.parse(epoch2Wire.arguments.params), { worktree: "/repo" });
+
+  const epoch6 = makeSubject();
+  await init(epoch6.subject);
+  await connectPeer(epoch6.subject, epoch6.sockets, RUNTIME_EXECUTION_CONTRACT);
+  const epoch6Wire = await forwardObjectParams(epoch6.subject, epoch6.sockets);
+  assert.deepEqual(epoch6Wire.arguments.params, { worktree: "/repo" },
+    "epoch 3+ runtimes accept the union, so the object shape passes through verbatim (#1119)");
+
+  // String params are the caller's wire shape in every epoch: they must reach
+  // even an epoch-2 peer byte-for-byte, including integers beyond 2^53.
+  const cursorParams = '{"cursor":9007199254740993}';
+  const stringWireFrames = [];
+  for (const ws of epoch2.sockets) ws.send = (frame) => stringWireFrames.push(JSON.parse(frame));
+  const stringPending = epoch2.subject.forwardInternal({
+    kind: "request",
+    requestId: "wire-string-cursor",
+    op: "herdr_call",
+    args: { method: "herdr_mcp.terminal.read", params: cursorParams },
+    deadlineMs: Date.now() + 5_000,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const stringToolRequest = stringWireFrames.find((frame) => frame.kind === "tool_request");
+  assert.ok(stringToolRequest, "the string-params request must reach the link socket");
+  assert.equal(stringToolRequest.arguments.params, cursorParams, "string params are never decoded or reserialized");
+  await epoch2.subject.handleToolResult({
+    protocol_version: 1,
+    kind: "tool_result",
+    workstation_id: "prod-real-runtime",
+    request_id: stringToolRequest.request_id,
+    result: { ok: true },
+    served_at_ms: Date.now(),
+  });
+  await stringPending;
 });

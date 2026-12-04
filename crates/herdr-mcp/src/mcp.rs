@@ -1953,9 +1953,11 @@ fn herdr_call_with_request_ledger(
         .to_owned();
     // #1119: the durable fingerprint digests the *normalized* params, never
     // the raw wire shape. `herdr_call_params` is computed exactly once per
-    // request before any dispatch, so the object form, the equivalent JSON
-    // object string, `null` and the blank string all hash to the same request
-    // — the property cross-path `client_request_id` dedupe depends on. (The
+    // request before any dispatch. Two distinct equivalences hold: an object
+    // and its equivalent JSON object string decode to the same value and hash
+    // identically (the cross-path dedupe property); and `null`, the blank
+    // string, and an omitted `params` all normalize to `{}` because they are
+    // semantically empty params, not because they equal an object form. (The
     // pre-fix digest hashed the raw shape, so a string-params submission and
     // its object-params twin conflicted.)
     let params = herdr_call_params.clone().unwrap_or_else(|| json!({}));

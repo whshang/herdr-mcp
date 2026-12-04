@@ -432,8 +432,30 @@ test("user keeps long pane waits bounded | Given a remote read wait longer than 
   assert.equal(d.calls.length, 1);
   assert.equal(d.calls[0].opClass, "read");
   assert.equal(d.calls[0].deadlineMs, 31_000);
-  assert.equal(typeof d.calls[0].args.params, "object", "#1119: params forward as the object the runtime hashes");
-  assert.equal(d.calls[0].args.params.timeout_ms, 20_000);
+  // #1119: string params stay a string; only the timeout value is rewritten
+  // in place and every other byte survives verbatim.
+  assert.equal(typeof d.calls[0].args.params, "string", "string params forward verbatim except the in-place timeout clamp");
+  assert.equal(d.calls[0].args.params.includes("20000"), true);
+  assert.equal(d.calls[0].args.params.includes("180000"), false, "the original timeout is rewritten, not reserialized");
+  const forwardedParams = JSON.parse(d.calls[0].args.params);
+  assert.equal(forwardedParams.timeout_ms, 20_000);
+  assert.equal(forwardedParams.pane_id, "w1:p1");
+});
+
+test("user keeps long waits bounded without losing integer precision | Given a string-params pane wait carrying a cursor beyond 2^53 plus an over-budget timeout | When the timeout is clamped | Then the cursor digits survive verbatim", async () => {
+  const d = deps();
+  const r = await handleMcp(req(703, "tools/call", {
+    name: "herdr_call",
+    arguments: {
+      method: "pane.wait_for_output",
+      params: '{"cursor":9007199254740993,"timeout_ms":180000}',
+    },
+  }), "w1", d.value);
+
+  assert.equal(r.body.result.isError, undefined);
+  assert.equal(d.calls.length, 1);
+  assert.equal(d.calls[0].args.params, '{"cursor":9007199254740993,"timeout_ms":20000}',
+    "clamping rewrites only the timeout literal — the >2^53 cursor must not round to 9007199254740992");
 });
 
 test("user gets one idempotency fingerprint across Edge and loopback paths | Given herdr_call carries object params like the local loopback path | When the Edge forwards the call | Then forwarded params stay an object equal to the input instead of a JSON string", async () => {
@@ -452,36 +474,33 @@ test("user gets one idempotency fingerprint across Edge and loopback paths | Giv
   assert.equal(d.calls.length, 1);
   assert.equal(typeof d.calls[0].args.params, "object", "forwarded params must keep the object shape the runtime hashes on the loopback path");
   assert.deepEqual(d.calls[0].args.params, inputParams);
+
+  // The same shape guarantee for a no-clamp pane wait: the object passes
+  // through untouched, including a within-budget timeout.
+  const wait = await handleMcp(req(705, "tools/call", {
+    name: "herdr_call",
+    arguments: { method: "pane.wait_for_output", params: { pane_id: "w1:p1", timeout_ms: 180_000 } },
+  }), "w1", d.value);
+  assert.equal(wait.body.result.isError, undefined);
+  assert.equal(d.calls.length, 2);
+  assert.deepEqual(d.calls[1].args.params, { pane_id: "w1:p1", timeout_ms: 20_000 },
+    "clamping an object params rewrites only timeout_ms and keeps the object shape");
 });
 
-test("user keeps long pane waits bounded with object params | Given a remote object-params pane wait longer than the Edge budget | When Herdr forwards it | Then the timeout is capped while params stay an object", async () => {
-  const d = deps();
-  const r = await handleMcp(req(703, "tools/call", {
-    name: "herdr_call",
-    arguments: {
-      method: "pane.wait_for_output",
-      params: { pane_id: "w1:p1", timeout_ms: 180_000 },
-    },
-  }), "w1", d.value);
+test("user with legacy string params keeps byte-exact payloads | Given herdr_call carries a JSON object params string with integers beyond 2^53 | When the Edge forwards it | Then two cursors one integer apart stay distinguishable byte for byte", async () => {
+  for (const [index, cursor] of ["9007199254740992", "9007199254740993"].entries()) {
+    const d = deps();
+    const paramsText = `{"cursor":${cursor}}`;
+    const r = await handleMcp(req(704 + index, "tools/call", {
+      name: "herdr_call",
+      arguments: { method: "herdr_mcp.terminal.read", params: paramsText },
+    }), "w1", d.value);
 
-  assert.equal(r.body.result.isError, undefined);
-  assert.equal(d.calls.length, 1);
-  assert.equal(typeof d.calls[0].args.params, "object", "timeout clamping must not restringify object params");
-  assert.deepEqual(d.calls[0].args.params, { pane_id: "w1:p1", timeout_ms: 20_000 });
-});
-
-test("user with legacy string params keeps cross-path dedupe | Given herdr_call carries a JSON object params string | When the Edge forwards the call | Then forwarded params are the decoded object so string and object forms hash identically", async () => {
-  const d = deps();
-  const inputParams = { pane_id: "w1:p1", timeout_ms: 180_000 };
-  const r = await handleMcp(req(704, "tools/call", {
-    name: "herdr_call",
-    arguments: { method: "pane.wait_for_output", params: JSON.stringify(inputParams) },
-  }), "w1", d.value);
-
-  assert.equal(r.body.result.isError, undefined);
-  assert.equal(d.calls.length, 1);
-  assert.equal(typeof d.calls[0].args.params, "object", "string params decode to the same object shape before forwarding");
-  assert.deepEqual(d.calls[0].args.params, { pane_id: "w1:p1", timeout_ms: 20_000 });
+    assert.equal(r.body.result.isError, undefined);
+    assert.equal(d.calls.length, 1);
+    assert.equal(d.calls[0].args.params, paramsText,
+      "string params forward byte-for-byte: JSON.parse would round the cursor and merge two different requests");
+  }
 });
 
 test("user keeps an unset or non-numeric pane wait untouched | Given a remote pane wait with no valid numeric timeout | When Herdr forwards it | Then the timeout is not synthesized and the runtime still validates it", async () => {
@@ -496,8 +515,8 @@ test("user keeps an unset or non-numeric pane wait untouched | Given a remote pa
 
     assert.equal(r.body.result.isError, undefined);
     assert.equal(d.calls.length, 1);
-    assert.equal(typeof d.calls[0].args.params, "object", "#1119: params forward as the object the runtime hashes");
-    assert.equal(d.calls[0].args.params.timeout_ms, timeout);
+    assert.equal(d.calls[0].args.params, JSON.stringify(params),
+      "#1119: string params forward byte-for-byte when no clamp applies");
   }
 });
 

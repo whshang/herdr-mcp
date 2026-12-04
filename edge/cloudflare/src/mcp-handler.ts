@@ -307,48 +307,108 @@ const TRANSIENT_EDGE_HTTP_RETRY_AFTER_MAX_MS = 2_000;
  */
 const REMOTE_PANE_WAIT_TIMEOUT_MS = 20_000;
 
+/**
+ * Rewrite the numeric value of a top-level `timeout_ms` key inside a JSON
+ * object string without decoding the payload. A scanner walks the text with
+ * string-escape awareness, so every other byte — including integers beyond
+ * 2^53 that `JSON.parse` would round — survives verbatim (#1119). Returns
+ * `null` when the shape is not a plain object with a plain numeric value;
+ * the caller then falls back to lossy whole-string reserialization, which
+ * still preserves the clamp semantics that bound the Edge budget.
+ */
+function replaceTimeoutMsInParamsText(text: string, timeoutMs: number): string | null {
+  // Single pass with string-escape awareness. At object depth 1 a string
+  // literal followed by ':' is a key; when it spells timeout_ms the numeric
+  // literal right after the colon is rewritten in place. Every other byte —
+  // including integers beyond 2^53 in any field — is never decoded.
+  const len = text.length;
+  let index = 0;
+  let depth = 0;
+  let keyCandidate = "";
+  while (index < len) {
+    const ch = text[index];
+    if (ch === '"') {
+      // Track the raw literal span so the key comparison below is exact.
+      const literalStart = index;
+      let cursor = index + 1;
+      let terminated = false;
+      while (cursor < len) {
+        if (text[cursor] === "\\") {
+          cursor += 2;
+          continue;
+        }
+        if (text[cursor] === '"') {
+          terminated = true;
+          break;
+        }
+        cursor += 1;
+      }
+      if (!terminated) return null;
+      keyCandidate = depth === 1 ? text.slice(literalStart, cursor + 1) : "";
+      index = cursor + 1;
+      continue;
+    }
+    if (ch === ":" && depth === 1 && keyCandidate === '"timeout_ms"') {
+      let cursor = index + 1;
+      while (cursor < len && /\s/.test(text[cursor])) cursor += 1;
+      const valueStart = cursor;
+      while (cursor < len && /[-0-9.eE+]/.test(text[cursor])) cursor += 1;
+      const numberText = text.slice(valueStart, cursor);
+      if (numberText.length === 0 || !Number.isFinite(Number(numberText))) return null;
+      return text.slice(0, valueStart) + String(timeoutMs) + text.slice(cursor);
+    }
+    if (ch === "{" || ch === "[") depth += 1;
+    else if (ch === "}" || ch === "]") depth -= 1;
+    else if (ch !== "," && !/\s/.test(ch)) keyCandidate = "";
+    index += 1;
+  }
+  return null;
+}
+
 function normalizeRemoteHerdrCallArgs(args: Record<string, unknown>): Record<string, unknown> {
   if (args.params === null) {
     const next = { ...args };
     delete next.params;
     return next;
   }
-  // #1119: forward `params` in the same object shape the loopback path
-  // submits. Stringifying here made the runtime compute a different
-  // `client_request_id` fingerprint for the Edge path than for the identical
-  // object-params request submitted locally. The runtime accepts either form
-  // (`normalize_herdr_call_params`) and `herdr_call` validation has already
-  // guaranteed a string is valid JSON decoding to an object, so a valid object
-  // string decodes to the same object here: every shape canonicalizes to the
-  // object the runtime hashes, keeping one fingerprint across paths.
-  if (!isRecord(args.params)) {
-    if (typeof args.params !== "string" || !("method" in args)) return args;
-    let decoded: unknown;
-    try {
-      decoded = JSON.parse(args.params);
-    } catch {
-      // Malformed strings stay verbatim: `herdr_call` validation rejects them
-      // before forwarding, and other tools never interpret a JSON string as
-      // their params.
-      return args;
-    }
-    if (!isRecord(decoded)) return args;
-    const next = { ...args, params: { ...decoded } };
-    const requested = next.params.timeout_ms;
-    if (args.method === "pane.wait_for_output"
-      && typeof requested === "number" && Number.isFinite(requested)
-      && requested > REMOTE_PANE_WAIT_TIMEOUT_MS) {
-      (next.params as Record<string, unknown>).timeout_ms = REMOTE_PANE_WAIT_TIMEOUT_MS;
-    }
-    return next;
-  }
+  // #1119: forward `params` in the exact shape the caller submitted — objects
+  // stay objects, strings stay verbatim strings. The runtime normalizes both
+  // forms once in `normalize_herdr_call_params`, so the `client_request_id`
+  // fingerprint is identical across the Edge and loopback paths without the
+  // Edge ever decoding the payload (which would round integers beyond 2^53
+  // and silently rewrite the caller's request). Only
+  // `pane.wait_for_output`'s Edge-budget clamp rewrites anything.
   if (args.method !== "pane.wait_for_output") return args;
-  const requested = args.params.timeout_ms;
+  if (isRecord(args.params)) {
+    const requested = args.params.timeout_ms;
+    if (typeof requested !== "number" || !Number.isFinite(requested)
+      || requested <= REMOTE_PANE_WAIT_TIMEOUT_MS) return args;
+    return {
+      ...args,
+      params: { ...args.params, timeout_ms: REMOTE_PANE_WAIT_TIMEOUT_MS },
+    };
+  }
+  if (typeof args.params !== "string") return args;
+  // Decide the clamp from the numeric parse — `timeout_ms` is a small
+  // millisecond integer by contract, so a precision-losing read of this one
+  // field cannot flip the comparison.
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(args.params);
+  } catch {
+    return args;
+  }
+  if (!isRecord(parsed)) return args;
+  const requested = parsed.timeout_ms;
   if (typeof requested !== "number" || !Number.isFinite(requested)
     || requested <= REMOTE_PANE_WAIT_TIMEOUT_MS) return args;
+  const rewritten = replaceTimeoutMsInParamsText(args.params, REMOTE_PANE_WAIT_TIMEOUT_MS);
+  if (rewritten !== null) {
+    return { ...args, params: rewritten };
+  }
   return {
     ...args,
-    params: { ...args.params, timeout_ms: REMOTE_PANE_WAIT_TIMEOUT_MS },
+    params: JSON.stringify({ ...parsed, timeout_ms: REMOTE_PANE_WAIT_TIMEOUT_MS }),
   };
 }
 
