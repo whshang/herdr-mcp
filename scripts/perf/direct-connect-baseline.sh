@@ -14,7 +14,17 @@
 #   HERDR_MCP_TOKEN="<runtime bearer>" \
 #   HERDR_EDGE_URL="https://<edge-origin>/mcp" \
 #   HERDR_EDGE_TOKEN="<edge bearer>" \
+#   HERDR_EDGE_WORKSTATION="<workstation_id>" \
 #   scripts/perf/direct-connect-baseline.sh [-n SAMPLES] [-t TOOL] [-a ARGS_JSON] [-o OUT_CSV]
+#
+# HERDR_EDGE_WORKSTATION is optional and only used on the edge path: the
+# #1094 P0-b device-credential fallback (edge/cloudflare/src/index.ts,
+# handleMcpRouter → authenticateFleetDevice) admits an enrolled device's own
+# credential on /mcp only when the request also carries
+# `x-herdr-workstation`, so an Edge baseline measured with the device
+# credential instead of an OAuth connector token must set it. It is not a
+# secret (the same id appears in the public device inventory), but it is still
+# passed as an extra request header rather than an argv credential.
 #
 #   -n SAMPLES    samples per path (default 100, minimum 10)
 #   -t TOOL       tool name (default herdr_inspect); restricted to the
@@ -114,6 +124,10 @@ EDGE_URL="${HERDR_EDGE_URL:-}"
 [ -z "$EDGE_URL" ] || [ -n "${HERDR_EDGE_TOKEN:-}" ] || {
   echo "HERDR_EDGE_TOKEN is required for the edge path" >&2; exit 2;
 }
+EDGE_WORKSTATION="${HERDR_EDGE_WORKSTATION:-}"
+[ -z "$EDGE_WORKSTATION" ] || [ -n "$EDGE_URL" ] || {
+  echo "HERDR_EDGE_WORKSTATION without HERDR_EDGE_URL has no effect; unset it" >&2; exit 2;
+}
 
 RESULTS_DIR="$(mktemp -d)"
 trap 'rm -rf "$RESULTS_DIR"' EXIT
@@ -121,9 +135,11 @@ trap 'rm -rf "$RESULTS_DIR"' EXIT
 # Run one sample; prints "<milliseconds>" or "FAIL". The bearer reaches curl
 # through its stdin config (-K -) — argv stays free of the credential. The
 # response body must be a valid JSON-RPC success to count.
-sample() { # $1=url $2=bearer $3=bodyfile $4=seq
-  local url="$1" bearer="$2" bodyfile="$3" seq="$4" http_code time_total
+sample() { # $1=url $2=bearer $3=bodyfile $4=seq $5=workstation(optional)
+  local url="$1" bearer="$2" bodyfile="$3" seq="$4" workstation="${5:-}" http_code time_total
   local meta body
+  local -a extra_headers=()
+  [ -z "$workstation" ] || extra_headers=(-H "x-herdr-workstation: $workstation")
   body="$(build_body "$seq")" || { echo "FAIL"; return; }
   meta="$(
     printf 'header = "Authorization: Bearer %s"\n' "$bearer" | curl -sS \
@@ -133,6 +149,7 @@ sample() { # $1=url $2=bearer $3=bodyfile $4=seq
       --connect-timeout "$CONNECT_TIMEOUT" \
       --max-time "$MAX_TIME" \
       -X POST "$url" \
+      ${extra_headers[@]+"${extra_headers[@]}"} \
       -H 'content-type: application/json' \
       -H 'accept: application/json, text/event-stream' \
       -H 'user-agent: herdr-mcp/direct-connect-baseline' \
@@ -180,10 +197,10 @@ percentiles() { # stdin: one ms (or FAIL) per line
 }
 
 # Interleave paths per-iteration to cancel drift when both are measured.
-run_samples() { # $1=label $2=url $3=bearer $4=outfile
-  local label="$1" url="$2" bearer="$3" outfile="$4" i ms
+run_samples() { # $1=label $2=url $3=bearer $4=outfile $5=workstation(optional)
+  local label="$1" url="$2" bearer="$3" outfile="$4" workstation="${5:-}" i ms
   for i in $(seq 1 "$SAMPLES"); do
-    ms="$(sample "$url" "$bearer" "$RESULTS_DIR/body-$label-$i.json" "$i")"
+    ms="$(sample "$url" "$bearer" "$RESULTS_DIR/body-$label-$i.json" "$i" "$workstation")"
     printf '%s\n' "$ms" >>"$outfile"
   done
 }
@@ -194,13 +211,13 @@ if [ -n "$LOOPBACK_URL" ] && [ -n "$EDGE_URL" ]; then
     sample "$LOOPBACK_URL" "$HERDR_MCP_TOKEN" "$RESULTS_DIR/body-loopback-$i.json" "$i" \
       >>"$RESULTS_DIR/loopback.txt"
     sample "$EDGE_URL" "$HERDR_EDGE_TOKEN" "$RESULTS_DIR/body-edge-$i.json" "$i" \
-      >>"$RESULTS_DIR/edge.txt"
+      "$EDGE_WORKSTATION" >>"$RESULTS_DIR/edge.txt"
   done
 else
   if [ -n "$LOOPBACK_URL" ]; then
     run_samples loopback "$LOOPBACK_URL" "$HERDR_MCP_TOKEN" "$RESULTS_DIR/loopback.txt"
   else
-    run_samples edge "$EDGE_URL" "$HERDR_EDGE_TOKEN" "$RESULTS_DIR/edge.txt"
+    run_samples edge "$EDGE_URL" "$HERDR_EDGE_TOKEN" "$RESULTS_DIR/edge.txt" "$EDGE_WORKSTATION"
   fi
 fi
 
