@@ -42,7 +42,7 @@ function makeSubject() {
   const events = [];
   const storage = new FakeStorage(events);
   const socket = {
-    deserializeAttachment: () => ({ active: true, registered: true }),
+    deserializeAttachment: () => ({ active: true, registered: true, contractEpoch: 6 }),
     send: (frame) => events.push(["send", JSON.parse(frame)]),
     serializeAttachment: () => {},
     close: () => {},
@@ -311,7 +311,7 @@ test("online link drop settles ephemeral reads even when session persist hits wr
     }),
   );
   const socket = {
-    deserializeAttachment: () => ({ active: true, registered: true }),
+    deserializeAttachment: () => ({ active: true, registered: true, contractEpoch: 6 }),
     send: (frame) => events.push(["send", JSON.parse(frame)]),
     serializeAttachment: () => {},
     close: () => {},

@@ -24,6 +24,7 @@ import {
 } from "./mcp-chatgpt-transport.js";
 import { callToolResult, normalizeSuccessfulToolResult } from "./mcp-result.js";
 import { isPageScopedLocalMethod } from "./page-scoped-methods.js";
+import { applyTextReplacements, parseJsonRootObject, type JsonObjectMember } from "./json-text.js";
 
 export const MCP_SERVER_NAME = "herdr-mcp";
 export const MCP_LEGACY_PROTOCOL = "2025-11-25";
@@ -307,39 +308,82 @@ const TRANSIENT_EDGE_HTTP_RETRY_AFTER_MAX_MS = 2_000;
  */
 const REMOTE_PANE_WAIT_TIMEOUT_MS = 20_000;
 
-function normalizeRemoteHerdrCallArgs(args: Record<string, unknown>): Record<string, unknown> {
+/**
+ * Clamp the effective `timeout_ms` of a `pane.wait_for_output` params string
+ * to `timeoutMs` by rewriting only the effective timeout value bytes in place
+ * (#1119). Keys are matched by JSON *semantics* — escape sequences decode
+ * before comparison, so `"timeout\u005fms"` is the same key as `"timeout_ms"`,
+ * and duplicate keys follow the last-wins resolution every JSON decoder applies
+ * (including serde_json on the runtime). Only the last (effective) occurrence
+ * may change; earlier shadowed occurrences and every other byte — including
+ * integers beyond 2^53 in any field — stay untouched. Returns `null` when the
+ * payload cannot be parsed/rewritten losslessly; the caller must then refuse
+ * rather than reserialize (a reserialization would round big integers and
+ * silently rewrite the caller's request).
+ */
+function clampTimeoutMsInParamsText(text: string, timeoutMs: number): string | null {
+  if (text.trim().length === 0) return text;
+  const parsed = parseJsonRootObject(text);
+  if (!parsed.ok) return null;
+  if (parsed.kind === "non_object") return text;
+  let effective: JsonObjectMember | null = null;
+  for (const member of parsed.object.members) {
+    if (member.key === "timeout_ms") effective = member;
+  }
+  if (effective === null || effective.value.kind !== "number") return text;
+  const numeric = Number(text.slice(effective.value.start, effective.value.end));
+  if (!(numeric > timeoutMs)) return text;
+  return applyTextReplacements(text, [{
+    start: effective.value.start,
+    end: effective.value.end,
+    replacement: String(timeoutMs),
+  }]);
+}
+
+type NormalizedHerdrCallArgs =
+  | { ok: true; args: Record<string, unknown> }
+  | { ok: false; reason: string };
+
+function normalizeRemoteHerdrCallArgs(args: Record<string, unknown>): NormalizedHerdrCallArgs {
   if (args.params === null) {
     const next = { ...args };
     delete next.params;
-    return next;
+    return { ok: true, args: next };
   }
+  // #1119: forward `params` in the exact shape the caller submitted — objects
+  // stay objects, strings stay verbatim strings. The runtime normalizes both
+  // forms once in `normalize_herdr_call_params`, so the `client_request_id`
+  // fingerprint is identical across the Edge and loopback paths without the
+  // Edge ever decoding the payload (which would round integers beyond 2^53
+  // and silently rewrite the caller's request). Only
+  // `pane.wait_for_output`'s Edge-budget clamp rewrites anything, and only
+  // the timeout value bytes themselves.
+  if (args.method !== "pane.wait_for_output") return { ok: true, args };
   if (isRecord(args.params)) {
-    const parsed = { ...args.params };
-    if (args.method === "pane.wait_for_output") {
-      const requested = parsed.timeout_ms;
-      if (typeof requested === "number" && Number.isFinite(requested) && requested > REMOTE_PANE_WAIT_TIMEOUT_MS) {
-        parsed.timeout_ms = REMOTE_PANE_WAIT_TIMEOUT_MS;
-      }
-    }
+    const requested = args.params.timeout_ms;
+    if (typeof requested !== "number" || !Number.isFinite(requested)
+      || requested <= REMOTE_PANE_WAIT_TIMEOUT_MS) return { ok: true, args };
     return {
-      ...args,
-      params: JSON.stringify(parsed),
+      ok: true,
+      args: {
+        ...args,
+        params: { ...args.params, timeout_ms: REMOTE_PANE_WAIT_TIMEOUT_MS },
+      },
     };
   }
-  if (args.method !== "pane.wait_for_output" || typeof args.params !== "string") return args;
-  try {
-    const parsed = JSON.parse(args.params);
-    if (!isRecord(parsed)) return args;
-    const requested = parsed.timeout_ms;
-    if (typeof requested !== "number" || !Number.isFinite(requested)) return args;
-    if (requested <= REMOTE_PANE_WAIT_TIMEOUT_MS) return args;
+  if (typeof args.params !== "string") return { ok: true, args };
+  const clamped = clampTimeoutMsInParamsText(args.params, REMOTE_PANE_WAIT_TIMEOUT_MS);
+  if (clamped === null) {
+    // A needed clamp could not be applied without reserializing the payload
+    // (which rounds integers beyond 2^53). Never send data the caller did not
+    // write: refuse here, before anything is delivered.
     return {
-      ...args,
-      params: JSON.stringify({ ...parsed, timeout_ms: REMOTE_PANE_WAIT_TIMEOUT_MS }),
+      ok: false,
+      reason: "pane.wait_for_output params exceed the Edge wait budget and could not be clamped losslessly; resubmit with timeout_ms of at most 20000 or as object params",
     };
-  } catch {
-    return args;
   }
+  if (clamped === args.params) return { ok: true, args };
+  return { ok: true, args: { ...args, params: clamped } };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1574,8 +1618,32 @@ export async function handleMcp(
 
     // Unwrap device-aware opaque refs before forwarding to the runtime;
     // the runtime contract remains epoch 2 without device metadata.
-    const { unwrapDeviceRefs, wrapResultWithDevice } = await import("./device-refs.js");
-    const runtimeArgs = normalizeRemoteHerdrCallArgs(unwrapDeviceRefs(args));
+    const { unwrapDeviceRefsLossless, wrapResultWithDevice } = await import("./device-refs.js");
+    const unwrapped = unwrapDeviceRefsLossless(args);
+    if (!unwrapped.ok) {
+      return rpcResult(id, callToolResult({
+        ok: false,
+        code: "invalid_params",
+        retryable: false,
+        delivery_state: "not_delivered",
+        failure_layer: "edge_routing",
+        field: "params",
+        message: unwrapped.reason,
+      }, true));
+    }
+    const normalized = normalizeRemoteHerdrCallArgs(unwrapped.args);
+    if (!normalized.ok) {
+      return rpcResult(id, callToolResult({
+        ok: false,
+        code: "invalid_params",
+        retryable: false,
+        delivery_state: "not_delivered",
+        failure_layer: "edge_routing",
+        field: "params",
+        message: normalized.reason,
+      }, true));
+    }
+    const runtimeArgs = normalized.args;
     // runtimeArgs already strips device and binding fields
 
     const now = deps.now?.() ?? Date.now();

@@ -7,6 +7,7 @@ import {
   isDeviceAwareRef,
   extractDeviceIdFromArgs,
   unwrapDeviceRefs,
+  unwrapDeviceRefsLossless,
   wrapResultWithDevice,
 } from "../dist/device-refs.js";
 import { resolveDeviceRouteWithContext } from "../dist/device-directory.js";
@@ -506,4 +507,34 @@ test("user gets bare ids inside nested spawn | Given refs in spawn and params.sp
   const original = { spawn: { workspace_id: refA } };
   unwrapDeviceRefs(original);
   assert.equal(original.spawn.workspace_id, refA);
+});
+
+test("user keeps big integers verbatim when string params unwrap refs | Given JSON string params with device refs and >2^53 integers | When unwrapDeviceRefsLossless rewrites only ref tokens | Then big integers survive and unparseable deep payloads fail closed", async () => {
+  const paneA = encodeDeviceRef(DEV_A, undefined, "w1:p2");
+  const paneA1 = encodeDeviceRef(DEV_A, undefined, "w1:p1");
+  const wsA = encodeDeviceRef(DEV_A, "w1");
+
+  // Top-level ref + big integer
+  const top = unwrapDeviceRefsLossless({
+    params: `{"pane_id":"${paneA}","cursor":9007199254740993}`,
+  });
+  assert.equal(top.ok, true);
+  assert.equal(top.args.params, '{"pane_id":"w1:p2","cursor":9007199254740993}');
+
+  // Escaped key + nested spawn ref + duplicate key (only effective last changes)
+  const complex = unwrapDeviceRefsLossless({
+    params: `{"pane\\u005fid":"${paneA1}","pane_id":"${paneA}","spawn":{"workspace_id":"${wsA}"},"cursor":9007199254740993}`,
+  });
+  assert.equal(complex.ok, true);
+  assert.equal(
+    complex.args.params,
+    `{"pane\\u005fid":"${paneA1}","pane_id":"w1:p2","spawn":{"workspace_id":"w1"},"cursor":9007199254740993}`,
+  );
+
+  // Depth beyond parser limit with a ref needing unwrap fails closed instead of re-serializing
+  const deep = "[".repeat(130) + "]".repeat(130);
+  const refused = unwrapDeviceRefsLossless({
+    params: `{"pane_id":"${paneA}","cursor":9007199254740993,"deep":${deep}}`,
+  });
+  assert.equal(refused.ok, false);
 });

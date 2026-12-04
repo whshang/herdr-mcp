@@ -68,7 +68,7 @@ test("cold start is read-only and never replays stale durable mutations", async 
   const storage = new FakeStorage(rows);
   const sent = [];
   const activeSocket = {
-    deserializeAttachment: () => ({ active: true, registered: true }),
+    deserializeAttachment: () => ({ active: true, registered: true, contractEpoch: 6 }),
     send: (frame) => sent.push(frame),
   };
   const subject = new WorkstationDO(fakeState(storage, [activeSocket]), {});
@@ -92,7 +92,7 @@ test("stale durable mutation backlog cannot starve new ephemeral reads", async (
   const storage = new FakeStorage(rows);
   const sent = [];
   const activeSocket = {
-    deserializeAttachment: () => ({ active: true, registered: true }),
+    deserializeAttachment: () => ({ active: true, registered: true, contractEpoch: 6 }),
     send: (frame) => sent.push(JSON.parse(frame)),
   };
   const subject = new WorkstationDO(fakeState(storage, [activeSocket]), {});
@@ -154,7 +154,7 @@ test("deadline settlement cancels an already-sent Link request exactly once", as
   const storage = new FakeStorage([[`pending:${p.requestId}`, p]]);
   const sent = [];
   const activeSocket = {
-    deserializeAttachment: () => ({ active: true, registered: true }),
+    deserializeAttachment: () => ({ active: true, registered: true, contractEpoch: 6 }),
     send: (frame) => sent.push(JSON.parse(frame)),
   };
   const subject = new WorkstationDO(fakeState(storage, [activeSocket]), {});
@@ -177,7 +177,7 @@ test("generation supersede proven not delivered releases mutation idempotency fo
   const storage = new FakeStorage();
   const sent = [];
   const activeSocket = {
-    deserializeAttachment: () => ({ active: true, registered: true }),
+    deserializeAttachment: () => ({ active: true, registered: true, contractEpoch: 6 }),
     send: (frame) => sent.push(JSON.parse(frame)),
   };
   const subject = new WorkstationDO(fakeState(storage, [activeSocket]), {});
@@ -302,7 +302,7 @@ test("execution fence bootstrap persists once and admits an active canonical rou
   const storage = new FakeStorage();
   const sent = [];
   const activeSocket = {
-    deserializeAttachment: () => ({ active: true, registered: true }),
+    deserializeAttachment: () => ({ active: true, registered: true, contractEpoch: 6 }),
     send: (frame) => sent.push(JSON.parse(frame)),
   };
   const subject = new WorkstationDO(fakeState(storage, [activeSocket]), {});
@@ -361,7 +361,7 @@ test("paused and suspended execution fences fail closed before any Link delivery
     const storage = new FakeStorage();
     const sent = [];
     const activeSocket = {
-      deserializeAttachment: () => ({ active: true, registered: true }),
+      deserializeAttachment: () => ({ active: true, registered: true, contractEpoch: 6 }),
       send: (frame) => sent.push(JSON.parse(frame)),
     };
     const subject = new WorkstationDO(fakeState(storage, [activeSocket]), {});
@@ -388,7 +388,7 @@ test("a stale active bootstrap cannot reopen a newer paused fence", async () => 
   const storage = new FakeStorage();
   const sent = [];
   const activeSocket = {
-    deserializeAttachment: () => ({ active: true, registered: true }),
+    deserializeAttachment: () => ({ active: true, registered: true, contractEpoch: 6 }),
     send: (frame) => sent.push(JSON.parse(frame)),
   };
   const subject = new WorkstationDO(fakeState(storage, [activeSocket]), {});

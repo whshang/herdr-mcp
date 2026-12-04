@@ -1,4 +1,12 @@
 import { normalizeDeviceId } from "./device-model.js";
+import {
+  MAX_JSON_PARSE_DEPTH,
+  applyTextReplacements,
+  parseJsonRootObject,
+  type JsonObjectMember,
+  type JsonObjectSpan,
+  type TextReplacement,
+} from "./json-text.js";
 
 const REF_PREFIX = "herdr_ref_";
 const REF_VERSION = 1;
@@ -246,6 +254,8 @@ export function extractDeviceIdFromArgs(args: Record<string, unknown>): { device
   return extractFromObject(args);
 }
 
+type RefInspection = { changed: boolean; complete: boolean };
+
 /**
  * Unwrap device-aware refs to their underlying workspace/pane ids before forwarding
  * to the runtime. Only strips the opaque wrapper; legacy plain ids pass through.
@@ -255,10 +265,18 @@ export function extractDeviceIdFromArgs(args: Record<string, unknown>): { device
  *
  * One flat object level plus `spawn` containers one level deep. Nested
  * containers are cloned before mutation so caller-owned objects are never
- * written. Mutates `obj`; returns true when anything changed.
+ * written. Mutates `obj` and reports what the walk learned: `changed` when any
+ * ref was unwrapped, and `complete` only when every reachable container was
+ * inspected. Depth is bounded at MAX_JSON_PARSE_DEPTH, matching the span
+ * parser, so inspecting arbitrarily deep JSON can neither exhaust the stack nor
+ * silently skip containers: an incomplete walk means "we could not check",
+ * which callers must treat as unsafe to forward rather than as "no refs here".
  */
-function unwrapRefFieldsInPlace(obj: Record<string, unknown>): boolean {
-  let changed = false;
+function unwrapRefFieldsInPlace(
+  obj: Record<string, unknown>,
+  depth = 1,
+  inspection: RefInspection = { changed: false, complete: true },
+): RefInspection {
   for (const key of WORKSPACE_REF_FIELDS) {
     const value = obj[key];
     if (typeof value !== "string") continue;
@@ -266,7 +284,7 @@ function unwrapRefFieldsInPlace(obj: Record<string, unknown>): boolean {
     if (!decoded) continue;
     if (decoded.w) {
       obj[key] = decoded.w;
-      changed = true;
+      inspection.changed = true;
     }
     // pane payload in workspace field is type-mismatch – do not coerce
   }
@@ -277,33 +295,133 @@ function unwrapRefFieldsInPlace(obj: Record<string, unknown>): boolean {
     if (!decoded) continue;
     if (decoded.p) {
       obj[key] = decoded.p;
-      changed = true;
+      inspection.changed = true;
     }
     // workspace payload in pane field is type-mismatch – do not coerce
   }
   for (const container of NESTED_REF_CONTAINERS) {
     const nested = obj[container];
     if (nested !== null && typeof nested === "object" && !Array.isArray(nested)) {
+      if (depth >= MAX_JSON_PARSE_DEPTH) {
+        inspection.complete = false;
+        continue;
+      }
       const copy: Record<string, unknown> = { ...(nested as Record<string, unknown>) };
       obj[container] = copy;
-      if (unwrapRefFieldsInPlace(copy)) changed = true;
+      unwrapRefFieldsInPlace(copy, depth + 1, inspection);
     }
   }
-  return changed;
+  return inspection;
 }
 
-export function unwrapDeviceRefs(args: Record<string, unknown>): Record<string, unknown> {
+export type UnwrappedDeviceRefs =
+  | { ok: true; args: Record<string, unknown> }
+  | { ok: false; reason: string };
+
+const LOSSLESS_UNWRAP_REFUSAL =
+  "params contain device refs that could not be unwrapped losslessly; resubmit as object params or without opaque device refs";
+
+function collectRefReplacements(obj: JsonObjectSpan, replacements: TextReplacement[]): void {
+  // Follow JSON last-wins duplicate-key resolution: only the effective
+  // occurrence of each ref field or nested `spawn` container may be rewritten.
+  const effective = new Map<string, JsonObjectMember>();
+  for (const member of obj.members) {
+    effective.set(member.key, member);
+  }
+  for (const [key, member] of effective) {
+    if (WORKSPACE_REF_FIELDS.has(key)) {
+      if (member.value.kind !== "string") continue;
+      const decoded = decodeDeviceRef(member.value.value);
+      if (decoded?.w) {
+        replacements.push({
+          start: member.value.start,
+          end: member.value.end,
+          replacement: JSON.stringify(decoded.w),
+        });
+      }
+      continue;
+    }
+    if (PANE_REF_FIELDS.has(key)) {
+      if (member.value.kind !== "string") continue;
+      const decoded = decodeDeviceRef(member.value.value);
+      if (decoded?.p) {
+        replacements.push({
+          start: member.value.start,
+          end: member.value.end,
+          replacement: JSON.stringify(decoded.p),
+        });
+      }
+      continue;
+    }
+    if (NESTED_REF_CONTAINERS.has(key) && member.value.kind === "object") {
+      collectRefReplacements(member.value, replacements);
+    }
+  }
+}
+
+/**
+ * Unwrap device-aware refs in a JSON string `params` payload by rewriting only
+ * the effective ref string tokens in place (#1119). Every other byte —
+ * including integers beyond 2^53 — is preserved verbatim. Never re-serializes
+ * the whole object; if a needed unwrap cannot be applied losslessly, returns
+ * `{ ok: false }` so the Edge refuses before forwarding.
+ */
+function unwrapRefFieldsInParamsText(
+  text: string,
+): { ok: true; text: string } | { ok: false; reason: string } {
+  if (text.trim().length === 0) return { ok: true, text };
+  const parsed = parseJsonRootObject(text, NESTED_REF_CONTAINERS);
+  if (parsed.ok) {
+    if (parsed.kind === "non_object") return { ok: true, text };
+    const replacements: TextReplacement[] = [];
+    collectRefReplacements(parsed.object, replacements);
+    if (replacements.length === 0) return { ok: true, text };
+    const rewritten = applyTextReplacements(text, replacements);
+    if (rewritten === null) return { ok: false, reason: LOSSLESS_UNWRAP_REFUSAL };
+    return { ok: true, text: rewritten };
+  }
+  // Lossless span parse failed (for example, depth > 128). Two distinct cases
+  // must not be conflated:
+  //   1. The text is not JSON at all – no ref exists, so leave it byte-for-byte.
+  //   2. The text is valid JSON but the ref walk cannot complete (deeper than
+  //      MAX_JSON_PARSE_DEPTH, or the walk raises). Then we only know the
+  //      inspection did not finish, never that nothing needs unwrapping, so we
+  //      must refuse before forwarding and never fall back to `JSON.stringify`
+  //      (which rounds >2^53 integers).
+  let fallback: unknown;
+  try {
+    fallback = JSON.parse(text) as unknown;
+  } catch {
+    return { ok: true, text };
+  }
+  if (!isRecord(fallback)) return { ok: true, text };
+  let inspection: RefInspection;
+  try {
+    inspection = unwrapRefFieldsInPlace(fallback);
+  } catch {
+    return { ok: false, reason: LOSSLESS_UNWRAP_REFUSAL };
+  }
+  if (!inspection.complete || inspection.changed) {
+    return { ok: false, reason: LOSSLESS_UNWRAP_REFUSAL };
+  }
+  return { ok: true, text };
+}
+
+export function unwrapDeviceRefsLossless(args: Record<string, unknown>): UnwrappedDeviceRefs {
   const out: Record<string, unknown> = { ...args };
-  unwrapRefFieldsInPlace(out);
+  if (!unwrapRefFieldsInPlace(out).complete) {
+    return { ok: false, reason: LOSSLESS_UNWRAP_REFUSAL };
+  }
   // Handle herdr_call params (string or object) with same strictness
   if (typeof out.params === "string") {
-    try {
-      const parsed = JSON.parse(out.params as string) as Record<string, unknown>;
-      if (unwrapRefFieldsInPlace(parsed)) out.params = JSON.stringify(parsed);
-    } catch {}
+    const unwrapped = unwrapRefFieldsInParamsText(out.params);
+    if (!unwrapped.ok) return unwrapped;
+    out.params = unwrapped.text;
   } else if (out.params !== null && typeof out.params === "object" && !Array.isArray(out.params)) {
     const parsed: Record<string, unknown> = { ...(out.params as Record<string, unknown>) };
-    unwrapRefFieldsInPlace(parsed);
+    if (!unwrapRefFieldsInPlace(parsed).complete) {
+      return { ok: false, reason: LOSSLESS_UNWRAP_REFUSAL };
+    }
     out.params = parsed;
   }
   // Strip legacy untrusted binding keys if present (caller-controlled, not trusted for routing)
@@ -312,7 +430,13 @@ export function unwrapDeviceRefs(args: Record<string, unknown>): Record<string, 
   }
   // Never forward Edge-only device selector (handled separately)
   if ("device" in out) delete out["device"];
-  return out;
+  return { ok: true, args: out };
+}
+
+export function unwrapDeviceRefs(args: Record<string, unknown>): Record<string, unknown> {
+  const unwrapped = unwrapDeviceRefsLossless(args);
+  if (!unwrapped.ok) throw new Error(unwrapped.reason);
+  return unwrapped.args;
 }
 
 /**

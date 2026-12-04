@@ -3,6 +3,19 @@
 ## Unreleased (post-v1.4.0)
 
 - 更新状态库保留旧格式直至新运行时安装并通过健康检查。`herdr-mcp update repair` 可在没有存活更新任务时归档版本过高的更新库。`herdr-mcp update cleanup-major-backup` 可归档过期备份；仍有效的回滚点仅在指定 `--confirm` 时归档，并返回所放弃的回滚点。两条命令都保留原数据并报告归档位置。
+- **`herdr_call` 幂等指纹跨路径统一（#1119）：** Edge 不再把对象 `params` 序列化为字符串转发，也不解码字符串 `params`（此前解码会让超过 2^53 的整数经 `JSON.parse` 舍入，两个相差 1 的 `cursor` 合并成同一请求）；对象与字符串形态都按调用方原始形态转发，仅当对端 runtime 契约 epoch 为 2（其已公布 schema 只收字符串）时对象才被序列化。指纹统一只在 runtime `normalize_herdr_call_params` 归一化一次后计算，同一 `client_request_id` 无论走 loopback 还是 Edge、无论用对象还是等价字符串，都命中同一条幂等记录；`pane.wait_for_output` 的 Edge 超时钳制改为文本级原位改写，不动其余字节。
+
+  **升级兼容说明（durable `client_request_id` 账本）：** 升级后指纹按归一化后的对象计算，以下旧形态落库的记录在升级后重试时会因指纹不匹配返回 `idempotency_conflict`（fail-closed，**绝不重复执行**）：
+
+  1. 调用方以 JSON 字符串形态提交 `params` 落库的记录（升级前按原始字符串哈希）；
+  2. 显式 `params: null` 提交落库的记录（升级前按 `null` 哈希，升级后归一为 `{}`）；
+  3. `params` 为空字符串提交落库的记录（同上归一为 `{}`）；
+  4. 完全省略 `params` 提交落库的记录（同上）；
+  5. 经旧 Edge 转发落库的所有对象形态记录——旧 Edge 先把对象序列化成字符串，记录按字符串哈希，与新计算的对象指纹不一致。
+
+  **安全处理方式：** 收到 `idempotency_conflict` 时先用 `herdr_mcp.request.status`（带同一 `client_request_id`）查询原请求的执行结果与状态，确认原请求已完成或失败后再决定下一步；**不要用新键直接重发写操作**，否则同一逻辑操作可能执行两次。对象形态（本机 loopback 直发）落库的记录不受影响，升级前后指纹一致。
+
+  **部署顺序：** 本变更同时改动 runtime 指纹计算与 Edge 转发形态，两个方向独立成立（Edge 只保证形态保真，指纹归一化只在 runtime）；但跨路径去重只有在新 runtime 上生效，旧 runtime 上仍按原始线形哈希。改动触及 `edge/cloudflare/src/**`，生产 Edge 部署按流程需人工批准。兼容窗口内 epoch-2 runtime（仅收字符串 params）由 Edge 按对端 epoch 序列化，不受本变更影响。
 
 ## v1.4.0 — 2026-12-03
 

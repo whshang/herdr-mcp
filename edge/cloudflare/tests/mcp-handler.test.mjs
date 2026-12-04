@@ -432,8 +432,188 @@ test("user keeps long pane waits bounded | Given a remote read wait longer than 
   assert.equal(d.calls.length, 1);
   assert.equal(d.calls[0].opClass, "read");
   assert.equal(d.calls[0].deadlineMs, 31_000);
+  // #1119: string params stay a string; only the timeout value is rewritten
+  // in place and every other byte survives verbatim.
+  assert.equal(typeof d.calls[0].args.params, "string", "string params forward verbatim except the in-place timeout clamp");
+  assert.equal(d.calls[0].args.params.includes("20000"), true);
+  assert.equal(d.calls[0].args.params.includes("180000"), false, "the original timeout is rewritten, not reserialized");
   const forwardedParams = JSON.parse(d.calls[0].args.params);
   assert.equal(forwardedParams.timeout_ms, 20_000);
+  assert.equal(forwardedParams.pane_id, "w1:p1");
+});
+
+test("user keeps long waits bounded without losing integer precision | Given a string-params pane wait carrying a cursor beyond 2^53 plus an over-budget timeout | When the timeout is clamped | Then the cursor digits survive verbatim", async () => {
+  const d = deps();
+  const r = await handleMcp(req(703, "tools/call", {
+    name: "herdr_call",
+    arguments: {
+      method: "pane.wait_for_output",
+      params: '{"cursor":9007199254740993,"timeout_ms":180000}',
+    },
+  }), "w1", d.value);
+
+  assert.equal(r.body.result.isError, undefined);
+  assert.equal(d.calls.length, 1);
+  assert.equal(d.calls[0].args.params, '{"cursor":9007199254740993,"timeout_ms":20000}',
+    "clamping rewrites only the timeout literal — the >2^53 cursor must not round to 9007199254740992");
+});
+
+test("user keeps clamped waits byte-safe under hostile keys | Given string params whose timeout key is escaped, duplicated, or shadowed | When the timeout is clamped | Then the rewrite preserves big integers and never invents a timeout", async () => {
+  const cases = [
+    // Escaped key spelling: JSON strings decode escapes, so `timeout\\u005fms`
+    // IS the timeout key; the clamp must recognize it instead of missing it.
+    ['{"cursor":9007199254740993,"timeout\\u005fms":30000}', '{"cursor":9007199254740993,"timeout\\u005fms":20000}'],
+    // Duplicate keys resolve last-wins: a small effective value must not be
+    // overwritten by clamping the shadowed earlier occurrence.
+    ['{"timeout_ms":30000,"timeout_ms":5000,"cursor":9007199254740993}', '{"timeout_ms":30000,"timeout_ms":5000,"cursor":9007199254740993}'],
+    // Duplicate over-budget keys: only the effective (last) occurrence changes;
+    // shadowed earlier bytes stay verbatim.
+    ['{"timeout_ms":30001,"timeout_ms":30002}', '{"timeout_ms":30001,"timeout_ms":20000}'],
+    ['{"timeout_ms":30001,"timeout\\u005fms":30002,"cursor":9007199254740993}', '{"timeout_ms":30001,"timeout\\u005fms":20000,"cursor":9007199254740993}'],
+    // A non-numeric effective occurrence is the runtime's validation
+    // problem; the clamp must not rewrite around it.
+    ['{"timeout_ms":30000,"timeout_ms":"soon"}', '{"timeout_ms":30000,"timeout_ms":"soon"}'],
+    // Nested occurrences are not top-level and must stay untouched.
+    ['{"nested":{"timeout_ms":30000},"timeout_ms":30000}', '{"nested":{"timeout_ms":30000},"timeout_ms":20000}'],
+  ];
+  let id = 801;
+  for (const [input, expected] of cases) {
+    const d = deps();
+    const r = await handleMcp(req(id, "tools/call", {
+      name: "herdr_call",
+      arguments: { method: "pane.wait_for_output", params: input },
+    }), "w1", d.value);
+    id += 1;
+    assert.equal(r.body.result.isError, undefined, `case ${input} must forward`);
+    assert.equal(d.calls.length, 1);
+    assert.equal(d.calls[0].args.params, expected, `clamp rewrite mismatch for ${input}`);
+  }
+});
+
+test("user preserves big integers across device-ref unwrap and wait clamp | Given string params with a device-bound pane ref, a cursor beyond 2^53, and an over-budget timeout | When Edge unwraps and clamps the call | Then only the ref and effective timeout tokens change", async () => {
+  const paneRef = encodeDeviceRef(DEVICE_A, undefined, "w1:p2");
+  const d = deps({
+    devices: [{ device_id: DEVICE_A, name: "mac" }],
+    resolveDevice: async () => ({
+      ok: true,
+      device_id: DEVICE_A,
+      workstation_id: "w1",
+      routing_reason: "explicit_device_id",
+    }),
+  });
+  const r = await handleMcp(req(820, "tools/call", {
+    name: "herdr_call",
+    arguments: {
+      method: "pane.wait_for_output",
+      params: `{"pane_id":"${paneRef}","cursor":9007199254740993,"timeout_ms":30000}`,
+    },
+  }), "w1", d.value);
+  assert.equal(r.body.result.isError, undefined);
+  assert.equal(d.calls.length, 1);
+  assert.equal(
+    d.calls[0].args.params,
+    '{"pane_id":"w1:p2","cursor":9007199254740993,"timeout_ms":20000}',
+  );
+});
+
+test("user sees not_delivered instead of rounded data when lossless rewrite fails | Given deeply nested string params requiring a device-ref unwrap or timeout clamp | When Edge cannot rewrite the tokens losslessly | Then Edge forwards nothing and returns not_delivered", async () => {
+  const deep = "[".repeat(130) + "]".repeat(130);
+  const paneRef = encodeDeviceRef(DEVICE_A, undefined, "w1:p2");
+  for (const [id, method, params] of [
+    [821, "pane.read", `{"pane_id":"${paneRef}","cursor":9007199254740993,"deep":${deep}}`],
+    [822, "pane.wait_for_output", `{"timeout_ms":30000,"cursor":9007199254740993,"deep":${deep}}`],
+  ]) {
+    const d = deps({
+      devices: [{ device_id: DEVICE_A, name: "mac" }],
+      resolveDevice: async () => ({
+        ok: true,
+        device_id: DEVICE_A,
+        workstation_id: "w1",
+        routing_reason: "explicit_device_id",
+      }),
+    });
+    const r = await handleMcp(req(id, "tools/call", {
+      name: "herdr_call",
+      arguments: { method, params },
+    }), "w1", d.value);
+    assert.equal(d.calls.length, 0, `${method} must forward zero frames when lossless rewrite fails`);
+    assert.equal(r.body.result.isError, true);
+    assert.equal(r.body.result.structuredContent.delivery_state, "not_delivered");
+  }
+});
+
+test("user sees not_delivered when ref inspection cannot finish | Given valid JSON string params nested deeper than the inspection bound with no device ref anywhere | When Edge cannot prove the payload needs no unwrap | Then Edge forwards zero frames and returns not_delivered", async () => {
+  // 129 nested `spawn` objects: valid JSON, no device ref at all, and deeper
+  // than both the span parser and the ref walk may look. Uncertainty about the
+  // refs — not a found ref — must still refuse.
+  const nestedSpawn = (levels) => `${'{"spawn":'.repeat(levels)}{}${"}".repeat(levels)}`;
+  const deepNoRef = nestedSpawn(129);
+  for (const [id, method, params] of [
+    [823, "pane.read", `{"cursor":9007199254740993,"spawn":${deepNoRef}}`],
+    [824, "work.pickup", `{"spawn":${deepNoRef}}`],
+  ]) {
+    const d = deps({
+      devices: [{ device_id: DEVICE_A, name: "mac" }],
+      resolveDevice: async () => ({
+        ok: true,
+        device_id: DEVICE_A,
+        workstation_id: "w1",
+        routing_reason: "explicit_device_id",
+      }),
+    });
+    const r = await handleMcp(req(id, "tools/call", {
+      name: "herdr_call",
+      arguments: { method, params },
+    }), "w1", d.value);
+    assert.equal(d.calls.length, 0, `${method} must forward zero frames when ref inspection is incomplete`);
+    assert.equal(r.body.result.isError, true);
+    assert.equal(r.body.result.structuredContent.delivery_state, "not_delivered");
+  }
+});
+
+test("user gets one idempotency fingerprint across Edge and loopback paths | Given herdr_call carries object params like the local loopback path | When the Edge forwards the call | Then forwarded params stay an object equal to the input instead of a JSON string", async () => {
+  const d = deps();
+  const inputParams = {
+    worktree: "/repo",
+    include_markdown: true,
+    nested: { z: 1, a: [1, "x"] },
+  };
+  const r = await handleMcp(req(702, "tools/call", {
+    name: "herdr_call",
+    arguments: { method: "work.pickup", params: inputParams },
+  }), "w1", d.value);
+
+  assert.equal(r.body.result.isError, undefined);
+  assert.equal(d.calls.length, 1);
+  assert.equal(typeof d.calls[0].args.params, "object", "forwarded params must keep the object shape the runtime hashes on the loopback path");
+  assert.deepEqual(d.calls[0].args.params, inputParams);
+
+  // The same shape guarantee for a no-clamp pane wait: the object passes
+  // through untouched, including a within-budget timeout.
+  const wait = await handleMcp(req(705, "tools/call", {
+    name: "herdr_call",
+    arguments: { method: "pane.wait_for_output", params: { pane_id: "w1:p1", timeout_ms: 180_000 } },
+  }), "w1", d.value);
+  assert.equal(wait.body.result.isError, undefined);
+  assert.equal(d.calls.length, 2);
+  assert.deepEqual(d.calls[1].args.params, { pane_id: "w1:p1", timeout_ms: 20_000 },
+    "clamping an object params rewrites only timeout_ms and keeps the object shape");
+});
+
+test("user with legacy string params keeps byte-exact payloads | Given herdr_call carries a JSON object params string with integers beyond 2^53 | When the Edge forwards it | Then two cursors one integer apart stay distinguishable byte for byte", async () => {
+  for (const [index, cursor] of ["9007199254740992", "9007199254740993"].entries()) {
+    const d = deps();
+    const paramsText = `{"cursor":${cursor}}`;
+    const r = await handleMcp(req(704 + index, "tools/call", {
+      name: "herdr_call",
+      arguments: { method: "herdr_mcp.terminal.read", params: paramsText },
+    }), "w1", d.value);
+
+    assert.equal(r.body.result.isError, undefined);
+    assert.equal(d.calls.length, 1);
+    assert.equal(d.calls[0].args.params, paramsText,
+      "string params forward byte-for-byte: JSON.parse would round the cursor and merge two different requests");
+  }
 });
 
 test("user keeps an unset or non-numeric pane wait untouched | Given a remote pane wait with no valid numeric timeout | When Herdr forwards it | Then the timeout is not synthesized and the runtime still validates it", async () => {
@@ -448,8 +628,8 @@ test("user keeps an unset or non-numeric pane wait untouched | Given a remote pa
 
     assert.equal(r.body.result.isError, undefined);
     assert.equal(d.calls.length, 1);
-    const forwardedParams = JSON.parse(d.calls[0].args.params);
-    assert.equal(forwardedParams.timeout_ms, timeout);
+    assert.equal(d.calls[0].args.params, JSON.stringify(params),
+      "#1119: string params forward byte-for-byte when no clamp applies");
   }
 });
 
@@ -3027,7 +3207,7 @@ test("user calls tools across client request shapes | Given namespaced tool name
     assert.equal(badResp.body.error.code, -32602);
   }
 
-  // 3. herdr_call with object params: extracts herdr_ref_* device route, unwraps ref, caps wait timeout, and serializes params
+  // 3. herdr_call with object params: extracts herdr_ref_* device route, unwraps ref, caps wait timeout, forwards params as the object the runtime hashes (#1119)
   const callsBeforeObj = d.calls.length;
   const objParamsResp = await handleMcp(
     req("matrix-3", "tools/call", {
@@ -3049,8 +3229,8 @@ test("user calls tools across client request shapes | Given namespaced tool name
   const forwardedCall = d.calls[d.calls.length - 1];
   assert.equal(forwardedCall.op, "herdr_call");
   assert.equal(forwardedCall.routeDeviceId, DEVICE_A);
-  assert.equal(typeof forwardedCall.args.params, "string");
-  assert.deepEqual(JSON.parse(forwardedCall.args.params), {
+  assert.equal(typeof forwardedCall.args.params, "object", "#1119: object params forward as objects, not a serialized string");
+  assert.deepEqual(forwardedCall.args.params, {
     pane_id: "w1:p2",
     timeout_ms: 20_000,
   });
