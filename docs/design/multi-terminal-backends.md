@@ -95,6 +95,8 @@
 
 ## 分阶段切片与验收
 
+以下四项是 1.4 的历史切片范围；1.5 的切片以下文「1.5：以 `terminal.*` 为唯一寻址面」中的 B2–B8 为准。
+
 1. **tmux 只读首片**（已交付：#1126，统一接线 #1130；#1121 未合并即关闭）：同一个运行中的服务兼容旧 Herdr 路由，同时从已登记的 tmux Unix socket 提供 `list/read/search`。用 `-N -S`、固定格式、严格解析和 bounded `capture-pane`，先单次 CLI，不安装或修改 hooks/配置、无 control mode 或助手进程；tmux `after-*` hook 的执行模型见文末待决项。测试使用两个独立隔离临时 socket，覆盖 `%pane_id` 撞号、linked window、重命名/重启、alternate/history 截断、socket 缺失时不拉起服务，并验旧 TUI/Core 合同。只读结果与授权范围和快照覆盖显式一致。
 2. **只在受管对象开写**：先验证固定端点的身份围栏、argv/cwd、带回执的 `run` 与受限文本/键；验收并发变更、目标替换、特殊字符、失联、重复幂等键、未知交付不重发、回收不触及同 socket 的用户 pane。验证没有可靠前台耦合时，保留对现有 pane 的自动派发拒绝。只读回滚不升级现有服务和任务数据。
 3. **受控 dispatch 与完成**：先用现有任务报告合同接入一个受管 agent，证明端到端并发轮次与阻塞；同时用 TUI/Core 回归现有完成和通知。仅当 hooks/OSC 桥可按用户授权安装且有隔离和可靠归属证据后，增加原生 `wait-status`；已存在的 `pipe-pane` 只报冲突。没有结构化证明就保持 `report_only`，不读屏填状态。实机验收包含同机跨三后端派发、并行运行及故障不回退。
@@ -110,7 +112,7 @@
 | tmux 稳定 ID、版本/端点探测、防自启、文本和按键分离；Rex 协商、事件顺序、单飞输入和读写收据。 | 为读屏创建 attach session、链接用户窗口或操作可见尺寸；首期快照足够，避免无形延长窗口寿命或影响焦点。 |
 | 前台进程身份和结构化状态分离，缺报告显示未知，采用受控 integrations 时核对进程归属。 | 不消费 `@heeler-status` 作为授权或完成权威，不复刻基于屏幕和客户端已读的展示推断，不在发送 Stop/Decline 后补写完成。 |
 
-已于 #1120 批准的两项：一是新增显式 terminal 命名空间并保持旧工具合同，不把所有旧工具改成多后端；二是首期只读、仅用户登记本地端点，后续写先限自建对象，是否允许认领既有用户窗格另行决定。首个实现切片采用 tmux；Rex 已确认产品身份，仍需选定验收版本和环境。
+已于 #1120 批准的两项：一是新增显式 terminal 命名空间并保持旧工具合同，不把所有旧工具改成多后端；二是首期只读、仅用户登记本地端点，后续写先限自建对象，是否允许认领既有用户窗格另行决定。首个实现切片采用 tmux；Rex 已确认产品身份，仍需选定验收版本和环境。（1.5 中已由 G1/G3/G4/G6 扩大范围并定下选型，见下文「已定决策」。）
 
 ## 1.5：以 `terminal.*` 为唯一寻址面
 
@@ -118,7 +120,8 @@
 
 - 用户决策（2026-12-04，原话）：「A 更通用一些，支持rex及其他终端渠道」；写路径顺序「Core（hc）先，Rex 次之，tmux 作为后续兜底」。据此，`herdr_mcp.terminal.*`（`terminal_router.rs` 的请求级路由）成为唯一的终端寻址模型；Herdr Core、Herdr TUI、Rex、tmux 及以后的终端都是它的后端；旧 `tui:`/`core:` 目标保留为兼容解析。
 - 本节是设计，不描述已交付能力。不改 18 个公共工具、不改进程级 `runtime.backend` 的默认值与语义、不改写已存储的任务键。herdr-mcp 自身在 Core 下执行文件与命令的方案见 [`768-phase2-core-routing.md`](768-phase2-core-routing.md)（C0 并行补充），本节只引用、不重复。
-- 上文「待批准两项」已在 #1120 批准：显式 terminal 命名空间保持旧工具合同；首期只读、写入先限 runtime 自建对象，认领既有用户窗格另行决定（见决策门 G3）。
+- 上文两项已在 #1120 批准：显式 terminal 命名空间保持旧工具合同；首期只读、写入先限 runtime 自建对象。认领既有用户窗格已由决策 G3 决定：B4 实测前不开放。
+- **范围变更**：#1120 原批准范围是「仅用户登记的本地端点」。2026-12-04 主人决定把 Core、TUI 统一到 `terminal.*`，主 Agent 据此定下 G1 与 G6，内置 Core/TUI 端点无需登记即可被 `list` 发现。这扩大了 #1120 的范围，实现切片须在 PR 中写明这一点。
 
 ### 目标模型：一个路由器，多个后端
 
@@ -147,7 +150,7 @@
 | `core:<machine>/t7` | `core:<machine>/t7` | `<machine>` 是 Core 侧机器名，不是 herdr-mcp 的 `machine` 或 Edge `device_id`；请求同时带 `machine` 时按现有规则拒绝。 |
 | `tmux:…`、`rex:…` | 原样 | 已交付。 |
 
-- `canonical_key` 不改：TUI 仍是裸 id，Core 仍是 `core:<terminal>`（`prompt.rs` `RuntimeTarget::canonical_key`）。任务库按 `(idempotency_key, canonical_target)` 查找（`task_status_by_idempotency`），`parent_target`、`agent.task.ack` 范围同样先过 `RuntimeTarget::parse(...).canonical_key()`。**不就地改写存量键**，也不加双写；旧记录永远按旧形状命中。
+- `canonical_key` 不改：TUI 仍是裸 id，Core 仍是 `core:<terminal>`（`prompt.rs` `RuntimeTarget::canonical_key`）。按幂等键查任务时（`prompt.rs` `task_status_by_idempotency`）：先用 `stable_digest(herdr_prompt/task_key, idempotency_key)` 的摘要取候选任务；多于一条直接返回 `agent_task_lookup_ambiguous`，没有则 `agent_task_not_found`；只有唯一候选才对账，然后要求摘要一致、`task.target` 或 `task.requested_target` 等于请求目标的 `canonical_key`、`parent_session_ref` 与调用方一致，三者缺一即 `agent_task_not_found`。所以键和目标相同但父会话不同也不命中，这是会话隔离，迁移必须保留。`parent_target`、`agent.task.ack` 范围同样先过 `RuntimeTarget::parse(...).canonical_key()`。**不就地改写存量键**，也不加双写；存量记录继续按同一套摘要、歧义与父会话规则查找，新入口不得绕过这三步。
 - 已知缺口：Core 任务键 `core:t7` 不含 `core.id`，schema 只保证地址在同一 `core.id` 下不复用；Core 状态被清空后 `core.id` 重置，新 Core 是否重新从 `t1` 编号未经验证，若复用，旧任务会对上新终端（`reconcile_core_task_locked` 只按地址 `terminal.get`）。B4 在任务记录旁加一个 `core_id` 字段，派发时写入，对账时不一致就把任务记为目标已替换，不改键；字段缺失的旧记录保持现状。
 - 新后端进入派发时（Rex 在 B5、tmux 在 B7 之后另立项）才扩 `RuntimeTarget`。新键形如 `rex:<endpoint_identity>/<session>/<block>`、`tmux:<endpoint_identity>/%N`，带哈希端点身份，避免两个 tmux socket 的 `%42` 撞键。今天 `RuntimeTarget::parse` 对 `rex:`、`tmux:` 返回 `invalid target runtime scheme`，存量记录里不可能出现这两个前缀，新旧键空间天然不相交。
 - 目标解析最终只留一处：契约阶段把 `terminal_router` 的前缀判别与 `RuntimeTarget::parse` 合成一个解析函数，`RuntimeTarget` 作为它的派发视图保留；在此之前两处并存，但各自只认自己负责的前缀，不复制规则。
@@ -155,11 +158,13 @@
 ### 与进程级 `runtime.backend` 的关系
 
 - **保留**：`RuntimeBackendSelection`（`runtime_adapter.rs`）继续决定 18 个公共工具走 TUI 还是 Core（`public_tool_route_for_selection`、`core_public_route`），默认 `tui`，环境与配置漂移拒绝，`fallback_allowed:false`。`herdr_core_socket` 的解析（`resolve_herdr_core_socket_path`）也是 `terminal.*` Core 后端的端点来源。`runtime.backend` 管「公共工具由谁执行」，`terminal.*` 管「这一次请求打到哪个终端」，两者正交：与今天 `herdr_core_explicit_readonly_call` 一样，`terminal.*` 的 Core 后端在 `runtime.backend=tui` 时同样可用，TUI 后端在 `herdr-core` 实例上同样可用，socket 不存在就报该端点不可用，不换后端。
-- **被取代**：显式 Core 命名空间 `herdr_mcp.core.status` 与 `herdr_mcp.core.terminals.{list,get,read,send}`（`progressive_skills.rs` 常量，`mcp.rs` 分派到 `herdr_core_explicit_readonly_call`）在功能上成为 `terminal.*` Core 后端的子集；派发路径 `prompt.rs` `send_to_core_terminal_with_if` 今天经 `CORE_TERMINALS_SEND_METHOD` 调用同一函数。
+- **被取代**：`herdr_mcp.core.terminals.{list,get,read,send}`（`progressive_skills.rs` 常量，`mcp.rs` 分派到 `herdr_core_explicit_readonly_call`）在功能上成为 `terminal.*` Core 后端的子集，迁移后保留为别名（G2）。
+- **保持独立**：`herdr_mcp.core.status` 调的是 Core 的 `server.status`（`herdr_core_explicit_readonly_call` 的 `CORE_STATUS_METHOD` 分支），返回 Core 身份、进程、运行时长、终端计数、方法计数与能力摘要，属于服务器状态，不是终端寻址，不迁入 `terminal.*`，也不在 B2/B4 定义等价操作。
+- **旧 `core:` 派发合同不变**：`agent.task.dispatch` 对 `core:<terminal>` 的现有行为保留，包括对 `reported=false` 的终端不带 `if` 发送并记 `report_only`（`prompt.rs` 派发分支「`reported=false` targets keep unconditional send」，测试 `prompt.rs` 中 `core:t71` 用例）。新旧两个入口只共用发送实现（今天是 `send_to_core_terminal_with_if` 经 `CORE_TERMINALS_SEND_METHOD` 调用的同一函数），准入各自判定，新的 `terminal.*` 写入口更严格。
 - **顺序**：
   1. expand（B2/B3/B4）：`terminal.*` 加 Core、TUI 后端，Core 后端直接复用 `HerdrCoreClient` 的会话与校验函数，不复制参数校验；`core.terminals.*` 不动。
-  2. migrate：`local_agent_skill.rs`、`progressive_skills/schemas.rs` 的方法目录与技能说明改为推荐 `terminal.*`；`prompt.rs` 的 Core 派发改调路由器的 Core 写函数；两条入口共用同一实现与同一准入判定。
-  3. contract：至少一个发布周期后，在没有真实调用方的证据下，`core.terminals.*` 退为别名或删除（决策门 G2）。`runtime.backend` 在 1.5 不删。
+  2. migrate：`local_agent_skill.rs`、`progressive_skills/schemas.rs` 的方法目录与技能说明改为推荐 `terminal.*`；`core.terminals.*` 与旧派发改调同一个发送实现，各自保留原准入。
+  3. contract：`core.terminals.*` 保留为别名（G2）；是否删除是以后单独的决策。`core.status` 与 `runtime.backend` 在 1.5 都不删。
 
 ### 公共合同影响
 
@@ -171,9 +176,9 @@
 
 | 后端 | 条件写证据 | 限制 | 该切片必须证明 |
 | --- | --- | --- | --- |
-| Core | `terminal.send` 参数 `caller/force/if/terminal/text/timeout/wait`；`if` 为 `IdleOrWorking`（`idle`/`working`），描述 “Only type if the status is exactly this”；错误含 `status_mismatch`、`blocked`、`not_found`、`finished`、`unavailable`、`cancelled`、`config`、`invalid_params`；`SendResult` 必有 `turn`，另有 `started`、`status`。现有实现已把 `force`、`wait` 锁为 `false`，hello 前后核对 `expected_core_target`，`blocked` 映射为 `human_boundary_blocked`，`status_mismatch` 等映射为 `not_delivered`，传输与超时为 `unknown`（`runtime_adapter.rs` `CORE_TERMINALS_SEND_METHOD` 分支）。 | `if` 只比状态词，不核对前台进程或地址；`terminal.keys` 没有 `if`；`send` 会等草稿发出或约 3s 静默，最长约 60s；监听者指纹是提示性的。 | ① 真 hc 上 `if` 与状态翻转并发时，不匹配即不输入（回读确认）；② 不报 7501 的程序下 `if` 的实际行为（预期 `status_mismatch`，未证实前对这类终端不带 `if` 写就拒绝）；③ 只写带 `herdr_mcp_managed=true` 标签（`CORE_MANAGED_LABEL_KEY`）的自建终端；④ `keys` 只开于自建终端，`enter`/`ctrl+c` 单独授权；⑤ `unknown` 永不重发，持久幂等键命中回放；⑥ `HERDR_MCP_READONLY` 下全部拒绝（`hc_mutation_guard`）；⑦ `run` 返回的地址与标签即所有权凭证。 |
-| Rex | 仅有 Heeler 证据：文本 `write`、paste `block.event` 单飞发送并区分已发/未发/未知（`RexBlockRequests.swift`）；没有原生轮次计数（`RexTurnState.swift`）。本项目适配器在网络之前拒绝一切写（`rex_terminal.rs` 文件头）。未见与 hc `if` 等价的条件写原语。 | 本机 `command -v rex` 为空，无法实机握手；兼容修订 12–24 只是当前客户端范围。 | ① 同一 attach 连接内先核对端点代际与 block 身份再写，写回执区分三态；② 断线、服务重启、block detached 一律 `unknown` 不重发；③ 只写经 `block_creator` 自建的 block；④ 在选定的 Rex 版本与环境上实机跑通（G4）。 |
-| tmux | CLI 每次调用是独立客户端，`send-keys -t %N` 无前置条件；身份检查与输入是两条命令，只能缩小竞态。`after-*` hook 执行模型见上文待决项。候选：单次调用内 `if-shell -F '#{==:#{pane_pid},N}' 'send-keys …'` 由服务端在同一命令队列内判定，尚未验证。 | 用户既有 socket 的 hook 与配置不可控；`%N` 跨重启不保证同一性。 | ① 只写 runtime 自建的隔离实例（独立 socket、空配置、无 hook，即待决项的模型 1）；② `if-shell -F` 守卫在 3.3–3.6 实测原子，否则拒绝无条件写；③ 回收只触及自建对象；④ 与只读切片共用分隔符与 nonce 纪律。 |
+| Core | `terminal.send` 参数 `caller/force/if/terminal/text/timeout/wait`；`if` 为 `IdleOrWorking`（`idle`/`working`），描述 “Only type if the status is exactly this”；错误含 `status_mismatch`、`blocked`、`not_found`、`finished`、`unavailable`、`cancelled`、`config`、`invalid_params`；`SendResult` 必有 `turn`，另有 `started`、`status`。现有实现已把 `force`、`wait` 锁为 `false`，hello 前后核对 `expected_core_target`，`blocked` 映射为 `human_boundary_blocked`，`status_mismatch` 等映射为 `not_delivered`，传输与超时为 `unknown`（`runtime_adapter.rs` `CORE_TERMINALS_SEND_METHOD` 分支）。 | `if` 只比状态词，不核对前台进程或地址；`terminal.keys` 没有 `if`；标签可被任何同 UID 调用方改写；`send` 会等草稿发出或约 3s 静默，最长约 60s；监听者指纹是提示性的。 | ① 真 hc 上 `if` 与状态翻转并发时，不匹配即不输入（回读确认）；② 不报 7501 的程序下 `if` 的实际行为（预期 `status_mismatch`，未证实前对这类终端不带 `if` 写就拒绝）；③ 所有权只认 runtime 的创建记录：`run` 成功后由 runtime 持久化 `{core.id, address, created_ms, 创建操作 id}`，写入前核对记录与目标当前身份一致；`herdr_mcp_managed=true` 等标签（`CORE_MANAGED_LABEL_KEY`）不授予写入、清理或排除资格，因为 `terminal.label` 可对任意终端设置或删除标签，`terminal.run` 也接受调用方给的标签；**标签相同但没有创建记录的终端拒绝写入，且不发出任何输入**；④ `keys` 只开于有创建记录的终端，`enter`/`ctrl+c` 单独授权；⑤ `unknown` 永不重发，持久幂等键命中回放；⑥ `HERDR_MCP_READONLY` 下全部拒绝（`hc_mutation_guard`）；⑦ 启动已预留但创建回执丢失时，受影响范围内无法辨明的新终端一律不认领，也不作为 C1 根推导来源（见 C0 `768-phase2-core-routing.md`），能独立证明的既有终端不受影响。与 C0 对 C1/C3 的所有权判定共用同一条规则。 |
+| Rex | 仅有 Heeler 证据：文本 `write`、paste `block.event` 单飞发送并区分已发/未发/未知（`RexBlockRequests.swift`）；没有原生轮次计数（`RexTurnState.swift`）。本项目适配器在网络之前拒绝一切写（`rex_terminal.rs` 文件头）。未见与 hc `if` 等价的条件写原语。 | `PATH` 中没有 `rex` 命令，B1 未做实机握手；验收环境按 G4 使用本机 Rex Server build 2256；兼容修订 12–24 只是当前客户端范围。 | ① 同一 attach 连接内先核对端点代际与 block 身份再写，写回执区分三态；② 断线、服务重启、block detached 一律 `unknown` 不重发；③ 只写经 `block_creator` 自建的 block；④ 在 G4 指定的 Rex 版本与环境上实机跑通。 |
+| tmux | CLI 每次调用是独立客户端，`send-keys -t %N` 无前置条件；身份检查与输入是两条命令，只能缩小竞态。`after-*` hook 执行模型见下文「待决项：tmux `CMD_AFTERHOOK` 执行模型」。候选：单次调用内 `if-shell -F '#{==:#{pane_pid},N}' 'send-keys …'` 由服务端在同一命令队列内判定，尚未验证。 | 用户既有 socket 的 hook 与配置不可控；`%N` 跨重启不保证同一性。 | ① 只写 runtime 自建的隔离实例（独立 socket、空配置、无 hook，即待决项的模型 1）；② `if-shell -F` 守卫在 3.3–3.6 实测原子，否则拒绝无条件写；③ 回收只触及自建对象；④ 与只读切片共用分隔符与 nonce 纪律。 |
 
 ### 切片（对应 `TASKS.md` B2–B8）
 
@@ -181,22 +186,24 @@
 
 | ID | 内容 | 依赖 | 验收（可测） | 不做 |
 | --- | --- | --- | --- | --- |
-| B2 | Core 作为 `terminal_router` 后端，只读 `list/read/search` | B1 | 隔离 hc 实例上：`list` 返回 `core:t…` 与 `core_ref_v1`，身份字段取 `core.id` 与监听者指纹；Core 重启后旧 ref 读可重新解析、指纹变化可见；`machine` 非空拒绝；与 tmux/Rex 混合聚合部分失败不影响其他端点；`core.terminals.*` 与 18 工具回归不变 | 写；改 `core.terminals.*`；改 `runtime.backend` |
-| B3 | Herdr TUI 作为后端，只读 | B1 | 隔离 Herdr server 上 `list/read/search`；`tui:w1:p1` 解析，裸 id、名称、角色被拒；server 重启后代际变化；`runtime.backend=herdr-core` 实例上同样可读 | 写；按名称或角色寻址 |
-| B4 | Core 写：自建终端上的 `run`、带 `if` 的 `send`、`keys` | B2 | 上表 Core ①–⑦；`prompt.rs` Core 派发改走同一实现后既有派发测试不变 | 认领用户终端（G3）；`force=true`；`wait=true` |
+| B2 | Core 作为 `terminal_router` 后端，只读 `list/read/search` | B1 | 隔离 hc 实例上：`list` 返回 `core:t…` 与 `core_ref_v1`，身份字段取 `core.id` 与监听者指纹；Core 重启后旧 ref 读可重新解析、指纹变化可见；`machine` 非空拒绝；与 tmux/Rex 混合聚合部分失败不影响其他端点；裸 `list` 含 Core 标识与元数据但无正文，裸 `search` 对 Core 的正文读取次数为零、切换 `runtime.backend` 后仍为零（G6）；`core.terminals.*` 与 18 工具回归不变 | 写；改 `core.terminals.*`；改 `runtime.backend` |
+| B3 | Herdr TUI 作为后端，只读 | B1 | 隔离 Herdr server 上 `list/read/search`；`tui:w1:p1` 解析，裸 id、名称、角色被拒；server 重启后代际变化；裸 `list` 含 TUI 标识与元数据但无正文，裸 `search` 对 TUI 的正文读取次数为零、切换 `runtime.backend` 后仍为零（G6）；`runtime.backend=herdr-core` 实例上同样可读 | 写；按名称或角色寻址 |
+| B4 | Core 写：有创建记录的终端上的 `run`、带 `if` 的 `send`、`keys` | B2 | **新入口 `terminal.*`**：上表 Core ①–⑦；构造一个与自建终端标签相同但无创建记录的终端，写入被拒且该终端未收到任何输入（回读与 `turn` 不变）；对不报 7501 的终端未证实 `if` 行为前拒绝写。**旧入口 `agent.task.dispatch` 的 `core:`**：合同不变，`prompt.rs` 既有 Core 派发测试（含 `reported=false` 不带 `if` 发送、记 `report_only`）不改一行且全部通过；两入口共用的发送函数只有一份 | 认领用户终端（G3）；`force=true`；`wait=true`；改旧派发合同；改 `core.status` |
 | B5 | Rex 写 | B4 | 上表 Rex ①–④ | 数据通道、resize、实时视图 |
-| B6 | #1122：端点/对象 allowlist、Edge/relay 放行、聚合范围 | B4 | Edge `classifyRequestOp` 把三条读归为读、写保持 `mutating`；未在 allowlist 的端点对远端返回拒绝且先于账本；回环行为不变 | 默认放开写 |
+| B6 | #1122：端点/对象 allowlist、Edge/relay 放行、聚合范围 | B4 | 同一端点内给远端调用方授权对象 A、不授权对象 B：① 读 A 成功（正例，防止全拒也能通过）；② 读 B 被拒，且不触碰后端；③ 无选择器或显式选定该端点的 `list`/`search` 结果均不含 B（在默认或显式选定范围内含 A），B 不计入预算与摘要；④ 用已结算的同一 `client_request_id`（即便本地回环或有权调用方此前已结算）重放读 B，在账本查询与重放前即被拒，不返回账本摘要；⑤ 显式选中未授权端点被拒，不回退到其他端点；⑥ Edge `classifyRequestOp` 把三条读归为读、写保持 `mutating`；⑦ 回环行为不变 | 默认放开写 |
 | B7 | tmux 受管实例写（兜底） | B5 | 上表 tmux ①–④ | 写用户既有 tmux 会话 |
 | B8 | Zellij/WezTerm/kitty 按实测版本定顺序 | B5 | 每个候选给出真实版本探针、目标身份与条件写结论，只出结论不接入 | 先承诺写 |
 
-### 决策门
+### 已定决策（主 Agent 经主人授权，2026-12-04）
 
-- **G1 Core/TUI 端点如何登记**。A：把进程已解析的 Core socket 与 TUI socket 作为内置端点（保留别名 `core`/`tui`），不改配置格式；B：新增 `config.terminals.{core,tui}` 显式登记。推荐 A：两者已由 `runtime.backend` 配置与路径解析确定，B 要改 `deny_unknown_fields` 配置并带来上文 tmux 段同样的降级手动清理负担。
-- **G2 `herdr_mcp.core.terminals.*` 的去留**。A：迁移完成后保留为 `terminal.*` 的别名；B：一个发布周期后删除。删除对外方法属于产品决策；推荐先 A，按调用证据再议 B。
-- **G3 写入是否可认领用户既有终端**（Core 用户终端、TUI 窗格）。A：仅自建对象；B：显式认领后单独授权。推荐 A 直到 B4 的 ①② 实测通过。
-- **G4 Rex 验收版本与环境**。本机无 rex，需人指定安装哪个版本、在哪台机器验收；未定前 B5 不开工。
-- **G5 tmux 写模型**。A：仅 runtime 自建隔离实例；B：已登记用户 socket。推荐 A，理由见上文 `CMD_AFTERHOOK` 待决项。
-- **G6 聚合默认范围**。加入 Core、TUI 后，省略 `backend_instance` 的 `list`/`search` 是否默认扇出到全部后端，或只扇出到显式登记端点。与 #1122 第 3 条合并决定；推荐 B6 之前保持全部已登记加内置端点，仅回环可见。
+- **G1 端点登记**：Core 与 TUI 用内置别名 `core`/`tui`，端点取进程已解析的 socket，不新增配置登记，不改 `deny_unknown_fields` 配置格式。
+- **G2 `herdr_mcp.core.terminals.*`**：迁移后保留为 `terminal.*` 的别名；删除是以后单独的决策。`herdr_mcp.core.status` 保持独立，不迁移。
+- **G3 认领用户终端**：B4 在真 hc 上证实 `if` 语义之前，只写 runtime 有创建记录的对象。
+- **G4 Rex 验收环境**：本机 Rex.app 1.0.0、Rex Server build 2256，socket `~/Library/Application Support/rex/server.sock`，CLI `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex`。上文「当前命令环境找不到 `rex`」只指 `PATH` 中没有 `rex` 命令。
+- **G5 tmux 写**：只写 runtime 自建的隔离实例，即 `CMD_AFTERHOOK` 待决项的模型 1；读仍按切片 1 的模型 2。
+- **G6 聚合默认范围**：无选择器的 `list` 发现全部端点（内置 Core/TUI 加已登记 tmux/Rex），只返回标识与元数据，不带正文或预览；无选择器的 `search` 只搜已登记的 tmux/Rex，内置 Core/TUI（含当前 `runtime.backend` 所指后端）必须显式选定，切换 `runtime.backend` 不改变裸 `search` 读到的正文；无已登记端点时裸 `search` 提示如何从 `list` 选择，不静默扩大范围；不在默认范围内的端点不算失败，仅已选端点超时或未搜完才报部分结果。B6 前整个命名空间仅回环可用；B6 后先与调用方的端点、对象许可取交集，再枚举、读正文、计预算或返回摘要。B2/B3 验收加一条：裸 `search` 对内置 Core/TUI 的正文读取次数为零。
+- **范围**：G1 与 G6 扩大了 #1120 原批准的「仅用户登记的本地端点」范围，依据是主人 2026-12-04 把 Core/TUI 统一到 `terminal.*` 的决定。
+- **所有权**（B4 与 C1/C3 共用）：标签不授予写入、清理或排除资格；只认与端点、终端、操作记录相符的 runtime 创建回执。现有旧派发的回收 `herdr_core_reclaim_managed_terminal` 仍按 `herdr_mcp_managed` 与任务 id 标签判定，属于旧合同，本设计不改；新 `terminal.*` 入口不复用这条判定。
 
 ## 切片 1 审查结论与待决项（来自 #1121 三轮对抗审查）
 
@@ -211,7 +218,7 @@
 ### 待决项：tmux `CMD_AFTERHOOK` 执行模型
 
 - **上游源码与静态审查事实**：上游 tmux 3.6b（`cmd-queue.c`）在执行带 `CMD_AFTERHOOK` 标记的命令（包含 `display-message`、`list-panes`、`capture-pane`、`list-sessions`、`list-windows`、`show-options`/`show-hooks`）时，按命令目标或当前上下文选会话，有配置且未屏蔽时可触发对应的 `after-*` hook。探测命令自身（如 `display-message`、`list-sessions`）会在会话级检查完成前就先触发当前会话的 `after-*` hook，且检查与抓屏之间亦存在 hook 变更窗口；因此**「先检查再拒绝」做不到严密**。
-- **两个候选模型（待拍板）**：
+- **两个候选模型**（读取取模型 2；写入已定为模型 1，见 G5）：
   1. **只准入受管隔离端点**：仅允许接入由 runtime 创建或独立隔离配置的 tmux socket/实例，不直接接入用户任意既有 tmux 会话。代价：失去直接观测用户已有 tmux 会话的能力，并引入受管实例生命周期管理成本；收益：可将自定义 hook 触发面收敛在受管实例内。
   2. **登记即确认为信任边界**：将用户显式登记本地 socket 视为确认接受该 socket 既有配置与 hook 行为，不再以 `show-hooks` 探针冒充纯读保证。代价：无法在协议层阻止已登记会话的 `after-*` hook 执行；收益：实现简单，可直接只读观测用户既有 tmux 会话。
 - **切片 1 取用模型 2**：显式登记即视为用户接受该 socket 的 hook 配置；`show-hooks` 四层探测（全局/会话/窗口/窗格）只作为尽力而为的拒绝条件，命中即 `tmux_hooks_present`，读不到、超限或出现无法解析的行即 `tmux_hook_check_failed`。窗口层必须查两次：tmux 按 hook 名自定作用域，`set-hook -w` 写入 `after-capture-pane` 这类会话级 hook 时落在会话表，只有按目标解析的 `show-hooks -t <window>` 能看到，而真正窗口级 hook（如 `pane-mode-changed`）只出现在显式窗口表 `show-hooks -w -t <window>`；窗格层使用 `show-hooks -p -t <pane>` 读显式窗格表，因为 `pane-died` 这类窗格级 hook 既不在窗口表也不在按目标解析的会话视图中。代码与文档均不声明读取命令「无副作用」：全局层探测本身是一条入队命令，会话级 `after-list-sessions`、`after-display-message` 只有在枚举会话或投递消息之后才可观察，所以在不可信服务器上这类 hook 可能在端点被拒绝之前已执行过一次。模型 1（只准入受管隔离端点）保留为后续加强选项。
