@@ -349,11 +349,15 @@ pub fn derive_routing(snapshot: &Value) -> ProjectTopology {
 /// Broker input for directories a non-TUI source has already proven.
 ///
 /// `derive_inner` and the TCC broker both read pane cwds from a snapshot.
-/// This projection is only those cwds: no workspace id, no agent row, and no
-/// worktree declaration. Callers must not put a TUI observation in here.
-/// [`derive_routing`] then applies the same Git and operational-root rules
-/// the TUI path uses.
-pub fn proven_cwd_broker_snapshot(cwds: &[(String, PathBuf)]) -> Value {
+/// This projection carries only proven cwds and optional busy-agent rows
+/// referencing those panes (never `cwd` or `workspace_id` on an agent row,
+/// and never a worktree declaration). Callers must not put a TUI observation
+/// in here. [`derive_routing`] then applies the same Git and operational-root
+/// rules the TUI path uses.
+pub fn proven_cwd_broker_snapshot_with_agents(
+    cwds: &[(String, PathBuf)],
+    agents: &[Value],
+) -> Value {
     let panes = cwds
         .iter()
         .map(|(id, cwd)| {
@@ -365,9 +369,15 @@ pub fn proven_cwd_broker_snapshot(cwds: &[(String, PathBuf)]) -> Value {
         .collect::<Vec<_>>();
     json!({
         "panes": panes,
-        "agents": [],
+        "agents": agents,
         "workspaces": [],
     })
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn proven_cwd_broker_snapshot(cwds: &[(String, PathBuf)]) -> Value {
+    proven_cwd_broker_snapshot_with_agents(cwds, &[])
 }
 
 #[cfg(test)]
@@ -874,7 +884,7 @@ pub fn invalidate_git_status_cache_matching(
         );
         if drop_unidentified {
             assert!(
-                crate::test_env::lock_is_owned_by_current_thread(),
+                crate::test_env::lock_is_owned_by_current_test(),
                 "invalidate_git_status_cache_matching(drop_unidentified=true) outside a held test_env::lock() guard"
             );
         }
@@ -918,12 +928,13 @@ pub fn invalidate_git_status_cache_matching(
 /// that point could alias the write's root, so nothing is trusted.
 pub fn invalidate_git_status_cache_all() {
     // A process-wide clear races every test that asserts a cache hit, so in
-    // tests it must run under the same serialization guard those tests hold —
-    // and the guard must prove THIS thread owns the serialization, not merely
-    // that some mutex is busy (Codex 7333351788 blocking 2).
+    // tests it must run under the same serialization guard those tests hold.
+    // The credential is the holding test, including a blocking worker that
+    // adopted that test's token. A busy mutex held by some other test is not
+    // enough (Codex 7333351788 blocking 2).
     #[cfg(test)]
     assert!(
-        crate::test_env::lock_is_owned_by_current_thread(),
+        crate::test_env::lock_is_owned_by_current_test(),
         "whole-cache clear outside a held test_env::lock() guard"
     );
     let Some(cache) = GIT_STATUS_CACHE.get() else {

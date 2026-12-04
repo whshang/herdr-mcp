@@ -3401,7 +3401,15 @@ async fn post_mcp(
 
     let blocking_state = state.clone();
     let blocking_request = request.clone();
+    // Tool work runs on the blocking pool (`tokio-rt-worker`), not on the
+    // thread that holds `test_env::lock()`. Capture that test's token here,
+    // where the HTTP task is still on the test thread, and adopt it inside
+    // the worker. No token means this call is not that test's work.
+    #[cfg(test)]
+    let lock_token = crate::test_env::lock_token_if_owned();
     let handled = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let _adopted_test_lock = crate::test_env::adopt_lock_token(lock_token);
         // 1.2 S0: per-request observability scope. The blocking thread that
         // executes the tool call also accumulates the backend admission
         // (`connect`) phase, so the envelope can report all three phases.
@@ -5459,6 +5467,14 @@ mod tests {
                     "herdr_fs_image",
                     json!({"path": project.join("tui-only-marker.txt").to_string_lossy()}),
                 ),
+                (
+                    "herdr_fs_patch",
+                    json!({"root": project.to_string_lossy(), "patch": ""}),
+                ),
+                (
+                    "herdr_git",
+                    json!({"root": project.to_string_lossy(), "action": "status"}),
+                ),
             ] {
                 let rejected = call_public_tool(&app, tool, arguments).await;
                 assert_eq!(rejected["ok"], false, "{tool}: {rejected}");
@@ -5468,30 +5484,21 @@ mod tests {
                 );
             }
 
-            // Patch, git and since still have no Core route.
-            for (tool, arguments, capability) in [
-                (
-                    "herdr_fs_patch",
-                    json!({"root": project.to_string_lossy(), "patch": ""}),
-                    "fs_list_grep_image_patch",
-                ),
-                (
-                    "herdr_git",
-                    json!({"root": project.to_string_lossy(), "action": "status"}),
-                    "structured_git",
-                ),
-                // `events.subscribe` is advertised by the fixture, so this one
-                // reaches the explicit TUI-route gate instead of the
-                // capability table.
-                ("herdr_since", json!({"cursor": 0}), "public_tool_route"),
-            ] {
-                let rejected = call_public_tool(&app, tool, arguments).await;
-                assert_eq!(rejected["ok"], false, "{tool}");
-                assert_eq!(rejected["code"], "runtime_capability_unsupported", "{tool}");
-                assert_eq!(rejected["required_capability"], capability, "{tool}");
-                assert_eq!(rejected["retryable"], false, "{tool}");
-                assert_eq!(rejected["delivery_state"], "not_delivered", "{tool}");
-            }
+            // `herdr_since` still has no Core route: `events.subscribe` is
+            // advertised by the fixture, so it reaches the explicit TUI-route
+            // gate instead of the capability table.
+            let rejected = call_public_tool(&app, "herdr_since", json!({"cursor": 0})).await;
+            assert_eq!(rejected["ok"], false, "herdr_since");
+            assert_eq!(
+                rejected["code"], "runtime_capability_unsupported",
+                "herdr_since"
+            );
+            assert_eq!(
+                rejected["required_capability"], "public_tool_route",
+                "herdr_since"
+            );
+            assert_eq!(rejected["retryable"], false, "herdr_since");
+            assert_eq!(rejected["delivery_state"], "not_delivered", "herdr_since");
 
             // The backend-aware inspect path is still served.
             let inspect = call_public_tool(&app, "herdr_inspect", json!({})).await;
@@ -5977,16 +5984,15 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            for (tool, arguments) in [
-                ("herdr_fs_write", json!({"path": file.to_string_lossy(), "content": "changed"})),
-                ("herdr_fs_edit", json!({"path": file.to_string_lossy(), "old_string": "original", "new_string": "changed"})),
-                ("herdr_exec", json!({"root": project.to_string_lossy(), "command": "true", "steps": []})),
-            ] {
-                let result = call_public_tool(&app, tool, arguments).await;
-                assert_eq!(result["code"], "runtime_capability_unsupported", "{tool}: {result}");
-                assert_eq!(result["required_capability"], "public_tool_policy_parity", "{tool}: {result}");
-                assert_eq!(result["delivery_state"], "not_delivered", "{tool}: {result}");
-            }
+            let exec_result = call_public_tool(
+                &app,
+                "herdr_exec",
+                json!({"root": project.to_string_lossy(), "command": "true", "steps": []}),
+            )
+            .await;
+            assert_eq!(exec_result["code"], "runtime_capability_unsupported", "herdr_exec: {exec_result}");
+            assert_eq!(exec_result["required_capability"], "public_tool_policy_parity", "herdr_exec: {exec_result}");
+            assert_eq!(exec_result["delivery_state"], "not_delivered", "herdr_exec: {exec_result}");
             for (tool, arguments) in [
                 ("herdr_exec_start", json!({"root": project.to_string_lossy(), "command": "true"})),
                 ("herdr_exec_read", json!({"session_id": "t1", "offset": 10})),
@@ -6012,14 +6018,17 @@ mod tests {
             }
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "original\n");
             assert!(recorded.lock().unwrap().is_empty(), "refused calls must not reach herdr-core");
-            let fs_read = call_public_tool(
-                &app,
-                "herdr_fs_read",
-                json!({"path": file.to_string_lossy()}),
-            )
-            .await;
-            assert_eq!(fs_read["ok"], false, "{fs_read}");
-            assert_eq!(fs_read["reason"], "outside_managed_roots", "{fs_read}");
+            for (tool, arguments) in [
+                ("herdr_fs_read", json!({"path": file.to_string_lossy()})),
+                ("herdr_fs_write", json!({"path": file.to_string_lossy(), "content": "changed"})),
+                ("herdr_fs_edit", json!({"path": file.to_string_lossy(), "old_string": "original", "new_string": "changed"})),
+                ("herdr_fs_patch", json!({"root": project.to_string_lossy(), "patch": "*** Begin Patch\n*** Add File: x.txt\n+x\n*** End Patch\n"})),
+                ("herdr_git", json!({"root": project.to_string_lossy(), "action": "status"})),
+            ] {
+                let denied = call_public_tool(&app, tool, arguments).await;
+                assert_eq!(denied["ok"], false, "{tool}: {denied}");
+                assert_eq!(denied["reason"], "outside_managed_roots", "{tool}: {denied}");
+            }
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "original\n");
             let fs_methods: Vec<String> = recorded
                 .lock()
@@ -6029,8 +6038,8 @@ mod tests {
                 .collect();
             assert_eq!(
                 fs_methods,
-                vec!["terminal.list".to_owned()],
-                "file read must ask Core for topology only: {fs_methods:?}"
+                vec!["terminal.list".to_owned(); 5],
+                "file/git tools must ask Core for topology only: {fs_methods:?}"
             );
             let status = call_public_tool(&app, "herdr_call", json!({"method": "server.status", "params": {}})).await;
             assert_eq!(status["ok"], true, "{status}");
@@ -6305,16 +6314,16 @@ mod tests {
             );
             assert_eq!(denied["reason"], "outside_managed_roots");
 
-            let write = call_public_tool(
+            let exec = call_public_tool(
                 &app,
-                "herdr_fs_write",
-                json!({"path": notes.to_string_lossy(), "content": "changed"}),
+                "herdr_exec",
+                json!({"root": project.to_string_lossy(), "command": "true", "steps": []}),
             )
             .await;
-            assert_eq!(write["code"], "runtime_capability_unsupported", "{write}");
+            assert_eq!(exec["code"], "runtime_capability_unsupported", "{exec}");
             assert_eq!(
-                write["required_capability"], "public_tool_policy_parity",
-                "{write}"
+                exec["required_capability"], "public_tool_policy_parity",
+                "{exec}"
             );
             assert_eq!(std::fs::read_to_string(&notes).unwrap(), "alpha-marker\n");
 
@@ -6787,6 +6796,738 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
+    /// Core write/edit/patch and read-only git run in-process against a temp
+    /// Git root proven by `terminal.list`. Preserves overwrite/dirty/busy/unique
+    /// edit/idempotency gates; `hc` never receives `file.write`/`file.edit`.
+    #[cfg(unix)]
+    #[test]
+    fn core_fs_write_edit_patch_and_git_run_in_process_from_terminal_topology() {
+        let _guard = crate::test_env::lock();
+        let root = test_root("core-fs-write-git");
+        let project = root.join("project");
+        let outside_dir = root.join("outside");
+        let config_dir = root.join("config");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Herdr Test"],
+            vec!["config", "user.email", "herdr@example.invalid"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(&project)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let tracked = project.join("tracked.txt");
+        std::fs::write(&tracked, "line-one\nline-two\n").unwrap();
+        for args in [
+            vec!["add", "tracked.txt"],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(&project)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let core_socket = std::path::PathBuf::from(format!(
+            "/tmp/herdr-c2-main-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_socket);
+        let pid = std::process::id();
+        let terminals = std::sync::Arc::new(std::sync::Mutex::new(vec![live_core_terminal(
+            "t-live", &project, pid,
+        )]));
+        let recorded = spawn_mutable_terminal_fixture(&core_socket, terminals.clone());
+        std::fs::write(
+            config_dir.join("config.json"),
+            json!({
+                "runtime": {
+                    "backend": "herdr-core",
+                    "herdr_core_socket": core_socket.to_string_lossy(),
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let previous_config_dir = env::var_os("HERDR_MCP_CONFIG_DIR");
+        let previous_backend = env::var_os("HERDR_MCP_RUNTIME_BACKEND");
+        let previous_broker = env::var_os("HERDR_MCP_TCC_BROKER");
+        let previous_readonly = env::var_os("HERDR_MCP_READONLY");
+        let previous_write_roots = env::var_os("HERDR_MCP_WRITE_ROOTS");
+        unsafe {
+            env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
+            env::remove_var("HERDR_MCP_RUNTIME_BACKEND");
+            env::remove_var("HERDR_MCP_TCC_BROKER");
+            env::remove_var("HERDR_MCP_READONLY");
+            env::remove_var("HERDR_MCP_WRITE_ROOTS");
+        }
+        let mut state = test_state_with_snapshot(
+            &root.join("tcp"),
+            json!({
+                "workspaces": [{"workspace_id": "w_tui", "cwd": outside_dir.to_string_lossy()}],
+                "panes": [{"pane_id": "p_tui", "workspace_id": "w_tui", "cwd": outside_dir.to_string_lossy()}],
+                "agents": [],
+                "tabs": []
+            }),
+        );
+        adopt_env_admitted_backend(&mut state);
+        let app = candidate_router(state);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let created = project.join("created.txt");
+            // 1. Write new file with client_request_id, then replay same key.
+            let write_args = json!({
+                "path": created.to_string_lossy(),
+                "content": "hello\n",
+                "client_request_id": "c2-write-1",
+            });
+            let written = call_public_tool(&app, "herdr_fs_write", write_args.clone()).await;
+            assert_eq!(written["ok"], true, "{written}");
+            assert_eq!(written["created"], true, "{written}");
+            assert_eq!(std::fs::read_to_string(&created).unwrap(), "hello\n");
+            let replayed = call_public_tool(&app, "herdr_fs_write", write_args).await;
+            assert_eq!(replayed["ok"], true, "{replayed}");
+            assert_eq!(replayed["deduplicated"], true, "{replayed}");
+
+            // Overwrite confirmation gate preserved.
+            let need_overwrite = call_public_tool(
+                &app,
+                "herdr_fs_write",
+                json!({"path": created.to_string_lossy(), "content": "v2\n"}),
+            )
+            .await;
+            assert_eq!(
+                need_overwrite["reason"], "overwrite_confirmation_required",
+                "{need_overwrite}"
+            );
+
+            // 2. Edit tracked file (unique match); then dirty confirmation required.
+            let edited = call_public_tool(
+                &app,
+                "herdr_fs_edit",
+                json!({
+                    "path": tracked.to_string_lossy(),
+                    "old_string": "line-one",
+                    "new_string": "line-1",
+                }),
+            )
+            .await;
+            assert_eq!(edited["ok"], true, "{edited}");
+            assert_eq!(
+                std::fs::read_to_string(&tracked).unwrap(),
+                "line-1\nline-two\n"
+            );
+
+            let need_dirty = call_public_tool(
+                &app,
+                "herdr_fs_edit",
+                json!({
+                    "path": tracked.to_string_lossy(),
+                    "old_string": "line-two",
+                    "new_string": "line-2",
+                }),
+            )
+            .await;
+            assert_eq!(
+                need_dirty["reason"], "file_dirty_confirmation_required",
+                "{need_dirty}"
+            );
+
+            // 3. Patch updates tracked file (with confirm_dirty) and adds a new file.
+            let patched = call_public_tool(
+                &app,
+                "herdr_fs_patch",
+                json!({
+                    "root": project.to_string_lossy(),
+                    "confirm_dirty": true,
+                    "patch": concat!(
+                        "*** Begin Patch\n",
+                        "*** Update File: tracked.txt\n",
+                        "@@\n",
+                        " line-1\n",
+                        "-line-two\n",
+                        "+line-2\n",
+                        "*** Add File: patched.txt\n",
+                        "+from-patch\n",
+                        "*** End Patch",
+                    ),
+                }),
+            )
+            .await;
+            assert_eq!(patched["ok"], true, "{patched}");
+            assert_eq!(
+                std::fs::read_to_string(&tracked).unwrap(),
+                "line-1\nline-2\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(project.join("patched.txt")).unwrap(),
+                "from-patch\n"
+            );
+
+            // Real `git diff` confirms exact working-tree content.
+            let git_diff_out = std::process::Command::new("git")
+                .args(["diff", "--", "tracked.txt"])
+                .current_dir(&project)
+                .output()
+                .unwrap();
+            assert!(git_diff_out.status.success());
+            let git_diff_text = String::from_utf8_lossy(&git_diff_out.stdout);
+            assert!(
+                git_diff_text.contains("-line-one\n-line-two\n+line-1\n+line-2"),
+                "{git_diff_text}"
+            );
+
+            // 4. Read-only `herdr_git` actions succeed; mutating action refused.
+            for action in ["status", "diff", "log", "identity"] {
+                let res = call_public_tool(
+                    &app,
+                    "herdr_git",
+                    json!({"root": project.to_string_lossy(), "action": action}),
+                )
+                .await;
+                assert_eq!(res["ok"], true, "herdr_git {action}: {res}");
+                if action == "diff" {
+                    assert!(
+                        res["output"].as_str().unwrap_or("").contains("+line-2"),
+                        "{res}"
+                    );
+                }
+            }
+            let disallowed_git = call_public_tool(
+                &app,
+                "herdr_git",
+                json!({"root": project.to_string_lossy(), "action": "commit"}),
+            )
+            .await;
+            assert_eq!(disallowed_git["ok"], false, "{disallowed_git}");
+            assert_eq!(disallowed_git["code"], "invalid_params", "{disallowed_git}");
+
+            // 5. Busy-agent check: a working Core agent on the same root blocks
+            //    mutations until `confirm_busy: true`.
+            {
+                let mut busy = live_core_terminal("t-live", &project, pid);
+                busy["reported"] = json!(true);
+                busy["status"] = json!({"state": "working", "app": "claude"});
+                *terminals.lock().unwrap() = vec![busy];
+            }
+            let busy_refused = call_public_tool(
+                &app,
+                "herdr_fs_write",
+                json!({"path": project.join("busy.txt").to_string_lossy(), "content": "x\n"}),
+            )
+            .await;
+            assert_eq!(busy_refused["reason"], "agent_working", "{busy_refused}");
+            assert!(!project.join("busy.txt").exists());
+            let busy_confirmed = call_public_tool(
+                &app,
+                "herdr_fs_write",
+                json!({
+                    "path": project.join("busy.txt").to_string_lossy(),
+                    "content": "x\n",
+                    "confirm_busy": true,
+                }),
+            )
+            .await;
+            assert_eq!(busy_confirmed["ok"], true, "{busy_confirmed}");
+            assert_eq!(
+                busy_confirmed["warnings"]["working"][0]["pane"], "core:t-live",
+                "{busy_confirmed}"
+            );
+
+            let methods = recorded.lock().unwrap().clone();
+            assert!(
+                !methods.is_empty() && methods.iter().all(|method| method == "terminal.list"),
+                "Core fs/git tools must only call terminal.list, never file.*: {methods:?}"
+            );
+        });
+        unsafe {
+            match previous_config_dir {
+                Some(value) => env::set_var("HERDR_MCP_CONFIG_DIR", value),
+                None => env::remove_var("HERDR_MCP_CONFIG_DIR"),
+            }
+            match previous_backend {
+                Some(value) => env::set_var("HERDR_MCP_RUNTIME_BACKEND", value),
+                None => env::remove_var("HERDR_MCP_RUNTIME_BACKEND"),
+            }
+            match previous_broker {
+                Some(value) => env::set_var("HERDR_MCP_TCC_BROKER", value),
+                None => env::remove_var("HERDR_MCP_TCC_BROKER"),
+            }
+            match previous_readonly {
+                Some(value) => env::set_var("HERDR_MCP_READONLY", value),
+                None => env::remove_var("HERDR_MCP_READONLY"),
+            }
+            match previous_write_roots {
+                Some(value) => env::set_var("HERDR_MCP_WRITE_ROOTS", value),
+                None => env::remove_var("HERDR_MCP_WRITE_ROOTS"),
+            }
+        }
+        std::fs::remove_file(&core_socket).ok();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// Core file mutations enforce root write leases, readonly mode, secret
+    /// subtree denial, symlink confinement, broker unavailability, and
+    /// committed-but-response-lost `unknown` delivery with zero replay.
+    #[cfg(unix)]
+    #[test]
+    fn core_fs_mutations_enforce_lease_readonly_secret_symlink_and_unknown_delivery() {
+        use crate::state_store::mutation_leases::{
+            MutationLeaseAcquireInput, MutationLeaseAcquireOutcome, MutationLeaseReleaseInput,
+        };
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let _guard = crate::test_env::lock();
+        let root = test_root("core-fs-mut-guards");
+        let project = root.join("project");
+        let outside_dir = root.join("outside");
+        let config_dir = root.join("config");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Herdr Test"],
+            vec!["config", "user.email", "herdr@example.invalid"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(&project)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let target = project.join("a.txt");
+        let member = project.join("b.txt");
+        let secret = project.join(".env");
+        let outside_target = outside_dir.join("escape.txt");
+        let symlink_escape = project.join("link.txt");
+        std::fs::write(&target, "alpha\n").unwrap();
+        std::fs::write(&member, "beta\n").unwrap();
+        std::fs::write(&secret, "SECRET=1\n").unwrap();
+        std::fs::write(&outside_target, "untouched\n").unwrap();
+        symlink(&outside_target, &symlink_escape).unwrap();
+        for args in [
+            vec!["add", "a.txt", "b.txt"],
+            vec!["commit", "-q", "-m", "baseline"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(&project)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let core_socket = std::path::PathBuf::from(format!(
+            "/tmp/herdr-c2-guard-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_socket);
+        let pid = std::process::id();
+        let terminals = std::sync::Arc::new(std::sync::Mutex::new(vec![live_core_terminal(
+            "t-live", &project, pid,
+        )]));
+        let recorded = spawn_mutable_terminal_fixture(&core_socket, terminals);
+        std::fs::write(
+            config_dir.join("config.json"),
+            json!({
+                "runtime": {
+                    "backend": "herdr-core",
+                    "herdr_core_socket": core_socket.to_string_lossy(),
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let previous_config_dir = env::var_os("HERDR_MCP_CONFIG_DIR");
+        let previous_backend = env::var_os("HERDR_MCP_RUNTIME_BACKEND");
+        let previous_broker = env::var_os("HERDR_MCP_TCC_BROKER");
+        let previous_readonly = env::var_os("HERDR_MCP_READONLY");
+        let previous_write_roots = env::var_os("HERDR_MCP_WRITE_ROOTS");
+        unsafe {
+            env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
+            env::remove_var("HERDR_MCP_RUNTIME_BACKEND");
+            env::remove_var("HERDR_MCP_TCC_BROKER");
+            env::remove_var("HERDR_MCP_READONLY");
+            env::remove_var("HERDR_MCP_WRITE_ROOTS");
+        }
+        let mut state = test_state_with_snapshot(
+            &root.join("tcp"),
+            json!({"workspaces": [], "panes": [], "agents": [], "tabs": []}),
+        );
+        adopt_env_admitted_backend(&mut state);
+        let store = state.state_store.clone();
+        let app = candidate_router(state);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // 1. Another holder owns the root write lease -> all three mutations refused.
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            let (lease, lease_token) = match store
+                .lock()
+                .unwrap()
+                .acquire_mutation_lease(MutationLeaseAcquireInput {
+                    project_root: &project.to_string_lossy(),
+                    lane_key: Some("*"),
+                    holder_id: "other-writer",
+                    intent: None,
+                    lease_token: None,
+                    ttl_seconds: Some(600),
+                    workspace_id: None,
+                    pane_id: None,
+                    branch: None,
+                    now_ms,
+                })
+                .unwrap()
+            {
+                MutationLeaseAcquireOutcome::Acquired {
+                    lease, lease_token, ..
+                } => (lease, lease_token),
+                MutationLeaseAcquireOutcome::Conflict { reason, .. } => {
+                    panic!("unexpected lease conflict: {reason}")
+                }
+            };
+            let patch_body = concat!(
+                "*** Begin Patch\n",
+                "*** Update File: a.txt\n",
+                "@@\n",
+                "-alpha\n",
+                "+ALPHA\n",
+                "*** Update File: b.txt\n",
+                "@@\n",
+                "-beta\n",
+                "+BETA\n",
+                "*** End Patch",
+            );
+            for (tool, args) in [
+                (
+                    "herdr_fs_write",
+                    json!({"path": target.to_string_lossy(), "content": "x\n", "overwrite": true}),
+                ),
+                (
+                    "herdr_fs_edit",
+                    json!({"path": target.to_string_lossy(), "old_string": "alpha", "new_string": "ALPHA"}),
+                ),
+                (
+                    "herdr_fs_patch",
+                    json!({"root": project.to_string_lossy(), "patch": patch_body}),
+                ),
+            ] {
+                let refused = call_public_tool(&app, tool, args).await;
+                assert_eq!(refused["code"], "single_writer_lease_conflict", "{tool}: {refused}");
+                assert_eq!(refused["delivery_state"], "not_delivered", "{tool}: {refused}");
+            }
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "alpha\n");
+            assert_eq!(std::fs::read_to_string(&member).unwrap(), "beta\n");
+            assert!(
+                recorded.lock().unwrap().is_empty(),
+                "lease conflict must refuse before terminal.list"
+            );
+
+            // Read-only herdr_git stays allowed even while write lease is held.
+            let status_under_lease = call_public_tool(
+                &app,
+                "herdr_git",
+                json!({"root": project.to_string_lossy(), "action": "status"}),
+            )
+            .await;
+            assert_eq!(status_under_lease["ok"], true, "{status_under_lease}");
+
+            store
+                .lock()
+                .unwrap()
+                .release_mutation_lease(MutationLeaseReleaseInput {
+                    project_root: &lease.project_root,
+                    lane_key: Some(&lease.lane_key),
+                    holder_id: &lease.holder_id,
+                    lease_epoch: lease.lease_epoch,
+                    lease_token: Some(&lease_token),
+                    now_ms: now_ms + 1,
+                })
+                .unwrap();
+
+            // 2. Readonly mode refuses all three mutations without touching disk.
+            unsafe { env::set_var("HERDR_MCP_READONLY", "1") };
+            for (tool, args) in [
+                (
+                    "herdr_fs_write",
+                    json!({"path": target.to_string_lossy(), "content": "x\n", "overwrite": true}),
+                ),
+                (
+                    "herdr_fs_edit",
+                    json!({"path": target.to_string_lossy(), "old_string": "alpha", "new_string": "ALPHA"}),
+                ),
+                (
+                    "herdr_fs_patch",
+                    json!({"root": project.to_string_lossy(), "patch": patch_body}),
+                ),
+            ] {
+                let refused = call_public_tool(&app, tool, args).await;
+                assert_eq!(refused["reason"], "readonly_mode", "{tool}: {refused}");
+            }
+            unsafe { env::remove_var("HERDR_MCP_READONLY") };
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "alpha\n");
+            assert_eq!(std::fs::read_to_string(&member).unwrap(), "beta\n");
+
+            // 3. Secret path and symlink escape refused without modifying target.
+            let secret_refused = call_public_tool(
+                &app,
+                "herdr_fs_write",
+                json!({"path": secret.to_string_lossy(), "content": "LEAK=2\n", "overwrite": true}),
+            )
+            .await;
+            assert_eq!(secret_refused["reason"], "secret_path_denied", "{secret_refused}");
+            assert_eq!(std::fs::read_to_string(&secret).unwrap(), "SECRET=1\n");
+
+            let symlink_refused = call_public_tool(
+                &app,
+                "herdr_fs_edit",
+                json!({"path": symlink_escape.to_string_lossy(), "old_string": "untouched", "new_string": "pwned"}),
+            )
+            .await;
+            assert_eq!(symlink_refused["ok"], false, "{symlink_refused}");
+            assert_eq!(std::fs::read_to_string(&outside_target).unwrap(), "untouched\n");
+
+            // 4. Broker unavailable (missing binary / symlink refusal) is a
+            //    pre-spawn refusal -> `not_delivered`, never `delivery_unknown`,
+            //    no TUI/direct fallback, and the ledger releases the key so
+            //    the same `client_request_id` retries cleanly once installed.
+            unsafe { env::set_var("HERDR_MCP_TCC_BROKER", "1") };
+            let missing_args = json!({
+                "path": target.to_string_lossy(),
+                "content": "via-missing\n",
+                "overwrite": true,
+                "client_request_id": "c2-missing-broker-1",
+            });
+            let missing_broker = call_public_tool(&app, "herdr_fs_write", missing_args.clone()).await;
+            assert_eq!(missing_broker["ok"], false, "{missing_broker}");
+            assert_eq!(missing_broker["code"], "broker_failed", "{missing_broker}");
+            assert_eq!(
+                missing_broker["delivery_state"], "not_delivered",
+                "{missing_broker}"
+            );
+            assert_eq!(missing_broker["fallback_allowed"], false, "{missing_broker}");
+            assert_ne!(
+                missing_broker["safe_retry_mode"], "inspect_before_retry",
+                "{missing_broker}"
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "alpha\n");
+
+            // Retrying with the same client_request_id while broker is still
+            // missing stays `not_delivered`, never a `delivery_unknown` tombstone.
+            let missing_retry = call_public_tool(&app, "herdr_fs_write", missing_args.clone()).await;
+            assert_eq!(missing_retry["ok"], false, "{missing_retry}");
+            assert_eq!(missing_retry["code"], "broker_failed", "{missing_retry}");
+            assert_eq!(
+                missing_retry["delivery_state"], "not_delivered",
+                "{missing_retry}"
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "alpha\n");
+
+            // Pre-spawn validation refusal (symlink at broker path) also stays
+            // `not_delivered` and keeps the key reusable.
+            let broker_dir = config_dir.join("tcc-broker");
+            std::fs::create_dir_all(&broker_dir).unwrap();
+            let broker_bin = broker_dir.join("herdr-mcp-broker");
+            let decoy_broker = root.join("decoy-broker");
+            std::fs::write(&decoy_broker, "#!/bin/sh\nexit 0\n").unwrap();
+            std::os::unix::fs::symlink(&decoy_broker, &broker_bin).unwrap();
+            let symlink_broker = call_public_tool(&app, "herdr_fs_write", missing_args.clone()).await;
+            assert_eq!(symlink_broker["ok"], false, "{symlink_broker}");
+            assert_eq!(symlink_broker["code"], "broker_failed", "{symlink_broker}");
+            assert_eq!(
+                symlink_broker["delivery_state"], "not_delivered",
+                "{symlink_broker}"
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "alpha\n");
+            std::fs::remove_file(&broker_bin).unwrap();
+
+            // Once a working broker binary is present, retrying the exact same
+            // `client_request_id` executes normally and settles as complete.
+            let canonical_project = std::fs::canonicalize(&project).unwrap();
+            let ok_runs = root.join("broker-ok-runs.log");
+            std::fs::write(
+                &broker_bin,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"__tcc-broker-stream\" ]; then exit 2; fi\ncat >/dev/null\nprintf 'ok\\n' >> '{}'\nprintf 'via-missing\\n' > '{}'\nprintf '{{\"ok\":true,\"path\":\"{}\",\"root\":\"{}\",\"repo_identity\":\"{}\",\"bytes\":12}}\\n'\n",
+                    ok_runs.display(),
+                    target.display(),
+                    target.display(),
+                    project.display(),
+                    canonical_project.display(),
+                ),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&broker_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&broker_bin, perms).unwrap();
+
+            let retried_ok = call_public_tool(&app, "herdr_fs_write", missing_args.clone()).await;
+            assert_eq!(retried_ok["ok"], true, "{retried_ok}");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "via-missing\n");
+            let replayed_ok = call_public_tool(&app, "herdr_fs_write", missing_args).await;
+            assert_eq!(replayed_ok["ok"], true, "{replayed_ok}");
+            assert_eq!(replayed_ok["deduplicated"], true, "{replayed_ok}");
+            assert_eq!(
+                std::fs::read_to_string(&ok_runs).unwrap().lines().count(),
+                1,
+                "post-recovery replay must deduplicate without running broker twice"
+            );
+            std::fs::remove_file(&broker_bin).unwrap();
+
+            // 5. Simulated committed-but-response-lost via broker: writes disk,
+            //    increments counter, then exits non-zero without replying ->
+            //    unknown delivery and zero replay on same client_request_id.
+            let counter_file = root.join("broker-runs.log");
+            let committed_file = project.join("committed-lost.txt");
+            std::fs::write(
+                &broker_bin,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"__tcc-broker-stream\" ]; then exit 2; fi\ncat >/dev/null\nprintf 'run\\n' >> '{}'\nprintf 'committed\\n' > '{}'\nexit 1\n",
+                    counter_file.display(),
+                    committed_file.display(),
+                ),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&broker_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&broker_bin, perms).unwrap();
+
+            let lost_args = json!({
+                "path": committed_file.to_string_lossy(),
+                "content": "committed\n",
+                "client_request_id": "c2-lost-reply-1",
+            });
+            let first = call_public_tool(&app, "herdr_fs_write", lost_args.clone()).await;
+            assert_eq!(first["ok"], false, "{first}");
+            assert_eq!(first["code"], "broker_failed", "{first}");
+            assert_eq!(first["delivery_state"], "delivery_unknown", "{first}");
+            assert_eq!(first["retryable"], false, "{first}");
+            assert_eq!(first["fallback_allowed"], false, "{first}");
+            assert_eq!(first["safe_retry_mode"], "inspect_before_retry", "{first}");
+            assert_eq!(
+                std::fs::read_to_string(&committed_file).unwrap(),
+                "committed\n"
+            );
+
+            let second = call_public_tool(&app, "herdr_fs_write", lost_args).await;
+            assert_eq!(second["ok"], false, "{second}");
+            assert_eq!(second["code"], "delivery_unknown", "{second}");
+            assert_eq!(second["delivery_state"], "delivery_unknown", "{second}");
+            assert_eq!(second["state"], "unknown", "{second}");
+            assert_eq!(second["retryable"], false, "{second}");
+            assert_eq!(second["retry_safe"], false, "{second}");
+            assert_eq!(second["safe_retry_mode"], "inspect_before_retry", "{second}");
+            let runs = std::fs::read_to_string(&counter_file)
+                .unwrap()
+                .lines()
+                .count();
+            assert_eq!(runs, 1, "unknown delivery must never replay");
+
+            // 6. Child started then killed by SIGKILL -> still `delivery_unknown`,
+            //    no replay on same `client_request_id`.
+            std::fs::remove_file(&broker_bin).unwrap();
+            let killed_counter = root.join("broker-killed-runs.log");
+            let killed_file = project.join("killed-midflight.txt");
+            std::fs::write(
+                &broker_bin,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"__tcc-broker-stream\" ]; then exit 2; fi\ncat >/dev/null\nprintf 'run\\n' >> '{}'\nkill -9 $$\n",
+                    killed_counter.display(),
+                ),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&broker_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&broker_bin, perms).unwrap();
+
+            let killed_args = json!({
+                "path": killed_file.to_string_lossy(),
+                "content": "killed\n",
+                "client_request_id": "c2-killed-child-1",
+            });
+            let killed_first = call_public_tool(&app, "herdr_fs_write", killed_args.clone()).await;
+            assert_eq!(killed_first["ok"], false, "{killed_first}");
+            assert_eq!(killed_first["code"], "broker_failed", "{killed_first}");
+            assert_eq!(
+                killed_first["delivery_state"], "delivery_unknown",
+                "{killed_first}"
+            );
+            assert_eq!(
+                killed_first["safe_retry_mode"], "inspect_before_retry",
+                "{killed_first}"
+            );
+            let killed_second = call_public_tool(&app, "herdr_fs_write", killed_args).await;
+            assert_eq!(killed_second["code"], "delivery_unknown", "{killed_second}");
+            assert_eq!(killed_second["state"], "unknown", "{killed_second}");
+            assert_eq!(killed_second["retry_safe"], false, "{killed_second}");
+            assert_eq!(
+                std::fs::read_to_string(&killed_counter)
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1,
+                "killed child must stay unknown with zero replay"
+            );
+        });
+        unsafe {
+            match previous_config_dir {
+                Some(value) => env::set_var("HERDR_MCP_CONFIG_DIR", value),
+                None => env::remove_var("HERDR_MCP_CONFIG_DIR"),
+            }
+            match previous_backend {
+                Some(value) => env::set_var("HERDR_MCP_RUNTIME_BACKEND", value),
+                None => env::remove_var("HERDR_MCP_RUNTIME_BACKEND"),
+            }
+            match previous_broker {
+                Some(value) => env::set_var("HERDR_MCP_TCC_BROKER", value),
+                None => env::remove_var("HERDR_MCP_TCC_BROKER"),
+            }
+            match previous_readonly {
+                Some(value) => env::set_var("HERDR_MCP_READONLY", value),
+                None => env::remove_var("HERDR_MCP_READONLY"),
+            }
+            match previous_write_roots {
+                Some(value) => env::set_var("HERDR_MCP_WRITE_ROOTS", value),
+                None => env::remove_var("HERDR_MCP_WRITE_ROOTS"),
+            }
+        }
+        std::fs::remove_file(&core_socket).ok();
+        std::fs::remove_dir_all(root).ok();
+    }
+
     /// #768 Phase 2 slice 1: a caller-held root mutation lease never changes a
     /// `herdr-core` refusal. The refusal comes from the existing admission order
     /// (backend fence → policy → socket/target → capability → session/TUI
@@ -6858,9 +7599,6 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             for (tool, arguments) in [
-                ("herdr_fs_write", json!({"path": project.join("a.txt").to_string_lossy(), "content": "x"})),
-                ("herdr_fs_edit", json!({"path": project.join("a.txt").to_string_lossy(), "old_string": "a", "new_string": "b"})),
-                ("herdr_fs_patch", json!({"path": project.join("a.txt").to_string_lossy(), "patch": "x"})),
                 ("herdr_exec", json!({"root": project.to_string_lossy(), "command": "true", "steps": []})),
                 ("herdr_exec_start", json!({"root": project.to_string_lossy(), "command": "true"})),
             ] {
@@ -6871,7 +7609,7 @@ mod tests {
                 // The existing admission order (backend fence → policy →
                 // socket/target → capability → session/TUI) supplies the code;
                 // a held lease must not rewrite it.
-                if matches!(tool, "herdr_fs_write" | "herdr_fs_edit" | "herdr_exec") {
+                if tool == "herdr_exec" {
                     assert_eq!(
                         result["required_capability"], "public_tool_policy_parity",
                         "{tool}: {result}"
