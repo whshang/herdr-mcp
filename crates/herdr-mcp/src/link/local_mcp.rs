@@ -33,7 +33,7 @@ use hyper_util::rt::TokioIo;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 
-use super::request_core::RuntimeRequest;
+use super::request_core::{RuntimeRequest, dedupe_kinds_from_discover};
 use crate::relay::protocol::RuntimeContractInfo;
 
 pub const LOCAL_MCP_DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8772/mcp";
@@ -212,6 +212,13 @@ pub trait LinkRuntimeTransport: Send + Sync + 'static {
         reason: &str,
     ) -> impl std::future::Future<Output = ()> + Send;
     fn get_health(&self) -> impl std::future::Future<Output = RuntimeHealth> + Send;
+    /// Dedupe kinds from the bound runtime's `server/discover`
+    /// `_meta.herdr_capabilities`. Empty when discover cannot be read, the
+    /// field is absent, or the response names a different runtime generation.
+    /// Callers must not infer kinds from version or contract epoch.
+    fn discover_dedupe_kinds(&self) -> impl std::future::Future<Output = Vec<String>> + Send {
+        std::future::ready(Vec::new())
+    }
 }
 
 #[derive(Clone)]
@@ -1246,6 +1253,43 @@ impl LocalMcpTransport {
         }
     }
 
+    /// One `server/discover` round trip. `None` is every failure, including a
+    /// non-2xx status, so callers project no dedupe kinds.
+    async fn fetch_server_discover(&self) -> Option<(Option<String>, Value)> {
+        let rpc_id = self.next_rpc_id();
+        let body = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "server/discover",
+            "params": {},
+        }))
+        .ok()?;
+        let timeout_ms = clamp_request_timeout(None, self.default_timeout_ms, self.max_timeout_ms);
+        let outcome = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+            let response = self.send_json(body, None, "local").await?;
+            let observed_generation = response
+                .headers()
+                .get(LOCAL_MCP_RUNTIME_GENERATION_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            let status = response.status().as_u16();
+            if !(200..300).contains(&status) {
+                return Err(HttpFailure::Unreachable);
+            }
+            let (_, text) = self.read_bounded_body(response).await?;
+            Ok((observed_generation, text))
+        })
+        .await;
+        let (observed_generation, text) = outcome.ok()?.ok()?;
+        match parse_mcp_body(&text, &Value::String(rpc_id)) {
+            ParsedBody::Result {
+                result: Some(result),
+            } => Some((observed_generation, result)),
+            _ => None,
+        }
+    }
+
     async fn health_inner(&self) -> RuntimeHealth {
         let rpc_id = self.next_rpc_id();
         let body = match serde_json::to_string(&json!({
@@ -1354,6 +1398,23 @@ impl LinkRuntimeTransport for LocalMcpTransport {
 
     async fn get_health(&self) -> RuntimeHealth {
         self.health_inner().await
+    }
+
+    async fn discover_dedupe_kinds(&self) -> Vec<String> {
+        let Some((observed_generation, result)) = self.fetch_server_discover().await else {
+            return Vec::new();
+        };
+        // Same generation header tool dispatch already withholds on. A body
+        // from another process is not this binding. A missing header does not
+        // invent kinds; the discover field still decides.
+        if let (Some(expected), Some(observed)) = (
+            self.runtime_generation.as_deref(),
+            observed_generation.as_deref(),
+        ) && expected != observed
+        {
+            return Vec::new();
+        }
+        dedupe_kinds_from_discover(&result)
     }
 }
 

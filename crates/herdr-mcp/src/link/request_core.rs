@@ -31,6 +31,60 @@ pub const DEFAULT_CAPABILITIES: [&str; 5] = [
     WEBCHAT_CONTROL_ANY_PROVIDER_CAPABILITY,
 ];
 
+const CLIENT_REQUEST_DEDUPE_SUFFIX: &str = ".client_request.v1";
+
+/// A discover capability is a dedupe kind only when the runtime named it as
+/// `*.client_request.v1`. Identity-fence and transport capabilities are not.
+pub(crate) fn is_client_request_dedupe_kind(value: &str) -> bool {
+    let Some(name) = value.strip_suffix(CLIENT_REQUEST_DEDUPE_SUFFIX) else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.ends_with('.')
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+/// Dedupe kinds from one `server/discover` result. Missing
+/// `_meta.herdr_capabilities`, a non-array, or a failed parse yields nothing.
+/// Version and contract epoch are ignored.
+pub(crate) fn dedupe_kinds_from_discover(result: &Value) -> Vec<String> {
+    let Some(items) = result
+        .pointer("/_meta/herdr_capabilities")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut kinds = Vec::new();
+    for item in items {
+        let Some(kind) = item.as_str() else {
+            continue;
+        };
+        if is_client_request_dedupe_kind(kind) && !kinds.iter().any(|existing| existing == kind) {
+            kinds.push(kind.to_owned());
+        }
+    }
+    kinds
+}
+
+/// Fixed transport capabilities, then the bound runtime's dedupe kinds.
+/// Non-dedupe strings in `dedupe_kinds` are dropped.
+pub(crate) fn project_hello_capabilities(dedupe_kinds: &[String]) -> Vec<String> {
+    let mut capabilities = DEFAULT_CAPABILITIES
+        .iter()
+        .map(|value| (*value).to_owned())
+        .collect::<Vec<_>>();
+    for kind in dedupe_kinds {
+        if is_client_request_dedupe_kind(kind)
+            && !capabilities.iter().any(|existing| existing == kind)
+        {
+            capabilities.push(kind.clone());
+        }
+    }
+    capabilities
+}
+
 pub const CODE_QUEUE_FULL: &str = "request_queue_full";
 pub const CODE_PAYLOAD_TOO_LARGE: &str = "payload_too_large";
 pub const CODE_RESPONSE_TOO_LARGE: &str = "response_too_large";

@@ -955,6 +955,29 @@ impl LinkRuntimeTransport for RuntimeGenerationManager {
             },
         }
     }
+
+    async fn discover_dedupe_kinds(&self) -> Vec<String> {
+        let (generation, transport) = {
+            let inner = self.lock_inner();
+            let generation = inner.fence.active_generation().to_owned();
+            let transport = inner
+                .records
+                .get(&generation)
+                .map(|record| Arc::clone(&record.transport));
+            (generation, transport)
+        };
+        let Some(transport) = transport else {
+            return Vec::new();
+        };
+        let kinds = transport.discover_dedupe_kinds().await;
+        // Activation can move the binding while this read is in flight. Drop
+        // the result so a hello cannot advertise the previous runtime.
+        if self.active_generation_id() == generation {
+            kinds
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 pub fn validate_runtime_generation_spec(spec: &RuntimeGenerationSpec) -> Result<(), SpecError> {
