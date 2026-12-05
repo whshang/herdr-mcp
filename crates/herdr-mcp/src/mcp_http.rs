@@ -6556,14 +6556,19 @@ mod tests {
                 assert_eq!(result["ok"], false, "{tool}: {result}");
                 assert_eq!(result["reason"], "session_not_found", "{tool}: {result}");
             }
+            // C4 made `herdr_prompt` servable on Core for explicitly addressed
+            // Core targets (`core:<terminal>` / `core_ref_v1|...`); bare targets
+            // like `"t1"` are refused before any Core RPC with `invalid_params`.
             for arguments in [
                 json!({"target": "t1", "text": "continue"}),
                 json!({"target": "t1", "text": "continue", "inject_task_identity": false}),
                 json!({"target": "t1", "text": "continue", "steer": true}),
             ] {
                 let result = call_public_tool(&app, "herdr_prompt", arguments).await;
-                assert_eq!(result["required_capability"], "prompt_task_tracking_and_identity", "{result}");
+                assert_eq!(result["ok"], false, "{result}");
+                assert_eq!(result["code"], "invalid_params", "{result}");
                 assert_eq!(result["delivery_state"], "not_delivered", "{result}");
+                assert_eq!(result["fallback_allowed"], false, "{result}");
             }
             for method in ["doc.get", "terminal.get", "terminal.list", "terminal.read", "terminal.wait", " TERMINAL.READ ", "machine.exec", "file.read", "terminal.send"] {
                 let result = call_public_tool(&app, "herdr_call", json!({"method": method, "params": {"terminal": "t1", "path": file.to_string_lossy()}})).await;

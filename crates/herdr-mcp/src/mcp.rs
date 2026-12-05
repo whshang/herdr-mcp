@@ -1464,6 +1464,7 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
         ));
     }
     let mut expected_target: Option<&Value> = None;
+    let mut owned_expected_target: Option<Value> = None;
     if let Some(params) = herdr_call_params.as_ref()
         && let Some(value) = params.get("expected_core_target")
     {
@@ -1478,7 +1479,51 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
             ));
         }
         expected_target = Some(value);
+    } else if name == "herdr_prompt" {
+        let explicit_expected = arguments
+            .get("expected_core_target")
+            .filter(|value| !value.is_null());
+        if let Some(raw_target) = arguments.get("target").and_then(Value::as_str)
+            && raw_target.starts_with(crate::core_terminal::CORE_REF_PREFIX)
+        {
+            match crate::core_terminal::parse_core_terminal_ref(raw_target) {
+                Ok(parsed_ref) => {
+                    if let Some(explicit) = explicit_expected
+                        && explicit.as_str() != Some(parsed_ref.endpoint_generation.as_str())
+                    {
+                        return Ok(tool_result(
+                            json!({
+                                "ok": false,
+                                "code": "invalid_params",
+                                "message": "expected_core_target conflicts with target core_ref_v1 endpoint_generation",
+                                "delivery_state": "not_delivered",
+                                "fallback_allowed": false,
+                                "retryable": false,
+                            }),
+                            true,
+                        ));
+                    }
+                    owned_expected_target = Some(Value::String(parsed_ref.endpoint_generation));
+                }
+                Err(error) => {
+                    return Ok(tool_result(
+                        json!({
+                            "ok": false,
+                            "code": "invalid_params",
+                            "message": error.message,
+                            "delivery_state": "not_delivered",
+                            "fallback_allowed": false,
+                            "retryable": false,
+                        }),
+                        true,
+                    ));
+                }
+            }
+        } else if let Some(value) = explicit_expected {
+            expected_target = Some(value);
+        }
     }
+    let expected_target = owned_expected_target.as_ref().or(expected_target);
     // #768 Phase 2 slice 2: the root-lease gate in front of `herdr-core`
     // execution-class routes. It runs *after* the #941 admitted-backend fence, so
     // a backend/socket drift still reports `invalid_runtime_backend` first, and
@@ -3105,57 +3150,55 @@ fn admitted_tool_output(
             }
         }
         "herdr_prompt" => {
-            // #935: the narrow herdr-core route is `terminal.send` only, with
-            // `force` hard-locked and every TUI-only fence argument refused.
-            if let Some(client) = herdr_core {
-                crate::runtime_adapter::herdr_core_prompt(client, &arguments)
-            } else {
-                let (mut parent_session_ref, parent_session_device_id) =
-                    match prompt_parent_session_qualified(context) {
-                        Some((session_ref, device_id)) => (Some(session_ref), device_id),
-                        None => (None, None),
-                    };
-                let caller_scope = prompt_caller_scope(context);
-                let mut result = prompt::run_with_caller_context(
-                    context.client,
-                    context.prompt,
-                    &arguments,
-                    parent_session_ref.as_deref(),
-                    context.wire_request_id,
-                    caller_scope.as_deref(),
-                );
-                // #921: a replay carries this call's (possibly empty) browser
-                // context, which must never overwrite the durable parent session.
-                // Mirror the dispatch branch: replays only read/enrich existing rows.
-                if result.get("idempotent_replay").and_then(Value::as_bool) == Some(true) {
-                    enrich_agent_task_parent_session_device_id(context, &mut result);
-                } else if record_and_enrich_dispatched_agent_task_parent_session(
-                    context,
-                    parent_session_ref.as_deref(),
-                    parent_session_device_id.as_deref(),
-                    &mut result,
-                )
-                .is_err()
-                {
-                    parent_session_ref = None;
-                    if let Some(Value::Object(task_obj)) = result.get_mut("task") {
-                        task_obj.insert("parent_session_ref".to_owned(), Value::Null);
-                        task_obj.remove("parent_session_device_id");
-                    }
+            // C4: both TUI and Core reuse `prompt.rs`'s dispatch, caller/parent,
+            // idempotency (incl. caller scope), and turn/task tracking pipeline.
+            // When `herdr_core` is `Some`, `prompt.rs` enforces explicit Core
+            // target binding (`core:<terminal>` / `core_ref_v1|...`) and refuses
+            // bare, role, and TUI targets with zero TUI fallback.
+            let (mut parent_session_ref, parent_session_device_id) =
+                match prompt_parent_session_qualified(context) {
+                    Some((session_ref, device_id)) => (Some(session_ref), device_id),
+                    None => (None, None),
+                };
+            let caller_scope = prompt_caller_scope(context);
+            let mut result = prompt::run_with_caller_and_core_context(
+                context.client,
+                context.prompt,
+                &arguments,
+                parent_session_ref.as_deref(),
+                context.wire_request_id,
+                caller_scope.as_deref(),
+                herdr_core,
+            );
+            // #921: a replay carries this call's (possibly empty) browser
+            // context, which must never overwrite the durable parent session.
+            // Mirror the dispatch branch: replays only read/enrich existing rows.
+            if result.get("idempotent_replay").and_then(Value::as_bool) == Some(true) {
+                enrich_agent_task_parent_session_device_id(context, &mut result);
+            } else if record_and_enrich_dispatched_agent_task_parent_session(
+                context,
+                parent_session_ref.as_deref(),
+                parent_session_device_id.as_deref(),
+                &mut result,
+            )
+            .is_err()
+            {
+                parent_session_ref = None;
+                if let Some(Value::Object(task_obj)) = result.get_mut("task") {
+                    task_obj.insert("parent_session_ref".to_owned(), Value::Null);
+                    task_obj.remove("parent_session_device_id");
                 }
-                // #770: a WebChat caller must never be left silently unbound. The
-                // fact is added to the unchanged prompt result; it never changes
-                // `ok` and never fails the prompt.
-                if let Some(fact) = herdr_prompt_parent_session_fact(
-                    context,
-                    &result,
-                    parent_session_ref.as_deref(),
-                ) && let Some(object) = result.as_object_mut()
-                {
-                    object.insert("parent_session".to_owned(), fact);
-                }
-                result
             }
+            // #770: a WebChat caller must never be left silently unbound. The
+            // fact is added to the unchanged prompt result; it never changes
+            // `ok` and never fails the prompt.
+            if let Some(fact) =
+                herdr_prompt_parent_session_fact(context, &result, parent_session_ref.as_deref())
+                && let Some(object) = result.as_object_mut()
+            {
+                object.insert("parent_session".to_owned(), fact);
+            }
+            result
         }
         "herdr_skill" => context
             .skill

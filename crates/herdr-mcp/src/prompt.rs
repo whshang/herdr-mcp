@@ -751,7 +751,6 @@ struct PromptRegistryInner {
     process_started_at_ms: u64,
     #[cfg(test)]
     clock: Option<Arc<AtomicU64>>,
-    #[cfg(test)]
     core_socket_override: Mutex<Option<PathBuf>>,
     handoff_injected_panes: Mutex<HashSet<String>>,
     store: Option<Arc<Mutex<StateStore>>>,
@@ -797,19 +796,24 @@ impl PromptRegistry {
     /// registry so parallel cross-runtime dispatch tests never touch process env.
     #[cfg(test)]
     pub(crate) fn set_core_socket_for_test(&self, socket: PathBuf) {
+        self.pin_admitted_core_socket(socket);
+    }
+
+    /// Pin the admitted `herdr-core` Unix socket path on this registry so
+    /// post-dispatch task reconciliation and observation reuse the admitted
+    /// Core endpoint instead of falling back to process env defaults.
+    pub(crate) fn pin_admitted_core_socket(&self, socket: PathBuf) {
         if let Ok(mut guard) = self.inner.core_socket_override.lock() {
             *guard = Some(socket);
         }
     }
 
     fn core_selection(&self) -> crate::runtime_adapter::RuntimeBackendSelection {
-        #[allow(unused_mut)]
         let mut selection = crate::runtime_adapter::RuntimeBackendSelection {
             backend: crate::runtime_adapter::RuntimeBackend::Tui,
             source: "default",
             herdr_core_socket: None,
         };
-        #[cfg(test)]
         if let Ok(guard) = self.inner.core_socket_override.lock()
             && let Some(socket) = guard.as_ref()
         {
@@ -819,6 +823,15 @@ impl PromptRegistry {
     }
 
     fn get_core_terminal(&self, terminal: &str, expected_core_target: Option<&Value>) -> Value {
+        self.get_core_terminal_with_client(None, terminal, expected_core_target)
+    }
+
+    fn get_core_terminal_with_client(
+        &self,
+        admitted_core_client: Option<&crate::runtime_adapter::HerdrCoreClient>,
+        terminal: &str,
+        expected_core_target: Option<&Value>,
+    ) -> Value {
         let selection = self.core_selection();
         let mut params = serde_json::Map::new();
         params.insert("terminal".to_owned(), json!(terminal));
@@ -827,7 +840,7 @@ impl PromptRegistry {
         }
         crate::runtime_adapter::herdr_core_explicit_readonly_call(
             &selection,
-            None,
+            admitted_core_client,
             crate::progressive_skills::CORE_TERMINALS_GET_METHOD,
             &Value::Object(params),
         )
@@ -881,9 +894,27 @@ impl PromptRegistry {
         expected_core_target: Option<&Value>,
         if_state: Option<&str>,
     ) -> Value {
+        self.send_to_core_terminal_with_if_and_client(
+            None,
+            terminal,
+            text,
+            expected_core_target,
+            if_state,
+        )
+    }
+
+    fn send_to_core_terminal_with_if_and_client(
+        &self,
+        admitted_core_client: Option<&crate::runtime_adapter::HerdrCoreClient>,
+        terminal: &str,
+        text: &str,
+        expected_core_target: Option<&Value>,
+        if_state: Option<&str>,
+    ) -> Value {
         let selection = self.core_selection();
-        crate::core_terminal::send_core_terminal_rpc(
+        crate::core_terminal::send_core_terminal_rpc_with_client(
             &selection,
+            admitted_core_client,
             terminal,
             text,
             expected_core_target,
@@ -924,7 +955,6 @@ impl PromptRegistry {
                 process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
-                #[cfg(test)]
                 core_socket_override: Mutex::new(None),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
@@ -950,7 +980,6 @@ impl PromptRegistry {
                 process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
-                #[cfg(test)]
                 core_socket_override: Mutex::new(None),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
@@ -983,7 +1012,6 @@ impl PromptRegistry {
                 process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
-                #[cfg(test)]
                 core_socket_override: Mutex::new(None),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
@@ -6420,8 +6448,40 @@ pub fn run_with_caller_context(
     request_id: Option<&str>,
     caller_scope: Option<&str>,
 ) -> Value {
+    run_with_caller_and_core_context(
+        client,
+        registry,
+        args,
+        parent_session_ref,
+        request_id,
+        caller_scope,
+        None,
+    )
+}
+
+/// Dispatch `herdr_prompt` / `agent.task.dispatch` with optional authenticated
+/// caller scope and optional admitted `herdr-core` client (C4).
+///
+/// When `admitted_core_client` is `Some`, the runtime is serving the `herdr-core`
+/// backend: TUI targets, bare/role selectors, TUI spawns, remote TUI machines,
+/// and non-Core `parent_target` values are refused fail-closed without touching
+/// TUI, while explicitly addressed Core targets (`core:<terminal>` or
+/// `core_ref_v1|...`) reuse the full task-tracking, caller/parent, turn, and
+/// idempotency pipeline on top of the admitted Core endpoint.
+pub fn run_with_caller_and_core_context(
+    client: &HerdrClient,
+    registry: &PromptRegistry,
+    args: &Value,
+    parent_session_ref: Option<&str>,
+    request_id: Option<&str>,
+    caller_scope: Option<&str>,
+    admitted_core_client: Option<&crate::runtime_adapter::HerdrCoreClient>,
+) -> Value {
     if let Err(error) = mutation::check_global("herdr_prompt") {
         return error;
+    }
+    if let Some(core_client) = admitted_core_client {
+        registry.pin_admitted_core_socket(core_client.socket_path().to_path_buf());
     }
     // `spawn` is parsed before the target: a spawn dispatch has no target yet,
     // and every rejection below must land before the runtime reserves a key,
@@ -6430,6 +6490,15 @@ pub fn run_with_caller_context(
         Ok(spawn) => spawn,
         Err(error) => return error,
     };
+    if admitted_core_client.is_some()
+        && let Some(spawn_req) = spawn.as_ref()
+        && !spawn_req.kind.starts_with("core:")
+    {
+        return runtime_target_invalid(
+            "under herdr-core backend, spawn.kind must use an explicit core:<template> target; TUI spawn is not allowed",
+        );
+    }
+    let mut core_ref_binding: Option<crate::core_terminal::ParsedCoreTerminalRef> = None;
     let parsed_target = match &spawn {
         Some(_) => {
             if args.get("target").is_some() {
@@ -6441,8 +6510,40 @@ pub fn run_with_caller_context(
         }
         None => match required_str(args, "target") {
             Ok("") => return invalid("target must not be empty"),
+            Ok(value) if value.starts_with(crate::core_terminal::CORE_REF_PREFIX) => {
+                let parsed_ref = match crate::core_terminal::parse_core_terminal_ref(value) {
+                    Ok(parsed_ref) => parsed_ref,
+                    Err(error) => return runtime_target_invalid(error.message),
+                };
+                if let Err(error) =
+                    RuntimeTarget::parse(&format!("core:{}", parsed_ref.address), true)
+                {
+                    return error;
+                }
+                if let Some(explicit_expected) = args
+                    .get("expected_core_target")
+                    .filter(|expected| !expected.is_null())
+                    && explicit_expected.as_str() != Some(parsed_ref.endpoint_generation.as_str())
+                {
+                    return runtime_target_invalid(
+                        "expected_core_target conflicts with target core_ref_v1 endpoint_generation",
+                    );
+                }
+                let terminal = parsed_ref.address.clone();
+                core_ref_binding = Some(parsed_ref);
+                Some(RuntimeTarget::Core { terminal })
+            }
             Ok(value) => match RuntimeTarget::parse(value, true) {
-                Ok(parsed) => Some(parsed),
+                Ok(parsed) => {
+                    if admitted_core_client.is_some()
+                        && !matches!(parsed, RuntimeTarget::Core { .. })
+                    {
+                        return runtime_target_invalid(
+                            "under herdr-core backend, herdr_prompt requires an explicit Core target ('core:<terminal>' or 'core_ref_v1|...'); bare, role, and tui: targets are refused with no TUI fallback",
+                        );
+                    }
+                    Some(parsed)
+                }
                 Err(error) => return error,
             },
             Err(error) => return error,
@@ -6565,8 +6666,25 @@ pub fn run_with_caller_context(
         );
     }
     let parsed_parent_target = match optional_str(args, "parent_target") {
+        Ok(Some(raw)) if raw.starts_with(crate::core_terminal::CORE_REF_PREFIX) => {
+            let parsed_ref = match crate::core_terminal::parse_core_terminal_ref(raw) {
+                Ok(parsed_ref) => parsed_ref,
+                Err(error) => return runtime_target_invalid(error.message),
+            };
+            match RuntimeTarget::parse(&format!("core:{}", parsed_ref.address), false) {
+                Ok(parsed) => Some(parsed.canonical_key()),
+                Err(error) => return error,
+            }
+        }
         Ok(Some(raw)) => match RuntimeTarget::parse(raw, false) {
-            Ok(parsed) => Some(parsed.canonical_key()),
+            Ok(parsed) => {
+                if admitted_core_client.is_some() && !matches!(parsed, RuntimeTarget::Core { .. }) {
+                    return runtime_target_invalid(
+                        "under herdr-core backend, parent_target must be an explicit Core target ('core:<terminal>' or 'core_ref_v1|...'); TUI parent targets are not allowed",
+                    );
+                }
+                Some(parsed.canonical_key())
+            }
             Err(error) => return error,
         },
         Ok(None) => None,
@@ -6621,12 +6739,19 @@ pub fn run_with_caller_context(
     // Observation preferences such as wait are not part of mutation identity.
     // The same target/text intent must keep the same task under one idempotency key.
     // A spawn fingerprints its canonical spawn intent, never the pane it creates.
-    let base_fingerprint = match (&spawn, remote_machine) {
-        (Some(spawn), _) => spawn.request_fingerprint(text),
-        (None, Some(machine)) => {
+    let base_fingerprint = match (&spawn, remote_machine, core_ref_binding.as_ref()) {
+        (Some(spawn), _, _) => spawn.request_fingerprint(text),
+        (None, Some(machine), _) => {
             request_fingerprint(&format!("machine={machine}\ntarget={target}"), text)
         }
-        (None, None) => request_fingerprint(target, text),
+        (None, None, Some(binding)) => request_fingerprint(
+            &format!(
+                "core_ref:{}:{}:{}",
+                binding.endpoint_identity, binding.address, binding.created_ms
+            ),
+            text,
+        ),
+        (None, None, None) => request_fingerprint(target, text),
     };
     let audit_identity = format!("readonly={readonly}\nowned_paths={owned_paths:?}");
     let fingerprint = match caller_scope.filter(|scope| !scope.is_empty()) {
@@ -7492,174 +7617,297 @@ pub fn run_with_caller_context(
     }
     let mut core_dispatch_init: Option<CoreTaskInit> = None;
     let mut result = if let Some(core_terminal) = core_target_terminal.as_deref() {
-        // #1113 F1: inspect target OSC 7501 state before sending.
-        // For `reported=true` targets, require idle/done and send atomically
-        // with `if="idle"` so a previous turn finishing cannot be misread as
-        // `osc7501_done` for this dispatch. `reported=false` targets keep
-        // unconditional send (`status_source=report_only`).
-        let baseline_get =
-            registry.get_core_terminal(core_terminal, args.get("expected_core_target"));
-        let pre_snapshot = if baseline_get.get("ok").and_then(Value::as_bool) == Some(true) {
-            baseline_get
-                .get("terminal")
-                .map(CoreStatusSnapshot::from_terminal_json)
-        } else {
-            None
-        };
-        match pre_snapshot {
-            None => {
-                // Pre-send baseline `terminal.get` failed: never send blindly
-                // without a known baseline turn or `reported` state (not_delivered).
-                let code = baseline_get
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .unwrap_or("herdr_core_terminal_get_failed");
-                let message = baseline_get
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("herdr-core terminal.get baseline check failed before dispatch");
-                json!({
-                    "ok": false,
-                    "code": code,
-                    "message": message,
-                    "target": target,
-                    "terminal": core_terminal,
-                    "runtime": "herdr-core",
-                    "submitted": false,
-                    "delivery_state": "not_delivered",
-                    "fallback_allowed": false,
-                    "retryable": false,
-                    "dispatch_id": task_id,
-                    "core_get": baseline_get,
-                })
+        let effective_expected_target = core_ref_binding
+            .as_ref()
+            .map(|binding| Value::String(binding.endpoint_generation.clone()))
+            .or_else(|| {
+                args.get("expected_core_target")
+                    .filter(|value| !value.is_null())
+                    .cloned()
+            });
+        let admitted_target_mismatch = match (
+            admitted_core_client,
+            effective_expected_target.as_ref().and_then(Value::as_str),
+        ) {
+            (Some(core_client), Some(expected_raw)) => {
+                core_client.admitted_target_ref().as_deref() != Some(expected_raw)
             }
-            Some(pre_snapshot) => {
-                let target_reports_7501 = pre_snapshot.reported == Some(true);
-                if target_reports_7501
-                    && pre_snapshot.terminal_state.as_deref() != Some("finished")
-                    && !pre_snapshot.is_idle_or_done()
-                {
-                    let busy_state = pre_snapshot.state.as_deref().unwrap_or("unknown");
+            _ => false,
+        };
+        if admitted_target_mismatch {
+            json!({
+                "ok": false,
+                "code": "herdr_core_target_changed",
+                "message": "the Core listener target differs from expected_core_target; prompt was not delivered",
+                "target": target,
+                "terminal": core_terminal,
+                "runtime": "herdr-core",
+                "submitted": false,
+                "delivery_state": "not_delivered",
+                "fallback_allowed": false,
+                "retryable": false,
+                "dispatch_id": task_id,
+            })
+        } else {
+            // #1113 F1: inspect target OSC 7501 state before sending.
+            // For `reported=true` targets, require idle/done and send atomically
+            // with `if="idle"` so a previous turn finishing cannot be misread as
+            // `osc7501_done` for this dispatch. `reported=false` targets keep
+            // unconditional send (`status_source=report_only`).
+            let baseline_get = registry.get_core_terminal_with_client(
+                admitted_core_client,
+                core_terminal,
+                effective_expected_target.as_ref(),
+            );
+            let pre_snapshot = if baseline_get.get("ok").and_then(Value::as_bool) == Some(true) {
+                baseline_get
+                    .get("terminal")
+                    .map(CoreStatusSnapshot::from_terminal_json)
+            } else {
+                None
+            };
+            match pre_snapshot {
+                None => {
+                    // Pre-send baseline `terminal.get` failed: never send blindly
+                    // without a known baseline turn or `reported` state (not_delivered).
+                    let code = baseline_get
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("herdr_core_terminal_get_failed");
+                    let message = baseline_get
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("herdr-core terminal.get baseline check failed before dispatch");
                     json!({
                         "ok": false,
-                        "code": "target_busy",
-                        "message": format!(
-                            "core target '{core_terminal}' is not idle (status.state={busy_state}); wait for it to finish before dispatching"
-                        ),
+                        "code": code,
+                        "message": message,
                         "target": target,
                         "terminal": core_terminal,
                         "runtime": "herdr-core",
                         "submitted": false,
                         "delivery_state": "not_delivered",
                         "fallback_allowed": false,
-                        "retryable": true,
+                        "retryable": false,
                         "dispatch_id": task_id,
-                        "core_status": pre_snapshot,
+                        "core_get": baseline_get,
                     })
-                } else {
-                    // #1108 / #1113 F1: route `core:<terminal>` targets strictly through
-                    // `herdr_mcp.core.terminals.send` (force=false, wait=false,
-                    // expected_core_target & HERDR_MCP_READONLY enforced; zero TUI fallback).
-                    // `hc`'s `if` parameter is `IdleOrWorking` (exact match on `idle` or `working`):
-                    // - `state == "idle"` -> pass `if="idle"` atomically.
-                    // - `state == "done"` -> omit `if` (`hc` has no `if="done"`), send directly,
-                    //   anchor baseline to `send_turn`, and if `send_turn != pre_get_turn`,
-                    //   require `core_working_observed` before OSC 7501 completion.
-                    let is_done_state =
-                        target_reports_7501 && pre_snapshot.state.as_deref() == Some("done");
-                    let if_state =
-                        if target_reports_7501 && pre_snapshot.state.as_deref() == Some("idle") {
-                            Some("idle")
-                        } else {
-                            None
-                        };
-                    let core_send = registry.send_to_core_terminal_with_if(
-                        core_terminal,
-                        &dispatch_text,
-                        args.get("expected_core_target"),
-                        if_state,
-                    );
-                    let ok = core_send.get("ok").and_then(Value::as_bool) == Some(true);
-                    if ok {
-                        // Anchor `baseline_turn` to the exact turn returned by `terminal.send`,
-                        // falling back to the pre-send snapshot turn.
-                        let send_turn = core_send.get("turn").and_then(Value::as_u64);
-                        let require_working_before_done =
-                            is_done_state && send_turn.is_some() && send_turn != pre_snapshot.turn;
-                        let baseline_turn = Some(send_turn.or(pre_snapshot.turn).unwrap_or(0));
-                        let mut init_snapshot = pre_snapshot;
-                        if let Some(turn) = send_turn {
-                            init_snapshot.turn = Some(turn);
+                }
+                Some(pre_snapshot) => {
+                    let raw_terminal = baseline_get.get("terminal");
+                    let object_mismatch = core_ref_binding.as_ref().and_then(|binding| {
+                        let live_core_id =
+                            baseline_get.pointer("/core/core_id").and_then(Value::as_str);
+                        let live_address = raw_terminal
+                            .and_then(|t| t.get("address"))
+                            .and_then(Value::as_str);
+                        let live_created_ms = raw_terminal
+                            .and_then(|t| t.get("created_ms"))
+                            .and_then(Value::as_u64);
+                        if live_core_id != Some(binding.endpoint_identity.as_str()) {
+                            return Some(format!(
+                                "core endpoint identity changed (expected core_id={}, observed={}); prompt was not delivered",
+                                binding.endpoint_identity,
+                                live_core_id.unwrap_or("missing")
+                            ));
                         }
-                        let dispatch_core_id = core_send
-                            .pointer("/core/core_id")
-                            .or_else(|| baseline_get.pointer("/core/core_id"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
-                        core_dispatch_init = Some(CoreTaskInit {
-                            managed_terminal: None,
-                            core_id: dispatch_core_id,
-                            baseline_turn,
-                            status: Some(init_snapshot),
-                            working_observed: core_send.get("started").and_then(Value::as_bool)
-                                == Some(true),
-                            require_working_before_done,
-                            ..CoreTaskInit::default()
-                        });
-                        json!({
-                            "ok": true,
-                            "target": target,
-                            "terminal": core_terminal,
-                            "runtime": "herdr-core",
-                            "submitted": true,
-                            "delivery_state": "delivered",
-                            "fallback_allowed": false,
-                            "dispatch_id": task_id,
-                            "core_send": core_send,
-                        })
-                    } else {
-                        let delivery_state = core_send
-                            .get("delivery_state")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown");
-                        let submitted = if delivery_state == "not_delivered" {
-                            Value::Bool(false)
-                        } else {
-                            Value::Null
-                        };
-                        let raw_code = core_send
-                            .get("code")
-                            .and_then(Value::as_str)
-                            .unwrap_or("herdr_core_send_failed");
-                        let raw_kind = core_send.get("kind").and_then(Value::as_str);
-                        let is_busy_refusal = target_reports_7501
-                            && delivery_state == "not_delivered"
-                            && (raw_kind == Some("status_mismatch")
-                                || raw_code == "status_mismatch"
-                                || raw_code.contains("status_mismatch"));
-                        let (code, retryable) = if is_busy_refusal {
-                            ("target_busy", true)
-                        } else {
-                            (raw_code, false)
-                        };
-                        let message = core_send
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("herdr-core terminal dispatch failed");
+                        if live_address != Some(binding.address.as_str()) {
+                            return Some(format!(
+                                "core terminal address changed (expected {}, observed {}); prompt was not delivered",
+                                binding.address,
+                                live_address.unwrap_or("missing")
+                            ));
+                        }
+                        if live_created_ms != Some(binding.created_ms) {
+                            return Some(format!(
+                                "core terminal '{}' object generation changed (expected created_ms={}, observed={}); prompt was not delivered",
+                                binding.address,
+                                binding.created_ms,
+                                live_created_ms
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "missing".to_owned())
+                            ));
+                        }
+                        None
+                    });
+                    if let Some(mismatch_message) = object_mismatch {
                         json!({
                             "ok": false,
-                            "code": code,
-                            "message": message,
+                            "code": "herdr_core_target_changed",
+                            "message": mismatch_message,
                             "target": target,
                             "terminal": core_terminal,
                             "runtime": "herdr-core",
-                            "submitted": submitted,
-                            "delivery_state": delivery_state,
+                            "submitted": false,
+                            "delivery_state": "not_delivered",
                             "fallback_allowed": false,
-                            "retryable": retryable,
+                            "retryable": false,
                             "dispatch_id": task_id,
-                            "core_send": core_send,
+                            "core_get": baseline_get,
                         })
+                    } else {
+                        let target_reports_7501 = pre_snapshot.reported == Some(true);
+                        if target_reports_7501
+                            && pre_snapshot.terminal_state.as_deref() != Some("finished")
+                            && !pre_snapshot.is_idle_or_done()
+                        {
+                            let busy_state = pre_snapshot.state.as_deref().unwrap_or("unknown");
+                            json!({
+                                "ok": false,
+                                "code": "target_busy",
+                                "message": format!(
+                                    "core target '{core_terminal}' is not idle (status.state={busy_state}); wait for it to finish before dispatching"
+                                ),
+                                "target": target,
+                                "terminal": core_terminal,
+                                "runtime": "herdr-core",
+                                "submitted": false,
+                                "delivery_state": "not_delivered",
+                                "fallback_allowed": false,
+                                "retryable": true,
+                                "dispatch_id": task_id,
+                                "core_status": pre_snapshot,
+                            })
+                        } else {
+                            // #1108 / #1113 F1: route `core:<terminal>` targets strictly through
+                            // `herdr_mcp.core.terminals.send` (force=false, wait=false,
+                            // expected_core_target & HERDR_MCP_READONLY enforced; zero TUI fallback).
+                            // `hc`'s `if` parameter is `IdleOrWorking` (exact match on `idle` or `working`):
+                            // - `state == "idle"` -> pass `if="idle"` atomically.
+                            // - `state == "done"` -> omit `if` (`hc` has no `if="done"`), send directly,
+                            //   anchor baseline to `send_turn`, and if `send_turn != pre_get_turn`,
+                            //   require `core_working_observed` before OSC 7501 completion.
+                            let is_done_state = target_reports_7501
+                                && pre_snapshot.state.as_deref() == Some("done");
+                            let if_state = if target_reports_7501
+                                && pre_snapshot.state.as_deref() == Some("idle")
+                            {
+                                Some("idle")
+                            } else {
+                                None
+                            };
+                            let send_terminal =
+                                if admitted_core_client.is_some() && !core_terminal.contains('/') {
+                                    raw_terminal
+                                        .and_then(|t| t.get("address"))
+                                        .and_then(Value::as_str)
+                                        .filter(|addr| !addr.is_empty())
+                                        .unwrap_or(core_terminal)
+                                } else {
+                                    core_terminal
+                                };
+                            let core_send = registry.send_to_core_terminal_with_if_and_client(
+                                admitted_core_client,
+                                send_terminal,
+                                &dispatch_text,
+                                effective_expected_target.as_ref(),
+                                if_state,
+                            );
+                            let ok = core_send.get("ok").and_then(Value::as_bool) == Some(true);
+                            if ok {
+                                // Anchor `baseline_turn` to the exact turn returned by `terminal.send`,
+                                // falling back to the pre-send snapshot turn.
+                                let send_turn = core_send.get("turn").and_then(Value::as_u64);
+                                let require_working_before_done = is_done_state
+                                    && send_turn.is_some()
+                                    && send_turn != pre_snapshot.turn;
+                                let baseline_turn =
+                                    Some(send_turn.or(pre_snapshot.turn).unwrap_or(0));
+                                let mut init_snapshot = pre_snapshot;
+                                if let Some(turn) = send_turn {
+                                    init_snapshot.turn = Some(turn);
+                                }
+                                let dispatch_core_id = core_send
+                                    .pointer("/core/core_id")
+                                    .or_else(|| baseline_get.pointer("/core/core_id"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned);
+                                core_dispatch_init = Some(CoreTaskInit {
+                                    managed_terminal: None,
+                                    core_id: dispatch_core_id,
+                                    baseline_turn,
+                                    status: Some(init_snapshot),
+                                    working_observed: core_send
+                                        .get("started")
+                                        .and_then(Value::as_bool)
+                                        == Some(true),
+                                    require_working_before_done,
+                                    ..CoreTaskInit::default()
+                                });
+                                json!({
+                                    "ok": true,
+                                    "target": target,
+                                    "terminal": send_terminal,
+                                    "runtime": "herdr-core",
+                                    "submitted": true,
+                                    "delivery_state": "delivered",
+                                    "fallback_allowed": false,
+                                    "dispatch_id": task_id,
+                                    "core_send": core_send,
+                                })
+                            } else {
+                                let delivery_state = core_send
+                                    .get("delivery_state")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown");
+                                let submitted = if delivery_state == "not_delivered" {
+                                    Value::Bool(false)
+                                } else {
+                                    Value::Null
+                                };
+                                let raw_code = core_send
+                                    .get("code")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("herdr_core_send_failed");
+                                let raw_kind = core_send.get("kind").and_then(Value::as_str);
+                                let is_busy_refusal = target_reports_7501
+                                    && delivery_state == "not_delivered"
+                                    && (raw_kind == Some("status_mismatch")
+                                        || raw_code == "status_mismatch"
+                                        || raw_code.contains("status_mismatch"));
+                                let (code, retryable) = if is_busy_refusal {
+                                    ("target_busy", true)
+                                } else {
+                                    (raw_code, false)
+                                };
+                                let message = core_send
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("herdr-core terminal dispatch failed");
+                                if delivery_state != "not_delivered" {
+                                    core_dispatch_init = Some(CoreTaskInit {
+                                        managed_terminal: None,
+                                        core_id: baseline_get
+                                            .pointer("/core/core_id")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_owned),
+                                        baseline_turn: pre_snapshot.turn,
+                                        status: Some(pre_snapshot),
+                                        ..CoreTaskInit::default()
+                                    });
+                                }
+                                let mut failed = json!({
+                                    "ok": false,
+                                    "code": code,
+                                    "message": message,
+                                    "target": target,
+                                    "terminal": send_terminal,
+                                    "runtime": "herdr-core",
+                                    "submitted": submitted,
+                                    "delivery_state": delivery_state,
+                                    "fallback_allowed": false,
+                                    "retryable": retryable,
+                                    "dispatch_id": task_id,
+                                    "core_send": core_send,
+                                });
+                                if delivery_state != "not_delivered"
+                                    && let Some(obj) = failed.as_object_mut()
+                                {
+                                    obj.insert("delivery_uncertain".to_owned(), json!(true));
+                                }
+                                failed
+                            }
+                        }
                     }
                 }
             }
@@ -13334,7 +13582,6 @@ mod tests {
                 process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
-                #[cfg(test)]
                 core_socket_override: Mutex::new(None),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
@@ -14038,7 +14285,6 @@ mod tests {
                 process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
-                #[cfg(test)]
                 core_socket_override: Mutex::new(None),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(Arc::clone(&store)),
@@ -15901,7 +16147,6 @@ mod tests {
                 process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
-                #[cfg(test)]
                 core_socket_override: Mutex::new(None),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
@@ -17072,7 +17317,6 @@ mod tests {
                 process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
-                #[cfg(test)]
                 core_socket_override: Mutex::new(None),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
@@ -17262,7 +17506,6 @@ mod tests {
                 process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
-                #[cfg(test)]
                 core_socket_override: Mutex::new(None),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
@@ -18440,7 +18683,6 @@ mod tests {
                 process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
-                #[cfg(test)]
                 core_socket_override: Mutex::new(None),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
