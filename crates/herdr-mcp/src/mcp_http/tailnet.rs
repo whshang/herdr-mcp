@@ -3104,8 +3104,13 @@ mod tests {
 
     /// Rejection ⑦: `serve_candidate` and tailnet runtime modules must never call
     /// `credential_store::load` (DG-1 option B: runtime holds zero Link credentials).
+    ///
+    /// Shares [`crate::test_source_scan`] with the A5c1 structural guard, so both
+    /// tests skip only the `#[cfg(test)]` items and read every production line
+    /// (including code after a `#[cfg(test)]` helper inside an impl block).
     #[test]
     fn rejection_7_runtime_serve_and_tailnet_modules_never_load_device_credentials() {
+        const MARKER: &str = "credential_store::load";
         let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         for rel in [
             "mcp_http.rs",
@@ -3113,20 +3118,11 @@ mod tests {
             "tailnet_auth.rs",
             "tailnet_localapi.rs",
         ] {
-            let content = std::fs::read_to_string(src_dir.join(rel)).unwrap();
-            // Check only non-comment production lines (before `#[cfg(test)]`).
-            let prod_code = content
-                .split("#[cfg(test)]")
-                .next()
-                .unwrap_or(content.as_str());
-            let has_call = prod_code
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.starts_with("//"))
-                .any(|line| line.contains("credential_store::load"));
+            let source = std::fs::read_to_string(src_dir.join(rel)).unwrap();
+            let hits = crate::test_source_scan::marker_lines(&source, MARKER);
             assert!(
-                !has_call,
-                "production runtime file {rel} must never call credential_store::load (DG-1 B)"
+                hits.is_empty(),
+                "production runtime file {rel} must never call {MARKER} (DG-1 B); found on lines {hits:?}"
             );
         }
     }

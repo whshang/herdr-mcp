@@ -412,19 +412,35 @@ pub async fn run_link_daemon(config: LinkDaemonConfig) -> Result<i32, String> {
     let io = LinkIoLoop::production(io_config, transport, runner);
 
     let (stop_tx, stop_rx) = watch::channel(false);
+    let signal_stop_tx = stop_tx.clone();
     let signal_task = tokio::spawn(async move {
         wait_for_stop_signal().await;
-        let _ = stop_tx.send(true);
+        let _ = signal_stop_tx.send(true);
     });
+    // Independent of the Relay WSS connection: pulls Edge revocation snapshots
+    // every 60s (±5s jitter) and publishes/withdraws tailnet endpoint bindings
+    // from the local runtime's loopback-verified state (1.5 P1 / A5c1, DG-1 B).
+    let tailnet_sync_task = spawn_tailnet_sync_task(
+        &config.workstation_id,
+        &config.edge_url,
+        config.link_upstream_origin.as_deref(),
+        &config.runtime_endpoint,
+        &config.link_token,
+        &config.runtime_token,
+        Arc::clone(&manager),
+        stop_rx.clone(),
+    );
 
     let exit = match io.run(stop_rx).await {
         Ok(kind) => kind,
         Err(LinkIoError::Runner(error)) => {
+            shutdown_tailnet_sync_task(&stop_tx, tailnet_sync_task).await;
             runtime_control.close();
             signal_task.abort();
             return Err(format!("herdr-link daemon: runner error: {error:?}"));
         }
         Err(error) => {
+            shutdown_tailnet_sync_task(&stop_tx, tailnet_sync_task).await;
             runtime_control.close();
             signal_task.abort();
             return Err(format!("herdr-link daemon: io error: {error:?}"));
@@ -436,9 +452,85 @@ pub async fn run_link_daemon(config: LinkDaemonConfig) -> Result<i32, String> {
         "[herdr-link-daemon] info exit kind={}",
         exit.as_str()
     );
+    shutdown_tailnet_sync_task(&stop_tx, tailnet_sync_task).await;
     runtime_control.close();
     signal_task.abort();
     Ok(exit_status_for_kind(exit))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_tailnet_sync_task(
+    workstation_id: &str,
+    edge_url: &str,
+    link_upstream_origin: Option<&str>,
+    runtime_endpoint: &str,
+    link_token: &str,
+    runtime_token: &str,
+    manager: Arc<RuntimeGenerationManager>,
+    stop_rx: watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if crate::config::normalize_device_id(workstation_id).is_err() {
+        return None;
+    }
+    let edge_origin =
+        match crate::tailnet_sync::derive_edge_http_origin(edge_url, link_upstream_origin) {
+            Ok(origin) => origin,
+            Err(error) => {
+                let _ = writeln!(io::stderr(), "[herdr-link-tailnet-sync] warn {error}");
+                return None;
+            }
+        };
+    let default_endpoint = runtime_endpoint.to_owned();
+    let resolver: crate::tailnet_sync::RuntimeEndpointResolver = Arc::new(move || {
+        let active_id = manager.active_generation_id();
+        let endpoint = manager
+            .get_generation_spec(&active_id)
+            .map(|spec| spec.endpoint)
+            .unwrap_or_else(|| default_endpoint.clone());
+        let fallback_gen = if active_id == DEFAULT_RUNTIME_GENERATION {
+            None
+        } else {
+            Some(active_id)
+        };
+        (endpoint, fallback_gen)
+    });
+    let worker =
+        match crate::tailnet_sync::TailnetSyncWorker::new(crate::tailnet_sync::TailnetSyncConfig {
+            edge_origin,
+            workstation_id: workstation_id.to_owned(),
+            link_token: link_token.to_owned(),
+            runtime_token: runtime_token.to_owned(),
+            runtime_endpoint_resolver: resolver,
+            clock: Arc::new(crate::tailnet_auth::SystemTailnetClock::new()),
+            timer: Arc::new(crate::tailnet_sync::TokioSyncTimer),
+            rng_sample: Arc::new(system_rng_sample),
+            edge_timeout: crate::tailnet_sync::TAILNET_EDGE_HTTP_TIMEOUT,
+            runtime_timeout: crate::tailnet_sync::TAILNET_RUNTIME_HTTP_TIMEOUT,
+            binding_ttl_seconds: crate::tailnet_sync::TAILNET_BINDING_TTL_SECONDS,
+        }) {
+            Ok(worker) => Arc::new(worker),
+            Err(error) => {
+                let _ = writeln!(io::stderr(), "[herdr-link-tailnet-sync] warn {error}");
+                return None;
+            }
+        };
+    Some(tokio::spawn(worker.run(stop_rx)))
+}
+
+async fn shutdown_tailnet_sync_task(
+    stop_tx: &watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+) {
+    let _ = stop_tx.send(true);
+    if let Some(mut task) = task {
+        tokio::select! {
+            _ = &mut task => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
 }
 
 fn required(env_map: &HashMap<String, String>, name: &str) -> Result<String, DaemonConfigError> {
