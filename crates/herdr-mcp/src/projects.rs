@@ -374,6 +374,36 @@ pub fn proven_cwd_broker_snapshot_with_agents(
     })
 }
 
+/// Core `herdr_exec` snapshot projection: proven local cwds with layout-verified
+/// workspace bindings (`workspace_id` only, never space names/labels), working
+/// agent rows (never carrying `cwd` or `workspace_id`), and verified local space
+/// entries.
+pub fn proven_cwd_broker_snapshot_with_workspaces(
+    panes: &[(String, Option<String>, PathBuf)],
+    agents: &[Value],
+    workspaces: &[Value],
+) -> Value {
+    let panes = panes
+        .iter()
+        .map(|(id, workspace_id, cwd)| match workspace_id {
+            Some(workspace_id) => json!({
+                "pane_id": id,
+                "workspace_id": workspace_id,
+                "cwd": cwd.to_string_lossy(),
+            }),
+            None => json!({
+                "pane_id": id,
+                "cwd": cwd.to_string_lossy(),
+            }),
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "panes": panes,
+        "agents": agents,
+        "workspaces": workspaces,
+    })
+}
+
 #[cfg(test)]
 #[allow(dead_code)]
 pub fn proven_cwd_broker_snapshot(cwds: &[(String, PathBuf)]) -> Value {

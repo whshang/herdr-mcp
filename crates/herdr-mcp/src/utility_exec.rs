@@ -44,6 +44,7 @@ static UTILITY_PANE_IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::ne
 #[derive(Debug, Clone)]
 struct WorkspaceRecord {
     id: String,
+    protected_member_present: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -465,8 +466,73 @@ fn annotate_durable_result(
     result
 }
 
+/// Pre-launch refusal when a Core `herdr_exec` request explicitly targets a
+/// macOS TCC-protected root. Never launches a command or calls `terminal.run`.
+pub fn core_protected_root_refusal(args: &Value) -> Option<Value> {
+    let requested_root = ["project_root", "root", "cwd"]
+        .iter()
+        .find_map(|key| args.get(*key).and_then(Value::as_str).map(str::trim))
+        .filter(|path| !path.is_empty())?;
+    if !crate::macos_permissions::project_path_needs_protected_transport(Path::new(requested_root))
+    {
+        return None;
+    }
+    let workspace = args
+        .get("workspace")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let command = args
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Some(core_protected_root_exec_error(
+        workspace,
+        Path::new(requested_root),
+        command,
+    ))
+}
+
+fn core_protected_root_exec_error(workspace: &str, root: &Path, command: &str) -> Value {
+    pre_start_rejection(json!({
+        "ok": false,
+        "code": "core_protected_root_exec_unsupported",
+        "operation": "herdr_exec",
+        "runtime_backend": "herdr-core",
+        "workspace": workspace,
+        "project_root": root.to_string_lossy(),
+        "command": command,
+        "delivery_state": "not_delivered",
+        "fallback_allowed": false,
+        "retryable": false,
+        "message": "protected (macOS TCC) root execution is refused by default under herdr-core; no command or terminal.run was started",
+    }))
+}
+
 pub fn run_durable(
     client: &HerdrClient,
+    snapshot: &Value,
+    registry: &ExecRegistry,
+    store: &Arc<Mutex<StateStore>>,
+    args: &Value,
+) -> Value {
+    run_durable_inner(Some(client), snapshot, registry, store, args)
+}
+
+/// Core-mode `herdr_exec`: reuses the exact root selection, durable request
+/// ledger, readonly/busy gates, timeouts, and `run_native_durable` execution
+/// path without any TUI `HerdrClient` or `hc` `terminal.run` fallback.
+/// Protected (macOS TCC) roots are refused pre-launch.
+pub fn run_durable_for_core(
+    snapshot: &Value,
+    registry: &ExecRegistry,
+    store: &Arc<Mutex<StateStore>>,
+    args: &Value,
+) -> Value {
+    run_durable_inner(None, snapshot, registry, store, args)
+}
+
+fn run_durable_inner(
+    client: Option<&HerdrClient>,
     snapshot: &Value,
     registry: &ExecRegistry,
     store: &Arc<Mutex<StateStore>>,
@@ -489,6 +555,18 @@ pub fn run_durable(
         Ok(value) => value,
         Err(error) => return error,
     };
+    if client.is_none()
+        && let Some(requested_root) = project_root
+        && crate::macos_permissions::project_path_needs_protected_transport(Path::new(
+            requested_root,
+        ))
+    {
+        return core_protected_root_exec_error(
+            workspace_target,
+            Path::new(requested_root),
+            &command,
+        );
+    }
     let timeout_ms = match optional_u64(args, "timeout_ms", 1, MAX_TIMEOUT_MS) {
         Ok(value) => value.unwrap_or(DEFAULT_TIMEOUT_MS),
         Err(error) => return error,
@@ -512,6 +590,9 @@ pub fn run_durable(
         .collect::<Vec<_>>();
     let effective_root = match select_project_root(project_root, &roots) {
         Ok(Some(root)) => root,
+        Ok(None) if roots.is_empty() && client.is_none() && workspace.protected_member_present => {
+            return core_protected_root_exec_error(&workspace.id, Path::new(""), &command);
+        }
         Ok(None) if roots.is_empty() => {
             return pre_start_rejection(json!({
                 "ok": false,
@@ -544,6 +625,11 @@ pub fn run_durable(
             }));
         }
     };
+    if client.is_none()
+        && crate::macos_permissions::project_path_needs_protected_transport(&effective_root)
+    {
+        return core_protected_root_exec_error(&workspace.id, &effective_root, &command);
+    }
     // Opt-in durable idempotency, resolved and reserved before the live busy
     // gate. An already-settled replay and an existing pending/conflict outcome
     // both deliver no command, so they must return regardless of later busy
@@ -596,11 +682,24 @@ pub fn run_durable(
 
     // Ordinary, non-interactive execution reuses the durable native
     // `ExecRegistry` backend as start + bounded synchronous wait + result. The
-    // visible utility pane is retained only for macOS protected user paths,
-    // where the rotating runtime must not become the TCC responsible client.
-    // Both backends share one session registry, so a timed-out command stays
-    // readable through `herdr_exec_read` and is never re-sent.
+    // visible utility pane is retained only for macOS protected user paths on
+    // TUI, where the rotating runtime must not become the TCC responsible
+    // client. Under Core (`client.is_none()`), protected paths are refused
+    // before launch above and never fall through here.
     if crate::macos_permissions::project_path_needs_protected_transport(&effective_root) {
+        let Some(client) = client else {
+            if let Some((key, fingerprint)) = reservation.as_ref()
+                && let Err(release_error) = release_durable_exec(store, key, fingerprint)
+            {
+                return idempotency_error(
+                    "idempotency_store_unavailable",
+                    format!(
+                        "protected-root refusal could not release its pending reservation ({release_error}); the command was not delivered"
+                    ),
+                );
+            }
+            return core_protected_root_exec_error(&workspace.id, &effective_root, &command);
+        };
         #[cfg(unix)]
         {
             let _ = cleanup_stale_scripts();
@@ -636,6 +735,7 @@ pub fn run_durable(
         }
         #[cfg(not(unix))]
         {
+            let _ = client;
             return finish_durable(
                 store,
                 reservation,
@@ -1661,7 +1761,14 @@ fn resolve_workspace(snapshot: &Value, target: &str) -> Option<WorkspaceRecord> 
                 .and_then(Value::as_str)
                 .or_else(|| workspace.get("id").and_then(Value::as_str))?;
             let label = workspace.get("label").and_then(Value::as_str);
-            (id == target || label == Some(target)).then(|| WorkspaceRecord { id: id.to_owned() })
+            let protected_member_present = workspace
+                .get("protected_member_present")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (id == target || label == Some(target)).then(|| WorkspaceRecord {
+                id: id.to_owned(),
+                protected_member_present,
+            })
         })
 }
 

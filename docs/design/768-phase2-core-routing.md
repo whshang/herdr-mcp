@@ -16,6 +16,7 @@ AI 生成的设计草案，基于 b8d660a02f5d501f625b89ec5a91aa40414c3f8c（ori
 - **实际进程阻断**：`main.rs:443 candidate_startup` 在孤儿清理、TUI client 构建、worker 启动前拒绝非 TUI backend（`main.rs:450`）。`mcp_http.rs` 的 Core 路由测试用测试 state 直连 router（`mcp_http.rs:4063 spawn_core_execution_fixture` 等），不代表生产可启动 Core candidate。
 - 18 工具冻结名单：`runtime_meta.rs:10 MIGRATED_TOOLS`、`contract.rs::tool_names`（解析 `contracts/epoch2.json`）：`herdr_methods, herdr_inspect, herdr_skill, herdr_call, herdr_since, herdr_fs_read, herdr_fs_list, herdr_fs_grep, herdr_fs_patch, herdr_fs_image, herdr_git, herdr_exec_start, herdr_exec_read, herdr_exec_kill, herdr_exec, herdr_fs_edit, herdr_fs_write, herdr_prompt`。
 - Core 下当前仅 `herdr_methods`（`runtime_adapter.rs:2294 herdr_core_methods`）、`herdr_inspect`（`native_tools.rs:24 inspect_with_selection` → `runtime_adapter.rs:2646 inspect_herdr_core_with_client`）、受限 `herdr_call` 可服务。连接前拒绝表：`runtime_adapter.rs:2162 CORE_POLICY_RESTRICTED_PUBLIC_TOOLS`（`herdr_fs_read/write/edit`、`herdr_exec`）、`herdr_prompt`（`runtime_adapter.rs:2238 herdr_core_prompt_refusal`）；能力检查后拒绝 `runtime_adapter.rs:2168 EXEC_SESSION_UNSUPPORTED_PUBLIC_TOOLS`（三会话工具，`runtime_adapter.rs:2185 herdr_core_exec_session_unsupported`）与 `runtime_adapter.rs:2138 TUI_ROUTED_PUBLIC_TOOLS`（list/grep/image/patch/git/since）。`herdr_skill` 及 TUI 依赖本地方法在 `mcp.rs:1301 dispatch_admitted_tool` 前置拒绝 + `runtime_adapter.rs:2251 herdr_core_local_method_refusal`。
+- **2026-12-05 补记（C3 已合入）**：上面这条的 Core 拒绝表已过时。`herdr_exec`、`herdr_exec_start/read/kill` 现由 runtime 原生执行（`ExecRegistry` / `run_native_durable`），不再发 `terminal.run`；保护根仍在启动前拒绝，工作区成员只来自同一已准入 Core 连接上的 `herdr-app` 布局文档 `tabs[].root`。上一条保留为 b8d660a0 当时的基线，不回改。
 - raw 转发白名单：`runtime_adapter.rs:61 HERDR_CALL_FORWARDABLE_HC_METHODS = [rpc.discover, server.status, templates.list]`；`runtime_adapter.rs:2421 herdr_core_call` 先白名单拒绝，`runtime_adapter.rs:1338 call_allowed_method` 再要求 hello 宣告。客户端存在 `machine_exec`（:795）、`file_read/write/edit`（:972/:1019/:1061）、`terminal_*` 原语，但公共路径不可达——原语存在≠公共授权。
 - 能力推导：`runtime_adapter.rs:352 from_herdr_core_methods` 实际只用 `methods`；`features` 被解析/展示但不参与判定（模块头注释比实现宽）。per-tool 闸门 `runtime_adapter.rs:399 check_public_tool`。Core inspect 仅 `server.status` 全局计数（`runtime_adapter.rs HerdrCoreClient::inspect_terminals`），`terminals:[]`、`terminal_details:"unavailable_without_ownership"`，不代表已证明无 terminal。
 - #941：`runtime_adapter.rs:1932 verify_admitted_backend` / `:1986 verify_admitted_backend_config` + `mcp_http.rs:439 admitted_backend_gate`（`/health` 503、其余 409，`mcp_http.rs:453 admitted_backend_refusal`）检测 backend/socket 漂移；出站 `runtime_adapter.rs:2732 connect_hc_socket` 在 hello 前 `:2764 verify_hc_peer_uid` 同 UID 校验。这是**出站 Core socket** 检查，不是入站 IPC 身份认证；入站 `extension_ipc.rs` listener 无 peer 凭证检查，`mcp_http.rs:3685 request_authorized` 在 trusted IPC 上免 bearer（仅 0600 socket 屏障）。`mcp_http.rs:2211 push_events_response` 每次 wake 复查、首帧靠入口 gate；`mcp_http.rs:3763 persistent_sse_response` 的已开 GET 流无流内复查——均仍开放。
@@ -105,6 +106,8 @@ AI 生成的设计草案，基于 b8d660a02f5d501f625b89ec5a91aa40414c3f8c（ori
 
 **安全前提**：切片 2–3 + 独立完成的执行目标绑定、cwd/managed-root 策略、只读模式、busy-agent 与 root lease 的操作时约束；证明 Core 执行进程与授权目标一致。`hc_exec_invocation` 目前 `#[cfg(test)]`，`machine_exec` 原语存在不证明 `run_durable` 合同或授权等价。证明不了保持拒绝。
 
+**2026-12-05 补记（C3 实现）**：上述前提已按切片 2–3 的落地实现满足，`hc_exec_invocation` 及其「steps 被拒」的 `#[cfg(test)]` 残留已随 C3 删除；Core exec 现走原生 `run_native_durable` / `ExecRegistry`，`machine.exec`/`terminal.run` 原语仍不可达。该段保留为当时的论证，不回改。
+
 **失败语义**：策略未满足 → `runtime_capability_unsupported`/`public_tool_policy_parity`；参数不支持 → `invalid_params` 或既有能力错误，业务未发 `not_delivered`；发出后超时/断连 → `unknown`，禁止自动重试与 TUI fallback；退出状态未知不得报成功。
 
 **测试**：单元参数/结果合同对照；进程级允许命令/cwd/结果、越界/只读/租约冲突拒绝；持久外部计数器验证响应丢失时命令不重放。Linux CI + macOS smoke；Windows 编译 + 明确拒绝。
@@ -193,6 +196,8 @@ AI 生成的设计草案，基于 b8d660a02f5d501f625b89ec5a91aa40414c3f8c（ori
 ### 公共 workspace 的来源与放行条件
 
 `utility_exec.rs::run_durable` 先解析公共 `workspace`，再从其项目中选择根。Core 使用 Herdr App 的 space ID：按 `herdr-app ls` 的 `spaces[].id` 和 `machine` 定位本机空间，从其 `tabs[].terminals[].terminal` 读取当前布局成员，与同一已准入 Core 端点的合格终端求交，再推导该空间的候选根。清单本身不含 `core.id`；不能仅凭相同裸地址关联端点。空间名称、焦点、`recent`、`folder` 和 `herdr.space` 标签均不决定成员关系。
+
+**2026-12-05 补记（C3 实现）**：C3 使 Core 下的 exec 可服务；实现读取的成员来源是同一已准入 Core 连接上的 `doc.get { name: "herdr-app" }` 布局文档 `tabs[].root` 块树（`core_topology.rs`），不是 `herdr-app ls` 文本的 `tabs[].terminals[]`；布局 `version==0` 或缺失即 `core_workspace_layout_unavailable` + `not_delivered`。上一段按当时基线保留，不回改。
 
 - 正例：终端在空间 A 的当前成员清单内，已独立绑定到该本机 Core 且双 cwd 合格，即使没有标签，其根也可供 `workspace=A` 选择。未在 App 清单内的终端不参与 workspace 请求，但仍可按前节规则为无 workspace 的请求贡献根。
 - 反例：仅属于 B 的终端被标成 A，不能让 A 显式选择 B 的根，也不能在省略 `project_root` 时默认选中它。已验证的清单中没有该 ID 才返回 `workspace_not_found`；已知空间没有合格根返回 `project_root_required`，指定不属于它的根返回 `project_root_not_in_workspace`。
