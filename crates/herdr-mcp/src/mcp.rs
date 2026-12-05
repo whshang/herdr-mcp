@@ -246,6 +246,10 @@ pub struct RuntimeContext<'a> {
     pub caller_lease_token: Option<&'a str>,
     /// Device id loaded from the runtime's enrolled local config; never wire input.
     pub local_device_id: Option<&'a str>,
+    /// Authenticated remote caller device id set exclusively by the tailnet
+    /// listener after two-factor WhoIs + Ed25519 direct-token admission (1.5 P1).
+    /// Always `None` on loopback and trusted extension IPC.
+    pub caller_tailnet_device_id: Option<&'a str>,
     pub browser_actuator: Option<&'a dyn BrowserActuator>,
     pub browser_mutation_gate: Option<&'a std::sync::RwLock<()>>,
     pub browser_mutation_admission: Option<&'a BrowserMutationAdmission>,
@@ -272,6 +276,7 @@ pub struct RuntimeContext<'a> {
 
 fn terminal_caller_is_remote_or_relay(context: &RuntimeContext<'_>) -> bool {
     context.caller_transport_is_relay
+        || context.caller_tailnet_device_id.is_some()
         || context.caller_browser_session.is_some()
         || context.caller_webchat_authorization.is_some()
         || !context.caller_webchat_control_grants.is_empty()
@@ -1672,6 +1677,8 @@ fn durable_caller_scope(
             // persistent identity; do not relabel it as a local caller.
             None => None,
         }
+    } else if let Some(caller_device_id) = context.caller_tailnet_device_id {
+        Some(format!("tailnet:{caller_device_id}"))
     } else {
         context
             .local_device_id
@@ -2198,8 +2205,40 @@ fn request_ledger_caller_scope(context: &RuntimeContext<'_>) -> String {
         .caller_browser_session
         .map(|session| format!("{}:{}", session.provider, session.opaque_session_id))
         .unwrap_or_default();
+    let tailnet = context
+        .caller_tailnet_device_id
+        .map(|device_id| format!("tailnet:{device_id}"))
+        .unwrap_or_default();
     let lease = context.caller_lease_holder_id.unwrap_or_default();
-    crate::request_ledger::LedgerIdentity::of("", &json!([session, lease]), "").request_digest
+    if tailnet.is_empty() {
+        crate::request_ledger::LedgerIdentity::of("", &json!([session, lease]), "").request_digest
+    } else {
+        crate::request_ledger::LedgerIdentity::of("", &json!([session, lease, tailnet]), "")
+            .request_digest
+    }
+}
+
+/// Caller scope folded into native `herdr_prompt` / `agent.task.dispatch`
+/// request fingerprints (1.3 §4.2, 1.5 §5.1).
+///
+/// Local and browser callers keep `None` to preserve historical native-key
+/// replay semantics (including `#770`/`#921` WebChat replays where a browser
+/// session mapping is registered after the first dispatch or omitted on retry).
+/// Authenticated tailnet callers carry `Some("tailnet:<caller_device_id>")`
+/// (plus any lease holder digest), so local vs tailnet and distinct tailnet
+/// callers sharing the same native `idempotency_key` and payload always get
+/// `idempotency_key_conflict` instead of replaying across callers.
+fn prompt_caller_scope(context: &RuntimeContext<'_>) -> Option<String> {
+    use crate::state_store::mutation_leases::sha256_hex;
+
+    let caller_id = context.caller_tailnet_device_id?;
+    let base = format!("tailnet:{caller_id}");
+    Some(match context.caller_lease_holder_id {
+        Some(holder) if !holder.is_empty() => {
+            format!("{base}|lease:{}", sha256_hex(holder))
+        }
+        _ => base,
+    })
 }
 
 /// `herdr_mcp.request.status`: read-only query over the request ledger by
@@ -2612,12 +2651,14 @@ fn admitted_tool_output(
                     object.remove("parent_session_ref");
                     object.remove(BRIDGED_CLIENT_REQUEST_FLAG);
                 }
-                let mut result = prompt::run_with_parent_session(
+                let caller_scope = prompt_caller_scope(context);
+                let mut result = prompt::run_with_caller_context(
                     context.client,
                     context.prompt,
                     &prompt_params,
                     parent_session_ref.as_deref(),
                     context.wire_request_id,
+                    caller_scope.as_deref(),
                 );
                 if matches!(binding, AgentTaskParentSession::Replay) {
                     enrich_agent_task_parent_session_device_id(context, &mut result);
@@ -3019,12 +3060,14 @@ fn admitted_tool_output(
                         Some((session_ref, device_id)) => (Some(session_ref), device_id),
                         None => (None, None),
                     };
-                let mut result = prompt::run_with_parent_session(
+                let caller_scope = prompt_caller_scope(context);
+                let mut result = prompt::run_with_caller_context(
                     context.client,
                     context.prompt,
                     &arguments,
                     parent_session_ref.as_deref(),
                     context.wire_request_id,
+                    caller_scope.as_deref(),
                 );
                 // #921: a replay carries this call's (possibly empty) browser
                 // context, which must never overwrite the durable parent session.
@@ -30289,6 +30332,7 @@ mod tests {
             caller_lease_epoch: None,
             caller_lease_token: None,
             local_device_id: None,
+            caller_tailnet_device_id: None,
             browser_actuator: None,
             browser_mutation_gate: None,
             browser_mutation_admission: None,
@@ -30392,6 +30436,7 @@ mod tests {
             caller_lease_epoch: None,
             caller_lease_token: None,
             local_device_id: None,
+            caller_tailnet_device_id: None,
             browser_actuator: None,
             browser_mutation_gate: None,
             browser_mutation_admission: None,
@@ -30661,6 +30706,7 @@ mod tests {
             caller_lease_epoch: None,
             caller_lease_token: None,
             local_device_id: Some("ws-local-loopback"),
+            caller_tailnet_device_id: None,
             browser_actuator: None,
             browser_mutation_gate: None,
             browser_mutation_admission: None,
@@ -30784,6 +30830,7 @@ mod tests {
             caller_lease_epoch: None,
             caller_lease_token: None,
             local_device_id: Some("ws-local-loopback"),
+            caller_tailnet_device_id: None,
             browser_actuator: None,
             browser_mutation_gate: None,
             browser_mutation_admission: None,
@@ -31129,6 +31176,7 @@ mod tests {
             caller_lease_epoch: None,
             caller_lease_token: None,
             local_device_id: Some("ws-b6-local"),
+            caller_tailnet_device_id: None,
             browser_actuator: None,
             browser_mutation_gate: None,
             browser_mutation_admission: None,
@@ -35021,6 +35069,7 @@ mod client_request_shape_matrix_tests {
             caller_lease_epoch: None,
             caller_lease_token: None,
             local_device_id: None,
+            caller_tailnet_device_id: None,
             browser_actuator: None,
             browser_mutation_gate: None,
             browser_mutation_admission: None,
@@ -35395,6 +35444,7 @@ mod client_request_shape_matrix_tests {
                     caller_lease_epoch: epoch,
                     caller_lease_token: token,
                     local_device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+                    caller_tailnet_device_id: None,
                     browser_actuator: None,
                     browser_mutation_gate: None,
                     browser_mutation_admission: None,
@@ -36576,6 +36626,7 @@ mod text_transfer_safety_tests {
             caller_lease_epoch: None,
             caller_lease_token: None,
             local_device_id: None,
+            caller_tailnet_device_id: None,
             browser_actuator: None,
             browser_mutation_gate: None,
             browser_mutation_admission: None,
@@ -37070,6 +37121,7 @@ mod durable_client_request_tests {
             caller_lease_epoch: None,
             caller_lease_token: None,
             local_device_id,
+            caller_tailnet_device_id: None,
             browser_actuator: None,
             browser_mutation_gate: None,
             browser_mutation_admission: None,
