@@ -884,6 +884,62 @@ async fn delete_tailnet_mcp(
     }
 }
 
+/// The `herdr_call` method a tailnet caller must never execute, if any.
+///
+/// Both terminal namespaces are checked because `mcp::handle` dispatches the
+/// explicit `herdr_mcp.core.*` observation/send namespace *before* the
+/// `herdr_mcp.terminal.*` namespace gate, so the readonly-only `terminal.*`
+/// remote admission never sees `herdr_mcp.core.terminals.send`
+/// (`runtime_adapter.rs` `herdr_core_explicit_readonly_call`).
+///
+/// The classification reuses the existing fail-closed `herdr_call` readonly
+/// predicate instead of a new write list: inside these two namespaces anything
+/// that is not provably replay-safe and side-effect free is a write, including
+/// unknown verbs and future methods.
+fn tailnet_refused_terminal_write_method(request: &Value) -> Option<&str> {
+    if request.get("method").and_then(Value::as_str) != Some("tools/call")
+        || request.pointer("/params/name").and_then(Value::as_str) != Some("herdr_call")
+    {
+        return None;
+    }
+    let method = request
+        .pointer("/params/arguments/method")
+        .and_then(Value::as_str)?;
+    if !crate::progressive_skills::is_terminal_namespace_method(method)
+        && !method.starts_with("herdr_mcp.core.")
+    {
+        return None;
+    }
+    (!mcp::is_read_only_client_request_method(method)).then_some(method)
+}
+
+/// The `herdr_mcp.terminal.*` remote gate's own refusal body
+/// (`terminal_remote_caller_refusal`) in the same `herdr_call` tool-result
+/// envelope: the body stays inside `result.content` and the envelope is never
+/// `isError`, exactly as an in-runtime refusal is returned.
+fn tailnet_terminal_write_refusal_response(
+    request: &Value,
+    method: &str,
+    transport: &'static str,
+    request_id: Option<&str>,
+    timing_ms: &Value,
+) -> Value {
+    let refusal = crate::terminal_router::terminal_remote_caller_refusal(method);
+    let text = serde_json::to_string(&refusal).unwrap_or_else(|_| "{}".to_owned());
+    let mut response = json!({
+        "jsonrpc": "2.0",
+        "id": request.get("id").cloned().unwrap_or(Value::Null),
+        "result": {"content": [{"type": "text", "text": text}]},
+    });
+    crate::observability::attach_tool_observability(
+        &mut response,
+        transport,
+        request_id,
+        timing_ms,
+    );
+    response
+}
+
 async fn post_tailnet_mcp(
     State(state): State<TailnetAppState>,
     ConnectInfo(peer): ConnectInfo<VerifiedTailnetPeer>,
@@ -1036,6 +1092,33 @@ async fn post_tailnet_mcp(
         .and_then(crate::observability::sanitize_request_id)
         .or_else(|| crate::observability::request_id_from_jsonrpc_id(request.get("id")));
     let context_request_id = wire_request_id.clone();
+
+    // Tailnet callers never reach a terminal write through `herdr_call`.
+    // `herdr_mcp.core.*` is dispatched in `mcp::handle` *ahead* of the
+    // `herdr_mcp.terminal.*` remote gate, so `herdr_mcp.core.terminals.send`
+    // is a terminal write the readonly-only `terminal.*` gate does not cover.
+    // Refuse it here — before any runtime dispatch, ledger entry, or backend
+    // socket interaction — with the exact `terminal.*` gate code and shape.
+    if let Some(refused_method) = tailnet_refused_terminal_write_method(&request) {
+        let finished_ms = epoch_ms();
+        let timing_ms =
+            crate::observability::timing_ms(0, 0, finished_ms.saturating_sub(started_at_ms));
+        let transport = transport_label(TransportKind::Tailnet);
+        let response = tailnet_terminal_write_refusal_response(
+            &request,
+            refused_method,
+            transport,
+            wire_request_id.as_deref(),
+            &timing_ms,
+        );
+        let mut http_response = if wants_sse(&headers, &request) {
+            sse_response(&response, None)
+        } else {
+            json_response(StatusCode::OK, &response)
+        };
+        attach_runtime_generation_header(&mut http_response);
+        return http_response;
+    }
 
     let blocking_state = state.app.clone();
     let blocking_request = request.clone();
@@ -2555,6 +2638,237 @@ mod tests {
             assert_eq!(lookup["ok"], true, "unscoped lookup failed: {lookup}");
             assert_eq!(lookup["task"]["task_id"], original_task_id);
             assert_eq!(dispatched_count.load(Ordering::SeqCst), 2);
+
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    /// A5e: a tailnet token never reaches a terminal write through `herdr_call`.
+    ///
+    /// `herdr_mcp.core.terminals.send` is dispatched in `mcp::handle` before the
+    /// `herdr_mcp.terminal.*` remote gate, so it used to execute for tailnet
+    /// callers. Refused at the tailnet admission layer with the same
+    /// `local_loopback_required` / `not_delivered` body and zero runtime
+    /// dispatch; readonly `herdr_mcp.core.*` methods keep working.
+    #[test]
+    fn tailnet_refuses_core_terminal_send_and_terminal_writes_before_dispatch() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        /// Restores `HC_SOCKET` on drop so a panicking assertion cannot leak the
+        /// fake core socket into a later test.
+        struct ScopedEnvVar {
+            key: &'static str,
+            previous: Option<std::ffi::OsString>,
+        }
+
+        impl ScopedEnvVar {
+            fn set(key: &'static str, value: &Path) -> Self {
+                let previous = std::env::var_os(key);
+                unsafe { std::env::set_var(key, value) };
+                Self { key, previous }
+            }
+        }
+
+        impl Drop for ScopedEnvVar {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.previous.take() {
+                        Some(previous) => std::env::set_var(self.key, previous),
+                        None => std::env::remove_var(self.key),
+                    }
+                }
+            }
+        }
+
+        run_with_env_lock(async {
+            let root = unique_test_dir("core-send");
+            let core_sock = std::env::temp_dir()
+                .join(format!("herdr-a5e-core-send-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&core_sock);
+            let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+            let listener = UnixListener::bind(&core_sock).unwrap();
+
+            // Every accepted connection and every non-hello core RPC is recorded,
+            // so "zero runtime dispatch" is an observed fact, not an inference.
+            let accepted = Arc::new(AtomicU64::new(0));
+            let core_methods = Arc::new(Mutex::new(Vec::<String>::new()));
+            let accepted_srv = accepted.clone();
+            let core_methods_srv = core_methods.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { break };
+                    accepted_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() {
+                        continue;
+                    }
+                    let Ok(hello_req) = serde_json::from_str::<Value>(line.trim()) else {
+                        continue;
+                    };
+                    let hello_reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": hello_req["id"],
+                        "result": {
+                            "generation": 1,
+                            "version": "0.1.22-test",
+                            "core": {"id": "core-a5e", "name": "a5e-core"},
+                            "framed": false,
+                            "methods": ["hello", "server.status", "terminal.send"],
+                            "features": ["framed"]
+                        }
+                    });
+                    writeln!(stream, "{hello_reply}").unwrap();
+                    stream.flush().unwrap();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            break;
+                        };
+                        let method = req["method"].as_str().unwrap_or_default().to_owned();
+                        core_methods_srv.lock().unwrap().push(method.clone());
+                        let result = match method.as_str() {
+                            "server.status" => {
+                                json!({"live": 1, "finished": 0, "pid": 1234, "uptime_ms": 50})
+                            }
+                            _ => json!({"turn": 7, "started": true, "status": "idle"}),
+                        };
+                        writeln!(
+                            stream,
+                            "{}",
+                            json!({"jsonrpc": "2.0", "id": req["id"], "result": result})
+                        )
+                        .unwrap();
+                        stream.flush().unwrap();
+                    }
+                }
+            });
+
+            // The `herdr_mcp.core.*` namespace resolves its socket from `HC_SOCKET`
+            // when the admitted selection carries none (ADR #768), so a tailnet
+            // token really can reach the explicit send path on an unpatched tree.
+            let _hc_socket = ScopedEnvVar::set("HC_SOCKET", &core_sock);
+
+            let harness = LiveTailnetHarness::start(
+                &root,
+                None,
+                json!({"workspaces": [], "panes": [], "agents": []}),
+            )
+            .await;
+            harness.ingest_initial_snapshot(1);
+            let token = harness.mint_token(1);
+
+            let herdr_call = |method: &'static str, params: Value| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": format!("a5e-{method}"),
+                    "method": "tools/call",
+                    "params": {
+                        "name": "herdr_call",
+                        "arguments": {"method": method, "params": params}
+                    }
+                })
+            };
+
+            // 1) The explicit core send is refused with the `terminal.*` gate body
+            //    and never reaches the core socket.
+            let (status, send_rpc) = harness
+                .post_mcp(
+                    &token,
+                    herdr_call(
+                        "herdr_mcp.core.terminals.send",
+                        json!({"terminal": "t1", "text": "rm -rf /tmp/a5e"}),
+                    ),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(send_rpc["result"]["transport"], "tailnet");
+            assert!(
+                send_rpc["result"].get("isError").is_none(),
+                "a herdr_call refusal keeps the in-runtime envelope: {send_rpc}"
+            );
+            let send_body = parse_tool_text(&send_rpc);
+            assert_eq!(send_body["ok"], false, "core send body: {send_body}");
+            assert_eq!(send_body["code"], "local_loopback_required");
+            assert_eq!(send_body["delivery_state"], "not_delivered");
+            assert_eq!(send_body["fallback_allowed"], false);
+            assert_eq!(send_body["retryable"], false);
+            assert_eq!(send_body["method"], "herdr_mcp.core.terminals.send");
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                0,
+                "refused core send must never connect to herdr-core"
+            );
+
+            // 2) Unknown write-shaped core verbs fail closed the same way.
+            let (status, unknown_rpc) = harness
+                .post_mcp(
+                    &token,
+                    herdr_call("herdr_mcp.core.terminals.kill", json!({"terminal": "t1"})),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            let unknown_body = parse_tool_text(&unknown_rpc);
+            assert_eq!(
+                unknown_body["ok"], false,
+                "unknown core verb: {unknown_body}"
+            );
+            assert_eq!(unknown_body["code"], "local_loopback_required");
+            assert_eq!(unknown_body["method"], "herdr_mcp.core.terminals.kill");
+            assert_eq!(accepted.load(Ordering::SeqCst), 0);
+
+            // 3) The `herdr_mcp.terminal.*` write namespace is refused pre-dispatch too.
+            let (status, terminal_rpc) = harness
+                .post_mcp(
+                    &token,
+                    herdr_call(
+                        "herdr_mcp.terminal.send",
+                        json!({"terminal": "t1", "text": "rm -rf /tmp/a5e"}),
+                    ),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            let terminal_body = parse_tool_text(&terminal_rpc);
+            assert_eq!(terminal_body["ok"], false, "terminal send: {terminal_body}");
+            assert_eq!(terminal_body["code"], "local_loopback_required");
+            assert_eq!(terminal_body["method"], "herdr_mcp.terminal.send");
+            assert_eq!(accepted.load(Ordering::SeqCst), 0);
+            assert!(core_methods.lock().unwrap().is_empty());
+
+            // 4) Every readonly `herdr_mcp.core.*` method stays admitted.
+            for method in [
+                crate::progressive_skills::CORE_STATUS_METHOD,
+                crate::progressive_skills::CORE_TERMINALS_LIST_METHOD,
+                crate::progressive_skills::CORE_TERMINALS_GET_METHOD,
+                crate::progressive_skills::CORE_TERMINALS_READ_METHOD,
+            ] {
+                assert!(
+                    tailnet_refused_terminal_write_method(&herdr_call(method, json!({}))).is_none(),
+                    "readonly core method {method} must stay admitted for tailnet callers"
+                );
+            }
+
+            // The readonly core path still executes end to end over the same socket.
+            let (status, status_rpc) = harness
+                .post_mcp(&token, herdr_call("herdr_mcp.core.status", json!({})))
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(status_rpc["result"]["transport"], "tailnet");
+            let status_body = parse_tool_text(&status_rpc);
+            assert_eq!(status_body["ok"], true, "core status body: {status_body}");
+            assert_eq!(status_body["runtime"], "herdr-core");
+            assert_eq!(status_body["live_terminals"], 1);
+            assert_eq!(accepted.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                core_methods.lock().unwrap().as_slice(),
+                ["server.status".to_owned()],
+                "only the readonly status RPC may reach herdr-core"
+            );
 
             let _ = std::fs::remove_dir_all(&root);
         });
