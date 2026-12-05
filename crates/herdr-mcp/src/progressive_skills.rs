@@ -3330,21 +3330,172 @@ mod tests {
         root
     }
 
+    /// Upper bound for one fake-server request, so a stalled client cannot grow
+    /// the receive buffer without limit.
+    const MAX_FAKE_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+    /// Per-read timeout: the peer may deliver the headers and the body in
+    /// separate packets, so a read stays bounded in time instead of blocking a
+    /// fake server forever when a client disappears mid-request.
+    const FAKE_REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Reads one complete HTTP request from `stream` and returns its body.
+    ///
+    /// A single `read()` is not enough here: a planning request carries every
+    /// skill and method criterion (~22 KiB), and the client may deliver the
+    /// request line, the headers, and the body in separate segments. Answering
+    /// (and closing) after the first segment leaves request bytes unread, so the
+    /// kernel resets the connection and the caller reports `network` instead of
+    /// receiving its advisory answers. The header is accumulated until
+    /// `\r\n\r\n`, then the body until the declared `Content-Length` (matched
+    /// case-insensitively) has arrived.
+    ///
+    /// This is the same contract `semantic.rs`'s capture server enforces
+    /// (#1132); the planning fakes kept the single-read shape that made
+    /// `planning_semantic_inference_is_explicitly_advisory_and_never_a_stop_gate`
+    /// fail under load.
+    fn read_fake_http_request(stream: &mut std::net::TcpStream) -> Option<String> {
+        use std::io::Read;
+        let _ = stream.set_read_timeout(Some(FAKE_REQUEST_READ_TIMEOUT));
+        let mut received = Vec::new();
+        let mut chunk = [0_u8; 8 * 1024];
+        let header_end = loop {
+            if let Some(index) = received.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index + 4;
+            }
+            if received.len() > MAX_FAKE_REQUEST_BYTES {
+                return None;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return None,
+                Ok(read) => received.extend_from_slice(&chunk[..read]),
+            }
+        };
+        let header = String::from_utf8_lossy(&received[..header_end]).to_string();
+        let content_length = header.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if !name.trim().eq_ignore_ascii_case("content-length") {
+                return None;
+            }
+            value.trim().parse::<usize>().ok()
+        });
+        let body_end = match content_length {
+            Some(length) => {
+                if length > MAX_FAKE_REQUEST_BYTES {
+                    return None;
+                }
+                while received.len() - header_end < length {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return None,
+                        Ok(read) => {
+                            received.extend_from_slice(&chunk[..read]);
+                            if received.len() - header_end > MAX_FAKE_REQUEST_BYTES {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                header_end + length
+            }
+            None => {
+                while received.len() - header_end <= MAX_FAKE_REQUEST_BYTES {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => received.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                received.len()
+            }
+        };
+        Some(String::from_utf8_lossy(&received[header_end..body_end]).to_string())
+    }
+
+    /// One-shot semantic decision fake that answers exactly one request.
     fn semantic_test_server(body: &'static str) -> String {
-        use std::io::{Read, Write};
+        semantic_test_server_capturing(body, None)
+    }
+
+    /// One-shot semantic decision fake that also records the request body it
+    /// read, so a test can prove the whole request arrived before the answer.
+    fn semantic_test_server_capturing(
+        body: &'static str,
+        captured: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+    ) -> String {
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 64 * 1024];
-            let _ = stream.read(&mut request);
+            let request = read_fake_http_request(&mut stream);
+            if let (Some(captured), Some(request)) = (captured, request)
+                && let Ok(mut captured) = captured.lock()
+            {
+                captured.push(request);
+            }
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            stream.write_all(response.as_bytes()).unwrap();
+            let _ = stream.write_all(response.as_bytes());
         });
         format!("http://127.0.0.1:{}/v1", address.port())
+    }
+
+    /// A repeating fake semantic server whose availability belongs to the test.
+    ///
+    /// The previous version stopped accepting two seconds after creation, so a
+    /// caller delayed by a loaded machine (or by a slow skill catalog read) got
+    /// `network` even though nothing it asserted had changed. Dropping the handle
+    /// stops the accept loop, so the server stays available for exactly as long
+    /// as the test holds it.
+    struct FakeSemanticServer {
+        port: u16,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl FakeSemanticServer {
+        fn url(&self) -> String {
+            format!("http://127.0.0.1:{}/v1", self.port)
+        }
+    }
+
+    impl Drop for FakeSemanticServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Fake semantic server that answers every request until the test drops it.
+    fn repeat_semantic_server(body: &'static str) -> FakeSemanticServer {
+        use std::io::{ErrorKind, Write};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        // The listener is non-blocking; the accepted stream is
+                        // read one request at a time, like a real server.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = read_fake_http_request(&mut stream);
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        FakeSemanticServer { port, stop }
     }
 
     fn write_semantic_test_config(config_dir: &std::path::Path, url: &str) {
@@ -4133,42 +4284,12 @@ mod tests {
         let deterministic_startable = no_config["startable_candidates"].clone();
         let deterministic_lifecycle = no_config["agent_lifecycle"].clone();
 
-        use std::io::{ErrorKind, Read, Write};
-        use std::net::TcpListener;
-        fn repeat_semantic_server(body: &'static str) -> u16 {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            std::thread::spawn(move || {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                while std::time::Instant::now() < deadline {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let mut request = [0_u8; 64 * 1024];
-                            let _ = stream.read(&mut request);
-                            let response = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            );
-                            let _ = stream.write_all(response.as_bytes());
-                        }
-                        Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                            std::thread::sleep(std::time::Duration::from_millis(5));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-            port
-        }
-        let port = repeat_semantic_server(
+        let route_server = repeat_semantic_server(
             r#"{"model":"jev-test","answers":{"requires_code_edit":{"type":"noul","noul":0.9},"requires_shell":{"type":"noul","noul":0.9},"requires_vision":{"type":"noul","noul":0.1},"destructive_production_mutation":{"type":"noul","noul":0.1},"delegates_other_workers":{"type":"noul","noul":0.1},"shared_runtime_state":{"type":"noul","noul":0.1},"independent_units":{"type":"choice","choice":"two","probabilities":{"two":0.9},"confidence":0.9},"reasoning_tier":{"type":"score","score":1.0,"probabilities":{"1":0.9},"confidence":0.9},"skill_route":{"type":"choice","choice":"agent-dispatch","probabilities":{"agent-dispatch":0.9},"confidence":0.9},"method_route":{"type":"choice","choice":"herdr_mcp.agent.closeout.advise","probabilities":{"herdr_mcp.agent.closeout.advise":0.9},"confidence":0.9},"agent_route":{"type":"choice","choice":"live:worker","probabilities":{"live:worker":0.9,"start:builder":0.1},"confidence":0.9}}}"#,
         );
-        let configured_semantic = SemanticService::test_decision_route(
-            "planning-agent-route",
-            &format!("http://127.0.0.1:{port}/v1"),
-        )
-        .unwrap();
+        let configured_semantic =
+            SemanticService::test_decision_route("planning-agent-route", &route_server.url())
+                .unwrap();
         let configured = service.planning_advise_method_with_inventory_and_semantic(
             &params,
             &planning_snapshot(),
@@ -4184,12 +4305,12 @@ mod tests {
         assert_eq!(configured["startable_candidates"], deterministic_startable);
         assert_eq!(configured["agent_lifecycle"], deterministic_lifecycle);
 
-        let invalid_port = repeat_semantic_server(
+        let invalid_server = repeat_semantic_server(
             r#"{"model":"jev-test","answers":{"requires_code_edit":{"type":"noul","noul":0.9},"requires_shell":{"type":"noul","noul":0.9},"requires_vision":{"type":"noul","noul":0.1},"destructive_production_mutation":{"type":"noul","noul":0.1},"delegates_other_workers":{"type":"noul","noul":0.1},"shared_runtime_state":{"type":"noul","noul":0.1},"independent_units":{"type":"choice","choice":"two","probabilities":{"two":0.9},"confidence":0.9},"reasoning_tier":{"type":"score","score":1.0,"probabilities":{"1":0.9},"confidence":0.9},"skill_route":{"type":"choice","choice":"agent-dispatch","probabilities":{"agent-dispatch":0.9},"confidence":0.9},"method_route":{"type":"choice","choice":"herdr_mcp.agent.closeout.advise","probabilities":{"herdr_mcp.agent.closeout.advise":0.9},"confidence":0.9},"agent_route":{"type":"choice","choice":"start:forbidden","probabilities":{"live:worker":0.9,"start:builder":0.1},"confidence":0.9}}}"#,
         );
         let invalid_semantic = SemanticService::test_decision_route(
             "planning-agent-route-invalid",
-            &format!("http://127.0.0.1:{invalid_port}/v1"),
+            &invalid_server.url(),
         )
         .unwrap();
         let invalid_route = service.planning_advise_method_with_inventory_and_semantic(
@@ -4313,7 +4434,9 @@ mod tests {
         assert_eq!(inferred["semantic"]["advisory_only"], true);
         assert_eq!(
             inferred["determinism"]["semantic_inferred_requirements"],
-            json!(["requires_code_edit"])
+            json!(["requires_code_edit"]),
+            "semantic={}",
+            inferred["semantic"]
         );
         assert_eq!(
             inferred["determinism"]["advice_basis"],
@@ -4359,6 +4482,52 @@ mod tests {
             "start_agent_then_dispatch"
         );
         assert_eq!(SEMANTIC_INFERABLE_KEYS.len(), 6);
+    }
+
+    /// The planning fake server must read the whole request before it answers.
+    ///
+    /// A planning request carries every skill and method criterion (~22 KiB), so
+    /// the client can deliver the header and the body in separate segments. This
+    /// pins the contract whose violation made
+    /// `planning_semantic_inference_is_explicitly_advisory_and_never_a_stop_gate`
+    /// fail under load: answering (and closing) after the first segment leaves
+    /// request bytes unread, the kernel resets the connection, and the caller
+    /// reports `network` with no advisory answers applied.
+    #[test]
+    fn planning_semantic_server_reads_the_whole_request_before_answering() {
+        use std::io::{Read, Write};
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let url = semantic_test_server_capturing("{}", Some(std::sync::Arc::clone(&captured)));
+        let address = url
+            .trim_start_matches("http://")
+            .trim_end_matches("/v1")
+            .to_owned();
+        let body = r#"{"state":{"task":"split request"}}"#;
+        let mut stream = std::net::TcpStream::connect(&address).unwrap();
+        stream
+            .write_all(
+                format!(
+                    "POST /v1 HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        // The body arrives in its own segment, after the server already holds
+        // the header: it must keep reading instead of answering and closing.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = stream.write_all(body.as_bytes());
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        assert_eq!(
+            captured.lock().unwrap().as_slice(),
+            [body.to_owned()],
+            "the fake server answered before the whole request arrived"
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "response={response}"
+        );
     }
 
     #[test]
@@ -4986,27 +5155,15 @@ mod tests {
         assert!(result.get("safe_to_reclaim").is_none());
         assert!(result.get("safe_to_delete").is_none());
 
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 16 * 1024];
-            let _ = stream.read(&mut request);
-            let body = r#"{"model":"jev-test","answers":{"closeout_state":{"type":"choice","choice":"claims_complete","probabilities":{"working":0.02,"claims_complete":0.9,"waiting_user":0.02,"blocked_external":0.02,"unclear":0.04},"confidence":0.9},"needs_human":{"type":"noul","noul":0.1},"task_completed":{"type":"noul","noul":0.95},"needs_followup":{"type":"noul","noul":0.1},"needs_handoff":{"type":"noul","noul":0.05}}}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(response.as_bytes()).unwrap();
-        });
+        let url = semantic_test_server(
+            r#"{"model":"jev-test","answers":{"closeout_state":{"type":"choice","choice":"claims_complete","probabilities":{"working":0.02,"claims_complete":0.9,"waiting_user":0.02,"blocked_external":0.02,"unclear":0.04},"confidence":0.9},"needs_human":{"type":"noul","noul":0.1},"task_completed":{"type":"noul","noul":0.95},"needs_followup":{"type":"noul","noul":0.1},"needs_handoff":{"type":"noul","noul":0.05}}}"#,
+        );
 
         let config_path = config_dir.join("config.json");
         std::fs::write(
             &config_path,
             format!(
-                r#"{{"semantic":{{"routes":[{{"name":"agent-closeout-advisory","protocol":"decision","url":"http://127.0.0.1:{port}/v1","model":"jev-test","api_key":"test"}}]}}}}"#
+                r#"{{"semantic":{{"routes":[{{"name":"agent-closeout-advisory","protocol":"decision","url":"{url}","model":"jev-test","api_key":"test"}}]}}}}"#
             ),
         )
         .unwrap();
