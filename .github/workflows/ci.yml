@@ -97,6 +97,8 @@ jobs:
           deno lint relay/deno
           deno check relay/deno/server.ts relay/deno/server_test.ts
           deno test --allow-read relay/deno/server_test.ts
+      - name: Deno Relay pairing TLS test
+        run: deno test --allow-read --allow-net relay/deno/pairing_tls_test.ts
       - name: New test policy
         env:
           TEST_POLICY_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}

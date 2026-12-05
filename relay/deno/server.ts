@@ -24,6 +24,30 @@ export const MAX_FRAME_BYTES = 1024 * 1024; // 1 MiB
 export const MAX_AUTH_HEX_LEN = 1024; // 512 bytes * 2 hex chars
 export const HEALTH_PROBE_TIMEOUT_MS = 3_000;
 export const MAX_HEALTH_RESPONSE_BYTES = 64 * 1024;
+export const PAIRING_RELAY_PATH_HEADER = "x-herdr-relay-path";
+export const PAIRING_RELAY_PATH_VALUE = "pairing.v1";
+export const MAX_PAIRING_BODY_BYTES = 8 * 1024; // 8 KiB
+export const MAX_PAIRING_RESPONSE_BYTES = 64 * 1024; // 64 KiB
+export const PAIRING_UPSTREAM_TIMEOUT_MS = 15_000;
+export const PAIRING_ALLOWED_HOSTS_ENV = "HERDR_RELAY_PAIRING_ALLOWED_HOSTS";
+/**
+ * Deployer-owned static allowlist of production Edge hosts served by the
+ * embedded relay pool (`default_embedded_relays` consumers). Override or clear
+ * via `HERDR_RELAY_PAIRING_ALLOWED_HOSTS` (comma-separated bare hostnames;
+ * empty string disables the pairing route while keeping WSS unchanged).
+ */
+export const DEFAULT_PAIRING_ALLOWED_UPSTREAMS: readonly string[] = [
+  "herdr-edge-prod.whshang.workers.dev",
+  "herdr-mcp.agentforme.cc.cd",
+];
+export const DEFAULT_PAIRING_RATE_LIMITS = {
+  windowMs: 60_000,
+  maxRequestsPerIpPerWindow: 10,
+  maxRequestsPerUpstreamPerWindow: 60,
+  maxGlobalConcurrency: 16,
+  maxUpstreamConcurrency: 8,
+  maxTrackedClients: 2_048,
+} as const;
 export const EXPECTED_RUNTIME_CONTRACT_EPOCH = 5;
 export const EXPECTED_RUNTIME_CONTRACT_HASH =
   "sha256:fb1925844e873f12b609232890788c6297474433ac4bc7f003d73b1a3a60f030";
@@ -55,6 +79,475 @@ const WORKERS_DEV_HOST_REGEX =
   /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.workers\.dev$/i;
 // Valid hex string: even length, <= 1024 chars
 const AUTH_HEX_REGEX = /^[0-9a-fA-F]+$/;
+// Strict bare DNS hostname (no scheme, port, path, wildcards, or userinfo)
+const BARE_HOSTNAME_REGEX =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const PAIRING_ALLOWED_BODY_KEYS = new Set(["pairing_id", "code", "name"]);
+
+export interface PairingRateLimitConfig {
+  windowMs?: number;
+  maxRequestsPerIpPerWindow?: number;
+  maxRequestsPerUpstreamPerWindow?: number;
+  maxGlobalConcurrency?: number;
+  maxUpstreamConcurrency?: number;
+  maxTrackedClients?: number;
+  now?: () => number;
+}
+
+export type PairingLeaseResult =
+  | { ok: true; release: () => void }
+  | { ok: false; retryAfterSeconds: number };
+
+export interface PairingRateLimiter {
+  acquire(clientIp: string, upstreamHost: string): PairingLeaseResult;
+}
+
+/**
+ * Create an in-memory per-IP, per-upstream, and global-concurrency limiter for
+ * the narrow pairing-consume route.
+ */
+export function createPairingRateLimiter(
+  config?: PairingRateLimitConfig,
+): PairingRateLimiter {
+  const windowMs = config?.windowMs ?? DEFAULT_PAIRING_RATE_LIMITS.windowMs;
+  const maxPerIp = config?.maxRequestsPerIpPerWindow ??
+    DEFAULT_PAIRING_RATE_LIMITS.maxRequestsPerIpPerWindow;
+  const maxPerUpstream = config?.maxRequestsPerUpstreamPerWindow ??
+    DEFAULT_PAIRING_RATE_LIMITS.maxRequestsPerUpstreamPerWindow;
+  const maxGlobalConcurrency = config?.maxGlobalConcurrency ??
+    DEFAULT_PAIRING_RATE_LIMITS.maxGlobalConcurrency;
+  const maxUpstreamConcurrency = config?.maxUpstreamConcurrency ??
+    DEFAULT_PAIRING_RATE_LIMITS.maxUpstreamConcurrency;
+  const maxTrackedClients = config?.maxTrackedClients ??
+    DEFAULT_PAIRING_RATE_LIMITS.maxTrackedClients;
+  const nowFn = config?.now ?? (() => Date.now());
+
+  const ipWindows = new Map<string, number[]>();
+  const upstreamWindows = new Map<string, number[]>();
+  const upstreamInFlight = new Map<string, number>();
+  let globalInFlight = 0;
+
+  function pruneWindow(timestamps: number[], cutoff: number): number[] {
+    let firstValid = 0;
+    while (firstValid < timestamps.length && timestamps[firstValid] <= cutoff) {
+      firstValid++;
+    }
+    return firstValid > 0 ? timestamps.slice(firstValid) : timestamps;
+  }
+
+  function pruneIdleBuckets(cutoff: number): void {
+    for (const [key, stamps] of ipWindows) {
+      const active = pruneWindow(stamps, cutoff);
+      if (active.length === 0) {
+        ipWindows.delete(key);
+      } else if (active !== stamps) {
+        ipWindows.set(key, active);
+      }
+    }
+    // Bound memory under distributed IP floods by evicting oldest buckets.
+    while (ipWindows.size > maxTrackedClients) {
+      const oldestKey = ipWindows.keys().next().value;
+      if (oldestKey === undefined) break;
+      ipWindows.delete(oldestKey);
+    }
+  }
+
+  return {
+    acquire(clientIp: string, upstreamHost: string): PairingLeaseResult {
+      const now = nowFn();
+      const cutoff = now - windowMs;
+
+      if (globalInFlight >= maxGlobalConcurrency) {
+        return { ok: false, retryAfterSeconds: 1 };
+      }
+      const hostInFlight = upstreamInFlight.get(upstreamHost) ?? 0;
+      if (hostInFlight >= maxUpstreamConcurrency) {
+        return { ok: false, retryAfterSeconds: 1 };
+      }
+
+      const ipStamps = pruneWindow(ipWindows.get(clientIp) ?? [], cutoff);
+      if (ipStamps.length >= maxPerIp) {
+        ipWindows.set(clientIp, ipStamps);
+        const retryMs = Math.max(1_000, ipStamps[0] + windowMs - now);
+        return { ok: false, retryAfterSeconds: Math.ceil(retryMs / 1_000) };
+      }
+
+      const hostStamps = pruneWindow(
+        upstreamWindows.get(upstreamHost) ?? [],
+        cutoff,
+      );
+      if (hostStamps.length >= maxPerUpstream) {
+        upstreamWindows.set(upstreamHost, hostStamps);
+        const retryMs = Math.max(1_000, hostStamps[0] + windowMs - now);
+        return { ok: false, retryAfterSeconds: Math.ceil(retryMs / 1_000) };
+      }
+
+      if (ipWindows.size >= maxTrackedClients && !ipWindows.has(clientIp)) {
+        pruneIdleBuckets(cutoff);
+      }
+
+      ipStamps.push(now);
+      ipWindows.set(clientIp, ipStamps);
+      hostStamps.push(now);
+      upstreamWindows.set(upstreamHost, hostStamps);
+
+      globalInFlight += 1;
+      upstreamInFlight.set(upstreamHost, hostInFlight + 1);
+      let released = false;
+      return {
+        ok: true,
+        release: () => {
+          if (released) return;
+          released = true;
+          globalInFlight = Math.max(0, globalInFlight - 1);
+          const current = upstreamInFlight.get(upstreamHost) ?? 0;
+          if (current <= 1) {
+            upstreamInFlight.delete(upstreamHost);
+          } else {
+            upstreamInFlight.set(upstreamHost, current - 1);
+          }
+        },
+      };
+    },
+  };
+}
+
+const defaultPairingRateLimiter = createPairingRateLimiter();
+
+export function normalizeBareHostname(raw: string): string | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 253 ||
+    trimmed.includes("%") ||
+    trimmed.includes(":") ||
+    trimmed.includes("@") ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    !BARE_HOSTNAME_REGEX.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function readEnvSafe(name: string): string | undefined {
+  try {
+    if (typeof Deno !== "undefined" && typeof Deno.env?.get === "function") {
+      return Deno.env.get(name);
+    }
+  } catch {
+    // Missing --allow-env permission falls back to static compiled defaults.
+  }
+  return undefined;
+}
+
+/**
+ * Resolve the static pairing upstream allowlist from explicit options, deployer
+ * env (`HERDR_RELAY_PAIRING_ALLOWED_HOSTS`), or compiled production defaults.
+ */
+export function resolvePairingAllowedHosts(
+  overrideHosts?: readonly string[],
+): Set<string> {
+  const rawList: readonly string[] = overrideHosts !== undefined
+    ? overrideHosts
+    : (() => {
+      const envVal = readEnvSafe(PAIRING_ALLOWED_HOSTS_ENV);
+      if (envVal === undefined) {
+        return DEFAULT_PAIRING_ALLOWED_UPSTREAMS;
+      }
+      return envVal.split(",");
+    })();
+
+  const allowed = new Set<string>();
+  for (const entry of rawList) {
+    const normalized = normalizeBareHostname(entry);
+    if (normalized !== null) {
+      allowed.add(normalized);
+    }
+  }
+  return allowed;
+}
+
+function pairingJsonResponse(
+  body: Record<string, unknown>,
+  status: number,
+  extraHeaders?: Record<string, string>,
+): Response {
+  const headers = new Headers({
+    "content-type": "application/json",
+    "cache-control": "no-store",
+    "pragma": "no-cache",
+    [PAIRING_RELAY_PATH_HEADER]: PAIRING_RELAY_PATH_VALUE,
+  });
+  if (extraHeaders) {
+    for (const [key, value] of Object.entries(extraHeaders)) {
+      headers.set(key, value);
+    }
+  }
+  return new Response(JSON.stringify(body), { status, headers });
+}
+
+function isPairingPath(pathname: string): boolean {
+  return pathname === "/v1/pairing" || pathname.startsWith("/v1/pairing/");
+}
+
+function hasValidJsonContentType(headerValue: string | null): boolean {
+  if (!headerValue) return false;
+  const parts = headerValue.split(";").map((part) => part.trim()).filter(
+    Boolean,
+  );
+  if (parts.length === 0 || parts[0].toLowerCase() !== "application/json") {
+    return false;
+  }
+  for (let i = 1; i < parts.length; i++) {
+    const eqIndex = parts[i].indexOf("=");
+    if (eqIndex < 0) return false;
+    const key = parts[i].slice(0, eqIndex).trim().toLowerCase();
+    const rawVal = parts[i].slice(eqIndex + 1).trim();
+    const val = rawVal.replace(/^"(.*)"$/, "$1").toLowerCase();
+    if (key === "charset" && val !== "utf-8" && val !== "utf8") {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function readStreamBounded(
+  stream: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+): Promise<
+  { ok: true; bytes: Uint8Array<ArrayBuffer> } | {
+    ok: false;
+    reason: "too_large" | "read_error";
+  }
+> {
+  if (!stream) {
+    return { ok: true, bytes: new Uint8Array(0) };
+  }
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, reason: "too_large" };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    await reader.cancel().catch(() => {});
+    return { ok: false, reason: "read_error" };
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+  const result = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, bytes: result };
+}
+
+function validatePairingPayload(bytes: Uint8Array): boolean {
+  if (bytes.byteLength === 0) return false;
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return false;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (
+    parsed === null || typeof parsed !== "object" || Array.isArray(parsed)
+  ) {
+    return false;
+  }
+  const record = parsed as Record<string, unknown>;
+  if (
+    typeof record.pairing_id !== "string" || typeof record.code !== "string"
+  ) {
+    return false;
+  }
+  if (record.name !== undefined && typeof record.name !== "string") {
+    return false;
+  }
+  for (const key of Object.keys(record)) {
+    if (!PAIRING_ALLOWED_BODY_KEYS.has(key)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Wrap a validated request body in a one-shot ReadableStream so Deno's HTTP
+ * client (reqwest/hyper) treats the request as non-replayable and never
+ * transparently retries a POST after a connection drops post-send.
+ */
+function createOneShotPairingBody(bytes: Uint8Array<ArrayBuffer>): {
+  stream: ReadableStream<Uint8Array<ArrayBuffer>>;
+  pullCount: () => number;
+} {
+  let pulls = 0;
+  const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    pull(controller) {
+      pulls += 1;
+      if (pulls === 1) {
+        controller.enqueue(bytes);
+        controller.close();
+        return;
+      }
+      controller.error(new Error("pairing request body already consumed"));
+    },
+  });
+  return {
+    stream,
+    pullCount: () => pulls,
+  };
+}
+
+/**
+ * Classify a fetch failure during pairing forwarding.
+ *
+ * Fail closed toward `"after_send_unknown"` (504 / `delivery_state: "unknown"`):
+ * return `"connect_before_send"` (502 / `delivery_state: "not_delivered"`) ONLY
+ * when the error proves DNS resolution failed or TCP connect was refused before
+ * any HTTP request bytes could be sent, regardless of whether an ambient proxy
+ * is in use. Generic `client error (Connect)`, TLS handshake errors/EOF, resets,
+ * timeouts, and all other failures conservatively return `"after_send_unknown"`.
+ */
+export function classifyPairingUpstreamError(
+  err: unknown,
+): "connect_before_send" | "after_send_unknown" {
+  if (!err || typeof err !== "object") {
+    return "after_send_unknown";
+  }
+  const name = "name" in err && typeof err.name === "string" ? err.name : "";
+  if (name === "AbortError" || name === "TimeoutError") {
+    return "after_send_unknown";
+  }
+  const code = "code" in err && typeof err.code === "string"
+    ? err.code.toUpperCase()
+    : "";
+  if (
+    code === "ECONNRESET" ||
+    code === "EPIPE" ||
+    code === "ETIMEDOUT" ||
+    code === "UND_ERR_HEADERS_TIMEOUT" ||
+    code === "UND_ERR_BODY_TIMEOUT" ||
+    code === "UND_ERR_SOCKET"
+  ) {
+    return "after_send_unknown";
+  }
+
+  const message =
+    ("message" in err && typeof err.message === "string" ? err.message : "")
+      .toLowerCase();
+  // Strip leading Deno/reqwest URL prefix so hostnames cannot match tokens.
+  const detail = message.replace(
+    /^error sending request(?: from [^\s]+)? for (?:url \([^)]*\)|https?:\/\/[^\s]+(?:\s+\([^)]*\))?):\s*/,
+    "",
+  );
+  if (
+    detail.includes("client error (sendrequest)") ||
+    detail.includes("connection reset") ||
+    detail.includes("broken pipe") ||
+    detail.includes("before message completed") ||
+    detail.includes("timed out") ||
+    detail.includes("timeout") ||
+    detail.includes("aborted") ||
+    detail.includes("tls handshake") ||
+    detail.includes("handshake eof") ||
+    detail.includes("invalid peer certificate") ||
+    detail.includes("unknown issuer") ||
+    detail.includes("unsuccessful tunnel")
+  ) {
+    return "after_send_unknown";
+  }
+  if (
+    code === "ECONNREFUSED" ||
+    code === "ENOTFOUND" ||
+    code === "EAI_AGAIN"
+  ) {
+    return "connect_before_send";
+  }
+  if (
+    detail.includes("dns error") ||
+    detail.includes("failed to lookup address") ||
+    detail.includes("connection refused") ||
+    detail.includes("econnrefused")
+  ) {
+    return "connect_before_send";
+  }
+  return "after_send_unknown";
+}
+
+export type RelayRemoteAddr =
+  | { hostname?: string }
+  | { transport: string };
+
+function resolvePairingClientIp(
+  options?: {
+    clientIp?: string;
+    remoteAddr?: RelayRemoteAddr;
+  },
+): string {
+  if (options?.clientIp && options.clientIp.trim().length > 0) {
+    return options.clientIp.trim();
+  }
+  const remoteAddr = options?.remoteAddr;
+  if (
+    remoteAddr &&
+    "hostname" in remoteAddr &&
+    typeof remoteAddr.hostname === "string" &&
+    remoteAddr.hostname.trim().length > 0
+  ) {
+    return remoteAddr.hostname.trim();
+  }
+  return "unknown";
+}
+
+function resolvePairingUpstreamUrl(
+  upstreamHost: string,
+  overrides?: Readonly<Record<string, string>>,
+): string | null {
+  const override = overrides?.[upstreamHost];
+  if (override !== undefined) {
+    let parsed: URL;
+    try {
+      parsed = new URL(override);
+    } catch {
+      return null;
+    }
+    if (
+      parsed.protocol !== "https:" ||
+      (parsed.pathname !== "/" && parsed.pathname !== "") ||
+      parsed.search !== "" ||
+      parsed.hash !== "" ||
+      parsed.username !== "" ||
+      parsed.password !== ""
+    ) {
+      return null;
+    }
+    return `${parsed.origin}/devices/pairings/consume`;
+  }
+  return `https://${upstreamHost}/devices/pairings/consume`;
+}
 
 export interface ValidationSuccess {
   ok: true;
@@ -562,20 +1055,343 @@ export function bindRelaySockets(
   };
 }
 
+export interface HandleRequestOptions {
+  allowLoopbackForTest?: boolean;
+  mockUpstreamPort?: number;
+  mockHealthPort?: number;
+  mockFetch?: typeof fetch;
+  mockUpstreamFactory?: (url: string, protocols: string[]) => WebSocket;
+  pathPrefix?: string;
+  waitUntil?: (promise: Promise<unknown>) => void;
+  remoteAddr?: RelayRemoteAddr;
+  clientIp?: string;
+  pairingAllowedHosts?: readonly string[];
+  pairingUpstreamOriginOverrides?: Readonly<Record<string, string>>;
+  pairingFetch?: typeof fetch;
+  pairingHttpClient?: unknown;
+  pairingUpstreamTimeoutMs?: number;
+  pairingRateLimiter?: PairingRateLimiter;
+}
+
+async function handlePairingConsumeRequest(
+  req: Request,
+  url: URL,
+  options?: HandleRequestOptions,
+): Promise<Response> {
+  if (req.method !== "POST") {
+    await req.body?.cancel().catch(() => {});
+    return pairingJsonResponse(
+      {
+        ok: false,
+        code: "method_not_allowed",
+        delivery_state: "not_delivered",
+      },
+      405,
+      { allow: "POST" },
+    );
+  }
+
+  // Reject any query string, including a bare trailing `?`.
+  if (url.search !== "" || req.url.split("#")[0].includes("?")) {
+    await req.body?.cancel().catch(() => {});
+    return pairingJsonResponse(
+      {
+        ok: false,
+        code: "query_not_allowed",
+        delivery_state: "not_delivered",
+      },
+      400,
+    );
+  }
+
+  // Exact path shape: /v1/pairing/<edge-host>/consume (no trailing slash or extra segments).
+  const parts = url.pathname.split("/");
+  if (
+    parts.length !== 5 ||
+    parts[0] !== "" ||
+    parts[1] !== "v1" ||
+    parts[2] !== "pairing" ||
+    parts[3].length === 0 ||
+    parts[4] !== "consume"
+  ) {
+    await req.body?.cancel().catch(() => {});
+    return pairingJsonResponse(
+      {
+        ok: false,
+        code: "invalid_pairing_path",
+        delivery_state: "not_delivered",
+      },
+      400,
+    );
+  }
+
+  const upstreamHost = normalizeBareHostname(parts[3]);
+  const allowedHosts = resolvePairingAllowedHosts(options?.pairingAllowedHosts);
+  if (upstreamHost === null || !allowedHosts.has(upstreamHost)) {
+    await req.body?.cancel().catch(() => {});
+    return pairingJsonResponse(
+      {
+        ok: false,
+        code: "pairing_upstream_not_allowed",
+        delivery_state: "not_delivered",
+      },
+      403,
+    );
+  }
+
+  if (!hasValidJsonContentType(req.headers.get("content-type"))) {
+    await req.body?.cancel().catch(() => {});
+    return pairingJsonResponse(
+      {
+        ok: false,
+        code: "unsupported_media_type",
+        delivery_state: "not_delivered",
+      },
+      415,
+    );
+  }
+
+  const contentLengthHeader = req.headers.get("content-length");
+  if (contentLengthHeader !== null) {
+    const trimmedLength = contentLengthHeader.trim();
+    if (!/^\d+$/.test(trimmedLength)) {
+      await req.body?.cancel().catch(() => {});
+      return pairingJsonResponse(
+        {
+          ok: false,
+          code: "bad_request",
+          delivery_state: "not_delivered",
+        },
+        400,
+      );
+    }
+    if (Number(trimmedLength) > MAX_PAIRING_BODY_BYTES) {
+      await req.body?.cancel().catch(() => {});
+      return pairingJsonResponse(
+        {
+          ok: false,
+          code: "payload_too_large",
+          delivery_state: "not_delivered",
+        },
+        413,
+      );
+    }
+  }
+
+  const bodyRead = await readStreamBounded(req.body, MAX_PAIRING_BODY_BYTES);
+  if (!bodyRead.ok) {
+    if (bodyRead.reason === "too_large") {
+      return pairingJsonResponse(
+        {
+          ok: false,
+          code: "payload_too_large",
+          delivery_state: "not_delivered",
+        },
+        413,
+      );
+    }
+    return pairingJsonResponse(
+      {
+        ok: false,
+        code: "bad_request",
+        delivery_state: "not_delivered",
+      },
+      400,
+    );
+  }
+
+  if (!validatePairingPayload(bodyRead.bytes)) {
+    return pairingJsonResponse(
+      {
+        ok: false,
+        code: "bad_request",
+        delivery_state: "not_delivered",
+      },
+      400,
+    );
+  }
+
+  const upstreamUrl = resolvePairingUpstreamUrl(
+    upstreamHost,
+    options?.pairingUpstreamOriginOverrides,
+  );
+  if (upstreamUrl === null) {
+    return pairingJsonResponse(
+      {
+        ok: false,
+        code: "pairing_upstream_not_allowed",
+        delivery_state: "not_delivered",
+      },
+      403,
+    );
+  }
+
+  const limiter = options?.pairingRateLimiter ?? defaultPairingRateLimiter;
+  const clientIp = resolvePairingClientIp(options);
+  const lease = limiter.acquire(clientIp, upstreamHost);
+  if (!lease.ok) {
+    return pairingJsonResponse(
+      {
+        ok: false,
+        code: "pairing_rate_limited",
+        delivery_state: "not_delivered",
+      },
+      429,
+      { "retry-after": String(lease.retryAfterSeconds) },
+    );
+  }
+
+  const controller = new AbortController();
+  const timeoutMs = options?.pairingUpstreamTimeoutMs ??
+    PAIRING_UPSTREAM_TIMEOUT_MS;
+  const timeoutId = setTimeout(
+    () =>
+      controller.abort(new DOMException("upstream timeout", "TimeoutError")),
+    timeoutMs,
+  );
+
+  try {
+    // Strict outbound header allowlist: never forward caller Authorization,
+    // Cookie, X-Forwarded-*, or other caller-controlled headers.
+    const outboundHeaders = new Headers({
+      "content-type": "application/json",
+      "accept": "application/json",
+      "user-agent": `${RELAY_SERVICE_NAME}/${RELAY_SERVICE_VERSION}`,
+    });
+
+    const fetchFn = options?.pairingFetch ?? fetch;
+    const oneShotBody = createOneShotPairingBody(bodyRead.bytes);
+    const fetchInit: RequestInit & { client?: unknown } = {
+      method: "POST",
+      headers: outboundHeaders,
+      body: oneShotBody.stream,
+      redirect: "manual",
+      signal: controller.signal,
+    };
+    if (options?.pairingHttpClient !== undefined) {
+      fetchInit.client = options.pairingHttpClient;
+    }
+
+    let upstreamRes: Response;
+    try {
+      upstreamRes = await fetchFn(upstreamUrl, fetchInit);
+    } catch (err) {
+      const kind = classifyPairingUpstreamError(err);
+      if (kind === "connect_before_send") {
+        return pairingJsonResponse(
+          {
+            ok: false,
+            code: "relay_upstream_unreachable",
+            delivery_state: "not_delivered",
+          },
+          502,
+        );
+      }
+      return pairingJsonResponse(
+        {
+          ok: false,
+          code: "relay_upstream_unknown",
+          delivery_state: "unknown",
+        },
+        504,
+      );
+    }
+
+    // Defense-in-depth: if the body stream was ever pulled more than once,
+    // never pass through a subsequent upstream status.
+    if (oneShotBody.pullCount() > 1) {
+      await upstreamRes.body?.cancel().catch(() => {});
+      return pairingJsonResponse(
+        {
+          ok: false,
+          code: "relay_upstream_unknown",
+          delivery_state: "unknown",
+        },
+        504,
+      );
+    }
+
+    // Never follow or relay 3xx redirects.
+    if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
+      await upstreamRes.body?.cancel().catch(() => {});
+      return pairingJsonResponse(
+        {
+          ok: false,
+          code: "relay_upstream_redirect_not_allowed",
+          delivery_state: "unknown",
+        },
+        504,
+      );
+    }
+
+    const upstreamContentLength = upstreamRes.headers.get("content-length");
+    if (
+      upstreamContentLength !== null &&
+      Number.isFinite(Number(upstreamContentLength)) &&
+      Number(upstreamContentLength) > MAX_PAIRING_RESPONSE_BYTES
+    ) {
+      await upstreamRes.body?.cancel().catch(() => {});
+      return pairingJsonResponse(
+        {
+          ok: false,
+          code: "relay_upstream_response_too_large",
+          delivery_state: "unknown",
+        },
+        504,
+      );
+    }
+
+    const responseRead = await readStreamBounded(
+      upstreamRes.body,
+      MAX_PAIRING_RESPONSE_BYTES,
+    );
+    if (!responseRead.ok) {
+      if (responseRead.reason === "too_large") {
+        return pairingJsonResponse(
+          {
+            ok: false,
+            code: "relay_upstream_response_too_large",
+            delivery_state: "unknown",
+          },
+          504,
+        );
+      }
+      return pairingJsonResponse(
+        {
+          ok: false,
+          code: "relay_upstream_unknown",
+          delivery_state: "unknown",
+        },
+        504,
+      );
+    }
+
+    const responseHeaders = new Headers({
+      "cache-control": "no-store",
+      "pragma": "no-cache",
+      [PAIRING_RELAY_PATH_HEADER]: PAIRING_RELAY_PATH_VALUE,
+    });
+    const upstreamContentType = upstreamRes.headers.get("content-type");
+    if (upstreamContentType) {
+      responseHeaders.set("content-type", upstreamContentType);
+    }
+
+    return new Response(responseRead.bytes, {
+      status: upstreamRes.status,
+      headers: responseHeaders,
+    });
+  } finally {
+    clearTimeout(timeoutId);
+    lease.release();
+  }
+}
+
 /**
  * Handle incoming HTTP & WebSocket requests in Deno.
  */
 export async function handleRequest(
   req: Request,
-  options?: {
-    allowLoopbackForTest?: boolean;
-    mockUpstreamPort?: number;
-    mockHealthPort?: number;
-    mockFetch?: typeof fetch;
-    mockUpstreamFactory?: (url: string, protocols: string[]) => WebSocket;
-    pathPrefix?: string;
-    waitUntil?: (promise: Promise<unknown>) => void;
-  },
+  options?: HandleRequestOptions,
 ): Promise<Response> {
   const url = new URL(req.url);
   if (options?.pathPrefix) {
@@ -606,6 +1422,11 @@ export async function handleRequest(
         },
       },
     );
+  }
+
+  // Narrow first-time pairing consume route: POST /v1/pairing/<edge-host>/consume
+  if (isPairingPath(url.pathname)) {
+    return await handlePairingConsumeRequest(req, url, options);
   }
 
   // Reject non-GET
@@ -713,6 +1534,10 @@ if (typeof Deno !== "undefined" && import.meta.main) {
   // @ts-ignore: Deno runtime API
   const port = parseInt(Deno.env.get("PORT") || "8000", 10);
   // @ts-ignore: Deno runtime API
-  Deno.serve({ port }, (req: Request) => handleRequest(req));
+  Deno.serve(
+    { port },
+    (req: Request, info: Deno.ServeHandlerInfo) =>
+      handleRequest(req, { remoteAddr: info.remoteAddr }),
+  );
   console.log(`[herdr-relay-deno] listening on :${port}`);
 }
