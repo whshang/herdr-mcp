@@ -33,29 +33,20 @@ use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const DIRECT_TOKEN_PREFIX_TAG: &str = "dt1";
-// Snapshot ingestion constants/helpers below are called by Link private delivery in A5c
-// and exercised directly in A5a tests.
-#[allow(dead_code)]
 pub const DIRECT_SNAPSHOT_PREFIX_TAG: &str = "ds1";
 pub const DIRECT_TOKEN_ID_PREFIX: &str = "dtok_";
 
 pub const MAX_DIRECT_TOKEN_TTL_MS: u64 = 60 * 60 * 1000;
-#[allow(dead_code)]
 pub const DIRECT_REVOCATION_SNAPSHOT_TTL_MS: u64 = 5 * 60 * 1000;
 pub const DIRECT_TOKEN_CLOCK_SKEW_MS: u64 = 60 * 1000;
-#[allow(dead_code)]
 pub const SNAPSHOT_CLOCK_SKEW_MS: u64 = 60 * 1000;
 pub const REVOCATION_SYNC_MAX_AGE_MS: u64 = 5 * 60 * 1000;
 pub const REFRESH_REQUEST_MIN_INTERVAL_MS: u64 = 5 * 1000;
 
-#[allow(dead_code)]
 pub const MAX_REVOKED_TOKEN_DIGESTS: usize = 256;
-#[allow(dead_code)]
 pub const MAX_REVOKED_CALLER_DEVICE_IDS: usize = 1024;
-#[allow(dead_code)]
 pub const MAX_KEYRING_KEYS: usize = 16;
 
-#[allow(dead_code)]
 const ED25519_RAW_PUBLIC_KEY_BYTES: usize = 32;
 const ED25519_SIGNATURE_BYTES: usize = 64;
 
@@ -156,7 +147,6 @@ pub enum DirectTokenVerifyError {
     InvalidClaims,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotIngestError {
     Malformed,
@@ -178,6 +168,68 @@ pub enum SnapshotIngestError {
     },
     InvalidKeyring(String),
     PersistenceFailed(String),
+}
+
+impl SnapshotIngestError {
+    pub fn status_and_code(&self) -> (StatusCode, &'static str, &'static str) {
+        match self {
+            Self::Malformed => (
+                StatusCode::BAD_REQUEST,
+                "tailnet_snapshot_malformed",
+                "malformed revocation snapshot envelope",
+            ),
+            Self::BadKid => (
+                StatusCode::UNAUTHORIZED,
+                "tailnet_snapshot_unknown_kid",
+                "revocation snapshot key id is not in keyring",
+            ),
+            Self::BadSignature => (
+                StatusCode::UNAUTHORIZED,
+                "tailnet_snapshot_bad_signature",
+                "revocation snapshot signature verification failed",
+            ),
+            Self::InvalidSnapshot => (
+                StatusCode::BAD_REQUEST,
+                "tailnet_snapshot_invalid",
+                "revocation snapshot payload failed validation",
+            ),
+            Self::TargetDeviceMismatch => (
+                StatusCode::FORBIDDEN,
+                "tailnet_snapshot_target_mismatch",
+                "revocation snapshot target_device_id does not match this runtime",
+            ),
+            Self::ClockSkewExceeded => (
+                StatusCode::BAD_REQUEST,
+                "tailnet_snapshot_clock_skew",
+                "revocation snapshot issued_at_ms exceeds 60s clock skew window",
+            ),
+            Self::Expired => (
+                StatusCode::BAD_REQUEST,
+                "tailnet_snapshot_expired",
+                "revocation snapshot valid_until_ms has expired",
+            ),
+            Self::SeqRollback { .. } => (
+                StatusCode::CONFLICT,
+                "tailnet_snapshot_seq_rollback",
+                "revocation snapshot revocation_seq rolled back below persisted floor",
+            ),
+            Self::ReplayedOrStale { .. } => (
+                StatusCode::CONFLICT,
+                "tailnet_snapshot_replayed",
+                "revocation snapshot is identical to or older than the latest accepted snapshot",
+            ),
+            Self::InvalidKeyring(_) => (
+                StatusCode::BAD_REQUEST,
+                "tailnet_snapshot_invalid_keyring",
+                "revocation snapshot keyring is invalid",
+            ),
+            Self::PersistenceFailed(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tailnet_snapshot_persistence_failed",
+                "failed to persist revocation sequence floor",
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,7 +269,7 @@ impl TailnetAdmissionError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevocationStateSummary {
     pub initialized: bool,
     pub target_device_active: Option<bool>,
@@ -242,7 +294,6 @@ pub fn is_direct_token_id(value: &str) -> bool {
     hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-#[allow(dead_code)]
 pub fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
@@ -271,7 +322,6 @@ pub fn sha256_hex(input: &[u8]) -> String {
     out
 }
 
-#[allow(dead_code)]
 pub fn parse_verifying_keyring(
     public_keys: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, VerifyingKey>, String> {
@@ -330,7 +380,6 @@ pub fn validate_direct_token_claims(claims: &DirectTokenClaims) -> bool {
     true
 }
 
-#[allow(dead_code)]
 pub fn validate_direct_revocation_snapshot(snapshot: &DirectRevocationSnapshot) -> bool {
     if snapshot.v != 1 {
         return false;
@@ -432,7 +481,6 @@ pub fn verify_direct_token(
 
 /// Verify an Edge-signed revocation snapshot (`ds1.<snapshot>.<sig>`) against
 /// the Ed25519 keyring and wall-clock time.
-#[allow(dead_code)]
 pub fn verify_revocation_snapshot(
     envelope: &str,
     keyring: &BTreeMap<String, VerifyingKey>,
@@ -512,13 +560,10 @@ struct ActiveSnapshot {
 
 struct AdmissionInner {
     keyring: BTreeMap<String, VerifyingKey>,
-    #[allow(dead_code)]
     public_key_digests: BTreeMap<String, String>,
     active: Option<ActiveSnapshot>,
     highest_seen_revocation_seq: u64,
-    #[allow(dead_code)]
     highest_seen_issued_at_ms: u64,
-    #[allow(dead_code)]
     has_seen_any_snapshot: bool,
     last_refresh_request_mono_ms: Option<u64>,
 }
@@ -526,7 +571,6 @@ struct AdmissionInner {
 /// Shared tailnet authentication & revocation state for one runtime process.
 pub struct TailnetAdmissionState {
     local_device_id: String,
-    #[allow(dead_code)]
     floor_path: Option<PathBuf>,
     clock: Arc<dyn TailnetClock>,
     inner: RwLock<AdmissionInner>,
@@ -572,7 +616,7 @@ impl TailnetAdmissionState {
     }
 
     /// Pin/replace the Edge Ed25519 verification keyring (`kid` -> raw 32B base64url).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn set_public_keys(
         &self,
         public_keys: &BTreeMap<String, String>,
@@ -593,7 +637,6 @@ impl TailnetAdmissionState {
     /// When `public_keys` is provided (for example from a fresh Edge `/sync`
     /// delivery), the new keyring is validated and atomically adopted ONLY if
     /// the envelope verifies and passes all monotonicity checks.
-    #[allow(dead_code)]
     pub fn ingest_snapshot_envelope(
         &self,
         envelope: &str,
@@ -845,7 +888,6 @@ impl TailnetAdmissionState {
     }
 }
 
-#[allow(dead_code)]
 fn compute_key_digests(public_keys: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     public_keys
         .iter()
@@ -905,7 +947,6 @@ fn load_revocation_floor(
     ))
 }
 
-#[allow(dead_code)]
 fn persist_revocation_floor(path: &Path, record: &PersistedRevocationFloor) -> Result<(), String> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};

@@ -36,7 +36,7 @@ use axum::routing::{get, post};
 use futures_util::stream;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::env;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -51,6 +51,16 @@ const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_BROWSER_REGISTRY_REQUEST_BYTES: usize = 512 * 1024;
 const MAX_BROWSER_RESULT_TEXT_BYTES: usize = 256 * 1024;
 const MAX_BROWSER_ACTUATION_RESULT_BYTES: usize = 64 * 1024;
+const MAX_TAILNET_SYNC_BODY_BYTES: usize = 256 * 1024;
+/// Loopback-only private runtime route for Link to deliver raw Edge-signed
+/// `ds1` revocation snapshots + Ed25519 public key sets (DG-1 option B).
+/// Mounted ONLY on the loopback TCP router; never on `tailnet_router`,
+/// `candidate_router` / trusted Unix extension IPC, relay, or `herdr_call`.
+pub(crate) const TAILNET_PRIVATE_REVOCATION_SYNC_PATH: &str = "/internal/tailnet/revocation-sync";
+/// Loopback-only private runtime route for Link to read the runtime's
+/// verified tailnet listener/revocation state before calling Edge
+/// `POST /devices/tailnet-binding` or on-demand refresh (DG-1 option B).
+pub(crate) const TAILNET_PRIVATE_STATE_PATH: &str = "/internal/tailnet/state";
 const RUNTIME_GENERATION_HEADER: &str = "x-herdr-runtime-generation";
 /// 1.2 S0: correlation id for one forwarded runtime request. The link copies the
 /// Edge frame's `request_id` here; the runtime echoes it in the result envelope
@@ -457,9 +467,7 @@ pub fn serve_candidate(
             admitted_config,
             tailnet_status: tailnet_status.clone(),
         };
-        let app = candidate_router(state.clone());
-
-        let tailnet_supervisor = if tailnet_config.enabled
+        let (tailnet_admission, tailnet_supervisor) = if tailnet_config.enabled
             && crate::tailnet_localapi::is_whois_platform_supported()
             && let Some(device_id) = local_device_id.clone()
         {
@@ -471,16 +479,30 @@ pub fn serve_candidate(
             )?);
             let local_api: Arc<dyn crate::tailnet_localapi::TailscaleLocalApi> =
                 Arc::new(crate::tailnet_localapi::SystemTailscaleLocalApi::new());
-            Some(tailnet::TailnetListenerSupervisor::spawn(
+            let supervisor = tailnet::TailnetListenerSupervisor::spawn(
                 state.clone(),
                 tailnet_config.clone(),
-                admission,
+                admission.clone(),
                 local_api,
                 tailnet_status.clone(),
-            ))
+            );
+            (Some(admission), Some(supervisor))
         } else {
-            None
+            (None, None)
         };
+
+        let tailnet_private_state = TailnetPrivateState {
+            bearer_token: state.bearer_token.clone(),
+            listen_port: state.listen_port,
+            runtime_generation: state.runtime_generation.clone(),
+            instance_label: runtime_meta::runtime_instance_label(),
+            local_device_id: state.local_device_id.clone(),
+            runtime_backend: state.runtime_backend.clone(),
+            admitted_config: state.admitted_config.clone(),
+            tailnet_status: tailnet_status.clone(),
+            tailnet_admission,
+        };
+        let app = loopback_candidate_router(state.clone(), tailnet_private_state);
 
         #[cfg(unix)]
         let extension_ipc = if let Some(socket_path) = env::var_os("HERDR_EXTENSION_IPC_SOCKET") {
@@ -532,6 +554,254 @@ pub fn serve_candidate(
         tcp_result.map_err(|error| format!("candidate HTTP server failed: {error}"))?;
         Ok(ExitCode::SUCCESS)
     })
+}
+
+/// State for the loopback-only private tailnet control entry (DG-1 option B).
+///
+/// Kept separate from `AppState` and `candidate_router` so that:
+/// - Trusted Unix extension IPC (`candidate_router`) never mounts these routes.
+/// - `tailnet_router` never mounts these routes.
+/// - `serve_candidate` shares the exact same `Arc<TailnetAdmissionState>`
+///   between `TailnetListenerSupervisor` and `POST /internal/tailnet/revocation-sync`.
+#[derive(Clone)]
+pub(crate) struct TailnetPrivateState {
+    pub(crate) bearer_token: Arc<[u8]>,
+    pub(crate) listen_port: u16,
+    pub(crate) runtime_generation: Option<String>,
+    pub(crate) instance_label: String,
+    pub(crate) local_device_id: Option<String>,
+    pub(crate) runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
+    pub(crate) admitted_config: crate::runtime_adapter::AdmittedBackendConfig,
+    pub(crate) tailnet_status: Arc<RwLock<tailnet::TailnetRuntimeStatus>>,
+    pub(crate) tailnet_admission: Option<Arc<crate::tailnet_auth::TailnetAdmissionState>>,
+}
+
+/// Router served ONLY on the loopback TCP listener (`127.0.0.1:<runtime_port>`).
+/// Merges the standard candidate routes with the loopback-private tailnet sync
+/// routes so trusted Unix extension IPC (`candidate_router`) and `tailnet_router`
+/// never expose `/internal/tailnet/*`.
+fn loopback_candidate_router(state: AppState, tailnet_private: TailnetPrivateState) -> Router {
+    candidate_router(state).merge(tailnet_private_router(tailnet_private))
+}
+
+fn tailnet_private_router(private_state: TailnetPrivateState) -> Router {
+    Router::new()
+        .route(
+            TAILNET_PRIVATE_REVOCATION_SYNC_PATH,
+            post(post_internal_tailnet_revocation_sync),
+        )
+        .route(TAILNET_PRIVATE_STATE_PATH, get(get_internal_tailnet_state))
+        .with_state(private_state)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TailnetRevocationSyncRequest {
+    snapshot_envelope: String,
+    #[serde(default)]
+    public_keys: Option<BTreeMap<String, String>>,
+}
+
+fn strict_single_bearer_authorized(headers: &HeaderMap, token: &[u8]) -> bool {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = first.to_str() else {
+        return false;
+    };
+    let Some(provided) = raw.strip_prefix("Bearer ") else {
+        return false;
+    };
+    !provided.is_empty() && constant_time_eq(provided.as_bytes(), token)
+}
+
+fn verify_tailnet_private_entry_request(
+    state: &TailnetPrivateState,
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+) -> Option<Response> {
+    if let Err(message) = crate::runtime_adapter::verify_admitted_backend_config(
+        &state.runtime_backend,
+        &state.admitted_config,
+    ) {
+        return Some(json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "ok": false,
+                "code": "backend_admission_failed",
+                "error": message,
+            }),
+        ));
+    }
+    // Must arrive over a real loopback TCP socket (Unix IPC has peer_addr == None).
+    let Some(peer) = peer_addr else {
+        return Some(json_response(
+            StatusCode::FORBIDDEN,
+            &json!({
+                "ok": false,
+                "code": "tailnet_private_entry_loopback_only",
+                "error": "private tailnet sync entry requires a loopback TCP peer",
+            }),
+        ));
+    };
+    if !peer.ip().to_canonical().is_loopback() {
+        return Some(json_response(
+            StatusCode::FORBIDDEN,
+            &json!({
+                "ok": false,
+                "code": "tailnet_private_entry_loopback_only",
+                "error": "private tailnet sync entry requires a loopback TCP peer",
+            }),
+        ));
+    }
+    if !is_loopback_host_header(headers, state.listen_port) {
+        return Some(json_response(
+            StatusCode::FORBIDDEN,
+            &json!({
+                "ok": false,
+                "code": "tailnet_private_entry_forbidden",
+                "error": "private tailnet sync entry requires a loopback Host header matching the listening port",
+            }),
+        ));
+    }
+    // Never accept browser cross-origin requests, relayed frames, or Edge forwarding headers.
+    if headers.contains_key(ORIGIN)
+        || headers.contains_key(TRANSPORT_HEADER)
+        || headers
+            .keys()
+            .any(|name| name.as_str().starts_with("x-herdr-edge-"))
+    {
+        return Some(json_response(
+            StatusCode::FORBIDDEN,
+            &json!({
+                "ok": false,
+                "code": "tailnet_private_entry_forbidden",
+                "error": "private tailnet sync entry refuses Origin, relay, and Edge forwarding headers",
+            }),
+        ));
+    }
+    // Mandatory exact single Bearer token; no unauthenticated loopback bypass.
+    if !strict_single_bearer_authorized(headers, &state.bearer_token) {
+        return Some(json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({
+                "ok": false,
+                "code": "tailnet_private_entry_unauthorized",
+                "error": "valid local runtime bearer token is required",
+            }),
+        ));
+    }
+    None
+}
+
+async fn post_internal_tailnet_revocation_sync(
+    State(state): State<TailnetPrivateState>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = verify_tailnet_private_entry_request(&state, &headers, peer_addr) {
+        return response;
+    }
+    if body.len() > MAX_TAILNET_SYNC_BODY_BYTES {
+        return json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &json!({
+                "ok": false,
+                "code": "payload_too_large",
+                "error": "revocation sync payload exceeds size limit",
+            }),
+        );
+    }
+    let payload: TailnetRevocationSyncRequest = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({
+                    "ok": false,
+                    "code": "tailnet_snapshot_malformed",
+                    "error": "revocation sync body must contain only snapshot_envelope and optional public_keys",
+                }),
+            );
+        }
+    };
+    let Some(admission) = state.tailnet_admission.as_ref() else {
+        return json_response(
+            StatusCode::CONFLICT,
+            &json!({
+                "ok": false,
+                "code": "tailnet_not_enabled",
+                "error": "tailnet admission is not enabled on this runtime",
+            }),
+        );
+    };
+
+    match admission.ingest_snapshot_envelope(
+        payload.snapshot_envelope.trim(),
+        payload.public_keys.as_ref(),
+    ) {
+        Ok(snapshot) => {
+            if let Ok(mut guard) = state.tailnet_status.write() {
+                guard.revocation_initialized = true;
+                guard.revocation_seq = Some(snapshot.revocation_seq);
+            }
+            let summary = admission.summary();
+            json_response(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "revocation_seq": snapshot.revocation_seq,
+                    "target_device_active": snapshot.target_device_active,
+                    "issued_at_ms": snapshot.issued_at_ms,
+                    "valid_until_ms": snapshot.valid_until_ms,
+                    "revocation": summary,
+                }),
+            )
+        }
+        Err(err) => {
+            let (status, code, message) = err.status_and_code();
+            json_response(
+                status,
+                &json!({
+                    "ok": false,
+                    "code": code,
+                    "error": message,
+                }),
+            )
+        }
+    }
+}
+
+async fn get_internal_tailnet_state(
+    State(state): State<TailnetPrivateState>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = verify_tailnet_private_entry_request(&state, &headers, peer_addr) {
+        return response;
+    }
+    let tailnet_view = state
+        .tailnet_status
+        .read()
+        .map(|guard| serde_json::to_value(&*guard).unwrap_or_else(|_| json!({"state": "unknown"})))
+        .unwrap_or_else(|_| json!({"state": "unknown"}));
+    let revocation = state.tailnet_admission.as_ref().map(|a| a.summary());
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "device_id": state.local_device_id,
+            "runtime_generation": state.runtime_generation,
+            "instance": state.instance_label,
+            "tailnet": tailnet_view,
+            "revocation": revocation,
+        }),
+    )
 }
 
 fn candidate_router(state: AppState) -> Router {
@@ -4395,6 +4665,217 @@ fn persistent_sse_response() -> Response {
         .header("x-accel-buffering", HeaderValue::from_static("no"))
         .body(Body::from_stream(events))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Test-only isolated runtime harness that mirrors `serve_candidate` wiring:
+/// - Loopback TCP listener mounting `loopback_candidate_router` (with the
+///   loopback-private tailnet revocation sync & state routes),
+/// - Tailnet TCP listener mounting `tailnet::tailnet_router` via
+///   `tailnet::BoundedTailnetListener::new_for_local_test` sharing the exact
+///   same `Arc<TailnetAdmissionState>`,
+/// - Optional trusted Unix extension IPC listener mounting `candidate_router`
+///   with `trusted_extension_ipc = true` (verifying `/internal/tailnet/*` is
+///   unreachable from trusted IPC).
+#[cfg(test)]
+pub(crate) struct IsolatedTailnetRuntimeForSyncTest {
+    pub(crate) loopback_addr: SocketAddr,
+    pub(crate) tailnet_addr: SocketAddr,
+    pub(crate) expected_tailnet_host: String,
+    pub(crate) runtime_token: String,
+    pub(crate) admission: Arc<crate::tailnet_auth::TailnetAdmissionState>,
+    pub(crate) tailnet_status: Arc<RwLock<tailnet::TailnetRuntimeStatus>>,
+    #[cfg(unix)]
+    pub(crate) extension_ipc_socket: std::path::PathBuf,
+    loopback_task: tokio::task::JoinHandle<()>,
+    tailnet_task: tokio::task::JoinHandle<()>,
+    #[cfg(unix)]
+    extension_ipc_task: Option<(
+        tokio::task::JoinHandle<()>,
+        crate::extension_ipc::ExtensionIpcSocket,
+    )>,
+}
+
+#[cfg(test)]
+impl IsolatedTailnetRuntimeForSyncTest {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn(
+        root: &std::path::Path,
+        target_device_id: &str,
+        self_node_stable_id: &str,
+        self_user_id: &str,
+        advertised_tailnet_ip: Ipv4Addr,
+        advertised_tailnet_port: u16,
+        synthetic_caller_ip: Ipv4Addr,
+        runtime_generation: &str,
+        instance_label: &str,
+        clock: Arc<dyn crate::tailnet_auth::TailnetClock>,
+        local_api: Arc<dyn crate::tailnet_localapi::TailscaleLocalApi>,
+    ) -> Self {
+        runtime_started_at_ms();
+        let runtime_token = "a5c1-isolated-runtime-token".to_owned();
+        let snapshot = json!({
+            "workspaces": [],
+            "panes": [],
+            "agents": []
+        });
+        let client = HerdrClient::new(root.join("missing-herdr.sock"));
+        let cache = Arc::new(EventCache::from_snapshot_for_test(snapshot));
+        let state_store = Arc::new(Mutex::new(
+            StateStore::open_in_dir(root, "state-a5c1").unwrap(),
+        ));
+        let prompt =
+            PromptRegistry::with_runtime(state_store.clone(), cache.clone(), client.clone());
+
+        let loopback_listener =
+            tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .unwrap();
+        let loopback_addr = loopback_listener.local_addr().unwrap();
+
+        let tailnet_listener =
+            tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .unwrap();
+        let tailnet_addr = tailnet_listener.local_addr().unwrap();
+
+        let floor_path = root.join(crate::tailnet_auth::REVOCATION_FLOOR_FILE_NAME);
+        let admission = Arc::new(
+            crate::tailnet_auth::TailnetAdmissionState::new(
+                target_device_id.to_owned(),
+                Some(floor_path),
+                clock.clone(),
+            )
+            .unwrap(),
+        );
+        let tailnet_status = Arc::new(RwLock::new(tailnet::TailnetRuntimeStatus::listening(
+            advertised_tailnet_ip,
+            advertised_tailnet_port,
+            self_node_stable_id.to_owned(),
+            self_user_id.to_owned(),
+            false,
+            None,
+        )));
+
+        let app_state = AppState {
+            client,
+            cache,
+            exec: ExecRegistry::new(root.join("exec")).unwrap(),
+            prompt,
+            skill: SkillService::new(),
+            state_store,
+            sessions: SessionRegistry::default(),
+            activity: McpActivityRegistry::default(),
+            bearer_token: Arc::<[u8]>::from(runtime_token.as_bytes().to_vec()),
+            trusted_extension_ipc: false,
+            listen_port: loopback_addr.port(),
+            runtime_generation: Some(runtime_generation.to_owned()),
+            local_device_id: Some(target_device_id.to_owned()),
+            browser_actuation: BrowserActuationBroker::default(),
+            browser_mutation_gate: Arc::new(RwLock::new(())),
+            browser_mutation_admission: Arc::new(BrowserMutationAdmission::default()),
+            runtime_backend: crate::test_env::tui_backend_selection(),
+            admitted_config: crate::test_env::pinned_tui_admission(root),
+            tailnet_status: tailnet_status.clone(),
+        };
+
+        let tailnet_private_state = TailnetPrivateState {
+            bearer_token: app_state.bearer_token.clone(),
+            listen_port: app_state.listen_port,
+            runtime_generation: app_state.runtime_generation.clone(),
+            instance_label: instance_label.to_owned(),
+            local_device_id: app_state.local_device_id.clone(),
+            runtime_backend: app_state.runtime_backend.clone(),
+            admitted_config: app_state.admitted_config.clone(),
+            tailnet_status: tailnet_status.clone(),
+            tailnet_admission: Some(admission.clone()),
+        };
+        let loopback_app = loopback_candidate_router(app_state.clone(), tailnet_private_state);
+        let loopback_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                loopback_listener,
+                loopback_app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let expected_tailnet_host = format!("{advertised_tailnet_ip}:{}", tailnet_addr.port());
+        let bounded = tailnet::BoundedTailnetListener::new_for_local_test(
+            tailnet_listener,
+            synthetic_caller_ip,
+            local_api.clone(),
+            self_user_id.to_owned(),
+            clock,
+        )
+        .unwrap();
+        let tailnet_state = tailnet::TailnetAppState::new(
+            app_state.clone(),
+            admission.clone(),
+            local_api,
+            self_user_id.to_owned(),
+            expected_tailnet_host.clone(),
+        );
+        let tailnet_app = tailnet::tailnet_router(tailnet_state);
+        let tailnet_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                bounded,
+                tailnet_app
+                    .into_make_service_with_connect_info::<crate::tailnet_auth::VerifiedTailnetPeer>(
+                    ),
+            )
+            .await;
+        });
+
+        #[cfg(unix)]
+        let (extension_ipc_socket, extension_ipc_task) = {
+            let socket_path = root.join("ext.sock");
+            let (ext_listener, guard) = ExtensionIpcSocket::bind(&socket_path).await.unwrap();
+            let bounded_ext =
+                BoundedExtensionIpcListener::new(ext_listener, EXTENSION_IPC_FRAME_TIMEOUT)
+                    .unwrap();
+            let mut ext_state = app_state.clone();
+            ext_state.trusted_extension_ipc = true;
+            let ext_app = candidate_router(ext_state);
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(bounded_ext, ext_app).await;
+            });
+            (socket_path, Some((task, guard)))
+        };
+
+        Self {
+            loopback_addr,
+            tailnet_addr,
+            expected_tailnet_host,
+            runtime_token,
+            admission,
+            tailnet_status,
+            #[cfg(unix)]
+            extension_ipc_socket,
+            loopback_task,
+            tailnet_task,
+            #[cfg(unix)]
+            extension_ipc_task,
+        }
+    }
+
+    pub(crate) fn set_tailnet_stopped(&self, state: &'static str, reason_code: &'static str) {
+        if let Ok(mut guard) = self.tailnet_status.write() {
+            let summary = self.admission.summary();
+            let mut stopped = tailnet::TailnetRuntimeStatus::stopped(state, reason_code);
+            stopped.revocation_initialized = summary.initialized;
+            stopped.revocation_seq = summary.revocation_seq;
+            *guard = stopped;
+        }
+    }
+
+    pub(crate) fn shutdown(mut self) {
+        self.loopback_task.abort();
+        self.tailnet_task.abort();
+        #[cfg(unix)]
+        if let Some((task, guard)) = self.extension_ipc_task.take() {
+            task.abort();
+            drop(guard);
+        }
+    }
 }
 
 /// Test-only constructor for the real browser actuation broker. The mcp-level
