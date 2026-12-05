@@ -3348,7 +3348,7 @@ User path:\n\
   herdr-mcp qualification <lock|unlock|status>  (hold the runtime generation during release qualification)\n\
   herdr-mcp worker bootstrap  (macOS/Linux/Windows first device; guided Cloudflare Worker + enrollment bootstrap)\n\
   herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]  (macOS/Linux/Windows enrolled device; creates pairing or exact-device credential recovery)\n  herdr-mcp worker credential-repair prepare|apply|finalize  (advanced headless repair; device secret never leaves the target machine)\n\
-  herdr-mcp worker connect <pairing-address> [--name NAME]  (macOS/Linux/Windows; uses the platform credential store and reads the 6-digit code as visible interactive terminal input (or one stdin line), never argv)\n\
+  herdr-mcp worker connect <pairing-address> [--name NAME] [--pairing-via-relay]  (macOS/Linux/Windows; uses the platform credential store and reads the 6-digit code as visible interactive terminal input (or one stdin line), never argv)\n\
   herdr-mcp worker update  (existing fleet; release-matched in-place Edge reconcile)\n\
   herdr-mcp device list  (non-secret enrolled-device inventory; worker list is an alias)\n\
   herdr-mcp connector list  (enrolled-device credential; non-secret connector inventory)\n\
@@ -6241,9 +6241,9 @@ mod tests {
             text.contains("metadata only - never file contents, environment values or secrets")
         );
         assert!(text.contains("worker bootstrap  (macOS/Linux/Windows first device"));
-        assert!(
-            text.contains("worker connect <pairing-address> [--name NAME]  (macOS/Linux/Windows")
-        );
+        assert!(text.contains(
+            "worker connect <pairing-address> [--name NAME] [--pairing-via-relay]  (macOS/Linux/Windows"
+        ));
         assert!(text.contains("worker credential-repair prepare|apply|finalize"));
         let worker = worker_help();
         assert!(worker.contains(

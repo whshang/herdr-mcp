@@ -301,16 +301,7 @@ impl EdgeHttpClient {
         host: &str,
         ips: &[IpAddr],
     ) -> Result<Self, String> {
-        let mut url = proxy
-            .url
-            .parse::<url::Url>()
-            .map_err(|_| "cannot parse bootstrap SOCKS proxy URL".to_owned())?;
-        if !matches!(url.scheme(), "socks5" | "socks5h") {
-            return Err("trusted-DNS bootstrap fallback requires a SOCKS5 proxy".to_owned());
-        }
-        url.set_scheme("socks5")
-            .map_err(|_| "cannot configure local-DNS SOCKS5 proxy".to_owned())?;
-        let proxy_url = url.to_string();
+        let proxy_url = local_dns_socks_proxy_url(proxy)?;
         Self::build(Some(&proxy_url), Some((host, ips)))
     }
 
@@ -318,31 +309,23 @@ impl EdgeHttpClient {
         proxy_url: Option<&str>,
         resolved_host: Option<(&str, &[IpAddr])>,
     ) -> Result<Self, String> {
-        let mut builder = reqwest::blocking::Client::builder().timeout(HTTP_TIMEOUT);
-        if proxy_url.is_none() {
-            builder = builder.no_proxy();
-        }
-        if let Some(proxy_url) = proxy_url {
-            let proxy = reqwest::Proxy::all(proxy_url)
-                .map_err(|error| format!("cannot configure bootstrap Edge proxy: {error}"))?;
-            builder = builder.proxy(proxy);
-        }
-        if let Some((host, ips)) = resolved_host {
-            if ips.is_empty() {
-                return Err("trusted DNS returned no usable Worker address".to_owned());
-            }
-            let addrs = ips
-                .iter()
-                .copied()
-                .map(|ip| SocketAddr::new(ip, 443))
-                .collect::<Vec<_>>();
-            builder = builder.resolve_to_addrs(host, &addrs);
-        }
-        let client = builder
-            .build()
-            .map_err(|error| format!("cannot create bootstrap Edge client: {error}"))?;
+        let client =
+            build_edge_reqwest_client(proxy_url, resolved_host, &EdgeClientProfile::standard())?;
         Ok(Self { client })
     }
+}
+
+fn local_dns_socks_proxy_url(proxy: &crate::link::proxy::ResolvedProxy) -> Result<String, String> {
+    let mut url = proxy
+        .url
+        .parse::<url::Url>()
+        .map_err(|_| "cannot parse bootstrap SOCKS proxy URL".to_owned())?;
+    if !matches!(url.scheme(), "socks5" | "socks5h") {
+        return Err("trusted-DNS bootstrap fallback requires a SOCKS5 proxy".to_owned());
+    }
+    url.set_scheme("socks5")
+        .map_err(|_| "cannot configure local-DNS SOCKS5 proxy".to_owned())?;
+    Ok(url.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -373,6 +356,8 @@ pub(crate) struct PairingClientOptions {
     pub(crate) extra_root_ca_pem: Option<Vec<u8>>,
     #[cfg(test)]
     pub(crate) dns_overrides: Vec<(String, Vec<SocketAddr>)>,
+    #[cfg(test)]
+    pub(crate) test_proxy_url: Option<String>,
 }
 
 impl PairingClientOptions {
@@ -385,6 +370,80 @@ impl PairingClientOptions {
             extra_root_ca_pem: None,
             #[cfg(test)]
             dns_overrides: Vec::new(),
+            #[cfg(test)]
+            test_proxy_url: None,
+        }
+    }
+}
+
+struct EdgeClientProfile<'a> {
+    connect_timeout: Option<Duration>,
+    request_timeout: Duration,
+    disable_redirects: bool,
+    allow_system_fallbacks: bool,
+    proxy_error_label: &'static str,
+    client_error_label: &'static str,
+    #[cfg(test)]
+    extra_root_ca_pem: Option<&'a [u8]>,
+    #[cfg(test)]
+    dns_overrides: &'a [(String, Vec<SocketAddr>)],
+    #[cfg(test)]
+    test_proxy_url: Option<&'a str>,
+    #[cfg(not(test))]
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> EdgeClientProfile<'a> {
+    fn standard() -> Self {
+        Self {
+            connect_timeout: None,
+            request_timeout: HTTP_TIMEOUT,
+            disable_redirects: false,
+            allow_system_fallbacks: true,
+            proxy_error_label: "bootstrap Edge",
+            client_error_label: "bootstrap Edge",
+            #[cfg(test)]
+            extra_root_ca_pem: None,
+            #[cfg(test)]
+            dns_overrides: &[],
+            #[cfg(test)]
+            test_proxy_url: None,
+            #[cfg(not(test))]
+            _phantom: std::marker::PhantomData,
+        }
+    }
+
+    #[cfg(test)]
+    fn standard_with_test_overrides(options: &'a PairingClientOptions) -> Self {
+        Self {
+            connect_timeout: None,
+            request_timeout: HTTP_TIMEOUT,
+            disable_redirects: false,
+            allow_system_fallbacks: options.allow_system_fallbacks,
+            proxy_error_label: "bootstrap Edge",
+            client_error_label: "bootstrap Edge",
+            extra_root_ca_pem: options.extra_root_ca_pem.as_deref(),
+            dns_overrides: &options.dns_overrides,
+            test_proxy_url: options.test_proxy_url.as_deref(),
+        }
+    }
+
+    fn pairing(options: &'a PairingClientOptions) -> Self {
+        Self {
+            connect_timeout: Some(options.connect_timeout),
+            request_timeout: options.request_timeout,
+            disable_redirects: true,
+            allow_system_fallbacks: options.allow_system_fallbacks,
+            proxy_error_label: "pairing Edge",
+            client_error_label: "pairing HTTP",
+            #[cfg(test)]
+            extra_root_ca_pem: options.extra_root_ca_pem.as_deref(),
+            #[cfg(test)]
+            dns_overrides: &options.dns_overrides,
+            #[cfg(test)]
+            test_proxy_url: options.test_proxy_url.as_deref(),
+            #[cfg(not(test))]
+            _phantom: std::marker::PhantomData,
         }
     }
 }
@@ -392,24 +451,31 @@ impl PairingClientOptions {
 pub(crate) fn build_pairing_http_client(
     options: &PairingClientOptions,
 ) -> Result<reqwest::blocking::Client, String> {
-    build_pairing_http_client_with(None, None, options)
+    build_edge_reqwest_client(None, None, &EdgeClientProfile::pairing(options))
 }
 
-fn build_pairing_http_client_with(
+fn build_edge_reqwest_client(
     proxy_url: Option<&str>,
     resolved_host: Option<(&str, &[IpAddr])>,
-    options: &PairingClientOptions,
+    profile: &EdgeClientProfile<'_>,
 ) -> Result<reqwest::blocking::Client, String> {
-    let mut builder = reqwest::blocking::Client::builder()
-        .connect_timeout(options.connect_timeout)
-        .timeout(options.request_timeout)
-        .redirect(reqwest::redirect::Policy::none());
+    let mut builder = reqwest::blocking::Client::builder().timeout(profile.request_timeout);
+    if let Some(connect_timeout) = profile.connect_timeout {
+        builder = builder.connect_timeout(connect_timeout);
+    }
+    if profile.disable_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
     if proxy_url.is_none() {
         builder = builder.no_proxy();
     }
     if let Some(proxy_url) = proxy_url {
-        let proxy = reqwest::Proxy::all(proxy_url)
-            .map_err(|error| format!("cannot configure pairing Edge proxy: {error}"))?;
+        let proxy = reqwest::Proxy::all(proxy_url).map_err(|error| {
+            format!(
+                "cannot configure {} proxy: {error}",
+                profile.proxy_error_label
+            )
+        })?;
         builder = builder.proxy(proxy);
     }
     if let Some((host, ips)) = resolved_host {
@@ -425,18 +491,21 @@ fn build_pairing_http_client_with(
     }
     #[cfg(test)]
     {
-        if let Some(ca_pem) = options.extra_root_ca_pem.as_deref() {
+        if let Some(ca_pem) = profile.extra_root_ca_pem {
             let cert = reqwest::Certificate::from_pem(ca_pem)
                 .map_err(|error| format!("cannot load test root CA certificate: {error}"))?;
             builder = builder.add_root_certificate(cert);
         }
-        for (host, addrs) in &options.dns_overrides {
+        for (host, addrs) in profile.dns_overrides {
             builder = builder.resolve_to_addrs(host, addrs);
         }
     }
-    builder
-        .build()
-        .map_err(|error| format!("cannot create pairing HTTP client: {error}"))
+    builder.build().map_err(|error| {
+        format!(
+            "cannot create {} client: {error}",
+            profile.client_error_label
+        )
+    })
 }
 
 fn error_chain_has_tls_failure(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -3665,8 +3734,7 @@ fn create_and_consume_first_pairing(
         device_secret: required_string(&payload, "device_secret")?,
         recovered_existing: false,
         credential_persisted: false,
-        pairing_via_relay: false,
-        pairing_relay_id: None,
+        pairing_transport: None,
     })
 }
 
@@ -3907,64 +3975,87 @@ fn verify_health(
     }
 }
 
-pub(crate) fn client_for_edge_origin_for_pairing(
+enum EdgeOriginSelectionError<E> {
+    Probe(E),
+    Build(String),
+    InvalidOrigin(String),
+    Exhausted(String),
+}
+
+fn select_edge_origin_client<E, P, R, M>(
     edge_origin: &str,
-    options: &PairingClientOptions,
-) -> Result<reqwest::blocking::Client, EdgePreflightError> {
-    let direct = build_pairing_http_client(options).map_err(|message| EdgePreflightError {
-        kind: EdgePreflightFailureKind::OtherTransport,
-        message,
-    })?;
-    match probe_edge_transport_for_pairing(&direct, edge_origin) {
+    profile: &EdgeClientProfile<'_>,
+    probe: P,
+    may_retry: R,
+    into_message: M,
+) -> Result<reqwest::blocking::Client, EdgeOriginSelectionError<E>>
+where
+    P: Fn(&reqwest::blocking::Client, &str) -> Result<(), E>,
+    R: Fn(&E) -> bool,
+    M: Fn(E) -> String,
+{
+    let direct =
+        build_edge_reqwest_client(None, None, profile).map_err(EdgeOriginSelectionError::Build)?;
+    match probe(&direct, edge_origin) {
         Ok(()) => Ok(direct),
-        Err(error) if error.kind != EdgePreflightFailureKind::UnreachableBeforeSend => Err(error),
+        Err(error) if !may_retry(&error) => Err(EdgeOriginSelectionError::Probe(error)),
         Err(error) => {
-            let mut last_transport_error = error.message;
-            if !options.allow_system_fallbacks {
-                return Err(EdgePreflightError {
-                    kind: EdgePreflightFailureKind::UnreachableBeforeSend,
-                    message: last_transport_error,
-                });
+            let mut last_transport_error = into_message(error);
+
+            let proxy_url = {
+                #[cfg(test)]
+                {
+                    profile.test_proxy_url.map(str::to_owned).or_else(|| {
+                        profile
+                            .allow_system_fallbacks
+                            .then(crate::link::proxy::resolve_link_proxy)
+                            .flatten()
+                            .map(|proxy| proxy.url)
+                    })
+                }
+                #[cfg(not(test))]
+                {
+                    profile
+                        .allow_system_fallbacks
+                        .then(crate::link::proxy::resolve_link_proxy)
+                        .flatten()
+                        .map(|proxy| proxy.url)
+                }
+            };
+
+            if let Some(proxy_url) = proxy_url {
+                let proxied = build_edge_reqwest_client(Some(proxy_url.as_str()), None, profile)
+                    .map_err(EdgeOriginSelectionError::Build)?;
+                match probe(&proxied, edge_origin) {
+                    Ok(()) => return Ok(proxied),
+                    Err(error) if !may_retry(&error) => {
+                        return Err(EdgeOriginSelectionError::Probe(error));
+                    }
+                    Err(error) => last_transport_error = into_message(error),
+                }
             }
 
-            if let Some(proxy) = crate::link::proxy::resolve_link_proxy() {
-                let proxied =
-                    build_pairing_http_client_with(Some(proxy.url.as_str()), None, options)
-                        .map_err(|message| EdgePreflightError {
-                            kind: EdgePreflightFailureKind::OtherTransport,
-                            message,
-                        })?;
-                match probe_edge_transport_for_pairing(&proxied, edge_origin) {
-                    Ok(()) => return Ok(proxied),
-                    Err(error) if error.kind != EdgePreflightFailureKind::UnreachableBeforeSend => {
-                        return Err(error);
-                    }
-                    Err(error) => last_transport_error = error.message,
-                }
+            if !profile.allow_system_fallbacks {
+                return Err(EdgeOriginSelectionError::Exhausted(last_transport_error));
             }
 
             match trusted_dns_direct_ips(edge_origin) {
                 Ok(Some((host, ips))) => {
-                    let resolved = build_pairing_http_client_with(
+                    let resolved = build_edge_reqwest_client(
                         None,
                         Some((host.as_str(), ips.as_slice())),
-                        options,
+                        profile,
                     )
-                    .map_err(|message| EdgePreflightError {
-                        kind: EdgePreflightFailureKind::OtherTransport,
-                        message,
-                    })?;
-                    match probe_edge_transport_for_pairing(&resolved, edge_origin) {
+                    .map_err(EdgeOriginSelectionError::Build)?;
+                    match probe(&resolved, edge_origin) {
                         Ok(()) => {
                             report_workers_dev_repair_available(edge_origin);
                             return Ok(resolved);
                         }
-                        Err(error)
-                            if error.kind != EdgePreflightFailureKind::UnreachableBeforeSend =>
-                        {
-                            return Err(error);
+                        Err(error) if !may_retry(&error) => {
+                            return Err(EdgeOriginSelectionError::Probe(error));
                         }
-                        Err(error) => last_transport_error = error.message,
+                        Err(error) => last_transport_error = into_message(error),
                     }
                 }
                 Ok(None) => {}
@@ -3976,51 +4067,27 @@ pub(crate) fn client_for_edge_origin_for_pairing(
             }
 
             if let Some(socks) = crate::link::proxy::resolve_link_socks_proxy() {
-                let host = edge_origin_host(edge_origin).map_err(|message| EdgePreflightError {
-                    kind: EdgePreflightFailureKind::HttpOrValidation,
-                    message,
-                })?;
+                let host = edge_origin_host(edge_origin)
+                    .map_err(EdgeOriginSelectionError::InvalidOrigin)?;
                 if host.ends_with(".workers.dev") {
-                    let proxied = EdgeHttpClient::via_proxy(&socks).map_err(|message| {
-                        EdgePreflightError {
-                            kind: EdgePreflightFailureKind::OtherTransport,
-                            message,
-                        }
-                    })?;
+                    let proxied = EdgeHttpClient::via_proxy(&socks)
+                        .map_err(EdgeOriginSelectionError::Build)?;
                     match resolve_trusted_worker_ips(&proxied, &host) {
                         Ok(ips) => {
-                            let mut url =
-                                socks
-                                    .url
-                                    .parse::<url::Url>()
-                                    .map_err(|_| EdgePreflightError {
-                                        kind: EdgePreflightFailureKind::OtherTransport,
-                                        message: "cannot parse bootstrap SOCKS proxy URL"
-                                            .to_owned(),
-                                    })?;
-                            if matches!(url.scheme(), "socks5" | "socks5h")
-                                && url.set_scheme("socks5").is_ok()
-                            {
-                                let proxy_url = url.to_string();
-                                let resolved = build_pairing_http_client_with(
-                                    Some(&proxy_url),
-                                    Some((host.as_str(), ips.as_slice())),
-                                    options,
-                                )
-                                .map_err(|message| EdgePreflightError {
-                                    kind: EdgePreflightFailureKind::OtherTransport,
-                                    message,
-                                })?;
-                                match probe_edge_transport_for_pairing(&resolved, edge_origin) {
-                                    Ok(()) => return Ok(resolved),
-                                    Err(error)
-                                        if error.kind
-                                            != EdgePreflightFailureKind::UnreachableBeforeSend =>
-                                    {
-                                        return Err(error);
-                                    }
-                                    Err(error) => last_transport_error = error.message,
+                            let proxy_url = local_dns_socks_proxy_url(&socks)
+                                .map_err(EdgeOriginSelectionError::Build)?;
+                            let resolved = build_edge_reqwest_client(
+                                Some(&proxy_url),
+                                Some((host.as_str(), ips.as_slice())),
+                                profile,
+                            )
+                            .map_err(EdgeOriginSelectionError::Build)?;
+                            match probe(&resolved, edge_origin) {
+                                Ok(()) => return Ok(resolved),
+                                Err(error) if !may_retry(&error) => {
+                                    return Err(EdgeOriginSelectionError::Probe(error));
                                 }
+                                Err(error) => last_transport_error = into_message(error),
                             }
                         }
                         Err(error) => {
@@ -4032,12 +4099,38 @@ pub(crate) fn client_for_edge_origin_for_pairing(
                 }
             }
 
-            Err(EdgePreflightError {
-                kind: EdgePreflightFailureKind::UnreachableBeforeSend,
-                message: last_transport_error,
-            })
+            Err(EdgeOriginSelectionError::Exhausted(last_transport_error))
         }
     }
+}
+
+pub(crate) fn client_for_edge_origin_for_pairing(
+    edge_origin: &str,
+    options: &PairingClientOptions,
+) -> Result<reqwest::blocking::Client, EdgePreflightError> {
+    let profile = EdgeClientProfile::pairing(options);
+    select_edge_origin_client(
+        edge_origin,
+        &profile,
+        probe_edge_transport_for_pairing,
+        |error| error.kind == EdgePreflightFailureKind::UnreachableBeforeSend,
+        |error| error.message,
+    )
+    .map_err(|error| match error {
+        EdgeOriginSelectionError::Probe(err) => err,
+        EdgeOriginSelectionError::Build(message) => EdgePreflightError {
+            kind: EdgePreflightFailureKind::OtherTransport,
+            message,
+        },
+        EdgeOriginSelectionError::InvalidOrigin(message) => EdgePreflightError {
+            kind: EdgePreflightFailureKind::HttpOrValidation,
+            message,
+        },
+        EdgeOriginSelectionError::Exhausted(message) => EdgePreflightError {
+            kind: EdgePreflightFailureKind::UnreachableBeforeSend,
+            message,
+        },
+    })
 }
 
 fn probe_edge_transport_for_pairing(
@@ -4076,17 +4169,22 @@ fn trusted_dns_direct_ips(edge_origin: &str) -> Result<Option<(String, Vec<IpAdd
         return Ok(None);
     }
 
+    // Prefer ordinary HTTPS to trusted DoH hostnames. This handles selective workers.dev
+    // poisoning without depending on a Herdr relay or a configured local proxy.
     let named_result =
         EdgeHttpClient::direct().and_then(|dns| resolve_trusted_worker_ips(&dns, &host));
     if let Ok(ips) = named_result.as_ref() {
         return Ok(Some((host, ips.clone())));
     }
 
+    // If local DNS is unavailable more broadly, pin the DoH resolver itself to its public
+    // anycast addresses while preserving TLS SNI and hostname validation.
     let pinned_result = resolve_pinned_trusted_worker_ips(&host);
     if let Ok(ips) = pinned_result.as_ref() {
         return Ok(Some((host, ips.clone())));
     }
 
+    // A detected local proxy remains an optional final resolver path.
     if let Some(proxy) = crate::link::proxy::resolve_link_proxy() {
         let proxied = EdgeHttpClient::via_proxy(&proxy)?;
         if let Ok(ips) = resolve_trusted_worker_ips(&proxied, &host) {
@@ -4104,68 +4202,49 @@ fn trusted_dns_direct_ips(edge_origin: &str) -> Result<Option<(String, Vec<IpAdd
 pub(crate) fn client_for_edge_origin(
     edge_origin: &str,
 ) -> Result<reqwest::blocking::Client, String> {
-    let direct = EdgeHttpClient::direct()?;
-    match probe_edge_transport(&direct, edge_origin) {
-        Ok(()) => Ok(direct.client),
-        Err(error) if !error.may_retry_via_proxy() => Err(error.into_message()),
-        Err(error) => {
-            let mut last_transport_error = error.into_message();
+    client_for_edge_origin_with_profile(edge_origin, &EdgeClientProfile::standard())
+}
 
-            if let Some(proxy) = crate::link::proxy::resolve_link_proxy() {
-                let proxied = EdgeHttpClient::via_proxy(&proxy)?;
-                match probe_edge_transport(&proxied, edge_origin) {
-                    Ok(()) => return Ok(proxied.client),
-                    Err(error) if !error.may_retry_via_proxy() => {
-                        return Err(error.into_message());
-                    }
-                    Err(error) => last_transport_error = error.into_message(),
-                }
-            }
+#[cfg(test)]
+pub(crate) fn client_for_edge_origin_for_test(
+    edge_origin: &str,
+    options: &PairingClientOptions,
+) -> Result<reqwest::blocking::Client, String> {
+    let profile = EdgeClientProfile::standard_with_test_overrides(options);
+    client_for_edge_origin_with_profile(edge_origin, &profile)
+}
 
-            match trusted_dns_direct_client(edge_origin) {
-                Ok(Some(resolved)) => match probe_edge_transport(&resolved, edge_origin) {
-                    Ok(()) => {
-                        report_workers_dev_repair_available(edge_origin);
-                        return Ok(resolved.client);
-                    }
-                    Err(error) if !error.may_retry_via_proxy() => {
-                        return Err(error.into_message());
-                    }
-                    Err(error) => last_transport_error = error.into_message(),
-                },
-                Ok(None) => {}
-                Err(error) => {
-                    last_transport_error = format!(
-                        "{last_transport_error}; direct trusted DNS fallback unavailable: {error}"
-                    );
-                }
-            }
-
-            if let Some(socks) = crate::link::proxy::resolve_link_socks_proxy() {
-                let proxied = EdgeHttpClient::via_proxy(&socks)?;
-                let host = edge_origin_host(edge_origin)?;
-                if host.ends_with(".workers.dev") {
-                    let ips = resolve_trusted_worker_ips(&proxied, &host).map_err(|error| {
-                        format!("{last_transport_error}; trusted DNS fallback unavailable: {error}")
-                    })?;
-                    let resolved = EdgeHttpClient::via_socks_resolved(&socks, &host, &ips)?;
-                    probe_edge_transport(&resolved, edge_origin)
-                        .map_err(EdgeHealthProbeError::into_message)?;
-                    return Ok(resolved.client);
-                }
-            }
-
-            Err(last_transport_error)
-        }
-    }
+fn client_for_edge_origin_with_profile(
+    edge_origin: &str,
+    profile: &EdgeClientProfile<'_>,
+) -> Result<reqwest::blocking::Client, String> {
+    select_edge_origin_client(
+        edge_origin,
+        profile,
+        probe_edge_transport_client,
+        EdgeHealthProbeError::may_retry_via_proxy,
+        EdgeHealthProbeError::into_message,
+    )
+    .map_err(|error| match error {
+        EdgeOriginSelectionError::Probe(err) => err.into_message(),
+        EdgeOriginSelectionError::Build(msg)
+        | EdgeOriginSelectionError::InvalidOrigin(msg)
+        | EdgeOriginSelectionError::Exhausted(msg) => msg,
+    })
 }
 
 fn probe_edge_transport(
     edge_http: &EdgeHttpClient,
     edge_origin: &str,
 ) -> Result<(), EdgeHealthProbeError> {
-    let response = edge_http
-        .client
+    probe_edge_transport_client(&edge_http.client, edge_origin)
+}
+
+fn probe_edge_transport_client(
+    client: &reqwest::blocking::Client,
+    edge_origin: &str,
+) -> Result<(), EdgeHealthProbeError> {
+    let response = client
         .get(format!("{edge_origin}/health"))
         .send()
         .map_err(|error| {
@@ -4276,39 +4355,10 @@ fn expected_worker_service_from_origin(edge_origin: &str) -> Result<Option<Strin
 }
 
 fn trusted_dns_direct_client(edge_origin: &str) -> Result<Option<EdgeHttpClient>, String> {
-    let host = edge_origin_host(edge_origin)?;
-    if !host.ends_with(".workers.dev") {
-        return Ok(None);
+    match trusted_dns_direct_ips(edge_origin)? {
+        Some((host, ips)) => EdgeHttpClient::direct_resolved(&host, &ips).map(Some),
+        None => Ok(None),
     }
-
-    // Prefer ordinary HTTPS to trusted DoH hostnames. This handles selective workers.dev
-    // poisoning without depending on a Herdr relay or a configured local proxy.
-    let named_result =
-        EdgeHttpClient::direct().and_then(|dns| resolve_trusted_worker_ips(&dns, &host));
-    if let Ok(ips) = named_result.as_ref() {
-        return EdgeHttpClient::direct_resolved(&host, ips).map(Some);
-    }
-
-    // If local DNS is unavailable more broadly, pin the DoH resolver itself to its public
-    // anycast addresses while preserving TLS SNI and hostname validation.
-    let pinned_result = resolve_pinned_trusted_worker_ips(&host);
-    if let Ok(ips) = pinned_result.as_ref() {
-        return EdgeHttpClient::direct_resolved(&host, ips).map(Some);
-    }
-
-    // A detected local proxy remains an optional final resolver path.
-    if let Some(proxy) = crate::link::proxy::resolve_link_proxy() {
-        let proxied = EdgeHttpClient::via_proxy(&proxy)?;
-        if let Ok(ips) = resolve_trusted_worker_ips(&proxied, &host) {
-            return EdgeHttpClient::direct_resolved(&host, &ips).map(Some);
-        }
-    }
-
-    Err(format!(
-        "trusted DNS fallback unavailable: hostname DoH failed: {}; pinned DoH failed: {}",
-        named_result.unwrap_err(),
-        pinned_result.unwrap_err()
-    ))
 }
 
 fn cloudflare_doh_bootstrap_ips() -> [IpAddr; 2] {
@@ -5732,8 +5782,7 @@ mod tests {
             device_secret: "test-secret".into(),
             recovered_existing: false,
             credential_persisted: false,
-            pairing_via_relay: false,
-            pairing_relay_id: None,
+            pairing_transport: None,
         };
         let activations = Cell::new(0);
         let load = || Ok(credential());
@@ -7358,5 +7407,24 @@ mod tests {
         assert!(verify_api_token_shape("01234567890123456789"));
         assert!(!verify_api_token_shape("too-short"));
         assert!(!verify_api_token_shape("01234567890123456789 with-space"));
+    }
+
+    #[test]
+    fn standard_edge_client_profile_preserves_main_defaults_while_pairing_profile_tightens_them() {
+        let standard = EdgeClientProfile::standard();
+        assert_eq!(standard.connect_timeout, None);
+        assert_eq!(standard.request_timeout, HTTP_TIMEOUT);
+        assert!(!standard.disable_redirects);
+        assert!(standard.allow_system_fallbacks);
+
+        let pairing_opts = PairingClientOptions::production();
+        let pairing = EdgeClientProfile::pairing(&pairing_opts);
+        assert_eq!(
+            pairing.connect_timeout,
+            Some(PAIRING_PREFLIGHT_CONNECT_TIMEOUT)
+        );
+        assert_eq!(pairing.request_timeout, HTTP_TIMEOUT);
+        assert!(pairing.disable_redirects);
+        assert!(pairing.allow_system_fallbacks);
     }
 }

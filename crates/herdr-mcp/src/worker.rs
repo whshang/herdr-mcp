@@ -68,6 +68,12 @@ struct FleetLinkIdentity {
     credential: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PairingTransport {
+    Direct,
+    Relay(String),
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct EnrolledCredential {
     pub(crate) device_id: String,
@@ -77,10 +83,10 @@ pub(crate) struct EnrolledCredential {
     /// The device secret was loaded from the local credential store rather than
     /// minted by this pairing, so a later run can re-adopt it without the Worker.
     pub(crate) credential_persisted: bool,
-    /// Whether pairing consumption was completed via an opt-in built-in relay.
-    pub(crate) pairing_via_relay: bool,
-    /// Identifier of the built-in relay used for pairing consumption, when any.
-    pub(crate) pairing_relay_id: Option<String>,
+    /// Recorded only when `--pairing-via-relay` / `HERDR_MCP_PAIRING_VIA_RELAY=1`
+    /// opted into the relay-capable pairing flow. `None` preserves the legacy
+    /// direct `worker connect` output without adding `pairing_transport`.
+    pub(crate) pairing_transport: Option<PairingTransport>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
@@ -1519,8 +1525,7 @@ pub(crate) fn stored_bootstrap_credential(
         device_secret,
         recovered_existing: false,
         credential_persisted: true,
-        pairing_via_relay: false,
-        pairing_relay_id: None,
+        pairing_transport: None,
     })
 }
 
@@ -3200,7 +3205,7 @@ where
             .ok()
             .and_then(|config| config.edge_device_id.as_deref())
             == Some(device_id.as_str());
-    let via_relay = enrolled.pairing_via_relay;
+    let via_relay = matches!(enrolled.pairing_transport, Some(PairingTransport::Relay(_)));
     if enrolled.workstation_id != device_id {
         if !recovered_existing && !via_relay {
             let _ = revoke_fn(
@@ -3475,40 +3480,64 @@ where
         ));
     }
 
+    let output = worker_connect_success_json(
+        &device_id,
+        &enrolled.workstation_id,
+        edge_origin,
+        &keychain_service,
+        recovered_existing,
+        enrolled.pairing_transport.as_ref(),
+    );
+    print_json(&output)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn worker_connect_success_json(
+    device_id: &str,
+    workstation_id: &str,
+    edge_origin: &str,
+    keychain_service: &str,
+    recovered_existing: bool,
+    pairing_transport: Option<&PairingTransport>,
+) -> Value {
     let mut output = json!({
         "ok": true,
         "action": "worker_connect",
         "device_id": device_id,
-        "workstation_id": enrolled.workstation_id,
+        "workstation_id": workstation_id,
         "edge_origin": edge_origin,
         "keychain_service": keychain_service,
         "pairing_consumed": true,
-        "pairing_transport": if via_relay { "relay" } else { "direct" },
         "recovered_existing": recovered_existing,
         "secret_printed": false,
         "service_ready": true,
         "link_ready": true,
         "link_reconciled": true,
     });
-    if let Some(relay_id) = enrolled.pairing_relay_id.as_deref()
+    if let Some(transport) = pairing_transport
         && let Some(object) = output.as_object_mut()
     {
-        object.insert(
-            "pairing_relay_id".to_owned(),
-            Value::String(relay_id.to_owned()),
-        );
+        match transport {
+            PairingTransport::Direct => {
+                object.insert(
+                    "pairing_transport".to_owned(),
+                    Value::String("direct".to_owned()),
+                );
+            }
+            PairingTransport::Relay(relay_id) => {
+                object.insert(
+                    "pairing_transport".to_owned(),
+                    Value::String("relay".to_owned()),
+                );
+                object.insert(
+                    "pairing_relay_id".to_owned(),
+                    Value::String(relay_id.clone()),
+                );
+            }
+        }
     }
-    print_json(&output)?;
-    Ok(ExitCode::SUCCESS)
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
-fn is_loopback_or_test_host(host: &str) -> bool {
-    host == "localhost"
-        || host == "127.0.0.1"
-        || host == "::1"
-        || host.ends_with(".test")
-        || host.ends_with(".local")
+    output
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
@@ -3531,7 +3560,9 @@ fn relay_pairing_edge_host(edge_origin: &str) -> Result<String, String> {
     {
         return Err("Worker origin host is not a valid bare hostname for relay pairing".to_owned());
     }
-    if url.port().is_some_and(|port| port != 443) && !is_loopback_or_test_host(&host) {
+    if url.port().is_some_and(|port| port != 443)
+        && !crate::link::ladder::is_loopback_or_test_host(&host)
+    {
         return Err(
             "built-in pairing relay only supports standard HTTPS port 443 for Edge origins"
                 .to_owned(),
@@ -3653,8 +3684,7 @@ fn probe_relay_health(
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn parse_enrolled_credential_from_payload(
     payload: &Value,
-    pairing_via_relay: bool,
-    pairing_relay_id: Option<String>,
+    pairing_transport: Option<PairingTransport>,
 ) -> Result<EnrolledCredential, String> {
     Ok(EnrolledCredential {
         device_id: required_string(payload, "device_id")?,
@@ -3665,9 +3695,26 @@ fn parse_enrolled_credential_from_payload(
             .and_then(Value::as_bool)
             .unwrap_or(false),
         credential_persisted: false,
-        pairing_via_relay,
-        pairing_relay_id,
+        pairing_transport,
     })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn consume_pairing_legacy_with_client(
+    client: &Client,
+    edge_origin: &str,
+    pairing_id: &str,
+    code: &str,
+    name: Option<&str>,
+) -> Result<EnrolledCredential, String> {
+    let response = client
+        .post(endpoint(edge_origin, "/devices/pairings/consume")?)
+        .header(CONTENT_TYPE, "application/json")
+        .json(&pairing_consume_request_body(pairing_id, code, name))
+        .send()
+        .map_err(|error| format!("cannot consume device pairing: {error}"))?;
+    let payload = parse_json_response(response, "device pairing consumption")?;
+    parse_enrolled_credential_from_payload(&payload, None)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -3678,17 +3725,13 @@ fn consume_pairing(
     name: Option<&str>,
     pairing_via_relay: bool,
 ) -> Result<EnrolledCredential, String> {
+    if !pairing_via_relay {
+        let client = client_for_origin(edge_origin)?;
+        return consume_pairing_legacy_with_client(&client, edge_origin, pairing_id, code, name);
+    }
     let options = crate::worker_bootstrap::PairingClientOptions::production();
     let relays = crate::link::ladder::default_embedded_relays();
-    consume_pairing_with_options(
-        edge_origin,
-        pairing_id,
-        code,
-        name,
-        pairing_via_relay,
-        &options,
-        &relays,
-    )
+    consume_pairing_with_options(edge_origin, pairing_id, code, name, true, &options, &relays)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -3701,6 +3744,15 @@ fn consume_pairing_with_options(
     options: &crate::worker_bootstrap::PairingClientOptions,
     relays: &[crate::link::ladder::RelayEndpoint],
 ) -> Result<EnrolledCredential, String> {
+    if !pairing_via_relay {
+        #[cfg(test)]
+        let client =
+            crate::worker_bootstrap::client_for_edge_origin_for_test(edge_origin, options)?;
+        #[cfg(not(test))]
+        let client = client_for_origin(edge_origin)?;
+        return consume_pairing_legacy_with_client(&client, edge_origin, pairing_id, code, name);
+    }
+
     let body_bytes = serde_json::to_vec(&pairing_consume_request_body(pairing_id, code, name))
         .map_err(|error| format!("cannot encode pairing consume request: {error}"))?;
     if body_bytes.len() > PAIRING_CONSUME_MAX_REQUEST_BYTES {
@@ -3750,8 +3802,11 @@ fn consume_pairing_with_options(
                         ),
                     ));
                 };
-                return parse_enrolled_credential_from_payload(&payload, false, None)
-                    .map_err(|error| pairing_consume_unknown_error(edge_origin, None, &error));
+                return parse_enrolled_credential_from_payload(
+                    &payload,
+                    Some(PairingTransport::Direct),
+                )
+                .map_err(|error| pairing_consume_unknown_error(edge_origin, None, &error));
             }
             if status.is_redirection() {
                 return Err(pairing_consume_unknown_error(
@@ -3777,9 +3832,6 @@ fn consume_pairing_with_options(
             ))
         }
         Err(preflight_error) => {
-            if !pairing_via_relay {
-                return Err(preflight_error.message);
-            }
             if preflight_error.kind
                 != crate::worker_bootstrap::EdgePreflightFailureKind::UnreachableBeforeSend
             {
@@ -3904,8 +3956,7 @@ fn consume_pairing_with_options(
                 };
                 return parse_enrolled_credential_from_payload(
                     &payload,
-                    true,
-                    Some(relay_id.clone()),
+                    Some(PairingTransport::Relay(relay_id.clone())),
                 )
                 .map_err(|error| {
                     pairing_consume_unknown_error(edge_origin, Some(&relay_id), &error)
@@ -5959,8 +6010,7 @@ mod tests {
                     device_secret: SECRET.into(),
                     recovered_existing: false,
                     credential_persisted: false,
-                    pairing_via_relay: false,
-                    pairing_relay_id: None,
+                    pairing_transport: None,
                 })
             },
             true,
@@ -6007,8 +6057,7 @@ mod tests {
             device_secret: SECRET.into(),
             recovered_existing: false,
             credential_persisted: true,
-            pairing_via_relay: false,
-            pairing_relay_id: None,
+            pairing_transport: None,
         };
         let store_attempts = Cell::new(0);
         let written = RefCell::new(None::<Config>);
@@ -6102,8 +6151,7 @@ mod tests {
                     device_secret: SECRET.into(),
                     recovered_existing: false,
                     credential_persisted: false,
-                    pairing_via_relay: false,
-                    pairing_relay_id: None,
+                    pairing_transport: None,
                 })
             },
             true,
@@ -6156,8 +6204,7 @@ mod tests {
                         device_secret: SECRET.into(),
                         recovered_existing: false,
                         credential_persisted: false,
-                        pairing_via_relay: false,
-                        pairing_relay_id: None,
+                        pairing_transport: None,
                     })
                 },
                 true,
@@ -6282,8 +6329,7 @@ mod tests {
                 device_secret: DEVICE_SECRET.to_owned(),
                 recovered_existing: false,
                 credential_persisted: false,
-                pairing_via_relay: false,
-                pairing_relay_id: None,
+                pairing_transport: None,
             })
         };
 
@@ -6391,8 +6437,7 @@ mod tests {
                 device_secret: DEVICE_SECRET.to_owned(),
                 recovered_existing: true,
                 credential_persisted: false,
-                pairing_via_relay: false,
-                pairing_relay_id: None,
+                pairing_transport: None,
             })
         };
 
@@ -6496,8 +6541,7 @@ mod tests {
                 // mixed-version safety fence when an older Edge omits the bit.
                 recovered_existing: false,
                 credential_persisted: false,
-                pairing_via_relay: false,
-                pairing_relay_id: None,
+                pairing_transport: None,
             })
         };
 
@@ -6592,8 +6636,7 @@ mod tests {
                 device_secret: DEVICE_SECRET.to_owned(),
                 recovered_existing: false,
                 credential_persisted: false,
-                pairing_via_relay: false,
-                pairing_relay_id: None,
+                pairing_transport: None,
             })
         };
 
@@ -7082,6 +7125,9 @@ mod pairing_via_relay_tests {
         Healthy,
         CommitThenDrop,
         HealthHttp500,
+        HealthRedirect,
+        ConsumeHttp500NoCode,
+        ConsumeOkFalse,
     }
 
     struct FakeEdgeState {
@@ -7136,6 +7182,29 @@ mod pairing_via_relay_tests {
                             body: br#"{"ok":false,"code":"edge_unhealthy"}"#.to_vec(),
                         };
                     }
+                    if matches!(mode, FakeEdgeMode::HealthRedirect) {
+                        return HttpAction::Respond {
+                            status: 307,
+                            reason: "Temporary Redirect",
+                            headers: vec![("Location", "/health-redirected")],
+                            body: Vec::new(),
+                        };
+                    }
+                    let body = serde_json::to_vec(&json!({
+                        "ok": true,
+                        "service": "herdr-edge-test",
+                        "currentRuntimeContractEpoch": crate::link::daemon::PUBLIC_CONTRACT_EPOCH,
+                        "currentRuntimeContractHash": crate::link::daemon::PUBLIC_CONTRACT_HASH,
+                    }))
+                    .unwrap();
+                    HttpAction::Respond {
+                        status: 200,
+                        reason: "OK",
+                        headers: vec![("Content-Type", "application/json")],
+                        body,
+                    }
+                }
+                ("GET", "/health-redirected") => {
                     let body = serde_json::to_vec(&json!({
                         "ok": true,
                         "service": "herdr-edge-test",
@@ -7166,12 +7235,28 @@ mod pairing_via_relay_tests {
                         Some(TEST_PAIRING_ID)
                     );
                     assert_eq!(parsed.get("code").and_then(Value::as_str), Some(TEST_CODE));
+                    let mode = *state.mode.lock().unwrap();
+                    if matches!(mode, FakeEdgeMode::ConsumeHttp500NoCode) {
+                        return HttpAction::Respond {
+                            status: 500,
+                            reason: "Internal Server Error",
+                            headers: vec![("Content-Type", "application/json")],
+                            body: br#"{"ok":false}"#.to_vec(),
+                        };
+                    }
+                    if matches!(mode, FakeEdgeMode::ConsumeOkFalse) {
+                        return HttpAction::Respond {
+                            status: 200,
+                            reason: "OK",
+                            headers: vec![("Content-Type", "application/json")],
+                            body: br#"{"ok":false,"code":"invalid_code"}"#.to_vec(),
+                        };
+                    }
                     state
                         .committed_devices
                         .lock()
                         .unwrap()
                         .push(TEST_DEVICE_ID.to_owned());
-                    let mode = *state.mode.lock().unwrap();
                     if matches!(mode, FakeEdgeMode::CommitThenDrop) {
                         return HttpAction::DropConnection;
                     }
@@ -7327,6 +7412,7 @@ mod pairing_via_relay_tests {
                     edge_host.to_owned(),
                     vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443)],
                 )],
+                test_proxy_url: None,
             };
             let client =
                 crate::worker_bootstrap::build_pairing_http_client(&upstream_opts).unwrap();
@@ -7399,6 +7485,7 @@ mod pairing_via_relay_tests {
                     vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443)],
                 ),
             ],
+            test_proxy_url: None,
         }
     }
 
@@ -7570,7 +7657,10 @@ mod pairing_via_relay_tests {
             &relays,
         )
         .expect("direct reachable pairing must succeed");
-        assert!(!direct_enrolled.pairing_via_relay);
+        assert_eq!(
+            direct_enrolled.pairing_transport,
+            Some(PairingTransport::Direct)
+        );
         assert_eq!(direct_enrolled.device_id, TEST_DEVICE_ID);
         assert_eq!(edge_state.health_hits.load(Ordering::SeqCst), 1);
         assert_eq!(edge_state.consume_hits.load(Ordering::SeqCst), 1);
@@ -7902,5 +7992,325 @@ mod pairing_via_relay_tests {
         assert_eq!(restored.edge_device_id.as_deref(), Some(prev_device));
 
         let _ = fs::remove_dir_all(&temp_home);
+    }
+
+    struct LocalConnectProxy {
+        port: u16,
+        connect_hits: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl LocalConnectProxy {
+        fn start(upstream_port: u16) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let connect_hits = Arc::new(AtomicUsize::new(0));
+            let hits = connect_hits.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = stop.clone();
+            let handle = thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut client, _)) => {
+                            let hits = hits.clone();
+                            thread::spawn(move || {
+                                let _ = client.set_nonblocking(false);
+                                let _ = client.set_read_timeout(Some(Duration::from_secs(3)));
+                                let _ = client.set_write_timeout(Some(Duration::from_secs(3)));
+                                let mut buf = Vec::new();
+                                let mut chunk = [0_u8; 1024];
+                                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    let Ok(n) = client.read(&mut chunk) else {
+                                        return;
+                                    };
+                                    if n == 0 || buf.len() > 16 * 1024 {
+                                        return;
+                                    }
+                                    buf.extend_from_slice(&chunk[..n]);
+                                }
+                                if !buf.starts_with(b"CONNECT ") {
+                                    return;
+                                }
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                let Ok(mut upstream) =
+                                    std::net::TcpStream::connect(("127.0.0.1", upstream_port))
+                                else {
+                                    return;
+                                };
+                                let _ = upstream.set_read_timeout(Some(Duration::from_secs(3)));
+                                let _ = upstream.set_write_timeout(Some(Duration::from_secs(3)));
+                                if client
+                                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                let _ = client.flush();
+                                let (Ok(mut c_read), Ok(mut u_write)) =
+                                    (client.try_clone(), upstream.try_clone())
+                                else {
+                                    return;
+                                };
+                                let forward = thread::spawn(move || {
+                                    let _ = io::copy(&mut c_read, &mut u_write);
+                                    let _ = u_write.shutdown(std::net::Shutdown::Write);
+                                });
+                                let _ = io::copy(&mut upstream, &mut client);
+                                let _ = client.shutdown(std::net::Shutdown::Write);
+                                let _ = forward.join();
+                            });
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                connect_hits,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for LocalConnectProxy {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// user operator | Given neither --pairing-via-relay nor HERDR_MCP_PAIRING_VIA_RELAY=1 is set | When worker connect runs | Then it preserves main client behavior (redirects, proxy fallback on 5xx), main error text, and main success JSON without pairing_transport
+    #[test]
+    fn user_operator_given_pairing_via_relay_not_opted_in_when_connecting_then_matches_main_client_errors_and_json()
+     {
+        let pki = TestPki::new("no-opt-in");
+        let edge_state = FakeEdgeState::new(FakeEdgeMode::Healthy);
+        let edge_server = start_fake_edge(pki.server_config("edge.test"), edge_state.clone());
+        let direct_origin = format!("https://edge.test:{}", edge_server.port);
+        let opts = test_client_options(&pki.ca_pem);
+
+        // 1) Success path without opt-in: no pairing_transport / pairing_relay_id in output JSON.
+        let enrolled = consume_pairing_with_options(
+            &direct_origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            Some("macbook"),
+            false,
+            &opts,
+            &[],
+        )
+        .expect("no-opt-in direct pairing should succeed");
+        assert_eq!(enrolled.device_id, TEST_DEVICE_ID);
+        assert_eq!(enrolled.pairing_transport, None);
+
+        let legacy_json = worker_connect_success_json(
+            &enrolled.device_id,
+            &enrolled.workstation_id,
+            &direct_origin,
+            &format!("herdr-edge-link-{}", enrolled.device_id),
+            enrolled.recovered_existing,
+            enrolled.pairing_transport.as_ref(),
+        );
+        assert_eq!(
+            legacy_json,
+            json!({
+                "ok": true,
+                "action": "worker_connect",
+                "device_id": TEST_DEVICE_ID,
+                "workstation_id": TEST_DEVICE_ID,
+                "edge_origin": direct_origin,
+                "keychain_service": format!("herdr-edge-link-{TEST_DEVICE_ID}"),
+                "pairing_consumed": true,
+                "recovered_existing": false,
+                "secret_printed": false,
+                "service_ready": true,
+                "link_ready": true,
+                "link_reconciled": true,
+            })
+        );
+        assert!(legacy_json.get("pairing_transport").is_none());
+        assert!(legacy_json.get("pairing_relay_id").is_none());
+
+        // Contrast: opt-in direct and opt-in relay DO emit pairing_transport (and pairing_relay_id for relay).
+        let opt_in_direct_json = worker_connect_success_json(
+            TEST_DEVICE_ID,
+            TEST_DEVICE_ID,
+            &direct_origin,
+            &format!("herdr-edge-link-{TEST_DEVICE_ID}"),
+            false,
+            Some(&PairingTransport::Direct),
+        );
+        assert_eq!(
+            opt_in_direct_json
+                .get("pairing_transport")
+                .and_then(Value::as_str),
+            Some("direct")
+        );
+        assert!(opt_in_direct_json.get("pairing_relay_id").is_none());
+
+        let opt_in_relay_json = worker_connect_success_json(
+            TEST_DEVICE_ID,
+            TEST_DEVICE_ID,
+            &direct_origin,
+            &format!("herdr-edge-link-{TEST_DEVICE_ID}"),
+            false,
+            Some(&PairingTransport::Relay("supabase".to_owned())),
+        );
+        assert_eq!(
+            opt_in_relay_json
+                .get("pairing_transport")
+                .and_then(Value::as_str),
+            Some("relay")
+        );
+        assert_eq!(
+            opt_in_relay_json
+                .get("pairing_relay_id")
+                .and_then(Value::as_str),
+            Some("supabase")
+        );
+
+        // 2) Redirect policy: no-opt-in follows 307 on /health like main; opt-in rejects 307.
+        edge_state.reset(FakeEdgeMode::HealthRedirect);
+        let redirected = consume_pairing_with_options(
+            &direct_origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            None,
+            false,
+            &opts,
+            &[],
+        )
+        .expect("no-opt-in must follow /health redirects like main");
+        assert_eq!(redirected.pairing_transport, None);
+
+        edge_state.reset(FakeEdgeMode::HealthRedirect);
+        let opt_in_redirect_err = consume_pairing_with_options(
+            &direct_origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            None,
+            true,
+            &opts,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            opt_in_redirect_err.contains("HTTP 307"),
+            "opt-in should reject 307 redirect, got: {opt_in_redirect_err}"
+        );
+        assert!(
+            opt_in_redirect_err.contains("delivery_state=not_sent"),
+            "got: {opt_in_redirect_err}"
+        );
+
+        // 3) Proxy fallback on /health HTTP 500: no-opt-in still retries via proxy like main;
+        // opt-in treats 500 as HttpOrValidation and does not retry via proxy.
+        let healthy_via_proxy_state = FakeEdgeState::new(FakeEdgeMode::Healthy);
+        let healthy_via_proxy_server = start_fake_edge(
+            pki.server_config("edge.test"),
+            healthy_via_proxy_state.clone(),
+        );
+        let proxy = LocalConnectProxy::start(healthy_via_proxy_server.port);
+        let mut opts_with_proxy = test_client_options(&pki.ca_pem);
+        opts_with_proxy.test_proxy_url = Some(format!("http://127.0.0.1:{}", proxy.port));
+
+        edge_state.reset(FakeEdgeMode::HealthHttp500);
+        let proxied_enrolled = consume_pairing_with_options(
+            &direct_origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            None,
+            false,
+            &opts_with_proxy,
+            &[],
+        )
+        .expect("no-opt-in must retry via proxy when direct /health returns HTTP 500");
+        assert_eq!(proxied_enrolled.pairing_transport, None);
+        assert!(
+            proxy.connect_hits.load(Ordering::SeqCst) >= 1,
+            "expected no-opt-in to fall back to proxy on /health 500"
+        );
+        assert_eq!(
+            healthy_via_proxy_state.consume_hits.load(Ordering::SeqCst),
+            1
+        );
+
+        proxy.connect_hits.store(0, Ordering::SeqCst);
+        edge_state.reset(FakeEdgeMode::HealthHttp500);
+        let opt_in_500_err = consume_pairing_with_options(
+            &direct_origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            None,
+            true,
+            &opts_with_proxy,
+            &[],
+        )
+        .unwrap_err();
+        assert!(opt_in_500_err.contains("HTTP 500"), "got: {opt_in_500_err}");
+        assert_eq!(
+            proxy.connect_hits.load(Ordering::SeqCst),
+            0,
+            "opt-in must not retry proxy on /health HTTP 500"
+        );
+
+        // 4) Main consume error text: transport drop -> "cannot consume device pairing: ...",
+        // HTTP 500 without code and HTTP 200 ok=false -> parse_json_response text (not delivery_state=unknown).
+        edge_state.reset(FakeEdgeMode::CommitThenDrop);
+        let drop_err = consume_pairing_with_options(
+            &direct_origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            None,
+            false,
+            &opts,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            drop_err.starts_with("cannot consume device pairing: "),
+            "expected main transport error text, got: {drop_err}"
+        );
+        assert!(!drop_err.contains("delivery_state="), "got: {drop_err}");
+
+        edge_state.reset(FakeEdgeMode::ConsumeHttp500NoCode);
+        let http500_err = consume_pairing_with_options(
+            &direct_origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            None,
+            false,
+            &opts,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(
+            http500_err,
+            "device pairing consumption failed with HTTP 500 Internal Server Error code=remote_error"
+        );
+
+        edge_state.reset(FakeEdgeMode::ConsumeOkFalse);
+        let ok_false_err = consume_pairing_with_options(
+            &direct_origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            None,
+            false,
+            &opts,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(
+            ok_false_err,
+            "device pairing consumption failed with HTTP 200 OK code=invalid_code"
+        );
     }
 }

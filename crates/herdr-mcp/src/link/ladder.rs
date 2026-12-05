@@ -304,7 +304,7 @@ pub struct TransportRoute {
     pub relay_id: Option<String>,
 }
 
-fn is_loopback_or_test_host(host: &str) -> bool {
+pub(crate) fn is_loopback_or_test_host(host: &str) -> bool {
     host == "localhost"
         || host == "127.0.0.1"
         || host == "::1"
