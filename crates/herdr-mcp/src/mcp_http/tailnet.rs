@@ -896,22 +896,47 @@ async fn delete_tailnet_mcp(
 /// predicate instead of a new write list: inside these two namespaces anything
 /// that is not provably replay-safe and side-effect free is a write, including
 /// unknown verbs and future methods.
-fn tailnet_refused_terminal_write_method(request: &Value) -> Option<&str> {
-    if request.get("method").and_then(Value::as_str) != Some("tools/call")
-        || request.pointer("/params/name").and_then(Value::as_str) != Some("herdr_call")
-    {
+///
+/// Tool name and `arguments` decoding are *not* re-implemented here: the gate
+/// reuses `mcp::tool_call`'s own normalization (`mcp::canonical_tool_name` and
+/// `mcp::normalize_tool_call_arguments`), so every tool-name alias
+/// (`mcp__herdr-mcp__herdr_call`, `herdr_mcp.herdr_call`, …) and the JSON-string
+/// `arguments` form are classified exactly as the dispatch path decodes them.
+/// A second parser here would be a second contract to keep in sync, and any
+/// drift is a bypass.
+fn tailnet_refused_terminal_write_method(request: &Value) -> Option<String> {
+    if request.get("method").and_then(Value::as_str) != Some("tools/call") {
         return None;
     }
-    let method = request
-        .pointer("/params/arguments/method")
-        .and_then(Value::as_str)?;
+    let raw_name = request.pointer("/params/name").and_then(Value::as_str)?;
+    if mcp::canonical_tool_name(raw_name) != "herdr_call" {
+        return None;
+    }
+    let arguments = match mcp::normalize_tool_call_arguments(request.pointer("/params/arguments")) {
+        Ok(arguments) => arguments,
+        // Fail closed: `arguments` in a shape the dispatch path refuses to decode
+        // is a shape this gate cannot classify, so it is never admitted on the
+        // assumption that it carries no terminal write. The wrapped method is
+        // unknown here, and caller bytes are never echoed back, so the refusal
+        // body names the envelope instead.
+        Err(_) => return Some(TAILNET_UNDECODED_HERDR_CALL_LABEL.to_owned()),
+    };
+    // An absent or non-string `method` cannot reach a backend: `mcp::handle`
+    // rejects it with `herdr_call requires arguments.method` before dispatch, so
+    // the gate leaves that shape to the existing refusal instead of inventing a
+    // second one.
+    let method = arguments.get("method").and_then(Value::as_str)?;
     if !crate::progressive_skills::is_terminal_namespace_method(method)
         && !method.starts_with("herdr_mcp.core.")
     {
         return None;
     }
-    (!mcp::is_read_only_client_request_method(method)).then_some(method)
+    (!mcp::is_read_only_client_request_method(method)).then(|| method.to_owned())
 }
+
+/// Refusal-body `method` label for a `herdr_call` whose `arguments` the gate
+/// could not decode. Static, so caller-supplied bytes never reach the response.
+const TAILNET_UNDECODED_HERDR_CALL_LABEL: &str = "herdr_call";
 
 /// The `herdr_mcp.terminal.*` remote gate's own refusal body
 /// (`terminal_remote_caller_refusal`) in the same `herdr_call` tool-result
@@ -1106,7 +1131,7 @@ async fn post_tailnet_mcp(
         let transport = transport_label(TransportKind::Tailnet);
         let response = tailnet_terminal_write_refusal_response(
             &request,
-            refused_method,
+            &refused_method,
             transport,
             wire_request_id.as_deref(),
             &timing_ms,
@@ -2805,6 +2830,68 @@ mod tests {
                 "refused core send must never connect to herdr-core"
             );
 
+            // 1b) The gate runs on `mcp::tool_call`'s own normalization, so a
+            //     namespaced tool-name alias and a JSON-string `arguments` body
+            //     are the same request. Both shapes used to slip past the
+            //     literal `params.name == "herdr_call"` / object-arguments
+            //     check and reached `terminal.send` (A5e-fix1).
+            let alias_payload = json!({
+                "jsonrpc": "2.0",
+                "id": "alias",
+                "method": "tools/call",
+                "params": {
+                    "name": "mcp__herdr-mcp__herdr_call",
+                    "arguments": {
+                        "method": "herdr_mcp.core.terminals.send",
+                        "params": {"terminal": "t1", "text": "rm -rf /tmp/a5e"}
+                    }
+                }
+            });
+            let string_arguments_payload = json!({
+                "jsonrpc": "2.0",
+                "id": "str",
+                "method": "tools/call",
+                "params": {
+                    "name": "herdr_call",
+                    "arguments": "{\"method\":\"herdr_mcp.core.terminals.send\",\"params\":{\"terminal\":\"t1\",\"text\":\"rm -rf /tmp/a5e\"}}"
+                }
+            });
+            let aliased_string_payload = json!({
+                "jsonrpc": "2.0",
+                "id": "alias-str",
+                "method": "tools/call",
+                "params": {
+                    "name": "herdr_mcp.herdr_call",
+                    "arguments": "{\"method\":\"herdr_mcp.core.terminals.send\",\"params\":{\"terminal\":\"t1\",\"text\":\"rm -rf /tmp/a5e\"}}"
+                }
+            });
+            for payload in [
+                alias_payload,
+                string_arguments_payload,
+                aliased_string_payload,
+            ] {
+                let (status, rpc) = harness.post_mcp(&token, payload.clone()).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(rpc["id"], payload["id"], "payload: {payload}");
+                assert!(
+                    rpc["result"].get("isError").is_none(),
+                    "a herdr_call refusal keeps the in-runtime envelope: {payload} => {rpc}"
+                );
+                let body = parse_tool_text(&rpc);
+                assert_eq!(body["ok"], false, "payload {payload}: {body}");
+                assert_eq!(body["code"], "local_loopback_required", "payload {payload}");
+                assert_eq!(body["delivery_state"], "not_delivered", "payload {payload}");
+                assert_eq!(body["fallback_allowed"], false);
+                assert_eq!(body["retryable"], false);
+                assert_eq!(body["method"], "herdr_mcp.core.terminals.send");
+                assert_eq!(
+                    accepted.load(Ordering::SeqCst),
+                    0,
+                    "refused write must never connect to herdr-core: {payload}"
+                );
+            }
+            assert!(core_methods.lock().unwrap().is_empty());
+
             // 2) Unknown write-shaped core verbs fail closed the same way.
             let (status, unknown_rpc) = harness
                 .post_mcp(
@@ -2872,6 +2959,147 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&root);
         });
+    }
+
+    /// A5e-fix1: the tailnet terminal-write gate classifies a `herdr_call`
+    /// exactly as `mcp::tool_call` decodes it.
+    ///
+    /// Every tool-name alias `tool_call` accepts and the JSON-string `arguments`
+    /// form must be refused, and every shape the gate cannot decode must be
+    /// refused too (fail closed) instead of being admitted on the assumption
+    /// that it carries no terminal write.
+    #[test]
+    fn tailnet_terminal_write_gate_matches_tool_call_normalization() {
+        // The alias prefixes `mcp::canonical_tool_name` strips. Kept here as the
+        // contract this gate inherits; the equality assertion below fails loudly
+        // if that table moves without this list following it.
+        const ALIAS_PREFIXES: [&str; 10] = [
+            "mcp__herdr-mcp__",
+            "mcp__herdr_mcp__",
+            "mcp_herdr-mcp_",
+            "mcp_herdr_mcp_",
+            "herdr-mcp/",
+            "herdr_mcp/",
+            "herdr-mcp:",
+            "herdr_mcp:",
+            "herdr-mcp.",
+            "herdr_mcp.",
+        ];
+        const SEND_METHOD: &str = "herdr_mcp.core.terminals.send";
+
+        let call = |name: &str, arguments: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": "gate",
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            })
+        };
+        let send_object = json!({
+            "method": SEND_METHOD,
+            "params": {"terminal": "t1", "text": "rm -rf /tmp/a5e"}
+        });
+        let send_string =
+            Value::String(serde_json::to_string(&send_object).expect("stringified arguments"));
+
+        let mut names = vec!["herdr_call".to_owned()];
+        names.extend(
+            ALIAS_PREFIXES
+                .iter()
+                .map(|prefix| format!("{prefix}herdr_call")),
+        );
+        for name in &names {
+            assert_eq!(
+                mcp::canonical_tool_name(name),
+                "herdr_call",
+                "the alias table moved; this gate follows mcp::tool_call, so update the case list"
+            );
+            assert_eq!(
+                tailnet_refused_terminal_write_method(&call(name, send_object.clone())),
+                Some(SEND_METHOD.to_owned()),
+                "object arguments under `{name}` must be refused"
+            );
+            assert_eq!(
+                tailnet_refused_terminal_write_method(&call(name, send_string.clone())),
+                Some(SEND_METHOD.to_owned()),
+                "JSON-string arguments under `{name}` must be refused"
+            );
+        }
+
+        // Readonly namespaces stay admitted through every alias and both
+        // argument shapes, exactly as `mcp::is_read_only_client_request_method`
+        // and the `herdr_mcp.terminal.*` remote read allowlist classify them.
+        for method in [
+            crate::progressive_skills::CORE_STATUS_METHOD,
+            crate::progressive_skills::CORE_TERMINALS_LIST_METHOD,
+            crate::progressive_skills::CORE_TERMINALS_GET_METHOD,
+            crate::progressive_skills::CORE_TERMINALS_READ_METHOD,
+        ] {
+            let readonly = json!({"method": method, "params": {}});
+            let readonly_string = Value::String(readonly.to_string());
+            for name in &names {
+                assert_eq!(
+                    tailnet_refused_terminal_write_method(&call(name, readonly.clone())),
+                    None,
+                    "readonly `{method}` under `{name}` must stay admitted"
+                );
+                assert_eq!(
+                    tailnet_refused_terminal_write_method(&call(name, readonly_string.clone())),
+                    None,
+                    "readonly `{method}` under `{name}` with string arguments must stay admitted"
+                );
+            }
+        }
+
+        // Non-terminal-namespace methods, other tools, and non-`tools/call`
+        // requests are not this gate's business.
+        assert_eq!(
+            tailnet_refused_terminal_write_method(&call(
+                "mcp__herdr-mcp__herdr_call",
+                json!({"method": "work.memory_search", "params": {}})
+            )),
+            None
+        );
+        assert_eq!(
+            tailnet_refused_terminal_write_method(&call(
+                "mcp__herdr-mcp__herdr_methods",
+                send_object.clone()
+            )),
+            None,
+            "the arguments belong to `herdr_call`; another tool name is a different call"
+        );
+        assert_eq!(
+            tailnet_refused_terminal_write_method(&json!({
+                "jsonrpc": "2.0",
+                "id": "gate",
+                "method": "tools/list",
+                "params": {"name": "herdr_call", "arguments": send_object}
+            })),
+            None
+        );
+        // `arguments` absent / `null` / blank string decode to an empty object;
+        // an absent method never dispatches (`herdr_call requires
+        // arguments.method`), so the gate does not invent a second refusal.
+        for empty in [Value::Null, json!(""), json!("   ")] {
+            assert_eq!(
+                tailnet_refused_terminal_write_method(&call("herdr_call", empty.clone())),
+                None,
+                "`{empty}` carries no method to classify"
+            );
+        }
+
+        // Fail closed: a shape `mcp::normalize_tool_call_arguments` refuses to
+        // decode is a shape the gate cannot classify, so it is refused with a
+        // static label instead of echoing the caller's bytes.
+        for undecodable in [json!("not json"), json!([1, 2]), json!(7), json!(true)] {
+            for name in &names {
+                assert_eq!(
+                    tailnet_refused_terminal_write_method(&call(name, undecodable.clone())),
+                    Some(TAILNET_UNDECODED_HERDR_CALL_LABEL.to_owned()),
+                    "undecodable arguments `{undecodable}` under `{name}` must fail closed"
+                );
+            }
+        }
     }
 
     /// Rejection ⑦: `serve_candidate` and tailnet runtime modules must never call
