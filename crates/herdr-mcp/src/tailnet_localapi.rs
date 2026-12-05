@@ -10,27 +10,44 @@
 //! - P1 binds only Tailscale CGNAT IPv4 (`100.64.0.0/10`, DG-4) and admits only
 //!   same-user personal tailnet nodes without `Sharer` or `tag:*` (DG-2 option A).
 
+// `sameuserproof` proof material is only read by the macOS loopback transport.
+#[cfg(any(target_os = "macos", test))]
 use base64::Engine as _;
+#[cfg(any(target_os = "macos", test))]
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+#[cfg(unix)]
 use http_body_util::{BodyExt, Empty};
+#[cfg(unix)]
 use hyper::Request;
+#[cfg(unix)]
 use hyper::body::Bytes;
+#[cfg(unix)]
 use hyper::client::conn::http1;
+#[cfg(unix)]
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", test))]
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::Duration;
 
 pub const LOCALAPI_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 pub const LOCALAPI_WHOIS_TIMEOUT: Duration = Duration::from_secs(1);
+#[cfg(unix)]
 const MAX_LOCALAPI_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Upper bound for a macOS `sameuserproof-<port>` file (only that path reads one).
+#[cfg(any(target_os = "macos", test))]
 const MAX_PROOF_FILE_BYTES: usize = 1024;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub const ENV_LOCALAPI_SOCKET: &str = "HERDR_TAILSCALE_LOCALAPI_SOCKET";
+/// macOS-only override (`http://127.0.0.1:<port>`); Unix-socket platforms never read it.
+#[cfg(target_os = "macos")]
 pub const ENV_LOCALAPI_URL: &str = "HERDR_TAILSCALE_LOCALAPI_URL";
 
 /// Tailscale CGNAT IPv4 range `100.64.0.0/10` (`octets[0] == 100 && (octets[1] & 0xc0) == 64`).
@@ -208,24 +225,35 @@ pub trait TailscaleLocalApi: Send + Sync {
 }
 
 /// Redacted local proof wrapper so proof material can never leak into `Debug`.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Eq, PartialEq)]
 struct RedactedProof(String);
 
+#[cfg(any(target_os = "macos", test))]
 impl std::fmt::Debug for RedactedProof {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("[REDACTED_LOCALAPI_PROOF]")
     }
 }
 
+/// Transport handle for the Tailscale LocalAPI. Non-Unix targets have no
+/// LocalAPI transport in P1 (decision 4: Windows fails closed), so the type is
+/// present but carries no variant there.
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LocalApiTransport {
-    #[cfg(unix)]
     UnixSocket(PathBuf),
+    /// macOS Standalone / Mac App Store `ipnport` + `sameuserproof` transport.
+    #[cfg(any(target_os = "macos", test))]
     LoopbackHttp {
         port: u16,
         proof: Option<RedactedProof>,
     },
 }
+
+#[cfg(not(unix))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalApiTransport;
 
 /// Production Tailscale LocalAPI client (Linux UDS + macOS UDS / `ipnport` +
 /// `sameuserproof`). Re-discovers transport on connection failure so macOS
@@ -497,25 +525,39 @@ fn discover_macos_ipnport_dir(dir: &Path) -> Result<LocalApiTransport, LocalApiE
     })
 }
 
+/// Attaches the `Basic :<sameuserproof>` header for the macOS loopback
+/// transport. Proof bytes are only encoded into the request header and are
+/// never logged or embedded in error text.
+#[cfg(any(target_os = "macos", test))]
+fn with_loopback_authorization(
+    builder: hyper::http::request::Builder,
+    transport: &LocalApiTransport,
+) -> hyper::http::request::Builder {
+    if let LocalApiTransport::LoopbackHttp {
+        proof: Some(proof), ..
+    } = transport
+    {
+        let encoded = BASE64_STANDARD.encode(format!(":{}", proof.0));
+        return builder.header("authorization", format!("Basic {encoded}"));
+    }
+    builder
+}
+
+#[cfg(unix)]
 async fn send_localapi_get(
     transport: &LocalApiTransport,
     path_and_query: &str,
     timeout: Duration,
 ) -> Result<Value, LocalApiError> {
     tokio::time::timeout(timeout, async move {
-        let mut req_builder = Request::builder()
+        let req_builder = Request::builder()
             .method("GET")
             .uri(path_and_query)
             .header("host", "local-tailscaled.sock")
             .header("sec-tailscale", "localapi")
             .header("connection", "close");
-        if let LocalApiTransport::LoopbackHttp {
-            proof: Some(proof), ..
-        } = transport
-        {
-            let encoded = BASE64_STANDARD.encode(format!(":{}", proof.0));
-            req_builder = req_builder.header("authorization", format!("Basic {encoded}"));
-        }
+        #[cfg(any(target_os = "macos", test))]
+        let req_builder = with_loopback_authorization(req_builder, transport);
         let req = req_builder
             .body(Empty::<Bytes>::new())
             .map_err(|_| LocalApiError::Malformed("failed to build localapi request".to_owned()))?;
@@ -539,6 +581,7 @@ async fn send_localapi_get(
                     LocalApiError::Unavailable(format!("uds http1 request failed: {err}"))
                 })?
             }
+            #[cfg(any(target_os = "macos", test))]
             LocalApiTransport::LoopbackHttp { port, .. } => {
                 let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *port);
                 let stream = tokio::net::TcpStream::connect(addr).await.map_err(|err| {
@@ -585,6 +628,20 @@ async fn send_localapi_get(
     })
     .await
     .map_err(|_| LocalApiError::Timeout)?
+}
+
+/// Non-Unix targets have no Tailscale LocalAPI transport in P1 (decision 4:
+/// Windows fails closed). Kept as a separate fallback so the Unix transport
+/// code above exists only where it can actually be used.
+#[cfg(not(unix))]
+async fn send_localapi_get(
+    _transport: &LocalApiTransport,
+    _path_and_query: &str,
+    _timeout: Duration,
+) -> Result<Value, LocalApiError> {
+    Err(LocalApiError::UnsupportedPlatform(
+        "tailnet_whois_platform_unsupported",
+    ))
 }
 
 fn parse_json_id_field(value: Option<&Value>) -> Option<String> {
@@ -796,6 +853,29 @@ mod tests {
     }
 
     #[test]
+    fn localapi_override_url_accepts_only_loopback_http_with_port() {
+        assert_eq!(
+            parse_loopback_override_url("http://127.0.0.1:41112"),
+            Ok(41112)
+        );
+        for (raw, expected_fragment) in [
+            ("https://127.0.0.1:41112", "must use http"),
+            ("http://localhost:41112", "host must be 127.0.0.1"),
+            ("http://100.64.0.1:41112", "host must be 127.0.0.1"),
+            ("http://127.0.0.1:0", "non-zero port"),
+            ("http://127.0.0.1", "non-zero port"),
+            ("not-a-url", "invalid localapi override URL"),
+        ] {
+            let err = parse_loopback_override_url(raw)
+                .expect_err(&format!("must reject localapi override {raw:?}"));
+            assert!(
+                err.to_string().contains(expected_fragment),
+                "unexpected rejection message for {raw:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn whois_admission_enforces_dg2_same_user_personal_nodes_only() {
         let peer_ip = Ipv4Addr::new(100, 64, 2, 10);
         let base = TailnetWhoIs {
@@ -961,6 +1041,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&uds_path);
+        let _uds_socket_guard = crate::test_env::TempUnixSocketGuard::file(&uds_path);
         let uds_listener = tokio::net::UnixListener::bind(&uds_path).unwrap();
         let uds_app = Router::new().route(
             "/localapi/v0/status",
