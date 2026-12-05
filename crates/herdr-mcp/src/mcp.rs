@@ -1506,8 +1506,14 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
                 ));
             }
             crate::runtime_adapter::CoreExecutionRoute::Mutating => {
-                if let Some(refusal) =
-                    check_mutating_tool_root_lease(context, name, &arguments, None)
+                let defer_core_exec_workspace_lease = name == "herdr_exec"
+                    && ["project_root", "root", "cwd"]
+                        .iter()
+                        .all(|key| trimmed_str_arg(&arguments, key).is_none())
+                    && trimmed_str_arg(&arguments, "workspace").is_some();
+                if !defer_core_exec_workspace_lease
+                    && let Some(refusal) =
+                        check_mutating_tool_root_lease(context, name, &arguments, None)
                 {
                     return Ok(tool_result(refusal, true));
                 }
@@ -3012,41 +3018,90 @@ fn admitted_tool_output(
             } else {
                 let clean = strip_lease_credential_fields(&arguments);
                 match herdr_core {
-                    Some(client) => crate::runtime_adapter::herdr_core_exec_start(client, &clean),
+                    Some(client) => {
+                        if let Some(refusal) = exec_tools::core_protected_root_refusal(&clean) {
+                            refusal
+                        } else {
+                            let core_snapshot =
+                                match crate::core_topology::fs_snapshot(client, context.prompt) {
+                                    Ok(core_snapshot) => core_snapshot,
+                                    Err(error) => {
+                                        return Ok(AdmittedToolResult::Raw {
+                                            output: error,
+                                            is_error: true,
+                                        });
+                                    }
+                                };
+                            if let Some(conflict) = check_mutating_tool_root_lease(
+                                context,
+                                "herdr_exec_start",
+                                &arguments,
+                                None,
+                            ) {
+                                conflict
+                            } else {
+                                exec_tools::start_core(&core_snapshot, context.exec, &clean)
+                            }
+                        }
+                    }
                     None => {
                         exec_tools::start(context.client, snapshot.as_ref(), context.exec, &clean)
                     }
                 }
             }
         }
-        "herdr_exec_read" => match herdr_core {
-            Some(client) => crate::runtime_adapter::herdr_core_exec_read(client, &arguments),
-            None => exec_tools::read(context.exec, &arguments),
-        },
-        "herdr_exec_kill" => match herdr_core {
-            Some(client) => crate::runtime_adapter::herdr_core_exec_kill(client, &arguments),
-            None => exec_tools::kill(context.exec, &arguments),
-        },
+        "herdr_exec_read" => exec_tools::read(context.exec, &arguments),
+        "herdr_exec_kill" => exec_tools::kill(context.exec, &arguments),
         "herdr_exec" => {
-            if herdr_core.is_some() {
-                crate::runtime_adapter::herdr_core_unsupported(
-                    "herdr_exec",
-                    "public_tool_policy_parity",
-                    "the selected herdr-core backend cannot enforce the public tool's access and safety policies and result contract",
-                )
-            } else if let Some(conflict) =
-                check_mutating_tool_root_lease(context, "herdr_exec", &arguments, None)
-            {
-                conflict
-            } else {
-                let clean = strip_lease_credential_fields(&arguments);
-                utility_exec::run_durable(
-                    context.client,
-                    snapshot.as_ref(),
-                    context.exec,
-                    context.state_store,
-                    &clean,
-                )
+            let clean = strip_lease_credential_fields(&arguments);
+            match herdr_core {
+                Some(client) => {
+                    if let Some(refusal) = utility_exec::core_protected_root_refusal(&clean) {
+                        refusal
+                    } else {
+                        let core_snapshot =
+                            match crate::core_topology::exec_snapshot(client, context.prompt) {
+                                Ok(core_snapshot) => core_snapshot,
+                                Err(error) => {
+                                    return Ok(AdmittedToolResult::Raw {
+                                        output: error,
+                                        is_error: true,
+                                    });
+                                }
+                            };
+                        if let Some(conflict) = check_mutating_tool_root_lease_with_snapshot(
+                            context,
+                            "herdr_exec",
+                            &arguments,
+                            None,
+                            Some(&core_snapshot),
+                        ) {
+                            conflict
+                        } else {
+                            utility_exec::run_durable_for_core(
+                                &core_snapshot,
+                                context.exec,
+                                context.state_store,
+                                &clean,
+                            )
+                        }
+                    }
+                }
+                None => {
+                    if let Some(conflict) =
+                        check_mutating_tool_root_lease(context, "herdr_exec", &arguments, None)
+                    {
+                        conflict
+                    } else {
+                        utility_exec::run_durable(
+                            context.client,
+                            snapshot.as_ref(),
+                            context.exec,
+                            context.state_store,
+                            &clean,
+                        )
+                    }
+                }
             }
         }
         "herdr_prompt" => {
@@ -4219,6 +4274,22 @@ fn check_mutating_tool_root_lease(
     arguments: &Value,
     outer_arguments: Option<&Value>,
 ) -> Option<Value> {
+    check_mutating_tool_root_lease_with_snapshot(
+        context,
+        tool_or_method,
+        arguments,
+        outer_arguments,
+        None,
+    )
+}
+
+fn check_mutating_tool_root_lease_with_snapshot(
+    context: &RuntimeContext<'_>,
+    tool_or_method: &str,
+    arguments: &Value,
+    outer_arguments: Option<&Value>,
+    snapshot_override: Option<&Value>,
+) -> Option<Value> {
     if tool_or_method == "herdr_git" {
         let action = arguments
             .get("action")
@@ -4267,6 +4338,10 @@ fn check_mutating_tool_root_lease(
             .and_then(Value::as_str)
             .map(|s| vec![s.to_owned()])
             .unwrap_or_default(),
+        "herdr_exec_kill" => trimmed_str_arg(arguments, "session_id")
+            .and_then(|id| context.exec.session_cwd(&id))
+            .map(|cwd| vec![cwd.to_string_lossy().into_owned()])
+            .unwrap_or_default(),
         "herdr_git" => arguments
             .get("root")
             .or_else(|| arguments.get("project_root"))
@@ -4282,10 +4357,17 @@ fn check_mutating_tool_root_lease(
                 .filter_map(|key| trimmed_str_arg(arguments, key))
                 .collect();
             if let Some(workspace) = trimmed_str_arg(arguments, "workspace") {
-                candidates.extend(workspace_candidate_paths_from_snapshot(
-                    &context.cache.snapshot(),
-                    &workspace,
-                ));
+                if let Some(override_snapshot) = snapshot_override {
+                    candidates.extend(workspace_candidate_paths_from_snapshot(
+                        override_snapshot,
+                        &workspace,
+                    ));
+                } else {
+                    candidates.extend(workspace_candidate_paths_from_snapshot(
+                        &context.cache.snapshot(),
+                        &workspace,
+                    ));
+                }
             }
             candidates
         }

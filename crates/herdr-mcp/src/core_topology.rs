@@ -1,17 +1,24 @@
 //! Project roots contributed by the single admitted local Core endpoint.
 //!
-//! Each file request re-reads `terminal.list`. A terminal contributes a
+//! Each file/exec request re-reads `terminal.list`. A terminal contributes a
 //! directory only when it is live, positively local, and both `cwd` fields
-//! canonicalize to the same real directory. Workspace membership is not
-//! derived here: path reads do not need it, and the Herdr App layout unlock
-//! is not proven, so labels are never consulted.
+//! canonicalize to the same real directory. For `herdr_exec`, public
+//! workspace membership comes exclusively from the Core-bound `herdr-app`
+//! layout document (`doc.get { name: "herdr-app" }`) fetched on the same
+//! admitted endpoint and intersected with eligible local terminals; labels
+//! (`herdr.space`), space names, folders, focus, and recent lists are never
+//! consulted.
 
+use crate::exec_evidence;
 use crate::projects;
 use crate::prompt::PromptRegistry;
 use crate::runtime_adapter::HerdrCoreClient;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+
+const MAX_LAYOUT_DEPTH: usize = 64;
+const MAX_LAYOUT_NODES: usize = 4096;
 
 /// A spawn whose receipt never came back. New terminals whose proven cwd is
 /// inside `cwd` and whose `created_ms` is not strictly older than `since_ms`
@@ -46,6 +53,233 @@ pub fn fs_snapshot(client: &HerdrCoreClient, prompt: &PromptRegistry) -> Result<
     Ok(projects::proven_cwd_broker_snapshot_with_agents(
         &cwds, &agents,
     ))
+}
+
+/// Snapshot for Core `herdr_exec` with layout-verified workspace membership.
+///
+/// Reads `terminal.list` and `doc.get { name: "herdr-app" }` on one negotiated
+/// session to the single admitted Core endpoint, then intersects local layout
+/// space members with C0-eligible local terminals. Terminal labels, space
+/// names, folders, focus, and recent lists never decide membership.
+pub fn exec_snapshot(client: &HerdrCoreClient, prompt: &PromptRegistry) -> Result<Value, Value> {
+    let (listed, layout_doc) = client.list_terminals_and_workspace_layout()?;
+    let (excluded, gaps) = prompt
+        .runtime_core_terminal_ownership()
+        .map_err(|message| {
+            let mut result = json!({
+                "ok": false,
+                "code": "core_topology_unproven",
+                "operation": "herdr_exec",
+                "runtime_backend": "herdr-core",
+                "fallback_allowed": false,
+                "retryable": false,
+                "delivery_state": "not_delivered",
+                "message": message,
+            });
+            if let Some(object) = result.as_object_mut() {
+                exec_evidence::insert_control_plane_rejection(object);
+            }
+            result
+        })?;
+    proven_workspace_snapshot(&listed, &layout_doc, &excluded, &gaps)
+}
+
+fn proven_workspace_snapshot(
+    list_result: &Value,
+    layout_doc: &Value,
+    excluded_addresses: &BTreeSet<String>,
+    gaps: &[SpawnGap],
+) -> Result<Value, Value> {
+    let spaces = parse_workspace_layout(layout_doc)?;
+    let (cwds, agents) = proven_local_topology(list_result, excluded_addresses, gaps);
+    let terminals = list_result
+        .get("terminals")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    // Map each layout terminal address to its unique local space ID. If a
+    // corrupt layout places one address in two spaces, leave it unbound
+    // (None) rather than guessing membership.
+    let mut terminal_to_space: HashMap<&str, Option<&str>> = HashMap::new();
+    for (space_id, members) in &spaces {
+        for addr in members {
+            terminal_to_space
+                .entry(addr.as_str())
+                .and_modify(|existing| {
+                    if *existing != Some(space_id.as_str()) {
+                        *existing = None;
+                    }
+                })
+                .or_insert(Some(space_id.as_str()));
+        }
+    }
+
+    let eligible_addrs: BTreeSet<&str> =
+        eligible_local_terminals(terminals, excluded_addresses, gaps)
+            .into_iter()
+            .filter_map(|(pane_id, _, _, _)| {
+                pane_id.strip_prefix("core:").and_then(|addr| {
+                    terminals
+                        .iter()
+                        .find_map(|t| local_live_address(t).filter(|live| *live == addr))
+                })
+            })
+            .collect();
+
+    let protected_live_addrs: BTreeSet<&str> = terminals
+        .iter()
+        .filter_map(|terminal| {
+            let addr = local_live_address(terminal)?;
+            if excluded_addresses.contains(addr) {
+                return None;
+            }
+            if terminal
+                .get("parent")
+                .and_then(Value::as_str)
+                .is_some_and(|parent| excluded_addresses.contains(parent))
+            {
+                return None;
+            }
+            if !foreground_pid_is_local(terminal) {
+                return None;
+            }
+            let terminal_cwd = terminal.get("cwd").and_then(Value::as_str);
+            let foreground_cwd = terminal.pointer("/foreground/cwd").and_then(Value::as_str);
+            let protected = terminal_cwd.is_some_and(|path| {
+                crate::macos_permissions::is_protected_user_path_lexical(Path::new(path))
+            }) || foreground_cwd.is_some_and(|path| {
+                crate::macos_permissions::is_protected_user_path_lexical(Path::new(path))
+            });
+            protected.then_some(addr)
+        })
+        .collect();
+
+    let panes: Vec<(String, Option<String>, PathBuf)> = cwds
+        .into_iter()
+        .map(|(pane_id, cwd)| {
+            let workspace_id = pane_id
+                .strip_prefix("core:")
+                .filter(|addr| eligible_addrs.contains(addr))
+                .and_then(|addr| terminal_to_space.get(addr).copied().flatten())
+                .map(str::to_owned);
+            (pane_id, workspace_id, cwd)
+        })
+        .collect();
+
+    let workspaces: Vec<Value> = spaces
+        .iter()
+        .map(|(space_id, members)| {
+            let protected_member_present = members
+                .iter()
+                .any(|addr| protected_live_addrs.contains(addr.as_str()));
+            json!({
+                "workspace_id": space_id,
+                "protected_member_present": protected_member_present,
+            })
+        })
+        .collect();
+
+    Ok(projects::proven_cwd_broker_snapshot_with_workspaces(
+        &panes,
+        &agents,
+        &workspaces,
+    ))
+}
+
+fn parse_workspace_layout(layout_doc: &Value) -> Result<Vec<(String, BTreeSet<String>)>, Value> {
+    let version = layout_doc
+        .get("version")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let Some(raw_spaces) = layout_doc
+        .pointer("/value/spaces")
+        .and_then(Value::as_array)
+    else {
+        return Err(core_workspace_layout_unavailable(
+            "herdr-core has no verified herdr-app layout document; public workspace membership cannot be proven without falling back to labels or machine-wide roots",
+        ));
+    };
+    if version == 0 {
+        return Err(core_workspace_layout_unavailable(
+            "herdr-core herdr-app layout document is uninitialized (version 0); public workspace membership cannot be proven",
+        ));
+    }
+
+    let mut spaces = Vec::with_capacity(raw_spaces.len());
+    let mut seen_space_ids = BTreeSet::new();
+    for space in raw_spaces {
+        let Some(object) = space.as_object() else {
+            continue;
+        };
+        if object.get("machine").is_some_and(|value| !value.is_null()) {
+            continue;
+        }
+        let Some(space_id) = object
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if !seen_space_ids.insert(space_id.to_owned()) {
+            continue;
+        }
+        let mut members = BTreeSet::new();
+        let mut remaining_nodes = MAX_LAYOUT_NODES;
+        if let Some(tabs) = object.get("tabs").and_then(Value::as_array) {
+            for tab in tabs {
+                if let Some(root) = tab.get("root") {
+                    collect_layout_terminals(root, 0, &mut remaining_nodes, &mut members);
+                }
+            }
+        }
+        spaces.push((space_id.to_owned(), members));
+    }
+    Ok(spaces)
+}
+
+fn collect_layout_terminals(
+    node: &Value,
+    depth: usize,
+    remaining_nodes: &mut usize,
+    members: &mut BTreeSet<String>,
+) {
+    if depth >= MAX_LAYOUT_DEPTH || *remaining_nodes == 0 {
+        return;
+    }
+    *remaining_nodes -= 1;
+    let Some(object) = node.as_object() else {
+        return;
+    };
+    if object.get("type").and_then(Value::as_str) == Some("block")
+        && let Some(addr) = node.pointer("/content/terminal").and_then(Value::as_str)
+        && unscoped_address(addr)
+    {
+        members.insert(addr.to_owned());
+    }
+    if let Some(children) = object.get("children").and_then(Value::as_array) {
+        for child in children {
+            collect_layout_terminals(child, depth + 1, remaining_nodes, members);
+        }
+    }
+}
+
+fn core_workspace_layout_unavailable(message: &str) -> Value {
+    let mut result = json!({
+        "ok": false,
+        "code": "core_workspace_layout_unavailable",
+        "operation": "herdr_exec",
+        "runtime_backend": "herdr-core",
+        "fallback_allowed": false,
+        "retryable": false,
+        "delivery_state": "not_delivered",
+        "message": message,
+    });
+    if let Some(object) = result.as_object_mut() {
+        exec_evidence::insert_control_plane_rejection(object);
+    }
+    result
 }
 
 /// Directories a Core `terminal.list` result may contribute.
@@ -345,4 +579,162 @@ fn gap_distrusts(gap: &SpawnGap, terminal: &Value, real: &Path) -> bool {
         terminal.get("created_ms").and_then(Value::as_u64),
         Some(created_ms) if created_ms < gap.since_ms
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-core-topo-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_snapshot_uses_layout_members_only_and_ignores_labels_and_remotes() {
+        let dir_a = unique_dir("space-a");
+        let dir_b = unique_dir("space-b");
+        let dir_free = unique_dir("free");
+        let pid = std::process::id();
+
+        let listed = json!({
+            "terminals": [
+                {
+                    "address": "t1",
+                    "state": "live",
+                    "cwd": dir_a,
+                    "foreground": {"pid": pid, "cwd": dir_a},
+                    "labels": {}
+                },
+                {
+                    "address": "t2",
+                    "state": "live",
+                    "cwd": dir_b,
+                    "foreground": {"pid": pid, "cwd": dir_b},
+                    "labels": {"herdr.space": "spA", "herdr.tab": "tbA"}
+                },
+                {
+                    "address": "t3",
+                    "state": "live",
+                    "cwd": dir_free,
+                    "foreground": {"pid": pid, "cwd": dir_free},
+                    "labels": {"herdr.space": "spA"}
+                },
+                {
+                    "address": "t4",
+                    "state": "live",
+                    "cwd": dir_a,
+                    "foreground": {"pid": pid, "cwd": dir_a},
+                    "status": {"state": "working", "app": "pi"}
+                },
+                {
+                    "address": "vps/t9",
+                    "state": "live",
+                    "on": "vps",
+                    "cwd": dir_a,
+                    "foreground": {"pid": pid, "cwd": dir_a}
+                }
+            ]
+        });
+
+        let layout = json!({
+            "version": 7,
+            "value": {
+                "spaces": [
+                    {
+                        "id": "spA",
+                        "name": "space-alpha",
+                        "folder": dir_b,
+                        "tabs": [{
+                            "id": "tbA",
+                            "root": {
+                                "type": "row",
+                                "children": [
+                                    {"type": "block", "id": "p1", "content": {"terminal": "t1"}},
+                                    {"type": "block", "id": "p2", "content": {"terminal": "vps/t9"}},
+                                    {"type": "block", "id": "p3", "content": {"mod": "files"}}
+                                ]
+                            }
+                        }]
+                    },
+                    {
+                        "id": "spB",
+                        "name": "space-beta",
+                        "tabs": [{
+                            "id": "tbB",
+                            "root": {"type": "block", "id": "p4", "content": {"terminal": "t2"}}
+                        }]
+                    },
+                    {
+                        "id": "spRemote",
+                        "name": "remote",
+                        "machine": "vps",
+                        "tabs": [{
+                            "id": "tbR",
+                            "root": {"type": "block", "id": "p5", "content": {"terminal": "t1"}}
+                        }]
+                    }
+                ]
+            }
+        });
+
+        let mut excluded = BTreeSet::new();
+        excluded.insert("t4".to_owned());
+
+        let snapshot = proven_workspace_snapshot(&listed, &layout, &excluded, &[]).unwrap();
+        let topology = projects::derive_routing(&snapshot);
+
+        // Space A gets only dir_a (t1); relabeled t2 and t3 never leak into spA.
+        let a_roots: Vec<PathBuf> = projects::projects_for_workspace(&topology, "spA")
+            .into_iter()
+            .map(|p| p.root)
+            .collect();
+        assert_eq!(a_roots, vec![dir_a.clone()]);
+
+        // Space B keeps dir_b (t2) despite its spoofed herdr.space=spA label.
+        let b_roots: Vec<PathBuf> = projects::projects_for_workspace(&topology, "spB")
+            .into_iter()
+            .map(|p| p.root)
+            .collect();
+        assert_eq!(b_roots, vec![dir_b.clone()]);
+
+        // Remote space is excluded, and space names are never emitted as workspace labels.
+        let ws = snapshot["workspaces"].as_array().unwrap();
+        assert_eq!(ws.len(), 2);
+        assert!(
+            ws.iter()
+                .all(|w| w.get("label").is_none() && w.get("name").is_none())
+        );
+
+        // Working runtime-owned terminal t4 inside dir_a still surfaces as a busy agent.
+        let working = crate::mutation::working_agents_from(&topology, &snapshot, &dir_a);
+        assert_eq!(working.len(), 1);
+        assert_eq!(working[0]["pane"], json!("core:t4"));
+
+        // Uninitialized layout (version 0) fails closed without falling back to labels.
+        let missing = proven_workspace_snapshot(
+            &listed,
+            &json!({"version": 0, "value": null}),
+            &excluded,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(missing["code"], "core_workspace_layout_unavailable");
+        assert_eq!(missing["delivery_state"], "not_delivered");
+        assert_eq!(missing["fallback_allowed"], false);
+
+        std::fs::remove_dir_all(&dir_a).ok();
+        std::fs::remove_dir_all(&dir_b).ok();
+        std::fs::remove_dir_all(&dir_free).ok();
+    }
 }

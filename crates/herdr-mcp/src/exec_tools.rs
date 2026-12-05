@@ -27,8 +27,63 @@ impl StartInvocation {
     }
 }
 
+/// Pre-launch refusal when a Core `herdr_exec_start` request targets a macOS
+/// TCC-protected root. Never launches a session or calls `terminal.run`.
+pub fn core_protected_root_refusal(args: &Value) -> Option<Value> {
+    let root = args
+        .get("root")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())?;
+    if !crate::macos_permissions::project_path_needs_protected_transport(Path::new(root)) {
+        return None;
+    }
+    let command = args
+        .get("command")
+        .and_then(Value::as_str)
+        .or_else(|| args.get("program").and_then(Value::as_str))
+        .unwrap_or_default();
+    Some(core_protected_root_start_error(Path::new(root), command))
+}
+
+fn core_protected_root_start_error(root: &Path, command: &str) -> Value {
+    let mut result = json!({
+        "ok": false,
+        "code": "core_protected_root_exec_unsupported",
+        "operation": "herdr_exec_start",
+        "runtime_backend": "herdr-core",
+        "root": root.to_string_lossy(),
+        "command": command,
+        "delivery_state": "not_delivered",
+        "fallback_allowed": false,
+        "retryable": false,
+        "message": "protected (macOS TCC) root exec sessions are refused under herdr-core; no session or terminal.run was started",
+    });
+    if let Some(object) = result.as_object_mut() {
+        crate::exec_evidence::insert_control_plane_rejection(object);
+    }
+    result
+}
+
 pub fn start(
     client: &HerdrClient,
+    snapshot: &Value,
+    registry: &ExecRegistry,
+    args: &Value,
+) -> Value {
+    start_with_mode(Some(client), snapshot, registry, args)
+}
+
+/// Core-mode `herdr_exec_start`: validates the root against Core's proven
+/// local topology and runs exclusively through native `ExecRegistry`. Protected
+/// (macOS TCC) roots are refused pre-launch; TUI pane transport and `hc`
+/// `terminal.run` are never reachable.
+pub fn start_core(snapshot: &Value, registry: &ExecRegistry, args: &Value) -> Value {
+    start_with_mode(None, snapshot, registry, args)
+}
+
+fn start_with_mode(
+    client: Option<&HerdrClient>,
     snapshot: &Value,
     registry: &ExecRegistry,
     args: &Value,
@@ -45,9 +100,13 @@ pub fn start(
         Ok(value) => value.unwrap_or(false),
         Err(error) => return error,
     };
-    let topology = projects::derive_routing(snapshot);
+    let rendered = invocation.rendered();
     let protected_root =
         crate::macos_permissions::project_path_needs_protected_transport(Path::new(root));
+    if protected_root && client.is_none() {
+        return core_protected_root_start_error(Path::new(root), &rendered);
+    }
+    let topology = projects::derive_routing(snapshot);
     let managed = match if protected_root {
         fs_security::validate_exact_validated_root_with_topology(&topology, root)
     } else {
@@ -69,6 +128,12 @@ pub fn start(
                 "project_root": managed.root.to_string_lossy(),
             });
         }
+        if client.is_none()
+            && (crate::macos_permissions::project_path_needs_protected_transport(&managed.real)
+                || crate::macos_permissions::project_path_needs_protected_transport(&managed.root))
+        {
+            return core_protected_root_start_error(&managed.root, &rendered);
+        }
     }
     let working =
         match mutation::check_with_topology(snapshot, &topology, &managed.root, confirm_busy) {
@@ -78,8 +143,10 @@ pub fn start(
     let workspace_id = projects::workspaces_for_root(&topology, &managed.root)
         .into_iter()
         .next();
-    let rendered = invocation.rendered();
     let mut result = if protected_root {
+        let Some(client) = client else {
+            return core_protected_root_start_error(&managed.root, &rendered);
+        };
         let Some(workspace_id) = workspace_id.as_deref() else {
             return json!({
                 "ok": false,

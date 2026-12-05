@@ -1238,6 +1238,14 @@ impl ExecRegistry {
         }
     }
 
+    /// Working directory recorded for a live or retained exec session, used by
+    /// the root-lease gate when checking `herdr_exec_kill`.
+    pub(crate) fn session_cwd(&self, id: &str) -> Option<PathBuf> {
+        let sessions = self.inner.sessions.lock().ok()?;
+        let session = sessions.get(id)?;
+        (!session.cwd.as_os_str().is_empty()).then(|| session.cwd.clone())
+    }
+
     /// Test-only lookup for the session a durable runner spawned into `cwd`,
     /// before the runner's result publishes the id. Lets an ordering test
     /// bind the startup-invalidation wait to its own session instead of a
