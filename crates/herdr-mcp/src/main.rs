@@ -104,6 +104,8 @@ mod tcc_broker;
 mod terminal_router;
 #[cfg(test)]
 mod test_env;
+#[cfg(test)]
+mod test_source_scan;
 mod text_transfer;
 mod tmux_terminal;
 mod tui_terminal;

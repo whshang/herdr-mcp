@@ -1006,6 +1006,8 @@ mod tests {
     const SELF_NODE_ID: &str = "nSELF001CNTRL";
     const CALLER_NODE_ID: &str = "nCALLER2CNTRL";
     const SELF_USER_ID: &str = "987654321";
+    /// Device-credential loader forbidden on the runtime path (DG-1 option B).
+    const MARKER: &str = "credential_store::load";
 
     struct VirtualClockAndTimer {
         clock: Arc<FakeTailnetClock>,
@@ -1583,6 +1585,12 @@ mod tests {
 
     /// Acceptance ③: Structural guard proving the runtime path (and new
     /// `tailnet_sync.rs`) introduces ZERO new `credential_store::load` callers.
+    ///
+    /// The scan reads *all* production code in each file through
+    /// [`crate::test_source_scan`]: only the items annotated with a test-only
+    /// `cfg` predicate are skipped, so private entry handlers, `#[cfg(test)]
+    /// fn` helpers in the middle of an impl block, and code after a test module
+    /// are all covered.
     #[test]
     fn acceptance_3_structural_no_new_credential_store_load_callers() {
         let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1592,8 +1600,7 @@ mod tests {
             "windows_service_manager.rs",
             "worker.rs",
         ]);
-        let mut found = BTreeSet::new();
-        collect_credential_load_callers(&src_dir, &src_dir, &mut found);
+        let found = crate::test_source_scan::scan_rs_tree(&src_dir, &src_dir, MARKER);
 
         for rel in [
             "mcp_http.rs",
@@ -1604,48 +1611,19 @@ mod tests {
             "link/daemon.rs",
         ] {
             assert!(
-                !found.contains(rel),
-                "runtime/tailnet module {rel} must never call credential_store::load (DG-1 B)"
+                !found.contains_key(rel),
+                "runtime/tailnet module {rel} must never call {MARKER} (DG-1 B); found on lines {:?}",
+                found.get(rel).map(Vec::as_slice),
             );
         }
-        let unexpected: Vec<String> = found
-            .iter()
+        let unexpected: Vec<&String> = found
+            .keys()
             .filter(|rel| !allowed.contains(rel.as_str()))
-            .cloned()
             .collect();
         assert!(
             unexpected.is_empty(),
-            "unexpected credential_store::load callers introduced: {unexpected:?}"
+            "unexpected {MARKER} callers introduced: {unexpected:?}"
         );
-    }
-
-    fn collect_credential_load_callers(base: &Path, dir: &Path, out: &mut BTreeSet<String>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            if path.is_dir() {
-                collect_credential_load_callers(base, &path, out);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-                let content = std::fs::read_to_string(&path).unwrap();
-                let prod = content
-                    .split("#[cfg(test)]")
-                    .next()
-                    .unwrap_or(content.as_str());
-                let calls_load = prod
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.starts_with("//"))
-                    .any(|line| line.contains("credential_store::load"));
-                if calls_load {
-                    let rel = path
-                        .strip_prefix(base)
-                        .unwrap()
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    out.insert(rel);
-                }
-            }
-        }
     }
 
     /// Acceptance ④:
