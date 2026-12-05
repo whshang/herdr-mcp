@@ -395,12 +395,41 @@ function validatePairingPayload(bytes: Uint8Array): boolean {
 }
 
 /**
+ * Wrap a validated request body in a one-shot ReadableStream so Deno's HTTP
+ * client (reqwest/hyper) treats the request as non-replayable and never
+ * transparently retries a POST after a connection drops post-send.
+ */
+function createOneShotPairingBody(bytes: Uint8Array<ArrayBuffer>): {
+  stream: ReadableStream<Uint8Array<ArrayBuffer>>;
+  pullCount: () => number;
+} {
+  let pulls = 0;
+  const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    pull(controller) {
+      pulls += 1;
+      if (pulls === 1) {
+        controller.enqueue(bytes);
+        controller.close();
+        return;
+      }
+      controller.error(new Error("pairing request body already consumed"));
+    },
+  });
+  return {
+    stream,
+    pullCount: () => pulls,
+  };
+}
+
+/**
  * Classify a fetch failure during pairing forwarding.
  *
  * Fail closed toward `"after_send_unknown"` (504 / `delivery_state: "unknown"`):
  * return `"connect_before_send"` (502 / `delivery_state: "not_delivered"`) ONLY
- * when the error proves TCP/DNS/TLS connection failed before any HTTP request
- * bytes were sent to the upstream.
+ * when the error proves DNS resolution failed or TCP connect was refused before
+ * any HTTP request bytes could be sent, regardless of whether an ambient proxy
+ * is in use. Generic `client error (Connect)`, TLS handshake errors/EOF, resets,
+ * timeouts, and all other failures conservatively return `"after_send_unknown"`.
  */
 export function classifyPairingUpstreamError(
   err: unknown,
@@ -416,18 +445,6 @@ export function classifyPairingUpstreamError(
     ? err.code.toUpperCase()
     : "";
   if (
-    code === "ECONNREFUSED" ||
-    code === "ENOTFOUND" ||
-    code === "EAI_AGAIN" ||
-    code === "ENETUNREACH" ||
-    code === "EHOSTUNREACH" ||
-    code === "ERR_TLS_CERT_ALTNAME_INVALID" ||
-    code === "UNABLE_TO_VERIFY_LEAF_SIGNATURE" ||
-    code === "DEPTH_ZERO_SELF_SIGNED_CERT"
-  ) {
-    return "connect_before_send";
-  }
-  if (
     code === "ECONNRESET" ||
     code === "EPIPE" ||
     code === "ETIMEDOUT" ||
@@ -441,30 +458,39 @@ export function classifyPairingUpstreamError(
   const message =
     ("message" in err && typeof err.message === "string" ? err.message : "")
       .toLowerCase();
+  // Strip leading Deno/reqwest URL prefix so hostnames cannot match tokens.
+  const detail = message.replace(
+    /^error sending request(?: from [^\s]+)? for (?:url \([^)]*\)|https?:\/\/[^\s]+(?:\s+\([^)]*\))?):\s*/,
+    "",
+  );
   if (
-    message.includes("client error (sendrequest)") ||
-    message.includes("connection reset") ||
-    message.includes("broken pipe") ||
-    message.includes("before message completed") ||
-    message.includes("timed out") ||
-    message.includes("timeout") ||
-    message.includes("aborted")
+    detail.includes("client error (sendrequest)") ||
+    detail.includes("connection reset") ||
+    detail.includes("broken pipe") ||
+    detail.includes("before message completed") ||
+    detail.includes("timed out") ||
+    detail.includes("timeout") ||
+    detail.includes("aborted") ||
+    detail.includes("tls handshake") ||
+    detail.includes("handshake eof") ||
+    detail.includes("invalid peer certificate") ||
+    detail.includes("unknown issuer") ||
+    detail.includes("unsuccessful tunnel")
   ) {
     return "after_send_unknown";
   }
   if (
-    message.includes("client error (connect)") ||
-    message.includes("tcp connect error") ||
-    message.includes("dns error") ||
-    message.includes("failed to lookup address") ||
-    message.includes("connection refused") ||
-    message.includes("econnrefused") ||
-    message.includes("network is unreachable") ||
-    message.includes("no route to host") ||
-    message.includes("host is unreachable") ||
-    message.includes("invalid peer certificate") ||
-    message.includes("unknown issuer") ||
-    message.includes("tls handshake")
+    code === "ECONNREFUSED" ||
+    code === "ENOTFOUND" ||
+    code === "EAI_AGAIN"
+  ) {
+    return "connect_before_send";
+  }
+  if (
+    detail.includes("dns error") ||
+    detail.includes("failed to lookup address") ||
+    detail.includes("connection refused") ||
+    detail.includes("econnrefused")
   ) {
     return "connect_before_send";
   }
@@ -1234,10 +1260,11 @@ async function handlePairingConsumeRequest(
     });
 
     const fetchFn = options?.pairingFetch ?? fetch;
+    const oneShotBody = createOneShotPairingBody(bodyRead.bytes);
     const fetchInit: RequestInit & { client?: unknown } = {
       method: "POST",
       headers: outboundHeaders,
-      body: bodyRead.bytes,
+      body: oneShotBody.stream,
       redirect: "manual",
       signal: controller.signal,
     };
@@ -1270,6 +1297,20 @@ async function handlePairingConsumeRequest(
       );
     }
 
+    // Defense-in-depth: if the body stream was ever pulled more than once,
+    // never pass through a subsequent upstream status.
+    if (oneShotBody.pullCount() > 1) {
+      await upstreamRes.body?.cancel().catch(() => {});
+      return pairingJsonResponse(
+        {
+          ok: false,
+          code: "relay_upstream_unknown",
+          delivery_state: "unknown",
+        },
+        504,
+      );
+    }
+
     // Never follow or relay 3xx redirects.
     if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
       await upstreamRes.body?.cancel().catch(() => {});
@@ -1279,7 +1320,7 @@ async function handlePairingConsumeRequest(
           code: "relay_upstream_redirect_not_allowed",
           delivery_state: "unknown",
         },
-        502,
+        504,
       );
     }
 
@@ -1296,7 +1337,7 @@ async function handlePairingConsumeRequest(
           code: "relay_upstream_response_too_large",
           delivery_state: "unknown",
         },
-        502,
+        504,
       );
     }
 
@@ -1312,7 +1353,7 @@ async function handlePairingConsumeRequest(
             code: "relay_upstream_response_too_large",
             delivery_state: "unknown",
           },
-          502,
+          504,
         );
       }
       return pairingJsonResponse(

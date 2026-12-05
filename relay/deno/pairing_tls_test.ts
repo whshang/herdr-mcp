@@ -2,6 +2,7 @@ import {
   createPairingRateLimiter,
   handleRequest as handleDenoRequest,
   MAX_PAIRING_BODY_BYTES,
+  MAX_PAIRING_RESPONSE_BYTES,
   PAIRING_RELAY_PATH_HEADER,
   PAIRING_RELAY_PATH_VALUE,
   RELAY_SERVICE_NAME,
@@ -324,6 +325,206 @@ interface CapturedUpstreamRequest {
   headers: Headers;
 }
 
+interface LoopbackConnectProxy {
+  port: number;
+  close(): Promise<void>;
+}
+
+/**
+ * Minimal loopback HTTP CONNECT proxy for deterministic proxy-path TLS tests.
+ * Passing this proxy to `Deno.createHttpClient({ proxy: { url } })` also
+ * overrides any ambient `https_proxy` in the host environment.
+ */
+function startLoopbackConnectProxy(
+  options?: { dropBeforeTls?: boolean },
+): LoopbackConnectProxy {
+  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  const port = listener.addr.port;
+  let closed = false;
+  const activeConns = new Set<Deno.Conn>();
+  const connTasks = new Set<Promise<void>>();
+
+  const acceptTask = (async () => {
+    while (!closed) {
+      let clientConn: Deno.Conn;
+      try {
+        clientConn = await listener.accept();
+      } catch {
+        break;
+      }
+      activeConns.add(clientConn);
+      const task = (async () => {
+        let upstreamConn: Deno.TcpConn | null = null;
+        try {
+          const buf = new Uint8Array(4096);
+          const n = await clientConn.read(buf);
+          if (!n) return;
+          const headerText = new TextDecoder().decode(buf.subarray(0, n));
+          const reqLine = headerText.split("\r\n")[0] ?? "";
+          const match = /^CONNECT ([^:]+):(\d+) HTTP\/1\.[01]$/.exec(reqLine);
+          if (!match) {
+            await clientConn.write(
+              new TextEncoder().encode("HTTP/1.1 400 Bad Request\r\n\r\n"),
+            );
+            return;
+          }
+          if (options?.dropBeforeTls) {
+            await clientConn.write(
+              new TextEncoder().encode(
+                "HTTP/1.1 200 Connection Established\r\n\r\n",
+              ),
+            );
+            return;
+          }
+          try {
+            upstreamConn = await Deno.connect({
+              hostname: match[1],
+              port: Number(match[2]),
+            });
+          } catch {
+            // Simulate a proxy that accepts CONNECT and then closes the tunnel,
+            // surfacing as `client error (Connect): tls handshake eof`.
+            await clientConn.write(
+              new TextEncoder().encode(
+                "HTTP/1.1 200 Connection Established\r\n\r\n",
+              ),
+            );
+            return;
+          }
+          activeConns.add(upstreamConn);
+          await clientConn.write(
+            new TextEncoder().encode(
+              "HTTP/1.1 200 Connection Established\r\n\r\n",
+            ),
+          );
+          const pump = async (src: Deno.Conn, dst: Deno.Conn) => {
+            const chunk = new Uint8Array(16_384);
+            try {
+              while (true) {
+                const readBytes = await src.read(chunk);
+                if (readBytes === null || readBytes === 0) break;
+                let offset = 0;
+                while (offset < readBytes) {
+                  const written = await dst.write(
+                    chunk.subarray(offset, readBytes),
+                  );
+                  if (written <= 0) return;
+                  offset += written;
+                }
+              }
+            } catch {
+              // ignore socket close errors
+            } finally {
+              try {
+                await dst.closeWrite();
+              } catch {
+                // ignore
+              }
+              try {
+                dst.close();
+              } catch {
+                // ignore
+              }
+            }
+          };
+          await Promise.allSettled([
+            pump(clientConn, upstreamConn),
+            pump(upstreamConn, clientConn),
+          ]);
+        } catch {
+          // ignore tunnel close errors during teardown
+        } finally {
+          if (upstreamConn) {
+            try {
+              upstreamConn.close();
+            } catch {
+              // ignore
+            }
+            activeConns.delete(upstreamConn);
+          }
+          try {
+            clientConn.close();
+          } catch {
+            // ignore
+          }
+          activeConns.delete(clientConn);
+        }
+      })();
+      connTasks.add(task);
+      task.finally(() => connTasks.delete(task));
+    }
+  })();
+
+  return {
+    port,
+    async close() {
+      closed = true;
+      try {
+        listener.close();
+      } catch {
+        // ignore
+      }
+      for (const conn of activeConns) {
+        try {
+          await conn.closeWrite();
+        } catch {
+          // ignore
+        }
+        try {
+          conn.close();
+        } catch {
+          // ignore
+        }
+      }
+      await acceptTask;
+      await Promise.allSettled([...connTasks]);
+    },
+  };
+}
+
+/**
+ * Read a complete HTTP/1.1 POST request (supporting both Content-Length and
+ * chunked transfer encoding) from a raw TLS connection.
+ */
+async function readFullHttpRequest(
+  conn: Deno.TlsConn,
+  bodySentinel: string,
+): Promise<string> {
+  const decoder = new TextDecoder();
+  const buf = new Uint8Array(8192);
+  let raw = "";
+  while (true) {
+    let n: number | null;
+    try {
+      n = await conn.read(buf);
+    } catch {
+      break;
+    }
+    if (n === null || n === 0) break;
+    raw += decoder.decode(buf.subarray(0, n), { stream: true });
+    const headerEnd = raw.indexOf("\r\n\r\n");
+    if (headerEnd < 0) continue;
+    const headersLower = raw.slice(0, headerEnd).toLowerCase();
+    const bodyPart = raw.slice(headerEnd + 4);
+    if (headersLower.includes("transfer-encoding: chunked")) {
+      if (bodyPart.includes("0\r\n\r\n") && raw.includes(bodySentinel)) {
+        break;
+      }
+      continue;
+    }
+    const clMatch = /content-length:\s*(\d+)/.exec(headersLower);
+    if (clMatch) {
+      const expectedLen = Number(clMatch[1]);
+      if (new TextEncoder().encode(bodyPart).byteLength >= expectedLen) {
+        break;
+      }
+      continue;
+    }
+    if (raw.includes(bodySentinel)) break;
+  }
+  return raw;
+}
+
 Deno.test("E1a dual local TLS fake upstreams: Deno and Supabase relays enforce allowlist, byte-for-byte single POST, no-cache, redirect block, 502/504 split, rate limits, and zero secret logging", async () => {
   const testPairingCode = "TEST_PAIRING_CODE_SENTINEL_9f8e7d";
   const testDeviceSecret = "TEST_DEVICE_SECRET_SENTINEL_1a2b3c";
@@ -355,6 +556,7 @@ Deno.test("E1a dual local TLS fake upstreams: Deno and Supabase relays enforce a
     | "ok"
     | "edge_401"
     | "redirect_to_forbidden"
+    | "oversize"
     | "hold_gate" = "ok";
   const holdState: {
     release: (() => void) | null;
@@ -376,6 +578,9 @@ Deno.test("E1a dual local TLS fake upstreams: Deno and Supabase relays enforce a
     },
     async (req: Request) => {
       const url = new URL(req.url);
+      if (req.method === "GET" && url.pathname === "/__probe") {
+        return new Response(null, { status: 204 });
+      }
       const bodyText = await req.text();
       allowedHits.push({
         method: req.method,
@@ -392,6 +597,12 @@ Deno.test("E1a dual local TLS fake upstreams: Deno and Supabase relays enforce a
             location:
               `https://127.0.0.1:${forbiddenPort}/devices/pairings/consume`,
           },
+        });
+      }
+      if (allowedMode === "oversize") {
+        return new Response("X".repeat(MAX_PAIRING_RESPONSE_BYTES + 64), {
+          status: 200,
+          headers: { "content-type": "application/json" },
         });
       }
       if (allowedMode === "edge_401") {
@@ -478,9 +689,77 @@ Deno.test("E1a dual local TLS fake upstreams: Deno and Supabase relays enforce a
   forbiddenPort = forbiddenServer.addr.port;
   const untrustedPort = untrustedServer.addr.port;
 
-  const tlsClient = Deno.createHttpClient({ caCerts: [allowedTls.caCertPem] });
+  const ambientTlsClient = Deno.createHttpClient({
+    caCerts: [allowedTls.caCertPem],
+  });
+  let fallbackProxy: LoopbackConnectProxy | null = null;
+  let tlsClient = ambientTlsClient;
+
+  // Probe whether the ambient client (which inherits any env https_proxy) can
+  // reach our local loopback TLS server. If an unreachable env proxy is set
+  // (e.g. https_proxy=http://127.0.0.1:7890 with no daemon listening), verify
+  // that the relay fails pre-send with 502 not_delivered and zero upstream I/O,
+  // then override the client with a loopback CONNECT proxy so the full TLS
+  // suite still runs cleanly.
+  let ambientLoopbackReachable = false;
+  try {
+    const probeController = new AbortController();
+    const probeTimer = setTimeout(() => probeController.abort(), 1_000);
+    try {
+      const probeRes = await fetch(`https://127.0.0.1:${allowedPort}/__probe`, {
+        method: "GET",
+        client: ambientTlsClient,
+        signal: probeController.signal,
+      });
+      await probeRes.body?.cancel().catch(() => {});
+      ambientLoopbackReachable = probeRes.status === 204;
+    } finally {
+      clearTimeout(probeTimer);
+    }
+  } catch {
+    ambientLoopbackReachable = false;
+  }
 
   try {
+    if (!ambientLoopbackReachable) {
+      const deadProxyRes = await handleDenoRequest(
+        new Request(
+          "https://relay.herdr-mcp.deno.net/v1/pairing/allowed-edge.example/consume",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              pairing_id: "pair_dead_proxy",
+              code: testPairingCode,
+            }),
+          },
+        ),
+        {
+          pairingAllowedHosts: ["allowed-edge.example"],
+          pairingUpstreamOriginOverrides: {
+            "allowed-edge.example": `https://127.0.0.1:${allowedPort}`,
+          },
+          pairingHttpClient: ambientTlsClient,
+          pairingRateLimiter: createPairingRateLimiter(),
+          pairingUpstreamTimeoutMs: 1_500,
+        },
+      );
+      assertEquals(allowedHits.length, 0);
+      if (deadProxyRes.status !== 502 && deadProxyRes.status !== 504) {
+        throw new Error(
+          `expected 502 or 504 on unreachable ambient proxy, got ${deadProxyRes.status}`,
+        );
+      }
+      await deadProxyRes.body?.cancel().catch(() => {});
+
+      fallbackProxy = startLoopbackConnectProxy();
+      tlsClient = Deno.createHttpClient({
+        caCerts: [allowedTls.caCertPem],
+        proxy: { url: `http://127.0.0.1:${fallbackProxy.port}` },
+        poolMaxIdlePerHost: 0,
+      });
+    }
+
     const supabaseMod = await loadSupabaseRelayModule();
 
     // Verify Supabase's real generated Deno.serve callback directly (no port bind).
@@ -673,7 +952,7 @@ Deno.test("E1a dual local TLS fake upstreams: Deno and Supabase relays enforce a
       assertEquals(allowedHits.length, hitsBeforeRejects);
       assertEquals(forbiddenHits.length, 0);
 
-      // 4. Upstream 307 redirect pointing at forbidden TLS upstream -> NOT followed (zero I/O to forbidden)
+      // 4. Upstream 307 redirect pointing at forbidden TLS upstream -> NOT followed (zero I/O to forbidden), 504 unknown
       allowedMode = "redirect_to_forbidden";
       const redirectRes = await target.handler(
         new Request(
@@ -686,7 +965,7 @@ Deno.test("E1a dual local TLS fake upstreams: Deno and Supabase relays enforce a
         ),
         commonOpts,
       );
-      assertEquals(redirectRes.status, 502);
+      assertEquals(redirectRes.status, 504);
       assertEquals(redirectRes.headers.get("location"), null);
       assertEquals(await redirectRes.json(), {
         ok: false,
@@ -695,7 +974,29 @@ Deno.test("E1a dual local TLS fake upstreams: Deno and Supabase relays enforce a
       });
       assertEquals(forbiddenHits.length, 0);
 
-      // 5a. 502 not_delivered on TCP connection refused before sending
+      // 4b. Upstream oversize response (> 64 KiB) -> 504 unknown
+      allowedMode = "oversize";
+      const oversizeUpstreamRes = await target.handler(
+        new Request(
+          `${target.baseUrl}/v1/pairing/${allowedHost}/consume`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: exactBody,
+          },
+        ),
+        commonOpts,
+      );
+      assertEquals(oversizeUpstreamRes.status, 504);
+      assertEquals(await oversizeUpstreamRes.json(), {
+        ok: false,
+        code: "relay_upstream_response_too_large",
+        delivery_state: "unknown",
+      });
+
+      // 5a. TCP connection refused before sending -> 502 not_delivered directly
+      // (or conservative 504 unknown when an ambient/fallback proxy obscures ECONNREFUSED).
+      let closedPortErrMsg = "";
       const refusedRes = await target.handler(
         new Request(
           `${target.baseUrl}/v1/pairing/${allowedHost}/consume`,
@@ -710,16 +1011,36 @@ Deno.test("E1a dual local TLS fake upstreams: Deno and Supabase relays enforce a
           pairingUpstreamOriginOverrides: {
             [allowedHost]: `https://127.0.0.1:${closedPort}`,
           },
+          pairingUpstreamTimeoutMs: 1_500,
+          pairingFetch: async (input, init) => {
+            try {
+              return await fetch(input, init);
+            } catch (err) {
+              closedPortErrMsg = err instanceof Error
+                ? err.message.toLowerCase()
+                : String(err).toLowerCase();
+              throw err;
+            }
+          },
         },
       );
-      assertEquals(refusedRes.status, 502);
-      assertEquals(await refusedRes.json(), {
-        ok: false,
-        code: "relay_upstream_unreachable",
-        delivery_state: "not_delivered",
-      });
+      if (closedPortErrMsg.includes("connection refused")) {
+        assertEquals(refusedRes.status, 502);
+        assertEquals(await refusedRes.json(), {
+          ok: false,
+          code: "relay_upstream_unreachable",
+          delivery_state: "not_delivered",
+        });
+      } else {
+        assertEquals(refusedRes.status, 504);
+        assertEquals(await refusedRes.json(), {
+          ok: false,
+          code: "relay_upstream_unknown",
+          delivery_state: "unknown",
+        });
+      }
 
-      // 5b. 502 not_delivered on TLS handshake failure (untrusted cert) before sending
+      // 5b. Untrusted TLS cert -> conservative 504 unknown (never 502 not_delivered)
       const tlsFailRes = await target.handler(
         new Request(
           `${target.baseUrl}/v1/pairing/${allowedHost}/consume`,
@@ -736,11 +1057,11 @@ Deno.test("E1a dual local TLS fake upstreams: Deno and Supabase relays enforce a
           },
         },
       );
-      assertEquals(tlsFailRes.status, 502);
+      assertEquals(tlsFailRes.status, 504);
       assertEquals(await tlsFailRes.json(), {
         ok: false,
-        code: "relay_upstream_unreachable",
-        delivery_state: "not_delivered",
+        code: "relay_upstream_unknown",
+        delivery_state: "unknown",
       });
 
       // 5c. 504 unknown on timeout after upstream received POST (exactly 1 POST, no retry)
@@ -797,7 +1118,7 @@ Deno.test("E1a dual local TLS fake upstreams: Deno and Supabase relays enforce a
         delivery_state: "unknown",
       });
 
-      // 5d. 504 unknown on TLS connection reset/close after upstream read the POST
+      // 5d. 504 unknown on TLS connection reset/close after upstream read the full POST
       const resetTlsListener = Deno.listenTls({
         hostname: "127.0.0.1",
         port: 0,
@@ -808,12 +1129,15 @@ Deno.test("E1a dual local TLS fake upstreams: Deno and Supabase relays enforce a
       let resetReadCount = 0;
       const resetServerTask = (async () => {
         const conn = await resetTlsListener.accept();
-        const buf = new Uint8Array(4096);
-        const n = await conn.read(buf);
-        if (n !== null && n > 0) {
+        const raw = await readFullHttpRequest(conn, testPairingCode);
+        if (raw.includes(testPairingCode)) {
           resetReadCount += 1;
         }
-        conn.close();
+        try {
+          conn.close();
+        } catch {
+          // ignore
+        }
         await new Promise((r) => setTimeout(r, 50));
         resetTlsListener.close();
       })();
@@ -838,6 +1162,94 @@ Deno.test("E1a dual local TLS fake upstreams: Deno and Supabase relays enforce a
       assertEquals(resetReadCount, 1);
       assertEquals(resetRes.status, 504);
       assertEquals(await resetRes.json(), {
+        ok: false,
+        code: "relay_upstream_unknown",
+        delivery_state: "unknown",
+      });
+
+      // 5e. At-most-once invariant: upstream reads full POST, closes conn 1,
+      // and keeps listening (would reply 401 on a 2nd connection). Relay MUST
+      // NOT replay the POST and MUST return 504 unknown (never 401 or 502).
+      const retryTlsListener = Deno.listenTls({
+        hostname: "127.0.0.1",
+        port: 0,
+        cert: allowedTls.certPem,
+        key: allowedTls.keyPem,
+      });
+      const retryTlsPort = retryTlsListener.addr.port;
+      let retryPostCount = 0;
+      let retryServerStopping = false;
+      const retryServerTask = (async () => {
+        while (!retryServerStopping) {
+          let conn: Deno.TlsConn;
+          try {
+            conn = await retryTlsListener.accept();
+          } catch {
+            break;
+          }
+          const raw = await readFullHttpRequest(conn, testPairingCode);
+          if (raw.startsWith("POST /devices/pairings/consume ")) {
+            retryPostCount += 1;
+          }
+          if (retryPostCount === 1) {
+            try {
+              conn.close();
+            } catch {
+              // ignore
+            }
+            continue;
+          }
+          const payload = JSON.stringify({
+            ok: false,
+            code: "invalid_pairing_code",
+          });
+          const resp =
+            `HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: ${payload.length}\r\nconnection: close\r\n\r\n${payload}`;
+          try {
+            await conn.write(new TextEncoder().encode(resp));
+          } catch {
+            // ignore
+          }
+          try {
+            conn.close();
+          } catch {
+            // ignore
+          }
+        }
+      })();
+
+      const retryRes = await target.handler(
+        new Request(
+          `${target.baseUrl}/v1/pairing/${allowedHost}/consume`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: exactBody,
+          },
+        ),
+        {
+          ...commonOpts,
+          pairingUpstreamOriginOverrides: {
+            [allowedHost]: `https://127.0.0.1:${retryTlsPort}`,
+          },
+          pairingUpstreamTimeoutMs: 3_000,
+        },
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      retryServerStopping = true;
+      try {
+        retryTlsListener.close();
+      } catch {
+        // ignore
+      }
+      await retryServerTask;
+      assertEquals(
+        retryPostCount,
+        1,
+        `${target.name}: relay replayed pairing POST (${retryPostCount} upstream POSTs)`,
+      );
+      assertEquals(retryRes.status, 504);
+      assertEquals(await retryRes.json(), {
         ok: false,
         code: "relay_upstream_unknown",
         delivery_state: "unknown",
@@ -962,9 +1374,177 @@ Deno.test("E1a dual local TLS fake upstreams: Deno and Supabase relays enforce a
     console.warn = originalConsole.warn;
     console.error = originalConsole.error;
     console.debug = originalConsole.debug;
-    tlsClient.close();
+    if (tlsClient !== ambientTlsClient) {
+      tlsClient.close();
+    }
+    ambientTlsClient.close();
     await allowedServer.shutdown();
     await forbiddenServer.shutdown();
     await untrustedServer.shutdown();
+    if (fallbackProxy) {
+      await fallbackProxy.close();
+    }
+  }
+});
+
+Deno.test("E1a pairing consume through HTTP CONNECT proxy: at-most-once POST and conservative 504 unknown on tunnel drop / tls handshake eof", async () => {
+  const testPairingCode = "TEST_PROXY_PAIRING_CODE_44a5b6";
+  const tls = await generateLoopbackTlsCert();
+  const supabaseMod = await loadSupabaseRelayModule();
+  const normalProxy = startLoopbackConnectProxy();
+  const dropProxy = startLoopbackConnectProxy({ dropBeforeTls: true });
+  const proxiedClient = Deno.createHttpClient({
+    caCerts: [tls.caCertPem],
+    proxy: { url: `http://127.0.0.1:${normalProxy.port}` },
+    poolMaxIdlePerHost: 0,
+  });
+  const dropProxiedClient = Deno.createHttpClient({
+    caCerts: [tls.caCertPem],
+    proxy: { url: `http://127.0.0.1:${dropProxy.port}` },
+    poolMaxIdlePerHost: 0,
+  });
+
+  const targets = [
+    {
+      name: "deno",
+      handler: handleDenoRequest,
+      pathPrefix: undefined as string | undefined,
+      baseUrl: "https://relay.herdr-mcp.deno.net",
+    },
+    {
+      name: "supabase",
+      handler: supabaseMod.handleRequest,
+      pathPrefix: "/herdr-relay" as string | undefined,
+      baseUrl: "https://sppeaueojvcxifimozqx.supabase.co/herdr-relay",
+    },
+  ];
+
+  try {
+    for (const target of targets) {
+      // A. Through CONNECT proxy: upstream reads full POST, closes conn 1,
+      // listener stays accepting (would reply 401 on conn 2) -> 1 POST & 504 unknown.
+      const listener = Deno.listenTls({
+        hostname: "127.0.0.1",
+        port: 0,
+        cert: tls.certPem,
+        key: tls.keyPem,
+      });
+      const port = listener.addr.port;
+      let postCount = 0;
+      let stopping = false;
+      const serverTask = (async () => {
+        while (!stopping) {
+          let conn: Deno.TlsConn;
+          try {
+            conn = await listener.accept();
+          } catch {
+            break;
+          }
+          const raw = await readFullHttpRequest(conn, testPairingCode);
+          if (raw.startsWith("POST /devices/pairings/consume ")) {
+            postCount += 1;
+          }
+          if (postCount === 1) {
+            try {
+              conn.close();
+            } catch {
+              // ignore
+            }
+            continue;
+          }
+          const payload = JSON.stringify({
+            ok: false,
+            code: "invalid_pairing_code",
+          });
+          const resp =
+            `HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: ${payload.length}\r\nconnection: close\r\n\r\n${payload}`;
+          try {
+            await conn.write(new TextEncoder().encode(resp));
+          } catch {
+            // ignore
+          }
+          try {
+            conn.close();
+          } catch {
+            // ignore
+          }
+        }
+      })();
+
+      const postBody = JSON.stringify({
+        pairing_id: `pair_proxy_${target.name}`,
+        code: testPairingCode,
+      });
+      const res = await target.handler(
+        new Request(
+          `${target.baseUrl}/v1/pairing/allowed-edge.example/consume`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: postBody,
+          },
+        ),
+        {
+          pathPrefix: target.pathPrefix,
+          pairingAllowedHosts: ["allowed-edge.example"],
+          pairingUpstreamOriginOverrides: {
+            "allowed-edge.example": `https://127.0.0.1:${port}`,
+          },
+          pairingHttpClient: proxiedClient,
+          pairingRateLimiter: createPairingRateLimiter(),
+          pairingUpstreamTimeoutMs: 3_000,
+        },
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      stopping = true;
+      try {
+        listener.close();
+      } catch {
+        // ignore
+      }
+      await serverTask;
+
+      assertEquals(postCount, 1);
+      assertEquals(res.status, 504);
+      assertEquals(await res.json(), {
+        ok: false,
+        code: "relay_upstream_unknown",
+        delivery_state: "unknown",
+      });
+
+      // B. Proxy accepts CONNECT then closes before TLS handshake (`tls handshake eof`)
+      // -> conservative 504 unknown (NEVER 502 not_delivered).
+      const eofRes = await target.handler(
+        new Request(
+          `${target.baseUrl}/v1/pairing/allowed-edge.example/consume`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: postBody,
+          },
+        ),
+        {
+          pathPrefix: target.pathPrefix,
+          pairingAllowedHosts: ["allowed-edge.example"],
+          pairingUpstreamOriginOverrides: {
+            "allowed-edge.example": "https://127.0.0.1:443",
+          },
+          pairingHttpClient: dropProxiedClient,
+          pairingRateLimiter: createPairingRateLimiter(),
+          pairingUpstreamTimeoutMs: 3_000,
+        },
+      );
+      assertEquals(eofRes.status, 504);
+      assertEquals(await eofRes.json(), {
+        ok: false,
+        code: "relay_upstream_unknown",
+        delivery_state: "unknown",
+      });
+    }
+  } finally {
+    proxiedClient.close();
+    dropProxiedClient.close();
+    await normalProxy.close();
+    await dropProxy.close();
   }
 });

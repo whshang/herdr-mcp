@@ -11,6 +11,7 @@ import {
   holdRelaySocketLifetime,
   MAX_FRAME_BYTES,
   MAX_PAIRING_BODY_BYTES,
+  MAX_PAIRING_RESPONSE_BYTES,
   PAIRING_RELAY_PATH_HEADER,
   PAIRING_RELAY_PATH_VALUE,
   RELAY_SERVICE_NAME,
@@ -518,8 +519,8 @@ Deno.test("pairing consume forwards valid POST byte-for-byte once, strips caller
       capturedMethod = init?.method ?? "GET";
       capturedRedirect = init?.redirect;
       capturedHeaders = new Headers(init?.headers);
-      capturedBodyText = new TextDecoder().decode(init?.body as Uint8Array);
-      await Promise.resolve();
+      assertEquals(init?.body instanceof ReadableStream, true);
+      capturedBodyText = await new Response(init?.body).text();
       return new Response(upstreamResponseBody, {
         status: 200,
         headers: {
@@ -795,7 +796,7 @@ Deno.test("pairing consume splits 502 (pre-send connect failure) vs 504 (post-se
     delivery_state: "unknown",
   });
 
-  // 4. Upstream 307 redirect -> rejected with 502 unknown, no Location forwarded
+  // 4. Upstream 307 redirect -> rejected with 504 unknown, no Location forwarded
   const resRedirect = await handleRequest(makeReq(), {
     pairingAllowedHosts: ["allowed-edge.example"],
     pairingRateLimiter: createPairingRateLimiter(),
@@ -809,7 +810,7 @@ Deno.test("pairing consume splits 502 (pre-send connect failure) vs 504 (post-se
         }),
       ),
   });
-  assertEquals(resRedirect.status, 502);
+  assertEquals(resRedirect.status, 504);
   assertEquals(resRedirect.headers.get("location"), null);
   assertEquals(await resRedirect.json(), {
     ok: false,
@@ -817,7 +818,58 @@ Deno.test("pairing consume splits 502 (pre-send connect failure) vs 504 (post-se
     delivery_state: "unknown",
   });
 
-  // 5. Pure classifier checks: ambiguous errors fail closed to after_send_unknown
+  // 4b. Upstream oversize response (header and streamed) -> 504 unknown
+  const resOversizeHeader = await handleRequest(makeReq(), {
+    pairingAllowedHosts: ["allowed-edge.example"],
+    pairingRateLimiter: createPairingRateLimiter(),
+    pairingFetch: () =>
+      Promise.resolve(
+        new Response("x", {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "content-length": String(MAX_PAIRING_RESPONSE_BYTES + 1),
+          },
+        }),
+      ),
+  });
+  assertEquals(resOversizeHeader.status, 504);
+  assertEquals(await resOversizeHeader.json(), {
+    ok: false,
+    code: "relay_upstream_response_too_large",
+    delivery_state: "unknown",
+  });
+
+  const resOversizeStream = await handleRequest(makeReq(), {
+    pairingAllowedHosts: ["allowed-edge.example"],
+    pairingRateLimiter: createPairingRateLimiter(),
+    pairingFetch: () =>
+      Promise.resolve(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                new Uint8Array(MAX_PAIRING_RESPONSE_BYTES + 1).fill(65),
+              );
+              controller.close();
+            },
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      ),
+  });
+  assertEquals(resOversizeStream.status, 504);
+  assertEquals(await resOversizeStream.json(), {
+    ok: false,
+    code: "relay_upstream_response_too_large",
+    delivery_state: "unknown",
+  });
+
+  // 5. Pure classifier checks: only provably pre-send DNS / TCP refused return
+  // connect_before_send; proxy/TLS/generic Connect errors fail closed to after_send_unknown.
   assertEquals(
     classifyPairingUpstreamError(new Error("unknown socket failure")),
     "after_send_unknown",
@@ -825,8 +877,68 @@ Deno.test("pairing consume splits 502 (pre-send connect failure) vs 504 (post-se
   assertEquals(
     classifyPairingUpstreamError(
       new TypeError(
-        "client error (Connect): dns error: failed to lookup address",
+        "error sending request for url (https://allowed-edge.example/devices/pairings/consume): client error (Connect): dns error: failed to lookup address information: Name or service not known",
       ),
+    ),
+    "connect_before_send",
+  );
+  assertEquals(
+    classifyPairingUpstreamError(
+      new TypeError(
+        "error sending request for url (https://timeout-edge.example/devices/pairings/consume): client error (Connect): tcp connect error: Connection refused (os error 61)",
+      ),
+    ),
+    "connect_before_send",
+  );
+  assertEquals(
+    classifyPairingUpstreamError(
+      new TypeError(
+        "error sending request for url (https://allowed-edge.example/devices/pairings/consume): client error (Connect): tls handshake eof",
+      ),
+    ),
+    "after_send_unknown",
+  );
+  assertEquals(
+    classifyPairingUpstreamError(
+      new TypeError(
+        "error sending request for url (https://allowed-edge.example/devices/pairings/consume): client error (Connect)",
+      ),
+    ),
+    "after_send_unknown",
+  );
+  assertEquals(
+    classifyPairingUpstreamError(
+      new TypeError(
+        "error sending request for url (https://allowed-edge.example/devices/pairings/consume): client error (Connect): invalid peer certificate: BadSignature",
+      ),
+    ),
+    "after_send_unknown",
+  );
+  assertEquals(
+    classifyPairingUpstreamError(
+      new TypeError(
+        "error sending request for url (https://allowed-edge.example/devices/pairings/consume): client error (Connect): error trying to connect: unsuccessful tunnel",
+      ),
+    ),
+    "after_send_unknown",
+  );
+  assertEquals(
+    classifyPairingUpstreamError(
+      Object.assign(new Error("cert mismatch"), {
+        code: "ERR_TLS_CERT_ALTNAME_INVALID",
+      }),
+    ),
+    "after_send_unknown",
+  );
+  assertEquals(
+    classifyPairingUpstreamError(
+      Object.assign(new Error("refused"), { code: "ECONNREFUSED" }),
+    ),
+    "connect_before_send",
+  );
+  assertEquals(
+    classifyPairingUpstreamError(
+      Object.assign(new Error("not found"), { code: "ENOTFOUND" }),
     ),
     "connect_before_send",
   );
