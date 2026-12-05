@@ -1427,10 +1427,11 @@ fn public_tool_route_for_selection(
     match selection.backend {
         RuntimeBackend::Tui => Ok(PublicToolRoute::Tui(selection.clone())),
         RuntimeBackend::HerdrCore => {
-            // These routes lack the TUI's access and mutation policies and result contract.
-            // Reject before even negotiating with hc, regardless of its capabilities.
-            // Phase 2 slice 1: the pre-connect refusals come from the single
-            // route table, never from ad-hoc membership tests.
+            // `PromptTrackingUnsupported` (`herdr_prompt`) lacks the TUI's task
+            // tracking and identity contract, so it is rejected before even
+            // negotiating with hc, regardless of its capabilities. Phase 2
+            // slice 1: the pre-connect refusals come from the single route
+            // table, never from ad-hoc membership tests.
             if matches!(
                 core_public_route(tool_name).map(|route| route.kind),
                 Some(CorePublicRouteKind::PromptTrackingUnsupported)
@@ -1509,21 +1510,6 @@ fn public_tool_route_for_selection(
     }
 }
 
-/// Public tools whose `herdr-core` semantics cannot be preserved safely (#936).
-///
-/// `hc terminal.run` creates a pty terminal (`t7`, a name, or `machine/t7`) in a
-/// single address namespace that also holds every unrelated agent terminal, and
-/// `hc` exposes no runtime-scoped session id, no ownership marker, no byte
-/// cursor and no agent/repo binding. The public `herdr_exec_read` and
-/// `herdr_exec_kill` contracts address a session by a caller-supplied
-/// `session_id`, which is indistinguishable from another agent's terminal
-/// address: forwarding it would disclose or kill work herdr-mcp does not own.
-/// `herdr_exec_start` would create exactly such a session with no safe public
-/// way to read or end it, i.e. an orphan claiming unsupported functionality.
-///
-/// All three fail closed instead of inventing an identity that `hc`
-/// does not provide. One-shot `herdr_exec` is separately blocked until its
-/// public access and mutation policy can be enforced.
 /// Phase 2 slice 1 (#768 / #950): the complete `herdr-core` public route table
 /// for the frozen 18-tool catalog.
 ///
@@ -1534,6 +1520,17 @@ fn public_tool_route_for_selection(
 /// a read-only tool can be refused without being classified as mutating, and
 /// every servable mutating route stays explicitly distinct from read-only
 /// routes.
+///
+/// #936 refused Core exec because `hc terminal.run` creates a pty terminal
+/// (`t7`, a name, or `machine/t7`) in a single address namespace that also holds
+/// every unrelated agent terminal, and `hc` exposes no runtime-scoped session
+/// id, no ownership marker, no byte cursor and no agent/repo binding: a
+/// caller-supplied `session_id` is indistinguishable from another agent's
+/// terminal address, so forwarding it would disclose or kill work herdr-mcp
+/// does not own. C3 preserves that reasoning but replaces the refusal: the
+/// `herdr_exec*` routes now run in this process with their own session ids,
+/// byte cursors and ownership records, so Core is still never asked to run
+/// `terminal.run`/`machine.exec`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CorePublicRouteKind {
     /// Served on the selected backend. Read-only. File, read-only Git, and
@@ -1556,7 +1553,7 @@ pub enum CorePublicRouteKind {
 
 /// One classified Core route: the refusal reason plus whether the TUI
 /// implementation can mutate state. `requires_root_lease()` is true only for
-/// routes that really mutate, so slice 4's future read-only file route is not
+/// routes that really mutate, so the read-only file route is never
 /// pre-classified as a write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CorePublicRoute {
@@ -1570,16 +1567,18 @@ impl CorePublicRoute {
     }
 
     /// Whether the TUI implementation of this tool can mutate state. Used by
-    /// the slice-1 invariant test; there is no production gate here (the
-    /// existing admission order still produces every refusal envelope).
+    /// the slice-1 invariant test; the production gate is the separate
+    /// `core_execution_route` classification that `mcp.rs` applies before
+    /// dispatch.
     #[cfg(test)]
     pub const fn mutates(self) -> bool {
         self.mutates
     }
 
-    /// Routes that would need a Core-side root lease before executing. Only
-    /// genuinely mutating routes; today every such route is refused, so this is
-    /// a documented precondition, not an implemented gate.
+    /// Routes that need a Core-side root lease before executing. Only
+    /// genuinely mutating routes, and the gate is implemented: `mcp.rs` takes
+    /// the root mutation lease for every `CoreExecutionRoute::Mutating` tool
+    /// before dispatch.
     #[cfg(test)]
     pub const fn requires_root_lease(self) -> bool {
         self.mutates
@@ -1943,100 +1942,6 @@ pub fn herdr_core_call(client: &HerdrCoreClient, method: &str, params: Value) ->
             hc_delivery_state(&failure.error, failure.phase),
         ),
     }
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone)]
-enum HcExecInvocation {
-    Line(#[allow(dead_code)] String),
-    Argv(#[allow(dead_code)] Vec<String>),
-}
-
-#[cfg(test)]
-fn hc_exec_invocation(args: &Value, operation: &str) -> Result<HcExecInvocation, Value> {
-    if args.get("steps").is_some_and(|steps| !steps.is_null()) {
-        return Err(herdr_core_unsupported(
-            operation,
-            "exec_steps",
-            "herdr-core does not support exec steps; the request was not delivered",
-        ));
-    }
-    let command = hc_first_text(args, &["command"]);
-    let program = hc_first_text(args, &["program"]);
-    let raw_args = args.get("args");
-    if command.is_some() && (program.is_some() || raw_args.is_some()) {
-        return Err(hc_invalid_params_value(
-            "command and program/args modes are mutually exclusive",
-        ));
-    }
-    if let Some(command) = command {
-        if command.trim().is_empty() {
-            return Err(hc_invalid_params_value("command must not be empty"));
-        }
-        return Ok(HcExecInvocation::Line(command.to_owned()));
-    }
-    let Some(program) = program else {
-        if raw_args.is_some() {
-            return Err(hc_invalid_params_value(
-                "program is required when args is provided",
-            ));
-        }
-        return Err(hc_invalid_params_value(format!(
-            "{operation} requires command or program/args"
-        )));
-    };
-    if program.is_empty() || program.contains('\0') {
-        return Err(hc_invalid_params_value(
-            "program must be non-empty and contain no NUL",
-        ));
-    }
-    let mut argv = vec![program.to_owned()];
-    match raw_args {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(values)) => {
-            if values.len() > 128 {
-                return Err(hc_invalid_params_value(
-                    "args must contain at most 128 strings",
-                ));
-            }
-            for value in values {
-                let Some(value) = value.as_str() else {
-                    return Err(hc_invalid_params_value("args must be an array of strings"));
-                };
-                if value.contains('\0') {
-                    return Err(hc_invalid_params_value(
-                        "args must contain only NUL-free strings",
-                    ));
-                }
-                argv.push(value.to_owned());
-            }
-        }
-        Some(_) => return Err(hc_invalid_params_value("args must be an array of strings")),
-    }
-    Ok(HcExecInvocation::Argv(argv))
-}
-
-#[cfg(test)]
-fn hc_arg_text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key).and_then(Value::as_str)
-}
-
-#[cfg(test)]
-fn hc_first_text<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|key| hc_arg_text(args, key))
-}
-
-#[cfg(test)]
-fn hc_invalid_params_value(message: impl Into<String>) -> Value {
-    json!({
-        "ok": false,
-        "code": "invalid_params",
-        "runtime_backend": "herdr-core",
-        "retryable": false,
-        "fallback_allowed": false,
-        "delivery_state": "not_delivered",
-        "message": message.into(),
-    })
 }
 
 /// Error codes refused before an RPC frame is written to `hc`.
@@ -5238,34 +5143,6 @@ mod tests {
                     super::hc_forwarding_refusal(method).is_some(),
                     "{method} must stay prohibited for raw herdr_call forwarding"
                 );
-            }
-        }
-
-        #[test]
-        fn exec_steps_are_rejected_before_command_mode_is_selected() {
-            for operation in ["herdr_exec", "herdr_exec_start"] {
-                for steps in [json!([]), json!([{"command": "echo second"}]), json!(false)] {
-                    for invocation in [
-                        json!({"command": "echo first"}),
-                        json!({"program": "echo", "args": ["first"]}),
-                    ] {
-                        let mut args = invocation;
-                        args["steps"] = steps.clone();
-                        let error = hc_exec_invocation(&args, operation).unwrap_err();
-                        assert_eq!(error["required_capability"], "exec_steps", "{args}");
-                        assert_eq!(error["operation"], operation);
-                        assert_eq!(error["delivery_state"], "not_delivered");
-                    }
-                }
-                for args in [
-                    json!({"command": "echo first"}),
-                    json!({"command": "echo first", "steps": null}),
-                ] {
-                    assert!(matches!(
-                        hc_exec_invocation(&args, operation),
-                        Ok(HcExecInvocation::Line(_))
-                    ));
-                }
             }
         }
 

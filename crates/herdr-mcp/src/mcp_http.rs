@@ -5720,18 +5720,18 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            // 1. No root lease: the gate passes and the existing refusal is
-            //    byte-for-byte unchanged.
+            // 1. No root lease: the gate passes and the request stops at the
+            //    admitted Core capability fence. C3 made `herdr_exec` servable,
+            //    so the fence is now Core's `herdr-app` layout document
+            //    (`doc.get`), which this recording fixture does not advertise;
+            //    the request is still `not_delivered` with no business RPC.
             let allowed = call_public_tool(&app, "herdr_exec", exec_args.clone()).await;
             assert_eq!(allowed["ok"], false, "{allowed}");
             assert_eq!(
                 allowed["code"], "runtime_capability_unsupported",
                 "{allowed}"
             );
-            assert_eq!(
-                allowed["required_capability"], "public_tool_policy_parity",
-                "{allowed}"
-            );
+            assert_eq!(allowed["required_capability"], "doc_get", "{allowed}");
             assert_eq!(allowed["delivery_state"], "not_delivered", "{allowed}");
 
             // 2. Active root lease: refused before dispatch with the shared
@@ -6051,6 +6051,10 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
+            // C3 made `herdr_exec` servable, so the surviving refusal is the
+            // admitted Core capability fence: this fixture advertises no
+            // `doc.get` layout document, and the request is still refused
+            // before any business RPC.
             let exec_result = call_public_tool(
                 &app,
                 "herdr_exec",
@@ -6058,16 +6062,18 @@ mod tests {
             )
             .await;
             assert_eq!(exec_result["code"], "runtime_capability_unsupported", "herdr_exec: {exec_result}");
-            assert_eq!(exec_result["required_capability"], "public_tool_policy_parity", "herdr_exec: {exec_result}");
+            assert_eq!(exec_result["required_capability"], "doc_get", "herdr_exec: {exec_result}");
             assert_eq!(exec_result["delivery_state"], "not_delivered", "herdr_exec: {exec_result}");
+            // C3 sessions are servable now and stay inside this process: a
+            // caller-supplied id only ever addresses a session this runtime
+            // registered, never a Core terminal address.
             for (tool, arguments) in [
-                ("herdr_exec_start", json!({"root": project.to_string_lossy(), "command": "true"})),
                 ("herdr_exec_read", json!({"session_id": "t1", "offset": 10})),
                 ("herdr_exec_kill", json!({"session_id": "t1"})),
             ] {
                 let result = call_public_tool(&app, tool, arguments).await;
-                assert_eq!(result["required_capability"], "exec_session_ownership", "{tool}: {result}");
-                assert_eq!(result["delivery_state"], "not_delivered", "{tool}: {result}");
+                assert_eq!(result["ok"], false, "{tool}: {result}");
+                assert_eq!(result["reason"], "session_not_found", "{tool}: {result}");
             }
             for arguments in [
                 json!({"target": "t1", "text": "continue"}),
@@ -6085,6 +6091,29 @@ mod tests {
             }
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "original\n");
             assert!(recorded.lock().unwrap().is_empty(), "refused calls must not reach herdr-core");
+            // `herdr_exec_start` is servable too, so it must be measured apart:
+            // Core may only be asked for root topology (`terminal.list`), never
+            // for `file.*`, `machine.exec`, or `terminal.run`, and this fixture
+            // proves no managed root.
+            let start = call_public_tool(
+                &app,
+                "herdr_exec_start",
+                json!({"root": project.to_string_lossy(), "command": "true"}),
+            )
+            .await;
+            assert_eq!(start["ok"], false, "herdr_exec_start: {start}");
+            assert_eq!(start["reason"], "outside_managed_roots", "herdr_exec_start: {start}");
+            assert_eq!(
+                recorded
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(method, _)| method.clone())
+                    .collect::<Vec<_>>(),
+                vec!["terminal.list".to_owned()],
+                "exec_start must ask Core for topology only"
+            );
+            recorded.lock().unwrap().clear();
             for (tool, arguments) in [
                 ("herdr_fs_read", json!({"path": file.to_string_lossy()})),
                 ("herdr_fs_write", json!({"path": file.to_string_lossy(), "content": "changed"})),
@@ -6381,6 +6410,9 @@ mod tests {
             );
             assert_eq!(denied["reason"], "outside_managed_roots");
 
+            // C3 made `herdr_exec` servable, but this profile advertises no
+            // `doc.get` layout document, so the workspace fence still refuses
+            // it before Core is asked for anything beyond the handshake.
             let exec = call_public_tool(
                 &app,
                 "herdr_exec",
@@ -6388,10 +6420,7 @@ mod tests {
             )
             .await;
             assert_eq!(exec["code"], "runtime_capability_unsupported", "{exec}");
-            assert_eq!(
-                exec["required_capability"], "public_tool_policy_parity",
-                "{exec}"
-            );
+            assert_eq!(exec["required_capability"], "doc_get", "{exec}");
             assert_eq!(std::fs::read_to_string(&notes).unwrap(), "alpha-marker\n");
 
             let methods = recorded.lock().unwrap().clone();
@@ -7597,9 +7626,10 @@ mod tests {
 
     /// #768 Phase 2 slice 1: a caller-held root mutation lease never changes a
     /// `herdr-core` refusal. The refusal comes from the existing admission order
-    /// (backend fence → policy → socket/target → capability → session/TUI
-    /// route) and the route table, so neither the lease nor `hello.methods` can
-    /// widen it and no request byte reaches Core.
+    /// (backend fence → policy → socket/target → capability) and the route
+    /// table, so neither the lease nor `hello.methods` can widen it. Since C3
+    /// made exec servable, the same lease must also not *narrow* a servable
+    /// route: it may reach Core for root topology only.
     #[cfg(unix)]
     #[test]
     fn herdr_core_mutation_routes_ignore_a_held_root_lease() {
@@ -7665,24 +7695,32 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            for (tool, arguments) in [
-                ("herdr_exec", json!({"root": project.to_string_lossy(), "command": "true", "steps": []})),
-                ("herdr_exec_start", json!({"root": project.to_string_lossy(), "command": "true"})),
-            ] {
-                let result = call_public_tool(&app, tool, arguments).await;
-                assert_eq!(result["ok"], false, "{tool}: {result}");
-                assert_eq!(result["fallback_allowed"], false, "{tool}: {result}");
-                assert_eq!(result["delivery_state"], "not_delivered", "{tool}: {result}");
-                // The existing admission order (backend fence → policy →
-                // socket/target → capability → session/TUI) supplies the code;
-                // a held lease must not rewrite it.
-                if tool == "herdr_exec" {
-                    assert_eq!(
-                        result["required_capability"], "public_tool_policy_parity",
-                        "{tool}: {result}"
-                    );
-                }
-            }
+            // The existing admission order (backend fence → policy →
+            // socket/target → capability) still supplies the refusal for a
+            // route C3 left gated; a lease that can no longer block must not
+            // rewrite it. C3 made `herdr_exec` servable, so that fence is now
+            // Core's `doc.get` layout document.
+            let exec = call_public_tool(
+                &app,
+                "herdr_exec",
+                json!({"root": project.to_string_lossy(), "command": "true", "steps": []}),
+            )
+            .await;
+            assert_eq!(exec["ok"], false, "herdr_exec: {exec}");
+            assert_eq!(exec["fallback_allowed"], false, "herdr_exec: {exec}");
+            assert_eq!(exec["delivery_state"], "not_delivered", "herdr_exec: {exec}");
+            assert_eq!(exec["required_capability"], "doc_get", "herdr_exec: {exec}");
+            // `herdr_exec_start` is servable now as well: the expired lease
+            // neither refuses it nor authorizes it, so it asks Core for root
+            // topology and is refused because no managed root is proven.
+            let start = call_public_tool(
+                &app,
+                "herdr_exec_start",
+                json!({"root": project.to_string_lossy(), "command": "true"}),
+            )
+            .await;
+            assert_eq!(start["ok"], false, "herdr_exec_start: {start}");
+            assert_eq!(start["reason"], "outside_managed_roots", "herdr_exec_start: {start}");
             for method in ["file.write", "file.edit", "machine.exec"] {
                 let result = call_public_tool(
                     &app,
@@ -7697,9 +7735,15 @@ mod tests {
                 assert_eq!(result["fallback_allowed"], false, "{method}: {result}");
             }
         });
-        assert!(
-            recorded.lock().unwrap().is_empty(),
-            "a held lease must not let a mutation route reach herdr-core"
+        assert_eq!(
+            recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(method, _)| method.clone())
+                .collect::<Vec<_>>(),
+            vec!["terminal.list".to_owned()],
+            "an expired lease must neither block nor authorize: Core is only asked for root topology"
         );
         unsafe {
             match previous_config_dir {
