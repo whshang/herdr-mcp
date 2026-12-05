@@ -1267,7 +1267,7 @@ pub(crate) fn canonical_tool_name(raw_name: &str) -> &str {
     raw_name
 }
 
-fn normalize_tool_call_arguments(raw_arguments: Option<&Value>) -> Result<Value, Value> {
+pub(crate) fn normalize_tool_call_arguments(raw_arguments: Option<&Value>) -> Result<Value, Value> {
     let mut map = match raw_arguments {
         None | Some(Value::Null) => serde_json::Map::new(),
         Some(Value::Object(map)) => map.clone(),
