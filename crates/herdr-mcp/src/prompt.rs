@@ -796,13 +796,6 @@ impl PromptRegistry {
     /// registry so parallel cross-runtime dispatch tests never touch process env.
     #[cfg(test)]
     pub(crate) fn set_core_socket_for_test(&self, socket: PathBuf) {
-        self.pin_admitted_core_socket(socket);
-    }
-
-    /// Pin the admitted `herdr-core` Unix socket path on this registry so
-    /// post-dispatch task reconciliation and observation reuse the admitted
-    /// Core endpoint instead of falling back to process env defaults.
-    pub(crate) fn pin_admitted_core_socket(&self, socket: PathBuf) {
         if let Ok(mut guard) = self.inner.core_socket_override.lock() {
             *guard = Some(socket);
         }
@@ -968,7 +961,18 @@ impl PromptRegistry {
     /// TUI event cache/client. Durable task facts and acknowledgements work; the
     /// tracker thread is not started because it is woken by the TUI cache cursor
     /// and would otherwise wait on a stream this runtime never has.
+    #[cfg(test)]
     pub fn with_store_only(store: Arc<Mutex<StateStore>>) -> Self {
+        Self::with_store_only_and_core_socket(store, None)
+    }
+
+    /// Construct a store-backed registry pinned from boot to the admitted
+    /// `herdr-core` socket (if any), so startup reconciliation and
+    /// `start_core_sweeper` never fall back to ambient env/default paths.
+    pub fn with_store_only_and_core_socket(
+        store: Arc<Mutex<StateStore>>,
+        admitted_core_socket: Option<PathBuf>,
+    ) -> Self {
         let registry = Self {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
@@ -980,7 +984,7 @@ impl PromptRegistry {
                 process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
-                core_socket_override: Mutex::new(None),
+                core_socket_override: Mutex::new(admitted_core_socket),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
                 cache: None,
@@ -996,10 +1000,20 @@ impl PromptRegistry {
         self.inner.cache.is_some() || self.inner.client.is_some()
     }
 
+    #[cfg(test)]
     pub fn with_runtime(
         store: Arc<Mutex<StateStore>>,
         cache: Arc<EventCache>,
         client: HerdrClient,
+    ) -> Self {
+        Self::with_runtime_and_core_socket(store, cache, client, None)
+    }
+
+    pub fn with_runtime_and_core_socket(
+        store: Arc<Mutex<StateStore>>,
+        cache: Arc<EventCache>,
+        client: HerdrClient,
+        admitted_core_socket: Option<PathBuf>,
     ) -> Self {
         let registry = Self {
             inner: Arc::new(PromptRegistryInner {
@@ -1012,7 +1026,7 @@ impl PromptRegistry {
                 process_started_at_ms: now_ms(),
                 #[cfg(test)]
                 clock: None,
-                core_socket_override: Mutex::new(None),
+                core_socket_override: Mutex::new(admitted_core_socket),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
                 store: Some(store),
                 cache: Some(cache),
@@ -6479,9 +6493,6 @@ pub fn run_with_caller_and_core_context(
 ) -> Value {
     if let Err(error) = mutation::check_global("herdr_prompt") {
         return error;
-    }
-    if let Some(core_client) = admitted_core_client {
-        registry.pin_admitted_core_socket(core_client.socket_path().to_path_buf());
     }
     // `spawn` is parsed before the target: a spawn dispatch has no target yet,
     // and every rejection below must land before the runtime reserves a key,

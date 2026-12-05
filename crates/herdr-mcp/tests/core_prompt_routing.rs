@@ -44,6 +44,7 @@ struct MockCoreState {
     terminal_name: String,
     created_ms: u64,
     turn: u64,
+    status_state: String,
     drop_after_send: bool,
     recorded_sends: Vec<Value>,
     recorded_methods: Vec<String>,
@@ -74,6 +75,7 @@ impl MockCoreServer {
             terminal_name: terminal_name.to_owned(),
             created_ms,
             turn,
+            status_state: "idle".to_owned(),
             drop_after_send: false,
             recorded_sends: Vec::new(),
             recorded_methods: Vec::new(),
@@ -149,7 +151,7 @@ impl MockCoreServer {
                                                     "created_ms": guard.created_ms,
                                                     "reported": true,
                                                     "status": {
-                                                        "state": "idle",
+                                                        "state": guard.status_state,
                                                         "app": "pi"
                                                     },
                                                     "turn": guard.turn,
@@ -225,6 +227,22 @@ impl MockCoreServer {
 
     fn set_drop_after_send(&self, drop_after_send: bool) {
         self.state.lock().unwrap().drop_after_send = drop_after_send;
+    }
+
+    fn set_status(&self, status_state: &str, turn: u64) {
+        let mut guard = self.state.lock().unwrap();
+        guard.status_state = status_state.to_owned();
+        guard.turn = turn;
+    }
+
+    fn get_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .recorded_methods
+            .iter()
+            .filter(|method| method.as_str() == "terminal.get")
+            .count()
     }
 }
 
@@ -835,6 +853,152 @@ fn core_public_herdr_prompt_refuses_replaced_endpoint_and_never_replays_unknown(
         "Core candidate must never contact the TUI socket"
     );
 
+    tui_stop.store(true, Ordering::Relaxed);
+    let _ = tui_handle.join();
+}
+
+/// C4-fix1: when a Core candidate restarts with a non-default Core socket
+/// configured ONLY via `config.json` (no `HC_SOCKET` env) and an unfinished
+/// `core:` task persisted in `state.db`, boot reconciliation and the background
+/// `start_core_sweeper` thread must poll that admitted socket directly — without
+/// waiting for any new `herdr_prompt` call and without falling back to the
+/// ambient default `<XDG_STATE_HOME>/herdr-core/default/default.sock` path.
+#[test]
+fn core_candidate_restart_sweeper_uses_admitted_config_socket_without_fallback() {
+    let (root, sock_dir, _cleanup) = setup_dirs("rst");
+    let tui_socket = sock_dir.join("t.sock");
+    let custom_core_socket = sock_dir.join("custom-core.sock");
+    let ext_socket = sock_dir.join("e.sock");
+    let default_core_dir = root.join("state/herdr-core/default");
+    fs::create_dir_all(&default_core_dir).unwrap();
+    let default_core_socket = default_core_dir.join("default.sock");
+    let created_ms = 1_700_000_000_777u64;
+
+    let (tui_conns, tui_stop, tui_handle) = spawn_tui_sentinel(&tui_socket);
+    let (default_core_conns, default_core_stop, default_core_handle) =
+        spawn_tui_sentinel(&default_core_socket);
+    let mock_core = MockCoreServer::start(
+        custom_core_socket.clone(),
+        "core-c4-restart",
+        "t7",
+        "worker",
+        created_ms,
+        3,
+    );
+
+    // Non-default socket is configured ONLY in config.json (`HC_SOCKET` is unset).
+    fs::write(
+        root.join("config/config.json"),
+        json!({
+            "edge": {
+                "device_id": "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            },
+            "runtime": {
+                "backend": "herdr-core",
+                "herdr_core_socket": custom_core_socket.to_string_lossy(),
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Phase 1: start candidate 1, dispatch one `core:t7` task, leave it unfinished (`working`),
+    // then stop candidate 1.
+    let port1 = free_loopback_port();
+    let token = "c4-restart-token";
+    let candidate1 = spawn_isolated_core_candidate(&root, &tui_socket, &ext_socket, port1, token);
+
+    let prompt_args = json!({
+        "target": "core:t7",
+        "text": "unfinished work across restart",
+        "idempotency_key": "c4-restart-idem-1",
+    });
+    let (st, dispatched) = post_mcp_tool(
+        port1,
+        token,
+        "c4-rst-1",
+        "herdr_prompt",
+        prompt_args.clone(),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(dispatched["ok"], json!(true), "{dispatched}");
+    assert_eq!(
+        dispatched["task"]["lifecycle"],
+        json!("running"),
+        "{dispatched}"
+    );
+    let task_id = dispatched["task_id"].as_str().unwrap().to_owned();
+    assert_eq!(mock_core.sends().len(), 1);
+
+    // Mark terminal `working` so the task stays unfinished across restart.
+    mock_core.set_status("working", 3);
+    drop(candidate1);
+
+    // Phase 2: restart candidate 2 on the same state/config with ZERO incoming MCP calls.
+    // Boot reconciliation must immediately poll `custom-core.sock` for the unfinished task.
+    let gets_before_restart = mock_core.get_count();
+    let port2 = free_loopback_port();
+    let _candidate2 = spawn_isolated_core_candidate(&root, &tui_socket, &ext_socket, port2, token);
+
+    let boot_deadline = Instant::now() + Duration::from_secs(5);
+    while mock_core.get_count() <= gets_before_restart && Instant::now() < boot_deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let gets_after_boot = mock_core.get_count();
+    assert!(
+        gets_after_boot > gets_before_restart,
+        "restarted candidate must poll admitted config Core socket on boot reconciliation"
+    );
+
+    // Now transition the Core terminal to `done` (turn=4) and wait for the background
+    // `start_core_sweeper` loop (2s interval) to observe completion on `custom-core.sock`
+    // before any MCP request arrives at candidate 2.
+    mock_core.set_status("done", 4);
+    let sweep_deadline = Instant::now() + Duration::from_secs(8);
+    while mock_core.get_count() <= gets_after_boot && Instant::now() < sweep_deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        mock_core.get_count() > gets_after_boot,
+        "background start_core_sweeper must poll admitted config Core socket without any prompt call"
+    );
+
+    // Confirm via same-key replay (pure observation, 0 new sends) that the task completed
+    // via OSC 7501 on the admitted socket and never re-dispatched.
+    let (st, replayed) = post_mcp_tool(port2, token, "c4-rst-2", "herdr_prompt", prompt_args);
+    assert_eq!(st, 200);
+    assert_eq!(replayed["ok"], json!(true), "{replayed}");
+    assert_eq!(replayed["idempotent_replay"], json!(true), "{replayed}");
+    assert_eq!(replayed["task_id"], json!(task_id), "{replayed}");
+    assert_eq!(
+        replayed["task"]["lifecycle"],
+        json!("completed"),
+        "{replayed}"
+    );
+    assert_eq!(
+        replayed["task"]["terminal_status"],
+        json!("osc7501_done"),
+        "{replayed}"
+    );
+    assert_eq!(
+        mock_core.sends().len(),
+        1,
+        "restart + replay must never re-send"
+    );
+
+    assert_eq!(
+        default_core_conns.load(Ordering::SeqCst),
+        0,
+        "sweeper must never fall back to the ambient default Core socket"
+    );
+    assert_eq!(
+        tui_conns.load(Ordering::SeqCst),
+        0,
+        "Core candidate must never contact the TUI socket"
+    );
+
+    default_core_stop.store(true, Ordering::Relaxed);
+    let _ = default_core_handle.join();
     tui_stop.store(true, Ordering::Relaxed);
     let _ = tui_handle.join();
 }
