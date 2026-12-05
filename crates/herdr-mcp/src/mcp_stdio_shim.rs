@@ -1,12 +1,19 @@
-//! #1094 P0 — same-machine stdio shim (`herdr-mcp mcp-stdio`).
+//! #1094 P0 + 1.5 P1 — stdio shim (`herdr-mcp mcp-stdio`) with
+//! `local > tailnet > Edge` routing.
 //!
 //! Resident process bridging a caller's newline-delimited stdio JSON-RPC to
-//! the loopback runtime `/mcp`. Loopback requests rely on the runtime's
-//! `#1107` `loopback_open` admission (loopback peer + loopback `Host` +
-//! absent `Origin`, no redundant bearer auth); the enrolled device credential
-//! for Edge-forwarded calls is loaded from the managed credential store inside
-//! this process and is never printed, logged, or echoed. No network listener
-//! is created.
+//! the local loopback runtime `/mcp`, a remote peer's Tailscale tailnet
+//! listener `/mcp`, or Edge `/mcp` / `/devices`. Loopback requests rely on the
+//! runtime's `#1107` `loopback_open` admission (loopback peer, loopback `Host`,
+//! and absent `Origin`, no redundant bearer auth); remote tailnet requests
+//! obtain an in-memory Ed25519 direct token (`dt1.*`) and target endpoint from
+//! Edge `POST /devices/direct-tokens/issue`, verify the peer via F1
+//! `server/discover` and identity pin (`herdr_device_id`,
+//! `herdr_contract_epoch`, `herdr_contract_hash`, `herdr_instance`,
+//! `herdr_runtime_generation`), and send with `Authorization: Bearer <dt1>`
+//! and pinning headers. The enrolled device credential and direct tokens live
+//! only in process memory and are never printed, logged, persisted, or echoed.
+//! No network listener is created.
 //!
 //! Startup handshake and per-request identity pinning:
 //! - On startup, the shim POSTs `server/discover` to `127.0.0.1:<port>/mcp`.
@@ -33,69 +40,98 @@
 //!   `not_delivered`; Edge responses never take this branch. Each header is
 //!   sent with exactly one value.
 //!
-//! Routing (design `docs/design/1.3-direct-connect.md` §6):
-//! - Everything ordinary forwards verbatim to `127.0.0.1:<port>/mcp` over one
-//!   keep-alive `reqwest::blocking::Client` (`.no_proxy()`, redirects disabled).
-//! - Foreign `arguments.device` string selectors are rejected locally
-//!   (`cross_device_not_supported`); non-string `arguments.device` values are
-//!   rejected locally (`invalid_params`).
-//! - `herdr_devices` forwards to Edge `GET /devices` with the enrolled device
-//!   credential — never served from a local cache.
-//! - Fleet-control and Edge-local `herdr_call` methods forward verbatim to
-//!   Edge `/mcp` (device credential; the P0-b fallback mints a bound
-//!   `device:<id>` principal there).
+//! Routing (`docs/design/1.3-direct-connect.md` §6 & `docs/design/1.5-tailnet-direct.md` §4):
+//! - Always Edge (highest priority): `herdr_devices` → Edge `GET /devices`
+//!   (never served from a local cache); `EDGE_FORWARD_PREFIXES` (`herdr_call`
+//!   fleet-control / Edge-local methods) → Edge `/mcp`; cross-device browser /
+//!   WebChat / Page-Assist authorization methods → Edge `/mcp`.
+//! - Local (`127.0.0.1:<port>/mcp`): ordinary calls with no foreign device
+//!   selector or foreign `herdr_ref_*`, over one keep-alive
+//!   `reqwest::blocking::Client` (`.no_proxy()`, redirects disabled).
+//! - Tailnet (`http://<100.64.0.0/10>:<port>/mcp`): calls targeting a canonical
+//!   foreign `dev_*` device (via `arguments.device` or `herdr_ref_*`). Display
+//!   names (non-canonical strings) and conflicting refs forward directly to Edge
+//!   without local guessing. Pre-send failures (LocalAPI not running, no target
+//!   endpoint, non-tailnet IP, TCP connect refused/timeout, handshake or
+//!   identity/contract mismatch, strict pre-dispatch `401`/`403`/`409`/`503`
+//!   with `delivery_state="not_delivered"`) mark a 30s cooldown and fall back to
+//!   Edge `/mcp`. Non-string `arguments.device` values are rejected locally
+//!   (`invalid_params`).
 //! - The four write tools (`herdr_fs_write`/`herdr_fs_edit`/`herdr_fs_patch`/
-//!   `herdr_prompt`) are negotiated per tool from discover's
-//!   `_meta.herdr_capabilities` (via `dedupe_kinds_from_discover`): when
+//!   `herdr_prompt`) are negotiated per tool from the target runtime's discover
+//!   `_meta.herdr_capabilities` (via `dedupe_kinds_from_discover`, both on
+//!   loopback and on a handshaked tailnet peer): when
 //!   `runtime_identity_fence.v1` is active and `<tool>.client_request.v1` is
-//!   advertised, that tool takes the loopback path and requires a caller
-//!   dedupe key (`client_request_id` for the three fs tools; `idempotency_key`
-//!   or `client_request_id`, mutually exclusive, for `herdr_prompt`). Missing
-//!   or invalid keys are refused locally (`delivery_state="not_delivered"`,
-//!   zero I/O) and never silently fall back to Edge. When a tool's dedupe kind
-//!   is not advertised (or discover fails / omits capabilities), that tool
-//!   keeps forwarding to Edge unchanged. Calls that request waiting
+//!   advertised, that tool takes the direct path and requires a caller dedupe
+//!   key (`client_request_id` for the three fs tools; `idempotency_key` or
+//!   `client_request_id`, mutually exclusive, for `herdr_prompt`). Missing or
+//!   invalid keys are refused locally (`delivery_state="not_delivered"`, zero
+//!   I/O) and never silently fall back to Edge. When a tool's dedupe kind is
+//!   not advertised (or discover fails / omits capabilities), that tool keeps
+//!   forwarding to Edge unchanged. Calls that request waiting
 //!   (`pane.wait_for_output` and `herdr_prompt` with `wait`) apply
 //!   `min(timeout_ms ?? 20_000, 20_000)` so an absent or over-budget
 //!   `timeout_ms` becomes `20_000`; a prompt without `wait` never gets one
 //!   invented, and non-integer `timeout_ms` values stay untouched for runtime
-//!   validation. Note: rewriting `timeout_ms` changes the request
-//!   fingerprint, so replaying the same `client_request_id` across versions or
-//!   paths may return `idempotency_conflict` (it will never double-execute).
-//! - A mutating `herdr_call` without `client_request_id`, or any `herdr_call`
-//!   carrying `idempotency_key`, is refused at the shim: the direct path has
-//!   no Edge replay ledger to dedupe it.
+//!   validation.
+//! - A mutating `herdr_call` without `client_request_id`, or any direct-path
+//!   `herdr_call` carrying `idempotency_key`, is refused at the shim: the direct
+//!   path has no Edge replay ledger to dedupe it.
 //! - TUI backend only: a Core-backend config fails closed before any I/O.
-//! - Delivery safety: only pre-send failures (connect refusal, startup
-//!   handshake failure, or the runtime's pre-dispatch `409
-//!   runtime_identity_mismatch` fence) return `delivery_state="not_delivered"`.
-//!   Any post-send failure — timeouts, disconnects, 3xx redirects, 5xx
-//!   responses (even carrying a matching JSON-RPC error id), non-JSON bodies,
-//!   or invalid/mismatched JSON-RPC envelopes — returns
-//!   `delivery_state="unknown"`, `retryable=false` (echoing `client_request_id`
-//!   or `idempotency_key` when present) and NEVER falls back to Edge.
+//! - Delivery safety: only pre-send failures return
+//!   `delivery_state="not_delivered"` (or, for tailnet, fall back to Edge).
+//!   Any post-send failure — timeouts after connect, disconnects, 3xx redirects,
+//!   5xx responses without strict pre-dispatch shape, non-JSON bodies, or
+//!   invalid/mismatched JSON-RPC envelopes — returns `delivery_state="unknown"`,
+//!   `retryable=false`, `fallback_allowed=false` (echoing `request_id` and
+//!   `client_request_id` / `idempotency_key` when present) and NEVER falls back
+//!   to Edge.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::StatusCode;
 use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 
-use crate::config::Config;
+use crate::config::{Config, normalize_device_id};
+use crate::device_refs::decode_device_ref;
 use crate::durable_request_ledger::client_request_dispatch_tool_kind;
 use crate::link::request_core::dedupe_kinds_from_discover;
 use crate::mcp::RUNTIME_IDENTITY_FENCE_CAPABILITY;
 use crate::mcp_http::{EXPECTED_INSTANCE_HEADER, EXPECTED_RUNTIME_GENERATION_HEADER};
 use crate::paths::RuntimePaths;
 use crate::runtime_adapter::RuntimeBackend;
+use crate::tailnet_auth::MAX_DIRECT_TOKEN_TTL_MS;
+use crate::tailnet_localapi::{
+    LocalApiError, SystemTailscaleLocalApi, TailnetStatus, TailscaleLocalApi, parse_tailnet_ipv4,
+};
 
 /// Total request deadline for loopback calls (covers runtime's 60s prompt wait + margin).
 const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(70);
 /// Total request deadline for Edge calls (covers Edge's 65s settlement window + margin).
 const EDGE_TIMEOUT: Duration = Duration::from_secs(70);
+/// Connect timeout for direct tailnet peers (§4.3 / §4.4).
+const TAILNET_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Total request deadline for direct tailnet calls (§4.3).
+const TAILNET_REQUEST_TIMEOUT: Duration = Duration::from_secs(70);
+/// Handshake (`server/discover`) deadline against a remote tailnet peer.
+const TAILNET_DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle pool timeout below the peer's 60s max connection lifetime / 30s WhoIs re-verify.
+const TAILNET_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+/// Short circuit-breaker cooldown after a pre-send tailnet failure (§4.1 / §4.4).
+const TAILNET_CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
+/// Local Tailscale LocalAPI status cache TTL (aligned with runtime's 15s supervisor poll).
+const LOCAL_TAILNET_STATUS_CACHE_TTL: Duration = Duration::from_secs(15);
+/// Deadline for Edge `POST /devices/direct-tokens/issue`.
+const EDGE_DIRECT_TOKEN_ISSUE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Safety margin before token expiry when deciding whether a cached token is still usable.
+const TOKEN_EXPIRY_SAFETY_MARGIN: Duration = Duration::from_secs(10);
 /// One stdio frame or one forwarded response body.
 const MAX_FRAME_BYTES: u64 = 16 * 1024 * 1024;
 /// Stdin lines above the frame cap are rejected without buffering the full line.
@@ -176,6 +212,7 @@ struct TransportError {
     message: String,
     delivery_state: DeliveryState,
     retryable: bool,
+    fallback_allowed: Option<bool>,
 }
 
 impl TransportError {
@@ -184,6 +221,7 @@ impl TransportError {
             message: message.into(),
             delivery_state: DeliveryState::NotDelivered,
             retryable,
+            fallback_allowed: None,
         }
     }
 
@@ -192,8 +230,199 @@ impl TransportError {
             message: message.into(),
             delivery_state: DeliveryState::Unknown,
             retryable: false,
+            fallback_allowed: Some(false),
         }
     }
+}
+
+/// In-memory-only direct token (`dt1.*`). Never persisted, printed, or echoed
+/// in `Debug` output (§3.4).
+#[derive(Clone, PartialEq, Eq)]
+struct RedactedDirectToken(String);
+
+impl RedactedDirectToken {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for RedactedDirectToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED_DIRECT_TOKEN]")
+    }
+}
+
+#[derive(Debug, Clone)]
+struct IssuedDirectToken {
+    token: RedactedDirectToken,
+    exp_ms: u64,
+    issued_at: Instant,
+    ttl: Duration,
+    endpoint_ip: Ipv4Addr,
+    endpoint_port: u16,
+}
+
+impl IssuedDirectToken {
+    fn is_expired(&self, now_mono: Instant, now_wall_ms: u64) -> bool {
+        let mono_expired = now_mono.saturating_duration_since(self.issued_at)
+            >= self.ttl.saturating_sub(TOKEN_EXPIRY_SAFETY_MARGIN);
+        let wall_margin_ms =
+            u64::try_from(TOKEN_EXPIRY_SAFETY_MARGIN.as_millis()).unwrap_or(10_000);
+        let wall_expired = now_wall_ms.saturating_add(wall_margin_ms) >= self.exp_ms;
+        mono_expired || wall_expired
+    }
+
+    /// §3.2: silently renew when remaining TTL drops below 50%.
+    fn needs_proactive_renewal(&self, now_mono: Instant) -> bool {
+        now_mono.saturating_duration_since(self.issued_at) >= self.ttl / 2
+    }
+}
+
+struct PeerSession {
+    endpoint_ip: Ipv4Addr,
+    endpoint_port: u16,
+    /// Canonical `Host` header value `<ip>:<port>`.
+    canonical_host: String,
+    /// Dial target URL (`http://<ip>:<port>/mcp` in production; may map to a
+    /// local fake tailnet listener only in `#[cfg(test)]`).
+    dial_url: String,
+    client: reqwest::blocking::Client,
+    token: IssuedDirectToken,
+    pinned_instance: String,
+    pinned_generation: String,
+    advertised_dedupe_kinds: Vec<String>,
+}
+
+trait TailnetStatusProvider {
+    fn local_status(&self) -> Result<TailnetStatus, LocalApiError>;
+}
+
+struct BlockingLocalApiStatusProvider {
+    api: SystemTailscaleLocalApi,
+    runtime: RefCell<Option<tokio::runtime::Runtime>>,
+}
+
+impl BlockingLocalApiStatusProvider {
+    fn new() -> Self {
+        Self {
+            api: SystemTailscaleLocalApi::new(),
+            runtime: RefCell::new(None),
+        }
+    }
+}
+
+impl TailnetStatusProvider for BlockingLocalApiStatusProvider {
+    fn local_status(&self) -> Result<TailnetStatus, LocalApiError> {
+        let mut slot = self.runtime.borrow_mut();
+        if slot.is_none() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| {
+                    LocalApiError::Unavailable(format!("cannot start localapi runtime: {err}"))
+                })?;
+            *slot = Some(rt);
+        }
+        let rt = slot.as_ref().expect("localapi runtime initialized above");
+        rt.block_on(self.api.status())
+    }
+}
+
+struct TailnetRouter {
+    status_provider: Box<dyn TailnetStatusProvider>,
+    cached_local_status: Option<(Instant, TailnetStatus)>,
+    peers: HashMap<String, PeerSession>,
+    cooldowns: HashMap<String, Instant>,
+    #[cfg(test)]
+    test_endpoint_rewrites: HashMap<String, String>,
+}
+
+impl TailnetRouter {
+    fn new_production() -> Self {
+        Self {
+            status_provider: Box::new(BlockingLocalApiStatusProvider::new()),
+            cached_local_status: None,
+            peers: HashMap::new(),
+            cooldowns: HashMap::new(),
+            #[cfg(test)]
+            test_endpoint_rewrites: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn new_for_test(
+        status_provider: Box<dyn TailnetStatusProvider>,
+        test_endpoint_rewrites: HashMap<String, String>,
+    ) -> Self {
+        Self {
+            status_provider,
+            cached_local_status: None,
+            peers: HashMap::new(),
+            cooldowns: HashMap::new(),
+            test_endpoint_rewrites,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_unavailable_for_test() -> Self {
+        struct UnavailableProvider;
+        impl TailnetStatusProvider for UnavailableProvider {
+            fn local_status(&self) -> Result<TailnetStatus, LocalApiError> {
+                Err(LocalApiError::Unavailable(
+                    "tailnet localapi disabled in unit test".to_owned(),
+                ))
+            }
+        }
+        Self::new_for_test(Box::new(UnavailableProvider), HashMap::new())
+    }
+
+    fn is_in_cooldown(&self, target_device_id: &str, now: Instant) -> bool {
+        self.cooldowns
+            .get(target_device_id)
+            .is_some_and(|&until| now < until)
+    }
+
+    fn mark_cooldown(&mut self, target_device_id: &str, now: Instant) {
+        self.peers.remove(target_device_id);
+        self.cooldowns.insert(
+            target_device_id.to_owned(),
+            now + TAILNET_CIRCUIT_BREAKER_COOLDOWN,
+        );
+    }
+
+    fn resolve_dial_url(&self, canonical_host: &str) -> String {
+        #[cfg(test)]
+        if let Some(rewritten) = self.test_endpoint_rewrites.get(canonical_host) {
+            return format!("http://{rewritten}/mcp");
+        }
+        format!("http://{canonical_host}/mcp")
+    }
+
+    fn local_tailnet_status(&mut self, now: Instant, force_refresh: bool) -> Option<TailnetStatus> {
+        if !force_refresh
+            && let Some((fetched_at, ref status)) = self.cached_local_status
+            && now.saturating_duration_since(fetched_at) < LOCAL_TAILNET_STATUS_CACHE_TTL
+        {
+            return status.is_running().then(|| status.clone());
+        }
+        match self.status_provider.local_status() {
+            Ok(status) if status.is_running() => {
+                self.cached_local_status = Some((now, status.clone()));
+                Some(status)
+            }
+            _ => {
+                self.cached_local_status = None;
+                None
+            }
+        }
+    }
+}
+
+fn current_wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -264,6 +493,7 @@ pub fn run(print_config: bool) -> Result<ExitCode, String> {
     let stdout = std::io::stdout();
     let mut reader = stdin.lock();
     let mut out = stdout.lock();
+    let mut tailnet_router = TailnetRouter::new_production();
     serve_stdio_loop(
         &mut reader,
         &mut out,
@@ -271,6 +501,7 @@ pub fn run(print_config: bool) -> Result<ExitCode, String> {
         &edge_client,
         &shim,
         &pinned_generation,
+        &mut tailnet_router,
         MAX_STDIN_LINE_BYTES,
     );
     Ok(ExitCode::SUCCESS)
@@ -291,6 +522,17 @@ fn build_edge_client() -> Result<reqwest::blocking::Client, String> {
         .redirect(Policy::none())
         .build()
         .map_err(|error| format!("cannot create shim Edge HTTP client: {error}"))
+}
+
+fn build_tailnet_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(TAILNET_CONNECT_TIMEOUT)
+        .timeout(TAILNET_REQUEST_TIMEOUT)
+        .pool_idle_timeout(TAILNET_POOL_IDLE_TIMEOUT)
+        .redirect(Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|error| format!("cannot create shim tailnet HTTP client: {error}"))
 }
 
 fn active_runtime_generation(config_dir: &Path) -> Option<String> {
@@ -324,6 +566,7 @@ fn active_runtime_generation(config_dir: &Path) -> Option<String> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_stdio_loop(
     reader: &mut impl BufRead,
     out: &mut impl Write,
@@ -331,6 +574,7 @@ fn serve_stdio_loop(
     edge_client: &reqwest::blocking::Client,
     shim: &ShimConfig,
     pinned_generation: &str,
+    tailnet: &mut TailnetRouter,
     max_line_bytes: usize,
 ) {
     loop {
@@ -373,11 +617,12 @@ fn serve_stdio_loop(
                         continue;
                     }
                 };
-                if let Some(response) = dispatch(
+                if let Some(response) = dispatch_with_tailnet(
                     loopback_client,
                     edge_client,
                     shim,
                     pinned_generation,
+                    tailnet,
                     &request,
                 ) && !write_response(out, &response)
                 {
@@ -462,6 +707,11 @@ fn print_client_config(shim: &ShimConfig) -> Result<ExitCode, String> {
             "contract_hash": shim.contract_hash,
             "edge_origin": shim.edge_origin,
             "edge_credential": if shim.device_secret.is_some() { "enrolled" } else { "unavailable" },
+            "route_priority": ["local", "tailnet", "edge"],
+            "tailnet_direct": {
+                "platform_supported": crate::tailnet_localapi::is_whois_platform_supported(),
+                "edge_direct_token_ready": shim.edge_origin.is_some() && shim.device_secret.is_some(),
+            },
         }))
         .map_err(|error| format!("cannot encode client config: {error}"))?
     );
@@ -573,11 +823,31 @@ fn verify_loopback_identity(
 /// notifications. Invalid frames (non-object JSON, missing/wrong `jsonrpc`
 /// version, or missing string `method`, even without `id`) return `-32600`
 /// without forwarding.
+#[cfg(test)]
 fn dispatch(
     loopback_client: &reqwest::blocking::Client,
     edge_client: &reqwest::blocking::Client,
     shim: &ShimConfig,
     pinned_generation: &str,
+    request: &Value,
+) -> Option<Value> {
+    let mut tailnet = TailnetRouter::new_unavailable_for_test();
+    dispatch_with_tailnet(
+        loopback_client,
+        edge_client,
+        shim,
+        pinned_generation,
+        &mut tailnet,
+        request,
+    )
+}
+
+fn dispatch_with_tailnet(
+    loopback_client: &reqwest::blocking::Client,
+    edge_client: &reqwest::blocking::Client,
+    shim: &ShimConfig,
+    pinned_generation: &str,
+    tailnet: &mut TailnetRouter,
     request: &Value,
 ) -> Option<Value> {
     let Some(obj) = request.as_object() else {
@@ -661,6 +931,15 @@ fn dispatch(
                 ))
             }
         }
+        Route::Tailnet { target_device_id } => forward_tailnet_or_edge(
+            edge_client,
+            shim,
+            tailnet,
+            &target_device_id,
+            &clamped,
+            is_notification,
+            &request_id,
+        ),
         Route::EdgeMcp => match edge_headers(shim) {
             Some(headers) => forward_edge_mcp(
                 edge_client,
@@ -699,6 +978,12 @@ fn dispatch(
                 "retryable": error.retryable,
             });
             if let Some(map) = data.as_object_mut() {
+                if let Some(fallback_allowed) = error.fallback_allowed {
+                    map.insert("fallback_allowed".to_owned(), Value::Bool(fallback_allowed));
+                }
+                if !request_id.is_null() {
+                    map.insert("request_id".to_owned(), request_id.clone());
+                }
                 if let Some(crid) = client_request_id {
                     map.insert("client_request_id".to_owned(), Value::String(crid));
                 }
@@ -717,11 +1002,183 @@ fn extract_argument_string(request: &Value, field: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+#[derive(Debug)]
 enum Route {
     Loopback,
+    Tailnet { target_device_id: String },
     EdgeMcp,
     EdgeDevices,
     Reject(Value),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CallTarget {
+    Local,
+    Remote(String),
+    EdgeResolve,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExplicitDeviceTarget {
+    None,
+    Local,
+    Remote(String),
+    DisplayName,
+}
+
+const REF_SCAN_FIELDS: [&str; 8] = [
+    "workspace",
+    "workspace_id",
+    "pane_id",
+    "pane",
+    "target",
+    "split_from",
+    "parent_target",
+    "repair_of",
+];
+
+fn is_browser_auth_method(method: &str) -> bool {
+    method.starts_with("herdr_mcp.browser_")
+        || method.starts_with("browser_")
+        || method.starts_with("herdr_mcp.page_assist.")
+        || method.starts_with("page_assist.")
+}
+
+fn scan_herdr_ref_devices(arguments: &serde_json::Map<String, Value>) -> (Vec<String>, bool) {
+    let mut levels: Vec<serde_json::Map<String, Value>> = vec![arguments.clone()];
+    let parsed_params: Option<serde_json::Map<String, Value>> = match arguments.get("params") {
+        Some(Value::String(text)) => serde_json::from_str::<Value>(text)
+            .ok()
+            .and_then(|value| value.as_object().cloned()),
+        Some(Value::Object(map)) => Some(map.clone()),
+        _ => None,
+    };
+    if let Some(ref params) = parsed_params {
+        levels.push(params.clone());
+    }
+    if let Some(Value::Object(spawn)) = arguments.get("spawn") {
+        levels.push(spawn.clone());
+    }
+    if let Some(ref params) = parsed_params
+        && let Some(Value::Object(spawn)) = params.get("spawn")
+    {
+        levels.push(spawn.clone());
+    }
+
+    let mut devices = Vec::new();
+    let mut saw_malformed = false;
+    for obj in &levels {
+        for key in REF_SCAN_FIELDS {
+            let Some(text) = obj.get(key).and_then(Value::as_str) else {
+                continue;
+            };
+            if !text.starts_with("herdr_ref_") {
+                continue;
+            }
+            match decode_device_ref(text) {
+                Some(payload) => {
+                    if !devices.contains(&payload.device_id) {
+                        devices.push(payload.device_id);
+                    }
+                }
+                None => saw_malformed = true,
+            }
+        }
+    }
+    (devices, saw_malformed)
+}
+
+fn resolve_call_target(
+    arguments: Option<&serde_json::Map<String, Value>>,
+    local_device_id: &str,
+) -> Result<CallTarget, Value> {
+    let local_canonical = normalize_device_id(local_device_id).ok();
+    let explicit = match arguments.and_then(|args| args.get("device")) {
+        None | Some(Value::Null) => ExplicitDeviceTarget::None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == local_device_id {
+                ExplicitDeviceTarget::Local
+            } else if let Ok(canonical) = normalize_device_id(trimmed) {
+                if canonical == local_device_id
+                    || local_canonical.as_deref() == Some(canonical.as_str())
+                {
+                    ExplicitDeviceTarget::Local
+                } else {
+                    ExplicitDeviceTarget::Remote(canonical)
+                }
+            } else {
+                // Non-canonical display name / alias: never guess locally (§4.1).
+                ExplicitDeviceTarget::DisplayName
+            }
+        }
+        Some(_) => {
+            return Err(json!({
+                "ok": false,
+                "code": "invalid_params",
+                "retryable": false,
+                "delivery_state": "not_delivered",
+                "message": "arguments.device must be a string",
+            }));
+        }
+    };
+
+    if explicit == ExplicitDeviceTarget::DisplayName {
+        return Ok(CallTarget::EdgeResolve);
+    }
+
+    let (ref_devices, saw_malformed) = arguments
+        .map(scan_herdr_ref_devices)
+        .unwrap_or_else(|| (Vec::new(), false));
+    if ref_devices.len() > 1 {
+        return Ok(CallTarget::EdgeResolve);
+    }
+    if let Some(ref_device) = ref_devices.first() {
+        let ref_is_local = ref_device == local_device_id
+            || local_canonical.as_deref() == Some(ref_device.as_str());
+        return Ok(match explicit {
+            ExplicitDeviceTarget::None => {
+                if saw_malformed {
+                    if ref_is_local {
+                        CallTarget::Local
+                    } else {
+                        CallTarget::EdgeResolve
+                    }
+                } else if ref_is_local {
+                    CallTarget::Local
+                } else {
+                    CallTarget::Remote(ref_device.clone())
+                }
+            }
+            ExplicitDeviceTarget::Local => {
+                if ref_is_local {
+                    CallTarget::Local
+                } else {
+                    CallTarget::EdgeResolve
+                }
+            }
+            ExplicitDeviceTarget::Remote(target) => {
+                if !saw_malformed && target == *ref_device {
+                    CallTarget::Remote(target)
+                } else {
+                    CallTarget::EdgeResolve
+                }
+            }
+            ExplicitDeviceTarget::DisplayName => CallTarget::EdgeResolve,
+        });
+    }
+
+    Ok(match explicit {
+        ExplicitDeviceTarget::None | ExplicitDeviceTarget::Local => CallTarget::Local,
+        ExplicitDeviceTarget::Remote(target) => {
+            if saw_malformed {
+                CallTarget::EdgeResolve
+            } else {
+                CallTarget::Remote(target)
+            }
+        }
+        ExplicitDeviceTarget::DisplayName => CallTarget::EdgeResolve,
+    })
 }
 
 /// Response kinds: a verbatim upstream JSON-RPC document, or a tool result
@@ -747,100 +1204,113 @@ fn classify_tool_call(request: &Value, shim: &ShimConfig) -> Route {
     let raw_name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let name = crate::mcp::canonical_tool_name(raw_name);
     let arguments = call_arguments(request);
-    // The shim only serves the local enrolled device: reject non-string device
-    // selectors as invalid_params, and reject foreign device strings locally
-    // instead of forwarding them to Edge.
-    if let Some(device_value) = arguments.as_ref().and_then(|args| args.get("device")) {
-        match device_value {
-            Value::Null => {}
-            Value::String(device) => {
-                if !device.trim().is_empty() && *device != shim.device_id {
-                    return Route::Reject(json!({
-                        "ok": false,
-                        "code": "cross_device_not_supported",
-                        "retryable": false,
-                        "delivery_state": "not_delivered",
-                        "message": format!(
-                            "mcp-stdio only serves local enrolled device '{}'; target '{device}' via the Edge MCP endpoint",
-                            shim.device_id
-                        ),
-                    }));
-                }
-            }
-            _ => {
-                return Route::Reject(json!({
-                    "ok": false,
-                    "code": "invalid_params",
-                    "retryable": false,
-                    "delivery_state": "not_delivered",
-                    "message": "arguments.device must be a string",
-                }));
-            }
-        }
-    }
+
+    // 1. Always-Edge fleet inventory (highest priority, decision 6).
     if name == "herdr_devices" {
         return Route::EdgeDevices;
     }
-    if let Some(dedupe_kind) = client_request_dispatch_tool_kind(name) {
-        let loopback_dedupe_advertised = shim.loopback_fast_path
-            && shim
-                .advertised_dedupe_kinds
-                .iter()
-                .any(|kind| kind == dedupe_kind);
-        if !loopback_dedupe_advertised {
+
+    // 2. Always-Edge fleet-control and Edge-local `herdr_call` methods
+    //    (highest priority; these keep their own Edge `idempotency_key`
+    //    contract and may carry foreign `device` selectors).
+    if name == "herdr_call" {
+        let inner_method = arguments
+            .as_ref()
+            .and_then(|args| args.get("method"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if EDGE_FORWARD_PREFIXES
+            .iter()
+            .any(|prefix| inner_method.starts_with(prefix))
+        {
             return Route::EdgeMcp;
         }
-        return validate_local_write_dedupe_key(name, arguments.as_ref());
     }
-    if name != "herdr_call" {
-        return Route::Loopback;
-    }
-    let arguments = arguments.unwrap_or_default();
-    let inner_method = arguments
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    // Edge-bound methods keep their own inner idempotency contract
-    // (fleet-control methods REQUIRE `idempotency_key`), so the Edge route is
-    // decided before the direct-path ledger guard below.
-    let edge_bound = EDGE_FORWARD_PREFIXES
-        .iter()
-        .any(|prefix| inner_method.starts_with(prefix));
-    if edge_bound {
+
+    // 3. Target device resolution (`arguments.device` + `herdr_ref_*`).
+    let target = match resolve_call_target(arguments.as_ref(), &shim.device_id) {
+        Ok(target) => target,
+        Err(reject) => return Route::Reject(reject),
+    };
+    if target == CallTarget::EdgeResolve {
         return Route::EdgeMcp;
     }
-    if arguments.contains_key("idempotency_key") {
-        return Route::Reject(json!({
-            "ok": false,
-            "code": "direct_no_edge_replay_ledger",
-            "retryable": false,
-            "delivery_state": "not_delivered",
-            "message": "herdr_call idempotency_key has no Edge replay ledger on the direct path; submit client_request_id instead",
-        }));
+
+    // 4. Cross-device browser / WebChat / Page-Assist private calls require
+    //    trusted Edge context headers and never use the tailnet listener.
+    if matches!(target, CallTarget::Remote(_)) && name == "herdr_call" {
+        let inner_method = arguments
+            .as_ref()
+            .and_then(|args| args.get("method"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if is_browser_auth_method(inner_method) {
+            return Route::EdgeMcp;
+        }
     }
-    let mutating =
-        !inner_method.is_empty() && !crate::mcp::is_read_only_client_request_method(inner_method);
-    if mutating && arguments.get("client_request_id").is_none() {
-        return Route::Reject(json!({
-            "ok": false,
-            "code": "client_request_id_required",
-            "retryable": false,
-            "delivery_state": "not_delivered",
-            "message": "mutating herdr_call on the direct path requires client_request_id for durable dedupe",
-        }));
+
+    // 5. Direct-path `herdr_call` durable ledger guards (applies to both local
+    //    loopback and remote tailnet routes).
+    if name == "herdr_call" {
+        let args = arguments.as_ref();
+        let inner_method = args
+            .and_then(|a| a.get("method"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if args.is_some_and(|a| a.contains_key("idempotency_key")) {
+            return Route::Reject(json!({
+                "ok": false,
+                "code": "direct_no_edge_replay_ledger",
+                "retryable": false,
+                "delivery_state": "not_delivered",
+                "message": "herdr_call idempotency_key has no Edge replay ledger on the direct path; submit client_request_id instead",
+            }));
+        }
+        let mutating = !inner_method.is_empty()
+            && !crate::mcp::is_read_only_client_request_method(inner_method);
+        if mutating && args.and_then(|a| a.get("client_request_id")).is_none() {
+            return Route::Reject(json!({
+                "ok": false,
+                "code": "client_request_id_required",
+                "retryable": false,
+                "delivery_state": "not_delivered",
+                "message": "mutating herdr_call on the direct path requires client_request_id for durable dedupe",
+            }));
+        }
     }
-    Route::Loopback
+
+    match target {
+        CallTarget::Local => {
+            if let Some(dedupe_kind) = client_request_dispatch_tool_kind(name) {
+                let loopback_dedupe_advertised = shim.loopback_fast_path
+                    && shim
+                        .advertised_dedupe_kinds
+                        .iter()
+                        .any(|kind| kind == dedupe_kind);
+                if !loopback_dedupe_advertised {
+                    return Route::EdgeMcp;
+                }
+                return match validate_direct_write_dedupe_key(name, arguments.as_ref()) {
+                    Ok(()) => Route::Loopback,
+                    Err(reject) => Route::Reject(reject),
+                };
+            }
+            Route::Loopback
+        }
+        CallTarget::Remote(target_device_id) => Route::Tailnet { target_device_id },
+        CallTarget::EdgeResolve => Route::EdgeMcp,
+    }
 }
 
-/// Loopback write calls require the caller's durable dedupe key:
-/// `client_request_id` for `herdr_fs_write`/`edit`/`patch`, and
+/// Direct-path write calls (loopback and tailnet) require the caller's durable
+/// dedupe key: `client_request_id` for `herdr_fs_write`/`edit`/`patch`, and
 /// `idempotency_key` (or `client_request_id`, mutually exclusive) for
 /// `herdr_prompt`. Missing or invalid keys are refused locally without I/O and
 /// never silently fall back to Edge.
-fn validate_local_write_dedupe_key(
+fn validate_direct_write_dedupe_key(
     name: &str,
     arguments: Option<&serde_json::Map<String, Value>>,
-) -> Route {
+) -> Result<(), Value> {
     if name == "herdr_prompt" {
         let idem = arguments
             .and_then(|args| args.get("idempotency_key"))
@@ -849,7 +1319,7 @@ fn validate_local_write_dedupe_key(
             .and_then(|args| args.get("client_request_id"))
             .filter(|value| !value.is_null());
         if idem.is_some() && crid.is_some() {
-            return Route::Reject(json!({
+            return Err(json!({
                 "ok": false,
                 "code": "invalid_params",
                 "retryable": false,
@@ -859,15 +1329,15 @@ fn validate_local_write_dedupe_key(
         }
         if let Some(value) = idem {
             return match value.as_str() {
-                Some(key) if !key.trim().is_empty() => Route::Loopback,
-                Some(_) => Route::Reject(json!({
+                Some(key) if !key.trim().is_empty() => Ok(()),
+                Some(_) => Err(json!({
                     "ok": false,
                     "code": "idempotency_key_required",
                     "retryable": false,
                     "delivery_state": "not_delivered",
                     "message": "herdr_prompt on the direct path requires a non-empty idempotency_key for durable dedupe",
                 })),
-                None => Route::Reject(json!({
+                None => Err(json!({
                     "ok": false,
                     "code": "invalid_params",
                     "retryable": false,
@@ -878,15 +1348,15 @@ fn validate_local_write_dedupe_key(
         }
         if let Some(value) = crid {
             return match value.as_str() {
-                Some(key) if !key.trim().is_empty() => Route::Loopback,
-                Some(_) => Route::Reject(json!({
+                Some(key) if !key.trim().is_empty() => Ok(()),
+                Some(_) => Err(json!({
                     "ok": false,
                     "code": "client_request_id_required",
                     "retryable": false,
                     "delivery_state": "not_delivered",
                     "message": "herdr_prompt on the direct path requires a non-empty client_request_id or idempotency_key for durable dedupe",
                 })),
-                None => Route::Reject(json!({
+                None => Err(json!({
                     "ok": false,
                     "code": "invalid_params",
                     "retryable": false,
@@ -895,7 +1365,7 @@ fn validate_local_write_dedupe_key(
                 })),
             };
         }
-        return Route::Reject(json!({
+        return Err(json!({
             "ok": false,
             "code": "idempotency_key_required",
             "retryable": false,
@@ -909,8 +1379,8 @@ fn validate_local_write_dedupe_key(
         .filter(|value| !value.is_null());
     match crid {
         Some(value) => match value.as_str() {
-            Some(key) if !key.trim().is_empty() => Route::Loopback,
-            Some(_) => Route::Reject(json!({
+            Some(key) if !key.trim().is_empty() => Ok(()),
+            Some(_) => Err(json!({
                 "ok": false,
                 "code": "client_request_id_required",
                 "retryable": false,
@@ -919,7 +1389,7 @@ fn validate_local_write_dedupe_key(
                     "{name} on the direct path requires a non-empty client_request_id for durable dedupe"
                 ),
             })),
-            None => Route::Reject(json!({
+            None => Err(json!({
                 "ok": false,
                 "code": "invalid_params",
                 "retryable": false,
@@ -927,7 +1397,7 @@ fn validate_local_write_dedupe_key(
                 "message": format!("{name} client_request_id must be a string"),
             })),
         },
-        None => Route::Reject(json!({
+        None => Err(json!({
             "ok": false,
             "code": "client_request_id_required",
             "retryable": false,
@@ -1120,6 +1590,716 @@ fn forward_edge_mcp(
     )?;
     verify_upstream_response(&parsed, is_notification, request_id)?;
     Ok(ResponseBody::JsonRpc(parsed))
+}
+
+enum PeerWriteGate {
+    Allow,
+    FallbackEdge,
+    Reject(Value),
+}
+
+fn check_peer_write_dedupe_gate(
+    request: &Value,
+    advertised_dedupe_kinds: &[String],
+) -> PeerWriteGate {
+    let raw_name = request
+        .pointer("/params/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let name = crate::mcp::canonical_tool_name(raw_name);
+    let Some(dedupe_kind) = client_request_dispatch_tool_kind(name) else {
+        return PeerWriteGate::Allow;
+    };
+    if !advertised_dedupe_kinds
+        .iter()
+        .any(|kind| kind == dedupe_kind)
+    {
+        return PeerWriteGate::FallbackEdge;
+    }
+    let arguments = call_arguments(request);
+    match validate_direct_write_dedupe_key(name, arguments.as_ref()) {
+        Ok(()) => PeerWriteGate::Allow,
+        Err(reject) => PeerWriteGate::Reject(reject),
+    }
+}
+
+#[derive(Debug)]
+struct PeerHandshake {
+    pinned_instance: String,
+    pinned_generation: String,
+    advertised_dedupe_kinds: Vec<String>,
+}
+
+enum TailnetPostError {
+    /// Failed before any request bytes were written (TCP connect refused/timeout).
+    ConnectFailed,
+    /// Strict `401 tailnet_token_expired` with `delivery_state: "not_delivered"`.
+    TokenExpired,
+    /// Strict F1 `409 runtime_identity_mismatch` with `delivery_state: "not_delivered"`.
+    IdentityFenceMismatch,
+    /// Strict pre-dispatch admission rejection with `delivery_state: "not_delivered"`.
+    PreDispatchRejected,
+    /// Post-send error — delivery state is unknown and Edge fallback is forbidden.
+    PostSendUnknown(String),
+}
+
+fn forward_tailnet_or_edge(
+    edge_client: &reqwest::blocking::Client,
+    shim: &ShimConfig,
+    tailnet: &mut TailnetRouter,
+    target_device_id: &str,
+    request: &Value,
+    is_notification: bool,
+    request_id: &Value,
+) -> Result<ResponseBody, TransportError> {
+    let Some(edge_hdrs) = edge_headers(shim) else {
+        return Ok(tool_error_envelope(
+            "edge_credential_unsupported",
+            "the enrolled device credential is unavailable; cross-device calls require Edge authorization",
+        ));
+    };
+
+    let now = Instant::now();
+    if tailnet.is_in_cooldown(target_device_id, now) {
+        return forward_edge_mcp(
+            edge_client,
+            shim,
+            &edge_hdrs,
+            request,
+            is_notification,
+            request_id,
+        );
+    }
+
+    if ensure_peer_session(
+        edge_client,
+        shim,
+        &edge_hdrs,
+        tailnet,
+        target_device_id,
+        now,
+    )
+    .is_err()
+    {
+        tailnet.mark_cooldown(target_device_id, Instant::now());
+        return forward_edge_mcp(
+            edge_client,
+            shim,
+            &edge_hdrs,
+            request,
+            is_notification,
+            request_id,
+        );
+    }
+
+    let mut refreshed_token = false;
+    let mut rehandshaked = false;
+
+    loop {
+        let write_gate = {
+            let Some(peer) = tailnet.peers.get(target_device_id) else {
+                tailnet.mark_cooldown(target_device_id, Instant::now());
+                return forward_edge_mcp(
+                    edge_client,
+                    shim,
+                    &edge_hdrs,
+                    request,
+                    is_notification,
+                    request_id,
+                );
+            };
+            check_peer_write_dedupe_gate(request, &peer.advertised_dedupe_kinds)
+        };
+        match write_gate {
+            PeerWriteGate::Allow => {}
+            PeerWriteGate::FallbackEdge => {
+                // Peer is healthy but does not advertise this write tool's
+                // durable dedupe kind; fall back to Edge without cooldown.
+                return forward_edge_mcp(
+                    edge_client,
+                    shim,
+                    &edge_hdrs,
+                    request,
+                    is_notification,
+                    request_id,
+                );
+            }
+            PeerWriteGate::Reject(payload) => return Ok(tool_error_value(&payload)),
+        }
+
+        let send_outcome = {
+            let peer = tailnet
+                .peers
+                .get(target_device_id)
+                .expect("peer session present above");
+            let headers = [
+                ("host".to_owned(), peer.canonical_host.clone()),
+                (
+                    "authorization".to_owned(),
+                    format!("Bearer {}", peer.token.token.as_str()),
+                ),
+                (
+                    EXPECTED_INSTANCE_HEADER.to_owned(),
+                    peer.pinned_instance.clone(),
+                ),
+                (
+                    EXPECTED_RUNTIME_GENERATION_HEADER.to_owned(),
+                    peer.pinned_generation.clone(),
+                ),
+            ];
+            post_tailnet_json(
+                &peer.client,
+                &peer.dial_url,
+                &headers,
+                request,
+                TAILNET_REQUEST_TIMEOUT,
+            )
+        };
+
+        match send_outcome {
+            Ok(parsed) => {
+                if let Err(err) = verify_upstream_response(&parsed, is_notification, request_id) {
+                    return Err(TransportError::unknown(format!(
+                        "{}; query herdr_mcp.request.status to check outcome",
+                        err.message
+                    )));
+                }
+                return Ok(ResponseBody::JsonRpc(parsed));
+            }
+            Err(TailnetPostError::TokenExpired) if !refreshed_token => {
+                refreshed_token = true;
+                if refresh_peer_token_and_maybe_handshake(
+                    edge_client,
+                    shim,
+                    &edge_hdrs,
+                    tailnet,
+                    target_device_id,
+                )
+                .is_err()
+                {
+                    tailnet.mark_cooldown(target_device_id, Instant::now());
+                    return forward_edge_mcp(
+                        edge_client,
+                        shim,
+                        &edge_hdrs,
+                        request,
+                        is_notification,
+                        request_id,
+                    );
+                }
+            }
+            Err(TailnetPostError::IdentityFenceMismatch) if !rehandshaked => {
+                rehandshaked = true;
+                if rehandshake_existing_peer(shim, tailnet, target_device_id).is_err() {
+                    tailnet.mark_cooldown(target_device_id, Instant::now());
+                    return forward_edge_mcp(
+                        edge_client,
+                        shim,
+                        &edge_hdrs,
+                        request,
+                        is_notification,
+                        request_id,
+                    );
+                }
+            }
+            Err(
+                TailnetPostError::ConnectFailed
+                | TailnetPostError::TokenExpired
+                | TailnetPostError::IdentityFenceMismatch
+                | TailnetPostError::PreDispatchRejected,
+            ) => {
+                tailnet.mark_cooldown(target_device_id, Instant::now());
+                return forward_edge_mcp(
+                    edge_client,
+                    shim,
+                    &edge_hdrs,
+                    request,
+                    is_notification,
+                    request_id,
+                );
+            }
+            Err(TailnetPostError::PostSendUnknown(message)) => {
+                return Err(TransportError::unknown(format!(
+                    "{message}; query herdr_mcp.request.status to check outcome"
+                )));
+            }
+        }
+    }
+}
+
+fn ensure_peer_session(
+    edge_client: &reqwest::blocking::Client,
+    shim: &ShimConfig,
+    edge_hdrs: &[(String, String)],
+    tailnet: &mut TailnetRouter,
+    target_device_id: &str,
+    now: Instant,
+) -> Result<(), String> {
+    let wall_ms = current_wall_ms();
+    if let Some(existing) = tailnet.peers.get(target_device_id)
+        && !existing.token.is_expired(now, wall_ms)
+    {
+        let needs_renewal = existing.token.needs_proactive_renewal(now);
+        // Verify local Tailscale is still running (cached for 15s).
+        if tailnet.local_tailnet_status(now, false).is_none() {
+            tailnet.peers.remove(target_device_id);
+            return Err("local Tailscale LocalAPI is not running".to_owned());
+        }
+        if needs_renewal {
+            // Silent proactive renewal (<50% TTL left). If renewal fails
+            // transiently while the current token is still valid, keep the
+            // current session until expiry or explicit 401.
+            let _ = refresh_peer_token_and_maybe_handshake(
+                edge_client,
+                shim,
+                edge_hdrs,
+                tailnet,
+                target_device_id,
+            );
+        }
+        return Ok(());
+    }
+
+    establish_peer_session(edge_client, shim, edge_hdrs, tailnet, target_device_id, now)
+}
+
+fn establish_peer_session(
+    edge_client: &reqwest::blocking::Client,
+    shim: &ShimConfig,
+    edge_hdrs: &[(String, String)],
+    tailnet: &mut TailnetRouter,
+    target_device_id: &str,
+    now: Instant,
+) -> Result<(), String> {
+    let local_status = tailnet
+        .local_tailnet_status(now, true)
+        .ok_or_else(|| "local Tailscale LocalAPI is unavailable or not running".to_owned())?;
+    let issued = issue_direct_token(
+        edge_client,
+        shim,
+        edge_hdrs,
+        target_device_id,
+        &local_status,
+    )?;
+    let canonical_host = format!("{}:{}", issued.endpoint_ip, issued.endpoint_port);
+    let dial_url = tailnet.resolve_dial_url(&canonical_host);
+    let client = build_tailnet_client()?;
+    let handshake = verify_peer_handshake(
+        &client,
+        &dial_url,
+        &canonical_host,
+        issued.token.as_str(),
+        shim,
+        target_device_id,
+    )?;
+    tailnet.peers.insert(
+        target_device_id.to_owned(),
+        PeerSession {
+            endpoint_ip: issued.endpoint_ip,
+            endpoint_port: issued.endpoint_port,
+            canonical_host,
+            dial_url,
+            client,
+            token: issued,
+            pinned_instance: handshake.pinned_instance,
+            pinned_generation: handshake.pinned_generation,
+            advertised_dedupe_kinds: handshake.advertised_dedupe_kinds,
+        },
+    );
+    Ok(())
+}
+
+fn refresh_peer_token_and_maybe_handshake(
+    edge_client: &reqwest::blocking::Client,
+    shim: &ShimConfig,
+    edge_hdrs: &[(String, String)],
+    tailnet: &mut TailnetRouter,
+    target_device_id: &str,
+) -> Result<(), String> {
+    let now = Instant::now();
+    let local_status = tailnet
+        .local_tailnet_status(now, true)
+        .ok_or_else(|| "local Tailscale LocalAPI is unavailable or not running".to_owned())?;
+    let issued = issue_direct_token(
+        edge_client,
+        shim,
+        edge_hdrs,
+        target_device_id,
+        &local_status,
+    )?;
+    let same_endpoint = tailnet.peers.get(target_device_id).is_some_and(|peer| {
+        peer.endpoint_ip == issued.endpoint_ip && peer.endpoint_port == issued.endpoint_port
+    });
+    if same_endpoint && let Some(peer) = tailnet.peers.get_mut(target_device_id) {
+        peer.token = issued;
+        return Ok(());
+    }
+    let canonical_host = format!("{}:{}", issued.endpoint_ip, issued.endpoint_port);
+    let dial_url = tailnet.resolve_dial_url(&canonical_host);
+    let client = build_tailnet_client()?;
+    let handshake = verify_peer_handshake(
+        &client,
+        &dial_url,
+        &canonical_host,
+        issued.token.as_str(),
+        shim,
+        target_device_id,
+    )?;
+    tailnet.peers.insert(
+        target_device_id.to_owned(),
+        PeerSession {
+            endpoint_ip: issued.endpoint_ip,
+            endpoint_port: issued.endpoint_port,
+            canonical_host,
+            dial_url,
+            client,
+            token: issued,
+            pinned_instance: handshake.pinned_instance,
+            pinned_generation: handshake.pinned_generation,
+            advertised_dedupe_kinds: handshake.advertised_dedupe_kinds,
+        },
+    );
+    Ok(())
+}
+
+fn rehandshake_existing_peer(
+    shim: &ShimConfig,
+    tailnet: &mut TailnetRouter,
+    target_device_id: &str,
+) -> Result<(), String> {
+    let peer = tailnet
+        .peers
+        .get_mut(target_device_id)
+        .ok_or_else(|| "missing peer session for re-handshake".to_owned())?;
+    let handshake = verify_peer_handshake(
+        &peer.client,
+        &peer.dial_url,
+        &peer.canonical_host,
+        peer.token.token.as_str(),
+        shim,
+        target_device_id,
+    )?;
+    peer.pinned_instance = handshake.pinned_instance;
+    peer.pinned_generation = handshake.pinned_generation;
+    peer.advertised_dedupe_kinds = handshake.advertised_dedupe_kinds;
+    Ok(())
+}
+
+fn issue_direct_token(
+    edge_client: &reqwest::blocking::Client,
+    shim: &ShimConfig,
+    edge_hdrs: &[(String, String)],
+    target_device_id: &str,
+    local_status: &TailnetStatus,
+) -> Result<IssuedDirectToken, String> {
+    let origin = shim
+        .edge_origin
+        .as_deref()
+        .ok_or_else(|| "edge_origin is not configured".to_owned())?;
+    let deadline = Instant::now() + EDGE_DIRECT_TOKEN_ISSUE_TIMEOUT;
+    let headers = single_value_headers(edge_hdrs).map_err(|err| err.message)?;
+    let response = edge_client
+        .post(format!("{origin}/devices/direct-tokens/issue"))
+        .timeout(EDGE_DIRECT_TOKEN_ISSUE_TIMEOUT)
+        .headers(headers)
+        .json(&json!({
+            "target_device_id": target_device_id,
+            "caller_tailnet_node_id": local_status.self_node_stable_id,
+            "caller_tailnet_user_id": local_status.self_user_id,
+        }))
+        .send()
+        .map_err(|err| format!("edge direct-tokens/issue request failed: {err}"))?;
+    let status = response.status();
+    if status != StatusCode::OK {
+        return Err(format!("edge direct-tokens/issue returned HTTP {status}"));
+    }
+    let body = read_capped(response, deadline).map_err(|err| err.message)?;
+    let payload: Value = serde_json::from_slice(&body)
+        .map_err(|_| "edge direct-tokens/issue returned non-JSON body".to_owned())?;
+    if payload.get("ok") != Some(&Value::Bool(true)) {
+        return Err("edge direct-tokens/issue returned ok!=true".to_owned());
+    }
+    let Some(raw_token) = payload.get("token").and_then(Value::as_str) else {
+        return Err("edge direct-tokens/issue missing token".to_owned());
+    };
+    if !raw_token.starts_with("dt1.")
+        || raw_token.len() < 16
+        || raw_token
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("edge direct-tokens/issue returned malformed direct token".to_owned());
+    }
+    let Some(resp_target) = payload.get("target_device_id").and_then(Value::as_str) else {
+        return Err("edge direct-tokens/issue missing target_device_id".to_owned());
+    };
+    if resp_target != target_device_id {
+        return Err("edge direct-tokens/issue target_device_id mismatch".to_owned());
+    }
+    let Some(iat_ms) = payload.get("iat_ms").and_then(Value::as_u64) else {
+        return Err("edge direct-tokens/issue missing iat_ms".to_owned());
+    };
+    let Some(exp_ms) = payload.get("exp_ms").and_then(Value::as_u64) else {
+        return Err("edge direct-tokens/issue missing exp_ms".to_owned());
+    };
+    if exp_ms <= iat_ms {
+        return Err("edge direct-tokens/issue returned non-positive TTL".to_owned());
+    }
+    let Some(endpoint_obj) = payload
+        .get("target_tailnet_endpoint")
+        .and_then(Value::as_object)
+    else {
+        return Err("edge direct-tokens/issue missing target_tailnet_endpoint".to_owned());
+    };
+    let Some(raw_ip) = endpoint_obj.get("ip").and_then(Value::as_str) else {
+        return Err("edge direct-tokens/issue missing target_tailnet_endpoint.ip".to_owned());
+    };
+    let Some(endpoint_ip) = parse_tailnet_ipv4(raw_ip) else {
+        return Err(format!(
+            "edge direct-tokens/issue returned non-tailnet endpoint IP '{raw_ip}'"
+        ));
+    };
+    let Some(raw_port) = endpoint_obj.get("port").and_then(Value::as_u64) else {
+        return Err("edge direct-tokens/issue missing target_tailnet_endpoint.port".to_owned());
+    };
+    let endpoint_port = u16::try_from(raw_port)
+        .ok()
+        .filter(|&port| port > 0)
+        .ok_or_else(|| "edge direct-tokens/issue returned invalid port".to_owned())?;
+    let bounded_ttl_ms = exp_ms.saturating_sub(iat_ms).min(MAX_DIRECT_TOKEN_TTL_MS);
+    Ok(IssuedDirectToken {
+        token: RedactedDirectToken(raw_token.to_owned()),
+        exp_ms,
+        issued_at: Instant::now(),
+        ttl: Duration::from_millis(bounded_ttl_ms),
+        endpoint_ip,
+        endpoint_port,
+    })
+}
+
+fn verify_peer_handshake(
+    client: &reqwest::blocking::Client,
+    dial_url: &str,
+    canonical_host: &str,
+    direct_token: &str,
+    shim: &ShimConfig,
+    target_device_id: &str,
+) -> Result<PeerHandshake, String> {
+    let discover_id = json!("mcp-stdio-tailnet-discover");
+    let headers = [
+        ("host".to_owned(), canonical_host.to_owned()),
+        ("authorization".to_owned(), format!("Bearer {direct_token}")),
+    ];
+    let body = post_tailnet_json(
+        client,
+        dial_url,
+        &headers,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": discover_id,
+            "method": "server/discover",
+            "params": {}
+        }),
+        TAILNET_DISCOVER_TIMEOUT,
+    )
+    .map_err(|_| "tailnet peer server/discover request failed".to_owned())?;
+    verify_upstream_response(&body, false, &discover_id).map_err(|err| err.message)?;
+    let Some(result) = body.get("result").filter(|v| v.is_object()) else {
+        return Err("tailnet peer server/discover did not return a result object".to_owned());
+    };
+    let meta = result.get("_meta").unwrap_or(&Value::Null);
+    let fence_supported = meta
+        .get("herdr_capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|caps| {
+            caps.iter()
+                .any(|cap| cap.as_str() == Some(RUNTIME_IDENTITY_FENCE_CAPABILITY))
+        });
+    if !fence_supported {
+        return Err(format!(
+            "tailnet peer does not advertise {RUNTIME_IDENTITY_FENCE_CAPABILITY}"
+        ));
+    }
+    let advertised_device = meta.get("herdr_device_id").and_then(Value::as_str);
+    if advertised_device != Some(target_device_id) {
+        return Err("tailnet peer herdr_device_id mismatch".to_owned());
+    }
+    let epoch_ok =
+        meta.get("herdr_contract_epoch").and_then(Value::as_u64) == Some(shim.contract_epoch);
+    let hash_ok = meta.get("herdr_contract_hash").and_then(Value::as_str)
+        == Some(shim.contract_hash.as_str());
+    if !epoch_ok || !hash_ok {
+        return Err("tailnet peer contract epoch or hash mismatch".to_owned());
+    }
+    let Some(pinned_instance) = meta
+        .get("herdr_instance")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err("tailnet peer did not advertise a non-empty herdr_instance".to_owned());
+    };
+    let Some(pinned_generation) = meta
+        .get("herdr_runtime_generation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(
+            "tailnet peer did not advertise a non-empty herdr_runtime_generation".to_owned(),
+        );
+    };
+    let advertised_dedupe_kinds = dedupe_kinds_from_discover(result);
+    Ok(PeerHandshake {
+        pinned_instance: pinned_instance.to_owned(),
+        pinned_generation: pinned_generation.to_owned(),
+        advertised_dedupe_kinds,
+    })
+}
+
+/// Bounded JSON POST to a direct tailnet peer.
+///
+/// Only TCP connect failures (`is_connect`/`is_builder`) and strict, verified
+/// pre-dispatch admission/fence rejections carrying `delivery_state:
+/// "not_delivered"` classify as pre-send fallback-eligible errors. Every other
+/// error (post-connect disconnects/timeouts, 3xx redirects, unexpected 4xx/5xx,
+/// non-JSON or oversized bodies) returns [`TailnetPostError::PostSendUnknown`].
+fn post_tailnet_json(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    headers: &[(String, String)],
+    body: &Value,
+    timeout: Duration,
+) -> Result<Value, TailnetPostError> {
+    let deadline = Instant::now() + timeout;
+    let header_map = single_value_headers(headers).map_err(|_| TailnetPostError::ConnectFailed)?;
+    let response = client
+        .post(url)
+        .timeout(timeout)
+        .json(body)
+        .headers(header_map)
+        .send()
+        .map_err(|error| {
+            if error.is_connect() || error.is_builder() {
+                TailnetPostError::ConnectFailed
+            } else if error.is_timeout() {
+                TailnetPostError::PostSendUnknown(format!(
+                    "tailnet peer request timed out after send: {error}"
+                ))
+            } else {
+                TailnetPostError::PostSendUnknown(format!(
+                    "tailnet peer request failed after send: {error}"
+                ))
+            }
+        })?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(TailnetPostError::PostSendUnknown(format!(
+            "tailnet peer returned forbidden redirect (HTTP {status})"
+        )));
+    }
+    let body_bytes = read_capped(response, deadline)
+        .map_err(|err| TailnetPostError::PostSendUnknown(err.message))?;
+    let parsed: Value = serde_json::from_slice(&body_bytes).map_err(|_| {
+        TailnetPostError::PostSendUnknown(format!(
+            "tailnet peer returned a non-JSON body (HTTP {status})"
+        ))
+    })?;
+    if status.is_success() {
+        return Ok(parsed);
+    }
+    if let Some(pre_dispatch) = classify_tailnet_pre_dispatch_rejection(status, &parsed) {
+        return Err(pre_dispatch);
+    }
+    if status.is_server_error() {
+        return Err(TailnetPostError::PostSendUnknown(format!(
+            "tailnet peer returned server error (HTTP {status}); delivery state is unknown"
+        )));
+    }
+    Err(TailnetPostError::PostSendUnknown(format!(
+        "tailnet peer returned HTTP {status}; delivery state is unknown"
+    )))
+}
+
+/// Strictly match pre-dispatch rejections emitted by `mcp_http/tailnet.rs`
+/// (`write_tailnet_preflight_error` and `tailnet_error_response`). Anything
+/// looser or carrying a different status/code shape is treated as
+/// `delivery_state="unknown"` so post-send failures can never replay to Edge.
+fn classify_tailnet_pre_dispatch_rejection(
+    status: StatusCode,
+    body: &Value,
+) -> Option<TailnetPostError> {
+    if is_tailnet_preflight_rejection(status, body) {
+        return Some(TailnetPostError::PreDispatchRejected);
+    }
+    let obj = body.as_object()?;
+    let error = obj.get("error").and_then(Value::as_object)?;
+    let data = error.get("data").and_then(Value::as_object)?;
+    if obj.len() != 3
+        || error.len() != 3
+        || data.len() != 3
+        || obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || obj.get("id") != Some(&Value::Null)
+        || !error.get("message").is_some_and(Value::is_string)
+        || data.get("delivery_state").and_then(Value::as_str) != Some("not_delivered")
+        || data.get("retryable") != Some(&Value::Bool(false))
+    {
+        return None;
+    }
+    let rpc_code = error.get("code").and_then(Value::as_i64)?;
+    let code = data.get("code").and_then(Value::as_str)?;
+
+    match (status, rpc_code, code) {
+        (StatusCode::UNAUTHORIZED, -32001, "tailnet_token_expired") => {
+            Some(TailnetPostError::TokenExpired)
+        }
+        (StatusCode::CONFLICT, -32002, "runtime_identity_mismatch") => {
+            Some(TailnetPostError::IdentityFenceMismatch)
+        }
+        (StatusCode::UNAUTHORIZED, -32001, "tailnet_auth_failed")
+        | (
+            StatusCode::FORBIDDEN,
+            -32001,
+            "tailnet_identity_mismatch"
+            | "tailnet_token_revoked"
+            | "device_revoked"
+            | "tailnet_host_mismatch"
+            | "tailnet_origin_forbidden",
+        )
+        | (StatusCode::CONFLICT, -32002, "tailnet_core_backend_unsupported")
+        | (
+            StatusCode::SERVICE_UNAVAILABLE,
+            -32001,
+            "tailnet_revocation_sync_unavailable" | "tailnet_whois_unavailable",
+        )
+        | (StatusCode::SERVICE_UNAVAILABLE, -32003, "tailnet_overloaded") => {
+            Some(TailnetPostError::PreDispatchRejected)
+        }
+        _ => None,
+    }
+}
+
+/// Exact shape emitted by `mcp_http/tailnet.rs::write_tailnet_preflight_error`
+/// before reading HTTP body bytes when WhoIs lookup fails or rejects the peer.
+fn is_tailnet_preflight_rejection(status: StatusCode, body: &Value) -> bool {
+    let Some(obj) = body.as_object() else {
+        return false;
+    };
+    if obj.len() != 5
+        || obj.get("ok") != Some(&Value::Bool(false))
+        || !obj.get("message").is_some_and(Value::is_string)
+        || obj.get("delivery_state").and_then(Value::as_str) != Some("not_delivered")
+        || obj.get("retryable") != Some(&Value::Bool(false))
+    {
+        return false;
+    }
+    matches!(
+        (status, obj.get("code").and_then(Value::as_str)),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("tailnet_whois_unavailable")
+        ) | (StatusCode::FORBIDDEN, Some("tailnet_identity_mismatch"))
+    )
 }
 
 fn verify_upstream_response(
@@ -1593,17 +2773,63 @@ mod tests {
     }
 
     #[test]
-    fn foreign_and_non_string_device_selectors_are_rejected_locally() {
+    fn foreign_and_non_string_device_selectors_and_tailnet_classification() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        const REMOTE_ULID: &str = "dev_01BX5ZZKBKACTAV9WEVGEMMVRZ";
+        const LOCAL_ULID: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+        let mut ulid_shim = test_shim("http://127.0.0.1:1/mcp".to_owned());
+        ulid_shim.device_id = LOCAL_ULID.to_owned();
+
+        // Canonical foreign ULID -> Route::Tailnet.
         let foreign = call(
             "herdr_fs_read",
-            json!({"path": "/tmp/x", "device": "dev_01OTHER"}),
+            json!({"path": "/tmp/x", "device": REMOTE_ULID}),
         );
-        let Route::Reject(payload) = route(&foreign) else {
-            panic!("foreign device selector must be rejected locally");
-        };
-        assert_eq!(payload["code"], "cross_device_not_supported");
-        assert_eq!(payload["delivery_state"], "not_delivered");
-        assert_eq!(payload["retryable"], false);
+        assert!(matches!(
+            classify_tool_call(&foreign, &ulid_shim),
+            Route::Tailnet { target_device_id } if target_device_id == REMOTE_ULID
+        ));
+
+        // Display name (non-canonical string) -> Edge without local guessing.
+        let display_name = call(
+            "herdr_fs_read",
+            json!({"path": "/tmp/x", "device": "other-mac"}),
+        );
+        assert!(matches!(
+            classify_tool_call(&display_name, &ulid_shim),
+            Route::EdgeMcp
+        ));
+
+        // Foreign herdr_ref_* without arguments.device -> Route::Tailnet.
+        let remote_ref = format!(
+            "herdr_ref_{}",
+            URL_SAFE_NO_PAD.encode(
+                json!({"v": 1, "d": REMOTE_ULID, "p": "w1:p1"})
+                    .to_string()
+                    .as_bytes()
+            )
+        );
+        let by_ref = call(
+            "herdr_call",
+            json!({"method": "herdr_mcp.agent.task.status", "params": {"pane_id": remote_ref}}),
+        );
+        assert!(matches!(
+            classify_tool_call(&by_ref, &ulid_shim),
+            Route::Tailnet { target_device_id } if target_device_id == REMOTE_ULID
+        ));
+
+        // Conflicting arguments.device (local) + foreign herdr_ref_* -> EdgeMcp.
+        let conflict = call(
+            "herdr_call",
+            json!({"method": "herdr_mcp.agent.task.status", "device": LOCAL_ULID, "params": {"pane_id": remote_ref}}),
+        );
+        assert!(matches!(
+            classify_tool_call(&conflict, &ulid_shim),
+            Route::EdgeMcp
+        ));
 
         // Non-string device selectors (number, object, array, bool) -> invalid_params locally.
         for bad_device in [
@@ -1623,9 +2849,57 @@ mod tests {
             assert_eq!(payload["retryable"], false);
         }
 
+        // Same-machine selector -> Route::Loopback.
         let own = call("herdr_fs_read", json!({"path": "/tmp/x", "device": LOCAL}));
         assert!(matches!(route(&own), Route::Loopback));
 
+        // Foreign herdr_call with idempotency_key is still refused locally.
+        let Route::Reject(idem_reject) = classify_tool_call(
+            &call(
+                "herdr_call",
+                json!({"method": "server.status", "device": REMOTE_ULID, "idempotency_key": "k"}),
+            ),
+            &ulid_shim,
+        ) else {
+            panic!("foreign herdr_call with idempotency_key must be refused");
+        };
+        assert_eq!(idem_reject["code"], "direct_no_edge_replay_ledger");
+
+        // Foreign mutating herdr_call without client_request_id is refused locally.
+        let Route::Reject(mut_reject) = classify_tool_call(
+            &call(
+                "herdr_call",
+                json!({"method": "herdr_mcp.agent.task.dispatch", "device": REMOTE_ULID}),
+            ),
+            &ulid_shim,
+        ) else {
+            panic!("foreign mutating herdr_call without client_request_id must be refused");
+        };
+        assert_eq!(mut_reject["code"], "client_request_id_required");
+
+        // Foreign fleet-control and browser-auth methods always route to Edge.
+        assert!(matches!(
+            classify_tool_call(
+                &call(
+                    "herdr_call",
+                    json!({"method": "herdr_mcp.work_chain.create", "device": REMOTE_ULID, "idempotency_key": "k"}),
+                ),
+                &ulid_shim,
+            ),
+            Route::EdgeMcp
+        ));
+        assert!(matches!(
+            classify_tool_call(
+                &call(
+                    "herdr_call",
+                    json!({"method": "herdr_mcp.browser_session.open", "device": REMOTE_ULID, "client_request_id": "cr_1"}),
+                ),
+                &ulid_shim,
+            ),
+            Route::EdgeMcp
+        ));
+
+        // Stringified display-name foreign selector routes to Edge.
         let stringified = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -1635,10 +2909,7 @@ mod tests {
                 "arguments": "{\"cmd\":\"ls\",\"device\":\"other-mac\"}",
             },
         });
-        let Route::Reject(payload) = route(&stringified) else {
-            panic!("stringified foreign device selector must be rejected locally");
-        };
-        assert_eq!(payload["code"], "cross_device_not_supported");
+        assert!(matches!(route(&stringified), Route::EdgeMcp));
     }
 
     #[test]
@@ -2226,6 +3497,7 @@ mod tests {
         let edge_client = build_edge_client().unwrap();
         let shim = test_shim("http://127.0.0.1:1/mcp".to_owned());
 
+        let mut tailnet = TailnetRouter::new_unavailable_for_test();
         serve_stdio_loop(
             &mut reader,
             &mut output,
@@ -2233,6 +3505,7 @@ mod tests {
             &edge_client,
             &shim,
             PINNED_GEN,
+            &mut tailnet,
             64,
         );
         // Oversized line was 16 bytes (<64), test explicit bounded helper too:
@@ -2326,6 +3599,7 @@ mod tests {
         let two_bad_lines = b"not-json-1\nnot-json-2\n";
         let mut reader = BufReader::new(Cursor::new(&two_bad_lines[..]));
         let mut writer = BrokenPipeWriter { writes: 0 };
+        let mut tailnet_bp = TailnetRouter::new_unavailable_for_test();
         serve_stdio_loop(
             &mut reader,
             &mut writer,
@@ -2333,6 +3607,7 @@ mod tests {
             &edge_client,
             &shim,
             PINNED_GEN,
+            &mut tailnet_bp,
             1024,
         );
         assert_eq!(
@@ -3020,6 +4295,882 @@ mod tests {
         assert_eq!(edge_hits.load(Ordering::Acquire), 0);
 
         loopback.stop();
+        edge.stop();
+    }
+
+    struct FakeLocalTailnetStatus {
+        status: std::sync::Arc<std::sync::Mutex<Result<TailnetStatus, LocalApiError>>>,
+    }
+
+    impl TailnetStatusProvider for FakeLocalTailnetStatus {
+        fn local_status(&self) -> Result<TailnetStatus, LocalApiError> {
+            self.status.lock().unwrap().clone()
+        }
+    }
+
+    fn running_local_tailnet_status() -> TailnetStatus {
+        TailnetStatus {
+            backend_state: "Running".to_owned(),
+            self_node_stable_id: "nCALLER0001CNTRL".to_owned(),
+            self_user_id: "100042".to_owned(),
+            tailscale_ipv4s: vec![Ipv4Addr::new(100, 64, 1, 10)],
+        }
+    }
+
+    fn remote_discover_doc(
+        device: &str,
+        instance: &str,
+        generation: &str,
+        contract_hash: &str,
+        caps: Value,
+    ) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": "mcp-stdio-tailnet-discover",
+            "result": {
+                "_meta": {
+                    "herdr_device_id": device,
+                    "herdr_contract_epoch": 6,
+                    "herdr_contract_hash": contract_hash,
+                    "herdr_instance": instance,
+                    "herdr_runtime_generation": generation,
+                    "herdr_capabilities": caps,
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn tailnet_routing_main_path_local_peer_write_gate_and_always_edge() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use std::sync::{Arc, Mutex};
+
+        const LOCAL_DEV: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        const PEER_DEV: &str = "dev_01BX5ZZKBKACTAV9WEVGEMMVRZ";
+        const PEER_TAILNET_HOST: &str = "100.64.2.2:8773";
+        const PEER_TOKEN: &str = "dt1.eyJ2IjoxLCJqdGkiOiJkdG9rXzAxIn0.c2lnbmF0dXJl";
+
+        type RecordedPeerCalls = Arc<Mutex<Vec<(Vec<String>, Value)>>>;
+
+        let local_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let peer_calls: RecordedPeerCalls = Arc::new(Mutex::new(Vec::new()));
+        let peer_discovers: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let edge_mcp_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let edge_device_calls: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+        let edge_issue_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+
+        // Isolated runtime instance A: local loopback runtime.
+        let local_calls_srv = Arc::clone(&local_calls);
+        let local_runtime = FakeServer::spawn(move |_headers, body, stream| {
+            if body.get("method").and_then(Value::as_str) == Some("server/discover") {
+                let mut doc = discover_ok_json(LOCAL_DEV, "default", Some("rust-local-1"));
+                doc["result"]["_meta"]["herdr_capabilities"] = json!([
+                    RUNTIME_IDENTITY_FENCE_CAPABILITY,
+                    "herdr_fs_write.client_request.v1",
+                ]);
+                let _ = stream.write_all(http_response("200 OK", "", &doc.to_string()).as_bytes());
+                return;
+            }
+            local_calls_srv.lock().unwrap().push(body.clone());
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"via": "local", "device": LOCAL_DEV},
+            });
+            let _ = stream.write_all(http_response("200 OK", "", &resp.to_string()).as_bytes());
+        });
+
+        // Isolated runtime instance B: remote peer with fake tailnet listener.
+        let peer_calls_srv = Arc::clone(&peer_calls);
+        let peer_discovers_srv = Arc::clone(&peer_discovers);
+        let peer_runtime = FakeServer::spawn(move |headers, body, stream| {
+            // Tailnet listener admission invariants: exact single Host, no Origin, Bearer dt1.
+            let host_headers: Vec<&String> =
+                headers.iter().filter(|h| h.starts_with("host:")).collect();
+            assert_eq!(
+                host_headers.len(),
+                1,
+                "tailnet peer must receive exactly one Host header: {headers:?}"
+            );
+            assert_eq!(
+                host_headers[0],
+                &format!("host: {PEER_TAILNET_HOST}"),
+                "tailnet Host header must match published tailnet endpoint"
+            );
+            assert!(
+                !headers.iter().any(|h| h.starts_with("origin:")),
+                "tailnet requests must never send Origin header"
+            );
+            assert!(
+                headers
+                    .iter()
+                    .any(|h| h
+                        == &format!("authorization: bearer {}", PEER_TOKEN.to_ascii_lowercase())),
+                "tailnet peer must receive direct token bearer: {headers:?}"
+            );
+
+            if body.get("method").and_then(Value::as_str) == Some("server/discover") {
+                peer_discovers_srv.lock().unwrap().push(headers);
+                // Advertise herdr_fs_write + herdr_prompt only (NOT herdr_fs_edit).
+                let doc = remote_discover_doc(
+                    PEER_DEV,
+                    "peer-inst",
+                    "rust-peer-7",
+                    "hash-abc",
+                    json!([
+                        RUNTIME_IDENTITY_FENCE_CAPABILITY,
+                        "herdr_fs_write.client_request.v1",
+                        "herdr_prompt.client_request.v1",
+                    ]),
+                );
+                let _ = stream.write_all(http_response("200 OK", "", &doc.to_string()).as_bytes());
+                return;
+            }
+            peer_calls_srv.lock().unwrap().push((headers, body.clone()));
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"via": "tailnet", "device": PEER_DEV},
+            });
+            let _ = stream.write_all(http_response("200 OK", "", &resp.to_string()).as_bytes());
+        });
+
+        // Fake Edge: serves /devices/direct-tokens/issue, /mcp, and /devices.
+        let edge_mcp_srv = Arc::clone(&edge_mcp_calls);
+        let edge_dev_srv = Arc::clone(&edge_device_calls);
+        let edge_issue_srv = Arc::clone(&edge_issue_calls);
+        let edge = FakeServer::spawn(move |headers, body, stream| {
+            let req_line = headers.first().map(String::as_str).unwrap_or("");
+            if req_line.starts_with("post /devices/direct-tokens/issue ") {
+                edge_issue_srv.lock().unwrap().push(body.clone());
+                let now_ms = current_wall_ms();
+                let resp = json!({
+                    "ok": true,
+                    "token": PEER_TOKEN,
+                    "token_id": "dtok_0123456789abcdef0123456789abcdef",
+                    "kid": "dtk-test-1",
+                    "iat_ms": now_ms,
+                    "exp_ms": now_ms + 900_000,
+                    "min_revocation_seq": 1,
+                    "target_device_id": PEER_DEV,
+                    "target_tailnet_endpoint": {"ip": "100.64.2.2", "port": 8773},
+                    "target_runtime_generation": "rust-peer-7",
+                    "target_instance": "peer-inst",
+                });
+                let _ = stream.write_all(http_response("200 OK", "", &resp.to_string()).as_bytes());
+                return;
+            }
+            if req_line.starts_with("get /devices ") {
+                *edge_dev_srv.lock().unwrap() += 1;
+                let resp = json!({
+                    "ok": true,
+                    "devices": [{"device_id": LOCAL_DEV}, {"device_id": PEER_DEV}],
+                });
+                let _ = stream.write_all(http_response("200 OK", "", &resp.to_string()).as_bytes());
+                return;
+            }
+            edge_mcp_srv.lock().unwrap().push(body.clone());
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"via": "edge"},
+            });
+            let _ = stream.write_all(http_response("200 OK", "", &resp.to_string()).as_bytes());
+        });
+
+        let loopback_client = build_loopback_client().unwrap();
+        let edge_client = build_edge_client().unwrap();
+        let mut shim = ShimConfig {
+            endpoint: format!("http://{}/mcp", local_runtime.addr),
+            device_id: LOCAL_DEV.to_owned(),
+            instance: "default".to_owned(),
+            expected_runtime_generation: Some("rust-local-1".to_owned()),
+            edge_origin: Some(format!("http://{}", edge.addr)),
+            device_secret: Some("edge-secret".to_owned()),
+            contract_epoch: 6,
+            contract_hash: "hash-abc".to_owned(),
+            loopback_fast_path: false,
+            advertised_dedupe_kinds: Vec::new(),
+        };
+        let hs = verify_loopback_identity(&loopback_client, &shim).unwrap();
+        shim.loopback_fast_path = hs.fast_path;
+        shim.advertised_dedupe_kinds = hs.dedupe_kinds;
+
+        let mut rewrites = HashMap::new();
+        rewrites.insert(PEER_TAILNET_HOST.to_owned(), peer_runtime.addr.to_string());
+        let mut tailnet = TailnetRouter::new_for_test(
+            Box::new(FakeLocalTailnetStatus {
+                status: Arc::new(Mutex::new(Ok(running_local_tailnet_status()))),
+            }),
+            rewrites,
+        );
+
+        // 1) Same machine -> local (0 Edge requests, 0 peer requests).
+        let local_resp = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call("herdr_fs_read", json!({"path": "/tmp/a"})),
+        )
+        .unwrap();
+        assert_eq!(local_resp["result"]["via"], json!("local"));
+        assert_eq!(local_calls.lock().unwrap().len(), 1);
+        assert!(peer_calls.lock().unwrap().is_empty());
+        assert!(edge_mcp_calls.lock().unwrap().is_empty());
+
+        // 2) Other machine (canonical device id) -> tailnet with F1 discover + pin headers.
+        let peer_read = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call(
+                "herdr_fs_read",
+                json!({"path": "/tmp/b", "device": PEER_DEV}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(peer_read["result"]["via"], json!("tailnet"));
+        assert_eq!(edge_issue_calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            edge_issue_calls.lock().unwrap()[0],
+            json!({
+                "target_device_id": PEER_DEV,
+                "caller_tailnet_node_id": "nCALLER0001CNTRL",
+                "caller_tailnet_user_id": "100042",
+            })
+        );
+        assert_eq!(peer_discovers.lock().unwrap().len(), 1);
+        assert!(edge_mcp_calls.lock().unwrap().is_empty());
+
+        // 3) Other machine via herdr_ref_* reuses the cached PeerSession (no second issue/discover).
+        let remote_ref = format!(
+            "herdr_ref_{}",
+            URL_SAFE_NO_PAD.encode(
+                json!({"v": 1, "d": PEER_DEV, "p": "w1:p1"})
+                    .to_string()
+                    .as_bytes()
+            )
+        );
+        let peer_by_ref = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call(
+                "herdr_prompt",
+                json!({
+                    "target": remote_ref,
+                    "text": "hello peer",
+                    "idempotency_key": "idem_peer_1",
+                    "wait": {"timeout_ms": 60_000},
+                }),
+            ),
+        )
+        .unwrap();
+        assert_eq!(peer_by_ref["result"]["via"], json!("tailnet"));
+        assert_eq!(edge_issue_calls.lock().unwrap().len(), 1);
+        assert_eq!(peer_discovers.lock().unwrap().len(), 1);
+
+        // 4) Per-tool write dedupe gate over tailnet:
+        //    - advertised herdr_fs_write WITH client_request_id -> tailnet
+        //    - advertised herdr_fs_write WITHOUT client_request_id -> refused locally (0 Edge, 0 peer)
+        //    - unadvertised herdr_fs_edit -> Edge /mcp (without poisoning cooldown)
+        let peer_write = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call(
+                "herdr_fs_write",
+                json!({"path": "/tmp/c", "content": "ok", "device": PEER_DEV, "client_request_id": "cr_tw1"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(peer_write["result"]["via"], json!("tailnet"));
+
+        let missing_key = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call(
+                "herdr_fs_write",
+                json!({"path": "/tmp/c", "content": "no-key", "device": PEER_DEV}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_tool_error_payload(&missing_key)["code"],
+            json!("client_request_id_required")
+        );
+        assert!(edge_mcp_calls.lock().unwrap().is_empty());
+
+        let unadvertised_edit = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call(
+                "herdr_fs_edit",
+                json!({"path": "/tmp/c", "device": PEER_DEV}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(unadvertised_edit["result"]["via"], json!("edge"));
+        assert_eq!(edge_mcp_calls.lock().unwrap().len(), 1);
+
+        // Subsequent read to PEER_DEV still uses tailnet (unadvertised write did not trip cooldown).
+        let peer_read_after = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call(
+                "herdr_fs_read",
+                json!({"path": "/tmp/d", "device": PEER_DEV}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(peer_read_after["result"]["via"], json!("tailnet"));
+
+        // Verify pinning headers and 20s wait clamp on peer tailnet requests.
+        {
+            let recorded = peer_calls.lock().unwrap();
+            assert_eq!(recorded.len(), 4);
+            for (hdrs, _) in recorded.iter() {
+                assert!(
+                    hdrs.iter()
+                        .any(|h| h == "x-herdr-expected-instance: peer-inst")
+                        && hdrs
+                            .iter()
+                            .any(|h| h == "x-herdr-expected-runtime-generation: rust-peer-7"),
+                    "peer tailnet call must carry pinned F1 headers: {hdrs:?}"
+                );
+            }
+            assert_eq!(
+                recorded[1].1.pointer("/params/arguments/wait/timeout_ms"),
+                Some(&json!(20_000))
+            );
+        }
+
+        // 5) herdr_devices and fleet control ALWAYS go to Edge; herdr_call + idempotency_key refused.
+        let devices_resp = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call("herdr_devices", json!({})),
+        )
+        .unwrap();
+        assert_eq!(devices_resp["result"]["isError"], json!(false));
+        assert_eq!(*edge_device_calls.lock().unwrap(), 1);
+
+        let fleet_resp = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call(
+                "herdr_call",
+                json!({"method": "herdr_mcp.work_chain.create", "device": PEER_DEV, "idempotency_key": "wc_1"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(fleet_resp["result"]["via"], json!("edge"));
+        assert_eq!(edge_mcp_calls.lock().unwrap().len(), 2);
+
+        let refused_idem = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call(
+                "herdr_call",
+                json!({"method": "server.status", "device": PEER_DEV, "idempotency_key": "k"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_tool_error_payload(&refused_idem)["code"],
+            json!("direct_no_edge_replay_ledger")
+        );
+        assert_eq!(edge_mcp_calls.lock().unwrap().len(), 2);
+        assert_eq!(peer_calls.lock().unwrap().len(), 4);
+
+        local_runtime.stop();
+        peer_runtime.stop();
+        edge.stop();
+    }
+
+    #[test]
+    fn tailnet_routing_failures_presend_fallback_and_postsend_unknown_no_replay() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        const LOCAL_DEV: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        const DEV_NO_EP: &str = "dev_01BX5ZZKBKACTAV9WEVGEMMVR0";
+        const DEV_BAD_IP: &str = "dev_01BX5ZZKBKACTAV9WEVGEMMVR1";
+        const DEV_REFUSED: &str = "dev_01BX5ZZKBKACTAV9WEVGEMMVR2";
+        const DEV_ID_MISMATCH: &str = "dev_01BX5ZZKBKACTAV9WEVGEMMVR3";
+        const DEV_HASH_MISMATCH: &str = "dev_01BX5ZZKBKACTAV9WEVGEMMVR4";
+        const DEV_PRE_REJECT: &str = "dev_01BX5ZZKBKACTAV9WEVGEMMVR5";
+        const DEV_RETRY_OK: &str = "dev_01BX5ZZKBKACTAV9WEVGEMMVR6";
+        const DEV_POST_DROP: &str = "dev_01BX5ZZKBKACTAV9WEVGEMMVR7";
+
+        #[derive(Clone, Copy)]
+        enum PeerMode {
+            WrongDeviceId,
+            WrongContractHash,
+            RevocationUnavailable503,
+            ExpireThenFenceThenOk,
+            PostSendDropWrite,
+            PostSend500,
+            PostSend302,
+            Loose503,
+        }
+
+        let peer_mode = Arc::new(Mutex::new(PeerMode::WrongDeviceId));
+        let peer_tool_attempts = Arc::new(AtomicUsize::new(0));
+        let peer_gen_counter = Arc::new(AtomicUsize::new(1));
+        let edge_mcp_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let edge_issue_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        // Local runtime (instance A).
+        let local_runtime = FakeServer::spawn(move |_headers, body, stream| {
+            let doc = discover_ok_json(LOCAL_DEV, "default", Some("rust-local-1"));
+            let _ = stream.write_all(http_response("200 OK", "", &doc.to_string()).as_bytes());
+            let _ = body;
+        });
+
+        // Closed port for TCP connect refused test.
+        let closed_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        // Remote peer fake tailnet listener (instance B).
+        let mode_srv = Arc::clone(&peer_mode);
+        let attempts_srv = Arc::clone(&peer_tool_attempts);
+        let gen_srv = Arc::clone(&peer_gen_counter);
+        let peer_runtime = FakeServer::spawn(move |_headers, body, stream| {
+            let mode = *mode_srv.lock().unwrap();
+            if body.get("method").and_then(Value::as_str) == Some("server/discover") {
+                let (dev, hash, generation) = match mode {
+                    PeerMode::WrongDeviceId => (
+                        "dev_01ZZZZZZZZZZZZZZZZZZZZZZZZ",
+                        "hash-abc",
+                        "rust-peer-1".to_owned(),
+                    ),
+                    PeerMode::WrongContractHash => {
+                        (DEV_HASH_MISMATCH, "hash-WRONG", "rust-peer-1".to_owned())
+                    }
+                    PeerMode::RevocationUnavailable503 => {
+                        (DEV_PRE_REJECT, "hash-abc", "rust-peer-1".to_owned())
+                    }
+                    PeerMode::ExpireThenFenceThenOk => {
+                        let g = gen_srv.load(Ordering::Acquire);
+                        (DEV_RETRY_OK, "hash-abc", format!("rust-peer-{g}"))
+                    }
+                    PeerMode::PostSendDropWrite
+                    | PeerMode::PostSend500
+                    | PeerMode::PostSend302
+                    | PeerMode::Loose503 => (DEV_POST_DROP, "hash-abc", "rust-peer-1".to_owned()),
+                };
+                let doc = remote_discover_doc(
+                    dev,
+                    "peer-inst",
+                    &generation,
+                    hash,
+                    json!([
+                        RUNTIME_IDENTITY_FENCE_CAPABILITY,
+                        "herdr_fs_write.client_request.v1",
+                    ]),
+                );
+                let _ = stream.write_all(http_response("200 OK", "", &doc.to_string()).as_bytes());
+                return;
+            }
+
+            let attempt = attempts_srv.fetch_add(1, Ordering::AcqRel);
+            match mode {
+                PeerMode::RevocationUnavailable503 => {
+                    let err = json!({
+                        "jsonrpc": "2.0",
+                        "error": {
+                            "code": -32001,
+                            "message": "revocation snapshot stale",
+                            "data": {
+                                "code": "tailnet_revocation_sync_unavailable",
+                                "delivery_state": "not_delivered",
+                                "retryable": false,
+                            }
+                        },
+                        "id": null
+                    })
+                    .to_string();
+                    let _ = stream
+                        .write_all(http_response("503 Service Unavailable", "", &err).as_bytes());
+                }
+                PeerMode::ExpireThenFenceThenOk => {
+                    if attempt == 0 {
+                        let err = json!({
+                            "jsonrpc": "2.0",
+                            "error": {
+                                "code": -32001,
+                                "message": "tailnet direct token has expired",
+                                "data": {
+                                    "code": "tailnet_token_expired",
+                                    "delivery_state": "not_delivered",
+                                    "retryable": false,
+                                }
+                            },
+                            "id": null
+                        })
+                        .to_string();
+                        let _ = stream
+                            .write_all(http_response("401 Unauthorized", "", &err).as_bytes());
+                    } else if attempt == 1 {
+                        gen_srv.store(2, Ordering::Release);
+                        let err = json!({
+                            "jsonrpc": "2.0",
+                            "error": {
+                                "code": -32002,
+                                "message": "runtime generation rotated",
+                                "data": {
+                                    "code": "runtime_identity_mismatch",
+                                    "delivery_state": "not_delivered",
+                                    "retryable": false,
+                                }
+                            },
+                            "id": null
+                        })
+                        .to_string();
+                        let _ =
+                            stream.write_all(http_response("409 Conflict", "", &err).as_bytes());
+                    } else {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "result": {"via": "tailnet-after-retry"},
+                        })
+                        .to_string();
+                        let _ = stream.write_all(http_response("200 OK", "", &resp).as_bytes());
+                    }
+                }
+                PeerMode::PostSendDropWrite => {
+                    // Request body has already been read by FakeServer; dropping without
+                    // writing a response simulates a post-send TCP disconnect/EOF.
+                }
+                PeerMode::PostSend500 => {
+                    let err = json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "error": {"code": -32603, "message": "boom"},
+                    })
+                    .to_string();
+                    let _ = stream
+                        .write_all(http_response("500 Internal Server Error", "", &err).as_bytes());
+                }
+                PeerMode::PostSend302 => {
+                    let _ = stream.write_all(
+                        http_response("302 Found", "Location: http://127.0.0.1/\r\n", "{}")
+                            .as_bytes(),
+                    );
+                }
+                PeerMode::Loose503 => {
+                    // 503 missing strict delivery_state="not_delivered" shape -> MUST be unknown!
+                    let err = json!({"ok": false, "code": "tailnet_revocation_sync_unavailable"})
+                        .to_string();
+                    let _ = stream
+                        .write_all(http_response("503 Service Unavailable", "", &err).as_bytes());
+                }
+                PeerMode::WrongDeviceId | PeerMode::WrongContractHash => {
+                    panic!("handshake mismatch must never dispatch a tool call to peer");
+                }
+            }
+        });
+
+        let edge_mcp_srv = Arc::clone(&edge_mcp_calls);
+        let edge_issue_srv = Arc::clone(&edge_issue_calls);
+        let token_seq = Arc::new(AtomicUsize::new(1));
+        let edge = FakeServer::spawn(move |headers, body, stream| {
+            let req_line = headers.first().map(String::as_str).unwrap_or("");
+            if req_line.starts_with("post /devices/direct-tokens/issue ") {
+                let target = body["target_device_id"].as_str().unwrap_or("").to_owned();
+                edge_issue_srv.lock().unwrap().push(target.clone());
+                if target == DEV_NO_EP {
+                    let err =
+                        json!({"ok": false, "code": "target_tailnet_unavailable"}).to_string();
+                    let _ = stream.write_all(http_response("409 Conflict", "", &err).as_bytes());
+                    return;
+                }
+                let (ip, port) = match target.as_str() {
+                    DEV_BAD_IP => ("192.168.1.99", 8773u16),
+                    DEV_REFUSED => ("100.64.2.99", 8773u16),
+                    _ => ("100.64.2.2", 8773u16),
+                };
+                let seq = token_seq.fetch_add(1, Ordering::AcqRel);
+                let now_ms = current_wall_ms();
+                let resp = json!({
+                    "ok": true,
+                    "token": format!("dt1.eyJ2IjoxLCJzZXEiOnt9fQ.sig{seq:08}"),
+                    "token_id": format!("dtok_{seq:032x}"),
+                    "kid": "dtk-test-1",
+                    "iat_ms": now_ms,
+                    "exp_ms": now_ms + 900_000,
+                    "min_revocation_seq": 1,
+                    "target_device_id": target,
+                    "target_tailnet_endpoint": {"ip": ip, "port": port},
+                    "target_runtime_generation": "rust-peer-1",
+                    "target_instance": "peer-inst",
+                });
+                let _ = stream.write_all(http_response("200 OK", "", &resp.to_string()).as_bytes());
+                return;
+            }
+            edge_mcp_srv.lock().unwrap().push(body.clone());
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"via": "edge-fallback"},
+            });
+            let _ = stream.write_all(http_response("200 OK", "", &resp.to_string()).as_bytes());
+        });
+
+        let loopback_client = build_loopback_client().unwrap();
+        let edge_client = build_edge_client().unwrap();
+        let mut shim = ShimConfig {
+            endpoint: format!("http://{}/mcp", local_runtime.addr),
+            device_id: LOCAL_DEV.to_owned(),
+            instance: "default".to_owned(),
+            expected_runtime_generation: Some("rust-local-1".to_owned()),
+            edge_origin: Some(format!("http://{}", edge.addr)),
+            device_secret: Some("edge-secret".to_owned()),
+            contract_epoch: 6,
+            contract_hash: "hash-abc".to_owned(),
+            loopback_fast_path: true,
+            advertised_dedupe_kinds: Vec::new(),
+        };
+        let hs = verify_loopback_identity(&loopback_client, &shim).unwrap();
+        shim.loopback_fast_path = hs.fast_path;
+
+        let mut rewrites = HashMap::new();
+        rewrites.insert("100.64.2.2:8773".to_owned(), peer_runtime.addr.to_string());
+        rewrites.insert(
+            "100.64.2.99:8773".to_owned(),
+            format!("127.0.0.1:{closed_port}"),
+        );
+        let mut tailnet = TailnetRouter::new_for_test(
+            Box::new(FakeLocalTailnetStatus {
+                status: Arc::new(Mutex::new(Ok(running_local_tailnet_status()))),
+            }),
+            rewrites,
+        );
+
+        // 1) No published endpoint -> Edge fallback + 30s cooldown skips second issue call.
+        let r1 = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call(
+                "herdr_fs_read",
+                json!({"path": "/tmp/1", "device": DEV_NO_EP}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(r1["result"]["via"], json!("edge-fallback"));
+        let r1b = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call(
+                "herdr_fs_read",
+                json!({"path": "/tmp/1b", "device": DEV_NO_EP}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(r1b["result"]["via"], json!("edge-fallback"));
+        assert_eq!(
+            edge_issue_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|d| d.as_str() == DEV_NO_EP)
+                .count(),
+            1,
+            "30s cooldown must skip repeated direct-token issue calls"
+        );
+
+        // 2) Non-tailnet IP from Edge -> rejected pre-send -> Edge fallback.
+        let r2 = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call(
+                "herdr_fs_read",
+                json!({"path": "/tmp/2", "device": DEV_BAD_IP}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(r2["result"]["via"], json!("edge-fallback"));
+
+        // 3) TCP connect refused -> Edge fallback.
+        let r3 = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call(
+                "herdr_fs_read",
+                json!({"path": "/tmp/3", "device": DEV_REFUSED}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(r3["result"]["via"], json!("edge-fallback"));
+
+        // 4) Peer identity mismatch (herdr_device_id) -> Edge fallback.
+        *peer_mode.lock().unwrap() = PeerMode::WrongDeviceId;
+        let r4 = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call(
+                "herdr_fs_read",
+                json!({"path": "/tmp/4", "device": DEV_ID_MISMATCH}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(r4["result"]["via"], json!("edge-fallback"));
+
+        // 5) Peer contract hash mismatch -> Edge fallback.
+        *peer_mode.lock().unwrap() = PeerMode::WrongContractHash;
+        let r5 = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call(
+                "herdr_fs_read",
+                json!({"path": "/tmp/5", "device": DEV_HASH_MISMATCH}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(r5["result"]["via"], json!("edge-fallback"));
+
+        // 6) Strict pre-dispatch 503 tailnet_revocation_sync_unavailable -> Edge fallback.
+        *peer_mode.lock().unwrap() = PeerMode::RevocationUnavailable503;
+        let r6 = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call(
+                "herdr_fs_read",
+                json!({"path": "/tmp/6", "device": DEV_PRE_REJECT}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(r6["result"]["via"], json!("edge-fallback"));
+
+        // 7) Bounded 1x retry for strict 401 tailnet_token_expired + 409 runtime_identity_mismatch -> succeeds on tailnet without Edge fallback.
+        edge_mcp_calls.lock().unwrap().clear();
+        peer_tool_attempts.store(0, Ordering::Release);
+        *peer_mode.lock().unwrap() = PeerMode::ExpireThenFenceThenOk;
+        let r7 = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &mut tailnet,
+            &call(
+                "herdr_fs_read",
+                json!({"path": "/tmp/7", "device": DEV_RETRY_OK}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(r7["result"]["via"], json!("tailnet-after-retry"));
+        assert!(edge_mcp_calls.lock().unwrap().is_empty());
+
+        // 8) Post-send failures on a write (disconnect/EOF, 500, 302, loose 503) ->
+        //    delivery_state="unknown", retryable=false, fallback_allowed=false,
+        //    echoes request_id & client_request_id, and Edge receives ZERO requests!
+        edge_mcp_calls.lock().unwrap().clear();
+        for (idx, mode) in [
+            PeerMode::PostSendDropWrite,
+            PeerMode::PostSend500,
+            PeerMode::PostSend302,
+            PeerMode::Loose503,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            *peer_mode.lock().unwrap() = mode;
+            let crid = format!("cr_postsend_{idx}");
+            let mut write_req = call(
+                "herdr_fs_write",
+                json!({
+                    "path": "/tmp/write",
+                    "content": "once-only",
+                    "device": DEV_POST_DROP,
+                    "client_request_id": crid,
+                }),
+            );
+            write_req["id"] = json!(100 + idx);
+            let resp = dispatch_with_tailnet(
+                &loopback_client,
+                &edge_client,
+                &shim,
+                &hs.pinned_generation,
+                &mut tailnet,
+                &write_req,
+            )
+            .unwrap();
+            assert_eq!(
+                resp["error"]["data"]["delivery_state"],
+                json!("unknown"),
+                "case {idx}: {resp}"
+            );
+            assert_eq!(resp["error"]["data"]["retryable"], json!(false));
+            assert_eq!(resp["error"]["data"]["fallback_allowed"], json!(false));
+            assert_eq!(resp["error"]["data"]["request_id"], json!(100 + idx));
+            assert_eq!(resp["error"]["data"]["client_request_id"], json!(crid));
+            assert!(
+                resp["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("herdr_mcp.request.status"),
+                "unknown error must guide caller to herdr_mcp.request.status: {resp}"
+            );
+            assert!(
+                edge_mcp_calls.lock().unwrap().is_empty(),
+                "post-send failure MUST NEVER replay to Edge (case {idx})"
+            );
+        }
+
+        local_runtime.stop();
+        peer_runtime.stop();
         edge.stop();
     }
 }
