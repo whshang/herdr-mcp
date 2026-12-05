@@ -1,5 +1,6 @@
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 use sha2::{Digest, Sha256};
+use std::path::Path;
 
 pub fn load(service: &str, account: &str) -> Result<String, String> {
     validate_key(service, account)?;
@@ -61,6 +62,82 @@ pub fn delete(service: &str, account: &str) -> Result<(), String> {
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (service, account);
+        Err("secure device credential storage is unsupported on this platform".to_owned())
+    }
+}
+
+pub fn load_in_config_dir(
+    config_dir: &Path,
+    service: &str,
+    account: &str,
+) -> Result<String, String> {
+    validate_key(service, account)?;
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_credential_helper::load_in(config_dir, service, account)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::load_in(config_dir, service, account)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = config_dir;
+        windows::load(service, account)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (config_dir, service, account);
+        Err("secure device credential storage is unsupported on this platform".to_owned())
+    }
+}
+
+pub fn store_in_config_dir(
+    config_dir: &Path,
+    service: &str,
+    account: &str,
+    secret: &str,
+) -> Result<(), String> {
+    validate_key(service, account)?;
+    validate_secret(secret)?;
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_credential_helper::store_in(config_dir, service, account, secret)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::store_in(config_dir, service, account, secret)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = config_dir;
+        windows::store(service, account, secret)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (config_dir, service, account, secret);
+        Err("secure device credential storage is unsupported on this platform".to_owned())
+    }
+}
+
+pub fn delete_in_config_dir(config_dir: &Path, service: &str, account: &str) -> Result<(), String> {
+    validate_key(service, account)?;
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_credential_helper::delete_in(config_dir, service, account)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::delete_in(config_dir, service, account)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = config_dir;
+        windows::delete(service, account)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (config_dir, service, account);
         Err("secure device credential storage is unsupported on this platform".to_owned())
     }
 }
@@ -194,11 +271,15 @@ mod linux {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
 
+    fn paths_in(config_dir: &Path, service: &str, account: &str) -> (PathBuf, PathBuf) {
+        let dir = config_dir.join("credentials");
+        let path = dir.join(format!("{}.cred", key_id(service, account)));
+        (dir, path)
+    }
+
     fn paths(service: &str, account: &str) -> Result<(PathBuf, PathBuf), String> {
         let runtime = crate::paths::RuntimePaths::discover()?;
-        let dir = runtime.config_dir.join("credentials");
-        let path = dir.join(format!("{}.cred", key_id(service, account)));
-        Ok((dir, path))
+        Ok(paths_in(&runtime.config_dir, service, account))
     }
 
     fn ensure_dir(dir: &Path) -> Result<(), String> {
@@ -246,8 +327,21 @@ mod linux {
 
     pub(super) fn load(service: &str, account: &str) -> Result<String, String> {
         let (dir, path) = paths(service, account)?;
-        ensure_dir(&dir)?;
-        let meta = fs::symlink_metadata(&path).map_err(|error| {
+        load_at(&dir, &path)
+    }
+
+    pub(super) fn load_in(
+        config_dir: &Path,
+        service: &str,
+        account: &str,
+    ) -> Result<String, String> {
+        let (dir, path) = paths_in(config_dir, service, account);
+        load_at(&dir, &path)
+    }
+
+    fn load_at(dir: &Path, path: &Path) -> Result<String, String> {
+        ensure_dir(dir)?;
+        let meta = fs::symlink_metadata(path).map_err(|error| {
             format!(
                 "cannot inspect Linux device credential {}: {error}",
                 path.display()
@@ -256,11 +350,11 @@ mod linux {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err("Linux device credential must be a regular non-symlink file".to_owned());
         }
-        ensure_private_file_mode(&path, &meta)?;
+        ensure_private_file_mode(path, &meta)?;
         if meta.len() == 0 || meta.len() > 4096 {
             return Err("Linux device credential has an invalid size".to_owned());
         }
-        let file = File::open(&path).map_err(|error| {
+        let file = File::open(path).map_err(|error| {
             format!(
                 "cannot open Linux device credential {}: {error}",
                 path.display()
@@ -282,8 +376,29 @@ mod linux {
     pub(super) fn store(service: &str, account: &str, secret: &str) -> Result<(), String> {
         validate_secret(secret)?;
         let (dir, path) = paths(service, account)?;
-        ensure_dir(&dir)?;
-        if let Ok(meta) = fs::symlink_metadata(&path)
+        store_at(&dir, &path, service, account, secret)
+    }
+
+    pub(super) fn store_in(
+        config_dir: &Path,
+        service: &str,
+        account: &str,
+        secret: &str,
+    ) -> Result<(), String> {
+        validate_secret(secret)?;
+        let (dir, path) = paths_in(config_dir, service, account);
+        store_at(&dir, &path, service, account, secret)
+    }
+
+    fn store_at(
+        dir: &Path,
+        path: &Path,
+        service: &str,
+        account: &str,
+        secret: &str,
+    ) -> Result<(), String> {
+        ensure_dir(dir)?;
+        if let Ok(meta) = fs::symlink_metadata(path)
             && (meta.file_type().is_symlink() || !meta.is_file())
         {
             return Err("refusing to replace a non-regular Linux device credential".to_owned());
@@ -309,14 +424,14 @@ mod linux {
             let _ = fs::remove_file(&temp);
             return Err(error);
         }
-        fs::rename(&temp, &path).map_err(|error| {
+        fs::rename(&temp, path).map_err(|error| {
             let _ = fs::remove_file(&temp);
             format!(
                 "cannot activate Linux device credential {}: {error}",
                 path.display()
             )
         })?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| {
             format!(
                 "cannot secure Linux device credential {}: {error}",
                 path.display()
@@ -327,12 +442,21 @@ mod linux {
 
     pub(super) fn delete(service: &str, account: &str) -> Result<(), String> {
         let (dir, path) = paths(service, account)?;
-        ensure_dir(&dir)?;
-        match fs::symlink_metadata(&path) {
+        delete_at(&dir, &path)
+    }
+
+    pub(super) fn delete_in(config_dir: &Path, service: &str, account: &str) -> Result<(), String> {
+        let (dir, path) = paths_in(config_dir, service, account);
+        delete_at(&dir, &path)
+    }
+
+    fn delete_at(dir: &Path, path: &Path) -> Result<(), String> {
+        ensure_dir(dir)?;
+        match fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
                 Err("refusing to delete a non-regular Linux device credential".to_owned())
             }
-            Ok(_) => fs::remove_file(&path).map_err(|error| {
+            Ok(_) => fs::remove_file(path).map_err(|error| {
                 format!(
                     "cannot delete Linux device credential {}: {error}",
                     path.display()
