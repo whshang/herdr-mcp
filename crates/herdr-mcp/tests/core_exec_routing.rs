@@ -1047,3 +1047,457 @@ fn core_exec_refuses_protected_readonly_busy_leased_unlaid_and_lost_response_wit
         "TUI socket must receive zero connections"
     );
 }
+
+#[cfg(target_os = "macos")]
+struct ProtectedExecFixture {
+    root: PathBuf,
+    tui_socket: PathBuf,
+    core_socket: PathBuf,
+    ext_socket: PathBuf,
+    protected_docs: PathBuf,
+    linked_wt: PathBuf,
+    mock_core: MockCoreServer,
+    tui_hits: Arc<AtomicUsize>,
+    tui_stop: Arc<AtomicBool>,
+    tui_handle: Option<thread::JoinHandle<()>>,
+    _cleanup: FileCleanup,
+}
+
+#[cfg(target_os = "macos")]
+impl ProtectedExecFixture {
+    fn new(tag: &str) -> Self {
+        let (root, sock_dir, cleanup) = setup_workspace_root(tag);
+        let tui_socket = sock_dir.join("t.sock");
+        let core_socket = sock_dir.join("c.sock");
+        let ext_socket = sock_dir.join("e.sock");
+        let pid = std::process::id();
+
+        let protected_docs = root.join("home/Documents/secret-repo");
+        fs::create_dir_all(&protected_docs).unwrap();
+        let linked_wt = root.join("proj_b");
+        fs::write(
+            linked_wt.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                protected_docs.join(".git/worktrees/wt").display()
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("config/config.json"),
+            json!({
+                "runtime": {
+                    "backend": "herdr-core",
+                    "herdr_core_socket": core_socket.to_string_lossy(),
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let terminals = json!({
+            "terminals": [
+                {
+                    "address": "t_docs",
+                    "state": "live",
+                    "cwd": protected_docs,
+                    "foreground": {"pid": pid, "cwd": protected_docs},
+                    "labels": {}
+                },
+                {
+                    "address": "t_wt",
+                    "state": "live",
+                    "cwd": linked_wt,
+                    "foreground": {"pid": pid, "cwd": linked_wt},
+                    "labels": {}
+                }
+            ]
+        });
+        let layout = json!({
+            "version": 4,
+            "value": {
+                "spaces": [
+                    {
+                        "id": "spDocs",
+                        "tabs": [{
+                            "id": "tbDocs",
+                            "root": {"type": "block", "id": "p_docs", "content": {"terminal": "t_docs"}}
+                        }]
+                    },
+                    {
+                        "id": "spWT",
+                        "tabs": [{
+                            "id": "tbWT",
+                            "root": {"type": "block", "id": "p_wt", "content": {"terminal": "t_wt"}}
+                        }]
+                    }
+                ]
+            }
+        });
+
+        let mock_core = MockCoreServer::start(core_socket.clone(), terminals, layout);
+        let (tui_hits, tui_stop, tui_handle) = spawn_tui_sentinel(&tui_socket);
+        Self {
+            root,
+            tui_socket,
+            core_socket,
+            ext_socket,
+            protected_docs,
+            linked_wt,
+            mock_core,
+            tui_hits,
+            tui_stop,
+            tui_handle: Some(tui_handle),
+            _cleanup: cleanup,
+        }
+    }
+
+    fn broker_dir(&self) -> PathBuf {
+        self.root.join("config/tcc-broker")
+    }
+
+    fn install_sentinel_broker(&self, broker_ran_flag: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = self.broker_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let broker = dir.join("herdr-mcp-broker");
+        fs::write(
+            &broker,
+            format!(
+                "#!/bin/sh\nprintf 'broker-invoked\\n' >> '{}'\nexit 0\n",
+                broker_ran_flag.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&broker, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn write_broker_metadata(&self, content: &str) {
+        let dir = self.broker_dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("metadata.json"), content).unwrap();
+    }
+
+    fn spawn_candidate(&self, token: &str, extra_env: &[(&str, &str)]) -> (u16, ChildGuard) {
+        let port = free_loopback_port();
+        let guard = spawn_isolated_core_candidate(
+            &self.root,
+            &self.tui_socket,
+            &self.ext_socket,
+            port,
+            token,
+            extra_env,
+        );
+        (port, guard)
+    }
+
+    fn assert_protected_exec_refused(&self, port: u16, token: &str, prefix: &str) {
+        let marker = self.root.join(format!("{prefix}-child-ran.flag"));
+        let cmd = format!("printf ran > '{}'", marker.display());
+        for (label, args) in [
+            (
+                format!("{prefix}-explicit-ro"),
+                json!({
+                    "workspace": "spDocs",
+                    "project_root": self.protected_docs,
+                    "command": cmd,
+                    "intent": "read_only",
+                }),
+            ),
+            (
+                format!("{prefix}-workspace-ro"),
+                json!({
+                    "workspace": "spDocs",
+                    "command": cmd,
+                    "intent": "read_only",
+                }),
+            ),
+            (
+                format!("{prefix}-linked-wt"),
+                json!({
+                    "workspace": "spWT",
+                    "command": cmd,
+                }),
+            ),
+        ] {
+            let (status, res) = post_mcp_tool(port, token, &label, "herdr_exec", args);
+            assert_eq!(status, 200, "{label}: {res}");
+            assert_eq!(res["ok"], json!(false), "{label}: {res}");
+            assert_eq!(
+                res["code"],
+                json!("core_protected_root_exec_unsupported"),
+                "{label}: {res}"
+            );
+            assert_eq!(res["operation"], json!("herdr_exec"), "{label}: {res}");
+            assert_eq!(
+                res["runtime_backend"],
+                json!("herdr-core"),
+                "{label}: {res}"
+            );
+            assert_eq!(
+                res["delivery_state"],
+                json!("not_delivered"),
+                "{label}: {res}"
+            );
+            assert_eq!(res["fallback_allowed"], json!(false), "{label}: {res}");
+            assert_eq!(res["retryable"], json!(false), "{label}: {res}");
+            assert_eq!(
+                res["execution"],
+                json!({"started": false, "completed": false, "exit_code": null}),
+                "{label}: {res}"
+            );
+            assert!(
+                !marker.exists(),
+                "{label}: protected-root refusal must not spawn a child process"
+            );
+        }
+    }
+
+    fn finish_and_assert_clean(mut self) {
+        let methods = self.mock_core.methods();
+        assert_eq!(self.mock_core.terminal_run_count(), 0, "{methods:?}");
+        assert!(
+            methods
+                .iter()
+                .all(|m| matches!(m.as_str(), "hello" | "terminal.list" | "doc.get")),
+            "unexpected Core RPCs: {methods:?}"
+        );
+        self.tui_stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.tui_handle.take() {
+            let _ = handle.join();
+        }
+        assert_eq!(
+            self.tui_hits.load(Ordering::Relaxed),
+            0,
+            "TUI socket must receive zero connections"
+        );
+        let _ = &self.core_socket;
+    }
+}
+
+/// C3c-0 freeze: protected-root `herdr_exec` under Core stays refused as
+/// `not_delivered` with no `terminal.run` and no child process when no broker
+/// is installed, even with `HERDR_MCP_TCC_BROKER=1` enabled.
+#[cfg(target_os = "macos")]
+#[test]
+fn core_protected_exec_refused_with_no_broker_installed() {
+    let fixture = ProtectedExecFixture::new("nobrk");
+    assert!(!fixture.broker_dir().join("herdr-mcp-broker").exists());
+
+    let token = "c3c0-no-broker-token";
+    let (port, _candidate) = fixture.spawn_candidate(token, &[("HERDR_MCP_TCC_BROKER", "1")]);
+    fixture.assert_protected_exec_refused(port, token, "no-broker");
+    fixture.finish_and_assert_clean();
+}
+
+/// C3c-0 freeze: protected-root `herdr_exec` under Core stays refused as
+/// `not_delivered` with no `terminal.run` and no child process when the current
+/// revision-7 broker is installed and `HERDR_MCP_TCC_BROKER=1` is enabled.
+#[cfg(target_os = "macos")]
+#[test]
+fn core_protected_exec_refused_with_broker_revision_7() {
+    let fixture = ProtectedExecFixture::new("rev7");
+    let config_dir = fixture.root.join("config");
+    let status = Command::new(env!("CARGO_BIN_EXE_herdr-mcp"))
+        .args(["tcc-broker", "install"])
+        .env("HERDR_MCP_CONFIG_DIR", &config_dir)
+        .status()
+        .expect("install isolated revision-7 broker");
+    assert!(status.success(), "tcc-broker install failed: {status}");
+    assert!(fixture.broker_dir().join("herdr-mcp-broker").is_file());
+    let metadata: Value = serde_json::from_str(
+        &fs::read_to_string(fixture.broker_dir().join("metadata.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(metadata["compat_revision"], json!(7), "{metadata}");
+    assert_eq!(
+        metadata["preferred_signing_identifier"],
+        json!("cc.agentforme.herdr.tcc-broker"),
+        "{metadata}"
+    );
+
+    let token = "c3c0-rev7-token";
+    let (port, _candidate) = fixture.spawn_candidate(token, &[("HERDR_MCP_TCC_BROKER", "1")]);
+    fixture.assert_protected_exec_refused(port, token, "rev7");
+    fixture.finish_and_assert_clean();
+}
+
+/// C3c-0 freeze: protected-root `herdr_exec` under Core stays refused as
+/// `not_delivered` with no `terminal.run` and no child/broker process when the
+/// installed broker has a wrong signature or signing identity.
+#[cfg(target_os = "macos")]
+#[test]
+fn core_protected_exec_refused_with_wrong_broker_identity() {
+    let fixture = ProtectedExecFixture::new("badid");
+    let broker_ran = fixture.root.join("broker-ran.flag");
+    fixture.install_sentinel_broker(&broker_ran);
+
+    // 1. Unsigned fake broker binary with revision-7 metadata.
+    fixture.write_broker_metadata(
+        r#"{"schema_version":1,"compat_revision":7,"preferred_signing_identifier":"cc.agentforme.herdr.tcc-broker"}"#,
+    );
+    let token = "c3c0-wrong-id-token";
+    let (port, _candidate) = fixture.spawn_candidate(token, &[("HERDR_MCP_TCC_BROKER", "1")]);
+    fixture.assert_protected_exec_refused(port, token, "unsigned-bin");
+
+    // 2. Wrong preferred_signing_identifier in metadata.json.
+    fixture.write_broker_metadata(
+        r#"{"schema_version":1,"compat_revision":7,"preferred_signing_identifier":"com.example.wrong-broker"}"#,
+    );
+    fixture.assert_protected_exec_refused(port, token, "wrong-meta-id");
+
+    assert!(
+        !broker_ran.exists(),
+        "wrong-identity broker binary must never be executed"
+    );
+    fixture.finish_and_assert_clean();
+}
+
+/// C3c-0 freeze: protected-root `herdr_exec` under Core stays refused as
+/// `not_delivered` with no `terminal.run` and no child/broker process when the
+/// broker has legacy (no metadata) or outdated install metadata.
+#[cfg(target_os = "macos")]
+#[test]
+fn core_protected_exec_refused_with_old_broker_metadata() {
+    let fixture = ProtectedExecFixture::new("oldmd");
+    let broker_ran = fixture.root.join("broker-ran.flag");
+    fixture.install_sentinel_broker(&broker_ran);
+
+    // 1. Legacy v0.4.2 broker without metadata.json (revision 1).
+    assert!(!fixture.broker_dir().join("metadata.json").exists());
+    let token = "c3c0-old-meta-token";
+    let (port, _candidate) = fixture.spawn_candidate(token, &[("HERDR_MCP_TCC_BROKER", "1")]);
+    fixture.assert_protected_exec_refused(port, token, "legacy-no-meta");
+
+    // 2. Outdated compat_revision=6 metadata.
+    fixture.write_broker_metadata(
+        r#"{"schema_version":1,"compat_revision":6,"preferred_signing_identifier":"cc.agentforme.herdr.tcc-broker"}"#,
+    );
+    fixture.assert_protected_exec_refused(port, token, "rev6-meta");
+
+    // 3. Unsupported legacy schema_version=0 metadata.
+    fixture.write_broker_metadata(
+        r#"{"schema_version":0,"compat_revision":1,"preferred_signing_identifier":"cc.agentforme.herdr.tcc-broker"}"#,
+    );
+    fixture.assert_protected_exec_refused(port, token, "schema0-meta");
+
+    assert!(
+        !broker_ran.exists(),
+        "outdated broker binary must never be executed"
+    );
+    fixture.finish_and_assert_clean();
+}
+
+/// C3c-0 freeze: `herdr_exec_start`, `herdr_exec_read`, and `herdr_exec_kill`
+/// on protected roots stay refused under Core even when a revision-7 broker is
+/// present and `HERDR_MCP_TCC_BROKER=1` is set, with zero Core terminal RPCs
+/// and no child/broker processes.
+#[cfg(target_os = "macos")]
+#[test]
+fn core_protected_exec_sessions_start_read_kill_stay_refused() {
+    let fixture = ProtectedExecFixture::new("psess");
+    let broker_ran = fixture.root.join("broker-ran.flag");
+    fixture.install_sentinel_broker(&broker_ran);
+    fixture.write_broker_metadata(
+        r#"{"schema_version":1,"compat_revision":7,"preferred_signing_identifier":"cc.agentforme.herdr.tcc-broker"}"#,
+    );
+
+    let token = "c3c0-sessions-token";
+    let (port, _candidate) = fixture.spawn_candidate(token, &[("HERDR_MCP_TCC_BROKER", "1")]);
+
+    let marker = fixture.root.join("session-child-ran.flag");
+    let cmd = format!("printf ran > '{}'", marker.display());
+    for (label, args) in [
+        (
+            "start-docs-cmd",
+            json!({"root": fixture.protected_docs, "command": cmd}),
+        ),
+        (
+            "start-docs-prog",
+            json!({
+                "root": fixture.protected_docs,
+                "program": "/bin/sh",
+                "args": ["-c", cmd],
+            }),
+        ),
+        (
+            "start-linked-wt",
+            json!({"root": fixture.linked_wt, "command": cmd}),
+        ),
+    ] {
+        let (status, res) = post_mcp_tool(port, token, label, "herdr_exec_start", args);
+        assert_eq!(status, 200, "{label}: {res}");
+        assert_eq!(res["ok"], json!(false), "{label}: {res}");
+        assert_eq!(
+            res["code"],
+            json!("core_protected_root_exec_unsupported"),
+            "{label}: {res}"
+        );
+        assert_eq!(
+            res["operation"],
+            json!("herdr_exec_start"),
+            "{label}: {res}"
+        );
+        assert_eq!(
+            res["delivery_state"],
+            json!("not_delivered"),
+            "{label}: {res}"
+        );
+        assert_eq!(res["fallback_allowed"], json!(false), "{label}: {res}");
+        assert_eq!(res["retryable"], json!(false), "{label}: {res}");
+        assert_eq!(
+            res["execution"],
+            json!({"started": false, "completed": false, "exit_code": null}),
+            "{label}: {res}"
+        );
+        assert!(
+            res.get("session_id").is_none() || res["session_id"].is_null(),
+            "{label}: refused start must not return session_id: {res}"
+        );
+        assert!(
+            !marker.exists(),
+            "{label}: refused start must not spawn a child process"
+        );
+    }
+
+    let docs_str = fixture.protected_docs.to_string_lossy().into_owned();
+    for sid in ["t_docs", "core:t_docs", docs_str.as_str()] {
+        let (st_read, read_res) = post_mcp_tool(
+            port,
+            token,
+            &format!("read-{sid}"),
+            "herdr_exec_read",
+            json!({"session_id": sid, "offset": 0}),
+        );
+        assert_eq!(st_read, 200, "read {sid}: {read_res}");
+        assert_eq!(read_res["ok"], json!(false), "read {sid}: {read_res}");
+        assert_eq!(
+            read_res["reason"],
+            json!("session_not_found"),
+            "read {sid}: {read_res}"
+        );
+
+        let (st_kill, kill_res) = post_mcp_tool(
+            port,
+            token,
+            &format!("kill-{sid}"),
+            "herdr_exec_kill",
+            json!({"session_id": sid}),
+        );
+        assert_eq!(st_kill, 200, "kill {sid}: {kill_res}");
+        assert_eq!(kill_res["ok"], json!(false), "kill {sid}: {kill_res}");
+        assert_eq!(
+            kill_res["reason"],
+            json!("session_not_found"),
+            "kill {sid}: {kill_res}"
+        );
+    }
+
+    assert!(
+        !broker_ran.exists(),
+        "protected-root exec session calls must never invoke the broker"
+    );
+    fixture.finish_and_assert_clean();
+}
