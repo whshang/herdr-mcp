@@ -340,6 +340,7 @@ fn candidate_workers(
     client: &HerdrClient,
     state_store: &Arc<Mutex<StateStore>>,
     exec_state_dir: &std::path::Path,
+    admitted_core_socket: Option<std::path::PathBuf>,
 ) -> Result<(Arc<EventCache>, ExecRegistry, PromptRegistry), String> {
     let cache = Arc::new(if plan.tui_event_cache {
         EventCache::start(client.clone())
@@ -351,9 +352,14 @@ fn candidate_workers(
         plan.tui_exec_client.then(|| client.clone()),
     )?;
     let prompt = if plan.tui_prompt_tracker {
-        PromptRegistry::with_runtime(state_store.clone(), cache.clone(), client.clone())
+        PromptRegistry::with_runtime_and_core_socket(
+            state_store.clone(),
+            cache.clone(),
+            client.clone(),
+            admitted_core_socket,
+        )
     } else {
-        PromptRegistry::with_store_only(state_store.clone())
+        PromptRegistry::with_store_only_and_core_socket(state_store.clone(), admitted_core_socket)
     };
     // #1113 F1 & #1111: Core OSC 7501 observation and Core parent idle-gated
     // notification retries run independently of the TUI tracker in both
@@ -409,8 +415,13 @@ pub fn serve_candidate(
         "state",
     )?));
     runtime_started_at_ms();
-    let (cache, exec, prompt) =
-        candidate_workers(worker_plan, &client, &state_store, &exec_state_dir)?;
+    let (cache, exec, prompt) = candidate_workers(
+        worker_plan,
+        &client,
+        &state_store,
+        &exec_state_dir,
+        runtime_backend.herdr_core_socket.clone(),
+    )?;
     let skill = SkillService::new();
     // Herdr is a recoverable local dependency. EventCache owns reconnect/backoff,
     // so a temporarily absent Herdr server must not prevent the managed runtime
@@ -5016,6 +5027,7 @@ mod tests {
             &client,
             &store,
             &root.join("exec-core"),
+            None,
         )
         .unwrap();
         std::thread::sleep(Duration::from_millis(400));
@@ -5036,6 +5048,7 @@ mod tests {
             &client,
             &store,
             &root.join("exec-tui"),
+            None,
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -5243,6 +5256,9 @@ mod tests {
     fn adopt_env_admitted_backend(state: &mut AppState) {
         state.runtime_backend = crate::test_env::admitted_backend_selection();
         state.admitted_config = crate::test_env::ambient_admission();
+        if let Some(socket) = state.runtime_backend.herdr_core_socket.clone() {
+            state.prompt.set_core_socket_for_test(socket);
+        }
     }
 
     /// Serves the herdr-core line protocol for the narrow execution routes
@@ -6556,14 +6572,19 @@ mod tests {
                 assert_eq!(result["ok"], false, "{tool}: {result}");
                 assert_eq!(result["reason"], "session_not_found", "{tool}: {result}");
             }
+            // C4 made `herdr_prompt` servable on Core for explicitly addressed
+            // Core targets (`core:<terminal>` / `core_ref_v1|...`); bare targets
+            // like `"t1"` are refused before any Core RPC with `invalid_params`.
             for arguments in [
                 json!({"target": "t1", "text": "continue"}),
                 json!({"target": "t1", "text": "continue", "inject_task_identity": false}),
                 json!({"target": "t1", "text": "continue", "steer": true}),
             ] {
                 let result = call_public_tool(&app, "herdr_prompt", arguments).await;
-                assert_eq!(result["required_capability"], "prompt_task_tracking_and_identity", "{result}");
+                assert_eq!(result["ok"], false, "{result}");
+                assert_eq!(result["code"], "invalid_params", "{result}");
                 assert_eq!(result["delivery_state"], "not_delivered", "{result}");
+                assert_eq!(result["fallback_allowed"], false, "{result}");
             }
             for method in ["doc.get", "terminal.get", "terminal.list", "terminal.read", "terminal.wait", " TERMINAL.READ ", "machine.exec", "file.read", "terminal.send"] {
                 let result = call_public_tool(&app, "herdr_call", json!({"method": method, "params": {"terminal": "t1", "path": file.to_string_lossy()}})).await;

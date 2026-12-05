@@ -1348,6 +1348,24 @@ pub(crate) fn send_core_terminal_rpc(
     expected_core_target: Option<&Value>,
     if_state: Option<&str>,
 ) -> Value {
+    send_core_terminal_rpc_with_client(
+        selection,
+        None,
+        terminal,
+        text,
+        expected_core_target,
+        if_state,
+    )
+}
+
+pub(crate) fn send_core_terminal_rpc_with_client(
+    selection: &RuntimeBackendSelection,
+    admitted_core_client: Option<&crate::runtime_adapter::HerdrCoreClient>,
+    terminal: &str,
+    text: &str,
+    expected_core_target: Option<&Value>,
+    if_state: Option<&str>,
+) -> Value {
     let mut params = Map::new();
     params.insert("terminal".to_owned(), json!(terminal));
     params.insert("text".to_owned(), json!(text));
@@ -1361,7 +1379,7 @@ pub(crate) fn send_core_terminal_rpc(
     }
     herdr_core_explicit_readonly_call(
         selection,
-        None,
+        admitted_core_client,
         CORE_TERMINALS_SEND_METHOD,
         &Value::Object(params),
     )

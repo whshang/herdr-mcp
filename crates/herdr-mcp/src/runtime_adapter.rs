@@ -295,6 +295,9 @@ pub struct RuntimeCapabilities {
     pub agent_registry: bool,
     pub server_status: bool,
     pub terminal_lifecycle: bool,
+    /// `hello.methods` contains `terminal.get`. Public `herdr_prompt` reads
+    /// baseline terminal state/turn/identity before dispatching `terminal.send`.
+    pub terminal_get: bool,
     pub terminal_send: bool,
     pub machine_exec: bool,
     pub file_read: bool,
@@ -332,6 +335,7 @@ impl RuntimeCapabilities {
             agent_registry: false,
             server_status: methods.contains("server.status"),
             terminal_lifecycle,
+            terminal_get: methods.contains("terminal.get"),
             terminal_send: methods.contains("terminal.send"),
             machine_exec: methods.contains("machine.exec"),
             file_read: methods.contains("file.read"),
@@ -353,6 +357,7 @@ impl RuntimeCapabilities {
             "agent_registry": self.agent_registry,
             "server_status": self.server_status,
             "terminal_lifecycle": self.terminal_lifecycle,
+            "terminal_get": self.terminal_get,
             "terminal_send": self.terminal_send,
             "machine_exec": self.machine_exec,
             "file_read": self.file_read,
@@ -384,7 +389,13 @@ impl RuntimeCapabilities {
                     ("doc_get", self.doc_get)
                 }
             }
-            "herdr_prompt" => ("terminal_send", self.terminal_send),
+            "herdr_prompt" => {
+                if !self.terminal_get {
+                    ("terminal_get", false)
+                } else {
+                    ("terminal_send", self.terminal_send)
+                }
+            }
             _ => return Ok(()),
         };
         if required.1 {
@@ -1427,17 +1438,6 @@ fn public_tool_route_for_selection(
     match selection.backend {
         RuntimeBackend::Tui => Ok(PublicToolRoute::Tui(selection.clone())),
         RuntimeBackend::HerdrCore => {
-            // `PromptTrackingUnsupported` (`herdr_prompt`) lacks the TUI's task
-            // tracking and identity contract, so it is rejected before even
-            // negotiating with hc, regardless of its capabilities. Phase 2
-            // slice 1: the pre-connect refusals come from the single route
-            // table, never from ad-hoc membership tests.
-            if matches!(
-                core_public_route(tool_name).map(|route| route.kind),
-                Some(CorePublicRouteKind::PromptTrackingUnsupported)
-            ) {
-                return Err(herdr_core_prompt_refusal());
-            }
             let Some(socket_path) = selection.herdr_core_socket.as_deref() else {
                 return Err(json!({
                     "ok": false,
@@ -1483,6 +1483,21 @@ fn public_tool_route_for_selection(
                 rejection
             });
             capability_check?;
+            if let Some(expected_raw) = expected_target.and_then(Value::as_str)
+                && client.admitted_target_ref().as_deref() != Some(expected_raw)
+            {
+                return Err(json!({
+                    "ok": false,
+                    "code": "herdr_core_target_changed",
+                    "operation": tool_name,
+                    "runtime_backend": selection.backend.as_str(),
+                    "fallback_allowed": false,
+                    "retryable": false,
+                    "delivery_state": "not_delivered",
+                    "failure_phase": "backend_target",
+                    "message": "the Core listener target differs from expected_core_target; the request was not delivered",
+                }));
+            }
             // A capability name in `hello` is necessary, never sufficient: these
             // tools still read the live TUI snapshot, so admitting them would
             // silently run on the TUI runtime the operator did not select.
@@ -1538,13 +1553,13 @@ pub enum CorePublicRouteKind {
     /// supplies `terminal.list`.
     ServableReadOnly,
     /// Served in this runtime from Core `terminal.list` topology (and Core's
-    /// `herdr-app` layout doc for `herdr_exec`) with the runtime's root-lease,
-    /// readonly, busy-agent, protected-root refusal, secret-path, and durable
+    /// `herdr-app` layout doc for `herdr_exec`) or via `prompt.rs` task-tracked
+    /// explicit Core agent dispatch (`herdr_prompt`, using `terminal.get` +
+    /// `terminal.send`) with the runtime's root-lease, readonly, busy-agent,
+    /// protected-root refusal, secret-path, target-binding, and durable
     /// idempotency gates. Never forwards to `hc` `file.write`/`file.edit`,
     /// `machine.exec`, or `terminal.run/kill`.
     ServableMutating,
-    /// `herdr_prompt` task tracking and identity cannot be preserved.
-    PromptTrackingUnsupported,
     /// Implemented on the TUI snapshot/socket only (since).
     TuiRouted,
     /// Local skill documents: refused by the local-method gate in `mcp.rs`.
@@ -1601,11 +1616,12 @@ pub fn core_public_route(tool_name: &str) -> Option<CorePublicRoute> {
         // Servable runtime-executed mutations using Core `terminal.list` (and
         // Core-bound `herdr-app` layout doc for `herdr_exec`) plus the
         // runtime's root-lease, readonly, busy-agent, protected-root refusal,
-        // secret-path, and durable idempotency gates. Never calls `hc`
-        // `file.write`/`file.edit`, `machine.exec`, or `terminal.run/kill`.
+        // secret-path, and durable idempotency gates, plus C4 task-tracked
+        // `herdr_prompt` on explicitly addressed Core agents (`terminal.get` +
+        // `terminal.send`). Never calls `hc` `file.write`/`file.edit`,
+        // `machine.exec`, or `terminal.run/kill`.
         "herdr_fs_write" | "herdr_fs_edit" | "herdr_fs_patch" | "herdr_exec"
-        | "herdr_exec_start" | "herdr_exec_kill" => (Kind::ServableMutating, true),
-        "herdr_prompt" => (Kind::PromptTrackingUnsupported, true),
+        | "herdr_exec_start" | "herdr_exec_kill" | "herdr_prompt" => (Kind::ServableMutating, true),
         // Still TUI snapshot/socket only.
         "herdr_since" => (Kind::TuiRouted, false),
         "herdr_skill" => (Kind::LocalMethodUnsupported, false),
@@ -1614,16 +1630,13 @@ pub fn core_public_route(tool_name: &str) -> Option<CorePublicRoute> {
     Some(CorePublicRoute::new(kind, mutates))
 }
 
-/// Tools whose twenty-tool catalog projection is refused on `herdr-core`,
-/// derived from the single route table so the two can never drift.
+/// Tools whose twenty-tool catalog projection is policy-refused on `herdr-core`
+/// before backend capability negotiation, derived from the single route table.
+/// After C4 every remaining non-servable tool (`herdr_since`, `herdr_skill`) is
+/// refused by its TUI-routed or local-method gate rather than a pre-connect
+/// policy block.
 fn herdr_core_policy_blocked_tools() -> Vec<&'static str> {
-    crate::contract::tool_names()
-        .into_iter()
-        .filter(|tool| {
-            core_public_route(tool)
-                .is_some_and(|route| route.kind == CorePublicRouteKind::PromptTrackingUnsupported)
-        })
-        .collect()
+    Vec::new()
 }
 
 /// Phase 2 slice 2 (#768 / #950): execution-class classification for the
@@ -1710,15 +1723,6 @@ fn invalid_runtime_backend_tool_error(tool_name: &str, error: &str, phase: &str)
         "delivery_state": "not_delivered",
         "failure_phase": phase,
     })
-}
-
-/// Refusal envelope for `herdr_prompt` under `herdr-core` (#936).
-pub fn herdr_core_prompt_refusal() -> Value {
-    herdr_core_unsupported(
-        "herdr_prompt",
-        "prompt_task_tracking_and_identity",
-        "herdr-core cannot preserve herdr_prompt task tracking and identity; the prompt was not delivered",
-    )
 }
 
 /// Canonical refusal policy for local/forwarded methods under `herdr-core`.
@@ -1840,12 +1844,6 @@ pub fn herdr_core_methods(client: &HerdrCoreClient, query: &str) -> Value {
             "identity_scope": "advisory hello and Unix socket identity; not an authenticated or pinned process identity",
         },
     })
-}
-
-/// The herdr-core transport cannot preserve prompt task tracking and identity.
-/// Refuse every prompt before attempting delivery.
-pub fn herdr_core_prompt(_client: &HerdrCoreClient, _args: &Value) -> Value {
-    herdr_core_prompt_refusal()
 }
 
 /// Rejection for an `expected_core_target` on any method other than
@@ -2394,7 +2392,11 @@ pub fn herdr_core_explicit_readonly_call(
             }
         }
         crate::progressive_skills::CORE_TERMINALS_GET_METHOD => {
-            let object = match validate_explicit_core_params_object(params, method, &["terminal"]) {
+            let object = match validate_explicit_core_params_object(
+                params,
+                method,
+                &["terminal", "expected_core_target"],
+            ) {
                 Ok(object) => object,
                 Err(err) => return err,
             };
@@ -2402,11 +2404,41 @@ pub fn herdr_core_explicit_readonly_call(
                 Ok(terminal) => terminal,
                 Err(err) => return err,
             };
-            let client = match resolve_explicit_core_client(selection, admitted_core_client, method)
-            {
-                Ok(client) => client,
-                Err(err) => return err,
+            let expected_target = match object.get("expected_core_target") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => {
+                    let parsed = match hc_expected_unix_target(raw) {
+                        Some(parsed) => parsed,
+                        None => {
+                            return explicit_core_error_json(
+                                "invalid_params",
+                                Some("invalid_params"),
+                                method,
+                                "expected_core_target must be unix:<pid>:<dev>:<ino>:<core_id>",
+                                "not_delivered",
+                            );
+                        }
+                    };
+                    Some((raw.as_str(), parsed))
+                }
+                Some(_) => {
+                    return explicit_core_error_json(
+                        "invalid_params",
+                        Some("invalid_params"),
+                        method,
+                        "expected_core_target must be a non-empty string",
+                        "not_delivered",
+                    );
+                }
             };
+            let mut client =
+                match resolve_explicit_core_client(selection, admitted_core_client, method) {
+                    Ok(client) => client,
+                    Err(err) => return err,
+                };
+            if let Some((_, parsed_target)) = expected_target {
+                client.pre_hello_expected_target = Some(parsed_target);
+            }
             let call_timeout = client.timeout;
             match client.with_negotiated_session_budget_with_phase(
                 call_timeout,
@@ -2414,6 +2446,18 @@ pub fn herdr_core_explicit_readonly_call(
                 |hello, peer_pid, stream| {
                     hc_require_method(&hello, "terminal.get")
                         .map_err(HcSessionFailure::pre_business)?;
+                    let mut c = client.clone();
+                    c.admitted_peer_pid = peer_pid;
+                    let target_ref = c.advisory_target_ref(hello.core_id.as_deref());
+                    if let Some((expected_raw, _)) = expected_target
+                        && target_ref.as_deref() != Some(expected_raw)
+                    {
+                        return Err(HcSessionFailure::pre_business(HerdrCoreError {
+                            code: "herdr_core_target_changed".to_owned(),
+                            kind: Some("core_target_changed".to_owned()),
+                            message: "the Core listener target differs from expected_core_target; terminal.get was not delivered".to_owned(),
+                        }));
+                    }
                     let raw = rpc_call_line(
                         stream,
                         &client.socket_path,
@@ -2422,9 +2466,6 @@ pub fn herdr_core_explicit_readonly_call(
                         call_timeout,
                     )
                     .map_err(HcSessionFailure::business_transport)?;
-                    let mut c = client.clone();
-                    c.admitted_peer_pid = peer_pid;
-                    let target_ref = c.advisory_target_ref(hello.core_id.as_deref());
                     Ok(json!({
                         "ok": true,
                         "runtime": "herdr-core",
@@ -4500,7 +4541,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn public_core_policy_gaps_fail_closed_before_contact_and_tui_stays_admitted() {
+    fn public_core_prompt_precheck_fails_closed_before_contact_and_tui_stays_admitted() {
         use std::os::unix::net::UnixListener;
 
         let socket = std::env::temp_dir().join(format!(
@@ -4515,24 +4556,39 @@ mod tests {
             source: "test",
             herdr_core_socket: Some(socket.clone()),
         };
+        let core_unconfigured = RuntimeBackendSelection {
+            backend: RuntimeBackend::HerdrCore,
+            source: "test",
+            herdr_core_socket: None,
+        };
         let tui = RuntimeBackendSelection {
             backend: RuntimeBackend::Tui,
             source: "test",
             herdr_core_socket: None,
         };
-        let prompt_rejection = match public_tool_route_for_selection("herdr_prompt", &core, None) {
-            Err(rejection) => rejection,
-            Ok(_) => panic!("herdr_prompt was admitted on herdr-core"),
-        };
-        assert_eq!(prompt_rejection["ok"], false);
-        assert_eq!(prompt_rejection["code"], "runtime_capability_unsupported");
-        assert_eq!(
-            prompt_rejection["required_capability"],
-            "prompt_task_tracking_and_identity"
-        );
-        assert_eq!(prompt_rejection["delivery_state"], "not_delivered");
-        assert_eq!(prompt_rejection["retryable"], false);
-        assert_eq!(prompt_rejection["fallback_allowed"], false);
+        let unconfigured =
+            match public_tool_route_for_selection("herdr_prompt", &core_unconfigured, None) {
+                Err(rejection) => rejection,
+                Ok(_) => panic!("herdr_prompt without socket was admitted on herdr-core"),
+            };
+        assert_eq!(unconfigured["ok"], false);
+        assert_eq!(unconfigured["code"], "herdr_core_socket_unconfigured");
+        assert_eq!(unconfigured["delivery_state"], "not_delivered");
+        assert_eq!(unconfigured["retryable"], false);
+        assert_eq!(unconfigured["fallback_allowed"], false);
+
+        let bad_target = json!("not-a-unix-target");
+        let target_rejection =
+            match public_tool_route_for_selection("herdr_prompt", &core, Some(&bad_target)) {
+                Err(rejection) => rejection,
+                Ok(_) => panic!("herdr_prompt with invalid target was admitted on herdr-core"),
+            };
+        assert_eq!(target_rejection["ok"], false);
+        assert_eq!(target_rejection["code"], "invalid_params");
+        assert_eq!(target_rejection["delivery_state"], "not_delivered");
+        assert_eq!(target_rejection["retryable"], false);
+        assert_eq!(target_rejection["fallback_allowed"], false);
+
         assert!(matches!(
             public_tool_route_for_selection("herdr_prompt", &tui, None),
             Ok(PublicToolRoute::Tui(_))
@@ -4634,6 +4690,8 @@ mod tests {
         assert!(caps.check_public_tool("herdr_prompt").is_ok());
         assert!(caps.terminal_list);
         assert!(caps.doc_get);
+        assert!(caps.terminal_get);
+        assert!(caps.terminal_send);
 
         let err = caps.check_public_tool("herdr_since").unwrap_err();
         assert_eq!(err["ok"], false);
@@ -4641,6 +4699,22 @@ mod tests {
         assert_eq!(err["runtime_backend"], "herdr-core");
         assert_eq!(err["fallback_allowed"], false);
         assert_eq!(err["retryable"], false);
+        assert_eq!(err["delivery_state"], "not_delivered");
+
+        let mut without_get = methods.clone();
+        without_get.remove("terminal.get");
+        let caps = RuntimeCapabilities::from_herdr_core_methods(&without_get);
+        assert!(!caps.terminal_get);
+        let err = caps.check_public_tool("herdr_prompt").unwrap_err();
+        assert_eq!(err["required_capability"], "terminal_get");
+        assert_eq!(err["delivery_state"], "not_delivered");
+
+        let mut without_send = methods.clone();
+        without_send.remove("terminal.send");
+        let caps = RuntimeCapabilities::from_herdr_core_methods(&without_send);
+        assert!(!caps.terminal_send);
+        let err = caps.check_public_tool("herdr_prompt").unwrap_err();
+        assert_eq!(err["required_capability"], "terminal_send");
         assert_eq!(err["delivery_state"], "not_delivered");
 
         let mut without_doc = methods.clone();
@@ -5248,8 +5322,9 @@ mod tests {
                 "herdr_fs_edit",
                 "herdr_fs_patch",
                 "herdr_fs_write",
+                "herdr_prompt",
             ],
-            "runtime-executed file mutation and exec routes on Core"
+            "runtime-executed file mutation, exec, and prompt routes on Core"
         );
         for tool in [
             "herdr_fs_read",
@@ -5369,7 +5444,7 @@ mod tests {
         );
         assert_eq!(
             core_public_route("herdr_prompt").map(|route| route.kind),
-            Some(CorePublicRouteKind::PromptTrackingUnsupported)
+            Some(CorePublicRouteKind::ServableMutating)
         );
     }
 
