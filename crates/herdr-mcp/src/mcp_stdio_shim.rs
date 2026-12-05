@@ -18,7 +18,10 @@
 //!   verifies `herdr_device_id`, `herdr_contract_epoch`,
 //!   `herdr_contract_hash`, `herdr_instance`, and a non-empty
 //!   `herdr_runtime_generation` (matching the expected installed generation
-//!   when configured). Missing `herdr_runtime_generation` is rejected.
+//!   when configured), and extracts the runtime's advertised
+//!   `*.client_request.v1` durable dedupe kinds via
+//!   `link::request_core::dedupe_kinds_from_discover`. Missing
+//!   `herdr_runtime_generation` is rejected.
 //! - Any other startup handshake failure or connection refusal exits
 //!   fail-closed before reading stdin. Automatic fallback to Edge on connect
 //!   refusal is intentionally deferred to a follow-up `#1094` slice.
@@ -42,15 +45,23 @@
 //!   Edge `/mcp` (device credential; the P0-b fallback mints a bound
 //!   `device:<id>` principal there).
 //! - The four write tools (`herdr_fs_write`/`herdr_fs_edit`/`herdr_fs_patch`/
-//!   `herdr_prompt`) forward to Edge until the P0-a durable dedupe capability
-//!   is negotiated. Calls that request waiting (`pane.wait_for_output` and
-//!   `herdr_prompt` with `wait`) apply `min(timeout_ms ?? 20_000, 20_000)` so
-//!   an absent or over-budget `timeout_ms` becomes `20_000`; a prompt without
-//!   `wait` never gets one invented, and non-integer `timeout_ms` values stay
-//!   untouched for runtime validation. Note: rewriting `timeout_ms` changes the
-//!   request fingerprint, so replaying the same `client_request_id` across
-//!   versions or paths may return `idempotency_conflict` (it will never
-//!   double-execute).
+//!   `herdr_prompt`) are negotiated per tool from discover's
+//!   `_meta.herdr_capabilities` (via `dedupe_kinds_from_discover`): when
+//!   `runtime_identity_fence.v1` is active and `<tool>.client_request.v1` is
+//!   advertised, that tool takes the loopback path and requires a caller
+//!   dedupe key (`client_request_id` for the three fs tools; `idempotency_key`
+//!   or `client_request_id`, mutually exclusive, for `herdr_prompt`). Missing
+//!   or invalid keys are refused locally (`delivery_state="not_delivered"`,
+//!   zero I/O) and never silently fall back to Edge. When a tool's dedupe kind
+//!   is not advertised (or discover fails / omits capabilities), that tool
+//!   keeps forwarding to Edge unchanged. Calls that request waiting
+//!   (`pane.wait_for_output` and `herdr_prompt` with `wait`) apply
+//!   `min(timeout_ms ?? 20_000, 20_000)` so an absent or over-budget
+//!   `timeout_ms` becomes `20_000`; a prompt without `wait` never gets one
+//!   invented, and non-integer `timeout_ms` values stay untouched for runtime
+//!   validation. Note: rewriting `timeout_ms` changes the request
+//!   fingerprint, so replaying the same `client_request_id` across versions or
+//!   paths may return `idempotency_conflict` (it will never double-execute).
 //! - A mutating `herdr_call` without `client_request_id`, or any `herdr_call`
 //!   carrying `idempotency_key`, is refused at the shim: the direct path has
 //!   no Edge replay ledger to dedupe it.
@@ -62,7 +73,7 @@
 //!   responses (even carrying a matching JSON-RPC error id), non-JSON bodies,
 //!   or invalid/mismatched JSON-RPC envelopes — returns
 //!   `delivery_state="unknown"`, `retryable=false` (echoing `client_request_id`
-//!   when present) and NEVER falls back to Edge.
+//!   or `idempotency_key` when present) and NEVER falls back to Edge.
 
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
@@ -74,6 +85,8 @@ use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 
 use crate::config::Config;
+use crate::durable_request_ledger::client_request_dispatch_tool_kind;
+use crate::link::request_core::dedupe_kinds_from_discover;
 use crate::mcp::RUNTIME_IDENTITY_FENCE_CAPABILITY;
 use crate::mcp_http::{EXPECTED_INSTANCE_HEADER, EXPECTED_RUNTIME_GENERATION_HEADER};
 use crate::paths::RuntimePaths;
@@ -88,9 +101,11 @@ const MAX_FRAME_BYTES: u64 = 16 * 1024 * 1024;
 /// Stdin lines above the frame cap are rejected without buffering the full line.
 const MAX_STDIN_LINE_BYTES: usize = MAX_FRAME_BYTES as usize;
 
-/// The four write tools that must reach Edge until the P0-a durable dedupe
-/// capability is merged AND negotiated on discover.
-const WRITE_TOOLS_FORWARDED_TO_EDGE: [&str; 4] = [
+/// The four write tools gated per tool on discover-advertised durable dedupe
+/// kinds (`<tool>.client_request.v1`); unadvertised tools keep forwarding to
+/// Edge.
+#[cfg(test)]
+const LOCAL_DEDUPE_WRITE_TOOLS: [&str; 4] = [
     "herdr_fs_write",
     "herdr_fs_edit",
     "herdr_fs_patch",
@@ -127,12 +142,18 @@ struct ShimConfig {
     /// `runtime_identity_fence.v1` is advertised; loopback calls then fail
     /// closed and Edge routes are unchanged.
     loopback_fast_path: bool,
+    /// Durable dedupe kinds (`*.client_request.v1`) advertised by the loopback
+    /// runtime on discover, parsed with
+    /// `link::request_core::dedupe_kinds_from_discover`. Empty until
+    /// `runtime_identity_fence.v1` and identity checks succeed.
+    advertised_dedupe_kinds: Vec<String>,
 }
 
 #[derive(Debug)]
 struct LoopbackHandshake {
     pinned_generation: String,
     fast_path: bool,
+    dedupe_kinds: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +241,7 @@ pub fn run(print_config: bool) -> Result<ExitCode, String> {
         contract_epoch: u64::from(identity.epoch),
         contract_hash: identity.hash,
         loopback_fast_path: false,
+        advertised_dedupe_kinds: Vec::new(),
     };
     if print_config {
         return print_client_config(&shim);
@@ -230,6 +252,7 @@ pub fn run(print_config: bool) -> Result<ExitCode, String> {
     let handshake =
         verify_loopback_identity(&loopback_client, &shim).map_err(|error| error.message)?;
     shim.loopback_fast_path = handshake.fast_path;
+    shim.advertised_dedupe_kinds = handshake.dedupe_kinds;
     if !handshake.fast_path {
         eprintln!(
             "herdr-mcp mcp-stdio: loopback fast path disabled ({RUNTIME_IDENTITY_FENCE_CAPABILITY} not advertised); loopback calls fail closed and Edge-bound calls are unchanged"
@@ -474,11 +497,8 @@ fn verify_loopback_identity(
     .map_err(|err| TransportError::not_delivered(err.retryable, err.message))?;
     verify_upstream_response(&body, false, &discover_id)
         .map_err(|err| TransportError::not_delivered(false, err.message))?;
-    let meta = body
-        .get("result")
-        .and_then(|result| result.get("_meta"))
-        .cloned()
-        .unwrap_or(Value::Null);
+    let result = body.get("result").unwrap_or(&Value::Null);
+    let meta = result.get("_meta").cloned().unwrap_or(Value::Null);
     let fence_supported = meta
         .get("herdr_capabilities")
         .and_then(Value::as_array)
@@ -490,6 +510,7 @@ fn verify_loopback_identity(
         return Ok(LoopbackHandshake {
             pinned_generation: String::new(),
             fast_path: false,
+            dedupe_kinds: Vec::new(),
         });
     }
     let advertised_device = meta.get("herdr_device_id").and_then(Value::as_str);
@@ -540,9 +561,11 @@ fn verify_loopback_identity(
             ),
         ));
     }
+    let dedupe_kinds = dedupe_kinds_from_discover(result);
     Ok(LoopbackHandshake {
         pinned_generation: advertised_generation.to_owned(),
         fast_path: true,
+        dedupe_kinds,
     })
 }
 
@@ -609,10 +632,11 @@ fn dispatch(
         ));
     }
     let is_notification = !obj.contains_key("id");
-    let client_request_id = extract_client_request_id(request);
+    let client_request_id = extract_argument_string(request, "client_request_id");
+    let idempotency_key = extract_argument_string(request, "idempotency_key");
 
     let route = if method == "tools/call" {
-        classify_tool_call(request, &shim.device_id)
+        classify_tool_call(request, shim)
     } else {
         Route::Loopback
     };
@@ -674,23 +698,22 @@ fn dispatch(
                 "delivery_state": error.delivery_state.as_str(),
                 "retryable": error.retryable,
             });
-            if let Some(crid) = client_request_id
-                && let Some(map) = data.as_object_mut()
-            {
-                map.insert("client_request_id".to_owned(), Value::String(crid));
+            if let Some(map) = data.as_object_mut() {
+                if let Some(crid) = client_request_id {
+                    map.insert("client_request_id".to_owned(), Value::String(crid));
+                }
+                if let Some(idem) = idempotency_key {
+                    map.insert("idempotency_key".to_owned(), Value::String(idem));
+                }
             }
             jsonrpc_error(request_id, -32603, &error.message, Some(data))
         }
     })
 }
 
-fn extract_client_request_id(request: &Value) -> Option<String> {
+fn extract_argument_string(request: &Value, field: &str) -> Option<String> {
     call_arguments(request)
-        .and_then(|args| {
-            args.get("client_request_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
+        .and_then(|args| args.get(field).and_then(Value::as_str).map(str::to_owned))
         .filter(|value| !value.is_empty())
 }
 
@@ -719,7 +742,7 @@ fn call_arguments(request: &Value) -> Option<serde_json::Map<String, Value>> {
     value.as_object().cloned()
 }
 
-fn classify_tool_call(request: &Value, local_device_id: &str) -> Route {
+fn classify_tool_call(request: &Value, shim: &ShimConfig) -> Route {
     let params = request.get("params").cloned().unwrap_or(Value::Null);
     let raw_name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let name = crate::mcp::canonical_tool_name(raw_name);
@@ -731,14 +754,15 @@ fn classify_tool_call(request: &Value, local_device_id: &str) -> Route {
         match device_value {
             Value::Null => {}
             Value::String(device) => {
-                if !device.trim().is_empty() && device != local_device_id {
+                if !device.trim().is_empty() && *device != shim.device_id {
                     return Route::Reject(json!({
                         "ok": false,
                         "code": "cross_device_not_supported",
                         "retryable": false,
                         "delivery_state": "not_delivered",
                         "message": format!(
-                            "mcp-stdio only serves local enrolled device '{local_device_id}'; target '{device}' via the Edge MCP endpoint"
+                            "mcp-stdio only serves local enrolled device '{}'; target '{device}' via the Edge MCP endpoint",
+                            shim.device_id
                         ),
                     }));
                 }
@@ -757,8 +781,16 @@ fn classify_tool_call(request: &Value, local_device_id: &str) -> Route {
     if name == "herdr_devices" {
         return Route::EdgeDevices;
     }
-    if WRITE_TOOLS_FORWARDED_TO_EDGE.contains(&name) {
-        return Route::EdgeMcp;
+    if let Some(dedupe_kind) = client_request_dispatch_tool_kind(name) {
+        let loopback_dedupe_advertised = shim.loopback_fast_path
+            && shim
+                .advertised_dedupe_kinds
+                .iter()
+                .any(|kind| kind == dedupe_kind);
+        if !loopback_dedupe_advertised {
+            return Route::EdgeMcp;
+        }
+        return validate_local_write_dedupe_key(name, arguments.as_ref());
     }
     if name != "herdr_call" {
         return Route::Loopback;
@@ -798,6 +830,113 @@ fn classify_tool_call(request: &Value, local_device_id: &str) -> Route {
         }));
     }
     Route::Loopback
+}
+
+/// Loopback write calls require the caller's durable dedupe key:
+/// `client_request_id` for `herdr_fs_write`/`edit`/`patch`, and
+/// `idempotency_key` (or `client_request_id`, mutually exclusive) for
+/// `herdr_prompt`. Missing or invalid keys are refused locally without I/O and
+/// never silently fall back to Edge.
+fn validate_local_write_dedupe_key(
+    name: &str,
+    arguments: Option<&serde_json::Map<String, Value>>,
+) -> Route {
+    if name == "herdr_prompt" {
+        let idem = arguments
+            .and_then(|args| args.get("idempotency_key"))
+            .filter(|value| !value.is_null());
+        let crid = arguments
+            .and_then(|args| args.get("client_request_id"))
+            .filter(|value| !value.is_null());
+        if idem.is_some() && crid.is_some() {
+            return Route::Reject(json!({
+                "ok": false,
+                "code": "invalid_params",
+                "retryable": false,
+                "delivery_state": "not_delivered",
+                "message": "client_request_id and idempotency_key are mutually exclusive; submit exactly one idempotency key",
+            }));
+        }
+        if let Some(value) = idem {
+            return match value.as_str() {
+                Some(key) if !key.trim().is_empty() => Route::Loopback,
+                Some(_) => Route::Reject(json!({
+                    "ok": false,
+                    "code": "idempotency_key_required",
+                    "retryable": false,
+                    "delivery_state": "not_delivered",
+                    "message": "herdr_prompt on the direct path requires a non-empty idempotency_key for durable dedupe",
+                })),
+                None => Route::Reject(json!({
+                    "ok": false,
+                    "code": "invalid_params",
+                    "retryable": false,
+                    "delivery_state": "not_delivered",
+                    "message": "herdr_prompt idempotency_key must be a string",
+                })),
+            };
+        }
+        if let Some(value) = crid {
+            return match value.as_str() {
+                Some(key) if !key.trim().is_empty() => Route::Loopback,
+                Some(_) => Route::Reject(json!({
+                    "ok": false,
+                    "code": "client_request_id_required",
+                    "retryable": false,
+                    "delivery_state": "not_delivered",
+                    "message": "herdr_prompt on the direct path requires a non-empty client_request_id or idempotency_key for durable dedupe",
+                })),
+                None => Route::Reject(json!({
+                    "ok": false,
+                    "code": "invalid_params",
+                    "retryable": false,
+                    "delivery_state": "not_delivered",
+                    "message": "herdr_prompt client_request_id must be a string",
+                })),
+            };
+        }
+        return Route::Reject(json!({
+            "ok": false,
+            "code": "idempotency_key_required",
+            "retryable": false,
+            "delivery_state": "not_delivered",
+            "message": "herdr_prompt on the direct path requires idempotency_key (or client_request_id) for durable dedupe",
+        }));
+    }
+
+    let crid = arguments
+        .and_then(|args| args.get("client_request_id"))
+        .filter(|value| !value.is_null());
+    match crid {
+        Some(value) => match value.as_str() {
+            Some(key) if !key.trim().is_empty() => Route::Loopback,
+            Some(_) => Route::Reject(json!({
+                "ok": false,
+                "code": "client_request_id_required",
+                "retryable": false,
+                "delivery_state": "not_delivered",
+                "message": format!(
+                    "{name} on the direct path requires a non-empty client_request_id for durable dedupe"
+                ),
+            })),
+            None => Route::Reject(json!({
+                "ok": false,
+                "code": "invalid_params",
+                "retryable": false,
+                "delivery_state": "not_delivered",
+                "message": format!("{name} client_request_id must be a string"),
+            })),
+        },
+        None => Route::Reject(json!({
+            "ok": false,
+            "code": "client_request_id_required",
+            "retryable": false,
+            "delivery_state": "not_delivered",
+            "message": format!(
+                "{name} on the direct path requires client_request_id for durable dedupe"
+            ),
+        })),
+    }
 }
 
 /// Enforce `min(timeout_ms ?? 20_000, 20_000)` on calls that request waiting:
@@ -1266,7 +1405,7 @@ mod tests {
     const PINNED_GEN: &str = "rust-gen-1";
 
     fn route(request: &Value) -> Route {
-        classify_tool_call(request, LOCAL)
+        classify_tool_call(request, &test_shim("http://127.0.0.1:1/mcp".to_owned()))
     }
 
     fn call(name: &str, arguments: Value) -> Value {
@@ -1289,6 +1428,7 @@ mod tests {
             contract_epoch: 6,
             contract_hash: "hash-abc".to_owned(),
             loopback_fast_path: true,
+            advertised_dedupe_kinds: Vec::new(),
         }
     }
 
@@ -1341,7 +1481,7 @@ mod tests {
 
     #[test]
     fn write_tools_route_to_edge() {
-        for tool in WRITE_TOOLS_FORWARDED_TO_EDGE {
+        for tool in LOCAL_DEDUPE_WRITE_TOOLS {
             assert!(matches!(route(&call(tool, json!({}))), Route::EdgeMcp));
         }
     }
@@ -2199,5 +2339,687 @@ mod tests {
             writer.writes, 1,
             "loop must stop on first stdout broken pipe"
         );
+    }
+
+    fn read_http_request_and_body(
+        stream: &mut std::net::TcpStream,
+    ) -> Option<(Vec<String>, Vec<u8>)> {
+        let mut reader = BufReader::new(stream.try_clone().ok()?);
+        let mut headers = Vec::new();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).ok()?;
+            if n == 0 {
+                return None;
+            }
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+            headers.push(trimmed.to_ascii_lowercase());
+        }
+        let mut body_buf = vec![0u8; content_length];
+        reader.read_exact(&mut body_buf).ok()?;
+        Some((headers, body_buf))
+    }
+
+    struct FakeServer {
+        addr: std::net::SocketAddr,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeServer {
+        fn spawn<F>(mut handler: F) -> Self
+        where
+            F: FnMut(Vec<String>, Value, &mut std::net::TcpStream) + Send + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_flag = std::sync::Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let Some((headers, body_bytes)) = read_http_request_and_body(&mut stream)
+                    else {
+                        continue;
+                    };
+                    let body: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+                    handler(headers, body, &mut stream);
+                }
+            });
+            Self {
+                addr,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn stop(mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(handle) = self.handle.take() {
+                handle.join().unwrap();
+            }
+        }
+    }
+
+    fn discover_with_caps(caps: Value) -> Value {
+        let mut doc = discover_ok_json(LOCAL, "default", Some(PINNED_GEN));
+        doc["result"]["_meta"]["herdr_capabilities"] = caps;
+        doc
+    }
+
+    fn parse_tool_error_payload(resp: &Value) -> Value {
+        assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn advertised_write_dedupe_routes_per_tool_to_loopback_and_falls_back_to_edge_when_absent() {
+        use std::sync::{Arc, Mutex};
+
+        type RecordedCalls = Arc<Mutex<Vec<(Vec<String>, Value)>>>;
+
+        let loopback_caps: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(Some(json!([
+            RUNTIME_IDENTITY_FENCE_CAPABILITY,
+            "herdr_fs_write.client_request.v1",
+            "herdr_fs_edit.client_request.v1",
+            "herdr_fs_patch.client_request.v1",
+            "herdr_prompt.client_request.v1",
+            "non_dedupe.capability",
+        ]))));
+        let discover_status_500 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let loopback_tool_calls: RecordedCalls = Arc::new(Mutex::new(Vec::new()));
+        let edge_calls: RecordedCalls = Arc::new(Mutex::new(Vec::new()));
+
+        let lb_caps_srv = Arc::clone(&loopback_caps);
+        let lb_500_srv = Arc::clone(&discover_status_500);
+        let lb_calls_srv = Arc::clone(&loopback_tool_calls);
+        let loopback = FakeServer::spawn(move |headers, body, stream| {
+            if body.get("method").and_then(Value::as_str) == Some("server/discover") {
+                if lb_500_srv.load(std::sync::atomic::Ordering::Acquire) {
+                    let err = json!({"jsonrpc": "2.0", "id": body["id"], "error": {"code": -32603, "message": "boom"}}).to_string();
+                    let _ = stream
+                        .write_all(http_response("500 Internal Server Error", "", &err).as_bytes());
+                    return;
+                }
+                let caps = lb_caps_srv.lock().unwrap().clone();
+                let mut doc = discover_ok_json(LOCAL, "default", Some(PINNED_GEN));
+                match caps {
+                    Some(value) => doc["result"]["_meta"]["herdr_capabilities"] = value,
+                    None => {
+                        doc["result"]["_meta"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("herdr_capabilities");
+                    }
+                }
+                let _ = stream.write_all(http_response("200 OK", "", &doc.to_string()).as_bytes());
+                return;
+            }
+            let tool_name = body
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            lb_calls_srv.lock().unwrap().push((headers, body.clone()));
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"via": "loopback", "tool": tool_name},
+            });
+            let _ = stream.write_all(http_response("200 OK", "", &resp.to_string()).as_bytes());
+        });
+
+        let edge_calls_srv = Arc::clone(&edge_calls);
+        let edge = FakeServer::spawn(move |headers, body, stream| {
+            let tool_name = body
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            edge_calls_srv.lock().unwrap().push((headers, body.clone()));
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"via": "edge", "tool": tool_name},
+            });
+            let _ = stream.write_all(http_response("200 OK", "", &resp.to_string()).as_bytes());
+        });
+
+        let loopback_client = build_loopback_client().unwrap();
+        let edge_client = build_edge_client().unwrap();
+        let make_shim = || {
+            let mut shim = test_shim(format!("http://{}/mcp", loopback.addr));
+            shim.edge_origin = Some(format!("http://{}", edge.addr));
+            shim.device_secret = Some("secret".to_owned());
+            shim
+        };
+
+        // (1) All 4 write dedupe kinds advertised -> all 4 go loopback, Edge receives nothing.
+        let mut shim = make_shim();
+        let handshake = verify_loopback_identity(&loopback_client, &shim).unwrap();
+        assert!(handshake.fast_path);
+        assert_eq!(
+            handshake.dedupe_kinds,
+            vec![
+                "herdr_fs_write.client_request.v1",
+                "herdr_fs_edit.client_request.v1",
+                "herdr_fs_patch.client_request.v1",
+                "herdr_prompt.client_request.v1",
+            ]
+        );
+        shim.loopback_fast_path = handshake.fast_path;
+        shim.advertised_dedupe_kinds = handshake.dedupe_kinds;
+
+        for (tool, args) in [
+            (
+                "herdr_fs_write",
+                json!({"path": "/tmp/a", "content": "hi", "client_request_id": "cr_w1"}),
+            ),
+            (
+                "herdr_fs_edit",
+                json!({"path": "/tmp/a", "old": "hi", "new": "yo", "client_request_id": "cr_e1"}),
+            ),
+            (
+                "herdr_fs_patch",
+                json!({"path": "/tmp/a", "patch": "@@", "client_request_id": "cr_p1"}),
+            ),
+            (
+                "herdr_prompt",
+                json!({"target": "tui:w1:p1", "text": "go", "idempotency_key": "idem_1", "wait": {"timeout_ms": 60_000}}),
+            ),
+            (
+                "herdr_prompt",
+                json!({"target": "tui:w1:p1", "text": "go2", "client_request_id": "cr_pr2"}),
+            ),
+        ] {
+            let resp = dispatch(
+                &loopback_client,
+                &edge_client,
+                &shim,
+                &handshake.pinned_generation,
+                &call(tool, args),
+            )
+            .unwrap();
+            assert_eq!(resp["result"]["via"], json!("loopback"), "{tool}: {resp}");
+        }
+        assert!(
+            edge_calls.lock().unwrap().is_empty(),
+            "Edge must receive zero requests when write kinds are advertised"
+        );
+        {
+            let recorded = loopback_tool_calls.lock().unwrap();
+            assert_eq!(recorded.len(), 5);
+            for (headers, _) in recorded.iter() {
+                assert!(
+                    headers
+                        .iter()
+                        .any(|h| h == "x-herdr-expected-instance: default")
+                        && headers
+                            .iter()
+                            .any(|h| h == "x-herdr-expected-runtime-generation: rust-gen-1"),
+                    "loopback write must carry identity fence headers: {headers:?}"
+                );
+            }
+            // Prompt with wait >20s is clamped to 20s; prompt without wait stays untouched.
+            assert_eq!(
+                recorded[3].1.pointer("/params/arguments/wait/timeout_ms"),
+                Some(&json!(20_000))
+            );
+            assert!(recorded[4].1.pointer("/params/arguments/wait").is_none());
+        }
+        loopback_tool_calls.lock().unwrap().clear();
+
+        // (5) Per-tool granularity: advertise herdr_fs_write only -> fs_write goes loopback, other 3 go Edge.
+        *loopback_caps.lock().unwrap() = Some(json!([
+            RUNTIME_IDENTITY_FENCE_CAPABILITY,
+            "herdr_fs_write.client_request.v1",
+        ]));
+        let mut shim_partial = make_shim();
+        let hs_partial = verify_loopback_identity(&loopback_client, &shim_partial).unwrap();
+        assert_eq!(
+            hs_partial.dedupe_kinds,
+            vec!["herdr_fs_write.client_request.v1"]
+        );
+        shim_partial.loopback_fast_path = hs_partial.fast_path;
+        shim_partial.advertised_dedupe_kinds = hs_partial.dedupe_kinds;
+
+        let write_resp = dispatch(
+            &loopback_client,
+            &edge_client,
+            &shim_partial,
+            &hs_partial.pinned_generation,
+            &call(
+                "herdr_fs_write",
+                json!({"path": "/tmp/a", "content": "x", "client_request_id": "cr_only_write"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(write_resp["result"]["via"], json!("loopback"));
+        assert!(edge_calls.lock().unwrap().is_empty());
+
+        for (tool, args) in [
+            ("herdr_fs_edit", json!({"path": "/tmp/a"})),
+            (
+                "herdr_fs_patch",
+                json!({"path": "/tmp/a", "client_request_id": "cr_patch_edge"}),
+            ),
+            (
+                "herdr_prompt",
+                json!({"target": "tui:w1:p1", "text": "hi", "idempotency_key": "idem_edge"}),
+            ),
+        ] {
+            let resp = dispatch(
+                &loopback_client,
+                &edge_client,
+                &shim_partial,
+                &hs_partial.pinned_generation,
+                &call(tool, args),
+            )
+            .unwrap();
+            assert_eq!(resp["result"]["via"], json!("edge"), "{tool}: {resp}");
+        }
+        assert_eq!(loopback_tool_calls.lock().unwrap().len(), 1);
+        assert_eq!(edge_calls.lock().unwrap().len(), 3);
+        loopback_tool_calls.lock().unwrap().clear();
+        edge_calls.lock().unwrap().clear();
+
+        // (2a) No write kinds advertised (fence only) -> Edge path byte-identical to today.
+        *loopback_caps.lock().unwrap() = Some(json!([RUNTIME_IDENTITY_FENCE_CAPABILITY]));
+        let mut shim_none = make_shim();
+        let hs_none = verify_loopback_identity(&loopback_client, &shim_none).unwrap();
+        assert!(hs_none.fast_path);
+        assert!(hs_none.dedupe_kinds.is_empty());
+        shim_none.loopback_fast_path = hs_none.fast_path;
+        shim_none.advertised_dedupe_kinds = hs_none.dedupe_kinds;
+
+        let prompt_edge_req = call(
+            "herdr_prompt",
+            json!({"target": "tui:w1:p1", "text": "edge", "wait": {"timeout_ms": 45_000}}),
+        );
+        for req in [
+            call("herdr_fs_write", json!({"path": "/tmp/a", "content": "e"})),
+            call("herdr_fs_edit", json!({"path": "/tmp/a"})),
+            call("herdr_fs_patch", json!({"path": "/tmp/a"})),
+            prompt_edge_req.clone(),
+        ] {
+            let resp = dispatch(
+                &loopback_client,
+                &edge_client,
+                &shim_none,
+                &hs_none.pinned_generation,
+                &req,
+            )
+            .unwrap();
+            assert_eq!(resp["result"]["via"], json!("edge"));
+        }
+        assert!(loopback_tool_calls.lock().unwrap().is_empty());
+        {
+            let recorded = edge_calls.lock().unwrap();
+            assert_eq!(recorded.len(), 4);
+            // Edge payload for fs_write is identical to the input frame; prompt wait is clamped to 20s.
+            assert_eq!(
+                recorded[0].1,
+                call("herdr_fs_write", json!({"path": "/tmp/a", "content": "e"}))
+            );
+            assert_eq!(recorded[3].1, clamp_direct_wait(&prompt_edge_req));
+        }
+        edge_calls.lock().unwrap().clear();
+
+        // (2b) Missing herdr_capabilities OR write kind without identity fence -> Edge, no loopback writes.
+        for caps in [None, Some(json!(["herdr_fs_write.client_request.v1"]))] {
+            *loopback_caps.lock().unwrap() = caps;
+            let mut shim_unfed = make_shim();
+            let hs = verify_loopback_identity(&loopback_client, &shim_unfed).unwrap();
+            assert!(!hs.fast_path);
+            assert!(hs.dedupe_kinds.is_empty());
+            shim_unfed.loopback_fast_path = hs.fast_path;
+            shim_unfed.advertised_dedupe_kinds = hs.dedupe_kinds;
+            let resp = dispatch(
+                &loopback_client,
+                &edge_client,
+                &shim_unfed,
+                &hs.pinned_generation,
+                &call(
+                    "herdr_fs_write",
+                    json!({"path": "/tmp/a", "content": "e", "client_request_id": "cr_unfed"}),
+                ),
+            )
+            .unwrap();
+            assert_eq!(resp["result"]["via"], json!("edge"));
+        }
+        assert!(loopback_tool_calls.lock().unwrap().is_empty());
+        assert_eq!(edge_calls.lock().unwrap().len(), 2);
+        edge_calls.lock().unwrap().clear();
+
+        // (2c) Discover failure -> Err(NotDelivered) and unnegotiated shim keeps writes on Edge.
+        discover_status_500.store(true, std::sync::atomic::Ordering::Release);
+        let shim_failed = make_shim();
+        let err = verify_loopback_identity(&loopback_client, &shim_failed)
+            .expect_err("HTTP 500 discover must fail");
+        assert_eq!(err.delivery_state, DeliveryState::NotDelivered);
+        assert!(shim_failed.advertised_dedupe_kinds.is_empty());
+        let resp = dispatch(
+            &loopback_client,
+            &edge_client,
+            &shim_failed,
+            PINNED_GEN,
+            &call("herdr_fs_write", json!({"path": "/tmp/a", "content": "e"})),
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["via"], json!("edge"));
+        assert!(loopback_tool_calls.lock().unwrap().is_empty());
+        assert_eq!(edge_calls.lock().unwrap().len(), 1);
+
+        loopback.stop();
+        edge.stop();
+    }
+
+    #[test]
+    fn loopback_write_requires_dedupe_key_and_post_send_failure_is_unknown_with_replay() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let loopback_tool_hits = Arc::new(AtomicUsize::new(0));
+        let edge_hits = Arc::new(AtomicUsize::new(0));
+        let exec_count = Arc::new(AtomicUsize::new(0));
+        let ledger: Arc<Mutex<HashMap<(String, String), Value>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let lb_hits_srv = Arc::clone(&loopback_tool_hits);
+        let exec_srv = Arc::clone(&exec_count);
+        let ledger_srv = Arc::clone(&ledger);
+        let loopback = FakeServer::spawn(move |_headers, body, stream| {
+            if body.get("method").and_then(Value::as_str) == Some("server/discover") {
+                let doc = discover_with_caps(json!([
+                    RUNTIME_IDENTITY_FENCE_CAPABILITY,
+                    "herdr_fs_write.client_request.v1",
+                    "herdr_fs_edit.client_request.v1",
+                    "herdr_fs_patch.client_request.v1",
+                    "herdr_prompt.client_request.v1",
+                ]));
+                let _ = stream.write_all(http_response("200 OK", "", &doc.to_string()).as_bytes());
+                return;
+            }
+            lb_hits_srv.fetch_add(1, Ordering::AcqRel);
+            let tool = body
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let args = body
+                .pointer("/params/arguments")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let key = args
+                .get("client_request_id")
+                .or_else(|| args.get("idempotency_key"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+
+            let mut map = ledger_srv.lock().unwrap();
+            if let Some(original) = map.get(&(tool.clone(), key.clone())).cloned() {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": original,
+                });
+                let _ = stream.write_all(http_response("200 OK", "", &resp.to_string()).as_bytes());
+                return;
+            }
+            // First arrival: execute once, persist original outcome, then simulate post-send failure.
+            let seq = exec_srv.fetch_add(1, Ordering::AcqRel) + 1;
+            let original = json!({
+                "ok": true,
+                "tool": tool,
+                "seq": seq,
+                "wait_timeout_ms": args.pointer("/wait/timeout_ms").cloned().unwrap_or(Value::Null),
+            });
+            map.insert((tool.clone(), key), original);
+            drop(map);
+            if tool == "herdr_fs_write" {
+                // Drop connection without response (post-send disconnect).
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            } else {
+                // HTTP 500 after executing (post-send server error).
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "error": {"code": -32603, "message": "post-commit 500"},
+                })
+                .to_string();
+                let _ = stream
+                    .write_all(http_response("500 Internal Server Error", "", &err).as_bytes());
+            }
+        });
+
+        let edge_hits_srv = Arc::clone(&edge_hits);
+        let edge = FakeServer::spawn(move |_headers, body, stream| {
+            edge_hits_srv.fetch_add(1, Ordering::AcqRel);
+            let resp = json!({"jsonrpc": "2.0", "id": body["id"], "result": {"via": "edge"}});
+            let _ = stream.write_all(http_response("200 OK", "", &resp.to_string()).as_bytes());
+        });
+
+        let loopback_client = build_loopback_client().unwrap();
+        let edge_client = build_edge_client().unwrap();
+        let mut shim = test_shim(format!("http://{}/mcp", loopback.addr));
+        shim.edge_origin = Some(format!("http://{}", edge.addr));
+        shim.device_secret = Some("secret".to_owned());
+        let hs = verify_loopback_identity(&loopback_client, &shim).unwrap();
+        shim.loopback_fast_path = hs.fast_path;
+        shim.advertised_dedupe_kinds = hs.dedupe_kinds;
+
+        // (3) Loopback + missing/invalid/conflicting key -> refused at shim, zero I/O to both loopback and Edge.
+        for (req, expected_code) in [
+            (
+                call("herdr_fs_write", json!({"path": "/tmp/a", "content": "x"})),
+                "client_request_id_required",
+            ),
+            (
+                call(
+                    "herdr_fs_write",
+                    json!({"path": "/tmp/a", "content": "x", "client_request_id": null}),
+                ),
+                "client_request_id_required",
+            ),
+            (
+                call(
+                    "herdr_fs_write",
+                    json!({"path": "/tmp/a", "content": "x", "client_request_id": "   "}),
+                ),
+                "client_request_id_required",
+            ),
+            (
+                call(
+                    "herdr_fs_write",
+                    json!({"path": "/tmp/a", "content": "x", "client_request_id": 42}),
+                ),
+                "invalid_params",
+            ),
+            (
+                call(
+                    "herdr_fs_write",
+                    json!({"path": "/tmp/a", "content": "x", "idempotency_key": "wrong_key"}),
+                ),
+                "client_request_id_required",
+            ),
+            (
+                call("herdr_fs_edit", json!({"path": "/tmp/a"})),
+                "client_request_id_required",
+            ),
+            (
+                call("herdr_fs_patch", json!({"path": "/tmp/a"})),
+                "client_request_id_required",
+            ),
+            (
+                call("herdr_prompt", json!({"target": "tui:w1:p1", "text": "hi"})),
+                "idempotency_key_required",
+            ),
+            (
+                call(
+                    "herdr_prompt",
+                    json!({"target": "tui:w1:p1", "text": "hi", "idempotency_key": null}),
+                ),
+                "idempotency_key_required",
+            ),
+            (
+                call(
+                    "herdr_prompt",
+                    json!({"target": "tui:w1:p1", "text": "hi", "idempotency_key": ""}),
+                ),
+                "idempotency_key_required",
+            ),
+            (
+                call(
+                    "herdr_prompt",
+                    json!({"target": "tui:w1:p1", "text": "hi", "idempotency_key": 7}),
+                ),
+                "invalid_params",
+            ),
+            (
+                call(
+                    "herdr_prompt",
+                    json!({
+                        "target": "tui:w1:p1",
+                        "text": "hi",
+                        "idempotency_key": "k1",
+                        "client_request_id": "cr1",
+                    }),
+                ),
+                "invalid_params",
+            ),
+        ] {
+            let resp = dispatch(
+                &loopback_client,
+                &edge_client,
+                &shim,
+                &hs.pinned_generation,
+                &req,
+            )
+            .unwrap();
+            let payload = parse_tool_error_payload(&resp);
+            assert_eq!(payload["ok"], json!(false), "{req}: {payload}");
+            assert_eq!(payload["code"], json!(expected_code), "{req}: {payload}");
+            assert_eq!(
+                payload["delivery_state"],
+                json!("not_delivered"),
+                "{req}: {payload}"
+            );
+            assert_eq!(payload["retryable"], json!(false), "{req}: {payload}");
+        }
+        assert_eq!(
+            loopback_tool_hits.load(Ordering::Acquire),
+            0,
+            "missing-key refusal must perform zero loopback I/O"
+        );
+        assert_eq!(
+            edge_hits.load(Ordering::Acquire),
+            0,
+            "missing-key refusal must never silently fall back to Edge"
+        );
+
+        // (4a) Post-send disconnect on loopback herdr_fs_write -> unknown, no Edge fallback,
+        // same-key replay returns the original result without re-executing.
+        let write_req = call(
+            "herdr_fs_write",
+            json!({"path": "/tmp/a", "content": "once", "client_request_id": "cr_replay_1"}),
+        );
+        let first_write = dispatch(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &write_req,
+        )
+        .unwrap();
+        assert_eq!(
+            first_write["error"]["data"]["delivery_state"],
+            json!("unknown")
+        );
+        assert_eq!(first_write["error"]["data"]["retryable"], json!(false));
+        assert_eq!(
+            first_write["error"]["data"]["client_request_id"],
+            json!("cr_replay_1")
+        );
+        assert_eq!(edge_hits.load(Ordering::Acquire), 0);
+        assert_eq!(exec_count.load(Ordering::Acquire), 1);
+
+        let replayed_write = dispatch(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &write_req,
+        )
+        .unwrap();
+        assert_eq!(replayed_write["result"]["ok"], json!(true));
+        assert_eq!(replayed_write["result"]["seq"], json!(1));
+        assert_eq!(exec_count.load(Ordering::Acquire), 1);
+        assert_eq!(edge_hits.load(Ordering::Acquire), 0);
+
+        // (4b) Post-send 500 on loopback herdr_prompt with wait -> unknown (clamped to 20s),
+        // no Edge fallback, same-key replay returns the original result.
+        let prompt_req = call(
+            "herdr_prompt",
+            json!({
+                "target": "tui:w1:p1",
+                "text": "once",
+                "idempotency_key": "idem_replay_1",
+                "wait": {"timeout_ms": 60_000},
+            }),
+        );
+        let first_prompt = dispatch(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &prompt_req,
+        )
+        .unwrap();
+        assert_eq!(
+            first_prompt["error"]["data"]["delivery_state"],
+            json!("unknown")
+        );
+        assert_eq!(first_prompt["error"]["data"]["retryable"], json!(false));
+        assert_eq!(
+            first_prompt["error"]["data"]["idempotency_key"],
+            json!("idem_replay_1")
+        );
+        assert_eq!(edge_hits.load(Ordering::Acquire), 0);
+        assert_eq!(exec_count.load(Ordering::Acquire), 2);
+
+        let replayed_prompt = dispatch(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            &hs.pinned_generation,
+            &prompt_req,
+        )
+        .unwrap();
+        assert_eq!(replayed_prompt["result"]["ok"], json!(true));
+        assert_eq!(replayed_prompt["result"]["seq"], json!(2));
+        assert_eq!(replayed_prompt["result"]["wait_timeout_ms"], json!(20_000));
+        assert_eq!(exec_count.load(Ordering::Acquire), 2);
+        assert_eq!(edge_hits.load(Ordering::Acquire), 0);
+
+        loopback.stop();
+        edge.stop();
     }
 }
