@@ -41,6 +41,7 @@ const V105_PUBLISHED_RUNTIME_EPOCH: u64 = 3;
 const V105_PUBLISHED_RUNTIME_HASH: &str =
     "sha256:05350993b3e964ab28c8b586c3fdbffa5fa615025bc7f3e93eb6aa960c901fc5";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+const PAIRING_PREFLIGHT_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const DEVICE_FLOW_MAX: Duration = Duration::from_secs(300);
 const TEMP_OPERATOR_TTL: Duration = Duration::from_secs(10 * 60);
 const CLOUDFLARE_DOH_HOST: &str = "cloudflare-dns.com";
@@ -342,6 +343,168 @@ impl EdgeHttpClient {
             .map_err(|error| format!("cannot create bootstrap Edge client: {error}"))?;
         Ok(Self { client })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EdgePreflightFailureKind {
+    /// Network unreachable before any TLS/HTTP exchange with Edge completed:
+    /// connect timeout, connection refused, host/network unreachable, or DNS failure.
+    UnreachableBeforeSend,
+    /// TLS certificate verification or handshake failure. Never fall back to relay.
+    TlsFailure,
+    /// Edge responded with HTTP 3xx/4xx/5xx or failed health validation. Never fall back to relay.
+    HttpOrValidation,
+    /// Other client/transport error not proven to have failed before sending.
+    OtherTransport,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct EdgePreflightError {
+    pub(crate) kind: EdgePreflightFailureKind,
+    pub(crate) message: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PairingClientOptions {
+    pub(crate) connect_timeout: Duration,
+    pub(crate) request_timeout: Duration,
+    pub(crate) allow_system_fallbacks: bool,
+    #[cfg(test)]
+    pub(crate) extra_root_ca_pem: Option<Vec<u8>>,
+    #[cfg(test)]
+    pub(crate) dns_overrides: Vec<(String, Vec<SocketAddr>)>,
+}
+
+impl PairingClientOptions {
+    pub(crate) fn production() -> Self {
+        Self {
+            connect_timeout: PAIRING_PREFLIGHT_CONNECT_TIMEOUT,
+            request_timeout: HTTP_TIMEOUT,
+            allow_system_fallbacks: true,
+            #[cfg(test)]
+            extra_root_ca_pem: None,
+            #[cfg(test)]
+            dns_overrides: Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn build_pairing_http_client(
+    options: &PairingClientOptions,
+) -> Result<reqwest::blocking::Client, String> {
+    build_pairing_http_client_with(None, None, options)
+}
+
+fn build_pairing_http_client_with(
+    proxy_url: Option<&str>,
+    resolved_host: Option<(&str, &[IpAddr])>,
+    options: &PairingClientOptions,
+) -> Result<reqwest::blocking::Client, String> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .connect_timeout(options.connect_timeout)
+        .timeout(options.request_timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    if proxy_url.is_none() {
+        builder = builder.no_proxy();
+    }
+    if let Some(proxy_url) = proxy_url {
+        let proxy = reqwest::Proxy::all(proxy_url)
+            .map_err(|error| format!("cannot configure pairing Edge proxy: {error}"))?;
+        builder = builder.proxy(proxy);
+    }
+    if let Some((host, ips)) = resolved_host {
+        if ips.is_empty() {
+            return Err("trusted DNS returned no usable Worker address".to_owned());
+        }
+        let addrs = ips
+            .iter()
+            .copied()
+            .map(|ip| SocketAddr::new(ip, 443))
+            .collect::<Vec<_>>();
+        builder = builder.resolve_to_addrs(host, &addrs);
+    }
+    #[cfg(test)]
+    {
+        if let Some(ca_pem) = options.extra_root_ca_pem.as_deref() {
+            let cert = reqwest::Certificate::from_pem(ca_pem)
+                .map_err(|error| format!("cannot load test root CA certificate: {error}"))?;
+            builder = builder.add_root_certificate(cert);
+        }
+        for (host, addrs) in &options.dns_overrides {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+    }
+    builder
+        .build()
+        .map_err(|error| format!("cannot create pairing HTTP client: {error}"))
+}
+
+fn error_chain_has_tls_failure(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(source) = current {
+        if source.downcast_ref::<rustls::Error>().is_some() {
+            return true;
+        }
+        if let Some(io_err) = source.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io_err.get_ref()
+            && inner.downcast_ref::<rustls::Error>().is_some()
+        {
+            return true;
+        }
+        let message = source.to_string().to_ascii_lowercase();
+        if message.contains("invalid peer certificate")
+            || message.contains("unknownissuer")
+            || message.contains("unknown issuer")
+            || message.contains("notvalidforname")
+            || message.contains("not valid for name")
+            || message.contains("certificate")
+            || message.contains("tls handshake")
+            || message.contains("received fatal alert")
+            || message.contains("invalid tls")
+        {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
+
+pub(crate) fn classify_reqwest_error(error: &reqwest::Error) -> EdgePreflightFailureKind {
+    if error_chain_has_tls_failure(error) {
+        return EdgePreflightFailureKind::TlsFailure;
+    }
+    if error.is_connect() {
+        if error.is_timeout() {
+            return EdgePreflightFailureKind::UnreachableBeforeSend;
+        }
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+        while let Some(source) = current {
+            if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
+                match io_err.kind() {
+                    std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::AddrNotAvailable
+                    | std::io::ErrorKind::TimedOut => {
+                        return EdgePreflightFailureKind::UnreachableBeforeSend;
+                    }
+                    _ => {}
+                }
+            }
+            let message = source.to_string().to_ascii_lowercase();
+            if message.contains("dns error")
+                || message.contains("failed to lookup address")
+                || message.contains("name or service not known")
+                || message.contains("nodename nor servname")
+                || message.contains("no such host")
+                || message.contains("temporary failure in name resolution")
+            {
+                return EdgePreflightFailureKind::UnreachableBeforeSend;
+            }
+            current = source.source();
+        }
+    }
+    EdgePreflightFailureKind::OtherTransport
 }
 
 #[derive(Debug)]
@@ -3502,6 +3665,8 @@ fn create_and_consume_first_pairing(
         device_secret: required_string(&payload, "device_secret")?,
         recovered_existing: false,
         credential_persisted: false,
+        pairing_via_relay: false,
+        pairing_relay_id: None,
     })
 }
 
@@ -3740,6 +3905,200 @@ fn verify_health(
             Err(last_transport_error)
         }
     }
+}
+
+pub(crate) fn client_for_edge_origin_for_pairing(
+    edge_origin: &str,
+    options: &PairingClientOptions,
+) -> Result<reqwest::blocking::Client, EdgePreflightError> {
+    let direct = build_pairing_http_client(options).map_err(|message| EdgePreflightError {
+        kind: EdgePreflightFailureKind::OtherTransport,
+        message,
+    })?;
+    match probe_edge_transport_for_pairing(&direct, edge_origin) {
+        Ok(()) => Ok(direct),
+        Err(error) if error.kind != EdgePreflightFailureKind::UnreachableBeforeSend => Err(error),
+        Err(error) => {
+            let mut last_transport_error = error.message;
+            if !options.allow_system_fallbacks {
+                return Err(EdgePreflightError {
+                    kind: EdgePreflightFailureKind::UnreachableBeforeSend,
+                    message: last_transport_error,
+                });
+            }
+
+            if let Some(proxy) = crate::link::proxy::resolve_link_proxy() {
+                let proxied =
+                    build_pairing_http_client_with(Some(proxy.url.as_str()), None, options)
+                        .map_err(|message| EdgePreflightError {
+                            kind: EdgePreflightFailureKind::OtherTransport,
+                            message,
+                        })?;
+                match probe_edge_transport_for_pairing(&proxied, edge_origin) {
+                    Ok(()) => return Ok(proxied),
+                    Err(error) if error.kind != EdgePreflightFailureKind::UnreachableBeforeSend => {
+                        return Err(error);
+                    }
+                    Err(error) => last_transport_error = error.message,
+                }
+            }
+
+            match trusted_dns_direct_ips(edge_origin) {
+                Ok(Some((host, ips))) => {
+                    let resolved = build_pairing_http_client_with(
+                        None,
+                        Some((host.as_str(), ips.as_slice())),
+                        options,
+                    )
+                    .map_err(|message| EdgePreflightError {
+                        kind: EdgePreflightFailureKind::OtherTransport,
+                        message,
+                    })?;
+                    match probe_edge_transport_for_pairing(&resolved, edge_origin) {
+                        Ok(()) => {
+                            report_workers_dev_repair_available(edge_origin);
+                            return Ok(resolved);
+                        }
+                        Err(error)
+                            if error.kind != EdgePreflightFailureKind::UnreachableBeforeSend =>
+                        {
+                            return Err(error);
+                        }
+                        Err(error) => last_transport_error = error.message,
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    last_transport_error = format!(
+                        "{last_transport_error}; direct trusted DNS fallback unavailable: {error}"
+                    );
+                }
+            }
+
+            if let Some(socks) = crate::link::proxy::resolve_link_socks_proxy() {
+                let host = edge_origin_host(edge_origin).map_err(|message| EdgePreflightError {
+                    kind: EdgePreflightFailureKind::HttpOrValidation,
+                    message,
+                })?;
+                if host.ends_with(".workers.dev") {
+                    let proxied = EdgeHttpClient::via_proxy(&socks).map_err(|message| {
+                        EdgePreflightError {
+                            kind: EdgePreflightFailureKind::OtherTransport,
+                            message,
+                        }
+                    })?;
+                    match resolve_trusted_worker_ips(&proxied, &host) {
+                        Ok(ips) => {
+                            let mut url =
+                                socks
+                                    .url
+                                    .parse::<url::Url>()
+                                    .map_err(|_| EdgePreflightError {
+                                        kind: EdgePreflightFailureKind::OtherTransport,
+                                        message: "cannot parse bootstrap SOCKS proxy URL"
+                                            .to_owned(),
+                                    })?;
+                            if matches!(url.scheme(), "socks5" | "socks5h")
+                                && url.set_scheme("socks5").is_ok()
+                            {
+                                let proxy_url = url.to_string();
+                                let resolved = build_pairing_http_client_with(
+                                    Some(&proxy_url),
+                                    Some((host.as_str(), ips.as_slice())),
+                                    options,
+                                )
+                                .map_err(|message| EdgePreflightError {
+                                    kind: EdgePreflightFailureKind::OtherTransport,
+                                    message,
+                                })?;
+                                match probe_edge_transport_for_pairing(&resolved, edge_origin) {
+                                    Ok(()) => return Ok(resolved),
+                                    Err(error)
+                                        if error.kind
+                                            != EdgePreflightFailureKind::UnreachableBeforeSend =>
+                                    {
+                                        return Err(error);
+                                    }
+                                    Err(error) => last_transport_error = error.message,
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            last_transport_error = format!(
+                                "{last_transport_error}; trusted DNS fallback unavailable: {error}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            Err(EdgePreflightError {
+                kind: EdgePreflightFailureKind::UnreachableBeforeSend,
+                message: last_transport_error,
+            })
+        }
+    }
+}
+
+fn probe_edge_transport_for_pairing(
+    client: &reqwest::blocking::Client,
+    edge_origin: &str,
+) -> Result<(), EdgePreflightError> {
+    let response = client
+        .get(format!("{edge_origin}/health"))
+        .send()
+        .map_err(|error| EdgePreflightError {
+            kind: classify_reqwest_error(&error),
+            message: format!("Worker HTTP preflight failed: {error}"),
+        })?;
+    if !response.status().is_success() {
+        return Err(EdgePreflightError {
+            kind: EdgePreflightFailureKind::HttpOrValidation,
+            message: format!(
+                "Worker HTTP preflight returned HTTP {}",
+                response.status().as_u16()
+            ),
+        });
+    }
+    let payload: Value = response.json().map_err(|_| EdgePreflightError {
+        kind: EdgePreflightFailureKind::HttpOrValidation,
+        message: "Worker HTTP preflight returned non-JSON".to_owned(),
+    })?;
+    validate_edge_transport_payload(&payload, edge_origin).map_err(|message| EdgePreflightError {
+        kind: EdgePreflightFailureKind::HttpOrValidation,
+        message,
+    })
+}
+
+fn trusted_dns_direct_ips(edge_origin: &str) -> Result<Option<(String, Vec<IpAddr>)>, String> {
+    let host = edge_origin_host(edge_origin)?;
+    if !host.ends_with(".workers.dev") {
+        return Ok(None);
+    }
+
+    let named_result =
+        EdgeHttpClient::direct().and_then(|dns| resolve_trusted_worker_ips(&dns, &host));
+    if let Ok(ips) = named_result.as_ref() {
+        return Ok(Some((host, ips.clone())));
+    }
+
+    let pinned_result = resolve_pinned_trusted_worker_ips(&host);
+    if let Ok(ips) = pinned_result.as_ref() {
+        return Ok(Some((host, ips.clone())));
+    }
+
+    if let Some(proxy) = crate::link::proxy::resolve_link_proxy() {
+        let proxied = EdgeHttpClient::via_proxy(&proxy)?;
+        if let Ok(ips) = resolve_trusted_worker_ips(&proxied, &host) {
+            return Ok(Some((host, ips)));
+        }
+    }
+
+    Err(format!(
+        "trusted DNS fallback unavailable: hostname DoH failed: {}; pinned DoH failed: {}",
+        named_result.unwrap_err(),
+        pinned_result.unwrap_err()
+    ))
 }
 
 pub(crate) fn client_for_edge_origin(
@@ -5373,6 +5732,8 @@ mod tests {
             device_secret: "test-secret".into(),
             recovered_existing: false,
             credential_persisted: false,
+            pairing_via_relay: false,
+            pairing_relay_id: None,
         };
         let activations = Cell::new(0);
         let load = || Ok(credential());
