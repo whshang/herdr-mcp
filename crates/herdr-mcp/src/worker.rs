@@ -9628,4 +9628,687 @@ mod pairing_via_relay_tests {
 
         let _ = fs::remove_dir_all(&temp_home);
     }
+    /// user operator | Given a device completed relay-path pairing under a direct-Edge blackhole | When worker connect is re-run with the same pairing address and code | Then active reuse succeeds and unreachable inventory fails closed without a second consume POST (one consume POST total)
+    #[test]
+    fn user_operator_given_completed_relay_pairing_when_rerunning_worker_connect_then_never_consumes_pairing_a_second_time()
+     {
+        let pki = TestPki::new("e1c-rerun");
+        let edge_state = FakeEdgeState::new(FakeEdgeMode::Healthy);
+        let edge_server = start_fake_edge(pki.server_config("edge.test"), edge_state.clone());
+        let relay_state = FakeRelayState::new(
+            "edge.test",
+            format!("https://edge.test:{}", edge_server.port),
+        );
+        let relay_server = start_fake_relay(
+            pki.server_config("relay.test"),
+            pki.ca_pem.clone(),
+            relay_state.clone(),
+        );
+
+        let blocked_origin = format!("https://edge.test:{}", closed_loopback_port());
+        let pairing_address = format!("{blocked_origin}/pair#{TEST_PAIRING_ID}");
+        let relays = vec![crate::link::ladder::RelayEndpoint {
+            id: "deno".to_owned(),
+            url: format!("wss://relay.test:{}/v1", relay_server.port),
+            priority: 200,
+            weight: 100,
+            failure_domain: "deno-deploy".to_owned(),
+            enabled: true,
+        }];
+        let opts = test_client_options(&pki.ca_pem);
+
+        let temp_home = env::temp_dir().join(format!(
+            "herdr-e1c-home-rerun-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let config_dir = temp_home.join(".config").join("herdr-mcp");
+        let cred_dir = config_dir.join("isolated-credentials");
+        fs::create_dir_all(&cred_dir).unwrap();
+        let paths = RuntimePaths {
+            config_dir: config_dir.clone(),
+            config_file: config_dir.join("config.json"),
+            dev_state_dir: config_dir.join("dev-state"),
+            herdr_socket: None,
+            instance: InstanceId::default_instance(),
+        };
+
+        // 1) Initial relay-path pairing via connect_existing_worker_flow persists config + credential.
+        let initial_config =
+            Config::load_for_instance(&paths.config_file, &paths.instance).unwrap();
+        let cred_dir_store = cred_dir.clone();
+        let cred_dir_delete = cred_dir.clone();
+        let opts_first = opts.clone();
+        let relays_first = relays.clone();
+        let first_run = connect_existing_worker_flow(
+            &paths,
+            &pairing_address,
+            Some("linux-e1c"),
+            &initial_config,
+            || panic!("unpaired host must not query fleet inventory"),
+            || Ok(TEST_CODE.to_owned()),
+            move |paths, edge_origin, pairing_id, code, name| {
+                connect_macos_inner(
+                    paths,
+                    edge_origin,
+                    pairing_id,
+                    code,
+                    name,
+                    move |service, account, secret| {
+                        let path = cred_dir_store.join(format!("{service}__{account}.cred"));
+                        fs::write(path, secret).map_err(|e| e.to_string())
+                    },
+                    Config::load_for_instance,
+                    write_config_atomic,
+                    |_, _, _| panic!("revoke_self must not run on successful pairing"),
+                    move |service, account| {
+                        let path = cred_dir_delete.join(format!("{service}__{account}.cred"));
+                        let _ = fs::remove_file(path);
+                        Ok(())
+                    },
+                    |_, _, _, _| Ok(()),
+                    |_| Ok(()),
+                    move |origin, pid, code, name| {
+                        consume_pairing_with_options(
+                            origin,
+                            pid,
+                            code,
+                            name,
+                            true,
+                            &opts_first,
+                            &relays_first,
+                        )
+                    },
+                    false,
+                )
+            },
+        );
+        assert_eq!(first_run.unwrap(), ExitCode::SUCCESS);
+        assert_eq!(edge_state.consume_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(relay_state.consume_hits.load(Ordering::SeqCst), 1);
+
+        let persisted = Config::load_for_instance(&paths.config_file, &paths.instance).unwrap();
+        assert_eq!(persisted.edge_device_id.as_deref(), Some(TEST_DEVICE_ID));
+        assert_eq!(
+            persisted.edge_public_origin.as_deref(),
+            Some(blocked_origin.as_str())
+        );
+
+        // 2) Main path: re-running worker connect with the same pairing address/code when inventory
+        // confirms the device is active reuses the existing enrollment without reading the code or
+        // sending a second consume POST.
+        let rerun_active = connect_existing_worker_flow(
+            &paths,
+            &pairing_address,
+            Some("linux-e1c"),
+            &persisted,
+            || {
+                Ok(json!({
+                    "ok": true,
+                    "devices": [{"device_id": TEST_DEVICE_ID, "authorization": "active"}]
+                }))
+            },
+            || panic!("rerun on already-paired worker must not read pairing code"),
+            |_, _, _, _, _| panic!("rerun on already-paired worker must not consume a second time"),
+        );
+        assert_eq!(rerun_active.unwrap(), ExitCode::SUCCESS);
+        assert_eq!(edge_state.consume_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(relay_state.consume_hits.load(Ordering::SeqCst), 1);
+
+        // 3) Failure path: under the same direct-Edge blackhole, fleet inventory is unreachable;
+        // rerun fails closed before reading the code or sending a second consume POST.
+        let blackholed_inventory_origin = blocked_origin.clone();
+        let opts_inv = opts.clone();
+        let rerun_blackholed = connect_existing_worker_flow(
+            &paths,
+            &pairing_address,
+            Some("linux-e1c"),
+            &persisted,
+            move || {
+                let client = crate::worker_bootstrap::build_pairing_http_client(&opts_inv)?;
+                client
+                    .get(format!("{blackholed_inventory_origin}/devices"))
+                    .send()
+                    .map_err(|error| {
+                        format!("inventory unreachable under direct blackhole: {error}")
+                    })?;
+                Ok(json!({ "ok": false }))
+            },
+            || panic!("unreachable inventory must fail closed before reading pairing code"),
+            |_, _, _, _, _| {
+                panic!("unreachable inventory must fail closed without consuming a second time")
+            },
+        );
+        assert!(
+            rerun_blackholed.is_err(),
+            "expected blackholed inventory check to fail closed"
+        );
+        assert_eq!(edge_state.consume_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(relay_state.consume_hits.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&temp_home);
+    }
+
+    /// user operator | Given credential store or config write fails after a relay-path consume while direct revoke_self is blackholed | When worker connect handles recovery | Then it reports remote_registered_local_not_ready, applies new-device cleanup vs existing-device preservation rules, prints admin guidance, and never claims revocation
+    #[test]
+    fn user_operator_given_post_relay_consume_local_write_failures_when_connecting_then_reports_remote_registered_local_not_ready_applies_recovery_rules_and_never_claims_revocation()
+     {
+        let pki = TestPki::new("e1c-recovery");
+        let edge_state = FakeEdgeState::new(FakeEdgeMode::Healthy);
+        let edge_server = start_fake_edge(pki.server_config("edge.test"), edge_state.clone());
+        let relay_state = FakeRelayState::new(
+            "edge.test",
+            format!("https://edge.test:{}", edge_server.port),
+        );
+        let relay_server = start_fake_relay(
+            pki.server_config("relay.test"),
+            pki.ca_pem.clone(),
+            relay_state.clone(),
+        );
+
+        let blocked_origin = format!("https://edge.test:{}", closed_loopback_port());
+        let relays = vec![crate::link::ladder::RelayEndpoint {
+            id: "deno".to_owned(),
+            url: format!("wss://relay.test:{}/v1", relay_server.port),
+            priority: 200,
+            weight: 100,
+            failure_domain: "deno-deploy".to_owned(),
+            enabled: true,
+        }];
+        let opts = test_client_options(&pki.ca_pem);
+
+        let temp_home = env::temp_dir().join(format!(
+            "herdr-e1c-home-recovery-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let config_dir = temp_home.join(".config").join("herdr-mcp");
+        let cred_dir = config_dir.join("isolated-credentials");
+        fs::create_dir_all(&cred_dir).unwrap();
+        let paths = RuntimePaths {
+            config_dir: config_dir.clone(),
+            config_file: config_dir.join("config.json"),
+            dev_state_dir: config_dir.join("dev-state"),
+            herdr_socket: None,
+            instance: InstanceId::default_instance(),
+        };
+
+        // Prove direct /devices/revoke-self is genuinely unreachable under the direct-Edge blackhole.
+        let blackholed_revoke_probe = |origin: &str, workstation_id: &str, credential: &str| {
+            let client = crate::worker_bootstrap::build_pairing_http_client(&opts)?;
+            let response = client
+                .post(endpoint(origin, "/devices/revoke-self")?)
+                .headers(bearer_headers(credential)?)
+                .json(&json!({ "workstation_id": workstation_id }))
+                .send()
+                .map_err(|error| format!("cannot compensate failed device pairing: {error}"))?;
+            Ok(response.status().is_success())
+        };
+        assert!(
+            blackholed_revoke_probe(&blocked_origin, TEST_DEVICE_ID, TEST_DEVICE_SECRET).is_err(),
+            "direct revoke_self must be unreachable under the direct-Edge blackhole"
+        );
+
+        // Seed a previous device binding in config.json to verify failed new-device writes leave it intact.
+        let prev_device = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let prev_origin = "https://old.example";
+        let prev_cfg = Config {
+            edge_public_origin: Some(prev_origin.to_owned()),
+            edge_device_id: Some(prev_device.to_owned()),
+            ..Config::default()
+        };
+        write_config_atomic(&paths, &prev_cfg).unwrap();
+
+        // (a) New device: relay consume succeeds, isolated credential store succeeds, config write fails.
+        // Must report remote_registered_local_not_ready, delete newly stored local credential,
+        // keep previous config untouched, print admin verify/revoke guidance, and never claim revocation.
+        edge_state.reset(FakeEdgeMode::Healthy);
+        relay_state.reset(FakeRelayMode::Forward);
+        let revoke_calls = Arc::new(AtomicUsize::new(0));
+        let revoke_calls_a = revoke_calls.clone();
+        let cred_store_a = cred_dir.clone();
+        let cred_delete_a = cred_dir.clone();
+        let err = connect_macos_inner(
+            &paths,
+            &blocked_origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            None,
+            move |service, account, secret| {
+                let path = cred_store_a.join(format!("{service}__{account}.cred"));
+                fs::write(path, secret).map_err(|e| e.to_string())
+            },
+            Config::load_for_instance,
+            |_, _| Err("simulated config write failure".to_owned()),
+            move |origin, wid, secret| {
+                revoke_calls_a.fetch_add(1, Ordering::SeqCst);
+                blackholed_revoke_probe(origin, wid, secret)
+            },
+            move |service, account| {
+                let path = cred_delete_a.join(format!("{service}__{account}.cred"));
+                fs::remove_file(path).map_err(|e| e.to_string())
+            },
+            |_, _, _, _| panic!("activation must not run when config write fails"),
+            |_| panic!("reconcile restore must not run when config write never succeeded"),
+            |origin, pid, code, name| {
+                consume_pairing_with_options(origin, pid, code, name, true, &opts, &relays)
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("delivery_state=remote_registered_local_not_ready"),
+            "got: {err}"
+        );
+        assert!(err.contains("revoked=false"), "got: {err}");
+        assert!(err.contains("keychain_deleted=true"), "got: {err}");
+        assert!(
+            err.contains("do not assume revocation succeeded"),
+            "got: {err}"
+        );
+        assert!(err.contains("herdr-mcp device list"), "got: {err}");
+        assert!(
+            err.contains(&format!(
+                "herdr-mcp device revoke {TEST_DEVICE_ID} --confirm"
+            )),
+            "got: {err}"
+        );
+        assert!(err.contains("herdr-mcp worker pair"), "got: {err}");
+        assert!(!err.contains("devsec_"));
+        assert!(!err.contains(TEST_CODE));
+        assert_eq!(revoke_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(edge_state.consume_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(relay_state.consume_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fs::read_dir(&cred_dir).unwrap().count(),
+            0,
+            "new-device credential must be cleaned up when config write fails"
+        );
+        let untouched_cfg = Config::load_for_instance(&paths.config_file, &paths.instance).unwrap();
+        assert_eq!(untouched_cfg.edge_device_id.as_deref(), Some(prev_device));
+        assert_eq!(
+            untouched_cfg.edge_public_origin.as_deref(),
+            Some(prev_origin)
+        );
+
+        // (b) New device: relay consume succeeds, credential store write fails.
+        edge_state.reset(FakeEdgeMode::Healthy);
+        relay_state.reset(FakeRelayMode::Forward);
+        let revoke_calls_b = revoke_calls.clone();
+        let err = connect_macos_inner(
+            &paths,
+            &blocked_origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            None,
+            |_, _, _| Err("simulated credential store write failure".to_owned()),
+            Config::load_for_instance,
+            |_, _| panic!("config must not be written after credential store failure"),
+            move |origin, wid, secret| {
+                revoke_calls_b.fetch_add(1, Ordering::SeqCst);
+                blackholed_revoke_probe(origin, wid, secret)
+            },
+            |_, _| panic!("nothing was stored, so delete must not run"),
+            |_, _, _, _| panic!("activation must not run"),
+            |_| panic!("reconcile restore must not run"),
+            |origin, pid, code, name| {
+                consume_pairing_with_options(origin, pid, code, name, true, &opts, &relays)
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("delivery_state=remote_registered_local_not_ready"),
+            "got: {err}"
+        );
+        assert!(err.contains("revoked=false"), "got: {err}");
+        assert!(err.contains("herdr-mcp device list"), "got: {err}");
+        assert!(
+            err.contains(&format!(
+                "herdr-mcp device revoke {TEST_DEVICE_ID} --confirm"
+            )),
+            "got: {err}"
+        );
+        assert!(!err.contains("devsec_"));
+        assert!(!err.contains(TEST_CODE));
+        assert_eq!(revoke_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read_dir(&cred_dir).unwrap().count(), 0);
+        let still_prev = Config::load_for_instance(&paths.config_file, &paths.instance).unwrap();
+        assert_eq!(still_prev.edge_device_id.as_deref(), Some(prev_device));
+
+        // (c) Existing device recovery (recovered_existing=true): config write failure after relay
+        // consume preserves the rotated local credential, never revokes the existing device, and
+        // reports remote_registered_local_not_ready.
+        let existing_cfg = Config {
+            edge_public_origin: Some(blocked_origin.clone()),
+            edge_device_id: Some(TEST_DEVICE_ID.to_owned()),
+            ..Config::default()
+        };
+        write_config_atomic(&paths, &existing_cfg).unwrap();
+        edge_state.reset(FakeEdgeMode::Healthy);
+        edge_state.recovered_existing.store(true, Ordering::SeqCst);
+        relay_state.reset(FakeRelayMode::Forward);
+        let revoke_calls_c = revoke_calls.clone();
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+        let delete_calls_c = delete_calls.clone();
+        let cred_store_c = cred_dir.clone();
+        let err = connect_macos_inner(
+            &paths,
+            &blocked_origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            None,
+            move |service, account, secret| {
+                let path = cred_store_c.join(format!("{service}__{account}.cred"));
+                fs::write(path, secret).map_err(|e| e.to_string())
+            },
+            Config::load_for_instance,
+            |_, _| Err("simulated config write failure during recovery".to_owned()),
+            move |origin, wid, secret| {
+                revoke_calls_c.fetch_add(1, Ordering::SeqCst);
+                blackholed_revoke_probe(origin, wid, secret)
+            },
+            move |_, _| {
+                delete_calls_c.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |_, _, _, _| panic!("activation must not run"),
+            |_| panic!("reconcile restore must not run"),
+            |origin, pid, code, name| {
+                consume_pairing_with_options(origin, pid, code, name, true, &opts, &relays)
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("delivery_state=remote_registered_local_not_ready"),
+            "got: {err}"
+        );
+        assert!(err.contains("the device was not revoked"), "got: {err}");
+        assert!(
+            err.contains("recovered credential was preserved"),
+            "got: {err}"
+        );
+        assert!(!err.contains("devsec_"));
+        assert!(!err.contains(TEST_CODE));
+        assert_eq!(revoke_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 0);
+        let preserved_creds: Vec<_> = fs::read_dir(&cred_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(preserved_creds.len(), 1);
+        assert_eq!(
+            fs::read_to_string(&preserved_creds[0]).unwrap(),
+            TEST_DEVICE_SECRET
+        );
+
+        // (d) Existing device recovery: credential store write failure after relay consume never
+        // revokes the existing device and reports remote_registered_local_not_ready.
+        edge_state.reset(FakeEdgeMode::Healthy);
+        edge_state.recovered_existing.store(true, Ordering::SeqCst);
+        relay_state.reset(FakeRelayMode::Forward);
+        let revoke_calls_d = revoke_calls.clone();
+        let err = connect_macos_inner(
+            &paths,
+            &blocked_origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            None,
+            |_, _, _| Err("simulated recovery credential store failure".to_owned()),
+            Config::load_for_instance,
+            |_, _| panic!("config must not be written"),
+            move |origin, wid, secret| {
+                revoke_calls_d.fetch_add(1, Ordering::SeqCst);
+                blackholed_revoke_probe(origin, wid, secret)
+            },
+            |_, _| panic!("delete must not run on recovery store failure"),
+            |_, _, _, _| panic!("activation must not run"),
+            |_| panic!("reconcile restore must not run"),
+            |origin, pid, code, name| {
+                consume_pairing_with_options(origin, pid, code, name, true, &opts, &relays)
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("delivery_state=remote_registered_local_not_ready"),
+            "got: {err}"
+        );
+        assert!(err.contains("the device was not revoked"), "got: {err}");
+        assert!(err.contains("another recovery pairing"), "got: {err}");
+        assert!(!err.contains("devsec_"));
+        assert!(!err.contains(TEST_CODE));
+        assert_eq!(revoke_calls.load(Ordering::SeqCst), 0);
+
+        let _ = fs::remove_dir_all(&temp_home);
+    }
+
+    /// user operator | Given an already-paired device and earlier half-finished relay pairing failures | When the opt-in flag is off | Then the existing WSS transport ladder is unchanged, no pairing journal is left on disk, and no half-finished pairing is replayed
+    #[test]
+    fn user_operator_given_already_paired_device_and_half_finished_relay_pairing_when_opt_in_disabled_then_keeps_existing_wss_path_and_replays_nothing()
+     {
+        let pki = TestPki::new("e1c-wss-fallback");
+        let edge_state = FakeEdgeState::new(FakeEdgeMode::CommitThenDrop);
+        let edge_server = start_fake_edge(pki.server_config("edge.test"), edge_state.clone());
+        let relay_state = FakeRelayState::new(
+            "edge.test",
+            format!("https://edge.test:{}", edge_server.port),
+        );
+        let relay_server = start_fake_relay(
+            pki.server_config("relay.test"),
+            pki.ca_pem.clone(),
+            relay_state.clone(),
+        );
+
+        let blocked_origin = format!("https://edge.test:{}", closed_loopback_port());
+        let relays = vec![crate::link::ladder::RelayEndpoint {
+            id: "deno".to_owned(),
+            url: format!("wss://relay.test:{}/v1", relay_server.port),
+            priority: 200,
+            weight: 100,
+            failure_domain: "deno-deploy".to_owned(),
+            enabled: true,
+        }];
+        let opts = test_client_options(&pki.ca_pem);
+
+        let temp_home = env::temp_dir().join(format!(
+            "herdr-e1c-home-wss-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let config_dir = temp_home.join(".config").join("herdr-mcp");
+        let cred_dir = config_dir.join("isolated-credentials");
+        fs::create_dir_all(&cred_dir).unwrap();
+        let paths = RuntimePaths {
+            config_dir: config_dir.clone(),
+            config_file: config_dir.join("config.json"),
+            dev_state_dir: config_dir.join("dev-state"),
+            herdr_socket: None,
+            instance: InstanceId::default_instance(),
+        };
+
+        // 1) Already-paired device persisted on disk with its existing workers.dev origin & credential.
+        let existing_device = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let existing_origin = "https://already-paired.workers.dev";
+        let existing_secret =
+            "devsec_1111111111111111111111111111111111111111111111111111111111111111";
+        let existing_cfg = Config {
+            edge_public_origin: Some(existing_origin.to_owned()),
+            edge_device_id: Some(existing_device.to_owned()),
+            ..Config::default()
+        };
+        write_config_atomic(&paths, &existing_cfg).unwrap();
+        let existing_cred_file =
+            cred_dir.join(format!("herdr-edge-link-{existing_device}__existing.cred"));
+        fs::write(&existing_cred_file, existing_secret).unwrap();
+
+        let embedded_relays = crate::link::ladder::default_embedded_relays();
+        let build_wss_routes = |cfg: &Config| {
+            let edge_ws_url = cfg.edge_ws_url().unwrap().expect("edge_ws_url must exist");
+            let device_id = cfg.edge_device_id.as_deref().expect("device_id must exist");
+            crate::link::ladder::TransportLadder::from_config(
+                &edge_ws_url,
+                cfg.edge_public_origin.as_deref(),
+                cfg.edge_link_upstream_origin.as_deref(),
+                device_id,
+                None,
+                &embedded_relays,
+                crate::link::ladder::DEFAULT_MAX_FAILURES_PER_ROUTE,
+            )
+            .unwrap()
+            .routes()
+            .to_vec()
+        };
+        let baseline_routes = build_wss_routes(&existing_cfg);
+        assert_eq!(
+            baseline_routes[0].kind,
+            crate::link::ladder::TransportRouteKind::DirectWorkersDev
+        );
+        assert_eq!(
+            baseline_routes[0].endpoint_url,
+            format!("wss://already-paired.workers.dev/ws/{existing_device}")
+        );
+        assert!(
+            baseline_routes.iter().any(|route| route.kind
+                == crate::link::ladder::TransportRouteKind::SharedRelay
+                && route.endpoint_url.ends_with(&format!(
+                    "/v1/already-paired.workers.dev/ws/{existing_device}"
+                ))),
+            "expected existing WSS shared-relay fallback route, got: {baseline_routes:?}"
+        );
+        assert!(
+            baseline_routes
+                .iter()
+                .all(|route| !route.endpoint_url.contains("/v1/pairing/")),
+            "Link WSS routes must never include HTTP pairing routes"
+        );
+
+        // 2) Two half-finished relay-path pairings fail: (a) commit-then-drop -> unknown,
+        // (b) relay consume succeeds then local config write fails -> remote_registered_local_not_ready.
+        let unknown_err = consume_pairing_with_options(
+            &blocked_origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            None,
+            true,
+            &opts,
+            &relays,
+        )
+        .unwrap_err();
+        assert!(
+            unknown_err.contains("delivery_state=unknown"),
+            "got: {unknown_err}"
+        );
+        assert_eq!(edge_state.consume_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(relay_state.consume_hits.load(Ordering::SeqCst), 1);
+
+        edge_state.reset(FakeEdgeMode::Healthy);
+        relay_state.reset(FakeRelayMode::Forward);
+        let cred_store_half = cred_dir.clone();
+        let cred_delete_half = cred_dir.clone();
+        let half_err = connect_macos_inner(
+            &paths,
+            &blocked_origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            None,
+            move |service, account, secret| {
+                let path = cred_store_half.join(format!("{service}__{account}.cred"));
+                fs::write(path, secret).map_err(|e| e.to_string())
+            },
+            Config::load_for_instance,
+            |_, _| Err("simulated config write failure".to_owned()),
+            |_, _, _| panic!("revoke_self must not run on relay path"),
+            move |service, account| {
+                let path = cred_delete_half.join(format!("{service}__{account}.cred"));
+                fs::remove_file(path).map_err(|e| e.to_string())
+            },
+            |_, _, _, _| panic!("activation must not run"),
+            |_| panic!("reconcile restore must not run"),
+            |origin, pid, code, name| {
+                consume_pairing_with_options(origin, pid, code, name, true, &opts, &relays)
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            half_err.contains("delivery_state=remote_registered_local_not_ready"),
+            "got: {half_err}"
+        );
+
+        // 3) Without the opt-in flag:
+        // - No pairing journal / pending pairing artifact exists in config_dir.
+        // - Config and existing credential remain bound to the already-paired device.
+        // - Existing WSS transport ladder is byte-for-byte unchanged.
+        assert!(!pairing_via_relay_enabled(false, None));
+        let mut config_entries: Vec<String> = fs::read_dir(&config_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        config_entries.sort();
+        assert_eq!(
+            config_entries,
+            vec!["config.json".to_owned(), "isolated-credentials".to_owned()],
+            "half-finished relay pairings must leave no pending pairing state on disk"
+        );
+        let cred_entries: Vec<_> = fs::read_dir(&cred_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(cred_entries, vec![existing_cred_file.clone()]);
+        assert_eq!(
+            fs::read_to_string(&existing_cred_file).unwrap(),
+            existing_secret
+        );
+
+        let reloaded = Config::load_for_instance(&paths.config_file, &paths.instance).unwrap();
+        assert_eq!(reloaded.edge_device_id.as_deref(), Some(existing_device));
+        assert_eq!(
+            reloaded.edge_public_origin.as_deref(),
+            Some(existing_origin)
+        );
+        assert_eq!(
+            build_wss_routes(&reloaded),
+            baseline_routes,
+            "already-paired device must keep its exact existing WSS path"
+        );
+
+        // - Neither reusing worker connect on the already-paired origin nor running without opt-in
+        // against the blocked origin replays any half-finished pairing or touches any relay.
+        edge_state.reset(FakeEdgeMode::Healthy);
+        relay_state.reset(FakeRelayMode::Forward);
+        let reuse_result = connect_existing_worker_flow(
+            &paths,
+            &format!("{existing_origin}/pair#{TEST_PAIRING_ID}"),
+            None,
+            &reloaded,
+            || {
+                Ok(json!({
+                    "ok": true,
+                    "devices": [{"device_id": existing_device, "authorization": "active"}]
+                }))
+            },
+            || panic!("already-paired worker must not read pairing code"),
+            |_, _, _, _, _| panic!("already-paired worker must not replay pairing"),
+        );
+        assert_eq!(reuse_result.unwrap(), ExitCode::SUCCESS);
+
+        let no_opt_in_err = consume_pairing_with_options(
+            &blocked_origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            None,
+            false,
+            &opts,
+            &relays,
+        )
+        .unwrap_err();
+        assert!(no_opt_in_err.contains("preflight"), "got: {no_opt_in_err}");
+        assert_eq!(edge_state.consume_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(relay_state.health_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(relay_state.consume_hits.load(Ordering::SeqCst), 0);
+
+        let _ = fs::remove_dir_all(&temp_home);
+    }
 }
