@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::Stdio;
 use std::process::{Child, Command, ExitStatus};
 use std::thread;
@@ -84,6 +84,34 @@ pub(crate) fn run_bounded_output(
     )
 }
 
+/// Spawn `command`, feed `stdin_bytes` exclusively through its stdin pipe, and
+/// collect bounded output. The temporary buffer copy written to stdin is
+/// overwritten with zeroes before returning so short-lived secrets do not
+/// linger in heap memory.
+pub(crate) fn run_bounded_output_with_stdin(
+    command: &mut Command,
+    stdin_bytes: &[u8],
+    timeout: Duration,
+    max_bytes: usize,
+) -> std::io::Result<Option<BoundedOutput>> {
+    let kind = command
+        .get_program()
+        .to_string_lossy()
+        .rsplit('/')
+        .next()
+        .unwrap_or("child")
+        .to_owned();
+    run_bounded_output_with_stdin_inner(
+        command,
+        Some(stdin_bytes.to_vec()),
+        timeout,
+        max_bytes,
+        Some((REGISTRATION_GRACE, |child: &Child| {
+            register_owned_child(&kind, child)
+        })),
+    )
+}
+
 /// Spawn `command` and collect bounded output. When `registration` is set,
 /// the child is recorded as an owned orphan candidate only if it is still
 /// running after the grace window, so transient commands never pay for the
@@ -94,8 +122,22 @@ fn run_bounded_output_inner<R>(
     max_bytes: usize,
     registration: Option<(Duration, impl FnOnce(&Child) -> R)>,
 ) -> std::io::Result<Option<BoundedOutput>> {
+    run_bounded_output_with_stdin_inner(command, None, timeout, max_bytes, registration)
+}
+
+fn run_bounded_output_with_stdin_inner<R>(
+    command: &mut Command,
+    stdin_bytes: Option<Vec<u8>>,
+    timeout: Duration,
+    max_bytes: usize,
+    registration: Option<(Duration, impl FnOnce(&Child) -> R)>,
+) -> std::io::Result<Option<BoundedOutput>> {
     command
-        .stdin(Stdio::null())
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_process_group(command);
@@ -103,6 +145,15 @@ fn run_bounded_output_inner<R>(
     let mut child = command.spawn()?;
     let mut stdout = child.stdout.take().expect("piped stdout must be present");
     let mut stderr = child.stderr.take().expect("piped stderr must be present");
+    let stdin_writer = stdin_bytes.map(|mut payload| {
+        let mut stdin = child.stdin.take().expect("piped stdin must be present");
+        thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+            let _ = stdin.flush();
+            drop(stdin);
+            payload.fill(0);
+        })
+    });
     let stdout_reader = thread::spawn(move || read_capped_and_drain(&mut stdout, max_bytes));
     let stderr_reader = thread::spawn(move || read_capped_and_drain(&mut stderr, max_bytes));
     let wait = match registration {
@@ -127,11 +178,17 @@ fn run_bounded_output_inner<R>(
         Ok(result) => result,
         Err(error) => {
             terminate_and_reap(&mut child);
+            if let Some(writer) = stdin_writer {
+                let _ = writer.join();
+            }
             return Err(error);
         }
     };
     if status.is_none() {
         terminate_and_reap(&mut child);
+    }
+    if let Some(writer) = stdin_writer {
+        let _ = writer.join();
     }
     let (stdout, stdout_truncated) = stdout_reader.join().unwrap_or_default();
     let (stderr, stderr_truncated) = stderr_reader.join().unwrap_or_default();

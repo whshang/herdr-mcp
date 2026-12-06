@@ -55,6 +55,28 @@ pub(crate) fn probe() -> HerdrCoreProbe {
     probe_with_env(&ProbeEnv::from_process(), &run_version_probe)
 }
 
+/// Resolve the `hc` CLI binary using the same search order as `probe()`
+/// (`PATH`, `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`).
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(crate) fn find_hc_binary() -> Option<PathBuf> {
+    find_hc_binary_with_env(&ProbeEnv::from_process())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+pub(crate) fn find_hc_binary_with_env(env: &ProbeEnv) -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["hc.exe", "hc.cmd", "hc"]
+    } else {
+        &["hc"]
+    };
+    for candidate in binary_candidates_for_names(env, names) {
+        if is_executable_file(&candidate.0) {
+            return Some(candidate.0);
+        }
+    }
+    None
+}
+
 pub(crate) fn probe_with_env(
     env: &ProbeEnv,
     run_version: &dyn Fn(&Path) -> Option<String>,
@@ -92,6 +114,10 @@ fn binary_candidates(env: &ProbeEnv) -> Vec<(PathBuf, &'static str)> {
     } else {
         &["hc", "herdr-core"]
     };
+    binary_candidates_for_names(env, names)
+}
+
+fn binary_candidates_for_names(env: &ProbeEnv, names: &[&str]) -> Vec<(PathBuf, &'static str)> {
     let mut out = Vec::new();
     if let Some(path) = &env.path {
         for dir in std::env::split_paths(path) {
