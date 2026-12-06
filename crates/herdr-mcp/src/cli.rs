@@ -197,6 +197,7 @@ pub enum WorkerCommand {
         recover_device_id: Option<String>,
         pairing_via_relay: bool,
         isolated_config_dir: Option<std::path::PathBuf>,
+        remote_binary: Option<std::path::PathBuf>,
     },
     Connect {
         pairing_address: Option<String>,
@@ -2613,6 +2614,7 @@ fn parse_worker_enroll(args: &[String]) -> Result<Command, String> {
     let mut recover_device_id = None;
     let mut pairing_via_relay = false;
     let mut isolated_config_dir = None;
+    let mut remote_binary = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -2669,6 +2671,18 @@ fn parse_worker_enroll(args: &[String]) -> Result<Command, String> {
                 isolated_config_dir = Some(parse_isolated_config_dir_arg(value)?);
                 index += 2;
             }
+            "--remote-binary" => {
+                if remote_binary.is_some() {
+                    return Err("--remote-binary may be specified at most once".to_owned());
+                }
+                let value = args.get(index + 1).ok_or_else(|| {
+                    "--remote-binary requires an absolute path to the remote herdr-mcp binary"
+                        .to_owned()
+                })?;
+                let validated = crate::worker::validate_remote_binary_path(value)?;
+                remote_binary = Some(std::path::PathBuf::from(validated));
+                index += 2;
+            }
             "--code" | "--pin" => {
                 return Err(
                     "pairing codes are never accepted on argv; worker enroll delivers pairing secrets only over stdin"
@@ -2715,6 +2729,7 @@ fn parse_worker_enroll(args: &[String]) -> Result<Command, String> {
         recover_device_id,
         pairing_via_relay,
         isolated_config_dir,
+        remote_binary,
     }))
 }
 
@@ -3619,7 +3634,7 @@ User path:\n\
   herdr-mcp instance reap <name> --confirm  (ownership-checked named-instance uninstall; never default)\n\
   herdr-mcp qualification <lock|unlock|status>  (hold the runtime generation during release qualification)\n\
   herdr-mcp worker bootstrap  (macOS/Linux/Windows first device; guided Cloudflare Worker + enrollment bootstrap)\n\
-  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]  (macOS/Linux/Windows enrolled device; creates pairing or exact-device credential recovery)\n  herdr-mcp worker enroll --on <machine> [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID] [--pairing-via-relay] [--isolated-config-dir DIR]  (macOS/Linux/Windows enrolled default instance; creates pairing and delivers address+code only via stdin over hc)\n  herdr-mcp worker credential-repair prepare|apply|finalize  (advanced headless repair; device secret never leaves the target machine)\n\
+  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]  (macOS/Linux/Windows enrolled device; creates pairing or exact-device credential recovery)\n  herdr-mcp worker enroll --on <machine> [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID] [--pairing-via-relay] [--isolated-config-dir DIR] [--remote-binary ABS_PATH]  (macOS/Linux/Windows enrolled default instance; probes remote support before creating a pairing and delivers address+code only via stdin over hc)\n  herdr-mcp worker credential-repair prepare|apply|finalize  (advanced headless repair; device secret never leaves the target machine)\n\
   herdr-mcp worker connect <pairing-address> [--name NAME] [--pairing-via-relay]  (macOS/Linux/Windows; uses the platform credential store and reads the 6-digit code as visible interactive terminal input (or one stdin line), never argv; pass --pairing-stdin to read both address and code from stdin)\n\
   herdr-mcp worker update  (existing fleet; release-matched in-place Edge reconcile)\n\
   herdr-mcp device list  (non-secret enrolled-device inventory; worker list is an alias)\n\
@@ -3764,7 +3779,7 @@ commands require an enrolled-device credential.\n\n\
       Pass `update apply --with-worker` to chain it from an interactive terminal.\n\
 \n\
   herdr-mcp device list\n      Lists the non-secret enrolled-device inventory and local Link/runtime\n      alignment. herdr-mcp worker list is a compatibility alias.\n      current_configured_device is true only when the payload contains exactly\n      one row whose device_id equals the explicit edge.device_id from the same\n      config load that authenticated the request, and the final response origin\n      is the configured edge.public_origin. Otherwise it is null. It describes\n      the configured enrollment only (current_configured_device_scope), never the\n      physical machine, reachability, or permission to bypass the Worker.\n      Inventory is fetched from the configured Worker, which is the active\n      transport; there is no LAN/Tailscale peer-direct discovery or reachability\n      claim.\n\n\
-  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]\n      Creates a pairing address for another computer to enroll. --recover-device\n      binds a one-time recovery pairing to an existing active device and preserves\n      its immutable device_id.\n\n  herdr-mcp worker enroll --on <machine> [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID] [--pairing-via-relay] [--isolated-config-dir DIR]\n      Automated serial enrollment from the local default instance onto another\n      online hc machine. Verifies the target machine via `hc machine ls --json`\n      before creating a pairing, pipes pairing address and code only on stdin\n      to remote `herdr-mcp worker connect --pairing-stdin` (never argv, env,\n      logs, or output), and cancels the pairing on failure.\n\n  herdr-mcp worker credential-repair prepare\n      Advanced headless recovery on the broken device: generates/stages a new\n      local device secret and prints only its SHA-256 verifier, never the secret.\n\n  herdr-mcp worker credential-repair apply <device-id> <sha256-verifier> --confirm\n      Run from another enrolled fleet-admin device. Rebinds only the target\n      device verifier; the target device secret never crosses machines.\n\n  herdr-mcp worker credential-repair finalize --confirm\n      Run back on the repaired device. Commits the staged local secret, explicitly\n      switches the owned production Link to the device-specific credential service,\n      verifies launchd convergence, then deletes staging.\n\n  herdr-mcp worker connect <pairing-address> [--name NAME] [--pairing-via-relay] [--isolated-config-dir DIR]\n      Enrolls this machine on macOS, Linux, or Windows; uses the platform credential store and reads the 6-digit code from an\n      interactive or stdin prompt, never argv. Pass --pairing-via-relay (or set HERDR_MCP_PAIRING_VIA_RELAY=1) to opt in to\n      built-in relay pairing when the direct Edge path is unreachable before sending. Pass --isolated-config-dir DIR to enroll\n      into an existing 0700 directory outside the production config dir without activating services or reconciling Link\n      (also allowed on named HERDR_MCP_INSTANCE instances).\n\n  herdr-mcp device rename <name>\n      Renames the current enrolled device.\n\n  herdr-mcp device revoke <device-id> --confirm [--isolated-config-dir DIR]\n      Revokes the given enrolled device id. With --isolated-config-dir DIR, revokes only the device enrolled in that isolated\n      config dir and deletes its local per-device credential without touching production config or services.\n"
+  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]\n      Creates a pairing address for another computer to enroll. --recover-device\n      binds a one-time recovery pairing to an existing active device and preserves\n      its immutable device_id.\n\n  herdr-mcp worker enroll --on <machine> [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID] [--pairing-via-relay] [--isolated-config-dir DIR] [--remote-binary ABS_PATH]\n      Automated serial enrollment from the local default instance onto another\n      online hc machine. Verifies the target machine via `hc machine ls --json`\n      and probes the remote binary for `--pairing-stdin` support before creating\n      a pairing, pipes pairing address and code only on stdin to remote\n      `herdr-mcp worker connect --pairing-stdin` (never argv, env, logs, or\n      output), and cancels the pairing on failure. Pass --remote-binary with an\n      absolute executable path to target a specific remote binary for isolated\n      tests.\n\n  herdr-mcp worker credential-repair prepare\n      Advanced headless recovery on the broken device: generates/stages a new\n      local device secret and prints only its SHA-256 verifier, never the secret.\n\n  herdr-mcp worker credential-repair apply <device-id> <sha256-verifier> --confirm\n      Run from another enrolled fleet-admin device. Rebinds only the target\n      device verifier; the target device secret never crosses machines.\n\n  herdr-mcp worker credential-repair finalize --confirm\n      Run back on the repaired device. Commits the staged local secret, explicitly\n      switches the owned production Link to the device-specific credential service,\n      verifies launchd convergence, then deletes staging.\n\n  herdr-mcp worker connect <pairing-address> [--name NAME] [--pairing-via-relay] [--isolated-config-dir DIR]\n      Enrolls this machine on macOS, Linux, or Windows; uses the platform credential store and reads the 6-digit code from an\n      interactive or stdin prompt, never argv. Pass --pairing-stdin instead of <pairing-address> to read both pairing address\n      and 6-digit code from stdin. Pass --pairing-via-relay (or set HERDR_MCP_PAIRING_VIA_RELAY=1) to opt in to\n      built-in relay pairing when the direct Edge path is unreachable before sending. Pass --isolated-config-dir DIR to enroll\n      into an existing 0700 directory outside the production config dir without activating services or reconciling Link\n      (also allowed on named HERDR_MCP_INSTANCE instances).\n\n  herdr-mcp device rename <name>\n      Renames the current enrolled device.\n\n  herdr-mcp device revoke <device-id> --confirm [--isolated-config-dir DIR]\n      Revokes the given enrolled device id. With --isolated-config-dir DIR, revokes only the device enrolled in that isolated\n      config dir and deletes its local per-device credential without touching production config or services.\n"
 }
 
 pub fn connector_help() -> &'static str {
@@ -5250,7 +5265,106 @@ mod tests {
                 recover_device_id: None,
                 pairing_via_relay: true,
                 isolated_config_dir: Some(std::path::PathBuf::from("/tmp/herdr-isolated-pa1")),
+                remote_binary: None,
             })
+        );
+        assert_eq!(
+            parse(args(&[
+                "worker",
+                "enroll",
+                "--on",
+                "remote-box",
+                "--remote-binary",
+                "/tmp/pa1/herdr-mcp",
+            ]))
+            .unwrap()
+            .command,
+            Command::Worker(WorkerCommand::Enroll {
+                machine: "remote-box".to_owned(),
+                ttl_seconds: 600,
+                name: None,
+                recover_device_id: None,
+                pairing_via_relay: false,
+                isolated_config_dir: None,
+                remote_binary: Some(std::path::PathBuf::from("/tmp/pa1/herdr-mcp")),
+            })
+        );
+        assert_eq!(
+            parse(args(&[
+                "worker",
+                "enroll",
+                "--on",
+                "win-box",
+                "--remote-binary",
+                "C:\\Tools\\herdr-mcp.exe",
+            ]))
+            .unwrap()
+            .command,
+            Command::Worker(WorkerCommand::Enroll {
+                machine: "win-box".to_owned(),
+                ttl_seconds: 600,
+                name: None,
+                recover_device_id: None,
+                pairing_via_relay: false,
+                isolated_config_dir: None,
+                remote_binary: Some(std::path::PathBuf::from("C:\\Tools\\herdr-mcp.exe")),
+            })
+        );
+        for bad_remote_binary in [
+            "",
+            "herdr-mcp",
+            "./herdr-mcp",
+            "../herdr-mcp",
+            "bin/herdr-mcp",
+            "~/bin/herdr-mcp",
+            "/",
+            "/tmp/",
+            "C:\\",
+            "/tmp/../bin/herdr-mcp",
+            "/tmp/./herdr-mcp",
+            "/tmp//herdr-mcp",
+            " /tmp/herdr-mcp",
+            "/tmp/herdr-mcp ",
+            "/tmp/herdr-mcp;id",
+            "/tmp/$(id)/herdr-mcp",
+            "/tmp/herdr-mcp|cat",
+            "/tmp/herdr-mcp\nid",
+        ] {
+            assert!(
+                parse(args(&[
+                    "worker",
+                    "enroll",
+                    "--on",
+                    "remote-box",
+                    "--remote-binary",
+                    bad_remote_binary,
+                ]))
+                .is_err(),
+                "expected invalid --remote-binary to be rejected: {bad_remote_binary:?}"
+            );
+        }
+        assert!(
+            parse(args(&[
+                "worker",
+                "enroll",
+                "--on",
+                "remote-box",
+                "--remote-binary",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse(args(&[
+                "worker",
+                "enroll",
+                "--on",
+                "remote-box",
+                "--remote-binary",
+                "/tmp/a/herdr-mcp",
+                "--remote-binary",
+                "/tmp/b/herdr-mcp",
+            ]))
+            .is_err()
         );
         assert!(parse(args(&["worker", "enroll"])).is_err());
         assert!(
