@@ -1,6 +1,7 @@
 //! `hm` everyday terminal and workstation CLI entrypoint, output contract (H1-0),
-//! local Core read-only verbs (H1-1), and unified TUI/tmux/Rex read-only
-//! projection + `--on` / `<device>/<target>` selector resolution (H1-2).
+//! local Core read-only verbs (H1-1), unified TUI/tmux/Rex read-only projection
+//! with `--on` / `<device>/<target>` selector resolution (H1-2), and local Core
+//! write and `herdr_exec` execution (H1-3).
 //!
 //! `hm` is not a second runtime binary. It is a symlink alias
 //! (`~/.local/bin/hm -> ~/.config/herdr-mcp/runtime/current/herdr-mcp`) that
@@ -20,6 +21,17 @@
 //!   `ls` without a selector returns metadata only (no screen body/preview/argv/socket path);
 //!   bare `search <query>` searches only registered tmux/Rex endpoints (never Core/TUI);
 //!   mixed endpoints fail closed before touching any socket or subprocess.
+//! - Local Core write verbs (`run`, `send`, `keys`) reuse `core_terminal`
+//!   (`handle_run`, `handle_send`, `handle_keys`, `send_core_terminal_rpc`,
+//!   `CoreCreationReceipt` / `CoreSpawnGapRecord`, `open_default_state_store`,
+//!   submit/interrupt gates) and `mutation::check_global` (`HERDR_MCP_READONLY`).
+//!   Writes require a matching creation receipt, refuse non-Core/cross-device
+//!   targets with zero business RPCs, and preserve lost responses as `unknown`
+//!   (exit 4, no retry/replay).
+//! - Local `exec` reuses `mutation::check_global`, `utility_exec::core_protected_root_refusal`,
+//!   `core_topology::exec_snapshot_with_store` (`HerdrCoreClient::list_terminals_and_workspace_layout`
+//!   and `prompt::runtime_core_terminal_ownership_from_store`), `ExecRegistry::new_with_client`, and
+//!   `utility_exec::run_durable_for_core`; macOS TCC-protected roots remain refused pre-launch.
 //! - `--on <device>` and `<device>/<target>` selectors are parsed, validated, and
 //!   resolved (preserving target namespaces without rewriting `tui:`/`core:`);
 //!   conflicting `--on` + `<device>/<target>` fails with `invalid_target` (exit 2),
@@ -38,24 +50,34 @@ use crate::config::{
     Config, TerminalsConfig, normalize_device_id, validate_terminal_endpoint_alias,
 };
 use crate::core_terminal::{self, CORE_BUILTIN_ALIAS, CORE_REF_PREFIX, CoreEndpointConfig};
+use crate::core_topology;
+use crate::exec_sessions::ExecRegistry;
+use crate::mutation;
 use crate::paths::RuntimePaths;
-use crate::progressive_skills::{CORE_STATUS_METHOD, TERMINAL_SEARCH_METHOD};
+use crate::progressive_skills::{
+    CORE_STATUS_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD,
+    TERMINAL_SEND_METHOD,
+};
+use crate::projects;
 use crate::rex_terminal;
 use crate::runtime_adapter::{
     self, EnvOverrides, HC_TERMINAL_READ_DEFAULT_LINES, HC_TERMINAL_READ_DEFAULT_MAX_BYTES,
     HC_TERMINAL_READ_MAX_BYTES, HC_TERMINAL_READ_MAX_LINES, HerdrCoreClient, RuntimeBackend,
     RuntimeBackendSelection, RuntimeCapabilities,
 };
+use crate::state_store::StateStore;
 use crate::terminal_router::{
     self, TERMINAL_OVERALL_DEADLINE, resolve_builtin_core_config, resolve_builtin_tui_config,
 };
 use crate::tmux_terminal::{self, ReadSource};
 use crate::tui_terminal::{self, TUI_BUILTIN_ALIAS, TUI_REF_PREFIX, TuiEndpointConfig};
+use crate::utility_exec;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const HM_LIST_DEFAULT_LIMIT: usize = 100;
@@ -182,7 +204,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         alias: Some("terminal run"),
         usage: "run [--cwd <path>] -- <cmd...>",
         summary: "run a command in a terminal",
-        status: CommandStatus::Planned,
+        status: CommandStatus::Implemented,
         mutating: true,
         allows_on_device: true,
     },
@@ -283,7 +305,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         alias: Some("terminal send"),
         usage: "send <target> <text> [--if idle|working]",
         summary: "send text to a receipt-owned terminal",
-        status: CommandStatus::Planned,
+        status: CommandStatus::Implemented,
         mutating: true,
         allows_on_device: true,
     },
@@ -293,7 +315,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         alias: Some("terminal keys"),
         usage: "keys <target> <keys...> [--allow-submit] [--allow-interrupt]",
         summary: "press keys with explicit submit/interrupt gates",
-        status: CommandStatus::Planned,
+        status: CommandStatus::Implemented,
         mutating: true,
         allows_on_device: true,
     },
@@ -344,7 +366,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         alias: None,
         usage: "exec [--on <device>] -- <cmd...>",
         summary: "run a command without a terminal (non-protected roots only)",
-        status: CommandStatus::Planned,
+        status: CommandStatus::Implemented,
         mutating: true,
         allows_on_device: true,
     },
@@ -905,7 +927,8 @@ pub struct HmResponse {
     pub stderr: String,
 }
 
-/// Injectable local endpoint context for `hm` read-only verbs (H1-1 + H1-2).
+/// Injectable local endpoint context for `hm` read-only and Core write/exec
+/// verbs (H1-1 + H1-2 + H1-3).
 ///
 /// Reuses `terminal_router::resolve_builtin_core_config`,
 /// `terminal_router::resolve_builtin_tui_config`, and `Config::terminals`
@@ -917,7 +940,8 @@ pub(crate) struct HmLocalCoreContext {
     pub(crate) tui_config: TuiEndpointConfig,
     pub(crate) backend_selection: Option<RuntimeBackendSelection>,
     pub(crate) config_error: Option<String>,
-    pub(crate) tmux_bin_override: Option<std::path::PathBuf>,
+    pub(crate) tmux_bin_override: Option<PathBuf>,
+    pub(crate) state_dir_override: Option<PathBuf>,
 }
 
 impl HmLocalCoreContext {
@@ -932,6 +956,7 @@ impl HmLocalCoreContext {
                     backend_selection: None,
                     config_error: Some(error),
                     tmux_bin_override: None,
+                    state_dir_override: None,
                 };
             }
         };
@@ -945,6 +970,7 @@ impl HmLocalCoreContext {
                     backend_selection: None,
                     config_error: Some(error),
                     tmux_bin_override: None,
+                    state_dir_override: None,
                 };
             }
         };
@@ -958,6 +984,7 @@ impl HmLocalCoreContext {
                     backend_selection: None,
                     config_error: Some(error),
                     tmux_bin_override: None,
+                    state_dir_override: None,
                 };
             }
         };
@@ -974,11 +1001,30 @@ impl HmLocalCoreContext {
             backend_selection,
             config_error: None,
             tmux_bin_override: None,
+            state_dir_override: None,
         }
     }
 
+    pub(crate) fn resolve_state_dir(&self) -> Result<PathBuf, String> {
+        if let Some(dir) = &self.state_dir_override {
+            return Ok(dir.clone());
+        }
+        if let Some(dir) = std::env::var_os("HERDR_MCP_STATE_DIR") {
+            return Ok(PathBuf::from(dir));
+        }
+        let paths = RuntimePaths::discover()?;
+        Ok(paths.dev_state_dir.join("candidate"))
+    }
+
+    pub(crate) fn open_state_store(&self) -> Result<StateStore, String> {
+        if let Some(dir) = &self.state_dir_override {
+            return StateStore::open_in_dir(dir, "state");
+        }
+        core_terminal::open_default_state_store()
+    }
+
     #[cfg(test)]
-    pub(crate) fn for_core_socket(socket_path: std::path::PathBuf) -> Self {
+    pub(crate) fn for_core_socket(socket_path: PathBuf) -> Self {
         Self {
             terminals: TerminalsConfig::default(),
             core_config: CoreEndpointConfig::Configured(socket_path.clone()),
@@ -990,7 +1036,15 @@ impl HmLocalCoreContext {
             }),
             config_error: None,
             tmux_bin_override: None,
+            state_dir_override: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_core_socket_with_state_dir(socket_path: PathBuf, state_dir: PathBuf) -> Self {
+        let mut ctx = Self::for_core_socket(socket_path);
+        ctx.state_dir_override = Some(state_dir);
+        ctx
     }
 
     #[cfg(test)]
@@ -998,7 +1052,7 @@ impl HmLocalCoreContext {
         terminals: TerminalsConfig,
         core_config: CoreEndpointConfig,
         tui_config: TuiEndpointConfig,
-        tmux_bin_override: Option<std::path::PathBuf>,
+        tmux_bin_override: Option<PathBuf>,
     ) -> Self {
         let herdr_core_socket = match &core_config {
             CoreEndpointConfig::Configured(path) => Some(path.clone()),
@@ -1020,6 +1074,7 @@ impl HmLocalCoreContext {
             backend_selection,
             config_error: None,
             tmux_bin_override,
+            state_dir_override: None,
         }
     }
 }
@@ -1392,10 +1447,14 @@ fn dispatch_spec(
             }
         };
         return match spec.name {
+            "run" => handle_run(rest, on_device, format, ctx),
             "ls" => handle_ls(rest, on_device, format, ctx),
             "get" => handle_get(rest, on_device, format, ctx),
             "read" => handle_read(rest, on_device, format, ctx),
             "search" => handle_search(rest, on_device, format, ctx),
+            "send" => handle_send(rest, on_device, format, ctx),
+            "keys" => handle_keys(rest, on_device, format, ctx),
+            "exec" => handle_exec(rest, on_device, format, ctx),
             "schema" => handle_schema(rest, on_device, format, ctx),
             "status" => handle_status(rest, on_device, format, ctx),
             _ => planned_unsupported_response(spec, spec.name, on_device, format),
@@ -4272,13 +4331,25 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "capability_unsupported"
         | "herdr_core_method_prohibited"
         | "herdr_core_peer_uid_mismatch"
+        | "herdr_core_peer_uid_unverified"
+        | "herdr_core_peer_pid_unverified"
         | "tui_peer_uid_mismatch"
         | "tmux_unsupported_platform"
         | "rex_unsupported_platform"
+        | "unsupported_platform"
         | "write_refused"
         | "confirmation_required"
         | "permission_denied"
         | "readonly"
+        | "readonly_mode"
+        | "root_not_whitelisted"
+        | "human_boundary_blocked"
+        | "creation_receipt_missing"
+        | "creation_receipt_mismatch"
+        | "submit_key_authorization_required"
+        | "interrupt_key_authorization_required"
+        | "core_protected_root_exec_unsupported"
+        | "macos_tcc_authorization_required"
         | "protected_path"
         | "secret_path"
         | "local_loopback_required"
@@ -4299,9 +4370,13 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "core_timeout"
         | "tui_timeout"
         | "timeout"
+        | "exec_timeout"
+        | "idempotency_in_flight"
         | "transport_interrupted"
         | "transport_error"
         | "herdr_core_socket_error"
+        | "herdr_core_transport_error"
+        | "herdr_core_eof"
         | "connection_lost"
         | "response_lost"
         | "stream_interrupted"
@@ -4314,6 +4389,8 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "config_invalid"
         | "config_load_failed"
         | "active_runtime_unavailable"
+        | "state_store_unavailable"
+        | "idempotency_store_unavailable"
         | "herdr_core_unreachable"
         | "herdr_core_socket_unconfigured"
         | "herdr_core_windows_ipc_unverified"
@@ -4356,6 +4433,24 @@ fn default_next_step(code: &str, delivery_state: Option<&str>) -> String {
     match code {
         "unsupported" | "runtime_capability_unsupported" | "capability_unsupported" => {
             "This operation is not supported by the current runtime or backend; no fallback was attempted. Run 'hm --help' or 'hm doctor' to inspect supported capabilities.".to_owned()
+        }
+        "readonly_mode" => {
+            "Unset HERDR_MCP_READONLY (or set it to 0) to allow mutating operations.".to_owned()
+        }
+        "creation_receipt_missing" | "creation_receipt_mismatch" => {
+            "Only terminals created by hm/herdr-mcp with a durable creation receipt can be written; create one with 'hm run --cwd <dir> -- <cmd...>'.".to_owned()
+        }
+        "submit_key_authorization_required" => {
+            "Re-run 'hm keys' with '--allow-submit' to authorize submit keys (Enter/Return/Ctrl+M/Ctrl+J).".to_owned()
+        }
+        "interrupt_key_authorization_required" => {
+            "Re-run 'hm keys' with '--allow-interrupt' to authorize interrupt keys (Ctrl+C/Ctrl+D/Ctrl+Z/Ctrl+\\).".to_owned()
+        }
+        "core_protected_root_exec_unsupported" => {
+            "Protected (macOS TCC) root execution is refused under herdr-core; run in an unprotected workspace root instead.".to_owned()
+        }
+        "status_mismatch" => {
+            "Check terminal OSC 7501 status via 'hm get <target>' and pass the matching '--if idle|working' condition.".to_owned()
         }
         "confirmation_required" => {
             "Re-run with '--confirm' only after verifying the target identity and generation.".to_owned()
@@ -4438,6 +4533,17 @@ fn render_payload(payload: &Value, format: OutputFormat) -> (String, String) {
                     Some("search") => render_search_text(payload),
                     Some("schema") => render_schema_text(payload),
                     Some("status") => render_status_text(payload),
+                    Some(cmd @ ("run" | "send" | "keys")) => {
+                        let mut out = render_write_status_header(payload);
+                        match cmd {
+                            "run" => render_run_text(payload, &mut out),
+                            "send" => render_send_text(payload, &mut out),
+                            "keys" => render_keys_text(payload, &mut out),
+                            _ => {}
+                        }
+                        out
+                    }
+                    Some("exec") => render_exec_text(payload),
                     _ => {
                         let mut out = String::new();
                         if let Some(msg) = payload.get("message").and_then(Value::as_str) {
@@ -5102,6 +5208,1531 @@ fn render_status_text(payload: &Value) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// H1-3: Local Core write verbs (`run`, `send`, `keys`), `exec`, and text renderers
+// ---------------------------------------------------------------------------
+
+const HM_EXEC_MAX_TIMEOUT_MS: u64 = 60_000;
+
+/// Parse a `--flag <value>` or `--flag=<value>` option, advancing `index`.
+/// Returns `Ok(None)` if `rest[*index]` does not match any flag in `names`.
+#[allow(clippy::too_many_arguments)]
+fn match_value_flag<'a>(
+    rest: &'a [String],
+    index: &mut usize,
+    names: &[&str],
+    already_set: bool,
+    command: &str,
+    on_device: Option<&str>,
+    missing_msg: &str,
+    usage: &str,
+    format: OutputFormat,
+) -> Result<Option<&'a str>, HmResponse> {
+    let arg = rest[*index].as_str();
+    let Some((matched, inline)) = names.iter().find_map(|&name| {
+        if arg == name {
+            Some((name, None))
+        } else {
+            arg.strip_prefix(name)
+                .and_then(|tail| tail.strip_prefix('='))
+                .map(|val| (name, Some(val)))
+        }
+    }) else {
+        return Ok(None);
+    };
+    if already_set {
+        return Err(usage_error_response(
+            command,
+            on_device,
+            format!("duplicate '{matched}' flag"),
+            format!("Pass '{matched}' at most once."),
+            format,
+        ));
+    }
+    match inline {
+        Some(val) => {
+            *index += 1;
+            Ok(Some(val))
+        }
+        None => {
+            let Some(val) = rest.get(*index + 1) else {
+                return Err(usage_error_response(
+                    command,
+                    on_device,
+                    missing_msg,
+                    usage,
+                    format,
+                ));
+            };
+            *index += 2;
+            Ok(Some(val.as_str()))
+        }
+    }
+}
+
+fn parse_u64_flag(
+    command: &str,
+    flag: &str,
+    raw_value: &str,
+    min: u64,
+    max: u64,
+    format: OutputFormat,
+) -> Result<u64, HmResponse> {
+    match raw_value.parse::<u64>() {
+        Ok(value) if (min..=max).contains(&value) => Ok(value),
+        _ => Err(usage_error_response(
+            command,
+            None,
+            format!(
+                "invalid value '{}' for '{flag}': expected an integer in {min}..={max}",
+                sanitize_for_message(raw_value)
+            ),
+            format!("Pass an integer in {min}..={max} to '{flag}'."),
+            format,
+        )),
+    }
+}
+
+fn check_readonly_for_hm(
+    command: &str,
+    target: Option<&str>,
+    action: &str,
+    runtime: &str,
+    format: OutputFormat,
+) -> Result<(), HmResponse> {
+    if let Err(refusal) = mutation::check_global(action) {
+        let message = refusal
+            .get("hint")
+            .and_then(Value::as_str)
+            .unwrap_or("HERDR_MCP_READONLY=1 — all mutating operations are disabled");
+        let raw = json!({
+            "ok": false,
+            "code": "readonly_mode",
+            "runtime": runtime,
+            "delivery_state": "not_delivered",
+            "retryable": false,
+            "fallback_allowed": false,
+            "message": message,
+        });
+        return Err(project_tool_response(command, target, raw, format));
+    }
+    Ok(())
+}
+
+fn local_write_unsupported_response(
+    command: &str,
+    target: Option<&str>,
+    namespace: &str,
+    format: OutputFormat,
+) -> HmResponse {
+    let raw = json!({
+        "ok": false,
+        "code": "unsupported",
+        "runtime": "hm",
+        "delivery_state": "not_delivered",
+        "retryable": false,
+        "fallback_allowed": false,
+        "message": format!(
+            "'hm {command}' currently supports local Core terminals only; backend/namespace '{}' is unsupported (no fallback attempted)",
+            sanitize_for_message(namespace)
+        ),
+        "next_step": "Target a local Core terminal (e.g. 'core:t7', 't7', or a 'core_ref_v1|...' reference from 'hm ls core').",
+    });
+    project_tool_response(command, target, raw, format)
+}
+
+fn state_store_unavailable_response(
+    command: &str,
+    target: Option<&str>,
+    runtime: &str,
+    error: &str,
+    format: OutputFormat,
+) -> HmResponse {
+    let raw = json!({
+        "ok": false,
+        "code": "state_store_unavailable",
+        "runtime": runtime,
+        "delivery_state": "not_delivered",
+        "retryable": false,
+        "fallback_allowed": false,
+        "message": format!("cannot open local runtime state store: {error}"),
+        "next_step": "Run 'herdr-mcp doctor' to inspect state directory permissions and active runtime health.",
+    });
+    project_tool_response(command, target, raw, format)
+}
+
+fn is_core_local_target(target: &LocalSingleTarget) -> bool {
+    match target {
+        LocalSingleTarget::Target { canonical, .. } => canonical.starts_with("core:"),
+        LocalSingleTarget::Ref { raw } => raw.starts_with(CORE_REF_PREFIX),
+    }
+}
+
+fn local_target_namespace(target: &LocalSingleTarget) -> &'static str {
+    match target {
+        LocalSingleTarget::Target { canonical, .. } => classify_target_namespace(canonical),
+        LocalSingleTarget::Ref { raw } => classify_target_namespace(raw),
+    }
+}
+
+/// `hm run [--cwd <path>] [--endpoint <alias>] [--name <name>] [--label k=v]... [--expected-generation <gen>] -- <cmd...>`
+/// / `hm terminal run ...`
+fn handle_run(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    const USAGE: &str = "Usage: hm run [--cwd <path>] [--name <name>] [--label k=v] -- <cmd...>";
+    let mut cwd_flag: Option<String> = None;
+    let mut endpoint_flag: Option<String> = None;
+    let mut name_flag: Option<String> = None;
+    let mut labels: Vec<(String, String)> = Vec::new();
+    let mut expected_generation: Option<String> = None;
+    let mut pre_dash_positionals: Vec<String> = Vec::new();
+    let mut argv: Vec<String> = Vec::new();
+    let mut saw_double_dash = false;
+    let mut index = 0usize;
+
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        if arg == "--" {
+            saw_double_dash = true;
+            argv.extend(rest[index + 1..].iter().cloned());
+            break;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--cwd"],
+            cwd_flag.is_some(),
+            "run",
+            on_device,
+            "'--cwd' requires an absolute directory path",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            cwd_flag = Some(val.to_owned());
+            continue;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--endpoint"],
+            endpoint_flag.is_some(),
+            "run",
+            on_device,
+            "'--endpoint' requires an endpoint alias",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            match parse_endpoint_flag("run", val, format) {
+                Ok(parsed) => endpoint_flag = Some(parsed),
+                Err(resp) => return resp,
+            }
+            continue;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--name"],
+            name_flag.is_some(),
+            "run",
+            on_device,
+            "'--name' requires a terminal name",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            name_flag = Some(val.to_owned());
+            continue;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--label"],
+            false,
+            "run",
+            on_device,
+            "'--label' requires a 'key=value' entry",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            let Some((k, v)) = val.split_once('=') else {
+                return usage_error_response(
+                    "run",
+                    on_device,
+                    format!(
+                        "invalid '--label' entry '{}': expected 'key=value'",
+                        sanitize_for_message(val)
+                    ),
+                    "Pass '--label key=value' (labels are metadata only and never grant ownership).",
+                    format,
+                );
+            };
+            labels.push((k.to_owned(), v.to_owned()));
+            continue;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--expected-generation"],
+            expected_generation.is_some(),
+            "run",
+            on_device,
+            "'--expected-generation' requires a value",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            match parse_expected_generation_flag("run", val, format) {
+                Ok(parsed) => expected_generation = Some(parsed),
+                Err(resp) => return resp,
+            }
+            continue;
+        }
+        match arg {
+            "--wait" => {
+                return usage_error_response(
+                    "run",
+                    on_device,
+                    "'--wait' is unsupported on 'hm run'; start asynchronously and observe with 'hm read'",
+                    "Remove '--wait' and inspect output via 'hm read <target>'.",
+                    format,
+                );
+            }
+            "--keep" => {
+                return usage_error_response(
+                    "run",
+                    on_device,
+                    "'--keep' is unsupported on 'hm run'; runtime-created terminals disable keep recovery",
+                    "Remove '--keep' from 'hm run'.",
+                    format,
+                );
+            }
+            "--env" | "-e" => {
+                return usage_error_response(
+                    "run",
+                    on_device,
+                    "'--env' is unsupported on local Core 'hm run'",
+                    "Core 'terminal.run' accepts explicit argv and canonical cwd only.",
+                    format,
+                );
+            }
+            value if value.starts_with("--env=") => {
+                return usage_error_response(
+                    "run",
+                    on_device,
+                    "'--env' is unsupported on local Core 'hm run'",
+                    "Core 'terminal.run' accepts explicit argv and canonical cwd only.",
+                    format,
+                );
+            }
+            other if other.starts_with('-') => {
+                return usage_error_response(
+                    "run",
+                    on_device,
+                    format!(
+                        "unknown option '{}' for 'hm run'",
+                        sanitize_for_message(other)
+                    ),
+                    USAGE,
+                    format,
+                );
+            }
+            _ => {
+                pre_dash_positionals.push(arg.to_owned());
+                index += 1;
+            }
+        }
+    }
+
+    if saw_double_dash {
+        if let Some(first_pre) = pre_dash_positionals.first() {
+            if pre_dash_positionals.len() > 1 {
+                return usage_error_response(
+                    "run",
+                    on_device,
+                    "unexpected positional arguments before '--' in 'hm run'",
+                    USAGE,
+                    format,
+                );
+            }
+            let parsed = match ParsedTarget::parse(first_pre, on_device) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    return invalid_target_response(
+                        "run",
+                        Some(&err.raw),
+                        err.message,
+                        err.next_step,
+                        format,
+                    );
+                }
+            };
+            let ns = classify_target_namespace(&parsed.local);
+            if let Some(resolved_dev) = parsed.resolved_device() {
+                return cross_device_unsupported_response(
+                    "run",
+                    &resolved_dev,
+                    Some(&parsed.local),
+                    ns,
+                    endpoint_flag.as_deref(),
+                    &parsed.canonical,
+                    format,
+                );
+            }
+            return usage_error_response(
+                "run",
+                Some(first_pre),
+                format!(
+                    "unexpected target '{}' before '--' in local 'hm run'",
+                    sanitize_for_message(first_pre)
+                ),
+                "Local 'hm run' creates a new Core terminal; omit the target or use '--endpoint core -- <cmd...>'.",
+                format,
+            );
+        }
+    } else {
+        argv = pre_dash_positionals;
+    }
+
+    if let Some(dev) = on_device {
+        let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+        return cross_device_unsupported_response(
+            "run",
+            &resolved,
+            None,
+            "core",
+            endpoint_flag.as_deref(),
+            &resolved.normalized_device,
+            format,
+        );
+    }
+    if let Some(ep) = endpoint_flag.as_deref()
+        && ep != CORE_BUILTIN_ALIAS
+    {
+        return local_write_unsupported_response("run", Some(ep), ep, format);
+    }
+    if argv.is_empty() {
+        return usage_error_response(
+            "run",
+            Some(CORE_BUILTIN_ALIAS),
+            "'hm run' requires a command after '--'",
+            USAGE,
+            format,
+        );
+    }
+    if let Err(resp) = check_readonly_for_hm(
+        "run",
+        Some(CORE_BUILTIN_ALIAS),
+        TERMINAL_RUN_METHOD,
+        "core",
+        format,
+    ) {
+        return resp;
+    }
+    if let Err(resp) = core_socket_from_context("run", Some(CORE_BUILTIN_ALIAS), ctx, format) {
+        return resp;
+    }
+
+    let cwd = match cwd_flag {
+        Some(raw) => raw,
+        None => match std::env::current_dir() {
+            Ok(dir) => dir.to_string_lossy().into_owned(),
+            Err(error) => {
+                return usage_error_response(
+                    "run",
+                    Some(CORE_BUILTIN_ALIAS),
+                    format!("cannot determine current working directory: {error}"),
+                    "Pass an explicit absolute directory via '--cwd <path>'.",
+                    format,
+                );
+            }
+        },
+    };
+    let mut store = match ctx.open_state_store() {
+        Ok(store) => store,
+        Err(error) => {
+            return state_store_unavailable_response(
+                "run",
+                Some(CORE_BUILTIN_ALIAS),
+                "core",
+                &error,
+                format,
+            );
+        }
+    };
+
+    let mut params = Map::new();
+    params.insert("backend_instance".to_owned(), json!(CORE_BUILTIN_ALIAS));
+    params.insert("argv".to_owned(), json!(argv));
+    params.insert("cwd".to_owned(), json!(cwd));
+    params.insert("wait".to_owned(), json!(false));
+    params.insert("keep".to_owned(), json!(false));
+    if let Some(name) = name_flag {
+        params.insert("name".to_owned(), json!(name));
+    }
+    if !labels.is_empty() {
+        let label_map: Map<String, Value> = labels
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect();
+        params.insert("labels".to_owned(), Value::Object(label_map));
+    }
+    if let Some(expected) = expected_generation {
+        params.insert("expected_generation".to_owned(), json!(expected));
+    }
+
+    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+    let raw = core_terminal::handle_run(&ctx.core_config, &mut store, &params, deadline);
+    let sanitized = sanitize_context_sockets(raw, ctx);
+    let fallback_target = if sanitized.get("target").is_some() {
+        None
+    } else {
+        Some(CORE_BUILTIN_ALIAS)
+    };
+    project_tool_response("run", fallback_target, sanitized, format)
+}
+
+/// `hm send <target> <text> [--if idle|working] [--endpoint <alias>] [--expected-generation <gen>]`
+/// / `hm terminal send ...`
+fn handle_send(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    const USAGE: &str = "Usage: hm send <target> <text> [--if idle|working]";
+    let mut positionals: Vec<String> = Vec::new();
+    let mut if_state: Option<String> = None;
+    let mut endpoint_flag: Option<String> = None;
+    let mut expected_generation: Option<String> = None;
+    let mut index = 0usize;
+    let mut after_double_dash = false;
+
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash {
+            if let Some(val) = match match_value_flag(
+                rest,
+                &mut index,
+                &["--if"],
+                if_state.is_some(),
+                "send",
+                on_device,
+                "'--if' requires 'idle' or 'working'",
+                USAGE,
+                format,
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            } {
+                if !matches!(val, "idle" | "working") {
+                    return usage_error_response(
+                        "send",
+                        on_device,
+                        format!(
+                            "invalid '--if' value '{}': expected 'idle' or 'working'",
+                            sanitize_for_message(val)
+                        ),
+                        "Pass '--if idle' or '--if working'.",
+                        format,
+                    );
+                }
+                if_state = Some(val.to_owned());
+                continue;
+            }
+            if let Some(val) = match match_value_flag(
+                rest,
+                &mut index,
+                &["--endpoint"],
+                endpoint_flag.is_some(),
+                "send",
+                on_device,
+                "'--endpoint' requires an endpoint alias",
+                USAGE,
+                format,
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            } {
+                match parse_endpoint_flag("send", val, format) {
+                    Ok(parsed) => endpoint_flag = Some(parsed),
+                    Err(resp) => return resp,
+                }
+                continue;
+            }
+            if let Some(val) = match match_value_flag(
+                rest,
+                &mut index,
+                &["--expected-generation"],
+                expected_generation.is_some(),
+                "send",
+                on_device,
+                "'--expected-generation' requires a value",
+                USAGE,
+                format,
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            } {
+                match parse_expected_generation_flag("send", val, format) {
+                    Ok(parsed) => expected_generation = Some(parsed),
+                    Err(resp) => return resp,
+                }
+                continue;
+            }
+            match arg {
+                "--force" => {
+                    return usage_error_response(
+                        "send",
+                        on_device,
+                        "'--force' is prohibited on 'hm send' (human boundary)",
+                        "Remove '--force' and send only when the terminal is ready.",
+                        format,
+                    );
+                }
+                "--wait" => {
+                    return usage_error_response(
+                        "send",
+                        on_device,
+                        "'--wait' is unsupported on 'hm send'; send asynchronously and observe with 'hm read'",
+                        "Remove '--wait' and inspect output via 'hm read <target>'.",
+                        format,
+                    );
+                }
+                other if other.starts_with('-') => {
+                    return usage_error_response(
+                        "send",
+                        on_device,
+                        format!(
+                            "unknown option '{}' for 'hm send'",
+                            sanitize_for_message(other)
+                        ),
+                        USAGE,
+                        format,
+                    );
+                }
+                _ => {}
+            }
+        }
+        positionals.push(arg.to_owned());
+        index += 1;
+    }
+
+    let (raw_target, text) = match positionals.as_slice() {
+        [] => {
+            if let Some(dev) = on_device {
+                let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+                return cross_device_unsupported_response(
+                    "send",
+                    &resolved,
+                    None,
+                    "none",
+                    endpoint_flag.as_deref(),
+                    &resolved.normalized_device,
+                    format,
+                );
+            }
+            return usage_error_response(
+                "send",
+                None,
+                "'hm send' requires a terminal target and text",
+                USAGE,
+                format,
+            );
+        }
+        [only_target] => {
+            let target = match parse_single_target_for_verb(
+                "send",
+                only_target,
+                on_device,
+                endpoint_flag.as_deref(),
+                ctx,
+                format,
+            ) {
+                Ok(target) => target,
+                Err(resp) => return resp,
+            };
+            if !is_core_local_target(&target) {
+                return local_write_unsupported_response(
+                    "send",
+                    Some(target.raw()),
+                    local_target_namespace(&target),
+                    format,
+                );
+            }
+            return usage_error_response(
+                "send",
+                Some(target.raw()),
+                "'hm send' requires text to send",
+                USAGE,
+                format,
+            );
+        }
+        [target, text] => (target.as_str(), text.as_str()),
+        _ => {
+            return usage_error_response(
+                "send",
+                on_device,
+                "too many positional arguments for 'hm send'",
+                USAGE,
+                format,
+            );
+        }
+    };
+
+    let target = match parse_single_target_for_verb(
+        "send",
+        raw_target,
+        on_device,
+        endpoint_flag.as_deref(),
+        ctx,
+        format,
+    ) {
+        Ok(target) => target,
+        Err(resp) => return resp,
+    };
+    if !is_core_local_target(&target) {
+        return local_write_unsupported_response(
+            "send",
+            Some(target.raw()),
+            local_target_namespace(&target),
+            format,
+        );
+    }
+    if let Err(resp) = check_readonly_for_hm(
+        "send",
+        Some(target.raw()),
+        TERMINAL_SEND_METHOD,
+        "core",
+        format,
+    ) {
+        return resp;
+    }
+    if let Err(resp) = core_socket_from_context("send", Some(target.raw()), ctx, format) {
+        return resp;
+    }
+    let store = match ctx.open_state_store() {
+        Ok(store) => store,
+        Err(error) => {
+            return state_store_unavailable_response(
+                "send",
+                Some(target.raw()),
+                "core",
+                &error,
+                format,
+            );
+        }
+    };
+
+    let mut params = Map::new();
+    target.insert_into_params(&mut params);
+    params.insert("backend_instance".to_owned(), json!(CORE_BUILTIN_ALIAS));
+    params.insert("text".to_owned(), json!(text));
+    params.insert(
+        "if".to_owned(),
+        json!(if_state.as_deref().unwrap_or("idle")),
+    );
+    params.insert("force".to_owned(), json!(false));
+    params.insert("wait".to_owned(), json!(false));
+    if let Some(expected) = expected_generation {
+        params.insert("expected_generation".to_owned(), json!(expected));
+    }
+
+    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+    let raw = core_terminal::handle_send(&ctx.core_config, &store, &params, deadline);
+    let sanitized = sanitize_context_sockets(raw, ctx);
+    project_tool_response("send", Some(target.raw()), sanitized, format)
+}
+
+/// `hm keys <target> <keys...> [--allow-submit] [--allow-interrupt] [--endpoint <alias>] [--expected-generation <gen>]`
+/// / `hm terminal keys ...`
+fn handle_keys(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    const USAGE: &str = "Usage: hm keys <target> <keys...> [--allow-submit] [--allow-interrupt]";
+    let mut positionals: Vec<String> = Vec::new();
+    let mut allow_submit = false;
+    let mut allow_interrupt = false;
+    let mut endpoint_flag: Option<String> = None;
+    let mut expected_generation: Option<String> = None;
+    let mut index = 0usize;
+    let mut after_double_dash = false;
+
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash {
+            if let Some(val) = match match_value_flag(
+                rest,
+                &mut index,
+                &["--endpoint"],
+                endpoint_flag.is_some(),
+                "keys",
+                on_device,
+                "'--endpoint' requires an endpoint alias",
+                USAGE,
+                format,
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            } {
+                match parse_endpoint_flag("keys", val, format) {
+                    Ok(parsed) => endpoint_flag = Some(parsed),
+                    Err(resp) => return resp,
+                }
+                continue;
+            }
+            if let Some(val) = match match_value_flag(
+                rest,
+                &mut index,
+                &["--expected-generation"],
+                expected_generation.is_some(),
+                "keys",
+                on_device,
+                "'--expected-generation' requires a value",
+                USAGE,
+                format,
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            } {
+                match parse_expected_generation_flag("keys", val, format) {
+                    Ok(parsed) => expected_generation = Some(parsed),
+                    Err(resp) => return resp,
+                }
+                continue;
+            }
+            match arg {
+                "--allow-submit" => {
+                    if allow_submit {
+                        return usage_error_response(
+                            "keys",
+                            on_device,
+                            "duplicate '--allow-submit' flag",
+                            "Pass '--allow-submit' at most once.",
+                            format,
+                        );
+                    }
+                    allow_submit = true;
+                    index += 1;
+                    continue;
+                }
+                "--allow-interrupt" => {
+                    if allow_interrupt {
+                        return usage_error_response(
+                            "keys",
+                            on_device,
+                            "duplicate '--allow-interrupt' flag",
+                            "Pass '--allow-interrupt' at most once.",
+                            format,
+                        );
+                    }
+                    allow_interrupt = true;
+                    index += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return usage_error_response(
+                        "keys",
+                        on_device,
+                        format!(
+                            "unknown option '{}' for 'hm keys'",
+                            sanitize_for_message(other)
+                        ),
+                        USAGE,
+                        format,
+                    );
+                }
+                _ => {}
+            }
+        }
+        positionals.push(arg.to_owned());
+        index += 1;
+    }
+
+    let Some(raw_target) = positionals.first().map(String::as_str) else {
+        if let Some(dev) = on_device {
+            let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+            return cross_device_unsupported_response(
+                "keys",
+                &resolved,
+                None,
+                "none",
+                endpoint_flag.as_deref(),
+                &resolved.normalized_device,
+                format,
+            );
+        }
+        return usage_error_response(
+            "keys",
+            None,
+            "'hm keys' requires a terminal target and at least one key token",
+            USAGE,
+            format,
+        );
+    };
+
+    let target = match parse_single_target_for_verb(
+        "keys",
+        raw_target,
+        on_device,
+        endpoint_flag.as_deref(),
+        ctx,
+        format,
+    ) {
+        Ok(target) => target,
+        Err(resp) => return resp,
+    };
+    if !is_core_local_target(&target) {
+        return local_write_unsupported_response(
+            "keys",
+            Some(target.raw()),
+            local_target_namespace(&target),
+            format,
+        );
+    }
+    let keys = &positionals[1..];
+    if keys.is_empty() {
+        return usage_error_response(
+            "keys",
+            Some(target.raw()),
+            "'hm keys' requires at least one key token",
+            USAGE,
+            format,
+        );
+    }
+    if let Err(resp) = check_readonly_for_hm(
+        "keys",
+        Some(target.raw()),
+        TERMINAL_KEYS_METHOD,
+        "core",
+        format,
+    ) {
+        return resp;
+    }
+    if let Err(resp) = core_socket_from_context("keys", Some(target.raw()), ctx, format) {
+        return resp;
+    }
+    let store = match ctx.open_state_store() {
+        Ok(store) => store,
+        Err(error) => {
+            return state_store_unavailable_response(
+                "keys",
+                Some(target.raw()),
+                "core",
+                &error,
+                format,
+            );
+        }
+    };
+
+    let mut params = Map::new();
+    target.insert_into_params(&mut params);
+    params.insert("backend_instance".to_owned(), json!(CORE_BUILTIN_ALIAS));
+    params.insert("keys".to_owned(), json!(keys));
+    params.insert("allow_submit".to_owned(), json!(allow_submit));
+    params.insert("allow_interrupt".to_owned(), json!(allow_interrupt));
+    if let Some(expected) = expected_generation {
+        params.insert("expected_generation".to_owned(), json!(expected));
+    }
+
+    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+    let raw = core_terminal::handle_keys(&ctx.core_config, &store, &params, deadline);
+    let sanitized = sanitize_context_sockets(raw, ctx);
+    project_tool_response("keys", Some(target.raw()), sanitized, format)
+}
+
+/// Resolve the layout-proven workspace id for `hm exec` when `--workspace` was
+/// omitted. Never consults terminal labels or falls back to machine-wide roots.
+fn resolve_exec_workspace(
+    snapshot: &Value,
+    explicit_workspace: Option<&str>,
+    cwd_filter: Option<&str>,
+    format: OutputFormat,
+) -> Result<String, HmResponse> {
+    if let Some(ws) = explicit_workspace {
+        return Ok(ws.to_owned());
+    }
+    let workspace_ids: Vec<String> = snapshot
+        .get("workspaces")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    item.get("workspace_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if workspace_ids.len() == 1 {
+        return Ok(workspace_ids[0].clone());
+    }
+    if workspace_ids.is_empty() {
+        let raw = json!({
+            "ok": false,
+            "code": "workspace_not_found",
+            "runtime": "herdr-core",
+            "delivery_state": "not_delivered",
+            "retryable": false,
+            "fallback_allowed": false,
+            "message": "no layout-proven local workspace found on herdr-core",
+            "next_step": "Open a local Herdr App space with a live terminal in an unprotected directory, or pass '--workspace <id>'.",
+        });
+        return Err(project_tool_response("exec", cwd_filter, raw, format));
+    }
+
+    if let Some(cwd) = cwd_filter {
+        let topology = projects::derive_routing(snapshot);
+        let cwd_canonical = std::fs::canonicalize(Path::new(cwd)).ok();
+        let matching: Vec<String> = workspace_ids
+            .iter()
+            .filter(|ws_id| {
+                projects::projects_for_workspace(&topology, ws_id)
+                    .iter()
+                    .any(|proj| {
+                        proj.root == Path::new(cwd)
+                            || cwd_canonical.as_deref() == Some(proj.root.as_path())
+                            || std::fs::canonicalize(&proj.root).ok().as_deref()
+                                == cwd_canonical.as_deref()
+                    })
+            })
+            .cloned()
+            .collect();
+        if matching.len() == 1 {
+            return Ok(matching[0].clone());
+        }
+    }
+
+    Err(usage_error_response(
+        "exec",
+        cwd_filter,
+        format!(
+            "multiple local workspaces exist ({}); specify one explicitly with '--workspace <id>'",
+            workspace_ids.join(", ")
+        ),
+        "Pass '--workspace <id>' to select one layout-proven workspace.",
+        format,
+    ))
+}
+
+/// `hm exec [--workspace <id>] [--cwd <path>] [--timeout-ms <ms>] [--confirm-busy] [--intent <intent>] [--idempotency-key <key>] -- <cmd...>`
+fn handle_exec(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    const USAGE: &str = "Usage: hm exec [--workspace <id>] [--cwd <path>] [--timeout-ms <ms>] [--confirm-busy] -- <cmd...>";
+    let mut workspace_flag: Option<String> = None;
+    let mut cwd_flag: Option<String> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut confirm_busy = false;
+    let mut intent_flag: Option<String> = None;
+    let mut idempotency_key: Option<String> = None;
+    let mut argv: Vec<String> = Vec::new();
+    let mut index = 0usize;
+
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        if arg == "--" {
+            argv.extend(rest[index + 1..].iter().cloned());
+            break;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--workspace"],
+            workspace_flag.is_some(),
+            "exec",
+            on_device,
+            "'--workspace' requires a workspace id",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            if val.trim().is_empty() {
+                return usage_error_response(
+                    "exec",
+                    on_device,
+                    "'--workspace' must not be empty",
+                    "Pass a valid Herdr App space id to '--workspace'.",
+                    format,
+                );
+            }
+            workspace_flag = Some(val.to_owned());
+            continue;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--cwd", "--project-root"],
+            cwd_flag.is_some(),
+            "exec",
+            on_device,
+            "'--cwd' requires a directory path",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            if val.trim().is_empty() {
+                return usage_error_response(
+                    "exec",
+                    on_device,
+                    "'--cwd' must not be empty",
+                    "Pass a directory path to '--cwd'.",
+                    format,
+                );
+            }
+            cwd_flag = Some(val.to_owned());
+            continue;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--timeout-ms"],
+            timeout_ms.is_some(),
+            "exec",
+            on_device,
+            "'--timeout-ms' requires an integer value",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            match parse_u64_flag(
+                "exec",
+                "--timeout-ms",
+                val,
+                1,
+                HM_EXEC_MAX_TIMEOUT_MS,
+                format,
+            ) {
+                Ok(parsed) => timeout_ms = Some(parsed),
+                Err(resp) => return resp,
+            }
+            continue;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--intent"],
+            intent_flag.is_some(),
+            "exec",
+            on_device,
+            "'--intent' requires read_only, idempotent_write, or non_idempotent_write",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            if !matches!(
+                val,
+                "read_only" | "idempotent_write" | "non_idempotent_write"
+            ) {
+                return usage_error_response(
+                    "exec",
+                    on_device,
+                    format!(
+                        "invalid '--intent' value '{}': expected read_only, idempotent_write, or non_idempotent_write",
+                        sanitize_for_message(val)
+                    ),
+                    "Pass '--intent read_only|idempotent_write|non_idempotent_write'.",
+                    format,
+                );
+            }
+            intent_flag = Some(val.to_owned());
+            continue;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--idempotency-key"],
+            idempotency_key.is_some(),
+            "exec",
+            on_device,
+            "'--idempotency-key' requires a non-empty key",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            if val.is_empty() || val.chars().count() > 256 {
+                return usage_error_response(
+                    "exec",
+                    on_device,
+                    "'--idempotency-key' must be 1..=256 characters",
+                    "Pass a bounded idempotency key.",
+                    format,
+                );
+            }
+            idempotency_key = Some(val.to_owned());
+            continue;
+        }
+        match arg {
+            "--confirm-busy" => {
+                if confirm_busy {
+                    return usage_error_response(
+                        "exec",
+                        on_device,
+                        "duplicate '--confirm-busy' flag",
+                        "Pass '--confirm-busy' at most once.",
+                        format,
+                    );
+                }
+                confirm_busy = true;
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return usage_error_response(
+                    "exec",
+                    on_device,
+                    format!(
+                        "unknown option '{}' for 'hm exec'",
+                        sanitize_for_message(other)
+                    ),
+                    USAGE,
+                    format,
+                );
+            }
+            _ => {
+                argv.push(arg.to_owned());
+                index += 1;
+            }
+        }
+    }
+
+    if let Some(dev) = on_device {
+        let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+        return cross_device_unsupported_response(
+            "exec",
+            &resolved,
+            None,
+            "exec",
+            None,
+            &resolved.normalized_device,
+            format,
+        );
+    }
+
+    let target_hint = workspace_flag.as_deref().or(cwd_flag.as_deref());
+    if argv.is_empty() {
+        return usage_error_response(
+            "exec",
+            target_hint,
+            "'hm exec' requires a command after '--'",
+            USAGE,
+            format,
+        );
+    }
+    if argv[0].is_empty() || argv.iter().any(|part| part.contains('\0')) {
+        return usage_error_response(
+            "exec",
+            target_hint,
+            "command executable must be non-empty and arguments must not contain NUL bytes",
+            USAGE,
+            format,
+        );
+    }
+    if idempotency_key.is_some() && intent_flag.is_none() {
+        return usage_error_response(
+            "exec",
+            target_hint,
+            "'--idempotency-key' requires an explicit '--intent' (read_only, idempotent_write, or non_idempotent_write)",
+            "Pass '--intent <intent>' alongside '--idempotency-key'.",
+            format,
+        );
+    }
+    if matches!(
+        intent_flag.as_deref(),
+        Some("idempotent_write" | "non_idempotent_write")
+    ) && idempotency_key.is_none()
+    {
+        return usage_error_response(
+            "exec",
+            target_hint,
+            "a write '--intent' requires '--idempotency-key' for durable replay",
+            "Pass '--idempotency-key <key>' with write intents.",
+            format,
+        );
+    }
+
+    // Readonly and protected-root refusals run before any Core RPC or subprocess launch.
+    if let Err(resp) =
+        check_readonly_for_hm("exec", target_hint, "herdr_exec", "herdr-core", format)
+    {
+        return resp;
+    }
+    let mut precheck_args = Map::new();
+    if let Some(ws) = workspace_flag.as_deref() {
+        precheck_args.insert("workspace".to_owned(), json!(ws));
+    }
+    if let Some(cwd) = cwd_flag.as_deref() {
+        precheck_args.insert("project_root".to_owned(), json!(cwd));
+    }
+    precheck_args.insert("command".to_owned(), json!(argv.join(" ")));
+    if let Some(refusal) = utility_exec::core_protected_root_refusal(&Value::Object(precheck_args))
+    {
+        let sanitized = sanitize_context_sockets(refusal, ctx);
+        return project_tool_response("exec", target_hint, sanitized, format);
+    }
+
+    let socket_path = match core_socket_from_context("exec", target_hint, ctx, format) {
+        Ok(path) => path,
+        Err(resp) => return resp,
+    };
+    let state_dir = match ctx.resolve_state_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            return state_store_unavailable_response(
+                "exec",
+                target_hint,
+                "herdr-core",
+                &error,
+                format,
+            );
+        }
+    };
+    let store = match ctx.open_state_store() {
+        Ok(store) => store,
+        Err(error) => {
+            return state_store_unavailable_response(
+                "exec",
+                target_hint,
+                "herdr-core",
+                &error,
+                format,
+            );
+        }
+    };
+
+    let client = HerdrCoreClient::new(socket_path);
+    let core_snapshot = match core_topology::exec_snapshot_with_store(&client, &store) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let sanitized = sanitize_context_sockets(error, ctx);
+            return project_tool_response("exec", target_hint, sanitized, format);
+        }
+    };
+    let effective_workspace = match resolve_exec_workspace(
+        &core_snapshot,
+        workspace_flag.as_deref(),
+        cwd_flag.as_deref(),
+        format,
+    ) {
+        Ok(ws) => ws,
+        Err(resp) => return resp,
+    };
+    let registry = match ExecRegistry::new_with_client(state_dir, None) {
+        Ok(registry) => registry,
+        Err(error) => {
+            return state_store_unavailable_response(
+                "exec",
+                Some(&effective_workspace),
+                "herdr-core",
+                &error,
+                format,
+            );
+        }
+    };
+    let store_arc = Arc::new(Mutex::new(store));
+
+    let mut exec_args = Map::new();
+    exec_args.insert("workspace".to_owned(), json!(effective_workspace));
+    exec_args.insert(
+        "steps".to_owned(),
+        json!([{ "program": argv[0], "args": &argv[1..] }]),
+    );
+    if let Some(cwd) = cwd_flag {
+        exec_args.insert("project_root".to_owned(), json!(cwd));
+    }
+    if let Some(ms) = timeout_ms {
+        exec_args.insert("timeout_ms".to_owned(), json!(ms));
+    }
+    if confirm_busy {
+        exec_args.insert("confirm_busy".to_owned(), json!(true));
+    }
+    if let Some(intent) = intent_flag {
+        exec_args.insert("intent".to_owned(), json!(intent));
+    }
+    if let Some(key) = idempotency_key {
+        exec_args.insert("idempotency_key".to_owned(), json!(key));
+    }
+
+    let mut raw = utility_exec::run_durable_for_core(
+        &core_snapshot,
+        &registry,
+        &store_arc,
+        &Value::Object(exec_args),
+    );
+    if let Some(obj) = raw.as_object_mut() {
+        obj.entry("runtime".to_owned())
+            .or_insert_with(|| json!("herdr-core"));
+        obj.entry("fallback_allowed".to_owned())
+            .or_insert_with(|| json!(false));
+        if !obj.contains_key("delivery_state") {
+            match (
+                obj.get("phase").and_then(Value::as_str),
+                obj.get("code").and_then(Value::as_str),
+            ) {
+                (Some("completed"), _) => {
+                    obj.insert("delivery_state".to_owned(), json!("delivered"));
+                }
+                (_, Some("exec_timeout")) => {
+                    obj.insert("delivery_state".to_owned(), json!("unknown"));
+                }
+                _ => {}
+            }
+        }
+    }
+    let sanitized = sanitize_context_sockets(raw, ctx);
+    project_tool_response("exec", Some(&effective_workspace), sanitized, format)
+}
+
+/// Shared status header rendered by `render_payload` for successful Core write verbs.
+fn render_write_status_header(payload: &Value) -> String {
+    let field =
+        |k: &str, default: &'static str| payload.get(k).and_then(Value::as_str).unwrap_or(default);
+    format!(
+        "target: {}\nruntime: {}\nendpoint_identity: {}\nobject_generation: {}\ndelivery_state: {}\n",
+        field("target", "-"),
+        field("runtime", "core"),
+        field("endpoint_identity", "-"),
+        field("object_generation", "-"),
+        field("delivery_state", "delivered"),
+    )
+}
+
+fn render_run_text(payload: &Value, out: &mut String) {
+    let data = payload.get("data").and_then(Value::as_object);
+    let str_field = |k: &str| {
+        data.and_then(|d| d.get(k))
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+    };
+    let receipt_recorded = data
+        .and_then(|d| d.get("receipt_recorded"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    out.push_str(&format!(
+        "endpoint_generation: {}\nterminal_ref: {}\nop_id: {}\nreceipt_recorded: {receipt_recorded}\ncwd: {}\nstate: {}\n",
+        str_field("endpoint_generation"),
+        str_field("terminal_ref"),
+        str_field("op_id"),
+        str_field("cwd"),
+        str_field("state"),
+    ));
+}
+
+fn render_send_text(payload: &Value, out: &mut String) {
+    let data = payload.get("data").and_then(Value::as_object);
+    let str_field = |k: &str| {
+        data.and_then(|d| d.get(k))
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+    };
+    out.push_str(&format!(
+        "if: {}\ncreation_receipt_op_id: {}\n",
+        str_field("if"),
+        str_field("creation_receipt_op_id"),
+    ));
+    if let Some(turn) = data.and_then(|d| d.get("turn")).and_then(Value::as_u64) {
+        out.push_str(&format!("turn: {turn}\n"));
+    }
+}
+
+fn render_keys_text(payload: &Value, out: &mut String) {
+    let data = payload.get("data").and_then(Value::as_object);
+    let keys_sent = data
+        .and_then(|d| d.get("keys_sent"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let receipt_op = data
+        .and_then(|d| d.get("creation_receipt_op_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    out.push_str(&format!(
+        "keys_sent: {keys_sent}\ncreation_receipt_op_id: {receipt_op}\n"
+    ));
+}
+
+fn render_exec_text(payload: &Value) -> String {
+    let data = payload.get("data").and_then(Value::as_object);
+    let workspace = data
+        .and_then(|d| d.get("workspace"))
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("target").and_then(Value::as_str))
+        .unwrap_or("-");
+    let cwd = data
+        .and_then(|d| d.get("effective_cwd").or_else(|| d.get("project_root")))
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let backend = data
+        .and_then(|d| d.get("backend"))
+        .and_then(Value::as_str)
+        .unwrap_or("native");
+    let session_id = data
+        .and_then(|d| d.get("session_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let exit_code_str = data
+        .and_then(|d| d.get("exit_code"))
+        .and_then(Value::as_i64)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "-".to_owned());
+    let output = data
+        .and_then(|d| d.get("output"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut out = format!(
+        "# workspace={workspace} cwd={cwd} backend={backend} exit_code={exit_code_str} session_id={session_id}\n{output}"
+    );
+    if !output.is_empty() && !output.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5186,7 +6817,7 @@ mod tests {
         assert!(unknown.payload["next_step"].as_str().is_some());
 
         // 2. Not-yet-implemented planned verb -> code `unsupported`, exit 3 (piped JSON vs TTY text).
-        let planned_piped = execute(&args(&["send", "core:t7", "hi"]), false);
+        let planned_piped = execute(&args(&["put", "core:t7", "file.txt"]), false);
         assert_eq!(
             planned_piped.exit_code,
             exit_code::PERMISSION_OR_UNSUPPORTED
@@ -5290,6 +6921,7 @@ mod tests {
     #[cfg(unix)]
     mod fake_core {
         use super::*;
+        use std::ffi::OsString;
         use std::io::{BufRead, BufReader, ErrorKind, Write};
         use std::os::unix::net::UnixListener;
         use std::path::PathBuf;
@@ -5297,6 +6929,38 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use std::thread::{self, JoinHandle};
         use std::time::Duration;
+
+        pub struct EnvVarGuard {
+            key: &'static str,
+            prev: Option<OsString>,
+        }
+
+        impl EnvVarGuard {
+            pub fn set(key: &'static str, value: &str) -> Self {
+                let prev = std::env::var_os(key);
+                unsafe {
+                    std::env::set_var(key, value);
+                }
+                Self { key, prev }
+            }
+
+            pub fn remove(key: &'static str) -> Self {
+                let prev = std::env::var_os(key);
+                unsafe {
+                    std::env::remove_var(key);
+                }
+                Self { key, prev }
+            }
+        }
+
+        impl Drop for EnvVarGuard {
+            fn drop(&mut self) {
+                match self.prev.as_ref() {
+                    Some(prev) => unsafe { std::env::set_var(self.key, prev) },
+                    None => unsafe { std::env::remove_var(self.key) },
+                }
+            }
+        }
 
         #[derive(Debug, Clone)]
         pub struct FakeCoreState {
@@ -5307,17 +6971,38 @@ mod tests {
             pub screen_by_addr: Vec<(String, String)>,
         }
 
+        #[derive(Debug, Clone, Default)]
+        pub struct FakeCoreWriteExt {
+            pub layout_doc: Value,
+            pub next_seq: u64,
+            pub drop_on_method: Option<String>,
+            pub recorded_sends: Vec<Value>,
+            pub recorded_keys: Vec<Value>,
+        }
+
         pub struct FakeCoreServer {
             pub state: Arc<Mutex<FakeCoreState>>,
+            pub write: Arc<Mutex<FakeCoreWriteExt>>,
             pub business_rpcs: Arc<AtomicUsize>,
+            pub run_rpcs: Arc<AtomicUsize>,
+            pub send_rpcs: Arc<AtomicUsize>,
+            pub keys_rpcs: Arc<AtomicUsize>,
             shutdown: Arc<AtomicBool>,
             handle: Option<JoinHandle<()>>,
         }
 
         impl FakeCoreServer {
             pub fn start(socket_path: &Path, state: FakeCoreState) -> Self {
+                Self::start_with_write(socket_path, state, FakeCoreWriteExt::default())
+            }
+
+            pub fn start_with_write(
+                socket_path: &Path,
+                state: FakeCoreState,
+                write: FakeCoreWriteExt,
+            ) -> Self {
                 let listener = UnixListener::bind(socket_path).expect("bind fake core socket");
-                Self::from_listener(listener, state)
+                Self::from_listener(listener, state, write)
             }
 
             /// Atomically replace an existing socket at `socket_path` by binding
@@ -5332,19 +7017,31 @@ mod tests {
                 let listener = UnixListener::bind(staging_path).expect("bind staging core socket");
                 std::fs::rename(staging_path, socket_path)
                     .expect("rename staging core socket over original path");
-                Self::from_listener(listener, state)
+                Self::from_listener(listener, state, FakeCoreWriteExt::default())
             }
 
-            fn from_listener(listener: UnixListener, state: FakeCoreState) -> Self {
+            fn from_listener(
+                listener: UnixListener,
+                state: FakeCoreState,
+                write: FakeCoreWriteExt,
+            ) -> Self {
                 listener
                     .set_nonblocking(true)
                     .expect("set fake core listener nonblocking");
                 let state = Arc::new(Mutex::new(state));
+                let write = Arc::new(Mutex::new(write));
                 let business_rpcs = Arc::new(AtomicUsize::new(0));
+                let run_rpcs = Arc::new(AtomicUsize::new(0));
+                let send_rpcs = Arc::new(AtomicUsize::new(0));
+                let keys_rpcs = Arc::new(AtomicUsize::new(0));
                 let shutdown = Arc::new(AtomicBool::new(false));
 
                 let state_bg = Arc::clone(&state);
+                let write_bg = Arc::clone(&write);
                 let business_bg = Arc::clone(&business_rpcs);
+                let run_bg = Arc::clone(&run_rpcs);
+                let send_bg = Arc::clone(&send_rpcs);
+                let keys_bg = Arc::clone(&keys_rpcs);
                 let shutdown_bg = Arc::clone(&shutdown);
 
                 let handle = thread::spawn(move || {
@@ -5401,6 +7098,25 @@ mod tests {
                                 })
                             } else {
                                 business_bg.fetch_add(1, Ordering::SeqCst);
+                                match method {
+                                    "terminal.run" => {
+                                        run_bg.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    "terminal.send" => {
+                                        send_bg.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    "terminal.keys" => {
+                                        keys_bg.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    _ => {}
+                                }
+                                if write_bg.lock().unwrap().drop_on_method.as_deref()
+                                    == Some(method)
+                                {
+                                    // Simulate a lost response after the server received the request.
+                                    drop(stream);
+                                    break;
+                                }
                                 match method {
                                     "server.status" => json!({
                                         "jsonrpc": "2.0",
@@ -5498,6 +7214,81 @@ mod tests {
                                             })
                                         }
                                     }
+                                    "doc.get" => {
+                                        let layout_doc =
+                                            write_bg.lock().unwrap().layout_doc.clone();
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": layout_doc,
+                                        })
+                                    }
+                                    "terminal.run" => {
+                                        let seq = {
+                                            let mut wg = write_bg.lock().unwrap();
+                                            wg.next_seq += 1;
+                                            wg.next_seq
+                                        };
+                                        let cwd = params
+                                            .get("cwd")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("/tmp")
+                                            .to_owned();
+                                        let title = params
+                                            .get("name")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("run")
+                                            .to_owned();
+                                        let term = json!({
+                                            "address": format!("t{seq}"),
+                                            "state": "live",
+                                            "cwd": cwd,
+                                            "title": title,
+                                            "created_ms": 1_796_600_000_000u64 + seq,
+                                            "reported": true,
+                                            "keep": false,
+                                            "turn": 1,
+                                            "status": { "state": "idle" },
+                                            "foreground": {
+                                                "pid": std::process::id(),
+                                                "name": "sh",
+                                                "cwd": cwd,
+                                            },
+                                        });
+                                        state_bg.lock().unwrap().terminals.push(term.clone());
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": term,
+                                        })
+                                    }
+                                    "terminal.send" => {
+                                        write_bg
+                                            .lock()
+                                            .unwrap()
+                                            .recorded_sends
+                                            .push(params.clone());
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "turn": 2,
+                                                "started": true,
+                                                "status": "working",
+                                            }
+                                        })
+                                    }
+                                    "terminal.keys" => {
+                                        write_bg.lock().unwrap().recorded_keys.push(params.clone());
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "turn": 3,
+                                                "status": "idle",
+                                            }
+                                        })
+                                    }
                                     other => json!({
                                         "jsonrpc": "2.0",
                                         "id": id,
@@ -5517,7 +7308,11 @@ mod tests {
 
                 Self {
                     state,
+                    write,
                     business_rpcs,
+                    run_rpcs,
+                    send_rpcs,
+                    keys_rpcs,
                     shutdown,
                     handle: Some(handle),
                 }
@@ -5525,6 +7320,18 @@ mod tests {
 
             pub fn business_rpc_count(&self) -> usize {
                 self.business_rpcs.load(Ordering::SeqCst)
+            }
+
+            pub fn run_rpc_count(&self) -> usize {
+                self.run_rpcs.load(Ordering::SeqCst)
+            }
+
+            pub fn send_rpc_count(&self) -> usize {
+                self.send_rpcs.load(Ordering::SeqCst)
+            }
+
+            pub fn keys_rpc_count(&self) -> usize {
+                self.keys_rpcs.load(Ordering::SeqCst)
             }
         }
 
@@ -5585,6 +7392,48 @@ mod tests {
                 "body": "SECRET_SCREEN_BODY_SHOULD_NOT_APPEAR_IN_LS",
                 "preview": "SECRET_PREVIEW_SHOULD_NOT_APPEAR_IN_LS",
                 "argv": ["sh", "-c", "echo secret"],
+            })
+        }
+        pub fn full_write_and_exec_methods() -> Vec<String> {
+            vec![
+                "terminal.list".to_owned(),
+                "terminal.get".to_owned(),
+                "terminal.read".to_owned(),
+                "terminal.run".to_owned(),
+                "terminal.send".to_owned(),
+                "terminal.keys".to_owned(),
+                "doc.get".to_owned(),
+                "server.status".to_owned(),
+            ]
+        }
+
+        pub fn sample_layout_doc(space_id: &str, terminal_addrs: &[&str]) -> Value {
+            let children: Vec<Value> = terminal_addrs
+                .iter()
+                .map(|addr| {
+                    json!({
+                        "type": "block",
+                        "content": { "terminal": addr },
+                    })
+                })
+                .collect();
+            json!({
+                "version": 1,
+                "value": {
+                    "spaces": [
+                        {
+                            "id": space_id,
+                            "tabs": [
+                                {
+                                    "root": {
+                                        "type": "split",
+                                        "children": children,
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                }
             })
         }
     }
@@ -7049,6 +8898,602 @@ for cmd in cmds:
             "unreachable TUI must never fall back to Core"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_core_write_and_exec_main_path_with_fake_core_socket() {
+        use fake_core::{
+            EnvVarGuard, FakeCoreServer, FakeCoreState, FakeCoreWriteExt,
+            full_write_and_exec_methods, sample_layout_doc, temp_socket_dir,
+        };
+
+        let _env_guard = crate::test_env::lock();
+        let _ro = EnvVarGuard::remove("HERDR_MCP_READONLY");
+
+        let root = temp_socket_dir("h13-main");
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        let extra_run_dir = root.join("extra-run");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&extra_run_dir).unwrap();
+        let root_canon = std::fs::canonicalize(&root).unwrap();
+        let _roots = EnvVarGuard::set("HERDR_MCP_WRITE_ROOTS", root_canon.to_str().unwrap());
+        let work_dir_canon = std::fs::canonicalize(&work_dir).unwrap();
+        let extra_run_dir_canon = std::fs::canonicalize(&extra_run_dir).unwrap();
+
+        let sock_path = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+
+        let user_term = json!({
+            "address": "t1",
+            "state": "live",
+            "cwd": work_dir_canon.to_string_lossy(),
+            "title": "user-shell",
+            "created_ms": 1_796_500_000_000u64,
+            "reported": true,
+            "keep": false,
+            "turn": 1,
+            "status": { "state": "idle" },
+            "foreground": {
+                "pid": std::process::id(),
+                "name": "zsh",
+                "cwd": work_dir_canon.to_string_lossy(),
+            },
+        });
+        let server = FakeCoreServer::start_with_write(
+            &sock_path,
+            FakeCoreState {
+                core_id: "core-h13-main".to_owned(),
+                methods: full_write_and_exec_methods(),
+                terminals: vec![user_term],
+                hidden_finished: 0,
+                screen_by_addr: Vec::new(),
+            },
+            FakeCoreWriteExt {
+                layout_doc: sample_layout_doc("space-main", &["t1"]),
+                next_seq: 1,
+                ..FakeCoreWriteExt::default()
+            },
+        );
+        let ctx = HmLocalCoreContext::for_core_socket_with_state_dir(
+            sock_path.clone(),
+            state_dir.clone(),
+        );
+
+        // 1. `hm run` creates a Core terminal and persists a durable creation receipt.
+        let run_resp = execute_with_context(
+            &args(&[
+                "run",
+                "--cwd",
+                extra_run_dir_canon.to_str().unwrap(),
+                "--name",
+                "worker",
+                "--",
+                "/bin/sh",
+                "-c",
+                "echo hi",
+            ]),
+            false,
+            &ctx,
+        );
+        assert_eq!(
+            run_resp.exit_code,
+            exit_code::OK,
+            "hm run failed: {}",
+            run_resp.payload
+        );
+        assert_eq!(run_resp.payload["ok"], json!(true));
+        assert_eq!(run_resp.payload["command"], json!("run"));
+        assert_eq!(run_resp.payload["target"], json!("core:t2"));
+        assert_eq!(
+            run_resp.payload["endpoint_identity"],
+            json!("core-h13-main")
+        );
+        assert_eq!(run_resp.payload["delivery_state"], json!("delivered"));
+        assert_eq!(run_resp.payload["data"]["receipt_recorded"], json!(true));
+        let created_ref = run_resp.payload["data"]["terminal_ref"]
+            .as_str()
+            .expect("terminal_ref")
+            .to_owned();
+        let created_op_id = run_resp.payload["data"]["op_id"]
+            .as_str()
+            .expect("op_id")
+            .to_owned();
+
+        // Also verify `hm terminal run` alias in TTY text mode.
+        let run_tty = execute_with_context(
+            &args(&[
+                "terminal",
+                "run",
+                "--cwd",
+                work_dir_canon.to_str().unwrap(),
+                "--",
+                "/bin/echo",
+                "ok",
+            ]),
+            true,
+            &ctx,
+        );
+        assert_eq!(run_tty.exit_code, exit_code::OK, "{}", run_tty.stderr);
+        assert!(run_tty.stdout.contains("target: core:t3"));
+        assert!(run_tty.stdout.contains("receipt_recorded: true"));
+
+        // 2. `hm send` sends to the receipt-owned terminal (via `terminal_ref` and `core:t2`),
+        //    reusing `send_core_terminal_rpc` with `force=false`, `wait=false`, `if="idle"`.
+        let send_resp = execute_with_context(
+            &args(&["send", &created_ref, "hello from hm", "--if", "idle"]),
+            false,
+            &ctx,
+        );
+        assert_eq!(
+            send_resp.exit_code,
+            exit_code::OK,
+            "hm send failed: {}",
+            send_resp.payload
+        );
+        assert_eq!(send_resp.payload["ok"], json!(true));
+        assert_eq!(send_resp.payload["delivery_state"], json!("delivered"));
+        assert_eq!(send_resp.payload["data"]["if"], json!("idle"));
+        assert_eq!(
+            send_resp.payload["data"]["creation_receipt_op_id"],
+            json!(created_op_id)
+        );
+        {
+            let st = server.write.lock().unwrap();
+            assert_eq!(st.recorded_sends.len(), 1);
+            assert_eq!(st.recorded_sends[0]["terminal"], json!("t2"));
+            assert_eq!(st.recorded_sends[0]["text"], json!("hello from hm"));
+            assert_eq!(st.recorded_sends[0]["if"], json!("idle"));
+            assert_eq!(st.recorded_sends[0]["force"], json!(false));
+            assert_eq!(st.recorded_sends[0]["wait"], json!(false));
+        }
+
+        // 3. `hm keys` works with explicit `--allow-submit` and `--allow-interrupt`.
+        let keys_submit = execute_with_context(
+            &args(&["keys", "core:t2", "a", "Enter", "--allow-submit"]),
+            false,
+            &ctx,
+        );
+        assert_eq!(
+            keys_submit.exit_code,
+            exit_code::OK,
+            "hm keys submit failed: {}",
+            keys_submit.payload
+        );
+        assert_eq!(keys_submit.payload["ok"], json!(true));
+        assert_eq!(keys_submit.payload["delivery_state"], json!("delivered"));
+        assert_eq!(keys_submit.payload["data"]["keys_sent"], json!(2));
+
+        let keys_int = execute_with_context(
+            &args(&["keys", "core:t2", "ctrl+c", "--allow-interrupt"]),
+            true,
+            &ctx,
+        );
+        assert_eq!(keys_int.exit_code, exit_code::OK, "{}", keys_int.stderr);
+        assert!(keys_int.stdout.contains("keys_sent: 1"));
+        assert_eq!(server.keys_rpc_count(), 2);
+
+        // 4. `hm exec` runs a command in the proven unprotected workspace root via
+        //    `herdr_exec` (`core_topology::exec_snapshot_with_store` + `utility_exec::run_durable_for_core`),
+        //    auto-selecting the sole layout-proven workspace when `--workspace` is omitted.
+        let exec_resp = execute_with_context(
+            &args(&[
+                "exec",
+                "--intent",
+                "read_only",
+                "--idempotency-key",
+                "h13-exec-main-1",
+                "--",
+                "/bin/sh",
+                "-c",
+                "printf 'hm-exec-ok'",
+            ]),
+            false,
+            &ctx,
+        );
+        assert_eq!(
+            exec_resp.exit_code,
+            exit_code::OK,
+            "hm exec failed: {}",
+            exec_resp.payload
+        );
+        assert_eq!(exec_resp.payload["ok"], json!(true));
+        assert_eq!(exec_resp.payload["target"], json!("space-main"));
+        assert_eq!(exec_resp.payload["delivery_state"], json!("delivered"));
+        assert_eq!(exec_resp.payload["data"]["phase"], json!("completed"));
+        assert_eq!(exec_resp.payload["data"]["exit_code"], json!(0));
+        assert_eq!(exec_resp.payload["data"]["output"], json!("hm-exec-ok"));
+        assert_eq!(exec_resp.payload["data"]["idempotent_replay"], json!(false));
+
+        // Durable idempotency replay returns cached result without re-running.
+        let exec_replay = execute_with_context(
+            &args(&[
+                "exec",
+                "--workspace",
+                "space-main",
+                "--intent",
+                "read_only",
+                "--idempotency-key",
+                "h13-exec-main-1",
+                "--",
+                "/bin/sh",
+                "-c",
+                "printf 'hm-exec-ok'",
+            ]),
+            true,
+            &ctx,
+        );
+        assert_eq!(
+            exec_replay.exit_code,
+            exit_code::OK,
+            "{}",
+            exec_replay.stderr
+        );
+        assert_eq!(
+            exec_replay.payload["data"]["idempotent_replay"],
+            json!(true)
+        );
+        assert!(exec_replay.stdout.contains("hm-exec-ok"));
+
+        // Confirm the `hm run`-created terminal `t2` in `extra_run_dir` did NOT
+        // contribute a root to `hm exec` (excluded by creation receipt).
+        let exec_excluded_root = execute_with_context(
+            &args(&[
+                "exec",
+                "--workspace",
+                "space-main",
+                "--cwd",
+                extra_run_dir_canon.to_str().unwrap(),
+                "--",
+                "/bin/echo",
+                "should-not-run",
+            ]),
+            false,
+            &ctx,
+        );
+        assert_eq!(exec_excluded_root.exit_code, exit_code::FAILED);
+        assert_eq!(
+            exec_excluded_root.payload["code"],
+            json!("project_root_not_in_workspace")
+        );
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_core_write_and_exec_refusals_and_unknown_delivery_with_fake_core_socket() {
+        use fake_core::{
+            EnvVarGuard, FakeCoreServer, FakeCoreState, FakeCoreWriteExt,
+            full_write_and_exec_methods, sample_layout_doc, temp_socket_dir,
+        };
+
+        let _env_guard = crate::test_env::lock();
+        let _ro = EnvVarGuard::remove("HERDR_MCP_READONLY");
+
+        let root = temp_socket_dir("h13-refuse");
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let root_canon = std::fs::canonicalize(&root).unwrap();
+        let _roots = EnvVarGuard::set("HERDR_MCP_WRITE_ROOTS", root_canon.to_str().unwrap());
+        let work_dir_canon = std::fs::canonicalize(&work_dir).unwrap();
+
+        let sock_path = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+
+        let unowned_term = json!({
+            "address": "t1",
+            "state": "live",
+            "cwd": work_dir_canon.to_string_lossy(),
+            "title": "unmanaged-user-shell",
+            "labels": { "herdr.managed": "true" }, // labels must NEVER authorize writes
+            "created_ms": 1_796_500_000_000u64,
+            "reported": true,
+            "keep": false,
+            "turn": 1,
+            "status": { "state": "idle" },
+            "foreground": {
+                "pid": std::process::id(),
+                "name": "zsh",
+                "cwd": work_dir_canon.to_string_lossy(),
+            },
+        });
+        let server = FakeCoreServer::start_with_write(
+            &sock_path,
+            FakeCoreState {
+                core_id: "core-h13-refuse".to_owned(),
+                methods: full_write_and_exec_methods(),
+                terminals: vec![unowned_term],
+                hidden_finished: 0,
+                screen_by_addr: Vec::new(),
+            },
+            FakeCoreWriteExt {
+                layout_doc: sample_layout_doc("space-main", &["t1"]),
+                next_seq: 1,
+                ..FakeCoreWriteExt::default()
+            },
+        );
+        let ctx = HmLocalCoreContext::for_core_socket_with_state_dir(
+            sock_path.clone(),
+            state_dir.clone(),
+        );
+
+        // 1. Terminal without our creation receipt cannot be written (zero send/keys RPCs).
+        let unowned_send = execute_with_context(
+            &args(&["send", "core:t1", "forbidden", "--if", "idle"]),
+            false,
+            &ctx,
+        );
+        assert_eq!(
+            unowned_send.exit_code,
+            exit_code::PERMISSION_OR_UNSUPPORTED,
+            "{}",
+            unowned_send.payload
+        );
+        assert_eq!(
+            unowned_send.payload["code"],
+            json!("creation_receipt_missing")
+        );
+        assert_eq!(
+            unowned_send.payload["delivery_state"],
+            json!("not_delivered")
+        );
+        assert_eq!(server.send_rpc_count(), 0);
+
+        let unowned_keys = execute_with_context(&args(&["keys", "core:t1", "a"]), false, &ctx);
+        assert_eq!(
+            unowned_keys.exit_code,
+            exit_code::PERMISSION_OR_UNSUPPORTED,
+            "{}",
+            unowned_keys.payload
+        );
+        assert_eq!(
+            unowned_keys.payload["code"],
+            json!("creation_receipt_missing")
+        );
+        assert_eq!(server.keys_rpc_count(), 0);
+
+        // 2. Submit and interrupt gates refuse BEFORE touching Core (zero business RPCs).
+        let rpcs_before_gates = server.business_rpc_count();
+        let no_submit = execute_with_context(&args(&["keys", "core:t1", "Enter"]), false, &ctx);
+        assert_eq!(no_submit.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(
+            no_submit.payload["code"],
+            json!("submit_key_authorization_required")
+        );
+        let no_interrupt = execute_with_context(&args(&["keys", "core:t1", "ctrl+c"]), false, &ctx);
+        assert_eq!(no_interrupt.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(
+            no_interrupt.payload["code"],
+            json!("interrupt_key_authorization_required")
+        );
+        assert_eq!(
+            server.business_rpc_count(),
+            rpcs_before_gates,
+            "submit/interrupt gate refusal must send zero business RPCs"
+        );
+
+        // 3. Lost response on `hm run` stays `unknown` (exit 4, no retry, spawn gap stays pending).
+        server.write.lock().unwrap().drop_on_method = Some("terminal.run".to_owned());
+        let runs_before_lost = server.run_rpc_count();
+        let lost_run = execute_with_context(
+            &args(&[
+                "run",
+                "--cwd",
+                work_dir_canon.to_str().unwrap(),
+                "--",
+                "/bin/echo",
+                "lost",
+            ]),
+            false,
+            &ctx,
+        );
+        assert_eq!(
+            lost_run.exit_code,
+            exit_code::DELIVERY_UNKNOWN_OR_TRANSPORT,
+            "{}",
+            lost_run.payload
+        );
+        assert_eq!(lost_run.payload["ok"], json!(false));
+        assert_eq!(lost_run.payload["delivery_state"], json!("unknown"));
+        assert_eq!(lost_run.payload["retryable"], json!(false));
+        assert_eq!(lost_run.payload["fallback_allowed"], json!(false));
+        assert_eq!(lost_run.payload["data"]["receipt_recorded"], json!(false));
+        assert_eq!(
+            server.run_rpc_count(),
+            runs_before_lost + 1,
+            "lost terminal.run response must never retry or replay"
+        );
+        {
+            let store = StateStore::open_in_dir(&state_dir, "state").unwrap();
+            let (_addrs, gaps) = core_terminal::list_runtime_core_ownership(&store).unwrap();
+            assert_eq!(gaps.len(), 1, "lost run must leave a pending SpawnGap");
+        }
+
+        // Create one owned terminal normally, then simulate a lost `terminal.send` response.
+        server.write.lock().unwrap().drop_on_method = None;
+        let created = execute_with_context(
+            &args(&[
+                "run",
+                "--cwd",
+                work_dir_canon.to_str().unwrap(),
+                "--",
+                "/bin/sh",
+                "-c",
+                "cat",
+            ]),
+            false,
+            &ctx,
+        );
+        assert_eq!(created.exit_code, exit_code::OK, "{}", created.payload);
+        let owned_target = created.payload["target"]
+            .as_str()
+            .expect("owned target")
+            .to_owned();
+
+        server.write.lock().unwrap().drop_on_method = Some("terminal.send".to_owned());
+        let sends_before_lost = server.send_rpc_count();
+        let lost_send = execute_with_context(
+            &args(&["send", &owned_target, "uncertain", "--if", "idle"]),
+            true,
+            &ctx,
+        );
+        assert_eq!(
+            lost_send.exit_code,
+            exit_code::DELIVERY_UNKNOWN_OR_TRANSPORT,
+            "{}",
+            lost_send.payload
+        );
+        assert_eq!(lost_send.payload["ok"], json!(false));
+        assert_eq!(lost_send.payload["delivery_state"], json!("unknown"));
+        assert_eq!(lost_send.payload["retryable"], json!(false));
+        assert_eq!(lost_send.payload["fallback_allowed"], json!(false));
+        assert!(lost_send.stderr.contains("delivery_state: unknown"));
+        assert_eq!(
+            server.send_rpc_count(),
+            sends_before_lost + 1,
+            "lost terminal.send response must never retry or replay"
+        );
+        server.write.lock().unwrap().drop_on_method = None;
+
+        // 4. Protected root refusal on `hm exec` happens pre-launch with zero business RPCs.
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var("HOME").expect("HOME set on macOS");
+            let protected_cwd = format!("{home}/Documents/hm-h13-protected-never-created");
+            let rpcs_before_protected = server.business_rpc_count();
+            let protected_exec = execute_with_context(
+                &args(&[
+                    "exec",
+                    "--workspace",
+                    "space-main",
+                    "--cwd",
+                    &protected_cwd,
+                    "--",
+                    "/bin/echo",
+                    "nope",
+                ]),
+                false,
+                &ctx,
+            );
+            assert_eq!(
+                protected_exec.exit_code,
+                exit_code::PERMISSION_OR_UNSUPPORTED,
+                "{}",
+                protected_exec.payload
+            );
+            assert_eq!(
+                protected_exec.payload["code"],
+                json!("core_protected_root_exec_unsupported")
+            );
+            assert_eq!(
+                protected_exec.payload["delivery_state"],
+                json!("not_delivered")
+            );
+            assert_eq!(protected_exec.payload["fallback_allowed"], json!(false));
+            assert_eq!(
+                server.business_rpc_count(),
+                rpcs_before_protected,
+                "protected-root exec refusal must send zero business RPCs"
+            );
+        }
+
+        // 5. Core write capability refusal & cross-device `--on` refusal -> ZERO business RPCs.
+        server.state.lock().unwrap().methods = vec!["templates.list".to_owned()];
+        let rpcs_before_cap = server.business_rpc_count();
+        for cap_args in [
+            vec![
+                "run",
+                "--cwd",
+                work_dir_canon.to_str().unwrap(),
+                "--",
+                "/bin/echo",
+                "x",
+            ],
+            vec!["send", &owned_target, "x", "--if", "idle"],
+            vec!["keys", &owned_target, "a"],
+            vec!["exec", "--workspace", "space-main", "--", "/bin/echo", "x"],
+        ] {
+            let resp = execute_with_context(&args(&cap_args), false, &ctx);
+            assert_eq!(
+                resp.exit_code,
+                exit_code::PERMISSION_OR_UNSUPPORTED,
+                "expected exit 3 on capability refusal for {cap_args:?}, got {}",
+                resp.payload
+            );
+            assert_eq!(
+                resp.payload["code"],
+                json!("runtime_capability_unsupported")
+            );
+            assert_eq!(resp.payload["delivery_state"], json!("not_delivered"));
+            assert_eq!(resp.payload["fallback_allowed"], json!(false));
+        }
+        for cross_args in [
+            vec!["--on", "dev_other", "run", "--", "/bin/echo", "x"],
+            vec!["--on", "dev_other", "send", &owned_target, "x"],
+            vec!["--on", "dev_other", "keys", &owned_target, "a"],
+            vec!["--on", "dev_other", "exec", "--", "/bin/echo", "x"],
+            vec!["run", "--endpoint", "tui", "--", "/bin/echo", "x"],
+            vec!["send", "tui:w1:p1", "x"],
+            vec!["keys", "tmux:%1", "a"],
+        ] {
+            let resp = execute_with_context(&args(&cross_args), false, &ctx);
+            assert_eq!(
+                resp.exit_code,
+                exit_code::PERMISSION_OR_UNSUPPORTED,
+                "expected exit 3 (unsupported) for {cross_args:?}, got {}",
+                resp.payload
+            );
+            assert_eq!(resp.payload["code"], json!("unsupported"));
+            assert_eq!(resp.payload["fallback_allowed"], json!(false));
+        }
+        assert_eq!(
+            server.business_rpc_count(),
+            rpcs_before_cap,
+            "Core capability, cross-device, and non-Core refusals must send zero business RPCs"
+        );
+
+        // 6. Readonly mode (`HERDR_MCP_READONLY=1`) refuses ALL FOUR verbs with zero business RPCs.
+        server.state.lock().unwrap().methods = full_write_and_exec_methods();
+        let _ro_on = EnvVarGuard::set("HERDR_MCP_READONLY", "1");
+        let rpcs_before_ro = server.business_rpc_count();
+        for ro_args in [
+            vec![
+                "run",
+                "--cwd",
+                work_dir_canon.to_str().unwrap(),
+                "--",
+                "/bin/echo",
+                "ro",
+            ],
+            vec!["send", &owned_target, "ro", "--if", "idle"],
+            vec!["keys", &owned_target, "a"],
+            vec!["exec", "--workspace", "space-main", "--", "/bin/echo", "ro"],
+        ] {
+            let resp = execute_with_context(&args(&ro_args), false, &ctx);
+            assert_eq!(
+                resp.exit_code,
+                exit_code::PERMISSION_OR_UNSUPPORTED,
+                "expected exit 3 (readonly_mode) for {ro_args:?}, got {}",
+                resp.payload
+            );
+            assert_eq!(resp.payload["code"], json!("readonly_mode"));
+            assert_eq!(resp.payload["delivery_state"], json!("not_delivered"));
+            assert_eq!(resp.payload["fallback_allowed"], json!(false));
+        }
+        assert_eq!(
+            server.business_rpc_count(),
+            rpcs_before_ro,
+            "HERDR_MCP_READONLY=1 must refuse all four verbs with zero business RPCs"
+        );
+
+        drop(server);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

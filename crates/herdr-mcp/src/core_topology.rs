@@ -65,23 +65,38 @@ pub fn exec_snapshot(client: &HerdrCoreClient, prompt: &PromptRegistry) -> Resul
     let (listed, layout_doc) = client.list_terminals_and_workspace_layout()?;
     let (excluded, gaps) = prompt
         .runtime_core_terminal_ownership()
-        .map_err(|message| {
-            let mut result = json!({
-                "ok": false,
-                "code": "core_topology_unproven",
-                "operation": "herdr_exec",
-                "runtime_backend": "herdr-core",
-                "fallback_allowed": false,
-                "retryable": false,
-                "delivery_state": "not_delivered",
-                "message": message,
-            });
-            if let Some(object) = result.as_object_mut() {
-                exec_evidence::insert_control_plane_rejection(object);
-            }
-            result
-        })?;
+        .map_err(core_topology_unproven_exec_error)?;
     proven_workspace_snapshot(&listed, &layout_doc, &excluded, &gaps)
+}
+
+/// Read-only `StateStore` variant of `exec_snapshot` for short-lived CLI
+/// callers (`hm exec`) that must not instantiate a `PromptRegistry` or trigger
+/// background task reconciliation. Reuses `prompt::runtime_core_terminal_ownership_from_store`.
+pub(crate) fn exec_snapshot_with_store(
+    client: &HerdrCoreClient,
+    store: &crate::state_store::StateStore,
+) -> Result<Value, Value> {
+    let (listed, layout_doc) = client.list_terminals_and_workspace_layout()?;
+    let (excluded, gaps) = crate::prompt::runtime_core_terminal_ownership_from_store(store)
+        .map_err(core_topology_unproven_exec_error)?;
+    proven_workspace_snapshot(&listed, &layout_doc, &excluded, &gaps)
+}
+
+fn core_topology_unproven_exec_error(message: String) -> Value {
+    let mut result = json!({
+        "ok": false,
+        "code": "core_topology_unproven",
+        "operation": "herdr_exec",
+        "runtime_backend": "herdr-core",
+        "fallback_allowed": false,
+        "retryable": false,
+        "delivery_state": "not_delivered",
+        "message": message,
+    });
+    if let Some(object) = result.as_object_mut() {
+        exec_evidence::insert_control_plane_rejection(object);
+    }
+    result
 }
 
 fn proven_workspace_snapshot(
@@ -736,5 +751,140 @@ mod tests {
         std::fs::remove_dir_all(&dir_a).ok();
         std::fs::remove_dir_all(&dir_b).ok();
         std::fs::remove_dir_all(&dir_free).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fs_snapshot_and_exec_snapshot_preserve_distinct_ownership_failure_shapes() {
+        use crate::state_store::{OperationLedgerInput, StateStore};
+        use std::io::{BufRead, BufReader, ErrorKind, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+        use std::time::Duration;
+
+        let dir = unique_dir("own-fail");
+        let sock_path = dir.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            while !shutdown_bg.load(Ordering::SeqCst) {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let Ok(cloned) = stream.try_clone() else {
+                    continue;
+                };
+                let mut reader = BufReader::new(cloned);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                        break;
+                    };
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let reply = match method {
+                        "hello" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "generation": crate::runtime_adapter::HERDR_CORE_PROTOCOL_GENERATION,
+                                "version": "0.1.25",
+                                "framed": false,
+                                "core": { "id": "core-topo-fail", "name": "fake" },
+                                "methods": ["terminal.list", "doc.get"],
+                                "features": [],
+                            }
+                        }),
+                        "terminal.list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "terminals": [], "hidden_finished": 0, "machines": [] }
+                        }),
+                        "doc.get" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "version": 1, "value": { "spaces": [] } }
+                        }),
+                        _ => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "not found" }
+                        }),
+                    };
+                    if writeln!(stream, "{reply}").is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut store = StateStore::open_in_dir(&dir, "state").unwrap();
+        store
+            .put_operation_ledger(OperationLedgerInput {
+                op_id: "corrupt-task-1",
+                kind: "herdr_prompt_task",
+                idempotency_key: None,
+                request_hash: None,
+                phase: "active",
+                state: "running",
+                result_json: "{not-valid-json",
+                now_ms: 1_700_000_000_000,
+                expires_at: None,
+            })
+            .unwrap();
+        let store_arc = Arc::new(Mutex::new(store));
+        let prompt = PromptRegistry::with_store_only(Arc::clone(&store_arc));
+        let client = HerdrCoreClient::new(&sock_path);
+
+        // `fs_snapshot` keeps exact origin/main failure shape (`operation: "terminal.list"`).
+        let fs_err = fs_snapshot(&client, &prompt).unwrap_err();
+        assert_eq!(fs_err["ok"], json!(false));
+        assert_eq!(fs_err["code"], json!("core_topology_unproven"));
+        assert_eq!(fs_err["operation"], json!("terminal.list"));
+        assert_eq!(fs_err["runtime_backend"], json!("herdr-core"));
+        assert_eq!(fs_err["fallback_allowed"], json!(false));
+        assert_eq!(fs_err["retryable"], json!(false));
+        assert_eq!(fs_err["delivery_state"], json!("not_delivered"));
+        assert!(fs_err.get("execution").is_none(), "{fs_err}");
+        assert!(fs_err.get("failure_origin").is_none(), "{fs_err}");
+
+        // Both `exec_snapshot` and `exec_snapshot_with_store` use the `herdr_exec` helper.
+        let exec_err = exec_snapshot(&client, &prompt).unwrap_err();
+        let exec_store_err = {
+            let guard = store_arc.lock().unwrap();
+            exec_snapshot_with_store(&client, &guard).unwrap_err()
+        };
+        for err in [&exec_err, &exec_store_err] {
+            assert_eq!(err["ok"], json!(false));
+            assert_eq!(err["code"], json!("core_topology_unproven"));
+            assert_eq!(err["operation"], json!("herdr_exec"));
+            assert_eq!(err["runtime_backend"], json!("herdr-core"));
+            assert_eq!(err["fallback_allowed"], json!(false));
+            assert_eq!(err["delivery_state"], json!("not_delivered"));
+            assert_eq!(err["execution"]["started"], json!(false));
+            assert_eq!(err["failure_origin"], json!("herdr_control_plane"));
+        }
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
