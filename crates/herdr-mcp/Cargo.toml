@@ -16,7 +16,7 @@ base64 = "0.22"
 ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
-axum = "0.8"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
@@ -33,7 +33,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 sigstore-trust-root = { version = "0.11.0", default-features = false }
 sigstore-types = "0.11.0"
-sigstore-verify = "0.11.0"
+sigstore-verify = { version = "0.11.0", default-features = false }
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
@@ -42,7 +42,7 @@ url = "2"
 x509-cert = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-security-framework = "3.7"
+security-framework = { version = "3.7", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 # Descriptor-relative filesystem primitives for the text-transfer commit path.
