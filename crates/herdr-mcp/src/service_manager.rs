@@ -124,6 +124,26 @@ pub(crate) struct ServiceArtifactSnapshot {
     pub(crate) current_target_present: bool,
     pub(crate) current_target_error: Option<String>,
     pub(crate) plist_error: Option<String>,
+    /// Set on platforms where macOS LaunchAgent plist inspection does not apply.
+    pub(crate) platform_unsupported_reason: Option<String>,
+}
+
+impl ServiceArtifactSnapshot {
+    #[cfg(any(not(target_os = "macos"), test))]
+    pub(crate) fn unsupported_platform(instance: &crate::instance::InstanceId, os: &str) -> Self {
+        let reason = format!("service_artifact_inspection_not_supported_on_{os}");
+        Self {
+            label: instance.service_label(),
+            implementation: "unsupported",
+            host_owner_marker: None,
+            plist_generation: None,
+            current_generation: None,
+            current_target_present: false,
+            current_target_error: Some(reason.clone()),
+            plist_error: None,
+            platform_unsupported_reason: Some(reason),
+        }
+    }
 }
 
 /// Read-only inspection of on-disk service artifacts for a given `(home, config_dir, instance)`.
@@ -139,22 +159,7 @@ pub(crate) fn inspect_service_artifacts(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (home, config_dir);
-        ServiceArtifactSnapshot {
-            label: instance.service_label(),
-            implementation: "unsupported",
-            host_owner_marker: None,
-            plist_generation: None,
-            current_generation: None,
-            current_target_present: false,
-            current_target_error: Some(format!(
-                "service_artifact_inspection_not_supported_on_{}",
-                std::env::consts::OS
-            )),
-            plist_error: Some(format!(
-                "service_artifact_inspection_not_supported_on_{}",
-                std::env::consts::OS
-            )),
-        }
+        ServiceArtifactSnapshot::unsupported_platform(instance, std::env::consts::OS)
     }
 }
 

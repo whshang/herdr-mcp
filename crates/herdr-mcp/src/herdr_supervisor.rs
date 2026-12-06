@@ -172,6 +172,8 @@ pub(crate) struct SupervisorArtifactSnapshot {
     pub(crate) plist_present: bool,
     pub(crate) plist_owned: Option<bool>,
     pub(crate) plist_error: Option<String>,
+    /// Set on platforms where the macOS LaunchAgent supervisor does not apply.
+    pub(crate) platform_unsupported_reason: Option<String>,
     pub(crate) health_state: Option<String>,
     pub(crate) desired_running: Option<bool>,
     pub(crate) last_reason: Option<String>,
@@ -189,6 +191,64 @@ pub(crate) fn live_loaded() -> Option<bool> {
     }
 }
 
+/// Snapshot emitted by the in-process single-host supervisor reconcile loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SupervisorTickSnapshot {
+    pub(crate) health_state: String,
+    pub(crate) desired_running: bool,
+    pub(crate) failure_streak: u32,
+    pub(crate) attempts_total: u64,
+    pub(crate) last_reason: Option<String>,
+}
+
+/// Run the Herdr dependency supervisor reconcile loop cooperatively inside a
+/// single-host candidate process (P1-1). Never touches LaunchAgent plists or
+/// spawns a separate TCC broker child.
+pub(crate) fn run_in_process_loop(
+    paths: crate::paths::RuntimePaths,
+    allow_spawn_herdr: bool,
+    stop_rx: std::sync::mpsc::Receiver<()>,
+    on_update: std::sync::Arc<dyn Fn(SupervisorTickSnapshot) + Send + Sync>,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        platform::run_in_process_loop(paths, allow_spawn_herdr, stop_rx, on_update)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (paths, allow_spawn_herdr);
+        on_update(SupervisorTickSnapshot {
+            health_state: "not_applicable".to_owned(),
+            desired_running: false,
+            failure_streak: 0,
+            attempts_total: 0,
+            last_reason: Some(format!(
+                "supervisor_not_applicable_on_{}",
+                std::env::consts::OS
+            )),
+        });
+        let _ = stop_rx.recv();
+        Ok(())
+    }
+}
+
+impl SupervisorArtifactSnapshot {
+    #[cfg(any(not(target_os = "macos"), test))]
+    pub(crate) fn unsupported_platform(os: &str) -> Self {
+        Self {
+            label: LABEL,
+            plist_present: false,
+            plist_owned: None,
+            plist_error: None,
+            platform_unsupported_reason: Some(format!("supervisor_not_applicable_on_{os}")),
+            health_state: None,
+            desired_running: None,
+            last_reason: None,
+            state_error: None,
+        }
+    }
+}
+
 pub(crate) fn inspect_artifacts(
     home: &std::path::Path,
     config_dir: &std::path::Path,
@@ -200,19 +260,7 @@ pub(crate) fn inspect_artifacts(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (home, config_dir);
-        SupervisorArtifactSnapshot {
-            label: LABEL,
-            plist_present: false,
-            plist_owned: None,
-            plist_error: Some(format!(
-                "supervisor_not_applicable_on_{}",
-                std::env::consts::OS
-            )),
-            health_state: None,
-            desired_running: None,
-            last_reason: None,
-            state_error: None,
-        }
+        SupervisorArtifactSnapshot::unsupported_platform(std::env::consts::OS)
     }
 }
 
@@ -371,9 +419,13 @@ mod platform {
                         .to_owned(),
                 );
             }
+            Self::for_host(runtime)
+        }
+
+        fn for_host(runtime: RuntimePaths) -> Result<Self, String> {
             let home = env::var_os("HOME")
                 .map(PathBuf::from)
-                .ok_or_else(|| "cannot determine HOME for Herdr supervisor".to_owned())?;
+                .unwrap_or_else(|| runtime.config_dir.clone());
             let current_binary = runtime.config_dir.join("runtime/current/herdr-mcp");
             Ok(Self {
                 plist: home
@@ -582,6 +634,7 @@ mod platform {
             plist_present,
             plist_owned,
             plist_error,
+            platform_unsupported_reason: None,
             health_state,
             desired_running,
             last_reason,
@@ -988,10 +1041,151 @@ mod platform {
         }
     }
 
+    pub(super) fn run_in_process_loop(
+        runtime: RuntimePaths,
+        allow_spawn_herdr: bool,
+        stop_rx: std::sync::mpsc::Receiver<()>,
+        on_update: std::sync::Arc<dyn Fn(SupervisorTickSnapshot) + Send + Sync>,
+    ) -> Result<(), String> {
+        let paths = SupervisorPaths::for_host(runtime)?;
+        let mut owned_child: Option<ManagedHerdrChild> = None;
+        let mut last_snapshot_probe_at_ms = None;
+
+        // Recover persisted supervisor state on startup before entering the
+        // reconcile loop (P1-design §1).
+        let initial_state = load_state(&paths)?;
+        on_update(snapshot_from_state(&initial_state));
+
+        loop {
+            match stop_rx.try_recv() {
+                Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if let Some(child) = owned_child.as_mut() {
+                        child.terminate_and_reap();
+                    }
+                    return Ok(());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+
+            let mut state = load_state(&paths)?;
+            if let Some(child) = owned_child.as_mut()
+                && let Some(status) = child
+                    .try_wait()
+                    .map_err(|error| format!("cannot inspect supervised Herdr child: {error}"))?
+            {
+                let before = state.clone();
+                state.owned_pid = None;
+                if status.success() {
+                    if state.desired_running {
+                        state.desired_running = false;
+                        state.next_attempt_at_ms = None;
+                        state.transition(
+                            "user_stopped",
+                            Some("supervised Herdr exited cleanly".to_owned()),
+                        );
+                    }
+                } else if state.desired_running {
+                    state.failure_streak = state.failure_streak.saturating_add(1);
+                    state.next_attempt_at_ms =
+                        Some(now_ms() + recovery_delay_ms(state.failure_streak));
+                    state.transition(
+                        "server_not_running",
+                        Some(format!("supervised Herdr exited unexpectedly: {status}")),
+                    );
+                }
+                save_state_if_changed(&paths, &before, &state)?;
+                owned_child = None;
+            }
+
+            if state.desired_running
+                && let Some(_lock) = RecoveryLock::acquire(&paths.lock)?
+            {
+                let snapshot_due =
+                    snapshot_probe_due(&state.health_state, last_snapshot_probe_at_ms, now_ms());
+                let result = reconcile_once_with_options(
+                    &paths,
+                    state,
+                    snapshot_due,
+                    false,
+                    allow_spawn_herdr,
+                )?;
+                if snapshot_due {
+                    last_snapshot_probe_at_ms = Some(now_ms());
+                }
+                if owned_child.is_none() {
+                    owned_child = result.child;
+                }
+                state = result.state;
+            }
+
+            if let Some(child) = owned_child.as_mut() {
+                let before = state.clone();
+                let recycle_owned = state.desired_running
+                    && state.failure_streak >= OWNED_UNHEALTHY_RECYCLE_THRESHOLD
+                    && matches!(
+                        state.health_state.as_str(),
+                        "ping_timeout"
+                            | "ping_unavailable"
+                            | "snapshot_timeout"
+                            | "snapshot_unavailable"
+                            | "server_not_running"
+                    );
+                if recycle_owned {
+                    let pid = child.id();
+                    child.terminate_and_reap();
+                    owned_child = None;
+                    state.owned_pid = None;
+                    state.next_attempt_at_ms =
+                        Some(now_ms() + recovery_delay_ms(state.failure_streak));
+                    state.transition(
+                        "server_not_running",
+                        Some(format!(
+                            "recycled unhealthy supervisor-owned Herdr pid={pid} after {} failures",
+                            state.failure_streak
+                        )),
+                    );
+                    save_state_if_changed(&paths, &before, &state)?;
+                }
+            }
+
+            on_update(snapshot_from_state(&state));
+
+            match stop_rx.recv_timeout(DAEMON_POLL) {
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    if let Some(child) = owned_child.as_mut() {
+                        child.terminate_and_reap();
+                    }
+                    return Ok(());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    fn snapshot_from_state(state: &SupervisorState) -> SupervisorTickSnapshot {
+        SupervisorTickSnapshot {
+            health_state: state.health_state.clone(),
+            desired_running: state.desired_running,
+            failure_streak: state.failure_streak,
+            attempts_total: state.attempts_total,
+            last_reason: state.last_reason.clone(),
+        }
+    }
+
     fn reconcile_once(
+        paths: &SupervisorPaths,
+        state: SupervisorState,
+        force_snapshot: bool,
+    ) -> Result<ReconcileResult, String> {
+        reconcile_once_with_options(paths, state, force_snapshot, true, true)
+    }
+
+    fn reconcile_once_with_options(
         paths: &SupervisorPaths,
         mut state: SupervisorState,
         force_snapshot: bool,
+        allow_tcc_broker_wrap: bool,
+        allow_spawn_herdr: bool,
     ) -> Result<ReconcileResult, String> {
         let before = state.clone();
         if state.owned_pid.is_some_and(|pid| !process_alive(pid)) {
@@ -1033,7 +1227,25 @@ mod platform {
             return Ok(ReconcileResult::state(&state));
         }
 
-        let herdr_bin = discover_herdr_binary(paths)?;
+        if !allow_spawn_herdr {
+            state.failure_streak = state.failure_streak.saturating_add(1);
+            state.next_attempt_at_ms = Some(now + recovery_delay_ms(state.failure_streak));
+            state.transition(probe.state, probe.reason);
+            save_state_if_changed(paths, &before, &state)?;
+            return Ok(ReconcileResult::state(&state));
+        }
+
+        let herdr_bin = match discover_herdr_binary(paths) {
+            Ok(bin) => bin,
+            Err(error) if !allow_tcc_broker_wrap => {
+                state.failure_streak = state.failure_streak.saturating_add(1);
+                state.next_attempt_at_ms = Some(now + recovery_delay_ms(state.failure_streak));
+                state.transition("herdr_binary_missing", Some(error));
+                save_state_if_changed(paths, &before, &state)?;
+                return Ok(ReconcileResult::state(&state));
+            }
+            Err(error) => return Err(error),
+        };
         let server_running = server_running_status(&herdr_bin, paths.socket()?)?;
         if matches!(probe.state, "socket_missing" | "server_not_running")
             && server_running == Some(false)
@@ -1041,7 +1253,7 @@ mod platform {
             if probe.state == "server_not_running" {
                 remove_stale_socket(paths.socket()?)?;
             }
-            return start_server(paths, &herdr_bin, &mut state);
+            return start_server(paths, &herdr_bin, &mut state, allow_tcc_broker_wrap);
         }
         if probe.state == "socket_missing" && server_running == Some(true) {
             state.failure_streak = state.failure_streak.saturating_add(1);
@@ -1081,6 +1293,7 @@ mod platform {
         paths: &SupervisorPaths,
         herdr_bin: &Path,
         state: &mut SupervisorState,
+        allow_tcc_broker_wrap: bool,
     ) -> Result<ReconcileResult, String> {
         state.attempts_total = state.attempts_total.saturating_add(1);
         state.last_attempt_at_ms = Some(now_ms());
@@ -1092,7 +1305,8 @@ mod platform {
         let err_log = log
             .try_clone()
             .map_err(|error| format!("cannot clone supervisor Herdr log: {error}"))?;
-        let use_tcc_broker = tcc_broker::herdr_host_can_wrap(&paths.runtime.config_dir, herdr_bin);
+        let use_tcc_broker = allow_tcc_broker_wrap
+            && tcc_broker::herdr_host_can_wrap(&paths.runtime.config_dir, herdr_bin);
         let mut child = if use_tcc_broker {
             ManagedHerdrChild::TccBroker(tcc_broker::spawn_herdr_host(
                 &paths.runtime.config_dir,

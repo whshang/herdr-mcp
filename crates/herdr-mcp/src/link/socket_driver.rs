@@ -358,10 +358,19 @@ pub fn redact_url(raw: &str) -> String {
 
 pub fn validate_wss_url(raw: &str) -> Result<Url, SocketDriverError> {
     let url = Url::parse(raw).map_err(|_| SocketDriverError::InvalidUrl)?;
-    if url.scheme() != "wss" {
-        return Err(SocketDriverError::InsecureScheme);
+    match url.scheme() {
+        "wss" => Ok(url),
+        "ws" if matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+            || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback())
+            || matches!(
+                url.host(),
+                Some(url::Host::Domain(domain)) if domain.eq_ignore_ascii_case("localhost")
+            ) =>
+        {
+            Ok(url)
+        }
+        _ => Err(SocketDriverError::InsecureScheme),
     }
-    Ok(url)
 }
 
 /// Rustls 0.23 requires a process-level crypto provider whenever provider

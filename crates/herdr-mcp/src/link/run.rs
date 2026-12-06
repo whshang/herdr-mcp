@@ -102,6 +102,165 @@ fn relay_pool_can_bridge_direct_outage(pool: &super::relay_manifest::RelayPoolLo
     !pool.relays.is_empty() && matches!(pool.source, "embedded" | "cached-remote")
 }
 
+/// True only when explicit Edge configuration is present in `config` or
+/// `env_map`. Single-host mode uses this for lazy Link initialization so a
+/// workstation without Edge config never spawns a Link task or touches
+/// production Edge/Keychain defaults.
+pub(crate) fn host_edge_config_present(config: &Config, env_map: &HashMap<String, String>) -> bool {
+    optional_trimmed(env_map, "HERDR_EDGE_URL").is_some()
+        || config.edge_public_origin.is_some()
+        || config.edge_link_upstream_origin.is_some()
+        || config.edge_device_id.is_some()
+}
+
+/// Build a Link daemon configuration for P1-1 single-host candidate mode.
+///
+/// Lazy: returns `Ok(None)` when no Edge configuration exists.
+/// Isolated: always binds `HERDR_MCP_ENDPOINT` to this host's `bound_port`,
+/// uses the host's in-memory `runtime_token`, keeps `runtime-control` inside
+/// `paths.config_dir`, loads named-instance device credentials strictly from
+/// `paths.config_dir` via A5f-2's isolated credential path, and never falls
+/// back to `MACOS_DEFAULT_EDGE_URL`, `MACOS_DEFAULT_WORKSTATION_ID`, the
+/// production server plist, or production credential items.
+pub(crate) fn load_link_config_for_host(
+    paths: &RuntimePaths,
+    config: &Config,
+    bound_port: u16,
+    runtime_token: &str,
+) -> Result<Option<LinkDaemonConfig>, String> {
+    load_link_config_for_host_from_env(
+        paths,
+        config,
+        bound_port,
+        runtime_token,
+        env_map_from_process(),
+    )
+}
+
+fn load_link_config_for_host_from_env(
+    paths: &RuntimePaths,
+    config: &Config,
+    bound_port: u16,
+    runtime_token: &str,
+    mut env_map: HashMap<String, String>,
+) -> Result<Option<LinkDaemonConfig>, String> {
+    if !host_edge_config_present(config, &env_map) {
+        return Ok(None);
+    }
+    if let Some(instance_name) = paths.instance.name() {
+        reject_production_config_dir(&paths.config_dir, &env_map, instance_name)
+            .map_err(|error| format!("host link config: {error}"))?;
+    }
+    env_map.insert(
+        "HERDR_MCP_ENDPOINT".to_owned(),
+        default_endpoint_for_port(bound_port),
+    );
+    env_map.insert("HERDR_MCP_TOKEN".to_owned(), runtime_token.to_owned());
+    env_map.insert(
+        "HERDR_RUNTIME_CONTROL_DIR".to_owned(),
+        paths.config_dir.to_string_lossy().into_owned(),
+    );
+    if optional_trimmed(&env_map, "HERDR_EDGE_URL").is_none() {
+        let edge_url = config
+            .edge_ws_url()
+            .map_err(|error| format!("host link config: {error}"))?
+            .ok_or_else(|| {
+                "host link config: edge.public_origin or HERDR_EDGE_URL is required".to_owned()
+            })?;
+        env_map.insert("HERDR_EDGE_URL".to_owned(), edge_url);
+    }
+    if optional_trimmed(&env_map, "HERDR_WORKSTATION_ID").is_none() {
+        let device_id = config.edge_device_id.as_deref().ok_or_else(|| {
+            "host link config: edge.device_id or HERDR_WORKSTATION_ID is required".to_owned()
+        })?;
+        env_map.insert("HERDR_WORKSTATION_ID".to_owned(), device_id.to_owned());
+    }
+    if let Some(instance_name) = paths.instance.name() {
+        if let Some(device_id) = config.edge_device_id.as_deref() {
+            if let Some(existing_workstation) = optional_trimmed(&env_map, "HERDR_WORKSTATION_ID")
+                && existing_workstation != device_id
+            {
+                return Err(format!(
+                    "host link config: refusing to run Link for named instance '{instance_name}' with HERDR_WORKSTATION_ID='{existing_workstation}' (expected enrolled edge.device_id '{device_id}')"
+                ));
+            }
+            let expected_service = format!("herdr-edge-link-{device_id}");
+            if let Some(existing_service) =
+                optional_trimmed(&env_map, "HERDR_LINK_KEYCHAIN_SERVICE")
+            {
+                if existing_service == MACOS_LINK_KEYCHAIN_SERVICE {
+                    return Err(format!(
+                        "host link config: refusing to load legacy production link credential ({MACOS_LINK_KEYCHAIN_SERVICE}) for named instance '{instance_name}'; use the instance's device-specific HERDR_LINK_KEYCHAIN_SERVICE ({expected_service})"
+                    ));
+                }
+                if existing_service != expected_service {
+                    return Err(format!(
+                        "host link config: refusing to run Link for named instance '{instance_name}' with mismatched HERDR_LINK_KEYCHAIN_SERVICE='{existing_service}' (expected '{expected_service}')"
+                    ));
+                }
+            } else {
+                env_map.insert("HERDR_LINK_KEYCHAIN_SERVICE".to_owned(), expected_service);
+            }
+        } else if optional_trimmed(&env_map, "HERDR_LINK_KEYCHAIN_SERVICE").as_deref()
+            == Some(MACOS_LINK_KEYCHAIN_SERVICE)
+        {
+            return Err(format!(
+                "host link config: refusing to load legacy production link credential ({MACOS_LINK_KEYCHAIN_SERVICE}) for named instance '{instance_name}'"
+            ));
+        }
+    } else if optional_trimmed(&env_map, "HERDR_LINK_KEYCHAIN_SERVICE").is_none()
+        && let Some(service) = config.edge_link_keychain_service()
+    {
+        env_map.insert("HERDR_LINK_KEYCHAIN_SERVICE".to_owned(), service);
+    }
+    if optional_trimmed(&env_map, "HERDR_DEVICE_NAME").is_none()
+        && let Some(name) = crate::device_name::system_device_display_name()
+    {
+        env_map.insert("HERDR_DEVICE_NAME".to_owned(), name);
+    }
+    if optional_trimmed(&env_map, "HERDR_PUBLIC_ORIGIN").is_none()
+        && let Some(origin) = config.edge_public_origin.clone()
+    {
+        env_map.insert("HERDR_PUBLIC_ORIGIN".to_owned(), origin);
+    }
+    if optional_trimmed(&env_map, "HERDR_LINK_UPSTREAM_ORIGIN").is_none()
+        && let Some(upstream) = config.edge_link_upstream_origin.clone()
+    {
+        env_map.insert("HERDR_LINK_UPSTREAM_ORIGIN".to_owned(), upstream);
+    }
+    if optional_trimmed(&env_map, "HERDR_LINK_TOKEN").is_none() {
+        let token = if let Some(instance_name) = paths.instance.name() {
+            load_isolated_link_token(&env_map, instance_name, Some(&paths.config_dir))
+                .map_err(|error| format!("host link config: {error}"))?
+        } else {
+            load_link_token_from_keychain(&env_map).map_err(|error| error.to_string())?
+        };
+        env_map.insert("HERDR_LINK_TOKEN".to_owned(), token);
+    }
+    read_link_daemon_config(&env_map)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+/// Preflight Edge `/health` for single-host Link task.
+///
+/// Reuses the exact `probe_edge_contract_for_rust_link` + Relay deferral check.
+pub(crate) fn probe_edge_contract_for_host(
+    config: &LinkDaemonConfig,
+) -> Result<(), super::edge_contract::EdgeContractError> {
+    if let Err(error) = super::edge_contract::probe_edge_contract_for_rust_link(&config.edge_url) {
+        let relay_available = validated_relay_route_available(config).unwrap_or(false);
+        if should_defer_contract_probe_to_hello(&error, relay_available) {
+            eprintln!(
+                "[herdr-host-link] warn direct Edge /health is unreachable; using a qualified Relay route and deferring the final runtime-contract fence to authenticated Edge hello"
+            );
+            return Ok(());
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Build daemon config from process environment (+ platform credential fallbacks).
 pub fn load_link_run_config() -> Result<LinkDaemonConfig, DaemonConfigError> {
     load_link_run_config_from_env(env_map_from_process())
@@ -1555,6 +1714,236 @@ mod tests {
             prod_err
                 .to_string()
                 .contains("refusing to use production config directory")
+        );
+        assert!(!prod_touched.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn host_link_config_named_instance_loads_isolated_credential() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "herdr-mcp-host-link-iso-main-{}-{unique}",
+            std::process::id()
+        ));
+        let temp_home = root.join("home");
+        let prod_dir = temp_home.join(".config/herdr-mcp");
+        let isolated_dir = root.join("isolated-p11");
+        std::fs::create_dir_all(&prod_dir).unwrap();
+        std::fs::create_dir_all(&isolated_dir).unwrap();
+        std::fs::set_permissions(&isolated_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let named = InstanceId::parse("p11-iso").unwrap();
+        let device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let expected_service = format!("herdr-edge-link-{device_id}");
+        let account = "p11-tester";
+        let isolated_secret = "p11-host-isolated-device-secret";
+        let prod_secret = "prod-secret-must-never-be-read";
+
+        let prod_touched = root.join("prod-touched");
+        #[cfg(target_os = "macos")]
+        {
+            install_fake_macos_credential_helper(&prod_dir, Some(&prod_touched));
+            let _ = install_fake_macos_credential_helper(&isolated_dir, None);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            crate::credential_store::store_in_config_dir(
+                &prod_dir,
+                MACOS_LINK_KEYCHAIN_SERVICE,
+                account,
+                prod_secret,
+            )
+            .unwrap();
+        }
+        let _ = prod_secret;
+
+        let mut isolated_cfg = Config::missing_file_default_for_instance(&named);
+        isolated_cfg
+            .set_edge_public_origin("https://edge.example.test")
+            .unwrap();
+        isolated_cfg.set_edge_device_id(device_id).unwrap();
+        isolated_cfg
+            .save(&isolated_dir.join("config.json"))
+            .unwrap();
+        crate::credential_store::store_in_config_dir(
+            &isolated_dir,
+            &expected_service,
+            account,
+            isolated_secret,
+        )
+        .unwrap();
+
+        let paths = RuntimePaths {
+            instance: named,
+            config_dir: isolated_dir.clone(),
+            config_file: isolated_dir.join("config.json"),
+            dev_state_dir: root.join("dev-state"),
+            herdr_socket: None,
+        };
+        let env_map = HashMap::from([
+            ("HOME".to_owned(), temp_home.to_string_lossy().into_owned()),
+            ("USER".to_owned(), account.to_owned()),
+        ]);
+
+        let daemon_cfg = load_link_config_for_host_from_env(
+            &paths,
+            &isolated_cfg,
+            19873,
+            "host-in-memory-runtime-token",
+            env_map.clone(),
+        )
+        .expect("host link config must load isolated credential")
+        .expect("Edge config is present");
+        assert_eq!(daemon_cfg.workstation_id, device_id);
+        assert_eq!(daemon_cfg.link_token, isolated_secret);
+        assert_eq!(daemon_cfg.runtime_endpoint, "http://127.0.0.1:19873/mcp");
+        assert_eq!(daemon_cfg.runtime_token, "host-in-memory-runtime-token");
+        assert_eq!(daemon_cfg.edge_url, "wss://edge.example.test/ws");
+        assert!(
+            daemon_cfg.runtime_control_path.starts_with(&isolated_dir),
+            "expected runtime_control_path inside {}, got {}",
+            isolated_dir.display(),
+            daemon_cfg.runtime_control_path.display()
+        );
+        assert!(!prod_touched.exists());
+
+        // Explicit HERDR_LINK_TOKEN still takes precedence over isolated credential store.
+        let mut explicit_env = env_map;
+        explicit_env.insert(
+            "HERDR_LINK_TOKEN".to_owned(),
+            "explicit-host-link-token".to_owned(),
+        );
+        let explicit_cfg = load_link_config_for_host_from_env(
+            &paths,
+            &isolated_cfg,
+            19873,
+            "host-in-memory-runtime-token",
+            explicit_env,
+        )
+        .expect("explicit token override")
+        .expect("Edge config is present");
+        assert_eq!(explicit_cfg.link_token, "explicit-host-link-token");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn host_link_config_named_instance_missing_credential_or_prod_dir_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "herdr-mcp-host-link-iso-fail-{}-{unique}",
+            std::process::id()
+        ));
+        let temp_home = root.join("home");
+        let prod_dir = temp_home.join(".config/herdr-mcp");
+        let isolated_dir = root.join("isolated-missing");
+        std::fs::create_dir_all(&prod_dir).unwrap();
+        std::fs::create_dir_all(&isolated_dir).unwrap();
+        std::fs::set_permissions(&isolated_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let named = InstanceId::parse("p11-miss").unwrap();
+        let device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let expected_service = format!("herdr-edge-link-{device_id}");
+        let account = "p11-tester";
+        let prod_secret = "prod-secret-must-never-leak";
+
+        let prod_touched = root.join("prod-touched");
+        #[cfg(target_os = "macos")]
+        {
+            install_fake_macos_credential_helper(&prod_dir, Some(&prod_touched));
+            let _ = install_fake_macos_credential_helper(&isolated_dir, None);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            crate::credential_store::store_in_config_dir(
+                &prod_dir,
+                MACOS_LINK_KEYCHAIN_SERVICE,
+                account,
+                prod_secret,
+            )
+            .unwrap();
+            crate::credential_store::store_in_config_dir(
+                &prod_dir,
+                &expected_service,
+                account,
+                prod_secret,
+            )
+            .unwrap();
+        }
+
+        let mut isolated_cfg = Config::missing_file_default_for_instance(&named);
+        isolated_cfg
+            .set_edge_public_origin("https://edge.example.test")
+            .unwrap();
+        isolated_cfg.set_edge_device_id(device_id).unwrap();
+        isolated_cfg
+            .save(&isolated_dir.join("config.json"))
+            .unwrap();
+
+        let isolated_paths = RuntimePaths {
+            instance: named.clone(),
+            config_dir: isolated_dir.clone(),
+            config_file: isolated_dir.join("config.json"),
+            dev_state_dir: root.join("dev-state"),
+            herdr_socket: None,
+        };
+        let env_map = HashMap::from([
+            ("HOME".to_owned(), temp_home.to_string_lossy().into_owned()),
+            ("USER".to_owned(), account.to_owned()),
+        ]);
+
+        let err = load_link_config_for_host_from_env(
+            &isolated_paths,
+            &isolated_cfg,
+            19873,
+            "host-in-memory-runtime-token",
+            env_map.clone(),
+        )
+        .expect_err("missing isolated credential must fail closed");
+        assert!(err.contains("named instance 'p11-miss'"), "got: {err}");
+        assert!(err.contains(&expected_service), "got: {err}");
+        assert!(!err.contains(prod_secret), "secret leaked into error text");
+        assert!(!prod_touched.exists());
+
+        // Pointing a named instance host at the production config dir must fail closed
+        // even when HERDR_LINK_TOKEN is explicitly provided.
+        let prod_paths = RuntimePaths {
+            instance: named,
+            config_dir: prod_dir.clone(),
+            config_file: prod_dir.join("config.json"),
+            dev_state_dir: root.join("dev-state"),
+            herdr_socket: None,
+        };
+        let mut explicit_env = env_map;
+        explicit_env.insert(
+            "HERDR_LINK_TOKEN".to_owned(),
+            "explicit-token-must-still-be-rejected".to_owned(),
+        );
+        let prod_err = load_link_config_for_host_from_env(
+            &prod_paths,
+            &isolated_cfg,
+            19873,
+            "host-in-memory-runtime-token",
+            explicit_env,
+        )
+        .expect_err("named instance pointing at production config dir must fail closed");
+        assert!(
+            prod_err.contains("refusing to use production config directory"),
+            "got: {prod_err}"
         );
         assert!(!prod_touched.exists());
 

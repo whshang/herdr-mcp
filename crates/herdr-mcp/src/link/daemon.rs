@@ -271,6 +271,25 @@ pub const DEFAULT_RUNTIME_GENERATION: &str = "local-mcp-active";
 /// (and any older) config remains readable for Node parity, but this Rust run
 /// path fails closed instead of cutting over.
 pub async fn run_link_daemon(config: LinkDaemonConfig) -> Result<i32, String> {
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let signal_stop_tx = stop_tx.clone();
+    let signal_task = tokio::spawn(async move {
+        wait_for_stop_signal().await;
+        let _ = signal_stop_tx.send(true);
+    });
+    let result = run_link_daemon_with_shutdown(config, stop_rx, None).await;
+    signal_task.abort();
+    result.map(exit_status_for_kind)
+}
+
+/// Assemble and run the Link daemon cooperatively inside a parent runtime (e.g.
+/// P1-1 single-host candidate mode). Ownership of OS signals stays with the
+/// caller, which signals graceful shutdown via `stop_rx`.
+pub(crate) async fn run_link_daemon_with_shutdown(
+    config: LinkDaemonConfig,
+    stop_rx: watch::Receiver<bool>,
+    on_transport_state: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
+) -> Result<LinkExitKind, String> {
     if config.contract_epoch != LOCAL_MCP_CONTRACT_EPOCH {
         return Err(format!(
             "herdr-link daemon: staged Rust assembly requires contract epoch {LOCAL_MCP_CONTRACT_EPOCH}"
@@ -360,17 +379,25 @@ pub async fn run_link_daemon(config: LinkDaemonConfig) -> Result<i32, String> {
     let mut ladder = match config.ladder {
         Some(ladder) => ladder,
         None => {
-            let proxy = match super::proxy::resolve_link_proxy_detailed() {
-                super::proxy::LinkProxyResolution::Proxy(p) => Some(p),
-                _ => None,
+            let loopback_edge = edge_url_is_loopback(&config.edge_url);
+            let proxy = if loopback_edge {
+                None
+            } else {
+                match super::proxy::resolve_link_proxy_detailed() {
+                    super::proxy::LinkProxyResolution::Proxy(p) => Some(p),
+                    _ => None,
+                }
             };
             // Startup reads only the already validated last-known-good cache.
             // Remote fetching is deliberately a separate bounded primitive: there
             // is no safe asynchronous reload owner in this daemon yet.
-            let paths = crate::paths::RuntimePaths::discover()
-                .map_err(|error| format!("herdr-link daemon: runtime paths: {error}"))?;
-            let pool = super::relay_manifest::load_cached_pool(&paths, system_now_ms() / 1000);
-            let relays = pool.relays;
+            let relays = if loopback_edge {
+                Vec::new()
+            } else {
+                let paths = crate::paths::RuntimePaths::discover()
+                    .map_err(|error| format!("herdr-link daemon: runtime paths: {error}"))?;
+                super::relay_manifest::load_cached_pool(&paths, system_now_ms() / 1000).relays
+            };
             super::ladder::TransportLadder::from_config(
                 &config.edge_url,
                 config.public_origin.as_deref(),
@@ -408,14 +435,24 @@ pub async fn run_link_daemon(config: LinkDaemonConfig) -> Result<i32, String> {
         rng_sample: Arc::new(system_rng_sample),
         ladder: Some(ladder),
         telemetry_path,
+        on_transport_state,
     };
     let io = LinkIoLoop::production(io_config, transport, runner);
 
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let signal_stop_tx = stop_tx.clone();
-    let signal_task = tokio::spawn(async move {
-        wait_for_stop_signal().await;
-        let _ = signal_stop_tx.send(true);
+    let (sync_stop_tx, sync_stop_rx) = watch::channel(*stop_rx.borrow());
+    let mut forward_rx = stop_rx.clone();
+    let forward_tx = sync_stop_tx.clone();
+    let stop_forward_task = tokio::spawn(async move {
+        if *forward_rx.borrow() {
+            let _ = forward_tx.send(true);
+            return;
+        }
+        while forward_rx.changed().await.is_ok() {
+            if *forward_rx.borrow() {
+                let _ = forward_tx.send(true);
+                break;
+            }
+        }
     });
     // Independent of the Relay WSS connection: pulls Edge revocation snapshots
     // every 60s (±5s jitter) and publishes/withdraws tailnet endpoint bindings
@@ -428,21 +465,21 @@ pub async fn run_link_daemon(config: LinkDaemonConfig) -> Result<i32, String> {
         &config.link_token,
         &config.runtime_token,
         Arc::clone(&manager),
-        stop_rx.clone(),
+        sync_stop_rx,
     );
 
     let exit = match io.run(stop_rx).await {
         Ok(kind) => kind,
         Err(LinkIoError::Runner(error)) => {
-            shutdown_tailnet_sync_task(&stop_tx, tailnet_sync_task).await;
+            shutdown_tailnet_sync_task(&sync_stop_tx, tailnet_sync_task).await;
+            stop_forward_task.abort();
             runtime_control.close();
-            signal_task.abort();
             return Err(format!("herdr-link daemon: runner error: {error:?}"));
         }
         Err(error) => {
-            shutdown_tailnet_sync_task(&stop_tx, tailnet_sync_task).await;
+            shutdown_tailnet_sync_task(&sync_stop_tx, tailnet_sync_task).await;
+            stop_forward_task.abort();
             runtime_control.close();
-            signal_task.abort();
             return Err(format!("herdr-link daemon: io error: {error:?}"));
         }
     };
@@ -452,10 +489,10 @@ pub async fn run_link_daemon(config: LinkDaemonConfig) -> Result<i32, String> {
         "[herdr-link-daemon] info exit kind={}",
         exit.as_str()
     );
-    shutdown_tailnet_sync_task(&stop_tx, tailnet_sync_task).await;
+    shutdown_tailnet_sync_task(&sync_stop_tx, tailnet_sync_task).await;
+    stop_forward_task.abort();
     runtime_control.close();
-    signal_task.abort();
-    Ok(exit_status_for_kind(exit))
+    Ok(exit)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -553,6 +590,18 @@ fn valid_id(value: &str) -> bool {
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn edge_url_is_loopback(edge_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(edge_url) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
 }
 
 fn default_runtime_control_dir_for_instance(
@@ -1025,6 +1074,7 @@ mod tests {
                 rng_sample: Arc::new(|| 0.0),
                 ladder: None,
                 telemetry_path: None,
+                on_transport_state: None,
             },
             transport,
             runner,

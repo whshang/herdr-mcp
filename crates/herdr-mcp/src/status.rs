@@ -827,7 +827,7 @@ pub fn print_doctor(
 
     let report = collect(paths, config);
     let runtime_healthy = matches!(report.runtime, RuntimeHealth::Healthy(_));
-    let admission = probe_runtime_admission(config.runtime_port);
+    let (admission, live_single_host) = probe_runtime_health(config.runtime_port);
     let runtime_backend_json =
         crate::runtime_adapter::doctor_report_json_with_admission(config, admission.as_ref());
     let selected_backend = runtime_backend_json["selected"]
@@ -1276,6 +1276,7 @@ pub fn print_doctor(
         &macos_permissions,
         &documents_permission,
         &runtime_tcc_auth,
+        live_single_host.as_ref(),
     );
     let doctor_json = json!({
         "service_health": if service_health { "pass" } else { "fail" },
@@ -3165,22 +3166,48 @@ fn compute_doctor_service_health(
 fn probe_runtime_admission(
     port: u16,
 ) -> Option<crate::runtime_adapter::RuntimeProcessAdmissionObservation> {
+    probe_runtime_health(port).0
+}
+
+fn probe_runtime_health(
+    port: u16,
+) -> (
+    Option<crate::runtime_adapter::RuntimeProcessAdmissionObservation>,
+    Option<crate::single_host::LiveSingleHostHealth>,
+) {
     const MAX_HEALTH_BYTES: usize = 16 * 1024;
     let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500)).ok()?;
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(500)) else {
+        return (None, None);
+    };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
     let request = format!(
         "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
-    stream.write_all(request.as_bytes()).ok()?;
+    if stream.write_all(request.as_bytes()).is_err() {
+        return (None, None);
+    }
     let mut raw = Vec::new();
     let mut limited = stream.take(MAX_HEALTH_BYTES as u64);
     let _ = limited.read_to_end(&mut raw);
     let response = String::from_utf8_lossy(&raw);
-    let (head, body) = response.split_once("\r\n\r\n")?;
-    let status = parse_http_status(head)?;
-    parse_health_admission_response(status, body)
+    let Some((head, body)) = response.split_once("\r\n\r\n") else {
+        return (None, None);
+    };
+    let Some(status) = parse_http_status(head) else {
+        return (None, None);
+    };
+    let admission = parse_health_admission_response(status, body);
+    let live_single_host = if status == 200 {
+        serde_json::from_str::<Value>(body.trim())
+            .ok()
+            .and_then(|payload| payload.get("single_host").cloned())
+            .and_then(|value| serde_json::from_value(value).ok())
+    } else {
+        None
+    };
+    (admission, live_single_host)
 }
 
 fn parse_health_admission_response(

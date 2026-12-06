@@ -1825,6 +1825,7 @@ mod tests {
             runtime_backend: crate::test_env::tui_backend_selection(),
             admitted_config: crate::test_env::pinned_tui_admission(root),
             tailnet_status: Arc::new(RwLock::new(TailnetRuntimeStatus::disabled())),
+            host_status: None,
         }
     }
 

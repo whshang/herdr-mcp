@@ -112,6 +112,50 @@ const ALLOWED_OPS: [&str; 8] = [
     "fs_read", "fs_list", "fs_grep", "fs_image", "fs_edit", "fs_write", "fs_patch", "git",
 ];
 
+/// Read-only subset allowed by the P1-1 single-host in-process TCC capability.
+/// Mutating fs ops (`fs_edit`, `fs_write`, `fs_patch`) and arbitrary exec stay
+/// refused at this boundary.
+pub const IN_PROCESS_READONLY_OPS: [&str; 5] = ["fs_read", "fs_list", "fs_grep", "fs_image", "git"];
+
+static IN_PROCESS_READONLY_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static IN_PROCESS_REQUESTS_TOTAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static IN_PROCESS_REQUESTS_DENIED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// RAII guard enabling the single-host in-process read-only TCC dispatcher for
+/// the lifetime of `herdr-mcp host run`. Reset automatically on drop.
+pub(crate) struct InProcessTccGuard {
+    previous: bool,
+}
+
+impl InProcessTccGuard {
+    pub(crate) fn activate() -> Self {
+        IN_PROCESS_REQUESTS_TOTAL.store(0, std::sync::atomic::Ordering::Relaxed);
+        IN_PROCESS_REQUESTS_DENIED.store(0, std::sync::atomic::Ordering::Relaxed);
+        let previous = IN_PROCESS_READONLY_ACTIVE.swap(true, std::sync::atomic::Ordering::SeqCst);
+        Self { previous }
+    }
+}
+
+impl Drop for InProcessTccGuard {
+    fn drop(&mut self) {
+        IN_PROCESS_READONLY_ACTIVE.store(self.previous, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn in_process_readonly_enabled() -> bool {
+    IN_PROCESS_READONLY_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn in_process_tcc_stats() -> (u64, u64) {
+    (
+        IN_PROCESS_REQUESTS_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
+        IN_PROCESS_REQUESTS_DENIED.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// Stable broker path, independent of `runtime/generations`.
 pub fn broker_path(config_dir: &Path) -> PathBuf {
     config_dir.join("tcc-broker").join("herdr-mcp-broker")
@@ -1299,17 +1343,89 @@ impl std::fmt::Display for BrokerError {
     }
 }
 
+/// Dispatch one read-only fs/git request in-process for single-host candidate
+/// mode (P1-1), reusing the broker protocol validator, request/response size
+/// caps, path validation, and bounded fs/git implementations without spawning a
+/// child broker process.
+pub fn dispatch_in_process_readonly(
+    op: &str,
+    snapshot: &Value,
+    args: &Value,
+) -> Result<Value, BrokerError> {
+    use std::sync::atomic::Ordering;
+
+    IN_PROCESS_REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    if !IN_PROCESS_READONLY_OPS.contains(&op) {
+        IN_PROCESS_REQUESTS_DENIED.fetch_add(1, Ordering::Relaxed);
+        return Err(BrokerError::NotStarted(format!(
+            "in-process TCC capability is read-only; operation '{op}' is refused (allowed: {})",
+            IN_PROCESS_READONLY_OPS.join(", ")
+        )));
+    }
+    let request = json!({
+        "protocol": "herdr-tcc-broker",
+        "version": PROTOCOL_VERSION,
+        "op": op,
+        "snapshot": snapshot,
+        "args": args,
+    });
+    let request_bytes = match serde_json::to_vec(&request) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            IN_PROCESS_REQUESTS_DENIED.fetch_add(1, Ordering::Relaxed);
+            return Err(BrokerError::NotStarted(format!(
+                "cannot serialize in-process TCC request: {error}"
+            )));
+        }
+    };
+    if request_bytes.len() > MAX_REQUEST_BYTES {
+        IN_PROCESS_REQUESTS_DENIED.fetch_add(1, Ordering::Relaxed);
+        return Err(BrokerError::NotStarted(format!(
+            "in-process TCC request exceeds {MAX_REQUEST_BYTES} bytes (got {})",
+            request_bytes.len()
+        )));
+    }
+    let parsed = match parse_request(&request) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            IN_PROCESS_REQUESTS_DENIED.fetch_add(1, Ordering::Relaxed);
+            return Err(BrokerError::NotStarted(error));
+        }
+    };
+    let response = dispatch(&parsed);
+    let response_len = match serde_json::to_vec(&response) {
+        Ok(bytes) => bytes.len(),
+        Err(error) => {
+            IN_PROCESS_REQUESTS_DENIED.fetch_add(1, Ordering::Relaxed);
+            return Err(BrokerError::AfterStart(format!(
+                "cannot serialize in-process TCC response: {error}"
+            )));
+        }
+    };
+    if response_len > MAX_RESPONSE_BYTES {
+        IN_PROCESS_REQUESTS_DENIED.fetch_add(1, Ordering::Relaxed);
+        return Err(BrokerError::AfterStart(format!(
+            "in-process TCC response exceeds {MAX_RESPONSE_BYTES} bytes (got {response_len})"
+        )));
+    }
+    if response.get("ok").and_then(Value::as_bool) == Some(false) {
+        IN_PROCESS_REQUESTS_DENIED.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(response)
+}
+
 /// Route a single focused fs/git MCP tool through the broker when
-/// `HERDR_MCP_TCC_BROKER=1` is set. Returns `None` when broker routing is not
-/// enabled (caller falls back to direct execution). macOS linked-worktree grep
-/// stays in the current runtime so it cannot re-enter protected Git metadata
-/// through an older stable broker implementation. The broker is otherwise
-/// spawned as a one-shot child of the current executable's stable broker path.
+/// `HERDR_MCP_TCC_BROKER=1` is set, or through the in-process read-only TCC
+/// module when single-host candidate mode is active. Returns `None` when
+/// neither is enabled (caller falls back to direct execution).
 pub fn route_fs_git(
     op: &str,
     snapshot: &Value,
     args: &Value,
 ) -> Option<Result<Value, BrokerError>> {
+    if in_process_readonly_enabled() {
+        return Some(dispatch_in_process_readonly(op, snapshot, args));
+    }
     if op == "fs_grep" && fs_tools::grep_prefers_in_process(args) {
         return None;
     }
@@ -1463,16 +1579,16 @@ pub(crate) fn fs_read_window_via_stable_broker(
 /// keeps protected project discovery on the long-lived broker identity without
 /// adding a wire operation or changing the broker compatibility revision.
 pub(crate) fn git_status_via_stable_broker(snapshot: &Value, root: &Path) -> Result<Value, String> {
-    run_stable_broker(
-        "git",
-        snapshot,
-        &json!({
-            "root": root.to_string_lossy(),
-            "action": "status",
-            "max_bytes": 65_536,
-        }),
-    )
-    .map_err(BrokerError::into_message)
+    let args = json!({
+        "root": root.to_string_lossy(),
+        "action": "status",
+        "max_bytes": 65_536,
+    });
+    if in_process_readonly_enabled() {
+        return dispatch_in_process_readonly("git", snapshot, &args)
+            .map_err(BrokerError::into_message);
+    }
+    run_stable_broker("git", snapshot, &args).map_err(BrokerError::into_message)
 }
 
 /// Fence recursive protected-path routing when the installed one-shot broker
