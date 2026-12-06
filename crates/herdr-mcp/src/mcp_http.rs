@@ -4826,14 +4826,10 @@ impl IsolatedTailnetRuntimeForSyncTest {
             expected_tailnet_host.clone(),
         );
         let tailnet_app = tailnet::tailnet_router(tailnet_state);
+        let (_tailnet_shutdown_tx, tailnet_shutdown_rx) = tokio::sync::watch::channel(false);
         let tailnet_task = tokio::spawn(async move {
-            let _ = axum::serve(
-                bounded,
-                tailnet_app
-                    .into_make_service_with_connect_info::<crate::tailnet_auth::VerifiedTailnetPeer>(
-                    ),
-            )
-            .await;
+            let _keep_tx = _tailnet_shutdown_tx;
+            tailnet::serve_tailnet(bounded, tailnet_app, tailnet_shutdown_rx).await;
         });
 
         #[cfg(unix)]

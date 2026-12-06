@@ -35,12 +35,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use hyper::service::Service as _;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::future::Future;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -51,12 +54,35 @@ use tokio::task::JoinHandle;
 pub const MAX_TAILNET_CONCURRENT_CONNS: usize = 32;
 pub const MAX_TAILNET_INFLIGHT_REQUESTS: usize = 16;
 pub const TAILNET_HEADER_TIMEOUT: Duration = Duration::from_secs(2);
+/// Soft connection lifetime cap: after 60s, the server stops accepting new
+/// HTTP/1.1 requests on this connection and transitions it to graceful
+/// shutdown (`Connection: close`) so any request already in flight completes.
 pub const TAILNET_MAX_CONN_LIFETIME: Duration = Duration::from_secs(60);
+/// Bounded grace window after [`TAILNET_MAX_CONN_LIFETIME`] for an in-flight
+/// request to finish and flush its response (covers the 20s wait clamp +
+/// execution/flush margin). Connections still open past `cap + grace` are
+/// forcibly closed.
+pub const TAILNET_CONN_SHUTDOWN_GRACE: Duration = Duration::from_secs(25);
 pub const TAILNET_WHOIS_REVERIFY_AGE_MS: u64 = 30_000;
 pub const TAILNET_WAIT_CLAMP_MS: u64 = 20_000;
 pub const TAILNET_SUPERVISOR_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_TAILNET_HEADER_BYTES: usize = 32 * 1024;
 const WHOIS_OUTER_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Injectable async sleep used for per-connection soft lifetime and grace
+/// shutdown deadlines so tests can drive exact 60s / 85s boundaries with a
+/// deterministic virtual clock and zero real sleeps.
+pub(super) trait TailnetConnTimer: Send + Sync {
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+struct TokioConnTimer;
+
+impl TailnetConnTimer for TokioConnTimer {
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+}
 
 /// Loopback-only status snapshot exposed under `GET /health` -> `tailnet`
 /// so Link (A5c) and operators can observe the runtime's verified tailnet state
@@ -131,12 +157,14 @@ impl TailnetRuntimeStatus {
     }
 }
 
-/// TCP stream wrapper carrying the pre-read initial HTTP header bytes,
-/// connection concurrency permit, and 60-second maximum connection lifetime.
+/// TCP stream wrapper carrying the pre-read initial HTTP header bytes and
+/// connection concurrency permit. Connection lifetime retirement (`60s` soft
+/// cap + `25s` bounded in-flight grace) is enforced at the HTTP/1.1 connection
+/// layer in [`serve_tailnet_connection`] so an in-flight request is never cut
+/// mid-stream by a raw read timeout.
 pub struct TailnetStream {
     prefix: Cursor<Vec<u8>>,
     inner: tokio::net::TcpStream,
-    lifetime: Pin<Box<tokio::time::Sleep>>,
     _conn_permit: OwnedSemaphorePermit,
 }
 
@@ -146,12 +174,6 @@ impl AsyncRead for TailnetStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if self.lifetime.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "tailnet connection max lifetime exceeded",
-            )));
-        }
         let pos = usize::try_from(self.prefix.position()).unwrap_or(usize::MAX);
         let slice = self.prefix.get_ref().as_slice();
         if pos < slice.len() {
@@ -184,11 +206,11 @@ impl AsyncWrite for TailnetStream {
 }
 
 /// Tailnet TCP listener enforcing peer IP `100.64.0.0/10`, LocalAPI WhoIs
-/// before reading HTTP bytes, bounded concurrent connections (32), initial
-/// HTTP header timeout (2s), and max connection lifetime (60s).
+/// before reading HTTP bytes, bounded concurrent connections (32), and initial
+/// HTTP header timeout (2s). Served via [`serve_tailnet`] which adds the
+/// graceful 60s soft lifetime + 25s bounded in-flight shutdown cap.
 pub struct BoundedTailnetListener {
     ready_rx: mpsc::Receiver<(TailnetStream, VerifiedTailnetPeer)>,
-    local_addr: SocketAddr,
     acceptor_task: JoinHandle<()>,
 }
 
@@ -223,7 +245,6 @@ impl BoundedTailnetListener {
         }
         Ok(Self::spawn_acceptor(
             listener,
-            local_addr,
             local_api,
             self_user_id,
             clock,
@@ -255,7 +276,6 @@ impl BoundedTailnetListener {
         );
         Ok(Self::spawn_acceptor(
             listener,
-            local_addr,
             local_api,
             self_user_id,
             clock,
@@ -265,7 +285,6 @@ impl BoundedTailnetListener {
 
     fn spawn_acceptor(
         listener: tokio::net::TcpListener,
-        local_addr: SocketAddr,
         local_api: Arc<dyn TailscaleLocalApi>,
         self_user_id: String,
         clock: Arc<dyn TailnetClock>,
@@ -383,7 +402,6 @@ impl BoundedTailnetListener {
                     let tailnet_stream = TailnetStream {
                         prefix: Cursor::new(prefix_bytes),
                         inner: stream,
-                        lifetime: Box::pin(tokio::time::sleep(TAILNET_MAX_CONN_LIFETIME)),
                         _conn_permit: permit,
                     };
                     let _ = tx.send((tailnet_stream, verified_peer)).await;
@@ -392,9 +410,12 @@ impl BoundedTailnetListener {
         });
         Self {
             ready_rx,
-            local_addr,
             acceptor_task,
         }
+    }
+
+    async fn accept_ready(&mut self) -> Option<(TailnetStream, VerifiedTailnetPeer)> {
+        self.ready_rx.recv().await
     }
 }
 
@@ -404,39 +425,103 @@ impl Drop for BoundedTailnetListener {
     }
 }
 
-impl axum::serve::Listener for BoundedTailnetListener {
-    type Io = TailnetStream;
-    type Addr = VerifiedTailnetPeer;
+/// Serve accepted tailnet HTTP/1.1 connections with per-connection graceful
+/// lifetime retirement (`TAILNET_MAX_CONN_LIFETIME`) and a bounded hard grace
+/// cutoff (`TAILNET_CONN_SHUTDOWN_GRACE`).
+pub(super) async fn serve_tailnet(
+    listener: BoundedTailnetListener,
+    router: Router,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    serve_tailnet_with_timer(listener, router, Arc::new(TokioConnTimer), shutdown_rx).await;
+}
 
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        match self.ready_rx.recv().await {
-            Some(item) => item,
-            None => std::future::pending().await,
+pub(super) async fn serve_tailnet_with_timer(
+    mut listener: BoundedTailnetListener,
+    router: Router,
+    timer: Arc<dyn TailnetConnTimer>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
         }
-    }
-
-    fn local_addr(&self) -> tokio::io::Result<Self::Addr> {
-        // `axum::serve` only uses `Listener::local_addr` for diagnostics; our
-        // real bind address was already verified at construction.
-        let ip = match self.local_addr.ip() {
-            IpAddr::V4(v4) => v4,
-            IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+        let accepted = tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            accepted = listener.accept_ready() => accepted,
         };
-        Ok(VerifiedTailnetPeer {
-            peer_ip: ip,
-            peer_port: self.local_addr.port(),
-            node_stable_id: String::new(),
-            user_id: String::new(),
-            verified_at_mono_ms: 0,
-        })
+        let Some((stream, peer)) = accepted else {
+            break;
+        };
+        let conn_router = router.clone();
+        let conn_timer = timer.clone();
+        let conn_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            serve_tailnet_connection(stream, peer, conn_router, conn_timer, conn_shutdown).await;
+        });
     }
 }
 
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, BoundedTailnetListener>>
-    for VerifiedTailnetPeer
-{
-    fn connect_info(target: axum::serve::IncomingStream<'_, BoundedTailnetListener>) -> Self {
-        target.remote_addr().clone()
+async fn serve_tailnet_connection(
+    stream: TailnetStream,
+    peer: VerifiedTailnetPeer,
+    router: Router,
+    timer: Arc<dyn TailnetConnTimer>,
+    mut listener_shutdown_rx: watch::Receiver<bool>,
+) {
+    let io = TokioIo::new(stream);
+    let hyper_router = TowerToHyperService::new(router);
+    let service =
+        hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+            req.extensions_mut().insert(ConnectInfo(peer.clone()));
+            let req = req.map(axum::body::Body::new);
+            hyper_router.call(req)
+        });
+    let mut conn = pin!(hyper::server::conn::http1::Builder::new().serve_connection(io, service));
+    let mut soft_sleep = timer.sleep(TAILNET_MAX_CONN_LIFETIME);
+    let mut hard_sleep = timer.sleep(TAILNET_MAX_CONN_LIFETIME + TAILNET_CONN_SHUTDOWN_GRACE);
+    let mut graceful_started = false;
+
+    if *listener_shutdown_rx.borrow() {
+        graceful_started = true;
+        conn.as_mut().graceful_shutdown();
+        hard_sleep = timer.sleep(TAILNET_CONN_SHUTDOWN_GRACE);
+    }
+
+    loop {
+        tokio::select! {
+            biased;
+            res = conn.as_mut() => {
+                let _ = res;
+                break;
+            }
+            _ = &mut hard_sleep => {
+                // Hard cap (`TAILNET_MAX_CONN_LIFETIME + TAILNET_CONN_SHUTDOWN_GRACE`)
+                // elapsed: drop connection immediately so a stalled request or slow
+                // peer cannot hold the socket or permit indefinitely.
+                break;
+            }
+            _ = &mut soft_sleep, if !graceful_started => {
+                // Soft lifetime cap elapsed: stop accepting new HTTP/1.1 requests on
+                // this connection (emit `Connection: close` on any in-flight response
+                // and close cleanly once flushed; close immediately if idle).
+                graceful_started = true;
+                conn.as_mut().graceful_shutdown();
+            }
+            changed = listener_shutdown_rx.changed(), if !graceful_started => {
+                if changed.is_err() || *listener_shutdown_rx.borrow() {
+                    graceful_started = true;
+                    conn.as_mut().graceful_shutdown();
+                    hard_sleep = timer.sleep(TAILNET_CONN_SHUTDOWN_GRACE);
+                }
+            }
+        }
     }
 }
 
@@ -1522,16 +1607,9 @@ async fn reconcile_tailnet_listener_once(
         expected_host,
     );
     let router = tailnet_router(tailnet_state);
-    let (listener_shutdown_tx, mut listener_shutdown_rx) = watch::channel(false);
+    let (listener_shutdown_tx, listener_shutdown_rx) = watch::channel(false);
     let listener_task = tokio::spawn(async move {
-        let _ = axum::serve(
-            bounded,
-            router.into_make_service_with_connect_info::<VerifiedTailnetPeer>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = listener_shutdown_rx.changed().await;
-        })
-        .await;
+        serve_tailnet(bounded, router, listener_shutdown_rx).await;
     });
 
     // Cut over: stop old listener (if IP changed) only after the new listener is bound & running.
@@ -1608,6 +1686,7 @@ mod tests {
     struct FakeLocalApi {
         status_res: RwLock<Result<TailnetStatus, LocalApiError>>,
         whois_res: RwLock<Result<TailnetWhoIs, LocalApiError>>,
+        whois_peer_ports: Mutex<Vec<u16>>,
     }
 
     impl FakeLocalApi {
@@ -1628,11 +1707,16 @@ mod tests {
                     expired: false,
                     has_sharer: false,
                 })),
+                whois_peer_ports: Mutex::new(Vec::new()),
             }
         }
 
         fn set_whois(&self, next: Result<TailnetWhoIs, LocalApiError>) {
             *self.whois_res.write().unwrap() = next;
+        }
+
+        fn whois_peer_ports(&self) -> Vec<u16> {
+            self.whois_peer_ports.lock().unwrap().clone()
         }
     }
 
@@ -1642,9 +1726,69 @@ mod tests {
             Box::pin(async move { res })
         }
 
-        fn whois(&self, _peer_addr: SocketAddr) -> LocalApiFuture<'_, TailnetWhoIs> {
+        fn whois(&self, peer_addr: SocketAddr) -> LocalApiFuture<'_, TailnetWhoIs> {
+            self.whois_peer_ports.lock().unwrap().push(peer_addr.port());
             let res = self.whois_res.read().unwrap().clone();
             Box::pin(async move { res })
+        }
+    }
+
+    struct VirtualConnTimer {
+        clock: Arc<FakeTailnetClock>,
+        mono_tx: watch::Sender<u64>,
+        waiting_tx: watch::Sender<usize>,
+    }
+
+    struct ConnTimerWaiterGuard {
+        waiting_tx: watch::Sender<usize>,
+    }
+
+    impl Drop for ConnTimerWaiterGuard {
+        fn drop(&mut self) {
+            self.waiting_tx.send_modify(|count| {
+                *count = count.saturating_sub(1);
+            });
+        }
+    }
+
+    impl VirtualConnTimer {
+        fn new(clock: Arc<FakeTailnetClock>) -> Arc<Self> {
+            let (mono_tx, _) = watch::channel(clock.monotonic_ms());
+            let (waiting_tx, _) = watch::channel(0_usize);
+            Arc::new(Self {
+                clock,
+                mono_tx,
+                waiting_tx,
+            })
+        }
+
+        fn advance_ms(&self, delta_ms: u64) {
+            self.clock.advance_ms(delta_ms);
+            let _ = self.mono_tx.send(self.clock.monotonic_ms());
+        }
+
+        async fn wait_for_waiters_at_least(&self, min_count: usize) {
+            let mut rx = self.waiting_tx.subscribe();
+            let _ = rx.wait_for(|&count| count >= min_count).await;
+        }
+
+        async fn wait_for_waiters_at_most(&self, max_count: usize) {
+            let mut rx = self.waiting_tx.subscribe();
+            let _ = rx.wait_for(|&count| count <= max_count).await;
+        }
+    }
+
+    impl TailnetConnTimer for VirtualConnTimer {
+        fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let delta_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+            let target = self.clock.monotonic_ms().saturating_add(delta_ms);
+            let mut rx = self.mono_tx.subscribe();
+            let waiting_tx = self.waiting_tx.clone();
+            Box::pin(async move {
+                waiting_tx.send_modify(|count| *count += 1);
+                let _guard = ConnTimerWaiterGuard { waiting_tx };
+                let _ = rx.wait_for(|&now| now >= target).await;
+            })
         }
     }
 
@@ -1726,12 +1870,35 @@ mod tests {
         fake_localapi: Arc<FakeLocalApi>,
         clock: Arc<FakeTailnetClock>,
         keys: TestEd25519Keypair,
+        shutdown_tx: watch::Sender<bool>,
         server_task: JoinHandle<()>,
     }
 
     impl LiveTailnetHarness {
         async fn start(root: &Path, socket: Option<&Path>, snapshot: Value) -> Self {
             let clock = Arc::new(FakeTailnetClock::new(BASE_NOW_MS, 10_000));
+            Self::start_with_timer(root, socket, snapshot, clock, Arc::new(TokioConnTimer)).await
+        }
+
+        async fn start_with_virtual_timer(
+            root: &Path,
+            socket: Option<&Path>,
+            snapshot: Value,
+        ) -> (Self, Arc<VirtualConnTimer>) {
+            let clock = Arc::new(FakeTailnetClock::new(BASE_NOW_MS, 10_000));
+            let timer = VirtualConnTimer::new(clock.clone());
+            let harness =
+                Self::start_with_timer(root, socket, snapshot, clock, timer.clone()).await;
+            (harness, timer)
+        }
+
+        async fn start_with_timer(
+            root: &Path,
+            socket: Option<&Path>,
+            snapshot: Value,
+            clock: Arc<FakeTailnetClock>,
+            conn_timer: Arc<dyn TailnetConnTimer>,
+        ) -> Self {
             let keys = TestEd25519Keypair::from_seed(TEST_KID, [42u8; 32]);
             let peer_ip = Ipv4Addr::new(100, 64, 5, 21);
             let fake_localapi = Arc::new(FakeLocalApi::new(peer_ip, CALLER_NODE_ID, SELF_USER_ID));
@@ -1765,12 +1932,9 @@ mod tests {
                 expected_host.clone(),
             );
             let router = tailnet_router(tailnet_state);
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let server_task = tokio::spawn(async move {
-                let _ = axum::serve(
-                    bounded,
-                    router.into_make_service_with_connect_info::<VerifiedTailnetPeer>(),
-                )
-                .await;
+                serve_tailnet_with_timer(bounded, router, conn_timer, shutdown_rx).await;
             });
 
             let http = reqwest::Client::builder()
@@ -1789,6 +1953,7 @@ mod tests {
                 fake_localapi,
                 clock,
                 keys,
+                shutdown_tx,
                 server_task,
             }
         }
@@ -1830,6 +1995,7 @@ mod tests {
 
     impl Drop for LiveTailnetHarness {
         fn drop(&mut self) {
+            let _ = self.shutdown_tx.send(true);
             self.server_task.abort();
         }
     }
@@ -3125,5 +3291,317 @@ mod tests {
                 "production runtime file {rel} must never call {MARKER} (DG-1 B); found on lines {hits:?}"
             );
         }
+    }
+
+    /// Main path (R-lifetime): a request already in flight when
+    /// `TAILNET_MAX_CONN_LIFETIME` (60s) elapses completes cleanly with
+    /// `Connection: close`, and the next request uses a new TCP connection.
+    #[cfg(unix)]
+    #[test]
+    fn tailnet_conn_lifetime_completes_inflight_request_and_retires_connection() {
+        run_with_env_lock(async {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixListener;
+
+            let root = unique_test_dir("lifetime-main");
+            let sock_path =
+                std::env::temp_dir().join(format!("herdr-rl-m-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock_path);
+            let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+
+            let (inflight_started_tx, inflight_started_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let sock_thread = std::thread::spawn(move || {
+                let scripted = [
+                    json!({"agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 4}}),
+                    json!({"prompt": {"status": "submitted", "agent": {"pane_id": "w1:p1", "agent_status": "generating", "state_change_seq": 5}}}),
+                ];
+                let mut inflight_tx = Some(inflight_started_tx);
+                for (idx, resp) in scripted.into_iter().enumerate() {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        return;
+                    };
+                    let mut line = String::new();
+                    BufReader::new(stream.try_clone().unwrap())
+                        .read_line(&mut line)
+                        .unwrap();
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    if idx == 0 {
+                        if let Some(tx) = inflight_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        let _ = release_rx.recv();
+                    }
+                    let _ = writeln!(stream, "{}", json!({"id": req["id"], "result": resp}));
+                }
+            });
+
+            let (harness, conn_timer) = LiveTailnetHarness::start_with_virtual_timer(
+                &root,
+                Some(&sock_path),
+                json!({
+                    "workspaces": [{"id": "w1", "name": "proj"}],
+                    "panes": [{"id": "w1:p1", "workspace_id": "w1"}],
+                    "agents": [{"pane_id": "w1:p1", "status": "idle"}]
+                }),
+            )
+            .await;
+            harness.ingest_initial_snapshot(1);
+            let token = harness.mint_token(1);
+
+            let discover_req = json!({"jsonrpc": "2.0", "id": "disc-1", "method": "server/discover", "params": {}});
+
+            // 1) Warm up keep-alive connection #1.
+            let resp1 = harness
+                .http
+                .post(&harness.url)
+                .header(HOST, &harness.expected_host)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(discover_req.to_string())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp1.status().as_u16(), 200);
+            assert_ne!(
+                resp1
+                    .headers()
+                    .get("connection")
+                    .and_then(|v| v.to_str().ok()),
+                Some("close")
+            );
+            let _ = resp1.text().await.unwrap();
+            // Connection #1 now has both soft (60s) and hard (85s) timers armed.
+            conn_timer.wait_for_waiters_at_least(2).await;
+            let ports_after_1 = harness.fake_localapi.whois_peer_ports();
+            assert_eq!(ports_after_1.len(), 1);
+            let conn1_port = ports_after_1[0];
+
+            // 2) Send Request #2 over pooled connection #1 and hold it in flight.
+            let req2_body = json!({
+                "jsonrpc": "2.0",
+                "id": "inflight-2",
+                "method": "tools/call",
+                "params": {
+                    "name": "herdr_prompt",
+                    "arguments": {
+                        "target": "w1:p1",
+                        "text": "complete across 60s lifetime",
+                        "idempotency_key": "rl-main-idem-1"
+                    }
+                }
+            });
+            let http_clone = harness.http.clone();
+            let url_clone = harness.url.clone();
+            let host_clone = harness.expected_host.clone();
+            let token_clone = token.clone();
+            let mut req2_task = tokio::spawn(async move {
+                let resp = http_clone
+                    .post(&url_clone)
+                    .header(HOST, &host_clone)
+                    .header(AUTHORIZATION, format!("Bearer {token_clone}"))
+                    .header("content-type", "application/json")
+                    .body(req2_body.to_string())
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let conn_hdr = resp
+                    .headers()
+                    .get("connection")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_ascii_lowercase);
+                let body: Value = resp.json().await?;
+                Ok::<_, reqwest::Error>((status, conn_hdr, body))
+            });
+
+            // Request #2 is provably executing on pooled connection #1 (no second TCP accept).
+            inflight_started_rx.await.unwrap();
+            assert_eq!(harness.fake_localapi.whois_peer_ports(), vec![conn1_port]);
+
+            // Advance virtual clock past TAILNET_MAX_CONN_LIFETIME (60s) while in flight.
+            let past_soft_ms =
+                u64::try_from((TAILNET_MAX_CONN_LIFETIME + Duration::from_secs(5)).as_millis())
+                    .unwrap();
+            conn_timer.advance_ms(past_soft_ms);
+            // Soft lifetime timer fired and started graceful shutdown; hard grace timer stays armed.
+            conn_timer.wait_for_waiters_at_most(1).await;
+            tokio::task::yield_now().await;
+            assert!(
+                !req2_task.is_finished(),
+                "in-flight request must not be aborted when soft lifetime cap elapses"
+            );
+
+            // Release the in-flight handler -> Request #2 completes with 200 OK + Connection: close.
+            release_tx.send(()).unwrap();
+            let (status2, conn_hdr2, body2) = (&mut req2_task).await.unwrap().unwrap();
+            assert_eq!(status2.as_u16(), 200);
+            assert_eq!(
+                conn_hdr2.as_deref(),
+                Some("close"),
+                "aged connection must retire with Connection: close after completing in-flight request"
+            );
+            assert_eq!(body2["id"], "inflight-2");
+            assert_eq!(body2["result"]["transport"], "tailnet");
+            let tool_body2 = parse_tool_text(&body2);
+            assert_eq!(tool_body2["ok"], true, "tool_body2: {tool_body2}");
+            conn_timer.wait_for_waiters_at_most(0).await;
+
+            // 3) Next request on the same client opens a brand-new TCP connection.
+            let (status3, body3) = harness
+                .post_mcp(
+                    &token,
+                    json!({"jsonrpc": "2.0", "id": "disc-3", "method": "server/discover", "params": {}}),
+                )
+                .await;
+            assert_eq!(status3, StatusCode::OK);
+            assert_eq!(body3["id"], "disc-3");
+            let ports_after_3 = harness.fake_localapi.whois_peer_ports();
+            assert_eq!(
+                ports_after_3.len(),
+                2,
+                "next request must establish a fresh TCP connection: {ports_after_3:?}"
+            );
+            assert_ne!(ports_after_3[0], ports_after_3[1]);
+
+            let _ = sock_thread.join();
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    /// Failure path (R-lifetime): a connection with a stalled in-flight request
+    /// survives past `TAILNET_MAX_CONN_LIFETIME` (60s) during grace, then is
+    /// forcibly closed once `TAILNET_MAX_CONN_LIFETIME + TAILNET_CONN_SHUTDOWN_GRACE`
+    /// (85s) elapses.
+    #[cfg(unix)]
+    #[test]
+    fn tailnet_conn_exceeding_lifetime_plus_grace_is_forcibly_closed() {
+        run_with_env_lock(async {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixListener;
+
+            let root = unique_test_dir("lifetime-grace-cap");
+            let sock_path =
+                std::env::temp_dir().join(format!("herdr-rl-f-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock_path);
+            let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+
+            let (inflight_started_tx, inflight_started_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let sock_thread = std::thread::spawn(move || {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let _ = inflight_started_tx.send(());
+                let _ = release_rx.recv();
+                let _ = writeln!(
+                    stream,
+                    "{}",
+                    json!({"id": req["id"], "error": {"code": -32000, "message": "test cleanup"}})
+                );
+            });
+
+            let (harness, conn_timer) = LiveTailnetHarness::start_with_virtual_timer(
+                &root,
+                Some(&sock_path),
+                json!({
+                    "workspaces": [{"id": "w1", "name": "proj"}],
+                    "panes": [{"id": "w1:p1", "workspace_id": "w1"}],
+                    "agents": [{"pane_id": "w1:p1", "status": "idle"}]
+                }),
+            )
+            .await;
+            harness.ingest_initial_snapshot(1);
+            let token = harness.mint_token(1);
+
+            // Establish connection #1.
+            let (status1, _) = harness
+                .post_mcp(
+                    &token,
+                    json!({"jsonrpc": "2.0", "id": "disc-1", "method": "server/discover", "params": {}}),
+                )
+                .await;
+            assert_eq!(status1, StatusCode::OK);
+            conn_timer.wait_for_waiters_at_least(2).await;
+
+            // Start a stalled in-flight request on connection #1.
+            let stalled_req = json!({
+                "jsonrpc": "2.0",
+                "id": "stalled-2",
+                "method": "tools/call",
+                "params": {
+                    "name": "herdr_prompt",
+                    "arguments": {
+                        "target": "w1:p1",
+                        "text": "stalled past cap plus grace",
+                        "idempotency_key": "rl-fail-idem-1"
+                    }
+                }
+            });
+            let http_clone = harness.http.clone();
+            let url_clone = harness.url.clone();
+            let host_clone = harness.expected_host.clone();
+            let token_clone = token.clone();
+            let mut stalled_task = tokio::spawn(async move {
+                http_clone
+                    .post(&url_clone)
+                    .header(HOST, &host_clone)
+                    .header(AUTHORIZATION, format!("Bearer {token_clone}"))
+                    .header("content-type", "application/json")
+                    .body(stalled_req.to_string())
+                    .send()
+                    .await
+            });
+
+            inflight_started_rx.await.unwrap();
+
+            // Advance past soft cap (61s), still inside grace window -> stays open.
+            let past_soft_ms =
+                u64::try_from((TAILNET_MAX_CONN_LIFETIME + Duration::from_secs(1)).as_millis())
+                    .unwrap();
+            conn_timer.advance_ms(past_soft_ms);
+            conn_timer.wait_for_waiters_at_most(1).await;
+            tokio::task::yield_now().await;
+            assert!(
+                !stalled_task.is_finished(),
+                "connection must remain open during bounded shutdown grace window"
+            );
+
+            // Advance past cap + grace (86s > 60s + 25s) -> forcibly closed.
+            let grace_ms = u64::try_from(TAILNET_CONN_SHUTDOWN_GRACE.as_millis()).unwrap();
+            conn_timer.advance_ms(grace_ms);
+            conn_timer.wait_for_waiters_at_most(0).await;
+
+            let stalled_result = tokio::time::timeout(Duration::from_secs(2), &mut stalled_task)
+                .await
+                .expect("stalled connection exceeding cap+grace must close promptly")
+                .unwrap();
+            assert!(
+                stalled_result.is_err(),
+                "connection exceeding cap+grace must be forcibly closed, got: {stalled_result:?}"
+            );
+
+            // Unblock the fake backend socket so spawn_blocking exits cleanly.
+            let _ = release_tx.send(());
+            let _ = sock_thread.join();
+
+            // Server stays healthy and accepts a fresh connection after hard close.
+            let (status3, body3) = harness
+                .post_mcp(
+                    &token,
+                    json!({"jsonrpc": "2.0", "id": "disc-3", "method": "server/discover", "params": {}}),
+                )
+                .await;
+            assert_eq!(status3, StatusCode::OK);
+            assert_eq!(body3["id"], "disc-3");
+
+            let _ = std::fs::remove_dir_all(&root);
+        });
     }
 }
