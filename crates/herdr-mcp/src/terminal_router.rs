@@ -1299,7 +1299,7 @@ fn load_config(admitted_config: Option<&AdmittedBackendConfig>) -> Result<Config
     Config::read_only_for_instance(&paths.config_file, &paths.instance).map(|(cfg, _)| cfg)
 }
 
-fn resolve_builtin_core_config(config: &Config) -> CoreEndpointConfig {
+pub(crate) fn resolve_builtin_core_config(config: &Config) -> CoreEndpointConfig {
     let resolved = if config.runtime_herdr_core_socket.is_some() {
         resolve_herdr_core_socket_path(Some(config), &EnvOverrides::default())
     } else {
@@ -1312,7 +1312,7 @@ fn resolve_builtin_core_config(config: &Config) -> CoreEndpointConfig {
     }
 }
 
-fn resolve_builtin_tui_config() -> TuiEndpointConfig {
+pub(crate) fn resolve_builtin_tui_config() -> TuiEndpointConfig {
     match RuntimePaths::discover() {
         Ok(paths) => match paths.herdr_socket {
             Some(socket) if !socket.as_os_str().is_empty() => TuiEndpointConfig::Configured(socket),
@@ -1322,6 +1322,241 @@ fn resolve_builtin_tui_config() -> TuiEndpointConfig {
         },
         Err(reason) => TuiEndpointConfig::Unconfigured(reason),
     }
+}
+
+/// CLI read-only `terminal.list` entrypoint for `hm ls` (H1-2).
+/// Reuses the exact unified fan-out across built-in Core/TUI and registered
+/// tmux/Rex endpoints while supporting Core `--all` and optional test `tmux_bin`.
+pub(crate) fn terminal_readonly_list_for_cli(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
+    params: &Value,
+    core_list_all: Option<bool>,
+    deadline: Instant,
+    tmux_bin_override: Option<&std::path::Path>,
+) -> Value {
+    handle_list_with_builtins_and_options(
+        terminals,
+        core_config,
+        tui_config,
+        TerminalReadAccess::LoopbackUnrestricted,
+        params,
+        core_list_all,
+        deadline,
+        resolve_tmux_binary,
+        tmux_bin_override,
+    )
+}
+
+/// CLI read-only single-target metadata resolution entrypoint for `hm get` (H1-2).
+/// Discriminates Core/TUI/tmux/Rex through `discriminate_single_route` (failing
+/// closed on mixed endpoints before any socket/subprocess I/O) and returns
+/// metadata-only projections without reading pane bodies.
+pub(crate) fn terminal_readonly_get_for_cli(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
+    params: &Value,
+    deadline: Instant,
+    tmux_bin_override: Option<&std::path::Path>,
+) -> Value {
+    let method = crate::progressive_skills::CORE_TERMINALS_GET_METHOD;
+    let object = match validate_params_object(
+        params,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+        ],
+    ) {
+        Ok(obj) => obj,
+        Err(err) => return err.into_json(method),
+    };
+    if let Err(err) = reject_cross_machine(object) {
+        return err.into_json(method);
+    }
+    let route = match discriminate_single_route(terminals, core_config, tui_config, object) {
+        Ok(route) => route,
+        Err(err) => return err.into_json(method),
+    };
+    match route {
+        SingleRoute::Core => {
+            let socket_path = match core_config {
+                CoreEndpointConfig::Configured(path) => path.as_path(),
+                CoreEndpointConfig::Unconfigured(reason) => {
+                    return core_terminal::CoreError::new("herdr_core_socket_unconfigured", reason)
+                        .into_json(method);
+                }
+                CoreEndpointConfig::Disabled => {
+                    return core_terminal::CoreError::new(
+                        "endpoint_not_registered",
+                        "built-in core endpoint is not enabled in this router context",
+                    )
+                    .into_json(method);
+                }
+            };
+            let resolved =
+                match core_terminal::resolve_single_terminal(socket_path, object, deadline) {
+                    Ok(resolved) => resolved,
+                    Err(err) => return err.into_json(method),
+                };
+            let mut projected = resolved.record.to_list_json(&resolved.info);
+            if let Some(obj) = projected.as_object_mut() {
+                obj.insert("ok".to_owned(), json!(true));
+                obj.insert("fallback_allowed".to_owned(), json!(false));
+                obj.insert(
+                    "object_generation".to_owned(),
+                    json!(
+                        resolved
+                            .record
+                            .object_generation(&resolved.info.endpoint_identity)
+                    ),
+                );
+                obj.insert(
+                    "endpoint_generation_changed".to_owned(),
+                    json!(resolved.endpoint_generation_changed),
+                );
+                obj.insert(
+                    "previous_endpoint_generation".to_owned(),
+                    json!(resolved.previous_endpoint_generation),
+                );
+            }
+            projected
+        }
+        SingleRoute::Tui => {
+            let socket_path = match tui_config {
+                TuiEndpointConfig::Configured(path) => path.as_path(),
+                TuiEndpointConfig::Unconfigured(reason) => {
+                    return tui_terminal::TuiError::new("herdr_tui_socket_unconfigured", reason)
+                        .into_json(method);
+                }
+                TuiEndpointConfig::Disabled => {
+                    return tui_terminal::TuiError::new(
+                        "endpoint_not_registered",
+                        "built-in tui endpoint is not enabled in this router context",
+                    )
+                    .into_json(method);
+                }
+            };
+            let resolved = match tui_terminal::resolve_single_pane(socket_path, object, deadline) {
+                Ok(resolved) => resolved,
+                Err(err) => return err.into_json(method),
+            };
+            let mut projected = resolved.record.to_list_json(&resolved.info);
+            if let Some(obj) = projected.as_object_mut() {
+                obj.insert("ok".to_owned(), json!(true));
+                obj.insert("fallback_allowed".to_owned(), json!(false));
+                obj.insert(
+                    "object_generation".to_owned(),
+                    json!(resolved.record.object_generation(&resolved.info)),
+                );
+                obj.insert(
+                    "endpoint_generation_changed".to_owned(),
+                    json!(resolved.endpoint_generation_changed),
+                );
+                obj.insert(
+                    "previous_endpoint_generation".to_owned(),
+                    json!(resolved.previous_endpoint_generation),
+                );
+            }
+            projected
+        }
+        SingleRoute::Tmux => {
+            let tmux_bin = match tmux_bin_override {
+                Some(path) => path.to_path_buf(),
+                None => match resolve_tmux_binary() {
+                    Ok(bin) => bin,
+                    Err(err) => return err.into_json(method),
+                },
+            };
+            let (probe, pane) = match resolve_single_pane(terminals, &tmux_bin, object, deadline) {
+                Ok(resolved) => resolved,
+                Err(err) => return err.into_json(method),
+            };
+            let mut projected = pane.to_json(&probe);
+            if let Some(obj) = projected.as_object_mut() {
+                obj.insert("ok".to_owned(), json!(true));
+                obj.insert("fallback_allowed".to_owned(), json!(false));
+                obj.insert(
+                    "object_generation".to_owned(),
+                    json!(pane.object_generation(&probe.endpoint_generation)),
+                );
+                obj.insert("endpoint_generation_changed".to_owned(), json!(false));
+                obj.insert("previous_endpoint_generation".to_owned(), Value::Null);
+                obj.insert("capabilities".to_owned(), capabilities_json());
+            }
+            projected
+        }
+        SingleRoute::Rex(alias) => {
+            let rex_object = rewrite_rex_target_params(terminals, object, &alias);
+            let socket = match resolve_rex_socket(terminals, object, &alias) {
+                Ok(socket) => socket,
+                Err(err) => return err.into_json(method),
+            };
+            let endpoint = match rex_endpoint_for(&rex_object.0, &socket) {
+                Ok(endpoint) => endpoint,
+                Err(err) => return err.into_json(method),
+            };
+            let budget = remaining_budget(deadline);
+            if budget.is_zero() {
+                let mut response = rex_error_json(
+                    method,
+                    &rex_terminal::RexError::new(
+                        "deadline_exceeded",
+                        "overall terminal.get deadline exceeded before contacting the rex endpoint",
+                    )
+                    .retryable(),
+                );
+                response["incomplete"] = json!(true);
+                response["deadline_exceeded"] = json!(true);
+                return response;
+            }
+            run_rex_get_single(method, endpoint, rex_object.1, budget)
+        }
+    }
+}
+
+/// CLI read-only `terminal.read` entrypoint for `hm read` (H1-2).
+pub(crate) fn terminal_readonly_read_for_cli(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
+    params: &Value,
+    deadline: Instant,
+    tmux_bin_override: Option<&std::path::Path>,
+) -> Value {
+    handle_read_with_tmux_override(
+        terminals,
+        core_config,
+        tui_config,
+        TerminalReadAccess::LoopbackUnrestricted,
+        params,
+        deadline,
+        tmux_bin_override,
+    )
+}
+
+/// CLI read-only `terminal.search` entrypoint for `hm search` (H1-2).
+pub(crate) fn terminal_readonly_search_for_cli(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
+    params: &Value,
+    deadline: Instant,
+    tmux_bin_override: Option<&std::path::Path>,
+) -> Value {
+    handle_search_with_tmux_override(
+        terminals,
+        core_config,
+        tui_config,
+        TerminalReadAccess::LoopbackUnrestricted,
+        params,
+        deadline,
+        tmux_bin_override,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1827,6 +2062,78 @@ fn run_rex_single(
     }
 }
 
+/// Single rex `get` entry: synchronous bridge running `rex_terminal::get_single_block`
+/// inside one confined single-threaded Tokio runtime.
+fn run_rex_get_single(
+    method: &str,
+    endpoint: RexEndpoint,
+    params: Value,
+    budget: Duration,
+) -> Value {
+    #[cfg(not(unix))]
+    {
+        let _ = (endpoint, params, budget, method);
+        return rex_unsupported_json();
+    }
+    #[cfg(unix)]
+    {
+        let alias = endpoint.alias.clone();
+        let socket_path = endpoint.socket_path.display().to_string();
+        let deadline = Instant::now() + budget;
+        let handle = std::thread::spawn(move || {
+            let endpoint = match RexEndpoint::new(&alias, std::path::PathBuf::from(&socket_path)) {
+                Ok(endpoint) => endpoint,
+                Err(err) => {
+                    return Err(rex_terminal::RexError::new("invalid_endpoint", err.message));
+                }
+            };
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    return Err(rex_terminal::RexError::new(
+                        "internal_error",
+                        format!("failed to start the rex endpoint runtime: {error}"),
+                    ));
+                }
+            };
+            runtime.block_on(rex_terminal::get_single_block(&endpoint, &params, budget))
+        });
+        let grace = deadline + Duration::from_secs(2);
+        let alias_display = endpoint.alias.clone();
+        drop(endpoint);
+        while !handle.is_finished() {
+            if Instant::now() >= grace {
+                return json!({
+                    "ok": false,
+                    "code": "deadline_exceeded",
+                    "runtime": "rex",
+                    "fallback_allowed": false,
+                    "delivery_state": "not_delivered",
+                    "retryable": true,
+                    "message": format!("rex endpoint '{alias_display}' did not finish within its deadline budget"),
+                    "incomplete": true,
+                    "deadline_exceeded": true,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        match handle.join() {
+            Ok(Ok(value)) => value,
+            Ok(Err(err)) => rex_error_json(method, &err),
+            Err(_) => rex_error_json(
+                method,
+                &rex_terminal::RexError::new(
+                    "internal_error",
+                    "rex endpoint get panicked inside its isolated runtime",
+                ),
+            ),
+        }
+    }
+}
+
 fn rex_endpoint_for(alias: &str, socket_path: &str) -> Result<RexEndpoint, TmuxError> {
     RexEndpoint::new(alias, std::path::PathBuf::from(socket_path)).map_err(|err| {
         TmuxError::new(
@@ -1953,6 +2260,31 @@ fn handle_list_with_builtins_and_resolver(
     deadline: Instant,
     tmux_bin_resolver: fn() -> Result<std::path::PathBuf, TmuxError>,
 ) -> Value {
+    handle_list_with_builtins_and_options(
+        terminals,
+        core_config,
+        tui_config,
+        access,
+        params,
+        None,
+        deadline,
+        tmux_bin_resolver,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_list_with_builtins_and_options(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
+    access: TerminalReadAccess<'_>,
+    params: &Value,
+    core_list_all: Option<bool>,
+    deadline: Instant,
+    tmux_bin_resolver: fn() -> Result<std::path::PathBuf, TmuxError>,
+    tmux_bin_override: Option<&std::path::Path>,
+) -> Value {
     let method = TERMINAL_LIST_METHOD;
     let object = match validate_params_object(params, &["machine", "backend_instance", "limit"]) {
         Ok(obj) => obj,
@@ -2016,7 +2348,11 @@ fn handle_list_with_builtins_and_resolver(
     // summaries instead of a whole-answer error. With tmux-only selection the
     // original fail-closed behavior is kept.
     let tmux_bin = if tmux_bin_needed {
-        match tmux_bin_resolver() {
+        let resolved_bin = match tmux_bin_override {
+            Some(path) => Ok(path.to_path_buf()),
+            None => tmux_bin_resolver(),
+        };
+        match resolved_bin {
             Ok(bin) => Some(Ok(bin)),
             Err(err) => {
                 if other_backend_selected {
@@ -2141,7 +2477,11 @@ fn handle_list_with_builtins_and_resolver(
                 }
                 match core_config {
                     CoreEndpointConfig::Configured(socket_path) => {
-                        match core_terminal::list_endpoint(socket_path, deadline) {
+                        match core_terminal::list_endpoint_with_all(
+                            socket_path,
+                            core_list_all,
+                            deadline,
+                        ) {
                             Ok(listed) => {
                                 let allowed_scope = access.explicit_objects_for(CORE_BUILTIN_ALIAS);
                                 let visible_records: Vec<_> = listed
@@ -2480,6 +2820,26 @@ fn handle_read(
     params: &Value,
     deadline: Instant,
 ) -> Value {
+    handle_read_with_tmux_override(
+        terminals,
+        core_config,
+        tui_config,
+        access,
+        params,
+        deadline,
+        None,
+    )
+}
+
+fn handle_read_with_tmux_override(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
+    access: TerminalReadAccess<'_>,
+    params: &Value,
+    deadline: Instant,
+    tmux_bin_override: Option<&std::path::Path>,
+) -> Value {
     let method = TERMINAL_READ_METHOD;
     let object = match validate_params_object(
         params,
@@ -2533,9 +2893,12 @@ fn handle_read(
             tui_terminal::handle_read(tui_config, object, source, lines, max_bytes, deadline)
         }
         SingleRoute::Tmux => {
-            let tmux_bin = match resolve_tmux_binary() {
-                Ok(bin) => bin,
-                Err(err) => return err.into_json(method),
+            let tmux_bin = match tmux_bin_override {
+                Some(path) => path.to_path_buf(),
+                None => match resolve_tmux_binary() {
+                    Ok(bin) => bin,
+                    Err(err) => return err.into_json(method),
+                },
             };
             let (probe, pane) = match resolve_single_pane(terminals, &tmux_bin, object, deadline) {
                 Ok(resolved) => resolved,
@@ -2702,6 +3065,26 @@ fn handle_search(
     params: &Value,
     deadline: Instant,
 ) -> Value {
+    handle_search_with_tmux_override(
+        terminals,
+        core_config,
+        tui_config,
+        access,
+        params,
+        deadline,
+        None,
+    )
+}
+
+fn handle_search_with_tmux_override(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
+    access: TerminalReadAccess<'_>,
+    params: &Value,
+    deadline: Instant,
+    tmux_bin_override: Option<&std::path::Path>,
+) -> Value {
     let method = TERMINAL_SEARCH_METHOD;
     let object = match validate_params_object(
         params,
@@ -2797,6 +3180,7 @@ fn handle_search(
             max_bytes,
             max_matches,
             deadline,
+            tmux_bin_override,
         );
     }
 
@@ -2825,6 +3209,7 @@ fn handle_search(
         max_matches,
         max_panes,
         deadline,
+        tmux_bin_override,
     )
 }
 
@@ -2842,6 +3227,7 @@ fn handle_search_single(
     max_bytes: usize,
     max_matches: usize,
     deadline: Instant,
+    tmux_bin_override: Option<&std::path::Path>,
 ) -> Value {
     let method = TERMINAL_SEARCH_METHOD;
     let route = match discriminate_single_route(terminals, core_config, tui_config, object) {
@@ -2873,9 +3259,12 @@ fn handle_search_single(
             deadline,
         ),
         SingleRoute::Tmux => {
-            let tmux_bin = match resolve_tmux_binary() {
-                Ok(bin) => bin,
-                Err(err) => return err.into_json(method),
+            let tmux_bin = match tmux_bin_override {
+                Some(path) => path.to_path_buf(),
+                None => match resolve_tmux_binary() {
+                    Ok(bin) => bin,
+                    Err(err) => return err.into_json(method),
+                },
             };
             let (probe, pane) = match resolve_single_pane(terminals, &tmux_bin, object, deadline) {
                 Ok(resolved) => resolved,
@@ -2940,6 +3329,10 @@ fn handle_search_single(
                 "ok": true,
                 "runtime": "tmux",
                 "fallback_allowed": false,
+                "backend_instance": probe.alias,
+                "endpoint_identity": probe.endpoint_identity,
+                "endpoint_generation": probe.endpoint_generation,
+                "object_generation": pane.object_generation(&probe.endpoint_generation),
                 "query": query,
                 "case_sensitive": case_sensitive,
                 "requested_source": source.as_str(),
@@ -3006,8 +3399,9 @@ fn handle_search_aggregate(
     max_matches: usize,
     max_panes: usize,
     deadline: Instant,
+    tmux_bin_override: Option<&std::path::Path>,
 ) -> Value {
-    handle_search_aggregate_with_builtins_and_resolver(
+    handle_search_aggregate_with_builtins_and_options(
         terminals,
         core_config,
         tui_config,
@@ -3022,6 +3416,7 @@ fn handle_search_aggregate(
         max_panes,
         deadline,
         resolve_tmux_binary,
+        tmux_bin_override,
     )
 }
 
@@ -3040,7 +3435,7 @@ fn handle_search_aggregate_with_resolver(
     deadline: Instant,
     tmux_bin_resolver: fn() -> Result<std::path::PathBuf, TmuxError>,
 ) -> Value {
-    handle_search_aggregate_with_builtins_and_resolver(
+    handle_search_aggregate_with_builtins_and_options(
         terminals,
         &CoreEndpointConfig::Disabled,
         &TuiEndpointConfig::Disabled,
@@ -3055,11 +3450,12 @@ fn handle_search_aggregate_with_resolver(
         max_panes,
         deadline,
         tmux_bin_resolver,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_search_aggregate_with_builtins_and_resolver(
+fn handle_search_aggregate_with_builtins_and_options(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
     tui_config: &TuiEndpointConfig,
@@ -3074,6 +3470,7 @@ fn handle_search_aggregate_with_builtins_and_resolver(
     max_panes: usize,
     deadline: Instant,
     tmux_bin_resolver: fn() -> Result<std::path::PathBuf, TmuxError>,
+    tmux_bin_override: Option<&std::path::Path>,
 ) -> Value {
     let method = TERMINAL_SEARCH_METHOD;
     let runtime = runtime_tag(terminals);
@@ -3156,7 +3553,11 @@ fn handle_search_aggregate_with_builtins_and_resolver(
         .iter()
         .any(|ep| matches!(ep, SelectedEndpoint::Rex(_, _)));
     let tmux_bin = if tmux_bin_needed {
-        match tmux_bin_resolver() {
+        let resolved_bin = match tmux_bin_override {
+            Some(path) => Ok(path.to_path_buf()),
+            None => tmux_bin_resolver(),
+        };
+        match resolved_bin {
             Ok(bin) => Some(Ok(bin)),
             Err(err) => {
                 if rex_selected {
