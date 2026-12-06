@@ -578,9 +578,11 @@ pub enum UpdateCommand {
     },
     /// `with_worker` opts into the separate fleet Worker update; it is only
     /// admitted from an interactive TTY, so runtime-only stays the default.
+    /// `force` explicitly proceeds past a macOS TCC identity-change pause.
     Apply {
         manifest_url: Option<String>,
         with_worker: bool,
+        force: bool,
     },
     MajorApply,
     MajorRollback,
@@ -3138,7 +3140,9 @@ fn parse_update(args: &[String]) -> Result<Command, String> {
             }))
         }
         [subcommand, rest @ ..] if subcommand == "apply" => parse_update_apply(rest),
-        [flag, rest @ ..] if flag == "--with-worker" || flag == "--manifest" => {
+        [flag, rest @ ..]
+            if flag == "--with-worker" || flag == "--manifest" || flag == "--force" =>
+        {
             let mut flags = vec![flag.clone()];
             flags.extend(rest.iter().cloned());
             parse_update_apply(&flags)
@@ -3170,6 +3174,7 @@ fn parse_update(args: &[String]) -> Result<Command, String> {
         [] => Ok(Command::Update(UpdateCommand::Apply {
             manifest_url: None,
             with_worker: false,
+            force: false,
         })),
         [subcommand, ..] => Err(format!(
             "invalid update command or arguments for '{subcommand}'"
@@ -3180,6 +3185,7 @@ fn parse_update(args: &[String]) -> Result<Command, String> {
 fn parse_update_apply(args: &[String]) -> Result<Command, String> {
     let mut manifest_url = None;
     let mut with_worker = false;
+    let mut force = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -3188,6 +3194,13 @@ fn parse_update_apply(args: &[String]) -> Result<Command, String> {
                     return Err("duplicate --with-worker flag".to_owned());
                 }
                 with_worker = true;
+                index += 1;
+            }
+            "--force" => {
+                if force {
+                    return Err("duplicate --force flag".to_owned());
+                }
+                force = true;
                 index += 1;
             }
             "--manifest" => {
@@ -3206,6 +3219,7 @@ fn parse_update_apply(args: &[String]) -> Result<Command, String> {
     Ok(Command::Update(UpdateCommand::Apply {
         manifest_url,
         with_worker,
+        force,
     }))
 }
 
@@ -5668,6 +5682,7 @@ mod tests {
             Command::Update(UpdateCommand::Apply {
                 manifest_url: None,
                 with_worker: false,
+                force: false,
             })
         );
         assert_eq!(
@@ -5677,6 +5692,7 @@ mod tests {
             Command::Update(UpdateCommand::Apply {
                 manifest_url: None,
                 with_worker: true,
+                force: false,
             })
         );
         assert_eq!(
@@ -5684,6 +5700,7 @@ mod tests {
             Command::Update(UpdateCommand::Apply {
                 manifest_url: None,
                 with_worker: true,
+                force: false,
             })
         );
         assert_eq!(
@@ -5699,9 +5716,21 @@ mod tests {
             Command::Update(UpdateCommand::Apply {
                 manifest_url: Some("https://example.test/runtime-manifest.json".to_owned()),
                 with_worker: true,
+                force: false,
             })
         );
-        assert!(parse(args(&["update", "apply", "--force"])).is_err());
+        assert_eq!(
+            parse(args(&["update", "apply", "--force"]))
+                .unwrap()
+                .command,
+            Command::Update(UpdateCommand::Apply {
+                manifest_url: None,
+                with_worker: false,
+                force: true,
+            })
+        );
+        assert!(parse(args(&["update", "apply", "--force", "--force"])).is_err());
+        assert!(parse(args(&["update", "auto", "--force"])).is_err());
         assert!(parse(args(&["update", "apply", "--with-worker", "--with-worker"])).is_err());
         assert!(parse(args(&["update", "apply", "--manifest"])).is_err());
         assert!(parse(args(&["update", "check", "--with-worker"])).is_err());
