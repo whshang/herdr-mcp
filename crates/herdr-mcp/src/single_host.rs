@@ -603,6 +603,28 @@ pub(crate) fn collect_inventory_in(
     config: Option<&Config>,
     probes: &SingleHostLiveProbes<'_>,
 ) -> SingleHostState {
+    let service_snapshot = service_manager::inspect_service_artifacts(home, config_dir, instance);
+    let supervisor_snapshot = herdr_supervisor::inspect_artifacts(home, config_dir);
+    collect_inventory_with_snapshots(
+        home,
+        config_dir,
+        instance,
+        config,
+        probes,
+        service_snapshot,
+        supervisor_snapshot,
+    )
+}
+
+fn collect_inventory_with_snapshots(
+    home: &Path,
+    config_dir: &Path,
+    instance: &InstanceId,
+    config: Option<&Config>,
+    probes: &SingleHostLiveProbes<'_>,
+    service_snapshot: service_manager::ServiceArtifactSnapshot,
+    supervisor_snapshot: herdr_supervisor::SupervisorArtifactSnapshot,
+) -> SingleHostState {
     let loaded_config = if config.is_none() {
         Config::load_for_instance(&config_dir.join("config.json"), instance).ok()
     } else {
@@ -610,7 +632,6 @@ pub(crate) fn collect_inventory_in(
     };
     let effective_config = config.or(loaded_config.as_ref());
 
-    let service_snapshot = service_manager::inspect_service_artifacts(home, config_dir, instance);
     let is_single_host_service = service_snapshot.host_owner_marker.as_deref()
         == Some(SINGLE_HOST_OWNER_MARKER)
         && service_snapshot.plist_error.is_none();
@@ -618,8 +639,12 @@ pub(crate) fn collect_inventory_in(
     let mcp = build_mcp_health(&service_snapshot, is_single_host_service, probes);
     let (link, link_plist_device_id) =
         build_link_health(home, config_dir, is_single_host_service, &mcp, probes);
-    let supervisor =
-        build_supervisor_health(home, config_dir, is_single_host_service, &mcp, probes);
+    let supervisor = build_supervisor_health_from_snapshot(
+        supervisor_snapshot,
+        is_single_host_service,
+        &mcp,
+        probes,
+    );
 
     let broker = build_broker_inventory(config_dir);
     let (tcc_inventory, tcc_health) =
@@ -698,7 +723,9 @@ fn build_mcp_health(
     }
 
     if let Some(live) = probes.live_single_host
-        && (is_single_host_service || snapshot.implementation == "missing")
+        && (is_single_host_service
+            || snapshot.implementation == "missing"
+            || snapshot.platform_unsupported_reason.is_some())
     {
         return SubsystemHealth {
             state: live.subsystems.mcp.state,
@@ -712,6 +739,18 @@ fn build_mcp_health(
                 format!("single-host:pid={}", live.pid)
             }),
             reason: live.subsystems.mcp.reason.clone(),
+        };
+    }
+
+    if let Some(reason) = &snapshot.platform_unsupported_reason {
+        return SubsystemHealth {
+            state: SubsystemHealthState::Unknown,
+            loaded: probes.mcp_loaded,
+            running: probes.mcp_running,
+            owned: None,
+            owner: SubsystemOwner::Unknown,
+            label: Some(snapshot.label.clone()),
+            reason: Some(reason.clone()),
         };
     }
 
@@ -980,14 +1019,12 @@ fn build_link_health(
     )
 }
 
-fn build_supervisor_health(
-    home: &Path,
-    config_dir: &Path,
+fn build_supervisor_health_from_snapshot(
+    snapshot: herdr_supervisor::SupervisorArtifactSnapshot,
     is_single_host_service: bool,
     mcp: &SubsystemHealth,
     probes: &SingleHostLiveProbes<'_>,
 ) -> SubsystemHealth {
-    let snapshot = herdr_supervisor::inspect_artifacts(home, config_dir);
     if let Some(error) = snapshot.plist_error {
         return SubsystemHealth {
             state: SubsystemHealthState::Unknown,
@@ -1011,6 +1048,18 @@ fn build_supervisor_health(
             owner: SubsystemOwner::SingleHost,
             label: mcp.label.clone(),
             reason: live.subsystems.supervisor.reason.clone(),
+        };
+    }
+
+    if let Some(reason) = snapshot.platform_unsupported_reason {
+        return SubsystemHealth {
+            state: SubsystemHealthState::Unknown,
+            loaded: probes.supervisor_loaded,
+            running: probes.supervisor_running,
+            owned: None,
+            owner: SubsystemOwner::Unknown,
+            label: Some(snapshot.label.to_owned()),
+            reason: Some(reason),
         };
     }
 
@@ -1551,21 +1600,15 @@ fn classify_owner_marker(
 
 #[cfg(test)]
 mod tests {
-    // Every test below builds a macOS launchd layout, so the glob import and the
-    // helpers it feeds are macOS-only too.
-    #[cfg(target_os = "macos")]
     use super::*;
 
     #[cfg(target_os = "macos")]
     use plist::{Dictionary, Value as PlistValue};
-    #[cfg(target_os = "macos")]
     use std::fs;
     #[cfg(target_os = "macos")]
     use std::os::unix::fs::symlink;
-    #[cfg(target_os = "macos")]
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[cfg(target_os = "macos")]
     fn unique_temp_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "{prefix}-{}-{}",
@@ -2091,6 +2134,126 @@ mod tests {
                 .iter()
                 .any(|e| e.contains("verify_tcc_authorization"))
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_macos_live_single_host_projects_single_host_while_corrupt_plist_fails_closed() {
+        let root = unique_temp_dir("herdr-p11-non-macos-owner");
+        let home = root.join("home");
+        let config_dir = root.join("cfg");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        let instance = InstanceId::parse("p11linux").unwrap();
+        let cfg = Config::missing_file_default_for_instance(&instance);
+
+        let live = LiveSingleHostHealth {
+            pid: 42424,
+            subsystems: LiveSingleHostSubsystems {
+                mcp: LiveSingleHostSubsystem {
+                    state: SubsystemHealthState::Ready,
+                    running: true,
+                    reason: None,
+                },
+                link: LiveSingleHostSubsystem {
+                    state: SubsystemHealthState::Ready,
+                    running: true,
+                    reason: None,
+                },
+                supervisor: LiveSingleHostSubsystem {
+                    state: SubsystemHealthState::Ready,
+                    running: true,
+                    reason: None,
+                },
+                tcc: LiveSingleHostSubsystem {
+                    state: SubsystemHealthState::Unknown,
+                    running: true,
+                    reason: Some("in_process_readonly_active_tcc_unverified".to_owned()),
+                },
+            },
+        };
+
+        // 1. Live single-host on non-macOS (no LaunchAgent plists) must derive SingleHost.
+        let live_probes = SingleHostLiveProbes {
+            live_single_host: Some(&live),
+            ..SingleHostLiveProbes::default()
+        };
+        let state = collect_inventory_with_snapshots(
+            &home,
+            &config_dir,
+            &instance,
+            Some(&cfg),
+            &live_probes,
+            service_manager::ServiceArtifactSnapshot::unsupported_platform(&instance, "linux"),
+            herdr_supervisor::SupervisorArtifactSnapshot::unsupported_platform("linux"),
+        );
+        assert_eq!(state.host_pid, Some(42424));
+        assert_eq!(state.owner.mode, HostOwnerMode::SingleHost);
+        assert_eq!(state.subsystems.mcp.owner, SubsystemOwner::SingleHost);
+        assert_eq!(state.subsystems.mcp.state, SubsystemHealthState::Ready);
+        assert_eq!(
+            state.subsystems.mcp.label.as_deref(),
+            Some("single-host:pid=42424")
+        );
+        assert_eq!(state.subsystems.link.owner, SubsystemOwner::SingleHost);
+        assert_eq!(
+            state.subsystems.supervisor.owner,
+            SubsystemOwner::SingleHost
+        );
+        assert_eq!(
+            state.subsystems.supervisor.state,
+            SubsystemHealthState::Ready
+        );
+        assert_eq!(state.subsystems.tcc.owner, SubsystemOwner::SingleHost);
+        assert_eq!(state.subsystems.tcc.running, Some(true));
+        assert_eq!(state.subsystems.tcc.state, SubsystemHealthState::Unknown);
+
+        // 2. Without live_single_host, non-macOS stays fail-closed Unknown (never Absent/Ready).
+        let unprobed = collect_inventory_with_snapshots(
+            &home,
+            &config_dir,
+            &instance,
+            Some(&cfg),
+            &SingleHostLiveProbes::default(),
+            service_manager::ServiceArtifactSnapshot::unsupported_platform(&instance, "linux"),
+            herdr_supervisor::SupervisorArtifactSnapshot::unsupported_platform("linux"),
+        );
+        assert_eq!(unprobed.owner.mode, HostOwnerMode::Unknown);
+        assert_eq!(unprobed.subsystems.mcp.owner, SubsystemOwner::Unknown);
+        assert_eq!(unprobed.subsystems.mcp.state, SubsystemHealthState::Unknown);
+        assert_eq!(
+            unprobed.subsystems.supervisor.owner,
+            SubsystemOwner::Unknown
+        );
+        assert_eq!(
+            unprobed.subsystems.supervisor.state,
+            SubsystemHealthState::Unknown
+        );
+
+        // 3. A genuine corrupt/unreadable plist on disk still fails closed even with live_single_host.
+        let mut corrupt_service =
+            service_manager::ServiceArtifactSnapshot::unsupported_platform(&instance, "macos");
+        corrupt_service.implementation = "unknown";
+        corrupt_service.platform_unsupported_reason = None;
+        corrupt_service.plist_error = Some("corrupt plist xml".to_owned());
+        let mut corrupt_supervisor =
+            herdr_supervisor::SupervisorArtifactSnapshot::unsupported_platform("macos");
+        corrupt_supervisor.plist_present = true;
+        corrupt_supervisor.platform_unsupported_reason = None;
+        corrupt_supervisor.plist_error = Some("corrupt supervisor plist".to_owned());
+        let corrupt = collect_inventory_with_snapshots(
+            &home,
+            &config_dir,
+            &instance,
+            Some(&cfg),
+            &live_probes,
+            corrupt_service,
+            corrupt_supervisor,
+        );
+        assert_eq!(corrupt.owner.mode, HostOwnerMode::Unknown);
+        assert_eq!(corrupt.subsystems.mcp.owner, SubsystemOwner::Unknown);
+        assert_eq!(corrupt.subsystems.supervisor.owner, SubsystemOwner::Unknown);
 
         let _ = fs::remove_dir_all(&root);
     }

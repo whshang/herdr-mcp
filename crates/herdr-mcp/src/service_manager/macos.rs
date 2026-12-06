@@ -2072,6 +2072,7 @@ pub(super) fn inspect_service_artifacts(
             current_target_present,
             current_target_error,
             plist_error: None,
+            platform_unsupported_reason: None,
         },
         Err(error) => ServiceArtifactSnapshot {
             label: paths.service_label,
@@ -2082,6 +2083,7 @@ pub(super) fn inspect_service_artifacts(
             current_target_present,
             current_target_error,
             plist_error: Some(error),
+            platform_unsupported_reason: None,
         },
     }
 }

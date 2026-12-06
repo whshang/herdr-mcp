@@ -172,6 +172,8 @@ pub(crate) struct SupervisorArtifactSnapshot {
     pub(crate) plist_present: bool,
     pub(crate) plist_owned: Option<bool>,
     pub(crate) plist_error: Option<String>,
+    /// Set on platforms where the macOS LaunchAgent supervisor does not apply.
+    pub(crate) platform_unsupported_reason: Option<String>,
     pub(crate) health_state: Option<String>,
     pub(crate) desired_running: Option<bool>,
     pub(crate) last_reason: Option<String>,
@@ -230,6 +232,23 @@ pub(crate) fn run_in_process_loop(
     }
 }
 
+impl SupervisorArtifactSnapshot {
+    #[cfg(any(not(target_os = "macos"), test))]
+    pub(crate) fn unsupported_platform(os: &str) -> Self {
+        Self {
+            label: LABEL,
+            plist_present: false,
+            plist_owned: None,
+            plist_error: None,
+            platform_unsupported_reason: Some(format!("supervisor_not_applicable_on_{os}")),
+            health_state: None,
+            desired_running: None,
+            last_reason: None,
+            state_error: None,
+        }
+    }
+}
+
 pub(crate) fn inspect_artifacts(
     home: &std::path::Path,
     config_dir: &std::path::Path,
@@ -241,19 +260,7 @@ pub(crate) fn inspect_artifacts(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (home, config_dir);
-        SupervisorArtifactSnapshot {
-            label: LABEL,
-            plist_present: false,
-            plist_owned: None,
-            plist_error: Some(format!(
-                "supervisor_not_applicable_on_{}",
-                std::env::consts::OS
-            )),
-            health_state: None,
-            desired_running: None,
-            last_reason: None,
-            state_error: None,
-        }
+        SupervisorArtifactSnapshot::unsupported_platform(std::env::consts::OS)
     }
 }
 
@@ -627,6 +634,7 @@ mod platform {
             plist_present,
             plist_owned,
             plist_error,
+            platform_unsupported_reason: None,
             health_state,
             desired_running,
             last_reason,
