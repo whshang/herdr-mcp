@@ -1,6 +1,6 @@
-//! `hm attach` local observer implementation (H1-A1).
+//! `hm attach` local observer (H1-A1) and single-writer (H1-A2) implementation.
 //!
-//! Reuses local Herdr Core's framed `terminal.attach` contract with `observe = true`
+//! Reuses local Herdr Core's framed `terminal.attach` contract
 //! (protocol generation 1, verified against live `hc` 0.1.23):
 //! - Line-delimited `hello` with `framed: true`, verified over OS peer UID/PID and
 //!   socket `(dev, ino)` fingerprint (same local Core identity boundary as `core_terminal`).
@@ -9,14 +9,21 @@
 //!   - `kind 0` (`DATA`): JSON-RPC UTF-8 on channel `0`; raw terminal bytes on stream channel.
 //!   - `kind 1` (`CREDIT`): `u32 LE` byte credit returned by viewer after consuming output.
 //!   - `kind 2` (`CLOSE`): stream close (sent by client on `ctrl+\` / EOF / signal, or by Core).
-//!   - `kind 3` (`RESIZE`): `cols: u16 LE | rows: u16 LE` (Core -> viewer before replacement paint).
+//!   - `kind 3` (`RESIZE`): `cols: u16 LE | rows: u16 LE` (bidirectional in writer mode; Core -> viewer in observe mode).
 //!   - `kind 4` (`FOCUS`), `kind 5` (`FACTS`), `kind 6` (`AUTOMATIC_INPUT`).
-//! - Observe-only scope (H1-A1; 2026-12-06 decision): allowed on ALL live terminals on the
-//!   local Core (no creation receipt required). Never sends `DATA`, `RESIZE`, `FOCUS`, or
-//!   `AUTOMATIC_INPUT`, never calls `terminal.kill` or `terminal.interrupt`, and never falls
-//!   back across devices or backends.
-//! - Raw TTY state is restored via RAII `Drop` on every exit path (normal detach, EOF, signal,
-//!   protocol/transport error, and panic unwind).
+//! - Observe-only scope (default / `--observe`; 2026-12-06 decision): allowed on ALL live
+//!   terminals on the local Core (no creation receipt required). Never sends `DATA`, `RESIZE`,
+//!   `FOCUS`, or `AUTOMATIC_INPUT`, never calls `terminal.kill` or `terminal.interrupt`, and
+//!   never falls back across devices or backends.
+//! - Writer scope (`--write`, H1-A2): receipt-only (matching `CoreCreationReceipt` for
+//!   `(core_id, address, created_ms)` — labels never authorize writes), single writer lease
+//!   per live terminal (`attach_writer_busy` on second writer, no takeover/queue), strict
+//!   `endpoint_generation` / `--expected-generation` / `HERDR_MCP_READONLY` gates, explicit
+//!   `--allow-submit` / `--allow-interrupt` gates, bounded input frame/rate/total caps,
+//!   `ctrl+\` releases the lease and detaches without killing, and zero keystroke replay
+//!   after disconnect (`delivery_state = "unknown"` when disconnected after sending input).
+//! - Raw TTY state and writer lease are restored/released via RAII `Drop` on every exit path
+//!   (normal detach, EOF, signal, protocol/transport error, and panic unwind).
 
 use crate::config::validate_terminal_endpoint_alias;
 use crate::core_terminal::{
@@ -25,12 +32,14 @@ use crate::core_terminal::{
 use crate::hm::{
     HmLocalCoreContext, HmResponse, OutputFormat, ParsedTarget, project_tool_response,
 };
+use crate::mutation;
 use crate::runtime_adapter::{HC_TERMINAL_READ_MAX_LINES, HERDR_CORE_PROTOCOL_GENERATION};
+use crate::state_store::{OperationLedgerInput, OperationReservation, StateStore};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::io::{BufReader, Read};
@@ -58,10 +67,19 @@ pub(crate) const FRAME_KIND_FACTS: u8 = 5;
 #[allow(dead_code)]
 pub(crate) const FRAME_KIND_AUTOMATIC_INPUT: u8 = 6;
 
-/// `ctrl+\` (ASCII FS) detaches the observer stream without killing the remote terminal.
+/// `ctrl+\` (ASCII FS) detaches the attach stream without killing the remote terminal.
 pub(crate) const DETACH_KEY: u8 = 0x1c;
 pub(crate) const HM_ATTACH_DEFAULT_HISTORY: u64 = 0;
 pub(crate) const HM_ATTACH_MAX_HISTORY: u64 = HC_TERMINAL_READ_MAX_LINES;
+
+const ATTACH_WRITER_LEASE_KIND: &str = "terminal_core_attach_writer_lease";
+const ATTACH_WRITER_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const ATTACH_WRITER_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_WRITER_INPUT_FRAME_BYTES: usize = 4096;
+const MAX_WRITER_INPUT_BYTES_PER_SEC: u64 = 65_536;
+const MAX_WRITER_INPUT_BURST_BYTES: u64 = 16_384;
+const MAX_WRITER_TOTAL_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+const ATTACH_USAGE: &str = "Usage: hm attach <target> [--observe | --write] [--history <0..=2000>] [--allow-submit] [--allow-interrupt] [--expected-generation <gen>] [--endpoint core]";
 
 const MAX_HELLO_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -93,6 +111,13 @@ pub(crate) fn encode_credit_payload(bytes: u32) -> [u8; 4] {
     bytes.to_le_bytes()
 }
 
+pub(crate) fn encode_resize_payload(cols: u16, rows: u16) -> [u8; 4] {
+    let mut out = [0u8; 4];
+    out[0..2].copy_from_slice(&cols.to_le_bytes());
+    out[2..4].copy_from_slice(&rows.to_le_bytes());
+    out
+}
+
 pub(crate) fn parse_resize_payload(payload: &[u8]) -> Option<(u16, u16)> {
     if payload.len() != 4 {
         return None;
@@ -100,6 +125,102 @@ pub(crate) fn parse_resize_payload(payload: &[u8]) -> Option<(u16, u16)> {
     let cols = u16::from_le_bytes([payload[0], payload[1]]);
     let rows = u16::from_le_bytes([payload[2], payload[3]]);
     Some((cols, rows))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlKeyGateViolation {
+    Submit,
+    Interrupt,
+}
+
+/// Checks raw keyboard bytes (and common CSI-u / modifyOtherKeys sequences) for
+/// unconfirmed interrupt (`Ctrl-C`/`Ctrl-D`/`Ctrl-Z`) or submit (`Enter`/CR/LF)
+/// keys before any byte of the frame is written to Core.
+pub(crate) fn detect_unconfirmed_control_bytes(
+    bytes: &[u8],
+    allow_submit: bool,
+    allow_interrupt: bool,
+) -> Option<ControlKeyGateViolation> {
+    if !allow_interrupt {
+        if bytes.iter().any(|&b| matches!(b, 0x03 | 0x04 | 0x1a)) {
+            return Some(ControlKeyGateViolation::Interrupt);
+        }
+        const CSI_INTERRUPT_SEQS: &[&[u8]] = &[
+            b"\x1b[99;5u",
+            b"\x1b[100;5u",
+            b"\x1b[122;5u",
+            b"\x1b[27;5;99~",
+            b"\x1b[27;5;100~",
+            b"\x1b[27;5;122~",
+        ];
+        if CSI_INTERRUPT_SEQS
+            .iter()
+            .any(|seq| bytes.windows(seq.len()).any(|w| w == *seq))
+        {
+            return Some(ControlKeyGateViolation::Interrupt);
+        }
+    }
+    if !allow_submit {
+        if bytes.iter().any(|&b| matches!(b, 0x0d | 0x0a)) {
+            return Some(ControlKeyGateViolation::Submit);
+        }
+        if bytes.windows(5).any(|w| w == b"\x1b[13u")
+            || bytes.windows(5).any(|w| w == b"\x1b[13;")
+            || (bytes.windows(5).any(|w| w == b"\x1b[27;")
+                && bytes.windows(4).any(|w| w == b";13~"))
+        {
+            return Some(ControlKeyGateViolation::Submit);
+        }
+    }
+    None
+}
+
+#[cfg(any(unix, test))]
+#[derive(Debug)]
+struct WriterInputRateLimiter {
+    tokens: u64,
+    last_refill: Instant,
+    total_bytes: u64,
+}
+
+#[cfg(any(unix, test))]
+impl WriterInputRateLimiter {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: MAX_WRITER_INPUT_BURST_BYTES,
+            last_refill: now,
+            total_bytes: 0,
+        }
+    }
+
+    fn try_consume(&mut self, bytes: usize, now: Instant) -> Result<(), &'static str> {
+        if bytes > MAX_WRITER_INPUT_FRAME_BYTES {
+            return Err("input frame exceeds maximum single-frame byte limit");
+        }
+        let elapsed_ms = now.saturating_duration_since(self.last_refill).as_millis() as u64;
+        if elapsed_ms > 0 {
+            let refill = elapsed_ms
+                .saturating_mul(MAX_WRITER_INPUT_BYTES_PER_SEC)
+                .saturating_div(1000);
+            if refill > 0 {
+                self.tokens = self
+                    .tokens
+                    .saturating_add(refill)
+                    .min(MAX_WRITER_INPUT_BURST_BYTES);
+                self.last_refill = now;
+            }
+        }
+        let needed = bytes as u64;
+        if self.total_bytes.saturating_add(needed) > MAX_WRITER_TOTAL_INPUT_BYTES {
+            return Err("attach writer total connection input byte limit exceeded");
+        }
+        if needed > self.tokens {
+            return Err("attach writer input rate/burst limit exceeded");
+        }
+        self.tokens -= needed;
+        self.total_bytes = self.total_bytes.saturating_add(needed);
+        Ok(())
+    }
 }
 
 #[cfg(any(unix, test))]
@@ -186,6 +307,10 @@ impl CoreAttachTarget {
 #[derive(Debug, Clone)]
 struct AttachArgs {
     target: CoreAttachTarget,
+    write: bool,
+    allow_submit: bool,
+    allow_interrupt: bool,
+    expected_generation: Option<String>,
     history: u64,
 }
 
@@ -214,6 +339,11 @@ impl AttachError {
             endpoint_generation: None,
             object_generation: None,
         }))
+    }
+
+    fn with_delivery_state(mut self, delivery_state: &'static str) -> Self {
+        self.0.delivery_state = delivery_state;
+        self
     }
 
     fn with_next_step(mut self, step: impl Into<String>) -> Self {
@@ -279,6 +409,12 @@ struct TerminalFacts {
 #[derive(Debug, Clone)]
 struct AttachSessionOutcome {
     address: String,
+    write_mode: bool,
+    allow_submit: bool,
+    allow_interrupt: bool,
+    stream_id: Option<String>,
+    creation_receipt_op_id: Option<String>,
+    lease_released: bool,
     endpoint_identity: String,
     endpoint_generation: String,
     endpoint_generation_changed: bool,
@@ -294,9 +430,12 @@ struct AttachSessionOutcome {
     resize_notifications: bool,
     resize_events: u64,
     local_resize_events: u64,
+    writer_resize_frames: u64,
     facts_events: u64,
     output_frames: u64,
     output_bytes: u64,
+    input_frames: u64,
+    input_bytes: u64,
     screen: String,
     detach_reason: String,
 }
@@ -362,7 +501,7 @@ pub(crate) fn handle_attach_with_io(
         Err(err) => return err.into_response(Some(&target_label), format),
     };
 
-    match run_local_observer(socket_path, &parsed_args, io) {
+    match run_local_attach(socket_path, ctx, &parsed_args, io) {
         Ok(outcome) => build_success_response(&outcome, format),
         Err(err) => err.into_response(Some(&target_label), format),
     }
@@ -418,6 +557,10 @@ fn resolve_local_core_socket(ctx: &HmLocalCoreContext) -> Result<&Path, AttachEr
 fn parse_attach_args(rest: &[String], on_device: Option<&str>) -> Result<AttachArgs, AttachError> {
     let mut raw_target: Option<String> = None;
     let mut seen_observe = false;
+    let mut seen_write = false;
+    let mut allow_submit = false;
+    let mut allow_interrupt = false;
+    let mut expected_generation: Option<String> = None;
     let mut history: Option<u64> = None;
     let mut endpoint_flag: Option<String> = None;
     let mut after_double_dash = false;
@@ -441,6 +584,74 @@ fn parse_attach_args(rest: &[String], on_device: Option<&str>) -> Result<AttachA
                         .with_next_step("Pass '--observe' at most once."));
                     }
                     seen_observe = true;
+                    index += 1;
+                    continue;
+                }
+                "--write" => {
+                    if seen_write {
+                        return Err(AttachError::new(
+                            "invalid_argument",
+                            "duplicate '--write' flag",
+                        )
+                        .with_next_step("Pass '--write' at most once."));
+                    }
+                    seen_write = true;
+                    index += 1;
+                    continue;
+                }
+                "--allow-submit" => {
+                    if allow_submit {
+                        return Err(AttachError::new(
+                            "invalid_argument",
+                            "duplicate '--allow-submit' flag",
+                        )
+                        .with_next_step("Pass '--allow-submit' at most once."));
+                    }
+                    allow_submit = true;
+                    index += 1;
+                    continue;
+                }
+                "--allow-interrupt" => {
+                    if allow_interrupt {
+                        return Err(AttachError::new(
+                            "invalid_argument",
+                            "duplicate '--allow-interrupt' flag",
+                        )
+                        .with_next_step("Pass '--allow-interrupt' at most once."));
+                    }
+                    allow_interrupt = true;
+                    index += 1;
+                    continue;
+                }
+                "--expected-generation" => {
+                    if expected_generation.is_some() {
+                        return Err(AttachError::new(
+                            "invalid_argument",
+                            "duplicate '--expected-generation' flag",
+                        )
+                        .with_next_step("Pass '--expected-generation <gen>' at most once."));
+                    }
+                    let Some(val) = rest.get(index + 1) else {
+                        return Err(AttachError::new(
+                            "invalid_argument",
+                            "'--expected-generation' requires a non-empty generation token",
+                        )
+                        .with_next_step(ATTACH_USAGE));
+                    };
+                    expected_generation = Some(parse_expected_generation_value(val)?);
+                    index += 2;
+                    continue;
+                }
+                value if value.starts_with("--expected-generation=") => {
+                    if expected_generation.is_some() {
+                        return Err(AttachError::new(
+                            "invalid_argument",
+                            "duplicate '--expected-generation' flag",
+                        )
+                        .with_next_step("Pass '--expected-generation <gen>' at most once."));
+                    }
+                    let raw_val = &value["--expected-generation=".len()..];
+                    expected_generation = Some(parse_expected_generation_value(raw_val)?);
                     index += 1;
                     continue;
                 }
@@ -530,9 +741,7 @@ fn parse_attach_args(rest: &[String], on_device: Option<&str>) -> Result<AttachA
                             sanitize_for_message(flag)
                         ),
                     )
-                    .with_next_step(
-                        "Usage: hm attach <target> [--observe] [--history <0..=2000>] [--endpoint core]",
-                    ));
+                    .with_next_step(ATTACH_USAGE));
                 }
                 _ => {}
             }
@@ -553,6 +762,21 @@ fn parse_attach_args(rest: &[String], on_device: Option<&str>) -> Result<AttachA
         index += 1;
     }
 
+    if seen_observe && seen_write {
+        return Err(AttachError::new(
+            "invalid_argument",
+            "cannot combine '--observe' and '--write' on 'hm attach'",
+        )
+        .with_next_step("Pass either '--observe' (read-only) or '--write' (single writer)."));
+    }
+    if !seen_write && (allow_submit || allow_interrupt) {
+        return Err(AttachError::new(
+            "invalid_argument",
+            "'--allow-submit' and '--allow-interrupt' require '--write' on 'hm attach'",
+        )
+        .with_next_step("Pass '--write' to attach as a writer, or omit write authorization flags in observe mode."));
+    }
+
     let Some(raw_target) = raw_target else {
         return Err(AttachError::new(
             "invalid_argument",
@@ -569,7 +793,7 @@ fn parse_attach_args(rest: &[String], on_device: Option<&str>) -> Result<AttachA
         return Err(AttachError::new(
             "unsupported",
             format!(
-                "cross-device attach to '{}' is not yet implemented in local observer slice; local fallback is forbidden",
+                "cross-device attach to '{}' is not yet implemented in local attach slice; local fallback is forbidden",
                 sanitize_for_message(&device.normalized_device)
             ),
         )
@@ -647,8 +871,27 @@ fn parse_attach_args(rest: &[String], on_device: Option<&str>) -> Result<AttachA
 
     Ok(AttachArgs {
         target,
+        write: seen_write,
+        allow_submit,
+        allow_interrupt,
+        expected_generation,
         history: history.unwrap_or(HM_ATTACH_DEFAULT_HISTORY),
     })
+}
+
+fn parse_expected_generation_value(raw: &str) -> Result<String, AttachError> {
+    let trimmed = raw.trim();
+    if !is_valid_token(trimmed, 256) {
+        return Err(AttachError::new(
+            "invalid_argument",
+            format!(
+                "invalid '--expected-generation' value '{}': expected non-empty token up to 256 bytes without whitespace or control characters",
+                sanitize_for_message(raw)
+            ),
+        )
+        .with_next_step("Pass an endpoint_generation or object_generation returned by 'hm get'."));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn parse_history_value(raw: &str) -> Result<u64, AttachError> {
@@ -755,6 +998,8 @@ fn validate_live_and_ref(
     target: &CoreAttachTarget,
     endpoint_identity: &str,
     endpoint_generation: &str,
+    write_mode: bool,
+    expected_generation: Option<&str>,
 ) -> Result<(), AttachError> {
     let observed_obj_gen = format!("{endpoint_identity}:{}:{}", facts.address, facts.created_ms);
     if let Some(expected) = target.parsed_ref() {
@@ -776,6 +1021,20 @@ fn validate_live_and_ref(
                 "Re-fetch the current terminal reference via 'hm ls' or 'hm get' before attaching.",
             ));
         }
+        if write_mode && expected.endpoint_generation != endpoint_generation {
+            return Err(AttachError::new(
+                "stale_generation",
+                "core_ref_v1 endpoint_generation is stale after Core restart; refusing write attach",
+            )
+            .with_identity(
+                Some(endpoint_identity.to_owned()),
+                Some(endpoint_generation.to_owned()),
+                Some(observed_obj_gen),
+            )
+            .with_next_step(
+                "Re-fetch the current terminal reference via 'hm ls' or 'hm get' before attaching with '--write'.",
+            ));
+        }
         if expected.address != facts.address || expected.created_ms != facts.created_ms {
             return Err(AttachError::new(
                 "stale_generation",
@@ -795,6 +1054,21 @@ fn validate_live_and_ref(
                 "Re-fetch the current terminal identity via 'hm ls' or 'hm get' before attaching.",
             ));
         }
+    }
+    if let Some(expected) = expected_generation
+        && expected != endpoint_generation
+        && expected != observed_obj_gen
+    {
+        return Err(AttachError::new(
+            "stale_generation",
+            "expected_generation does not match current core endpoint or object generation",
+        )
+        .with_identity(
+            Some(endpoint_identity.to_owned()),
+            Some(endpoint_generation.to_owned()),
+            Some(observed_obj_gen),
+        )
+        .with_next_step("Re-fetch the current generation via 'hm get' before attaching."));
     }
     if facts.state != "live" {
         let detail = facts
@@ -826,10 +1100,94 @@ fn validate_live_and_ref(
 
 fn build_success_response(outcome: &AttachSessionOutcome, format: OutputFormat) -> HmResponse {
     let canonical = format!("core:{}", outcome.address);
-    let notice = format!(
-        "[hm attach: detached from {canonical} (observe-only, transport=local_core, object_generation={}, screen={}, output_continuity=not_guaranteed, reason={}, terminal_killed=false)]",
-        outcome.object_generation, outcome.screen, outcome.detach_reason
+    let notice = if outcome.write_mode {
+        format!(
+            "[hm attach: detached from {canonical} (writer, transport=local_core, object_generation={}, screen={}, output_continuity=not_guaranteed, lease_released={}, input_replayed=false, reason={}, terminal_killed=false)]",
+            outcome.object_generation,
+            outcome.screen,
+            outcome.lease_released,
+            outcome.detach_reason
+        )
+    } else {
+        format!(
+            "[hm attach: detached from {canonical} (observe-only, transport=local_core, object_generation={}, screen={}, output_continuity=not_guaranteed, reason={}, terminal_killed=false)]",
+            outcome.object_generation, outcome.screen, outcome.detach_reason
+        )
+    };
+    let mode_str = if outcome.write_mode {
+        "write"
+    } else {
+        "observe"
+    };
+    let mut data = serde_json::Map::new();
+    data.insert("target".to_owned(), json!(canonical));
+    data.insert("address".to_owned(), json!(outcome.address));
+    data.insert("terminal_ref".to_owned(), json!(outcome.terminal_ref));
+    data.insert("mode".to_owned(), json!(mode_str));
+    data.insert("observe".to_owned(), json!(!outcome.write_mode));
+    data.insert("write".to_owned(), json!(outcome.write_mode));
+    data.insert("allow_submit".to_owned(), json!(outcome.allow_submit));
+    data.insert("allow_interrupt".to_owned(), json!(outcome.allow_interrupt));
+    data.insert("stream_id".to_owned(), json!(outcome.stream_id));
+    data.insert(
+        "creation_receipt_op_id".to_owned(),
+        json!(outcome.creation_receipt_op_id),
     );
+    data.insert("lease_released".to_owned(), json!(outcome.lease_released));
+    data.insert("transport".to_owned(), json!("local_core"));
+    data.insert("channel".to_owned(), json!(outcome.channel));
+    data.insert(
+        "endpoint_identity".to_owned(),
+        json!(outcome.endpoint_identity),
+    );
+    data.insert(
+        "endpoint_generation".to_owned(),
+        json!(outcome.endpoint_generation),
+    );
+    data.insert(
+        "endpoint_generation_changed".to_owned(),
+        json!(outcome.endpoint_generation_changed),
+    );
+    data.insert(
+        "previous_endpoint_generation".to_owned(),
+        json!(outcome.previous_endpoint_generation),
+    );
+    data.insert(
+        "object_generation".to_owned(),
+        json!(outcome.object_generation),
+    );
+    data.insert(
+        "history_requested".to_owned(),
+        json!(outcome.history_requested),
+    );
+    data.insert("remote_cols".to_owned(), json!(outcome.remote_cols));
+    data.insert("remote_rows".to_owned(), json!(outcome.remote_rows));
+    data.insert("local_cols".to_owned(), json!(outcome.local_cols));
+    data.insert("local_rows".to_owned(), json!(outcome.local_rows));
+    data.insert(
+        "resize_notifications".to_owned(),
+        json!(outcome.resize_notifications),
+    );
+    data.insert("resize_events".to_owned(), json!(outcome.resize_events));
+    data.insert(
+        "local_resize_events".to_owned(),
+        json!(outcome.local_resize_events),
+    );
+    data.insert(
+        "writer_resize_frames".to_owned(),
+        json!(outcome.writer_resize_frames),
+    );
+    data.insert("facts_events".to_owned(), json!(outcome.facts_events));
+    data.insert("output_frames".to_owned(), json!(outcome.output_frames));
+    data.insert("output_bytes".to_owned(), json!(outcome.output_bytes));
+    data.insert("input_frames".to_owned(), json!(outcome.input_frames));
+    data.insert("input_bytes".to_owned(), json!(outcome.input_bytes));
+    data.insert("input_replayed".to_owned(), json!(false));
+    data.insert("screen".to_owned(), json!(outcome.screen));
+    data.insert("output_continuity".to_owned(), json!("not_guaranteed"));
+    data.insert("detach_reason".to_owned(), json!(outcome.detach_reason));
+    data.insert("terminal_killed".to_owned(), json!(false));
+
     let raw = json!({
         "ok": true,
         "runtime": "core",
@@ -837,35 +1195,7 @@ fn build_success_response(outcome: &AttachSessionOutcome, format: OutputFormat) 
         "endpoint_generation": outcome.endpoint_generation,
         "object_generation": outcome.object_generation,
         "message": notice,
-        "data": {
-            "target": canonical,
-            "address": outcome.address,
-            "terminal_ref": outcome.terminal_ref,
-            "mode": "observe",
-            "observe": true,
-            "transport": "local_core",
-            "channel": outcome.channel,
-            "endpoint_identity": outcome.endpoint_identity,
-            "endpoint_generation": outcome.endpoint_generation,
-            "endpoint_generation_changed": outcome.endpoint_generation_changed,
-            "previous_endpoint_generation": outcome.previous_endpoint_generation,
-            "object_generation": outcome.object_generation,
-            "history_requested": outcome.history_requested,
-            "remote_cols": outcome.remote_cols,
-            "remote_rows": outcome.remote_rows,
-            "local_cols": outcome.local_cols,
-            "local_rows": outcome.local_rows,
-            "resize_notifications": outcome.resize_notifications,
-            "resize_events": outcome.resize_events,
-            "local_resize_events": outcome.local_resize_events,
-            "facts_events": outcome.facts_events,
-            "output_frames": outcome.output_frames,
-            "output_bytes": outcome.output_bytes,
-            "screen": outcome.screen,
-            "output_continuity": "not_guaranteed",
-            "detach_reason": outcome.detach_reason,
-            "terminal_killed": false,
-        }
+        "data": Value::Object(data),
     });
     let mut response = project_tool_response("attach", Some(&canonical), raw, format);
     if format == OutputFormat::Text {
@@ -1764,38 +2094,326 @@ impl Drop for SignalGuard {
 }
 
 #[cfg(unix)]
-fn run_local_observer(
+fn now_epoch_ms_i64() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+#[cfg(unix)]
+fn generate_attach_stream_id() -> Result<String, AttachError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| {
+        AttachError::new(
+            "internal_error",
+            format!("cannot generate attach writer stream id: {error}"),
+        )
+    })?;
+    let mut out = String::with_capacity(4 + 32);
+    out.push_str("att_");
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn check_writer_readonly() -> Result<(), AttachError> {
+    mutation::check_global("herdr_mcp.terminal.attach").map_err(|refusal| {
+        let message = refusal
+            .get("hint")
+            .and_then(Value::as_str)
+            .unwrap_or("HERDR_MCP_READONLY=1 — all mutating operations are disabled");
+        AttachError::new("readonly_mode", message).with_next_step(
+            "Unset HERDR_MCP_READONLY (or set it to 0) to use '--write', or re-run with '--observe'.",
+        )
+    })
+}
+
+/// RAII single-writer lease backed by `StateStore::reserve_operation`.
+///
+/// Enforces at most one active writer per `(core_id, address, created_ms)` across
+/// processes and threads with zero queueing and zero takeover (`attach_writer_busy`).
+/// Automatically released on `ctrl+\`, EOF, signal, error, disconnect, and panic unwind.
+#[cfg(unix)]
+struct WriterLeaseGuard {
+    store: StateStore,
+    object_generation: String,
+    endpoint_generation: String,
+    stream_id: String,
+    op_id: String,
+    creation_receipt_op_id: String,
+    started_at_ms: i64,
+    last_db_refresh: Instant,
+    idle_timeout: Duration,
+    released: bool,
+}
+
+#[cfg(unix)]
+impl WriterLeaseGuard {
+    fn acquire(
+        mut store: StateStore,
+        endpoint_identity: &str,
+        endpoint_generation: &str,
+        object_generation: &str,
+        address: &str,
+        creation_receipt_op_id: &str,
+        idle_timeout: Duration,
+    ) -> Result<Self, AttachError> {
+        let stream_id = generate_attach_stream_id()?;
+        let op_id = format!("attach_writer_lease:{stream_id}");
+        let now_ms = now_epoch_ms_i64();
+        let ttl_ms = i64::try_from(idle_timeout.as_millis()).unwrap_or(300_000);
+        let idle_deadline_ms = now_ms.saturating_add(ttl_ms);
+
+        match store.reserve_operation(
+            ATTACH_WRITER_LEASE_KIND,
+            object_generation,
+            &stream_id,
+            &op_id,
+            now_ms,
+            Some(idle_deadline_ms),
+        ) {
+            Ok(OperationReservation::Reserved) => {
+                let metadata = Self::metadata_json(
+                    &stream_id,
+                    object_generation,
+                    endpoint_generation,
+                    creation_receipt_op_id,
+                    now_ms,
+                    idle_deadline_ms,
+                );
+                if let Err(error) = store.put_operation_ledger(OperationLedgerInput {
+                    op_id: &op_id,
+                    kind: ATTACH_WRITER_LEASE_KIND,
+                    idempotency_key: Some(object_generation),
+                    request_hash: Some(&stream_id),
+                    phase: "reserved",
+                    state: "pending",
+                    result_json: &metadata,
+                    now_ms,
+                    expires_at: Some(idle_deadline_ms),
+                }) {
+                    let _ = store.release_operation_reservation(
+                        ATTACH_WRITER_LEASE_KIND,
+                        object_generation,
+                        &stream_id,
+                        &op_id,
+                    );
+                    return Err(AttachError::new(
+                        "state_store_unavailable",
+                        format!("cannot persist attach writer lease metadata: {error}"),
+                    )
+                    .with_identity(
+                        Some(endpoint_identity.to_owned()),
+                        Some(endpoint_generation.to_owned()),
+                        Some(object_generation.to_owned()),
+                    ));
+                }
+                Ok(Self {
+                    store,
+                    object_generation: object_generation.to_owned(),
+                    endpoint_generation: endpoint_generation.to_owned(),
+                    stream_id,
+                    op_id,
+                    creation_receipt_op_id: creation_receipt_op_id.to_owned(),
+                    started_at_ms: now_ms,
+                    last_db_refresh: Instant::now(),
+                    idle_timeout,
+                    released: false,
+                })
+            }
+            Ok(OperationReservation::Existing(_)) => Err(AttachError::new(
+                "attach_writer_busy",
+                format!(
+                    "terminal '{}' already has an active attach writer; second writer refused without takeover",
+                    sanitize_for_message(address)
+                ),
+            )
+            .with_identity(
+                Some(endpoint_identity.to_owned()),
+                Some(endpoint_generation.to_owned()),
+                Some(object_generation.to_owned()),
+            )
+            .with_next_step(
+                "Wait for the active writer to detach, or re-run without '--write' (or with '--observe') for read-only attach.",
+            )),
+            Ok(OperationReservation::CapacityExhausted) => Err(AttachError::new(
+                "state_store_unavailable",
+                "attach writer lease capacity exhausted",
+            )),
+            Err(error) => Err(AttachError::new(
+                "state_store_unavailable",
+                format!("cannot acquire attach writer lease: {error}"),
+            )),
+        }
+    }
+
+    fn metadata_json(
+        stream_id: &str,
+        object_generation: &str,
+        endpoint_generation: &str,
+        creation_receipt_op_id: &str,
+        started_at_ms: i64,
+        idle_deadline_ms: i64,
+    ) -> String {
+        // Non-secret audit/lease metadata only; never store keyboard or screen payloads.
+        json!({
+            "caller": "local_hm_cli",
+            "device_id": "local",
+            "stream_id": stream_id,
+            "object_generation": object_generation,
+            "endpoint_generation": endpoint_generation,
+            "creation_receipt_op_id": creation_receipt_op_id,
+            "started_at_ms": started_at_ms,
+            "idle_deadline_ms": idle_deadline_ms,
+            "pid": std::process::id(),
+        })
+        .to_string()
+    }
+
+    fn renew_if_needed(&mut self, now: Instant) -> Result<(), AttachError> {
+        if self.released {
+            return Err(AttachError::new(
+                "stream_interrupted",
+                "attach writer lease was already released",
+            ));
+        }
+        if now.saturating_duration_since(self.last_db_refresh) < ATTACH_WRITER_LEASE_RENEW_INTERVAL
+        {
+            return Ok(());
+        }
+        let existing = self.store.operation_ledger(&self.op_id).map_err(|error| {
+            AttachError::new(
+                "state_store_unavailable",
+                format!("cannot verify attach writer lease: {error}"),
+            )
+        })?;
+        let still_owned = existing.is_some_and(|row| {
+            row.state.as_deref() == Some("pending")
+                && row.request_hash.as_deref() == Some(self.stream_id.as_str())
+        });
+        if !still_owned {
+            self.released = true;
+            return Err(AttachError::new(
+                "stream_interrupted",
+                "attach writer lease is no longer active; stopping input without replay",
+            ));
+        }
+        let now_ms = now_epoch_ms_i64();
+        let ttl_ms = i64::try_from(self.idle_timeout.as_millis()).unwrap_or(300_000);
+        let idle_deadline_ms = now_ms.saturating_add(ttl_ms);
+        let metadata = Self::metadata_json(
+            &self.stream_id,
+            &self.object_generation,
+            &self.endpoint_generation,
+            &self.creation_receipt_op_id,
+            self.started_at_ms,
+            idle_deadline_ms,
+        );
+        self.store
+            .put_operation_ledger(OperationLedgerInput {
+                op_id: &self.op_id,
+                kind: ATTACH_WRITER_LEASE_KIND,
+                idempotency_key: Some(&self.object_generation),
+                request_hash: Some(&self.stream_id),
+                phase: "reserved",
+                state: "pending",
+                result_json: &metadata,
+                now_ms,
+                expires_at: Some(idle_deadline_ms),
+            })
+            .map_err(|error| {
+                AttachError::new(
+                    "state_store_unavailable",
+                    format!("cannot renew attach writer lease: {error}"),
+                )
+            })?;
+        self.last_db_refresh = now;
+        Ok(())
+    }
+
+    fn release(&mut self) -> bool {
+        if self.released {
+            return true;
+        }
+        let _ = self.store.release_operation_reservation(
+            ATTACH_WRITER_LEASE_KIND,
+            &self.object_generation,
+            &self.stream_id,
+            &self.op_id,
+        );
+        self.released = true;
+        true
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WriterLeaseGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(unix)]
+fn run_local_attach(
     socket_path: &Path,
+    ctx: &HmLocalCoreContext,
     args: &AttachArgs,
     io: AttachIo<'_>,
 ) -> Result<AttachSessionOutcome, AttachError> {
-    let mut session = FramedCoreSession::connect(socket_path, ATTACH_HANDSHAKE_TIMEOUT)?;
-
-    // Fail closed on wrong core_id before issuing any terminal RPC.
-    if let Some(expected_ref) = args.target.parsed_ref()
-        && expected_ref.endpoint_identity != session.endpoint_identity
-    {
-        return Err(AttachError::new(
-            "stale_generation",
-            format!(
-                "core_ref_v1 endpoint identity '{}' does not match local Core '{}'",
-                sanitize_for_message(&expected_ref.endpoint_identity),
-                sanitize_for_message(&session.endpoint_identity)
-            ),
-        )
-        .with_identity(
-            Some(session.endpoint_identity.clone()),
-            Some(session.endpoint_generation.clone()),
-            None,
-        )
-        .with_next_step(
-            "Re-fetch the current terminal reference via 'hm ls' or 'hm get' before attaching.",
-        ));
+    // 1. Global readonly gate before touching Core, StateStore, or TTY in writer mode.
+    if args.write {
+        check_writer_readonly()?;
     }
 
-    // Pre-flight `terminal.get` (when advertised) catches finished/stale targets before
-    // opening an attach channel or touching the local TTY.
-    if session.methods.contains("terminal.get") {
+    // 2. Connect local Core framed session (OS peer UID/PID + socket (dev, ino) + hello gen=1).
+    let mut session = FramedCoreSession::connect(socket_path, ATTACH_HANDSHAKE_TIMEOUT)?;
+
+    // Fail closed on wrong core_id (and stale endpoint_generation in writer mode) before any RPC.
+    if let Some(expected_ref) = args.target.parsed_ref() {
+        if expected_ref.endpoint_identity != session.endpoint_identity {
+            return Err(AttachError::new(
+                "stale_generation",
+                format!(
+                    "core_ref_v1 endpoint identity '{}' does not match local Core '{}'",
+                    sanitize_for_message(&expected_ref.endpoint_identity),
+                    sanitize_for_message(&session.endpoint_identity)
+                ),
+            )
+            .with_identity(
+                Some(session.endpoint_identity.clone()),
+                Some(session.endpoint_generation.clone()),
+                None,
+            )
+            .with_next_step(
+                "Re-fetch the current terminal reference via 'hm ls' or 'hm get' before attaching.",
+            ));
+        }
+        if args.write && expected_ref.endpoint_generation != session.endpoint_generation {
+            return Err(AttachError::new(
+                "stale_generation",
+                "core_ref_v1 endpoint_generation is stale after Core restart; refusing write attach",
+            )
+            .with_identity(
+                Some(session.endpoint_identity.clone()),
+                Some(session.endpoint_generation.clone()),
+                None,
+            )
+            .with_next_step(
+                "Re-fetch the current terminal reference via 'hm ls' or 'hm get' before attaching with '--write'.",
+            ));
+        }
+    }
+
+    // 3. Pre-flight `terminal.get`: mandatory in writer mode (required for receipt + lease
+    //    acquisition before opening any writable stream); used when advertised in observe mode.
+    let pre_facts = if session.methods.contains("terminal.get") {
         let get_raw = session.framed_rpc_call(
             "terminal.get",
             json!({
@@ -1808,11 +2426,110 @@ fn run_local_observer(
             &args.target,
             &session.endpoint_identity,
             &session.endpoint_generation,
+            args.write,
+            args.expected_generation.as_deref(),
         )?;
-    }
+        Some(facts)
+    } else if args.write {
+        return Err(AttachError::new(
+            "runtime_capability_unsupported",
+            "herdr-core hello.methods did not advertise 'terminal.get', required to verify creation receipt and identity before '--write' attach",
+        )
+        .with_identity(
+            Some(session.endpoint_identity.clone()),
+            Some(session.endpoint_generation.clone()),
+            None,
+        ));
+    } else {
+        None
+    };
+
+    // 4. Writer-only pre-flight gates: durable creation receipt -> readonly recheck -> single writer lease.
+    let mut writer_lease = if args.write {
+        let Some(ref facts) = pre_facts else {
+            return Err(AttachError::new(
+                "internal_error",
+                "missing pre-flight terminal facts for writer attach",
+            ));
+        };
+        let pre_object_generation = format!(
+            "{}:{}:{}",
+            session.endpoint_identity, facts.address, facts.created_ms
+        );
+        let store = ctx.open_state_store().map_err(|error| {
+            AttachError::new(
+                "state_store_unavailable",
+                format!("cannot open local runtime state store: {error}"),
+            )
+            .with_identity(
+                Some(session.endpoint_identity.clone()),
+                Some(session.endpoint_generation.clone()),
+                Some(pre_object_generation.clone()),
+            )
+            .with_next_step(
+                "Run 'herdr-mcp doctor' to inspect state directory permissions and active runtime health.",
+            )
+        })?;
+
+        let receipt = match core_terminal::find_matching_creation_receipt(
+            &store,
+            &session.endpoint_identity,
+            &facts.address,
+            facts.created_ms,
+        ) {
+            Ok(Some(receipt)) => receipt,
+            Ok(None) => {
+                return Err(AttachError::new(
+                    "creation_receipt_missing",
+                    format!(
+                        "refusing '--write' attach to core terminal '{}': no matching runtime creation receipt for (core_id={}, address={}, created_ms={}); labels never authorize writes",
+                        sanitize_for_message(&facts.address),
+                        sanitize_for_message(&session.endpoint_identity),
+                        sanitize_for_message(&facts.address),
+                        facts.created_ms
+                    ),
+                )
+                .with_identity(
+                    Some(session.endpoint_identity.clone()),
+                    Some(session.endpoint_generation.clone()),
+                    Some(pre_object_generation),
+                )
+                .with_next_step(
+                    "Re-run without '--write' (or with '--observe') to attach read-only; create a writable terminal with 'hm run --cwd <dir> -- <cmd...>'.",
+                ));
+            }
+            Err(error) => {
+                return Err(AttachError::new(
+                    "state_store_unavailable",
+                    format!("cannot verify runtime creation receipt: {error}"),
+                )
+                .with_identity(
+                    Some(session.endpoint_identity.clone()),
+                    Some(session.endpoint_generation.clone()),
+                    Some(pre_object_generation),
+                ));
+            }
+        };
+
+        // Recheck global readonly right before reserving the single-writer lease.
+        check_writer_readonly()?;
+
+        Some(WriterLeaseGuard::acquire(
+            store,
+            &session.endpoint_identity,
+            &session.endpoint_generation,
+            &pre_object_generation,
+            &facts.address,
+            &receipt.op_id,
+            ATTACH_WRITER_IDLE_TIMEOUT,
+        )?)
+    } else {
+        None
+    };
 
     let (mut local_cols, mut local_rows) = query_tty_size(io.tty_fd);
 
+    // 5. Core `terminal.attach` admission.
     let attach_raw = session.framed_rpc_call(
         "terminal.attach",
         json!({
@@ -1820,7 +2537,7 @@ fn run_local_observer(
             "rows": local_rows,
             "cols": local_cols,
             "history": args.history,
-            "observe": true,
+            "observe": !args.write,
             "resize_notifications": true,
             "resumed": false,
             "display": {
@@ -1863,16 +2580,42 @@ fn run_local_observer(
     })?;
     let facts = parse_terminal_facts(terminal_val)?;
 
-    // Re-validate after attach to close any TOCTOU window between terminal.get and terminal.attach.
+    // 6. Re-validate after attach to close any TOCTOU window between terminal.get and terminal.attach.
     if let Err(err) = validate_live_and_ref(
         &facts,
         &args.target,
         &session.endpoint_identity,
         &session.endpoint_generation,
+        args.write,
+        args.expected_generation.as_deref(),
     ) {
         let _ = session.stream.set_nonblocking(true);
         session.send_close_best_effort(channel);
         return Err(err);
+    }
+    if args.write
+        && let Some(ref expected_pre) = pre_facts
+        && (facts.address != expected_pre.address || facts.created_ms != expected_pre.created_ms)
+    {
+        let _ = session.stream.set_nonblocking(true);
+        session.send_close_best_effort(channel);
+        return Err(AttachError::new(
+            "stale_generation",
+            format!(
+                "terminal '{}' changed identity between pre-flight and attach ({} != {}); refusing write stream",
+                sanitize_for_message(&expected_pre.address),
+                facts.created_ms,
+                expected_pre.created_ms
+            ),
+        )
+        .with_identity(
+            Some(session.endpoint_identity.clone()),
+            Some(session.endpoint_generation.clone()),
+            Some(format!(
+                "{}:{}:{}",
+                session.endpoint_identity, facts.address, facts.created_ms
+            )),
+        ));
     }
 
     let endpoint_generation_changed = args
@@ -1895,6 +2638,10 @@ fn run_local_observer(
         "core_ref_v1|core|{}|{}|{}|{}",
         session.endpoint_identity, session.endpoint_generation, facts.address, facts.created_ms
     );
+    let stream_id = writer_lease.as_ref().map(|lease| lease.stream_id.clone());
+    let creation_receipt_op_id = writer_lease
+        .as_ref()
+        .map(|lease| lease.creation_receipt_op_id.clone());
 
     // Switch Core socket to non-blocking mode for the multiplexed poll loop.
     // Note: we deliberately do NOT set O_NONBLOCK on stdin_fd so we never mutate
@@ -1907,7 +2654,7 @@ fn run_local_observer(
         )
     })?;
 
-    // Enter raw TTY mode ONLY after attach admission succeeded.
+    // Enter raw TTY mode ONLY after attach admission (and writer lease, if any) succeeded.
     // RAII guards guarantee cleanup on normal return, error, signal, EOF, and panic unwind.
     let mut tty_guard = match io.tty_fd {
         Some(fd) => RawTtyGuard::enter(fd).map_err(|msg| {
@@ -1936,13 +2683,19 @@ fn run_local_observer(
     let mut screen = facts.screen;
     let mut resize_events = 0u64;
     let mut local_resize_events = 0u64;
+    let mut writer_resize_frames = 0u64;
     let mut facts_events = 0u64;
     let mut output_frames = 0u64;
     let mut output_bytes = 0u64;
+    let mut input_frames = 0u64;
+    let mut input_bytes = 0u64;
+    let mut last_activity = Instant::now();
+    let mut rate_limiter = WriterInputRateLimiter::new(last_activity);
     let output = io.output;
 
     let mut handle_decoded_frames = |session: &mut FramedCoreSession,
-                                     output: &mut dyn Write|
+                                     output: &mut dyn Write,
+                                     writer_sent_input: bool|
      -> Result<Option<String>, AttachError> {
         while let Some(frame) = session.decoder.next_frame()? {
             if frame.channel == CONTROL_CHANNEL || frame.channel != channel {
@@ -1953,26 +2706,39 @@ fn run_local_observer(
                     if !frame.payload.is_empty() {
                         output.write_all(&frame.payload).map_err(|error| {
                             session.send_close_best_effort(channel);
-                            AttachError::new(
+                            let mut err = AttachError::new(
                                 "stream_interrupted",
                                 format!("failed to write terminal output: {error}"),
-                            )
+                            );
+                            if writer_sent_input {
+                                err = err.with_delivery_state("unknown");
+                            }
+                            err
                         })?;
                         output.flush().map_err(|error| {
                             session.send_close_best_effort(channel);
-                            AttachError::new(
+                            let mut err = AttachError::new(
                                 "stream_interrupted",
                                 format!("failed to flush terminal output: {error}"),
-                            )
+                            );
+                            if writer_sent_input {
+                                err = err.with_delivery_state("unknown");
+                            }
+                            err
                         })?;
                         output_frames = output_frames.saturating_add(1);
                         output_bytes = output_bytes.saturating_add(frame.payload.len() as u64);
                         let credit = u32::try_from(frame.payload.len()).unwrap_or(u32::MAX);
-                        session.send_frame_nonblocking(
+                        if let Err(mut err) = session.send_frame_nonblocking(
                             channel,
                             FRAME_KIND_CREDIT,
                             &encode_credit_payload(credit),
-                        )?;
+                        ) {
+                            if writer_sent_input {
+                                err = err.with_delivery_state("unknown");
+                            }
+                            return Err(err);
+                        }
                     }
                 }
                 FRAME_KIND_RESIZE => {
@@ -2014,12 +2780,65 @@ fn run_local_observer(
     };
 
     // Process any frames that were already buffered during the `terminal.attach` RPC read.
-    let mut detach_reason = handle_decoded_frames(&mut session, output)?;
+    let mut detach_reason = handle_decoded_frames(&mut session, output, false)?;
 
     let mut core_buf = [0u8; 16 * 1024];
-    let mut stdin_buf = [0u8; 256];
+    let mut stdin_buf = [0u8; MAX_WRITER_INPUT_FRAME_BYTES];
+
+    let apply_winch = |session: &mut FramedCoreSession,
+                       writer_lease: &mut Option<WriterLeaseGuard>,
+                       local_cols: &mut u16,
+                       local_rows: &mut u16,
+                       local_resize_events: &mut u64,
+                       writer_resize_frames: &mut u64,
+                       last_activity: &mut Instant,
+                       input_frames: u64|
+     -> Result<(), AttachError> {
+        let (new_cols, new_rows) = query_tty_size(io.tty_fd);
+        *local_resize_events = local_resize_events.saturating_add(1);
+        let changed = new_cols != *local_cols || new_rows != *local_rows;
+        *local_cols = new_cols;
+        *local_rows = new_rows;
+        if args.write && changed {
+            let payload = encode_resize_payload(*local_cols, *local_rows);
+            if let Err(mut err) =
+                session.send_frame_nonblocking(channel, FRAME_KIND_RESIZE, &payload)
+            {
+                if input_frames > 0 {
+                    err = err.with_delivery_state("unknown");
+                }
+                return Err(err);
+            }
+            *writer_resize_frames = writer_resize_frames.saturating_add(1);
+            let now = Instant::now();
+            *last_activity = now;
+            if let Some(lease) = writer_lease.as_mut()
+                && let Err(mut err) = lease.renew_if_needed(now)
+            {
+                session.send_close_best_effort(channel);
+                if input_frames > 0 {
+                    err = err.with_delivery_state("unknown");
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    };
 
     while detach_reason.is_none() {
+        let poll_timeout_ms = if let Some(lease) = writer_lease.as_ref() {
+            let elapsed = last_activity.elapsed();
+            if elapsed >= lease.idle_timeout {
+                session.send_close_best_effort(channel);
+                detach_reason = Some("writer_idle_timeout".to_owned());
+                break;
+            }
+            let remaining = lease.idle_timeout.saturating_sub(elapsed);
+            remaining.as_millis().clamp(1, 1000) as libc::c_int
+        } else {
+            -1
+        };
+
         let mut poll_fds: Vec<libc::pollfd> = Vec::with_capacity(3);
         let core_idx = 0usize;
         poll_fds.push(libc::pollfd {
@@ -2047,15 +2866,32 @@ fn run_local_observer(
         });
 
         // SAFETY: `poll_fds` is a valid contiguous slice of `libc::pollfd`.
-        let rc = unsafe { libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as libc::nfds_t, -1) };
+        let rc = unsafe {
+            libc::poll(
+                poll_fds.as_mut_ptr(),
+                poll_fds.len() as libc::nfds_t,
+                poll_timeout_ms,
+            )
+        };
+        if rc == 0 {
+            continue;
+        }
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
                 if let Some(guard) = signal_guard.as_ref() {
                     guard.drain_wake_pipe();
                     if guard.take_winch() {
-                        (local_cols, local_rows) = query_tty_size(io.tty_fd);
-                        local_resize_events = local_resize_events.saturating_add(1);
+                        apply_winch(
+                            &mut session,
+                            &mut writer_lease,
+                            &mut local_cols,
+                            &mut local_rows,
+                            &mut local_resize_events,
+                            &mut writer_resize_frames,
+                            &mut last_activity,
+                            input_frames,
+                        )?;
                     }
                     if let Some(sig_reason) = guard.take_term_reason() {
                         session.send_close_best_effort(channel);
@@ -2066,10 +2902,14 @@ fn run_local_observer(
                 continue;
             }
             session.send_close_best_effort(channel);
-            return Err(AttachError::new(
+            let mut attach_err = AttachError::new(
                 "stream_interrupted",
                 format!("poll failed on attach stream: {err}"),
-            ));
+            );
+            if args.write && input_frames > 0 {
+                attach_err = attach_err.with_delivery_state("unknown");
+            }
+            return Err(attach_err);
         }
 
         // 1. Check signal self-pipe first so termination/resize signals react promptly.
@@ -2079,8 +2919,16 @@ fn run_local_observer(
         {
             guard.drain_wake_pipe();
             if guard.take_winch() {
-                (local_cols, local_rows) = query_tty_size(io.tty_fd);
-                local_resize_events = local_resize_events.saturating_add(1);
+                apply_winch(
+                    &mut session,
+                    &mut writer_lease,
+                    &mut local_cols,
+                    &mut local_rows,
+                    &mut local_resize_events,
+                    &mut writer_resize_frames,
+                    &mut last_activity,
+                    input_frames,
+                )?;
             }
             if let Some(sig_reason) = guard.take_term_reason() {
                 session.send_close_best_effort(channel);
@@ -2101,7 +2949,11 @@ fn run_local_observer(
                     }
                     Ok(n) => {
                         session.decoder.push(&core_buf[..n]);
-                        if let Some(reason) = handle_decoded_frames(&mut session, output)? {
+                        if let Some(reason) = handle_decoded_frames(
+                            &mut session,
+                            output,
+                            args.write && input_frames > 0,
+                        )? {
                             detach_reason = Some(reason);
                             break;
                         }
@@ -2110,13 +2962,31 @@ fn run_local_observer(
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(err) => {
                         session.send_close_best_effort(channel);
-                        return Err(AttachError::new(
-                            "stream_interrupted",
+                        let msg = if args.write && input_frames > 0 {
+                            sanitize_socket_from_message(
+                                &format!(
+                                    "attach writer stream read error ({err}); in-flight input delivery is unknown and no keystrokes were replayed"
+                                ),
+                                &session.socket_path,
+                            )
+                        } else {
                             sanitize_socket_from_message(
                                 &format!("attach stream read error: {err}"),
                                 &session.socket_path,
-                            ),
-                        ));
+                            )
+                        };
+                        let mut attach_err = AttachError::new("stream_interrupted", msg)
+                            .with_identity(
+                                Some(session.endpoint_identity.clone()),
+                                Some(session.endpoint_generation.clone()),
+                                Some(object_generation.clone()),
+                            );
+                        if args.write && input_frames > 0 {
+                            attach_err = attach_err
+                                .with_delivery_state("unknown")
+                                .with_next_step("Inspect terminal state via 'hm read' before re-attaching; no keystrokes were replayed.");
+                        }
+                        return Err(attach_err);
                     }
                 }
             }
@@ -2124,19 +2994,37 @@ fn run_local_observer(
                 break;
             }
             if saw_eof {
-                return Err(AttachError::new(
-                    "stream_interrupted",
-                    "herdr-core closed attach stream unexpectedly without a CLOSE frame",
-                )
-                .with_identity(
-                    Some(session.endpoint_identity.clone()),
-                    Some(session.endpoint_generation.clone()),
-                    Some(object_generation.clone()),
-                ));
+                let (msg, delivery_state, next_step) = if args.write && input_frames > 0 {
+                    (
+                        "herdr-core closed attach writer stream unexpectedly without a CLOSE frame; in-flight input delivery is unknown and no keystrokes were replayed",
+                        "unknown",
+                        Some(
+                            "Inspect terminal state via 'hm read' before re-attaching; no keystrokes were replayed.",
+                        ),
+                    )
+                } else {
+                    (
+                        "herdr-core closed attach stream unexpectedly without a CLOSE frame",
+                        "not_delivered",
+                        None,
+                    )
+                };
+                let mut err = AttachError::new("stream_interrupted", msg)
+                    .with_delivery_state(delivery_state)
+                    .with_identity(
+                        Some(session.endpoint_identity.clone()),
+                        Some(session.endpoint_generation.clone()),
+                        Some(object_generation.clone()),
+                    );
+                if let Some(step) = next_step {
+                    err = err.with_next_step(step);
+                }
+                return Err(err);
             }
         }
 
-        // 3. Check local stdin for `ctrl+\` detach or EOF; discard all other keys (observe-only).
+        // 3. Read local stdin: observe mode discards all keys except `ctrl+\`;
+        //    writer mode enforces submit/interrupt confirmation + rate/frame caps and forwards `DATA`.
         if let (Some(idx), Some(fd)) = (stdin_idx, io.stdin_fd) {
             let stdin_revents = poll_fds[idx].revents;
             if (stdin_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
@@ -2159,25 +3047,141 @@ fn run_local_observer(
                     break;
                 }
                 let bytes = &stdin_buf[..(n as usize)];
-                if bytes.contains(&DETACH_KEY) {
+                if !args.write {
+                    if bytes.contains(&DETACH_KEY) {
+                        session.send_close_best_effort(channel);
+                        detach_reason = Some("local_detach".to_owned());
+                        break;
+                    }
+                    // Observe-only: all other keystrokes are intentionally ignored and never sent.
+                    continue;
+                }
+
+                let detach_pos = bytes.iter().position(|&b| b == DETACH_KEY);
+                let to_send = match detach_pos {
+                    Some(pos) => &bytes[..pos],
+                    None => bytes,
+                };
+                if !to_send.is_empty() {
+                    if let Some(lease) = writer_lease.as_ref()
+                        && last_activity.elapsed() >= lease.idle_timeout
+                    {
+                        session.send_close_best_effort(channel);
+                        detach_reason = Some("writer_idle_timeout".to_owned());
+                        break;
+                    }
+                    if let Some(violation) = detect_unconfirmed_control_bytes(
+                        to_send,
+                        args.allow_submit,
+                        args.allow_interrupt,
+                    ) {
+                        session.send_close_best_effort(channel);
+                        return Err(match violation {
+                            ControlKeyGateViolation::Interrupt => AttachError::new(
+                                "interrupt_key_authorization_required",
+                                "interrupt control key (Ctrl-C/Ctrl-D/Ctrl-Z) requires explicit '--allow-interrupt' on 'hm attach --write'; input was not delivered",
+                            )
+                            .with_identity(
+                                Some(session.endpoint_identity.clone()),
+                                Some(session.endpoint_generation.clone()),
+                                Some(object_generation.clone()),
+                            )
+                            .with_next_step(
+                                "Re-run 'hm attach --write --allow-interrupt <target>' to authorize interrupt keys, or use 'ctrl+\\' to detach without interrupting.",
+                            ),
+                            ControlKeyGateViolation::Submit => AttachError::new(
+                                "submit_key_authorization_required",
+                                "submit key (Enter/CR/LF) requires explicit '--allow-submit' on 'hm attach --write'; input was not delivered",
+                            )
+                            .with_identity(
+                                Some(session.endpoint_identity.clone()),
+                                Some(session.endpoint_generation.clone()),
+                                Some(object_generation.clone()),
+                            )
+                            .with_next_step(
+                                "Re-run 'hm attach --write --allow-submit <target>' to authorize submit keys.",
+                            ),
+                        });
+                    }
+                    let now = Instant::now();
+                    if let Err(limit_reason) = rate_limiter.try_consume(to_send.len(), now) {
+                        session.send_close_best_effort(channel);
+                        return Err(AttachError::new(
+                            "write_refused",
+                            format!(
+                                "{limit_reason}; closing attach writer stream without truncating input"
+                            ),
+                        )
+                        .with_identity(
+                            Some(session.endpoint_identity.clone()),
+                            Some(session.endpoint_generation.clone()),
+                            Some(object_generation.clone()),
+                        )
+                        .with_next_step(
+                            "Reduce input burst size or re-attach; refused frame was not delivered.",
+                        ));
+                    }
+                    if let Err(err) =
+                        session.send_frame_nonblocking(channel, FRAME_KIND_DATA, to_send)
+                    {
+                        // Never replay in-flight keystrokes after a transport/write failure.
+                        return Err(AttachError::new(
+                            "stream_interrupted",
+                            format!(
+                                "{}; in-flight input delivery is unknown and no keystrokes were replayed",
+                                err.0.message
+                            ),
+                        )
+                        .with_delivery_state("unknown")
+                        .with_identity(
+                            Some(session.endpoint_identity.clone()),
+                            Some(session.endpoint_generation.clone()),
+                            Some(object_generation.clone()),
+                        )
+                        .with_next_step(
+                            "Inspect terminal state via 'hm read' before re-attaching; no keystrokes were replayed.",
+                        ));
+                    }
+                    input_frames = input_frames.saturating_add(1);
+                    input_bytes = input_bytes.saturating_add(to_send.len() as u64);
+                    last_activity = now;
+                    if let Some(lease) = writer_lease.as_mut()
+                        && let Err(err) = lease.renew_if_needed(now)
+                    {
+                        session.send_close_best_effort(channel);
+                        return Err(err.with_delivery_state("unknown").with_identity(
+                            Some(session.endpoint_identity.clone()),
+                            Some(session.endpoint_generation.clone()),
+                            Some(object_generation.clone()),
+                        ));
+                    }
+                }
+                if detach_pos.is_some() {
                     session.send_close_best_effort(channel);
                     detach_reason = Some("local_detach".to_owned());
                     break;
                 }
-                // Observe-only: all other keystrokes are intentionally ignored and never sent.
             }
         }
     }
 
-    // Explicitly restore signal handlers and raw TTY before building the response.
+    // Explicitly restore signal handlers, raw TTY, and release writer lease before returning.
     drop(signal_guard);
     if let Some(guard) = tty_guard.as_mut() {
         guard.restore();
     }
     drop(tty_guard);
+    let lease_released = writer_lease.as_mut().is_some_and(WriterLeaseGuard::release);
+    drop(writer_lease);
 
     Ok(AttachSessionOutcome {
         address: facts.address,
+        write_mode: args.write,
+        allow_submit: args.allow_submit,
+        allow_interrupt: args.allow_interrupt,
+        stream_id,
+        creation_receipt_op_id,
+        lease_released,
         endpoint_identity: session.endpoint_identity,
         endpoint_generation: session.endpoint_generation,
         endpoint_generation_changed,
@@ -2193,9 +3197,12 @@ fn run_local_observer(
         resize_notifications,
         resize_events,
         local_resize_events,
+        writer_resize_frames,
         facts_events,
         output_frames,
         output_bytes,
+        input_frames,
+        input_bytes,
         screen,
         detach_reason: detach_reason.unwrap_or_else(|| "local_detach".to_owned()),
     })
@@ -2222,15 +3229,21 @@ mod tests {
         first_screen: Vec<u8>,
         live_output: Vec<u8>,
         send_resize_before_paint: Option<(u16, u16)>,
+        drop_after_first_data: bool,
         // Observed protocol state:
         attach_requests: Vec<Value>,
         received_credits: Vec<u32>,
+        received_data_frames: Vec<Vec<u8>>,
+        received_client_resizes: Vec<(u16, u16)>,
         received_close: bool,
         received_forbidden_client_frames: Vec<(u32, u8)>,
+        received_send_or_keys_rpcs: u64,
         terminal_killed: bool,
         first_paint_sent_tx: Option<std::sync::mpsc::Sender<()>>,
         live_trigger_rx: Option<std::sync::mpsc::Receiver<()>>,
         live_sent_tx: Option<std::sync::mpsc::Sender<()>>,
+        credit_received_tx: Option<std::sync::mpsc::Sender<u32>>,
+        data_received_tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
     }
 
     impl FakeAttachCoreState {
@@ -2246,14 +3259,20 @@ mod tests {
                 first_screen: b"\x1b[2JFIRST_SCREEN_HISTORY_LINE\r\n".to_vec(),
                 live_output: b"LIVE_STREAM_OUTPUT_OK\r\n".to_vec(),
                 send_resize_before_paint: Some((120, 40)),
+                drop_after_first_data: false,
                 attach_requests: Vec::new(),
                 received_credits: Vec::new(),
+                received_data_frames: Vec::new(),
+                received_client_resizes: Vec::new(),
                 received_close: false,
                 received_forbidden_client_frames: Vec::new(),
+                received_send_or_keys_rpcs: 0,
                 terminal_killed: false,
                 first_paint_sent_tx: None,
                 live_trigger_rx: None,
                 live_sent_tx: None,
+                credit_received_tx: None,
+                data_received_tx: None,
             }
         }
     }
@@ -2286,7 +3305,7 @@ mod tests {
     impl FakeAttachCoreServer {
         fn start(label: &str, state: FakeAttachCoreState) -> Self {
             let unique = format!(
-                "ha1-{label}-{}-{}",
+                "ha2-{label}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -2305,6 +3324,7 @@ mod tests {
             let shutdown_bg = Arc::clone(&shutdown);
 
             let handle = thread::spawn(move || {
+                let mut conn_handles = Vec::new();
                 while !shutdown_bg.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
@@ -2314,13 +3334,19 @@ mod tests {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                            serve_fake_attach_conn(stream, &state_bg);
+                            let state_conn = Arc::clone(&state_bg);
+                            conn_handles.push(thread::spawn(move || {
+                                serve_fake_attach_conn(stream, &state_conn);
+                            }));
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(5));
                         }
                         Err(_) => break,
                     }
+                }
+                for h in conn_handles {
+                    let _ = h.join();
                 }
             });
 
@@ -2424,6 +3450,7 @@ mod tests {
         let mut pending_live_rx: Option<std::sync::mpsc::Receiver<()>> = None;
         let mut pending_live_output: Vec<u8> = Vec::new();
         let mut pending_live_tx: Option<std::sync::mpsc::Sender<()>> = None;
+        let mut conn_observe = true;
         while let Some(frame) = read_fake_frame(&mut stream) {
             if frame.channel == CONTROL_CHANNEL && frame.kind == FRAME_KIND_DATA {
                 let req: Value = match serde_json::from_slice(&frame.payload) {
@@ -2437,6 +3464,10 @@ mod tests {
                         state.lock().unwrap().terminal_killed = true;
                         return;
                     }
+                    "terminal.send" | "terminal.keys" => {
+                        state.lock().unwrap().received_send_or_keys_rpcs += 1;
+                        return;
+                    }
                     "terminal.get" => {
                         let guard = state.lock().unwrap();
                         let resp = json!({
@@ -2444,7 +3475,7 @@ mod tests {
                             "id": id,
                             "result": {
                                 "address": guard.terminal_address,
-                                "labels": {},
+                                "labels": { "herdr.owned": "true" },
                                 "argv": ["/bin/sh"],
                                 "cwd": "/tmp",
                                 "state": guard.terminal_state,
@@ -2466,6 +3497,10 @@ mod tests {
                         }
                     }
                     "terminal.attach" => {
+                        conn_observe = req
+                            .pointer("/params/observe")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
                         let (
                             err_kind,
                             address,
@@ -2522,7 +3557,7 @@ mod tests {
                                 "automatic_input": true,
                                 "terminal": {
                                     "address": address,
-                                    "labels": {},
+                                    "labels": { "herdr.owned": "true" },
                                     "argv": ["/bin/sh"],
                                     "cwd": "/tmp",
                                     "state": term_state,
@@ -2614,6 +3649,9 @@ mod tests {
                                     frame.payload[3],
                                 ]);
                                 guard.received_credits.push(n);
+                                if let Some(tx) = guard.credit_received_tx.as_ref() {
+                                    let _ = tx.send(n);
+                                }
                                 Some(n as usize)
                             } else {
                                 None
@@ -2622,6 +3660,24 @@ mod tests {
                         FRAME_KIND_CLOSE => {
                             guard.received_close = true;
                             break;
+                        }
+                        FRAME_KIND_DATA if !conn_observe => {
+                            guard.received_data_frames.push(frame.payload.clone());
+                            if let Some(tx) = guard.data_received_tx.as_ref() {
+                                let _ = tx.send(frame.payload);
+                            }
+                            if guard.drop_after_first_data {
+                                drop(guard);
+                                // Simulate abrupt Core disconnect without CLOSE frame.
+                                return;
+                            }
+                            None
+                        }
+                        FRAME_KIND_RESIZE if !conn_observe => {
+                            if let Some(sz) = parse_resize_payload(&frame.payload) {
+                                guard.received_client_resizes.push(sz);
+                            }
+                            None
                         }
                         other => {
                             guard
@@ -2990,5 +4046,581 @@ mod tests {
             termios_equal(&orig_termios, &pty.termios()),
             "TTY must stay untouched on unframed Core error"
         );
+    }
+
+    struct TestEnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl TestEnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prev = std::env::var_os(key);
+            // SAFETY: caller holds `crate::test_env::lock()`.
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key, prev }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let prev = std::env::var_os(key);
+            // SAFETY: caller holds `crate::test_env::lock()`.
+            unsafe {
+                std::env::remove_var(key);
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for TestEnvVarGuard {
+        fn drop(&mut self) {
+            match self.prev.as_ref() {
+                Some(v) => unsafe {
+                    std::env::set_var(self.key, v);
+                },
+                None => unsafe {
+                    std::env::remove_var(self.key);
+                },
+            }
+        }
+    }
+
+    fn temp_state_dir(label: &str) -> PathBuf {
+        let unique = format!(
+            "ha2-state-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp state dir");
+        dir
+    }
+
+    fn seed_creation_receipt(
+        state_dir: &Path,
+        core_id: &str,
+        address: &str,
+        created_ms: u64,
+    ) -> String {
+        let mut store = StateStore::open_in_dir(state_dir, "state").expect("open state store");
+        let op_id = format!("core_run_ha2_{address}");
+        let receipt = core_terminal::CoreCreationReceipt {
+            schema_version: 1,
+            op_id: op_id.clone(),
+            source: "terminal.run".to_owned(),
+            task_id: None,
+            core_id: core_id.to_owned(),
+            address: address.to_owned(),
+            created_ms,
+            cwd: "/tmp".to_owned(),
+            recorded_at_ms: created_ms,
+        };
+        core_terminal::record_creation_receipt(&mut store, &receipt).expect("record receipt");
+        op_id
+    }
+
+    #[test]
+    fn hm_attach_local_writer_main_path_sends_data_holds_lease_and_detaches_cleanly() {
+        let _env_lock = crate::test_env::lock();
+        let _ro = TestEnvVarGuard::remove("HERDR_MCP_READONLY");
+
+        let (credit_tx, credit_rx) = std::sync::mpsc::channel();
+        let (data_tx, data_rx) = std::sync::mpsc::channel();
+
+        let mut fake_state = FakeAttachCoreState::live("t7");
+        let core_id = fake_state.core_id.clone();
+        let created_ms = fake_state.terminal_created_ms;
+        fake_state.credit_received_tx = Some(credit_tx);
+        fake_state.data_received_tx = Some(data_tx);
+
+        let server = FakeAttachCoreServer::start("writer-main", fake_state);
+        let state_dir = temp_state_dir("writer-main");
+        let receipt_op_id = seed_creation_receipt(&state_dir, &core_id, "t7", created_ms);
+        let ctx = HmLocalCoreContext::for_core_socket_with_state_dir(
+            server.socket_path.clone(),
+            state_dir.clone(),
+        );
+
+        let pty = PtyPair::open();
+        let orig_termios = pty.termios();
+        let master_fd = pty.master;
+        let socket_path_concurrent = server.socket_path.clone();
+        let state_dir_concurrent = state_dir.clone();
+        let server_state = Arc::clone(&server.state);
+
+        let driver = thread::spawn(move || {
+            let ctx_concurrent = HmLocalCoreContext::for_core_socket_with_state_dir(
+                socket_path_concurrent,
+                state_dir_concurrent,
+            );
+            // Waiting for the first CREDIT guarantees RawTtyGuard::enter (TCSAFLUSH + cfmakeraw)
+            // has completed and writer #1 is actively inside the stream loop.
+            credit_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("writer #1 returned first CREDIT");
+            // Drain second CREDIT from `live_output` if already queued.
+            let _ = credit_rx.recv_timeout(Duration::from_millis(50));
+
+            // While writer #1 holds the lease, a second writer MUST be refused immediately
+            // with `attach_writer_busy` (not_delivered, zero takeover, zero DATA).
+            let mut second_out = Vec::new();
+            let second_writer = handle_attach_with_io(
+                &["t7".to_owned(), "--write".to_owned()],
+                None,
+                OutputFormat::Json,
+                &ctx_concurrent,
+                AttachIo {
+                    stdin_fd: None,
+                    tty_fd: None,
+                    output: &mut second_out,
+                    install_signals: false,
+                },
+            );
+            assert_eq!(second_writer.exit_code, exit_code::FAILED);
+            assert_eq!(second_writer.payload["ok"], json!(false));
+            assert_eq!(second_writer.payload["code"], json!("attach_writer_busy"));
+            assert_eq!(
+                second_writer.payload["delivery_state"],
+                json!("not_delivered")
+            );
+            assert_eq!(second_writer.payload["fallback_allowed"], json!(false));
+            assert!(second_out.is_empty());
+
+            // Meanwhile, a read-only observer CAN attach concurrently and detach cleanly.
+            let (obs_credit_tx, obs_credit_rx) = std::sync::mpsc::channel();
+            server_state.lock().unwrap().credit_received_tx = Some(obs_credit_tx);
+            let obs_pty = PtyPair::open();
+            let obs_master = obs_pty.master;
+            let obs_closer = thread::spawn(move || {
+                obs_credit_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("observer entered raw mode and returned CREDIT");
+                let detach = [DETACH_KEY];
+                let _ = unsafe { libc::write(obs_master, detach.as_ptr().cast(), 1) };
+            });
+            let mut obs_out = Vec::new();
+            let observer_resp = handle_attach_with_io(
+                &["t7".to_owned(), "--observe".to_owned()],
+                None,
+                OutputFormat::Json,
+                &ctx_concurrent,
+                AttachIo {
+                    stdin_fd: Some(obs_pty.slave),
+                    tty_fd: Some(obs_pty.slave),
+                    output: &mut obs_out,
+                    install_signals: false,
+                },
+            );
+            obs_closer.join().expect("observer closer");
+            assert_eq!(
+                observer_resp.exit_code,
+                exit_code::OK,
+                "concurrent observer should succeed: {}",
+                observer_resp.payload
+            );
+            assert_eq!(observer_resp.payload["data"]["mode"], json!("observe"));
+
+            // Send writer keystrokes including authorized submit (`\r`) and interrupt (`\x03`).
+            let input_a = b"echo ok\r";
+            let _ = unsafe { libc::write(master_fd, input_a.as_ptr().cast(), input_a.len()) };
+            let mut got = Vec::new();
+            while got.len() < input_a.len() {
+                let chunk = data_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("core receives writer DATA");
+                got.extend_from_slice(&chunk);
+            }
+            assert_eq!(got, input_a);
+
+            let input_b = b"\x03";
+            let _ = unsafe { libc::write(master_fd, input_b.as_ptr().cast(), input_b.len()) };
+            let chunk_b = data_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("core receives authorized Ctrl-C DATA");
+            assert_eq!(chunk_b, input_b);
+
+            // Detach with `ctrl+\` (0x1c): releases lease, sends CLOSE, never kills terminal.
+            let detach = [DETACH_KEY];
+            let _ = unsafe { libc::write(master_fd, detach.as_ptr().cast(), 1) };
+        });
+
+        let mut captured_output = Vec::new();
+        let resp = handle_attach_with_io(
+            &[
+                "t7".to_owned(),
+                "--write".to_owned(),
+                "--allow-submit".to_owned(),
+                "--allow-interrupt".to_owned(),
+            ],
+            None,
+            OutputFormat::Text,
+            &ctx,
+            AttachIo {
+                stdin_fd: Some(pty.slave),
+                tty_fd: Some(pty.slave),
+                output: &mut captured_output,
+                install_signals: true,
+            },
+        );
+        driver.join().expect("writer driver");
+
+        assert_eq!(resp.exit_code, exit_code::OK, "payload={}", resp.payload);
+        assert_eq!(resp.payload["ok"], json!(true));
+        assert_eq!(resp.payload["data"]["mode"], json!("write"));
+        assert_eq!(resp.payload["data"]["observe"], json!(false));
+        assert_eq!(resp.payload["data"]["write"], json!(true));
+        assert_eq!(resp.payload["data"]["lease_released"], json!(true));
+        assert_eq!(resp.payload["data"]["input_replayed"], json!(false));
+        assert_eq!(resp.payload["data"]["input_bytes"], json!(9));
+        assert_eq!(
+            resp.payload["data"]["creation_receipt_op_id"],
+            json!(receipt_op_id)
+        );
+        assert_eq!(resp.payload["data"]["detach_reason"], json!("local_detach"));
+        assert_eq!(resp.payload["data"]["terminal_killed"], json!(false));
+        assert!(resp.stdout.is_empty());
+        assert!(resp.stderr.contains("detached from core:t7"));
+        assert!(resp.stderr.contains("lease_released=true"));
+        assert!(!resp.payload.to_string().contains("echo ok"));
+        assert!(
+            !resp
+                .payload
+                .to_string()
+                .contains("FIRST_SCREEN_HISTORY_LINE")
+        );
+
+        {
+            let guard = server.state.lock().unwrap();
+            // Exactly 2 attaches: writer #1 (observe=false) + concurrent observer (observe=true).
+            // The rejected second writer never reached `terminal.attach`.
+            assert_eq!(guard.attach_requests.len(), 2);
+            assert_eq!(guard.attach_requests[0]["params"]["observe"], json!(false));
+            assert_eq!(guard.attach_requests[1]["params"]["observe"], json!(true));
+            let all_data: Vec<u8> = guard
+                .received_data_frames
+                .iter()
+                .flatten()
+                .copied()
+                .collect();
+            assert_eq!(all_data, b"echo ok\r\x03");
+            assert!(
+                !all_data.contains(&DETACH_KEY),
+                "detach key 0x1c must never be forwarded as DATA"
+            );
+            assert!(guard.received_close, "writer must send CLOSE on ctrl+\\");
+            assert!(!guard.terminal_killed, "detach must never kill terminal");
+            assert_eq!(guard.terminal_state, "live");
+            assert_eq!(guard.received_send_or_keys_rpcs, 0);
+        }
+
+        assert!(
+            termios_equal(&orig_termios, &pty.termios()),
+            "termios must be restored after writer detach"
+        );
+
+        // Lease was released on detach: a subsequent writer attach succeeds and detaches cleanly.
+        let (reattach_credit_tx, reattach_credit_rx) = std::sync::mpsc::channel();
+        server.state.lock().unwrap().credit_received_tx = Some(reattach_credit_tx);
+        let pty2 = PtyPair::open();
+        let master2 = pty2.master;
+        let closer2 = thread::spawn(move || {
+            reattach_credit_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("second sequential writer entered raw mode and returned CREDIT");
+            let detach = [DETACH_KEY];
+            let _ = unsafe { libc::write(master2, detach.as_ptr().cast(), 1) };
+        });
+        let mut out2 = Vec::new();
+        let resp2 = handle_attach_with_io(
+            &["t7".to_owned(), "--write".to_owned()],
+            None,
+            OutputFormat::Json,
+            &ctx,
+            AttachIo {
+                stdin_fd: Some(pty2.slave),
+                tty_fd: Some(pty2.slave),
+                output: &mut out2,
+                install_signals: false,
+            },
+        );
+        closer2.join().expect("closer2");
+        assert_eq!(
+            resp2.exit_code,
+            exit_code::OK,
+            "lease should be free after first writer detached: {}",
+            resp2.payload
+        );
+        assert_eq!(resp2.payload["data"]["lease_released"], json!(true));
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn hm_attach_local_writer_refusal_path_blocks_missing_receipt_readonly_stale_unconfirmed_and_no_replay()
+     {
+        let _env_lock = crate::test_env::lock();
+        let _ro = TestEnvVarGuard::remove("HERDR_MCP_READONLY");
+
+        let pty = PtyPair::open();
+        let orig_termios = pty.termios();
+        let state_dir = temp_state_dir("writer-refusal");
+
+        let server = FakeAttachCoreServer::start("writer-refusal", FakeAttachCoreState::live("t7"));
+        let core_id = server.state.lock().unwrap().core_id.clone();
+        let created_ms = server.state.lock().unwrap().terminal_created_ms;
+        let ctx = HmLocalCoreContext::for_core_socket_with_state_dir(
+            server.socket_path.clone(),
+            state_dir.clone(),
+        );
+        let mut out = Vec::new();
+
+        // Case 1: Missing creation receipt (even though fake terminal has labels `herdr.owned=true`)
+        // -> `creation_receipt_missing`, `not_delivered`, ZERO `terminal.attach` and ZERO `DATA` frames.
+        let no_receipt = handle_attach_with_io(
+            &["t7".to_owned(), "--write".to_owned()],
+            None,
+            OutputFormat::Json,
+            &ctx,
+            AttachIo {
+                stdin_fd: Some(pty.slave),
+                tty_fd: Some(pty.slave),
+                output: &mut out,
+                install_signals: false,
+            },
+        );
+        assert_eq!(no_receipt.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(no_receipt.payload["ok"], json!(false));
+        assert_eq!(
+            no_receipt.payload["code"],
+            json!("creation_receipt_missing")
+        );
+        assert_eq!(no_receipt.payload["delivery_state"], json!("not_delivered"));
+        assert_eq!(no_receipt.payload["fallback_allowed"], json!(false));
+        assert!(out.is_empty());
+        {
+            let guard = server.state.lock().unwrap();
+            assert!(
+                guard.attach_requests.is_empty(),
+                "missing receipt must refuse before terminal.attach"
+            );
+            assert!(
+                guard.received_data_frames.is_empty(),
+                "missing receipt must produce zero DATA frames"
+            );
+        }
+        assert!(termios_equal(&orig_termios, &pty.termios()));
+
+        // Seed a valid creation receipt for the remaining write-gate cases.
+        seed_creation_receipt(&state_dir, &core_id, "t7", created_ms);
+
+        // Case 2: Global readonly mode (`HERDR_MCP_READONLY=1`) refuses `--write` with zero RPCs.
+        {
+            let _ro_on = TestEnvVarGuard::set("HERDR_MCP_READONLY", "1");
+            let ro_resp = handle_attach_with_io(
+                &["t7".to_owned(), "--write".to_owned()],
+                None,
+                OutputFormat::Json,
+                &ctx,
+                AttachIo {
+                    stdin_fd: Some(pty.slave),
+                    tty_fd: Some(pty.slave),
+                    output: &mut out,
+                    install_signals: false,
+                },
+            );
+            assert_eq!(ro_resp.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+            assert_eq!(ro_resp.payload["code"], json!("readonly_mode"));
+            assert_eq!(ro_resp.payload["delivery_state"], json!("not_delivered"));
+            assert!(server.state.lock().unwrap().attach_requests.is_empty());
+            assert!(termios_equal(&orig_termios, &pty.termios()));
+        }
+
+        // Case 3: Stale endpoint_generation in `core_ref_v1` and mismatched `--expected-generation`
+        // refuse `--write` pre-flight with `stale_generation`, `not_delivered`, zero attach/DATA.
+        let stale_ep_ref =
+            format!("core_ref_v1|core|{core_id}|unix:999999:1:2:{core_id}|t7|{created_ms}");
+        let stale_ep = handle_attach_with_io(
+            &[stale_ep_ref, "--write".to_owned()],
+            None,
+            OutputFormat::Json,
+            &ctx,
+            AttachIo {
+                stdin_fd: Some(pty.slave),
+                tty_fd: Some(pty.slave),
+                output: &mut out,
+                install_signals: false,
+            },
+        );
+        assert_eq!(stale_ep.exit_code, exit_code::FAILED);
+        assert_eq!(stale_ep.payload["code"], json!("stale_generation"));
+        assert_eq!(stale_ep.payload["delivery_state"], json!("not_delivered"));
+
+        let bad_gen = handle_attach_with_io(
+            &[
+                "t7".to_owned(),
+                "--write".to_owned(),
+                "--expected-generation".to_owned(),
+                "unix:1:2:3:wrong-core".to_owned(),
+            ],
+            None,
+            OutputFormat::Json,
+            &ctx,
+            AttachIo {
+                stdin_fd: Some(pty.slave),
+                tty_fd: Some(pty.slave),
+                output: &mut out,
+                install_signals: false,
+            },
+        );
+        assert_eq!(bad_gen.exit_code, exit_code::FAILED);
+        assert_eq!(bad_gen.payload["code"], json!("stale_generation"));
+        assert_eq!(bad_gen.payload["delivery_state"], json!("not_delivered"));
+        assert!(server.state.lock().unwrap().attach_requests.is_empty());
+
+        // Case 4: Unconfirmed submit (`\r`) and unconfirmed interrupt (`\x03`) refuse with
+        // `not_delivered`, ZERO DATA frames sent, and lease + TTY cleaned up.
+        for (input_byte, expected_code) in [
+            (b"\r".as_slice(), "submit_key_authorization_required"),
+            (b"\x03".as_slice(), "interrupt_key_authorization_required"),
+        ] {
+            let (credit_tx, credit_rx) = std::sync::mpsc::channel();
+            server.state.lock().unwrap().credit_received_tx = Some(credit_tx);
+            let master_fd = pty.master;
+            let bytes = input_byte.to_vec();
+            let feeder = thread::spawn(move || {
+                credit_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("writer entered raw mode and returned CREDIT");
+                let _ = unsafe { libc::write(master_fd, bytes.as_ptr().cast(), bytes.len()) };
+            });
+            let denied = handle_attach_with_io(
+                &["t7".to_owned(), "--write".to_owned()],
+                None,
+                OutputFormat::Json,
+                &ctx,
+                AttachIo {
+                    stdin_fd: Some(pty.slave),
+                    tty_fd: Some(pty.slave),
+                    output: &mut out,
+                    install_signals: false,
+                },
+            );
+            feeder.join().expect("feeder");
+            assert_eq!(
+                denied.exit_code,
+                exit_code::PERMISSION_OR_UNSUPPORTED,
+                "payload={}",
+                denied.payload
+            );
+            assert_eq!(denied.payload["code"], json!(expected_code));
+            assert_eq!(denied.payload["delivery_state"], json!("not_delivered"));
+            assert!(
+                server.state.lock().unwrap().received_data_frames.is_empty(),
+                "unconfirmed {expected_code} must emit zero DATA frames"
+            );
+            assert!(termios_equal(&orig_termios, &pty.termios()));
+        }
+
+        // Case 5: Unexpected disconnect after sending DATA -> `delivery_state = "unknown"` (exit 4),
+        // zero keystroke replay (DATA received exactly once, zero terminal.send/keys), lease released.
+        {
+            let (credit_tx, credit_rx) = std::sync::mpsc::channel();
+            {
+                let mut guard = server.state.lock().unwrap();
+                guard.drop_after_first_data = true;
+                guard.credit_received_tx = Some(credit_tx);
+            }
+            let master_fd = pty.master;
+            let feeder = thread::spawn(move || {
+                credit_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("writer entered raw mode and returned CREDIT for disconnect test");
+                let msg = b"abc";
+                let _ = unsafe { libc::write(master_fd, msg.as_ptr().cast(), msg.len()) };
+            });
+            let dropped = handle_attach_with_io(
+                &["t7".to_owned(), "--write".to_owned()],
+                None,
+                OutputFormat::Json,
+                &ctx,
+                AttachIo {
+                    stdin_fd: Some(pty.slave),
+                    tty_fd: Some(pty.slave),
+                    output: &mut out,
+                    install_signals: false,
+                },
+            );
+            feeder.join().expect("disconnect feeder");
+            assert_eq!(
+                dropped.exit_code,
+                exit_code::DELIVERY_UNKNOWN_OR_TRANSPORT,
+                "payload={}",
+                dropped.payload
+            );
+            assert_eq!(dropped.payload["code"], json!("stream_interrupted"));
+            assert_eq!(dropped.payload["delivery_state"], json!("unknown"));
+            assert_eq!(dropped.payload["retryable"], json!(false));
+            assert!(
+                dropped.payload["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("no keystrokes were replayed")
+            );
+            {
+                let guard = server.state.lock().unwrap();
+                assert_eq!(
+                    guard.received_data_frames,
+                    vec![b"abc".to_vec()],
+                    "must never replay keystrokes after disconnect"
+                );
+                assert_eq!(guard.received_send_or_keys_rpcs, 0);
+            }
+            assert!(termios_equal(&orig_termios, &pty.termios()));
+        }
+
+        // Case 6: Conflicting CLI flags (`--write --observe`, `--allow-submit` without `--write`)
+        // fail closed with `invalid_argument` (exit 2) without touching Core or TTY.
+        let conflict = handle_attach_with_io(
+            &[
+                "t7".to_owned(),
+                "--write".to_owned(),
+                "--observe".to_owned(),
+            ],
+            None,
+            OutputFormat::Json,
+            &ctx,
+            AttachIo {
+                stdin_fd: Some(pty.slave),
+                tty_fd: Some(pty.slave),
+                output: &mut out,
+                install_signals: false,
+            },
+        );
+        assert_eq!(conflict.exit_code, exit_code::USAGE);
+        assert_eq!(conflict.payload["code"], json!("invalid_argument"));
+
+        let misplaced_submit = handle_attach_with_io(
+            &["t7".to_owned(), "--allow-submit".to_owned()],
+            None,
+            OutputFormat::Json,
+            &ctx,
+            AttachIo {
+                stdin_fd: Some(pty.slave),
+                tty_fd: Some(pty.slave),
+                output: &mut out,
+                install_signals: false,
+            },
+        );
+        assert_eq!(misplaced_submit.exit_code, exit_code::USAGE);
+        assert_eq!(misplaced_submit.payload["code"], json!("invalid_argument"));
+        assert!(termios_equal(&orig_termios, &pty.termios()));
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }
