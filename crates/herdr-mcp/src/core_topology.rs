@@ -34,25 +34,7 @@ pub(crate) struct SpawnGap {
 /// Failure to list terminals or to read creation receipts refuses the request.
 /// An empty eligible set is a successful snapshot with no roots.
 pub fn fs_snapshot(client: &HerdrCoreClient, prompt: &PromptRegistry) -> Result<Value, Value> {
-    let listed = client.list_terminals_for_topology()?;
-    let (excluded, gaps) = prompt
-        .runtime_core_terminal_ownership()
-        .map_err(|message| {
-            json!({
-                "ok": false,
-                "code": "core_topology_unproven",
-                "operation": "terminal.list",
-                "runtime_backend": "herdr-core",
-                "fallback_allowed": false,
-                "retryable": false,
-                "delivery_state": "not_delivered",
-                "message": message,
-            })
-        })?;
-    let (cwds, agents) = proven_local_topology(&listed, &excluded, &gaps);
-    Ok(projects::proven_cwd_broker_snapshot_with_agents(
-        &cwds, &agents,
-    ))
+    fs_snapshot_from_ownership(client, prompt.runtime_core_terminal_ownership())
 }
 
 /// Snapshot for Core `herdr_exec` with layout-verified workspace membership.
@@ -80,6 +62,40 @@ pub(crate) fn exec_snapshot_with_store(
     let (excluded, gaps) = crate::prompt::runtime_core_terminal_ownership_from_store(store)
         .map_err(core_topology_unproven_exec_error)?;
     proven_workspace_snapshot(&listed, &layout_doc, &excluded, &gaps)
+}
+
+/// Read-only `StateStore` variant of `fs_snapshot` for short-lived CLI callers (`hm file`).
+pub(crate) fn fs_snapshot_with_store(
+    client: &HerdrCoreClient,
+    store: &crate::state_store::StateStore,
+) -> Result<Value, Value> {
+    fs_snapshot_from_ownership(
+        client,
+        crate::prompt::runtime_core_terminal_ownership_from_store(store),
+    )
+}
+
+fn fs_snapshot_from_ownership(
+    client: &HerdrCoreClient,
+    ownership: Result<(BTreeSet<String>, Vec<SpawnGap>), String>,
+) -> Result<Value, Value> {
+    let listed = client.list_terminals_for_topology()?;
+    let (excluded, gaps) = ownership.map_err(|message| {
+        json!({
+            "ok": false,
+            "code": "core_topology_unproven",
+            "operation": "terminal.list",
+            "runtime_backend": "herdr-core",
+            "fallback_allowed": false,
+            "retryable": false,
+            "delivery_state": "not_delivered",
+            "message": message,
+        })
+    })?;
+    let (cwds, agents) = proven_local_topology(&listed, &excluded, &gaps);
+    Ok(projects::proven_cwd_broker_snapshot_with_agents(
+        &cwds, &agents,
+    ))
 }
 
 fn core_topology_unproven_exec_error(message: String) -> Value {

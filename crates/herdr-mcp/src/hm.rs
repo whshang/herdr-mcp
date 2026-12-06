@@ -362,7 +362,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         alias: None,
         usage: "agent dispatch|inbox ...",
         summary: "dispatch an agent task or read agent inbox",
-        status: CommandStatus::Planned,
+        status: CommandStatus::Implemented,
         mutating: true,
         allows_on_device: true,
     },
@@ -383,7 +383,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         alias: None,
         usage: "file read|write|edit [--on <device>] <path>",
         summary: "read, write (stdin), or edit a file through runtime gates",
-        status: CommandStatus::Planned,
+        status: CommandStatus::Implemented,
         mutating: true,
         allows_on_device: true,
     },
@@ -424,7 +424,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         alias: None,
         usage: "device ls",
         summary: "list enrolled herdr-mcp devices (non-secret inventory)",
-        status: CommandStatus::Planned,
+        status: CommandStatus::Implemented,
         mutating: false,
         allows_on_device: false,
     },
@@ -454,7 +454,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         alias: None,
         usage: "doctor",
         summary: "diagnose runtime, permissions, and backend admission",
-        status: CommandStatus::Planned,
+        status: CommandStatus::Implemented,
         mutating: false,
         allows_on_device: false,
     },
@@ -464,7 +464,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         alias: None,
         usage: "permissions status|verify",
         summary: "inspect/verify permissions (setup stays on herdr-mcp)",
-        status: CommandStatus::Planned,
+        status: CommandStatus::Implemented,
         mutating: false,
         allows_on_device: false,
     },
@@ -951,6 +951,7 @@ pub(crate) struct HmLocalCoreContext {
     pub(crate) state_dir_override: Option<PathBuf>,
     pub(crate) cross_device_config: Option<CrossDeviceClientConfig>,
     pub(crate) cross_device_tailnet: Option<Rc<RefCell<CrossDeviceTailnetRouter>>>,
+    daily: daily::HmDailyOverrides,
 }
 
 impl HmLocalCoreContext {
@@ -968,6 +969,7 @@ impl HmLocalCoreContext {
                     state_dir_override: None,
                     cross_device_config: None,
                     cross_device_tailnet: None,
+                    daily: daily::HmDailyOverrides::default(),
                 };
             }
         };
@@ -984,6 +986,7 @@ impl HmLocalCoreContext {
                     state_dir_override: None,
                     cross_device_config: None,
                     cross_device_tailnet: None,
+                    daily: daily::HmDailyOverrides::default(),
                 };
             }
         };
@@ -1000,6 +1003,7 @@ impl HmLocalCoreContext {
                     state_dir_override: None,
                     cross_device_config: None,
                     cross_device_tailnet: None,
+                    daily: daily::HmDailyOverrides::default(),
                 };
             }
         };
@@ -1023,6 +1027,7 @@ impl HmLocalCoreContext {
             state_dir_override: None,
             cross_device_config,
             cross_device_tailnet,
+            daily: daily::HmDailyOverrides::default(),
         }
     }
 
@@ -1060,6 +1065,7 @@ impl HmLocalCoreContext {
             state_dir_override: None,
             cross_device_config: None,
             cross_device_tailnet: None,
+            daily: daily::HmDailyOverrides::isolated(),
         }
     }
 
@@ -1100,6 +1106,7 @@ impl HmLocalCoreContext {
             state_dir_override: None,
             cross_device_config: None,
             cross_device_tailnet: None,
+            daily: daily::HmDailyOverrides::isolated(),
         }
     }
 
@@ -1111,6 +1118,36 @@ impl HmLocalCoreContext {
     ) -> Self {
         self.cross_device_config = Some(cfg);
         self.cross_device_tailnet = Some(Rc::new(RefCell::new(router)));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_local_mcp(mut self, endpoint: String, token: String) -> Self {
+        self.daily.local_mcp_override = Some((endpoint, token));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_stdin(mut self, content: impl Into<String>) -> Self {
+        self.daily.stdin_override = Some(content.into());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_permissions(
+        mut self,
+        report: Result<crate::macos_permissions::PermissionReport, String>,
+    ) -> Self {
+        self.daily.permissions_override = Some(report);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_doctor_admission(
+        mut self,
+        observation: crate::runtime_adapter::RuntimeProcessAdmissionObservation,
+    ) -> Self {
+        self.daily.doctor_admission_override = Some(observation);
         self
     }
 }
@@ -1492,8 +1529,13 @@ fn dispatch_spec(
             "send" => handle_send(rest, on_device, format, ctx),
             "keys" => handle_keys(rest, on_device, format, ctx),
             "exec" => handle_exec(rest, on_device, format, ctx),
+            "file" => daily::handle_file(spec, rest, on_device, format, ctx),
+            "agent" => daily::handle_agent(spec, rest, on_device, format, ctx),
             "schema" => handle_schema(rest, on_device, format, ctx),
+            "device" => daily::handle_device(spec, rest, on_device, format, ctx),
             "status" => handle_status(rest, on_device, format, ctx),
+            "doctor" => daily::handle_doctor(rest, on_device, format, ctx),
+            "permissions" => daily::handle_permissions(spec, rest, on_device, format, ctx),
             _ => planned_unsupported_response(spec, spec.name, on_device, format),
         };
     }
@@ -4033,6 +4075,13 @@ fn handle_status(
         let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
         return handle_remote_status(&resolved, format, ctx);
     }
+    if ctx
+        .backend_selection
+        .as_ref()
+        .is_some_and(|sel| sel.backend == RuntimeBackend::Tui)
+    {
+        return daily::handle_local_tui_status(format, ctx);
+    }
 
     let socket_path =
         match core_socket_from_context("status", Some(CORE_BUILTIN_ALIAS), ctx, format) {
@@ -4103,6 +4152,7 @@ fn handle_status(
             json!("local Core endpoint responded; Link/device/permission state is unknown in this local Core status check"),
         );
     }
+    daily::enrich_local_core_status_fields(&mut raw, ctx);
 
     project_tool_response("status", Some(CORE_BUILTIN_ALIAS), raw, format)
 }
@@ -4371,8 +4421,18 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "interrupt_key_authorization_required"
         | "core_protected_root_exec_unsupported"
         | "macos_tcc_authorization_required"
+        | "macos_tcc_access_blocked"
         | "protected_path"
         | "secret_path"
+        | "secret_path_denied"
+        | "outside_managed_roots"
+        | "symlink_escape"
+        | "operational_root_mutation_unsupported"
+        | "agent_working"
+        | "file_dirty_confirmation_required"
+        | "single_writer_lease_conflict"
+        | "task_blocked_on_gate"
+        | "gate_resolution_requires_human"
         | "local_loopback_required"
         | "remote_endpoint_not_allowed"
         | "remote_object_not_allowed"
@@ -4587,14 +4647,16 @@ fn render_payload(payload: &Value, format: OutputFormat) -> (String, String) {
                         out
                     }
                     Some("exec") => render_exec_text(payload),
-                    _ => {
-                        let mut out = String::new();
-                        if let Some(msg) = payload.get("message").and_then(Value::as_str) {
-                            out.push_str(msg);
-                            out.push('\n');
-                        }
-                        out
-                    }
+                    other => other
+                        .and_then(|cmd| daily::render_text(cmd, payload))
+                        .unwrap_or_else(|| {
+                            let mut out = String::new();
+                            if let Some(msg) = payload.get("message").and_then(Value::as_str) {
+                                out.push_str(msg);
+                                out.push('\n');
+                            }
+                            out
+                        }),
                 };
                 (text, String::new())
             } else {
@@ -8806,6 +8868,9 @@ fn format_remote_device_text_line(payload: &Value) -> Option<String> {
     }
 }
 
+#[path = "hm_daily.rs"]
+mod daily;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8905,7 +8970,7 @@ mod tests {
         );
         assert!(planned_piped.stderr.is_empty());
 
-        let planned_tty = execute(&args(&["doctor"]), true);
+        let planned_tty = execute(&args(&["events"]), true);
         assert_eq!(planned_tty.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
         assert_eq!(planned_tty.format, OutputFormat::Text);
         assert!(planned_tty.stdout.is_empty());
@@ -12295,6 +12360,534 @@ for cmd in cmds:
 
         drop(fake_edge);
         drop(local_server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn setup_h14_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf, String) {
+        let root = std::env::temp_dir().join(format!("hm-h14-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (work_dir, state_dir) = (root.join("workspace"), root.join("state"));
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&work_dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(git_ok);
+        let canon = std::fs::canonicalize(&work_dir).unwrap();
+        let work_str = canon.to_string_lossy().into_owned();
+        (root, canon, state_dir, work_str)
+    }
+
+    #[cfg(unix)]
+    fn h14_core_state(core_id: &str, work_str: &str) -> fake_core::FakeCoreState {
+        fake_core::FakeCoreState {
+            core_id: core_id.to_owned(),
+            methods: [
+                "server.status",
+                "terminal.list",
+                "terminal.get",
+                "terminal.read",
+            ]
+            .map(str::to_owned)
+            .into(),
+            terminals: vec![json!({
+                "address": "t1", "state": "live", "created_ms": 1_700_000_000_000u64,
+                "cwd": work_str, "foreground": { "pid": std::process::id(), "cwd": work_str },
+                "status": { "state": "idle" },
+            })],
+            hidden_finished: 0,
+            screen_by_addr: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn h14_mcp_reply(id: Value, body: Value, is_err: bool) -> (u16, Value) {
+        (
+            200,
+            json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": { "content": [{ "type": "text", "text": body.to_string() }], "isError": is_err }
+            }),
+        )
+    }
+
+    #[cfg(unix)]
+    fn h14_perm(
+        root: &Path,
+        state: crate::macos_permissions::PermissionState,
+        probe: &'static str,
+        hint: &str,
+    ) -> crate::macos_permissions::PermissionReport {
+        crate::macos_permissions::PermissionReport {
+            state,
+            broker_installed: true,
+            broker_path: root.join("broker"),
+            broker_update_available: false,
+            probe,
+            hint: hint.to_owned(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn h14_cmd(cmdline: &str, tty: bool, ctx: &HmLocalCoreContext) -> HmResponse {
+        let argv: Vec<String> = cmdline.split_whitespace().map(str::to_owned).collect();
+        execute_with_context(&argv, tty, ctx)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_h14_daily_verbs_main_path() {
+        use crate::macos_permissions::PermissionState;
+        use crate::runtime_adapter::RuntimeProcessAdmissionObservation;
+        use fake_core::{EnvVarGuard, FakeCoreServer};
+
+        let _env_guard = crate::test_env::lock();
+        let _guards = (
+            EnvVarGuard::remove("HERDR_MCP_READONLY"),
+            EnvVarGuard::remove("HERDR_MCP_WRITE_ROOTS"),
+            EnvVarGuard::remove("HERDR_MCP_TCC_BROKER"),
+        );
+        let (root, work, state_dir, work_str) = setup_h14_fixture("main");
+        let file = work.join("notes.txt");
+        let fstr = file.to_string_lossy().into_owned();
+        let sock_path = root.join("core-h14-main.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let server =
+            FakeCoreServer::start(&sock_path, h14_core_state("core_h14_main_01", &work_str));
+
+        // Fake Edge /devices server with extra secret fields that MUST be stripped.
+        let fake_edge = FakeHttpRouteServer::start(|method, path, _| {
+            if method == "GET" && path == "/devices" {
+                return (
+                    200,
+                    json!({ "ok": true, "devices": [
+                        { "device_id": "dev_01J00000000000000000000001", "name": "local-mac", "authorization": "authorized", "scheduling": "enabled", "connection": "online", "health": "healthy", "runtime_version": "1.4.1", "runtime_generation": "rust-gen-local", "last_seen_at_ms": 1_700_000_000_000u64, "device_secret": "must-never-leak-secret", "ssh_target": "user@private-host" },
+                        { "device_id": "dev_01J00000000000000000000002", "name": "peer-box", "authorization": "authorized", "scheduling": "enabled", "connection": "online", "health": "healthy", "runtime_version": "1.4.1", "runtime_generation": "rust-gen-peer", "last_seen_at_ms": 1_700_000_000_500u64, "auth_token": "must-never-leak-token" }
+                    ]}),
+                );
+            }
+            (404, json!({"ok": false, "code": "not_found"}))
+        });
+        let fake_mcp = FakeHttpRouteServer::start(|_, path, body| {
+            let req: Value = serde_json::from_str(body).unwrap_or_default();
+            if path == "/mcp" && req["method"] == "tools/call" {
+                let p: Value = req
+                    .pointer("/params/arguments/params")
+                    .and_then(Value::as_str)
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                let payload = json!({
+                    "ok": true, "task_id": "task_h14_01", "status": "dispatched",
+                    "replayed": false, "wait_received": p["wait"],
+                });
+                return h14_mcp_reply(req["id"].clone(), payload, false);
+            }
+            (404, json!({"ok": false, "code": "not_found"}))
+        });
+
+        let stopped = crate::tailnet_localapi::TailnetStatus {
+            backend_state: "Stopped".into(),
+            self_node_stable_id: String::new(),
+            self_user_id: String::new(),
+            tailscale_ipv4s: Vec::new(),
+        };
+        let xdev_cfg = CrossDeviceClientConfig::for_test(
+            "dev_01J00000000000000000000001".into(),
+            "default".into(),
+            fake_edge.origin.clone(),
+            "secret-test-h14".into(),
+            6,
+            "hash-h14".into(),
+        );
+        let xdev_router = CrossDeviceTailnetRouter::new_for_test(
+            Box::new(FakeTailnetStatus { status: stopped }),
+            std::collections::HashMap::new(),
+        );
+        let base = HmLocalCoreContext::for_core_socket_with_state_dir(sock_path.clone(), state_dir)
+            .with_permissions(Ok(h14_perm(
+                &root,
+                PermissionState::Granted,
+                "broker_probe_ok",
+                "granted",
+            )))
+            .with_doctor_admission(RuntimeProcessAdmissionObservation {
+                admitted_backend: Some("herdr-core".into()),
+                admitted_socket: Some(sock_str.clone()),
+                health_reported_drift: false,
+                drift_message: None,
+            })
+            .with_cross_device(xdev_cfg, xdev_router);
+
+        // 1. `hm file write` (stdin + durable idempotent replay).
+        let wctx = base.clone().with_stdin("line1 alpha\nline2\n");
+        let wcmd = format!("file write {fstr} --idempotency-key h14-write-main-1");
+        let r = h14_cmd(&wcmd, false, &wctx);
+        assert_eq!(r.exit_code, exit_code::OK, "{}", r.payload);
+        assert_eq!(r.payload["delivery_state"], "delivered");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "line1 alpha\nline2\n"
+        );
+        let rep = h14_cmd(&wcmd, true, &wctx);
+        assert_eq!(rep.exit_code, exit_code::OK, "{}", rep.stderr);
+        assert_eq!(rep.payload["data"]["replayed"], true);
+        assert!(rep.stdout.contains("replayed=true"));
+
+        // 2. `hm file read` (JSON + text).
+        let rcmd = format!("file read {fstr}");
+        let r = h14_cmd(&rcmd, false, &base);
+        assert_eq!(r.exit_code, exit_code::OK, "{}", r.payload);
+        assert_eq!(r.payload["data"]["content"], "line1 alpha\nline2\n");
+        assert!(h14_cmd(&rcmd, true, &base).stdout.contains("line1 alpha"));
+
+        // 3. `hm file edit` (exact replace + durable replay).
+        let ecmd = format!(
+            "file edit {fstr} --old alpha --new beta --confirm-dirty --idempotency-key h14-edit-main-1"
+        );
+        let r = h14_cmd(&ecmd, false, &base);
+        assert_eq!(r.exit_code, exit_code::OK, "{}", r.payload);
+        assert_eq!(r.payload["data"]["replaced"], 1);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "line1 beta\nline2\n"
+        );
+        let rep = h14_cmd(&ecmd, false, &base);
+        assert_eq!(rep.exit_code, exit_code::OK, "{}", rep.payload);
+        assert_eq!(rep.payload["data"]["replayed"], true);
+
+        // 4. `hm agent dispatch` (TUI backend + 20s wait clamp).
+        let tui_ctx = HmLocalCoreContext::for_unified(
+            TerminalsConfig::default(),
+            CoreEndpointConfig::Disabled,
+            TuiEndpointConfig::Disabled,
+            None,
+        )
+        .with_local_mcp(format!("{}/mcp", fake_mcp.origin), "tok-h14".into());
+        let r = h14_cmd(
+            "agent dispatch tui:w1:p1 check --parent tui:w1:p0 --idempotency-key h14-dispatch-1 --wait --timeout-ms 45000",
+            false,
+            &tui_ctx,
+        );
+        assert_eq!(r.exit_code, exit_code::OK, "{}", r.payload);
+        assert_eq!(r.payload["data"]["task_id"], "task_h14_01");
+        assert_eq!(r.payload["data"]["wait_received"]["timeout_ms"], 20_000);
+        assert_eq!(fake_mcp.mcp_call_count(), 1);
+
+        // 5. `hm status` exposes TCC/link and keeps ready=false when link is unknown.
+        let r = h14_cmd("status", false, &base);
+        let d = &r.payload["data"];
+        assert_eq!(r.exit_code, exit_code::OK);
+        assert_eq!(
+            (
+                &d["tcc_status"],
+                &d["tcc_verified"],
+                &d["link_health"],
+                &d["ready"]
+            ),
+            (
+                &json!("granted"),
+                &json!(true),
+                &json!("unknown"),
+                &json!(false)
+            )
+        );
+        assert!(!r.stdout.contains(&sock_str));
+
+        // 6. `hm doctor` separates broker_file_access, core_command_path, and core_identity_drift.
+        let r = h14_cmd("doctor", false, &base);
+        let d = &r.payload["data"];
+        assert_eq!(r.exit_code, exit_code::OK, "{}", r.payload);
+        assert_eq!(d["broker_file_access"]["status"], "granted");
+        assert_eq!(d["broker_file_access"]["verified"], true);
+        assert_eq!(
+            d["core_command_path"]["protected_roots"],
+            "refused_unverified"
+        );
+        assert_eq!(d["core_command_path"]["protected_roots_allowed"], false);
+        assert_eq!(d["core_identity_drift"]["state"], "matched");
+        assert!(!r.stdout.contains(&sock_str));
+        let txt = h14_cmd("doctor", true, &base).stdout;
+        assert!(
+            txt.contains("broker_file_access: granted")
+                && txt.contains("protected_roots=refused_unverified")
+                && txt.contains("core_identity_drift: matched")
+        );
+
+        // 7. `hm device ls` strips secrets and projects enrolled inventory.
+        let r = h14_cmd("device ls", false, &base);
+        assert_eq!(r.exit_code, exit_code::OK, "{}", r.payload);
+        assert_eq!(r.payload["data"]["count"], 2);
+        assert_eq!(r.payload["data"]["devices"][0]["is_current_device"], true);
+        for secret in [
+            "must-never-leak-secret",
+            "must-never-leak-token",
+            "user@private-host",
+        ] {
+            assert!(!r.stdout.contains(secret));
+        }
+        let txt = h14_cmd("device ls", true, &base).stdout;
+        assert!(txt.contains("local-mac (current)") && txt.contains("peer-box"));
+
+        // 8. `hm permissions verify` exits 0 when granted and keeps Core protected roots refused.
+        let r = h14_cmd("permissions verify", false, &base);
+        let d = &r.payload["data"];
+        assert_eq!(r.exit_code, exit_code::OK, "{}", r.payload);
+        assert_eq!(
+            (&d["tcc_status"], &d["verified"], &d["ready"]),
+            (&json!("granted"), &json!(true), &json!(true))
+        );
+        assert_eq!(
+            d["core_command_path"]["protected_roots"],
+            "refused_unverified"
+        );
+
+        drop((fake_mcp, fake_edge, server));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_h14_daily_verbs_key_refusals() {
+        use crate::macos_permissions::PermissionState;
+        use crate::runtime_adapter::RuntimeProcessAdmissionObservation;
+        use fake_core::{EnvVarGuard, FakeCoreServer};
+
+        let _env_guard = crate::test_env::lock();
+        let _guards = (
+            EnvVarGuard::remove("HERDR_MCP_READONLY"),
+            EnvVarGuard::remove("HERDR_MCP_WRITE_ROOTS"),
+            EnvVarGuard::remove("HERDR_MCP_TCC_BROKER"),
+        );
+        let (root, work, state_dir, work_str) = setup_h14_fixture("refuse");
+        let (plain_file, env_file) = (work.join("data.txt"), work.join(".env"));
+        let pstr = plain_file.to_string_lossy().into_owned();
+        let estr = env_file.to_string_lossy().into_owned();
+        std::fs::write(&plain_file, "original-value\n").unwrap();
+        std::fs::write(&env_file, "API_SECRET=super-secret-value\n").unwrap();
+
+        let sock_path = root.join("core-h14-refuse.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+        let server =
+            FakeCoreServer::start(&sock_path, h14_core_state("core_h14_refuse_01", &work_str));
+
+        // Acquire a real root mutation lease (`lane_key = "*"`) held by another agent.
+        let mut store = StateStore::open_in_dir(&state_dir, "state").unwrap();
+        let acquired = store
+            .acquire_mutation_lease(crate::state_store::MutationLeaseAcquireInput {
+                project_root: &work_str,
+                lane_key: Some("*"),
+                intent: Some("write"),
+                holder_id: "other-holder",
+                lease_token: None,
+                ttl_seconds: Some(300),
+                workspace_id: None,
+                pane_id: None,
+                branch: None,
+                now_ms: daily::hm_unix_now_ms(),
+            })
+            .unwrap();
+        assert!(matches!(
+            acquired,
+            crate::state_store::MutationLeaseAcquireOutcome::Acquired { .. }
+        ));
+        drop(store);
+
+        let ctx = HmLocalCoreContext::for_core_socket_with_state_dir(
+            sock_path.clone(),
+            state_dir.clone(),
+        )
+        .with_permissions(Ok(h14_perm(
+            &root,
+            PermissionState::Unknown,
+            "unknown_probe",
+            "unknown state",
+        )))
+        .with_doctor_admission(RuntimeProcessAdmissionObservation {
+            admitted_backend: Some("tui".into()),
+            admitted_socket: None,
+            health_reported_drift: false,
+            drift_message: None,
+        });
+        let deny = |r: HmResponse, code: &str| {
+            assert_eq!(
+                r.exit_code,
+                exit_code::PERMISSION_OR_UNSUPPORTED,
+                "{}",
+                r.payload
+            );
+            assert_eq!(r.payload["code"], code);
+        };
+
+        // 1. Root lease refusal on `file write` and `file edit`.
+        let wcmd = format!("file write {pstr} --overwrite");
+        let ecmd = format!("file edit {pstr} --old original-value --new mutated");
+        deny(
+            h14_cmd(&wcmd, false, &ctx.clone().with_stdin("overwritten\n")),
+            "single_writer_lease_conflict",
+        );
+        deny(h14_cmd(&ecmd, false, &ctx), "single_writer_lease_conflict");
+        assert_eq!(
+            std::fs::read_to_string(&plain_file).unwrap(),
+            "original-value\n"
+        );
+
+        // Reset state dir to clear root lease, then test busy-agent refusal.
+        let _ = std::fs::remove_dir_all(&state_dir);
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // 2. Busy-agent refusal on `file write` and `file edit`.
+        server.state.lock().unwrap().terminals[0]["status"] = json!({ "state": "working" });
+        deny(
+            h14_cmd(&wcmd, false, &ctx.clone().with_stdin("busy\n")),
+            "agent_working",
+        );
+        deny(h14_cmd(&ecmd, false, &ctx), "agent_working");
+        assert_eq!(
+            std::fs::read_to_string(&plain_file).unwrap(),
+            "original-value\n"
+        );
+        server.state.lock().unwrap().terminals[0]["status"] = json!({ "state": "idle" });
+
+        // 3. Secret-path refusal on `file read` and `file write`.
+        let sr = h14_cmd(&format!("file read {estr}"), false, &ctx);
+        assert!(!sr.stdout.contains("super-secret-value"));
+        deny(sr, "secret_path_denied");
+        deny(
+            h14_cmd(
+                &format!("file write {estr} --overwrite"),
+                false,
+                &ctx.clone().with_stdin("API_SECRET=x\n"),
+            ),
+            "secret_path_denied",
+        );
+        assert_eq!(
+            std::fs::read_to_string(&env_file).unwrap(),
+            "API_SECRET=super-secret-value\n"
+        );
+
+        // 4. Idempotent replay conflict: same key + different payload refused.
+        let ccmd = format!(
+            "file write {pstr} --overwrite --confirm-dirty --idempotency-key h14-conflict-key"
+        );
+        assert_eq!(
+            h14_cmd(&ccmd, false, &ctx.clone().with_stdin("first-content\n")).exit_code,
+            exit_code::OK
+        );
+        let conflict = h14_cmd(&ccmd, false, &ctx.clone().with_stdin("different-content\n"));
+        assert_ne!(conflict.exit_code, exit_code::OK);
+        assert_eq!(conflict.payload["ok"], false);
+        assert_eq!(
+            std::fs::read_to_string(&plain_file).unwrap(),
+            "first-content\n"
+        );
+
+        // 5. TCC unknown ≠ ready across `permissions verify`, `doctor`, `status`, plus drift & `permissions setup`.
+        let pv = h14_cmd("permissions verify", false, &ctx);
+        assert_eq!(
+            (
+                &pv.payload["data"]["tcc_status"],
+                &pv.payload["data"]["verified"],
+                &pv.payload["data"]["ready"]
+            ),
+            (&json!("unknown"), &json!(false), &json!(false))
+        );
+        deny(pv, "tcc_unverified");
+        let dr = h14_cmd("doctor", false, &ctx);
+        let dd = &dr.payload["data"];
+        assert_eq!(dr.exit_code, exit_code::OK);
+        assert_eq!(
+            (
+                &dd["tcc_status"],
+                &dd["tcc_verified"],
+                &dd["core_identity_drift"]["drifted"],
+                &dd["service_health"],
+                &dd["ready"]
+            ),
+            (
+                &json!("unknown"),
+                &json!(false),
+                &json!(true),
+                &json!("fail"),
+                &json!(false)
+            )
+        );
+        let st = h14_cmd("status", false, &ctx);
+        assert_eq!(
+            (
+                &st.payload["data"]["tcc_status"],
+                &st.payload["data"]["tcc_verified"],
+                &st.payload["data"]["ready"]
+            ),
+            (&json!("unknown"), &json!(false), &json!(false))
+        );
+        deny(h14_cmd("permissions setup", false, &ctx), "unsupported");
+
+        // 6. Core local-method refusal on `hm agent dispatch` (ZERO business RPCs).
+        let rpcs = server.business_rpc_count();
+        let cr = h14_cmd(
+            "agent dispatch core:t1 hello --parent core:t0 --idempotency-key h14-core-refuse-1",
+            false,
+            &ctx,
+        );
+        assert_eq!(
+            cr.payload["data"]["required_capability"],
+            "tui_backend_isolation"
+        );
+        assert_eq!(cr.payload["fallback_allowed"], false);
+        deny(cr, "runtime_capability_unsupported");
+        assert_eq!(server.business_rpc_count(), rpcs);
+
+        // 7. Agent gate refusal on `hm agent dispatch` (TUI backend).
+        let gate_mcp = FakeHttpRouteServer::start(|_, path, body| {
+            let req: Value = serde_json::from_str(body).unwrap_or_default();
+            if path == "/mcp" {
+                let err = json!({ "ok": false, "code": "task_blocked_on_gate", "message": "task is blocked on an unresolved agent decision gate" });
+                return h14_mcp_reply(req["id"].clone(), err, true);
+            }
+            (404, json!({"ok": false, "code": "not_found"}))
+        });
+        let tui_gate = HmLocalCoreContext::for_unified(
+            TerminalsConfig::default(),
+            CoreEndpointConfig::Disabled,
+            TuiEndpointConfig::Disabled,
+            None,
+        )
+        .with_local_mcp(format!("{}/mcp", gate_mcp.origin), "tok-gate".into());
+        let gr = h14_cmd(
+            "agent dispatch tui:w1:p1 continue --parent tui:w1:p0 --idempotency-key h14-gate-1",
+            false,
+            &tui_gate,
+        );
+        assert_eq!(gr.payload["fallback_allowed"], false);
+        deny(gr, "task_blocked_on_gate");
+
+        // 8. Cross-device file and agent writes stay `unsupported` (exit 3) with zero local mutations.
+        let rpcs_xdev = server.business_rpc_count();
+        for xcmd in [
+            format!("--on dev_peer file read {pstr}"),
+            format!("--on dev_peer file write {pstr} --overwrite"),
+            format!("--on dev_peer file edit {pstr} --old first --new second"),
+            "--on dev_peer agent dispatch tui:w1:p1 hi --parent tui:w1:p0 --idempotency-key xdev-1"
+                .into(),
+            "agent dispatch dev_peer/tui:w1:p1 hi --parent tui:w1:p0 --idempotency-key xdev-2"
+                .into(),
+        ] {
+            let r = h14_cmd(&xcmd, false, &ctx);
+            assert_eq!(r.payload["fallback_allowed"], false);
+            deny(r, "unsupported");
+        }
+        assert_eq!(server.business_rpc_count(), rpcs_xdev);
+        assert_eq!(
+            std::fs::read_to_string(&plain_file).unwrap(),
+            "first-content\n"
+        );
+
+        drop((gate_mcp, server));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
