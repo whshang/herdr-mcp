@@ -41,6 +41,7 @@ mod herdr_dependency;
 mod herdr_native;
 mod herdr_supervisor;
 mod hm;
+mod hm_attach;
 mod host;
 mod inspect;
 mod instance;
