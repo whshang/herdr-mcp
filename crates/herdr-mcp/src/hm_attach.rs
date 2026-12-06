@@ -1,4 +1,5 @@
-//! `hm attach` local observer (H1-A1) and single-writer (H1-A2) implementation.
+//! `hm attach` local observer (H1-A1), single-writer (H1-A2), and stream resume (H1-A5)
+//! implementation.
 //!
 //! Reuses local Herdr Core's framed `terminal.attach` contract
 //! (protocol generation 1, verified against live `hc` 0.1.23):
@@ -22,6 +23,13 @@
 //!   `--allow-submit` / `--allow-interrupt` gates, bounded input frame/rate/total caps,
 //!   `ctrl+\` releases the lease and detaches without killing, and zero keystroke replay
 //!   after disconnect (`delivery_state = "unknown"` when disconnected after sending input).
+//! - Resume scope (H1-A5): on unexpected stream drop while not detached, immediately releases
+//!   any writer lease, retries with bounded exponential backoff and total deadline, re-checks
+//!   `terminal.get` (`core_id`, `address`, `created_ms`, `state == "live"`), re-attaches with
+//!   `resumed: true` + bounded `history` (replacement paint), sends current local size, and prints
+//!   one honest gap notice line (`output continuity: not guaranteed`; gap input dropped, zero
+//!   keystrokes replayed). Writers re-acquire the lease under A2 receipt rules or fall back to
+//!   observe-only. Generation change or finished target stops immediately without re-attaching.
 //! - Raw TTY state and writer lease are restored/released via RAII `Drop` on every exit path
 //!   (normal detach, EOF, signal, protocol/transport error, and panic unwind).
 
@@ -70,6 +78,7 @@ pub(crate) const FRAME_KIND_AUTOMATIC_INPUT: u8 = 6;
 /// `ctrl+\` (ASCII FS) detaches the attach stream without killing the remote terminal.
 pub(crate) const DETACH_KEY: u8 = 0x1c;
 pub(crate) const HM_ATTACH_DEFAULT_HISTORY: u64 = 0;
+pub(crate) const HM_ATTACH_RESUME_DEFAULT_HISTORY: u64 = 100;
 pub(crate) const HM_ATTACH_MAX_HISTORY: u64 = HC_TERMINAL_READ_MAX_LINES;
 
 const ATTACH_WRITER_LEASE_KIND: &str = "terminal_core_attach_writer_lease";
@@ -312,6 +321,7 @@ struct AttachArgs {
     allow_interrupt: bool,
     expected_generation: Option<String>,
     history: u64,
+    history_explicit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -406,7 +416,7 @@ struct TerminalFacts {
     reason: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct AttachSessionOutcome {
     address: String,
     write_mode: bool,
@@ -438,6 +448,109 @@ struct AttachSessionOutcome {
     input_bytes: u64,
     screen: String,
     detach_reason: String,
+    resume: ResumeMetrics,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+struct ResumeMetrics {
+    resume_count: u64,
+    resume_attempts: u64,
+    resume_history_requested: Option<u64>,
+    dropped_gap_input_bytes: u64,
+    fell_back_to_observe: bool,
+    observe_fallback_reason: Option<String>,
+    prior_in_flight_input_unknown: bool,
+    gap_notices: Vec<String>,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub(crate) struct ResumePolicy {
+    pub(crate) max_attempts: u32,
+    pub(crate) initial_backoff: Duration,
+    pub(crate) max_backoff: Duration,
+    pub(crate) total_deadline: Duration,
+    pub(crate) default_resume_history: u64,
+}
+
+#[cfg(unix)]
+impl Default for ResumePolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 5,
+            initial_backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_secs(2),
+            total_deadline: Duration::from_secs(15),
+            default_resume_history: HM_ATTACH_RESUME_DEFAULT_HISTORY,
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) trait ResumeClock {
+    fn now(&self) -> Duration;
+    fn sleep_backoff(
+        &mut self,
+        delay: Duration,
+        stdin_fd: Option<RawFd>,
+        wake_fd: Option<RawFd>,
+        drain: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String>;
+}
+
+#[cfg(unix)]
+struct SystemResumeClock(Instant);
+
+#[cfg(unix)]
+impl ResumeClock for SystemResumeClock {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+
+    fn sleep_backoff(
+        &mut self,
+        delay: Duration,
+        stdin_fd: Option<RawFd>,
+        wake_fd: Option<RawFd>,
+        drain: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + delay;
+        loop {
+            drain()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            let mut fds: Vec<libc::pollfd> = [stdin_fd, wake_fd]
+                .into_iter()
+                .flatten()
+                .map(|fd| libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                })
+                .collect();
+            if fds.is_empty() {
+                std::thread::sleep(remaining);
+                return Ok(());
+            }
+            let ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            // SAFETY: `fds` is a valid contiguous slice of `libc::pollfd`.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) } < 0
+                && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+pub(crate) struct ResumeOptions<'a> {
+    pub(crate) notice_output: Option<&'a mut dyn Write>,
+    pub(crate) policy: ResumePolicy,
+    pub(crate) clock: Option<&'a mut dyn ResumeClock>,
 }
 
 /// Entrypoint dispatched from `hm.rs` for `hm attach` / `hm terminal attach`.
@@ -450,10 +563,11 @@ pub(crate) fn handle_attach(
     #[cfg(unix)]
     {
         let mut stdout = std::io::stdout();
+        let mut stderr = std::io::stderr();
         let mut sink = std::io::sink();
-        let writer: &mut dyn Write = match format {
-            OutputFormat::Text => &mut stdout,
-            OutputFormat::Json => &mut sink,
+        let (writer, notice_output): (&mut dyn Write, Option<&mut dyn Write>) = match format {
+            OutputFormat::Text => (&mut stdout, Some(&mut stderr)),
+            OutputFormat::Json => (&mut sink, None),
         };
         let io = AttachIo {
             stdin_fd: Some(libc::STDIN_FILENO),
@@ -461,7 +575,17 @@ pub(crate) fn handle_attach(
             output: writer,
             install_signals: true,
         };
-        handle_attach_with_io(rest, on_device, format, ctx, io)
+        handle_attach_with_io_and_resume(
+            rest,
+            on_device,
+            format,
+            ctx,
+            io,
+            ResumeOptions {
+                notice_output,
+                ..ResumeOptions::default()
+            },
+        )
     }
     #[cfg(not(unix))]
     {
@@ -482,13 +606,25 @@ pub(crate) struct AttachIo<'a> {
     pub(crate) install_signals: bool,
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 pub(crate) fn handle_attach_with_io(
     rest: &[String],
     on_device: Option<&str>,
     format: OutputFormat,
     ctx: &HmLocalCoreContext,
     io: AttachIo<'_>,
+) -> HmResponse {
+    handle_attach_with_io_and_resume(rest, on_device, format, ctx, io, ResumeOptions::default())
+}
+
+#[cfg(unix)]
+pub(crate) fn handle_attach_with_io_and_resume(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+    io: AttachIo<'_>,
+    resume: ResumeOptions<'_>,
 ) -> HmResponse {
     let parsed_args = match parse_attach_args(rest, on_device) {
         Ok(args) => args,
@@ -501,7 +637,7 @@ pub(crate) fn handle_attach_with_io(
         Err(err) => return err.into_response(Some(&target_label), format),
     };
 
-    match run_local_attach(socket_path, ctx, &parsed_args, io) {
+    match run_local_attach(socket_path, ctx, &parsed_args, io, resume) {
         Ok(outcome) => build_success_response(&outcome, format),
         Err(err) => err.into_response(Some(&target_label), format),
     }
@@ -876,6 +1012,7 @@ fn parse_attach_args(rest: &[String], on_device: Option<&str>) -> Result<AttachA
         allow_interrupt,
         expected_generation,
         history: history.unwrap_or(HM_ATTACH_DEFAULT_HISTORY),
+        history_explicit: history.is_some(),
     })
 }
 
@@ -1039,7 +1176,7 @@ fn validate_live_and_ref(
             return Err(AttachError::new(
                 "stale_generation",
                 format!(
-                    "terminal '{}' was replaced or does not match expected created_ms ({} != {})",
+                    "terminal '{}' changed generation or was replaced (created_ms {} != {})",
                     sanitize_for_message(&expected.address),
                     facts.created_ms,
                     expected.created_ms
@@ -1100,9 +1237,19 @@ fn validate_live_and_ref(
 
 fn build_success_response(outcome: &AttachSessionOutcome, format: OutputFormat) -> HmResponse {
     let canonical = format!("core:{}", outcome.address);
+    let resume_suffix = if outcome.resume.resume_count > 0 {
+        format!(
+            ", resumed_count={}, dropped_gap_input_bytes={}, fell_back_to_observe={}",
+            outcome.resume.resume_count,
+            outcome.resume.dropped_gap_input_bytes,
+            outcome.resume.fell_back_to_observe
+        )
+    } else {
+        String::new()
+    };
     let notice = if outcome.write_mode {
         format!(
-            "[hm attach: detached from {canonical} (writer, transport=local_core, object_generation={}, screen={}, output_continuity=not_guaranteed, lease_released={}, input_replayed=false, reason={}, terminal_killed=false)]",
+            "[hm attach: detached from {canonical} (writer, transport=local_core, object_generation={}, screen={}, output_continuity=not_guaranteed, lease_released={}, input_replayed=false, reason={}, terminal_killed=false{resume_suffix})]",
             outcome.object_generation,
             outcome.screen,
             outcome.lease_released,
@@ -1110,7 +1257,7 @@ fn build_success_response(outcome: &AttachSessionOutcome, format: OutputFormat) 
         )
     } else {
         format!(
-            "[hm attach: detached from {canonical} (observe-only, transport=local_core, object_generation={}, screen={}, output_continuity=not_guaranteed, reason={}, terminal_killed=false)]",
+            "[hm attach: detached from {canonical} (observe-only, transport=local_core, object_generation={}, screen={}, output_continuity=not_guaranteed, reason={}, terminal_killed=false{resume_suffix})]",
             outcome.object_generation, outcome.screen, outcome.detach_reason
         )
     };
@@ -1183,6 +1330,9 @@ fn build_success_response(outcome: &AttachSessionOutcome, format: OutputFormat) 
     data.insert("input_frames".to_owned(), json!(outcome.input_frames));
     data.insert("input_bytes".to_owned(), json!(outcome.input_bytes));
     data.insert("input_replayed".to_owned(), json!(false));
+    if let Value::Object(map) = serde_json::to_value(&outcome.resume).unwrap_or_default() {
+        data.extend(map);
+    }
     data.insert("screen".to_owned(), json!(outcome.screen));
     data.insert("output_continuity".to_owned(), json!("not_guaranteed"));
     data.insert("detach_reason".to_owned(), json!(outcome.detach_reason));
@@ -2361,291 +2511,335 @@ impl Drop for WriterLeaseGuard {
 }
 
 #[cfg(unix)]
-fn run_local_attach(
+fn drain_gap_input_and_signals(
+    io: &AttachIo<'_>,
+    signal_guard: Option<&SignalGuard>,
+    outcome: &mut AttachSessionOutcome,
+) -> Result<(), String> {
+    if let Some(guard) = signal_guard {
+        guard.drain_wake_pipe();
+        if guard.take_winch() {
+            let (cols, rows) = query_tty_size(io.tty_fd);
+            outcome.local_resize_events = outcome.local_resize_events.saturating_add(1);
+            (outcome.local_cols, outcome.local_rows) = (cols, rows);
+        }
+        if let Some(sig_reason) = guard.take_term_reason() {
+            return Err(sig_reason.to_owned());
+        }
+    }
+    let Some(fd) = io.stdin_fd else {
+        return Ok(());
+    };
+    let mut buf = [0u8; MAX_WRITER_INPUT_FRAME_BYTES];
+    // Bound per-call drain iterations so continuous stdin flood cannot starve reconnect.
+    for _ in 0..64 {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid single `libc::pollfd` with non-blocking timeout 0.
+        if unsafe { libc::poll(&mut pfd, 1, 0) } <= 0
+            || (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) == 0
+        {
+            break;
+        }
+        // SAFETY: `fd` is reported ready by `poll`; `buf` is valid writable storage.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            if n < 0
+                && matches!(
+                    std::io::Error::last_os_error().kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                )
+            {
+                break;
+            }
+            return Err("stdin_eof".to_owned());
+        }
+        let bytes = &buf[..(n as usize)];
+        let is_detach = bytes.contains(&DETACH_KEY);
+        // Input typed during the gap is dropped and NEVER buffered or replayed.
+        outcome.resume.dropped_gap_input_bytes = outcome
+            .resume
+            .dropped_gap_input_bytes
+            .saturating_add((bytes.len() - usize::from(is_detach)) as u64);
+        if is_detach {
+            return Err("local_detach".to_owned());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+struct AttachedStream {
+    session: FramedCoreSession,
+    channel: u32,
+    facts: TerminalFacts,
+    resize_notifications: bool,
+    write_mode: bool,
+    writer_lease: Option<WriterLeaseGuard>,
+    observe_fallback_reason: Option<String>,
+    history_used: u64,
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn open_attached_stream(
     socket_path: &Path,
     ctx: &HmLocalCoreContext,
     args: &AttachArgs,
-    io: AttachIo<'_>,
-) -> Result<AttachSessionOutcome, AttachError> {
-    // 1. Global readonly gate before touching Core, StateStore, or TTY in writer mode.
-    if args.write {
+    pinned: Option<&ParsedCoreTerminalRef>,
+    want_write: bool,
+    history: u64,
+    (cols, rows): (u16, u16),
+    timeout: Duration,
+) -> Result<AttachedStream, AttachError> {
+    let is_resume = pinned.is_some();
+    if !is_resume && want_write {
         check_writer_readonly()?;
     }
+    let mut session = FramedCoreSession::connect(socket_path, timeout)?;
+    let (ep_id, ep_gen) = (
+        session.endpoint_identity.clone(),
+        session.endpoint_generation.clone(),
+    );
+    let with_ep = |err: AttachError, obj_gen: Option<String>| {
+        err.with_identity(Some(ep_id.clone()), Some(ep_gen.clone()), obj_gen)
+    };
 
-    // 2. Connect local Core framed session (OS peer UID/PID + socket (dev, ino) + hello gen=1).
-    let mut session = FramedCoreSession::connect(socket_path, ATTACH_HANDSHAKE_TIMEOUT)?;
+    let resume_target = pinned.map(|pin| {
+        let mut parsed = pin.clone();
+        parsed.endpoint_generation = session.endpoint_generation.clone();
+        CoreAttachTarget::Ref {
+            raw: pin.address.clone(),
+            parsed,
+        }
+    });
+    let active_target = resume_target.as_ref().unwrap_or(&args.target);
 
-    // Fail closed on wrong core_id (and stale endpoint_generation in writer mode) before any RPC.
-    if let Some(expected_ref) = args.target.parsed_ref() {
-        if expected_ref.endpoint_identity != session.endpoint_identity {
-            return Err(AttachError::new(
-                "stale_generation",
+    if let Some(expected_ref) = active_target.parsed_ref() {
+        let stale = if expected_ref.endpoint_identity != session.endpoint_identity {
+            Some((
                 format!(
                     "core_ref_v1 endpoint identity '{}' does not match local Core '{}'",
                     sanitize_for_message(&expected_ref.endpoint_identity),
                     sanitize_for_message(&session.endpoint_identity)
                 ),
-            )
-            .with_identity(
-                Some(session.endpoint_identity.clone()),
-                Some(session.endpoint_generation.clone()),
-                None,
-            )
-            .with_next_step(
                 "Re-fetch the current terminal reference via 'hm ls' or 'hm get' before attaching.",
-            ));
-        }
-        if args.write && expected_ref.endpoint_generation != session.endpoint_generation {
-            return Err(AttachError::new(
-                "stale_generation",
-                "core_ref_v1 endpoint_generation is stale after Core restart; refusing write attach",
-            )
-            .with_identity(
-                Some(session.endpoint_identity.clone()),
-                Some(session.endpoint_generation.clone()),
-                None,
-            )
-            .with_next_step(
+            ))
+        } else if !is_resume
+            && want_write
+            && expected_ref.endpoint_generation != session.endpoint_generation
+        {
+            Some((
+                "core_ref_v1 endpoint_generation is stale after Core restart; refusing write attach"
+                    .to_owned(),
                 "Re-fetch the current terminal reference via 'hm ls' or 'hm get' before attaching with '--write'.",
-            ));
+            ))
+        } else {
+            None
+        };
+        if let Some((msg, step)) = stale {
+            return Err(
+                with_ep(AttachError::new("stale_generation", msg), None).with_next_step(step)
+            );
         }
     }
 
-    // 3. Pre-flight `terminal.get`: mandatory in writer mode (required for receipt + lease
-    //    acquisition before opening any writable stream); used when advertised in observe mode.
     let pre_facts = if session.methods.contains("terminal.get") {
         let get_raw = session.framed_rpc_call(
             "terminal.get",
-            json!({
-                "terminal": args.target.core_address(),
-            }),
+            json!({ "terminal": active_target.core_address() }),
         )?;
         let facts = parse_terminal_facts(&get_raw)?;
         validate_live_and_ref(
             &facts,
-            &args.target,
+            active_target,
             &session.endpoint_identity,
             &session.endpoint_generation,
-            args.write,
+            !is_resume && want_write,
             args.expected_generation.as_deref(),
         )?;
         Some(facts)
-    } else if args.write {
-        return Err(AttachError::new(
-            "runtime_capability_unsupported",
-            "herdr-core hello.methods did not advertise 'terminal.get', required to verify creation receipt and identity before '--write' attach",
-        )
-        .with_identity(
-            Some(session.endpoint_identity.clone()),
-            Some(session.endpoint_generation.clone()),
-            None,
+    } else if want_write || is_resume {
+        return Err(with_ep(
+            AttachError::new(
+                "runtime_capability_unsupported",
+                "herdr-core hello.methods did not advertise 'terminal.get', required to verify terminal identity before attach",
+            ),
+            pinned.map(|p| format!("{}:{}:{}", p.endpoint_identity, p.address, p.created_ms)),
         ));
     } else {
         None
     };
 
-    // 4. Writer-only pre-flight gates: durable creation receipt -> readonly recheck -> single writer lease.
-    let mut writer_lease = if args.write {
+    let (effective_write, writer_lease, observe_fallback_reason) = if want_write {
         let Some(ref facts) = pre_facts else {
             return Err(AttachError::new(
                 "internal_error",
                 "missing pre-flight terminal facts for writer attach",
             ));
         };
-        let pre_object_generation = format!(
+        let obj_gen = format!(
             "{}:{}:{}",
             session.endpoint_identity, facts.address, facts.created_ms
         );
-        let store = ctx.open_state_store().map_err(|error| {
-            AttachError::new(
-                "state_store_unavailable",
-                format!("cannot open local runtime state store: {error}"),
-            )
-            .with_identity(
-                Some(session.endpoint_identity.clone()),
-                Some(session.endpoint_generation.clone()),
-                Some(pre_object_generation.clone()),
-            )
-            .with_next_step(
-                "Run 'herdr-mcp doctor' to inspect state directory permissions and active runtime health.",
-            )
-        })?;
-
-        let receipt = match core_terminal::find_matching_creation_receipt(
-            &store,
-            &session.endpoint_identity,
-            &facts.address,
-            facts.created_ms,
-        ) {
-            Ok(Some(receipt)) => receipt,
-            Ok(None) => {
-                return Err(AttachError::new(
-                    "creation_receipt_missing",
-                    format!(
-                        "refusing '--write' attach to core terminal '{}': no matching runtime creation receipt for (core_id={}, address={}, created_ms={}); labels never authorize writes",
-                        sanitize_for_message(&facts.address),
-                        sanitize_for_message(&session.endpoint_identity),
-                        sanitize_for_message(&facts.address),
-                        facts.created_ms
+        let acquire = || -> Result<WriterLeaseGuard, AttachError> {
+            check_writer_readonly()?;
+            if let Some(expected_ref) = args.target.parsed_ref()
+                && expected_ref.endpoint_generation != session.endpoint_generation
+            {
+                return Err(with_ep(
+                    AttachError::new(
+                        "stale_generation",
+                        "core_ref_v1 endpoint_generation is stale after Core restart; refusing write attach",
                     ),
-                )
-                .with_identity(
-                    Some(session.endpoint_identity.clone()),
-                    Some(session.endpoint_generation.clone()),
-                    Some(pre_object_generation),
+                    Some(obj_gen.clone()),
                 )
                 .with_next_step(
-                    "Re-run without '--write' (or with '--observe') to attach read-only; create a writable terminal with 'hm run --cwd <dir> -- <cmd...>'.",
+                    "Re-fetch the current terminal reference via 'hm ls' or 'hm get' before attaching with '--write'.",
                 ));
             }
-            Err(error) => {
-                return Err(AttachError::new(
-                    "state_store_unavailable",
-                    format!("cannot verify runtime creation receipt: {error}"),
+            let store = ctx.open_state_store().map_err(|error| {
+                with_ep(
+                    AttachError::new(
+                        "state_store_unavailable",
+                        format!("cannot open local runtime state store: {error}"),
+                    ),
+                    Some(obj_gen.clone()),
                 )
-                .with_identity(
-                    Some(session.endpoint_identity.clone()),
-                    Some(session.endpoint_generation.clone()),
-                    Some(pre_object_generation),
-                ));
-            }
+                .with_next_step(
+                    "Run 'herdr-mcp doctor' to inspect state directory permissions and active runtime health.",
+                )
+            })?;
+            let receipt = match core_terminal::find_matching_creation_receipt(
+                &store,
+                &session.endpoint_identity,
+                &facts.address,
+                facts.created_ms,
+            ) {
+                Ok(Some(receipt)) => receipt,
+                Ok(None) => {
+                    return Err(with_ep(
+                        AttachError::new(
+                            "creation_receipt_missing",
+                            format!(
+                                "refusing '--write' attach to core terminal '{}': no matching runtime creation receipt for (core_id={}, address={}, created_ms={}); labels never authorize writes",
+                                sanitize_for_message(&facts.address),
+                                sanitize_for_message(&session.endpoint_identity),
+                                sanitize_for_message(&facts.address),
+                                facts.created_ms
+                            ),
+                        ),
+                        Some(obj_gen.clone()),
+                    )
+                    .with_next_step(
+                        "Re-run without '--write' (or with '--observe') to attach read-only; create a writable terminal with 'hm run --cwd <dir> -- <cmd...>'.",
+                    ));
+                }
+                Err(error) => {
+                    return Err(with_ep(
+                        AttachError::new(
+                            "state_store_unavailable",
+                            format!("cannot verify runtime creation receipt: {error}"),
+                        ),
+                        Some(obj_gen.clone()),
+                    ));
+                }
+            };
+            check_writer_readonly()?;
+            WriterLeaseGuard::acquire(
+                store,
+                &session.endpoint_identity,
+                &session.endpoint_generation,
+                &obj_gen,
+                &facts.address,
+                &receipt.op_id,
+                ATTACH_WRITER_IDLE_TIMEOUT,
+            )
         };
-
-        // Recheck global readonly right before reserving the single-writer lease.
-        check_writer_readonly()?;
-
-        Some(WriterLeaseGuard::acquire(
-            store,
-            &session.endpoint_identity,
-            &session.endpoint_generation,
-            &pre_object_generation,
-            &facts.address,
-            &receipt.op_id,
-            ATTACH_WRITER_IDLE_TIMEOUT,
-        )?)
+        match acquire() {
+            Ok(lease) => (true, Some(lease), None),
+            Err(err) if is_resume => (false, None, Some(err.0.code)),
+            Err(err) => return Err(err),
+        }
     } else {
-        None
+        (false, None, None)
     };
 
-    let (mut local_cols, mut local_rows) = query_tty_size(io.tty_fd);
-
-    // 5. Core `terminal.attach` admission.
     let attach_raw = session.framed_rpc_call(
         "terminal.attach",
         json!({
-            "terminal": args.target.core_address(),
-            "rows": local_rows,
-            "cols": local_cols,
-            "history": args.history,
-            "observe": !args.write,
+            "terminal": active_target.core_address(),
+            "rows": rows,
+            "cols": cols,
+            "history": history,
+            "observe": !effective_write,
             "resize_notifications": true,
-            "resumed": false,
-            "display": {
-                "bg": null,
-                "cell": null,
-                "cursor": null,
-                "fg": null
-            },
+            "resumed": is_resume,
+            "display": { "bg": null, "cell": null, "cursor": null, "fg": null },
             "caller": null
         }),
     )?;
 
+    let bad_resp = |msg: String| AttachError::new("invalid_runtime_response", msg);
     let channel_u64 = attach_raw
         .get("channel")
         .and_then(Value::as_u64)
         .ok_or_else(|| {
-            AttachError::new(
-                "invalid_runtime_response",
-                "herdr-core terminal.attach response missing integer 'channel'",
-            )
+            bad_resp("herdr-core terminal.attach response missing integer 'channel'".into())
         })?;
     let channel = u32::try_from(channel_u64)
         .ok()
         .filter(|ch| *ch != CONTROL_CHANNEL)
         .ok_or_else(|| {
-            AttachError::new(
-                "invalid_runtime_response",
-                format!("herdr-core terminal.attach returned invalid stream channel {channel_u64}"),
-            )
+            bad_resp(format!(
+                "herdr-core terminal.attach returned invalid stream channel {channel_u64}"
+            ))
         })?;
     let resize_notifications = attach_raw
         .get("resize_notifications")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let terminal_val = attach_raw.get("terminal").ok_or_else(|| {
-        AttachError::new(
-            "invalid_runtime_response",
-            "herdr-core terminal.attach response missing 'terminal' facts",
-        )
+
+    let facts = (|| -> Result<TerminalFacts, AttachError> {
+        let terminal_val = attach_raw
+            .get("terminal")
+            .ok_or_else(|| bad_resp("herdr-core terminal.attach response missing 'terminal' facts".into()))?;
+        let facts = parse_terminal_facts(terminal_val)?;
+        validate_live_and_ref(
+            &facts,
+            active_target,
+            &session.endpoint_identity,
+            &session.endpoint_generation,
+            !is_resume && effective_write,
+            args.expected_generation.as_deref(),
+        )?;
+        if (effective_write || is_resume)
+            && let Some(ref expected_pre) = pre_facts
+            && (facts.address != expected_pre.address || facts.created_ms != expected_pre.created_ms)
+        {
+            return Err(with_ep(
+                AttachError::new(
+                    "stale_generation",
+                    format!(
+                        "terminal '{}' changed generation between pre-flight and attach ({} != {}); refusing stream",
+                        sanitize_for_message(&expected_pre.address),
+                        facts.created_ms,
+                        expected_pre.created_ms
+                    ),
+                ),
+                Some(format!("{}:{}:{}", session.endpoint_identity, facts.address, facts.created_ms)),
+            ));
+        }
+        Ok(facts)
+    })()
+    .inspect_err(|_| {
+        let _ = session.stream.set_nonblocking(true);
+        session.send_close_best_effort(channel);
     })?;
-    let facts = parse_terminal_facts(terminal_val)?;
 
-    // 6. Re-validate after attach to close any TOCTOU window between terminal.get and terminal.attach.
-    if let Err(err) = validate_live_and_ref(
-        &facts,
-        &args.target,
-        &session.endpoint_identity,
-        &session.endpoint_generation,
-        args.write,
-        args.expected_generation.as_deref(),
-    ) {
-        let _ = session.stream.set_nonblocking(true);
-        session.send_close_best_effort(channel);
-        return Err(err);
-    }
-    if args.write
-        && let Some(ref expected_pre) = pre_facts
-        && (facts.address != expected_pre.address || facts.created_ms != expected_pre.created_ms)
-    {
-        let _ = session.stream.set_nonblocking(true);
-        session.send_close_best_effort(channel);
-        return Err(AttachError::new(
-            "stale_generation",
-            format!(
-                "terminal '{}' changed identity between pre-flight and attach ({} != {}); refusing write stream",
-                sanitize_for_message(&expected_pre.address),
-                facts.created_ms,
-                expected_pre.created_ms
-            ),
-        )
-        .with_identity(
-            Some(session.endpoint_identity.clone()),
-            Some(session.endpoint_generation.clone()),
-            Some(format!(
-                "{}:{}:{}",
-                session.endpoint_identity, facts.address, facts.created_ms
-            )),
-        ));
-    }
-
-    let endpoint_generation_changed = args
-        .target
-        .parsed_ref()
-        .is_some_and(|r| r.endpoint_generation != session.endpoint_generation);
-    let previous_endpoint_generation = if endpoint_generation_changed {
-        args.target
-            .parsed_ref()
-            .map(|r| r.endpoint_generation.clone())
-    } else {
-        None
-    };
-
-    let object_generation = format!(
-        "{}:{}:{}",
-        session.endpoint_identity, facts.address, facts.created_ms
-    );
-    let terminal_ref = format!(
-        "core_ref_v1|core|{}|{}|{}|{}",
-        session.endpoint_identity, session.endpoint_generation, facts.address, facts.created_ms
-    );
-    let stream_id = writer_lease.as_ref().map(|lease| lease.stream_id.clone());
-    let creation_receipt_op_id = writer_lease
-        .as_ref()
-        .map(|lease| lease.creation_receipt_op_id.clone());
-
-    // Switch Core socket to non-blocking mode for the multiplexed poll loop.
-    // Note: we deliberately do NOT set O_NONBLOCK on stdin_fd so we never mutate
-    // shared process stdin flags.
     session.stream.set_nonblocking(true).map_err(|error| {
         session.send_close_best_effort(channel);
         AttachError::new(
@@ -2654,96 +2848,311 @@ fn run_local_attach(
         )
     })?;
 
-    // Enter raw TTY mode ONLY after attach admission (and writer lease, if any) succeeded.
-    // RAII guards guarantee cleanup on normal return, error, signal, EOF, and panic unwind.
-    let mut tty_guard = match io.tty_fd {
-        Some(fd) => RawTtyGuard::enter(fd).map_err(|msg| {
-            session.send_close_best_effort(channel);
-            AttachError::new(
-                "runtime_unavailable",
-                format!("failed to enter raw TTY mode: {msg}"),
-            )
-        })?,
-        None => None,
-    };
-    let signal_guard = if io.install_signals {
-        Some(SignalGuard::install().map_err(|msg| {
-            session.send_close_best_effort(channel);
-            AttachError::new(
-                "runtime_unavailable",
-                format!("failed to install attach signal handlers: {msg}"),
-            )
-        })?)
+    Ok(AttachedStream {
+        session,
+        channel,
+        facts,
+        resize_notifications,
+        write_mode: effective_write,
+        writer_lease,
+        observe_fallback_reason,
+        history_used: history,
+    })
+}
+
+#[cfg(unix)]
+fn format_gap_notice(
+    address: &str,
+    screen: &str,
+    write_mode: bool,
+    observe_fallback_reason: Option<&str>,
+    prior_in_flight_input_unknown: bool,
+    dropped_gap_input_bytes: u64,
+    attempts: u32,
+) -> String {
+    let screen_note = if screen == "inexact" {
+        "screen=inexact (older history may be missing after core crash)".to_owned()
     } else {
-        None
+        format!("screen={}", sanitize_for_message(screen))
+    };
+    let mode_note = match observe_fallback_reason {
+        Some(r) => format!(
+            "writer lease re-acquisition failed ({}): fell back to observe-only",
+            sanitize_for_message(r)
+        ),
+        None if write_mode => "mode=write".to_owned(),
+        None => "mode=observe".to_owned(),
+    };
+    let input_note = if dropped_gap_input_bytes > 0 {
+        format!(
+            "input during the gap dropped ({dropped_gap_input_bytes} bytes discarded, no keystrokes replayed)"
+        )
+    } else {
+        "input during the gap dropped, no keystrokes replayed".to_owned()
+    };
+    let inflight = if prior_in_flight_input_unknown {
+        "; prior in-flight input delivery: unknown (not replayed)"
+    } else {
+        ""
+    };
+    format!(
+        "[hm attach: resumed core:{} after stream drop (replacement paint; output continuity: not guaranteed — output during the gap may be missing; {input_note}{inflight}; {screen_note}; {mode_note}; attempts={attempts})]",
+        sanitize_for_message(address)
+    )
+}
+
+#[cfg(unix)]
+enum ResumeResult {
+    Resumed(Box<AttachedStream>, u32, u64),
+    Detached(String),
+    Failed(AttachError),
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn attempt_resume(
+    socket_path: &Path,
+    ctx: &HmLocalCoreContext,
+    args: &AttachArgs,
+    policy: &ResumePolicy,
+    clock: &mut dyn ResumeClock,
+    pinned: &ParsedCoreTerminalRef,
+    io: &AttachIo<'_>,
+    signal_guard: Option<&SignalGuard>,
+    outcome: &mut AttachSessionOutcome,
+) -> ResumeResult {
+    let gap_start = clock.now();
+    let gap_dropped_before = outcome.resume.dropped_gap_input_bytes;
+    let max_attempts = policy.max_attempts.max(1);
+    let resume_history = if args.history_explicit {
+        args.history
+    } else {
+        policy.default_resume_history
+    }
+    .min(HM_ATTACH_MAX_HISTORY);
+    let mut next_backoff = policy.initial_backoff;
+    let mut attempt = 0u32;
+    let mut last_err: Option<AttachError> = None;
+    let mut deadline_reached = false;
+    let wake_fd = signal_guard.map(SignalGuard::wake_fd);
+    let rem = |c: &dyn ResumeClock| {
+        policy
+            .total_deadline
+            .saturating_sub(c.now().saturating_sub(gap_start))
     };
 
-    let mut remote_cols = facts.cols;
-    let mut remote_rows = facts.rows;
-    let mut screen = facts.screen;
-    let mut resize_events = 0u64;
-    let mut local_resize_events = 0u64;
-    let mut writer_resize_frames = 0u64;
-    let mut facts_events = 0u64;
-    let mut output_frames = 0u64;
-    let mut output_bytes = 0u64;
-    let mut input_frames = 0u64;
-    let mut input_bytes = 0u64;
-    let mut last_activity = Instant::now();
-    let mut rate_limiter = WriterInputRateLimiter::new(last_activity);
-    let output = io.output;
+    loop {
+        if let Err(reason) = drain_gap_input_and_signals(io, signal_guard, outcome) {
+            return ResumeResult::Detached(reason);
+        }
+        if attempt >= max_attempts {
+            break;
+        }
+        if attempt > 0 {
+            let left = rem(clock);
+            if left.is_zero() || left <= next_backoff {
+                deadline_reached = true;
+                break;
+            }
+            let delay = next_backoff;
+            next_backoff = next_backoff.saturating_mul(2).min(policy.max_backoff);
+            let mut drain = || drain_gap_input_and_signals(io, signal_guard, outcome);
+            if let Err(reason) = clock.sleep_backoff(delay, io.stdin_fd, wake_fd, &mut drain) {
+                return ResumeResult::Detached(reason);
+            }
+            if rem(clock).is_zero() {
+                deadline_reached = true;
+                break;
+            }
+        }
+        let left = rem(clock);
+        let timeout = if left.is_zero() {
+            ATTACH_HANDSHAKE_TIMEOUT
+        } else {
+            ATTACH_HANDSHAKE_TIMEOUT.min(left)
+        };
 
-    let mut handle_decoded_frames = |session: &mut FramedCoreSession,
-                                     output: &mut dyn Write,
-                                     writer_sent_input: bool|
-     -> Result<Option<String>, AttachError> {
+        attempt += 1;
+        outcome.resume.resume_attempts = outcome.resume.resume_attempts.saturating_add(1);
+        let (cols, rows) = query_tty_size(io.tty_fd);
+        (outcome.local_cols, outcome.local_rows) = (cols, rows);
+
+        match open_attached_stream(
+            socket_path,
+            ctx,
+            args,
+            Some(pinned),
+            outcome.write_mode,
+            resume_history,
+            (cols, rows),
+            timeout,
+        ) {
+            Ok(mut stream) => {
+                // Per §10.4 + §10.1: writer sends current local size after re-attach (`resumed: true`
+                // defers size application); observers never send RESIZE frames.
+                if stream.write_mode {
+                    let payload = encode_resize_payload(cols, rows);
+                    if let Err(err) = stream.session.send_frame_nonblocking(
+                        stream.channel,
+                        FRAME_KIND_RESIZE,
+                        &payload,
+                    ) {
+                        stream.session.send_close_best_effort(stream.channel);
+                        last_err = Some(err);
+                        continue;
+                    }
+                    outcome.writer_resize_frames = outcome.writer_resize_frames.saturating_add(1);
+                }
+                if let Err(reason) = drain_gap_input_and_signals(io, signal_guard, outcome) {
+                    stream.session.send_close_best_effort(stream.channel);
+                    return ResumeResult::Detached(reason);
+                }
+                let dropped_in_gap = outcome
+                    .resume
+                    .dropped_gap_input_bytes
+                    .saturating_sub(gap_dropped_before);
+                return ResumeResult::Resumed(Box::new(stream), attempt, dropped_in_gap);
+            }
+            Err(mut err) => {
+                let retryable = matches!(
+                    err.0.code.as_str(),
+                    "herdr_core_unreachable"
+                        | "herdr_core_transport_error"
+                        | "herdr_core_eof"
+                        | "core_timeout"
+                        | "unavailable"
+                        | "stream_interrupted"
+                );
+                if !retryable {
+                    if outcome.resume.prior_in_flight_input_unknown {
+                        err = err.with_delivery_state("unknown");
+                    }
+                    if !err.0.message.contains("no keystrokes were replayed") {
+                        err.0.message.push_str("; no keystrokes were replayed");
+                    }
+                    if err.0.endpoint_identity.is_none() {
+                        err = err.with_identity(
+                            Some(outcome.endpoint_identity.clone()),
+                            Some(outcome.endpoint_generation.clone()),
+                            Some(outcome.object_generation.clone()),
+                        );
+                    }
+                    return ResumeResult::Failed(err);
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+
+    let detail = last_err
+        .as_ref()
+        .map(|e| format!("{}: {}", e.0.code, e.0.message))
+        .unwrap_or_else(|| "herdr-core unreachable".to_owned());
+    let budget = if deadline_reached {
+        format!(
+            "resume deadline ({}ms) reached after {attempt} attempt(s)",
+            policy.total_deadline.as_millis()
+        )
+    } else {
+        format!("exhausted {attempt}/{max_attempts} resume attempt(s)")
+    };
+    let (delivery, in_flight, next_step) = if outcome.resume.prior_in_flight_input_unknown {
+        (
+            "unknown",
+            "in-flight input delivery is unknown and ",
+            "Inspect terminal state via 'hm read' before re-attaching; no keystrokes were replayed.",
+        )
+    } else {
+        (
+            "not_delivered",
+            "",
+            "Verify herdr-core is running and re-run 'hm attach' after checking 'hm ls'; no keystrokes were replayed.",
+        )
+    };
+    ResumeResult::Failed(
+        AttachError::new(
+            "stream_interrupted",
+            format!(
+                "herdr-core attach stream dropped and resume failed ({budget}; last error: {detail}); {in_flight}no keystrokes were replayed"
+            ),
+        )
+        .with_delivery_state(delivery)
+        .with_identity(
+            Some(outcome.endpoint_identity.clone()),
+            Some(outcome.endpoint_generation.clone()),
+            Some(outcome.object_generation.clone()),
+        )
+        .with_next_step(next_step),
+    )
+}
+
+#[cfg(unix)]
+fn emit_gap_notice(pending: &mut Option<String>, out: &mut Option<&mut dyn Write>, raw_tty: bool) {
+    if let (Some(notice), Some(w)) = (pending.take(), out.as_deref_mut()) {
+        let _ = write!(w, "{notice}{}", if raw_tty { "\r\n" } else { "\n" });
+        let _ = w.flush();
+    }
+}
+
+#[cfg(unix)]
+impl AttachSessionOutcome {
+    /// Decodes buffered attach frames; returns `Ok(true)` if the stream dropped (credit write
+    /// failed) or sets `detach_reason` on `FRAME_KIND_CLOSE`.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_frames(
+        &mut self,
+        session: &mut FramedCoreSession,
+        output: &mut dyn Write,
+        notice_output: &mut Option<&mut dyn Write>,
+        pending_gap_notice: &mut Option<String>,
+        raw_tty: bool,
+        writer_sent_input: bool,
+        detach_reason: &mut Option<String>,
+    ) -> Result<bool, AttachError> {
         while let Some(frame) = session.decoder.next_frame()? {
-            if frame.channel == CONTROL_CHANNEL || frame.channel != channel {
+            if frame.channel == CONTROL_CHANNEL || frame.channel != self.channel {
                 continue;
             }
             match frame.kind {
-                FRAME_KIND_DATA => {
-                    if !frame.payload.is_empty() {
-                        output.write_all(&frame.payload).map_err(|error| {
-                            session.send_close_best_effort(channel);
-                            let mut err = AttachError::new(
-                                "stream_interrupted",
-                                format!("failed to write terminal output: {error}"),
-                            );
-                            if writer_sent_input {
-                                err = err.with_delivery_state("unknown");
-                            }
-                            err
-                        })?;
-                        output.flush().map_err(|error| {
-                            session.send_close_best_effort(channel);
-                            let mut err = AttachError::new(
-                                "stream_interrupted",
-                                format!("failed to flush terminal output: {error}"),
-                            );
-                            if writer_sent_input {
-                                err = err.with_delivery_state("unknown");
-                            }
-                            err
-                        })?;
-                        output_frames = output_frames.saturating_add(1);
-                        output_bytes = output_bytes.saturating_add(frame.payload.len() as u64);
-                        let credit = u32::try_from(frame.payload.len()).unwrap_or(u32::MAX);
-                        if let Err(mut err) = session.send_frame_nonblocking(
-                            channel,
+                FRAME_KIND_DATA if !frame.payload.is_empty() => {
+                    let mut io_err = |op: &str, error: std::io::Error| {
+                        session.send_close_best_effort(self.channel);
+                        let mut err = AttachError::new(
+                            "stream_interrupted",
+                            format!("failed to {op}: {error}"),
+                        );
+                        if writer_sent_input {
+                            err = err.with_delivery_state("unknown");
+                        }
+                        err
+                    };
+                    output
+                        .write_all(&frame.payload)
+                        .map_err(|e| io_err("write terminal output", e))?;
+                    output
+                        .flush()
+                        .map_err(|e| io_err("flush terminal output", e))?;
+                    self.output_frames = self.output_frames.saturating_add(1);
+                    self.output_bytes =
+                        self.output_bytes.saturating_add(frame.payload.len() as u64);
+                    // Emit gap notice right after replacement paint so clear-screen ANSI doesn't erase it.
+                    emit_gap_notice(pending_gap_notice, notice_output, raw_tty);
+                    let credit = u32::try_from(frame.payload.len()).unwrap_or(u32::MAX);
+                    if session
+                        .send_frame_nonblocking(
+                            self.channel,
                             FRAME_KIND_CREDIT,
                             &encode_credit_payload(credit),
-                        ) {
-                            if writer_sent_input {
-                                err = err.with_delivery_state("unknown");
-                            }
-                            return Err(err);
-                        }
+                        )
+                        .is_err()
+                    {
+                        return Ok(true);
                     }
                 }
+                FRAME_KIND_DATA => {}
                 FRAME_KIND_RESIZE => {
                     let Some((cols, rows)) = parse_resize_payload(&frame.payload) else {
-                        session.send_close_best_effort(channel);
+                        session.send_close_best_effort(self.channel);
                         return Err(AttachError::new(
                             "invalid_runtime_response",
                             format!(
@@ -2752,23 +3161,26 @@ fn run_local_attach(
                             ),
                         ));
                     };
-                    remote_cols = cols;
-                    remote_rows = rows;
-                    resize_events = resize_events.saturating_add(1);
+                    self.remote_cols = cols;
+                    self.remote_rows = rows;
+                    self.resize_events = self.resize_events.saturating_add(1);
                 }
                 FRAME_KIND_FACTS => {
-                    facts_events = facts_events.saturating_add(1);
+                    self.facts_events = self.facts_events.saturating_add(1);
                     if let Ok(val) = serde_json::from_slice::<Value>(&frame.payload)
                         && let Some(s) = val.get("screen").and_then(Value::as_str)
                     {
-                        screen = s.to_owned();
+                        self.screen = s.to_owned();
                     }
+                    emit_gap_notice(pending_gap_notice, notice_output, raw_tty);
                 }
                 FRAME_KIND_CLOSE => {
-                    return Ok(Some("remote_close".to_owned()));
+                    emit_gap_notice(pending_gap_notice, notice_output, raw_tty);
+                    *detach_reason = Some("remote_close".to_owned());
+                    return Ok(false);
                 }
                 other => {
-                    session.send_close_best_effort(channel);
+                    session.send_close_best_effort(self.channel);
                     return Err(AttachError::new(
                         "invalid_runtime_response",
                         format!("herdr-core sent unsupported attach frame kind {other}"),
@@ -2776,394 +3188,505 @@ fn run_local_attach(
                 }
             }
         }
-        Ok(None)
-    };
+        Ok(false)
+    }
 
-    // Process any frames that were already buffered during the `terminal.attach` RPC read.
-    let mut detach_reason = handle_decoded_frames(&mut session, output, false)?;
-
-    let mut core_buf = [0u8; 16 * 1024];
-    let mut stdin_buf = [0u8; MAX_WRITER_INPUT_FRAME_BYTES];
-
-    let apply_winch = |session: &mut FramedCoreSession,
-                       writer_lease: &mut Option<WriterLeaseGuard>,
-                       local_cols: &mut u16,
-                       local_rows: &mut u16,
-                       local_resize_events: &mut u64,
-                       writer_resize_frames: &mut u64,
-                       last_activity: &mut Instant,
-                       input_frames: u64|
-     -> Result<(), AttachError> {
-        let (new_cols, new_rows) = query_tty_size(io.tty_fd);
-        *local_resize_events = local_resize_events.saturating_add(1);
-        let changed = new_cols != *local_cols || new_rows != *local_rows;
-        *local_cols = new_cols;
-        *local_rows = new_rows;
-        if args.write && changed {
-            let payload = encode_resize_payload(*local_cols, *local_rows);
-            if let Err(mut err) =
-                session.send_frame_nonblocking(channel, FRAME_KIND_RESIZE, &payload)
+    fn apply_winch(
+        &mut self,
+        session: &mut FramedCoreSession,
+        tty_fd: Option<RawFd>,
+        writer_lease: &mut Option<WriterLeaseGuard>,
+        last_activity: &mut Instant,
+        writer_sent_input: bool,
+    ) -> Result<bool, AttachError> {
+        let (cols, rows) = query_tty_size(tty_fd);
+        self.local_resize_events = self.local_resize_events.saturating_add(1);
+        let changed = cols != self.local_cols || rows != self.local_rows;
+        self.local_cols = cols;
+        self.local_rows = rows;
+        if self.write_mode && changed {
+            let payload = encode_resize_payload(cols, rows);
+            if session
+                .send_frame_nonblocking(self.channel, FRAME_KIND_RESIZE, &payload)
+                .is_err()
             {
-                if input_frames > 0 {
-                    err = err.with_delivery_state("unknown");
-                }
-                return Err(err);
+                return Ok(true);
             }
-            *writer_resize_frames = writer_resize_frames.saturating_add(1);
+            self.writer_resize_frames = self.writer_resize_frames.saturating_add(1);
             let now = Instant::now();
             *last_activity = now;
             if let Some(lease) = writer_lease.as_mut()
                 && let Err(mut err) = lease.renew_if_needed(now)
             {
-                session.send_close_best_effort(channel);
-                if input_frames > 0 {
+                session.send_close_best_effort(self.channel);
+                if writer_sent_input {
                     err = err.with_delivery_state("unknown");
                 }
                 return Err(err);
             }
         }
-        Ok(())
+        Ok(false)
+    }
+}
+
+#[cfg(unix)]
+fn run_local_attach(
+    socket_path: &Path,
+    ctx: &HmLocalCoreContext,
+    args: &AttachArgs,
+    io: AttachIo<'_>,
+    mut resume: ResumeOptions<'_>,
+) -> Result<AttachSessionOutcome, AttachError> {
+    let (init_cols, init_rows) = query_tty_size(io.tty_fd);
+    let initial = open_attached_stream(
+        socket_path,
+        ctx,
+        args,
+        None,
+        args.write,
+        args.history,
+        (init_cols, init_rows),
+        ATTACH_HANDSHAKE_TIMEOUT,
+    )?;
+
+    let pinned_ref = ParsedCoreTerminalRef {
+        backend_instance: CORE_BUILTIN_ALIAS.to_owned(),
+        endpoint_identity: initial.session.endpoint_identity.clone(),
+        endpoint_generation: initial.session.endpoint_generation.clone(),
+        address: initial.facts.address.clone(),
+        created_ms: initial.facts.created_ms,
+    };
+    let endpoint_generation_changed = args
+        .target
+        .parsed_ref()
+        .is_some_and(|r| r.endpoint_generation != pinned_ref.endpoint_generation);
+    let previous_endpoint_generation = endpoint_generation_changed
+        .then(|| {
+            args.target
+                .parsed_ref()
+                .map(|r| r.endpoint_generation.clone())
+        })
+        .flatten();
+    let make_ref = |ep_gen: &str| {
+        format!(
+            "core_ref_v1|core|{}|{ep_gen}|{}|{}",
+            pinned_ref.endpoint_identity, pinned_ref.address, pinned_ref.created_ms
+        )
+    };
+    let mut writer_lease = initial.writer_lease;
+    let had_writer_lease = writer_lease.is_some();
+    let mut outcome = AttachSessionOutcome {
+        address: pinned_ref.address.clone(),
+        write_mode: initial.write_mode,
+        allow_submit: initial.write_mode && args.allow_submit,
+        allow_interrupt: initial.write_mode && args.allow_interrupt,
+        stream_id: writer_lease.as_ref().map(|l| l.stream_id.clone()),
+        creation_receipt_op_id: writer_lease
+            .as_ref()
+            .map(|l| l.creation_receipt_op_id.clone()),
+        endpoint_identity: pinned_ref.endpoint_identity.clone(),
+        endpoint_generation: pinned_ref.endpoint_generation.clone(),
+        endpoint_generation_changed,
+        previous_endpoint_generation,
+        object_generation: format!(
+            "{}:{}:{}",
+            pinned_ref.endpoint_identity, pinned_ref.address, pinned_ref.created_ms
+        ),
+        terminal_ref: make_ref(&pinned_ref.endpoint_generation),
+        channel: initial.channel,
+        history_requested: args.history,
+        remote_cols: initial.facts.cols,
+        remote_rows: initial.facts.rows,
+        local_cols: init_cols,
+        local_rows: init_rows,
+        resize_notifications: initial.resize_notifications,
+        screen: initial.facts.screen,
+        ..AttachSessionOutcome::default()
+    };
+    let mut active_session = Some(initial.session);
+
+    // Enter raw TTY mode ONLY after attach admission (and writer lease, if any) succeeded.
+    let mut setup_err = |what: &str, msg: String| {
+        if let Some(sess) = active_session.as_mut() {
+            sess.send_close_best_effort(outcome.channel);
+        }
+        AttachError::new("runtime_unavailable", format!("failed to {what}: {msg}"))
+    };
+    let mut tty_guard = match io.tty_fd {
+        Some(fd) => RawTtyGuard::enter(fd).map_err(|m| setup_err("enter raw TTY mode", m))?,
+        None => None,
+    };
+    let raw_tty_active = tty_guard.is_some();
+    let signal_guard = if io.install_signals {
+        Some(SignalGuard::install().map_err(|m| setup_err("install attach signal handlers", m))?)
+    } else {
+        None
     };
 
+    let mut default_clock = SystemResumeClock(Instant::now());
+    let clock: &mut dyn ResumeClock = resume.clock.as_deref_mut().unwrap_or(&mut default_clock);
+    let mut last_activity = Instant::now();
+    let mut rate_limiter = WriterInputRateLimiter::new(last_activity);
+    let mut writer_sent_input = false;
+    let mut pending_gap_notice: Option<String> = None;
+    let mut detach_reason: Option<String> = None;
+    let mut stream_dropped = false;
+    let mut core_buf = [0u8; 16 * 1024];
+    let mut stdin_buf = [0u8; MAX_WRITER_INPUT_FRAME_BYTES];
+
     while detach_reason.is_none() {
+        if stream_dropped {
+            stream_dropped = false;
+            emit_gap_notice(
+                &mut pending_gap_notice,
+                &mut resume.notice_output,
+                raw_tty_active,
+            );
+            // Release writer lease and dead socket immediately before reconnecting.
+            if let Some(lease) = writer_lease.as_mut() {
+                lease.release();
+            }
+            writer_lease = None;
+            active_session = None;
+            if writer_sent_input {
+                outcome.resume.prior_in_flight_input_unknown = true;
+            }
+
+            match attempt_resume(
+                socket_path,
+                ctx,
+                args,
+                &resume.policy,
+                clock,
+                &pinned_ref,
+                &io,
+                signal_guard.as_ref(),
+                &mut outcome,
+            ) {
+                ResumeResult::Resumed(stream, attempts, dropped_in_gap) => {
+                    if stream.session.endpoint_generation != outcome.endpoint_generation {
+                        outcome.endpoint_generation_changed = true;
+                        outcome.previous_endpoint_generation =
+                            Some(outcome.endpoint_generation.clone());
+                        outcome.endpoint_generation = stream.session.endpoint_generation.clone();
+                        outcome.terminal_ref = make_ref(&outcome.endpoint_generation);
+                    }
+                    outcome.channel = stream.channel;
+                    outcome.resize_notifications = stream.resize_notifications;
+                    outcome.remote_cols = stream.facts.cols;
+                    outcome.remote_rows = stream.facts.rows;
+                    outcome.screen = stream.facts.screen;
+                    outcome.write_mode = stream.write_mode;
+                    outcome.allow_submit = stream.write_mode && args.allow_submit;
+                    outcome.allow_interrupt = stream.write_mode && args.allow_interrupt;
+                    writer_lease = stream.writer_lease;
+                    outcome.stream_id = writer_lease.as_ref().map(|l| l.stream_id.clone());
+                    outcome.creation_receipt_op_id = writer_lease
+                        .as_ref()
+                        .map(|l| l.creation_receipt_op_id.clone());
+                    if let Some(reason) = stream.observe_fallback_reason.as_deref() {
+                        outcome.resume.fell_back_to_observe = true;
+                        outcome.resume.observe_fallback_reason = Some(reason.to_owned());
+                    }
+                    outcome.resume.resume_count = outcome.resume.resume_count.saturating_add(1);
+                    outcome.resume.resume_history_requested = Some(stream.history_used);
+                    last_activity = Instant::now();
+                    rate_limiter = WriterInputRateLimiter::new(last_activity);
+
+                    let notice = format_gap_notice(
+                        &outcome.address,
+                        &outcome.screen,
+                        outcome.write_mode,
+                        stream.observe_fallback_reason.as_deref(),
+                        outcome.resume.prior_in_flight_input_unknown,
+                        dropped_in_gap,
+                        attempts,
+                    );
+                    outcome.resume.gap_notices.push(notice.clone());
+                    pending_gap_notice = Some(notice);
+                    active_session = Some(stream.session);
+                    continue;
+                }
+                ResumeResult::Detached(reason) => {
+                    detach_reason = Some(reason);
+                    break;
+                }
+                ResumeResult::Failed(err) => return Err(err),
+            }
+        }
+
+        let Some(sess) = active_session.as_mut() else {
+            break;
+        };
+        // Drain any frames already buffered during initial or resumed `terminal.attach` RPC reads.
+        if outcome.decode_frames(
+            sess,
+            io.output,
+            &mut resume.notice_output,
+            &mut pending_gap_notice,
+            raw_tty_active,
+            writer_sent_input,
+            &mut detach_reason,
+        )? {
+            stream_dropped = true;
+            continue;
+        }
+        if detach_reason.is_some() {
+            break;
+        }
         let poll_timeout_ms = if let Some(lease) = writer_lease.as_ref() {
             let elapsed = last_activity.elapsed();
             if elapsed >= lease.idle_timeout {
-                session.send_close_best_effort(channel);
+                sess.send_close_best_effort(outcome.channel);
                 detach_reason = Some("writer_idle_timeout".to_owned());
                 break;
             }
-            let remaining = lease.idle_timeout.saturating_sub(elapsed);
-            remaining.as_millis().clamp(1, 1000) as libc::c_int
+            lease
+                .idle_timeout
+                .saturating_sub(elapsed)
+                .as_millis()
+                .clamp(1, 1000) as libc::c_int
         } else {
             -1
         };
 
-        let mut poll_fds: Vec<libc::pollfd> = Vec::with_capacity(3);
-        let core_idx = 0usize;
-        poll_fds.push(libc::pollfd {
-            fd: session.stream.as_raw_fd(),
+        let mut poll_fds = [libc::pollfd {
+            fd: -1,
             events: libc::POLLIN,
             revents: 0,
-        });
+        }; 3];
+        poll_fds[0].fd = sess.stream.as_raw_fd();
+        let mut nfds = 1usize;
         let stdin_idx = io.stdin_fd.map(|fd| {
-            let idx = poll_fds.len();
-            poll_fds.push(libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            idx
+            let i = nfds;
+            poll_fds[i].fd = fd;
+            nfds += 1;
+            i
         });
         let signal_idx = signal_guard.as_ref().map(|guard| {
-            let idx = poll_fds.len();
-            poll_fds.push(libc::pollfd {
-                fd: guard.wake_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            idx
+            let i = nfds;
+            poll_fds[i].fd = guard.wake_fd();
+            nfds += 1;
+            i
         });
 
-        // SAFETY: `poll_fds` is a valid contiguous slice of `libc::pollfd`.
-        let rc = unsafe {
-            libc::poll(
-                poll_fds.as_mut_ptr(),
-                poll_fds.len() as libc::nfds_t,
-                poll_timeout_ms,
-            )
-        };
+        // SAFETY: `poll_fds[..nfds]` is a valid contiguous slice of `libc::pollfd`.
+        let rc =
+            unsafe { libc::poll(poll_fds.as_mut_ptr(), nfds as libc::nfds_t, poll_timeout_ms) };
         if rc == 0 {
             continue;
         }
-        if rc < 0 {
+        let interrupted = if rc < 0 {
             let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                if let Some(guard) = signal_guard.as_ref() {
-                    guard.drain_wake_pipe();
-                    if guard.take_winch() {
-                        apply_winch(
-                            &mut session,
-                            &mut writer_lease,
-                            &mut local_cols,
-                            &mut local_rows,
-                            &mut local_resize_events,
-                            &mut writer_resize_frames,
-                            &mut last_activity,
-                            input_frames,
-                        )?;
-                    }
-                    if let Some(sig_reason) = guard.take_term_reason() {
-                        session.send_close_best_effort(channel);
-                        detach_reason = Some(sig_reason.to_owned());
-                        break;
-                    }
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                sess.send_close_best_effort(outcome.channel);
+                let mut attach_err = AttachError::new(
+                    "stream_interrupted",
+                    format!("poll failed on attach stream: {err}"),
+                );
+                if writer_sent_input {
+                    attach_err = attach_err.with_delivery_state("unknown");
                 }
-                continue;
+                return Err(attach_err);
             }
-            session.send_close_best_effort(channel);
-            let mut attach_err = AttachError::new(
-                "stream_interrupted",
-                format!("poll failed on attach stream: {err}"),
-            );
-            if args.write && input_frames > 0 {
-                attach_err = attach_err.with_delivery_state("unknown");
-            }
-            return Err(attach_err);
-        }
+            true
+        } else {
+            false
+        };
 
         // 1. Check signal self-pipe first so termination/resize signals react promptly.
-        if let Some(idx) = signal_idx
-            && let Some(guard) = signal_guard.as_ref()
-            && (poll_fds[idx].revents & libc::POLLIN) != 0
-        {
+        let signal_ready = interrupted
+            || signal_idx.is_some_and(|idx| (poll_fds[idx].revents & libc::POLLIN) != 0);
+        if signal_ready && let Some(guard) = signal_guard.as_ref() {
             guard.drain_wake_pipe();
-            if guard.take_winch() {
-                apply_winch(
-                    &mut session,
+            if guard.take_winch()
+                && outcome.apply_winch(
+                    sess,
+                    io.tty_fd,
                     &mut writer_lease,
-                    &mut local_cols,
-                    &mut local_rows,
-                    &mut local_resize_events,
-                    &mut writer_resize_frames,
                     &mut last_activity,
-                    input_frames,
-                )?;
+                    writer_sent_input,
+                )?
+            {
+                stream_dropped = true;
+                continue;
             }
             if let Some(sig_reason) = guard.take_term_reason() {
-                session.send_close_best_effort(channel);
+                sess.send_close_best_effort(outcome.channel);
                 detach_reason = Some(sig_reason.to_owned());
                 break;
             }
         }
+        if interrupted {
+            continue;
+        }
 
         // 2. Drain Core socket before stdin so simultaneously arrived frames are never dropped.
-        let core_revents = poll_fds[core_idx].revents;
-        if (core_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-            let mut saw_eof = false;
+        if (poll_fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
             loop {
-                match session.stream.read(&mut core_buf) {
+                match sess.stream.read(&mut core_buf) {
                     Ok(0) => {
-                        saw_eof = true;
+                        stream_dropped = true;
                         break;
                     }
                     Ok(n) => {
-                        session.decoder.push(&core_buf[..n]);
-                        if let Some(reason) = handle_decoded_frames(
-                            &mut session,
-                            output,
-                            args.write && input_frames > 0,
+                        sess.decoder.push(&core_buf[..n]);
+                        if outcome.decode_frames(
+                            sess,
+                            io.output,
+                            &mut resume.notice_output,
+                            &mut pending_gap_notice,
+                            raw_tty_active,
+                            writer_sent_input,
+                            &mut detach_reason,
                         )? {
-                            detach_reason = Some(reason);
+                            stream_dropped = true;
+                            break;
+                        }
+                        if detach_reason.is_some() {
                             break;
                         }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(err) => {
-                        session.send_close_best_effort(channel);
-                        let msg = if args.write && input_frames > 0 {
-                            sanitize_socket_from_message(
-                                &format!(
-                                    "attach writer stream read error ({err}); in-flight input delivery is unknown and no keystrokes were replayed"
-                                ),
-                                &session.socket_path,
-                            )
-                        } else {
-                            sanitize_socket_from_message(
-                                &format!("attach stream read error: {err}"),
-                                &session.socket_path,
-                            )
-                        };
-                        let mut attach_err = AttachError::new("stream_interrupted", msg)
-                            .with_identity(
-                                Some(session.endpoint_identity.clone()),
-                                Some(session.endpoint_generation.clone()),
-                                Some(object_generation.clone()),
-                            );
-                        if args.write && input_frames > 0 {
-                            attach_err = attach_err
-                                .with_delivery_state("unknown")
-                                .with_next_step("Inspect terminal state via 'hm read' before re-attaching; no keystrokes were replayed.");
-                        }
-                        return Err(attach_err);
+                    Err(_) => {
+                        stream_dropped = true;
+                        break;
                     }
                 }
             }
             if detach_reason.is_some() {
                 break;
             }
-            if saw_eof {
-                let (msg, delivery_state, next_step) = if args.write && input_frames > 0 {
-                    (
-                        "herdr-core closed attach writer stream unexpectedly without a CLOSE frame; in-flight input delivery is unknown and no keystrokes were replayed",
-                        "unknown",
-                        Some(
-                            "Inspect terminal state via 'hm read' before re-attaching; no keystrokes were replayed.",
-                        ),
-                    )
-                } else {
-                    (
-                        "herdr-core closed attach stream unexpectedly without a CLOSE frame",
-                        "not_delivered",
-                        None,
-                    )
-                };
-                let mut err = AttachError::new("stream_interrupted", msg)
-                    .with_delivery_state(delivery_state)
-                    .with_identity(
-                        Some(session.endpoint_identity.clone()),
-                        Some(session.endpoint_generation.clone()),
-                        Some(object_generation.clone()),
-                    );
-                if let Some(step) = next_step {
-                    err = err.with_next_step(step);
-                }
-                return Err(err);
+            if stream_dropped {
+                continue;
             }
         }
 
-        // 3. Read local stdin: observe mode discards all keys except `ctrl+\`;
-        //    writer mode enforces submit/interrupt confirmation + rate/frame caps and forwards `DATA`.
-        if let (Some(idx), Some(fd)) = (stdin_idx, io.stdin_fd) {
-            let stdin_revents = poll_fds[idx].revents;
-            if (stdin_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-                // SAFETY: `fd` is readable per `poll`; `stdin_buf` is valid writable storage.
-                let n = unsafe { libc::read(fd, stdin_buf.as_mut_ptr().cast(), stdin_buf.len()) };
-                if n == 0 {
-                    session.send_close_best_effort(channel);
-                    detach_reason = Some("stdin_eof".to_owned());
-                    break;
-                }
-                if n < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted
-                        || err.kind() == std::io::ErrorKind::WouldBlock
-                    {
-                        continue;
-                    }
-                    session.send_close_best_effort(channel);
-                    detach_reason = Some("stdin_eof".to_owned());
-                    break;
-                }
-                let bytes = &stdin_buf[..(n as usize)];
-                if !args.write {
-                    if bytes.contains(&DETACH_KEY) {
-                        session.send_close_best_effort(channel);
-                        detach_reason = Some("local_detach".to_owned());
-                        break;
-                    }
-                    // Observe-only: all other keystrokes are intentionally ignored and never sent.
+        // 3. Read local stdin: observe discards all keys except `ctrl+\`; writer enforces gates.
+        if let (Some(idx), Some(fd)) = (stdin_idx, io.stdin_fd)
+            && (poll_fds[idx].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+        {
+            // SAFETY: `fd` is readable per `poll`; `stdin_buf` is valid writable storage.
+            let n = unsafe { libc::read(fd, stdin_buf.as_mut_ptr().cast(), stdin_buf.len()) };
+            if n == 0 {
+                sess.send_close_best_effort(outcome.channel);
+                detach_reason = Some("stdin_eof".to_owned());
+                break;
+            }
+            if n < 0 {
+                let kind = std::io::Error::last_os_error().kind();
+                if kind == std::io::ErrorKind::Interrupted || kind == std::io::ErrorKind::WouldBlock
+                {
                     continue;
                 }
-
-                let detach_pos = bytes.iter().position(|&b| b == DETACH_KEY);
-                let to_send = match detach_pos {
-                    Some(pos) => &bytes[..pos],
-                    None => bytes,
-                };
-                if !to_send.is_empty() {
-                    if let Some(lease) = writer_lease.as_ref()
-                        && last_activity.elapsed() >= lease.idle_timeout
-                    {
-                        session.send_close_best_effort(channel);
-                        detach_reason = Some("writer_idle_timeout".to_owned());
-                        break;
-                    }
-                    if let Some(violation) = detect_unconfirmed_control_bytes(
-                        to_send,
-                        args.allow_submit,
-                        args.allow_interrupt,
-                    ) {
-                        session.send_close_best_effort(channel);
-                        return Err(match violation {
-                            ControlKeyGateViolation::Interrupt => AttachError::new(
-                                "interrupt_key_authorization_required",
-                                "interrupt control key (Ctrl-C/Ctrl-D/Ctrl-Z) requires explicit '--allow-interrupt' on 'hm attach --write'; input was not delivered",
-                            )
-                            .with_identity(
-                                Some(session.endpoint_identity.clone()),
-                                Some(session.endpoint_generation.clone()),
-                                Some(object_generation.clone()),
-                            )
-                            .with_next_step(
-                                "Re-run 'hm attach --write --allow-interrupt <target>' to authorize interrupt keys, or use 'ctrl+\\' to detach without interrupting.",
-                            ),
-                            ControlKeyGateViolation::Submit => AttachError::new(
-                                "submit_key_authorization_required",
-                                "submit key (Enter/CR/LF) requires explicit '--allow-submit' on 'hm attach --write'; input was not delivered",
-                            )
-                            .with_identity(
-                                Some(session.endpoint_identity.clone()),
-                                Some(session.endpoint_generation.clone()),
-                                Some(object_generation.clone()),
-                            )
-                            .with_next_step(
-                                "Re-run 'hm attach --write --allow-submit <target>' to authorize submit keys.",
-                            ),
-                        });
-                    }
-                    let now = Instant::now();
-                    if let Err(limit_reason) = rate_limiter.try_consume(to_send.len(), now) {
-                        session.send_close_best_effort(channel);
-                        return Err(AttachError::new(
-                            "write_refused",
-                            format!(
-                                "{limit_reason}; closing attach writer stream without truncating input"
-                            ),
-                        )
-                        .with_identity(
-                            Some(session.endpoint_identity.clone()),
-                            Some(session.endpoint_generation.clone()),
-                            Some(object_generation.clone()),
-                        )
-                        .with_next_step(
-                            "Reduce input burst size or re-attach; refused frame was not delivered.",
-                        ));
-                    }
-                    if let Err(err) =
-                        session.send_frame_nonblocking(channel, FRAME_KIND_DATA, to_send)
-                    {
-                        // Never replay in-flight keystrokes after a transport/write failure.
-                        return Err(AttachError::new(
-                            "stream_interrupted",
-                            format!(
-                                "{}; in-flight input delivery is unknown and no keystrokes were replayed",
-                                err.0.message
-                            ),
-                        )
-                        .with_delivery_state("unknown")
-                        .with_identity(
-                            Some(session.endpoint_identity.clone()),
-                            Some(session.endpoint_generation.clone()),
-                            Some(object_generation.clone()),
-                        )
-                        .with_next_step(
-                            "Inspect terminal state via 'hm read' before re-attaching; no keystrokes were replayed.",
-                        ));
-                    }
-                    input_frames = input_frames.saturating_add(1);
-                    input_bytes = input_bytes.saturating_add(to_send.len() as u64);
-                    last_activity = now;
-                    if let Some(lease) = writer_lease.as_mut()
-                        && let Err(err) = lease.renew_if_needed(now)
-                    {
-                        session.send_close_best_effort(channel);
-                        return Err(err.with_delivery_state("unknown").with_identity(
-                            Some(session.endpoint_identity.clone()),
-                            Some(session.endpoint_generation.clone()),
-                            Some(object_generation.clone()),
-                        ));
-                    }
-                }
-                if detach_pos.is_some() {
-                    session.send_close_best_effort(channel);
+                sess.send_close_best_effort(outcome.channel);
+                detach_reason = Some("stdin_eof".to_owned());
+                break;
+            }
+            let bytes = &stdin_buf[..(n as usize)];
+            if !outcome.write_mode {
+                if bytes.contains(&DETACH_KEY) {
+                    sess.send_close_best_effort(outcome.channel);
                     detach_reason = Some("local_detach".to_owned());
                     break;
                 }
+                continue;
+            }
+
+            let detach_pos = bytes.iter().position(|&b| b == DETACH_KEY);
+            let to_send = match detach_pos {
+                Some(pos) => &bytes[..pos],
+                None => bytes,
+            };
+            if !to_send.is_empty() {
+                if let Some(lease) = writer_lease.as_ref()
+                    && last_activity.elapsed() >= lease.idle_timeout
+                {
+                    sess.send_close_best_effort(outcome.channel);
+                    detach_reason = Some("writer_idle_timeout".to_owned());
+                    break;
+                }
+                let with_id = |err: AttachError| {
+                    err.with_identity(
+                        Some(outcome.endpoint_identity.clone()),
+                        Some(outcome.endpoint_generation.clone()),
+                        Some(outcome.object_generation.clone()),
+                    )
+                };
+                if let Some(violation) = detect_unconfirmed_control_bytes(
+                    to_send,
+                    args.allow_submit,
+                    args.allow_interrupt,
+                ) {
+                    sess.send_close_best_effort(outcome.channel);
+                    return Err(match violation {
+                        ControlKeyGateViolation::Interrupt => with_id(AttachError::new(
+                            "interrupt_key_authorization_required",
+                            "interrupt control key (Ctrl-C/Ctrl-D/Ctrl-Z) requires explicit '--allow-interrupt' on 'hm attach --write'; input was not delivered",
+                        ))
+                        .with_next_step(
+                            "Re-run 'hm attach --write --allow-interrupt <target>' to authorize interrupt keys, or use 'ctrl+\\' to detach without interrupting.",
+                        ),
+                        ControlKeyGateViolation::Submit => with_id(AttachError::new(
+                            "submit_key_authorization_required",
+                            "submit key (Enter/CR/LF) requires explicit '--allow-submit' on 'hm attach --write'; input was not delivered",
+                        ))
+                        .with_next_step(
+                            "Re-run 'hm attach --write --allow-submit <target>' to authorize submit keys.",
+                        ),
+                    });
+                }
+                let now = Instant::now();
+                if let Err(limit_reason) = rate_limiter.try_consume(to_send.len(), now) {
+                    sess.send_close_best_effort(outcome.channel);
+                    return Err(with_id(AttachError::new(
+                        "write_refused",
+                        format!(
+                            "{limit_reason}; closing attach writer stream without truncating input"
+                        ),
+                    ))
+                    .with_next_step(
+                        "Reduce input burst size or re-attach; refused frame was not delivered.",
+                    ));
+                }
+                if sess
+                    .send_frame_nonblocking(outcome.channel, FRAME_KIND_DATA, to_send)
+                    .is_err()
+                {
+                    writer_sent_input = true;
+                    outcome.resume.prior_in_flight_input_unknown = true;
+                    if detach_pos.is_some() {
+                        detach_reason = Some("local_detach".to_owned());
+                        break;
+                    }
+                    stream_dropped = true;
+                    continue;
+                }
+                writer_sent_input = true;
+                outcome.input_frames = outcome.input_frames.saturating_add(1);
+                outcome.input_bytes = outcome.input_bytes.saturating_add(to_send.len() as u64);
+                last_activity = now;
+                if let Some(lease) = writer_lease.as_mut()
+                    && let Err(err) = lease.renew_if_needed(now)
+                {
+                    sess.send_close_best_effort(outcome.channel);
+                    return Err(with_id(err.with_delivery_state("unknown")));
+                }
+            }
+            if detach_pos.is_some() {
+                sess.send_close_best_effort(outcome.channel);
+                detach_reason = Some("local_detach".to_owned());
+                break;
             }
         }
     }
+
+    emit_gap_notice(
+        &mut pending_gap_notice,
+        &mut resume.notice_output,
+        raw_tty_active,
+    );
 
     // Explicitly restore signal handlers, raw TTY, and release writer lease before returning.
     drop(signal_guard);
@@ -3171,41 +3694,13 @@ fn run_local_attach(
         guard.restore();
     }
     drop(tty_guard);
-    let lease_released = writer_lease.as_mut().is_some_and(WriterLeaseGuard::release);
+    outcome.lease_released =
+        writer_lease.as_mut().is_some_and(WriterLeaseGuard::release) || had_writer_lease;
+    outcome.detach_reason = detach_reason.unwrap_or_else(|| "local_detach".to_owned());
     drop(writer_lease);
+    drop(active_session);
 
-    Ok(AttachSessionOutcome {
-        address: facts.address,
-        write_mode: args.write,
-        allow_submit: args.allow_submit,
-        allow_interrupt: args.allow_interrupt,
-        stream_id,
-        creation_receipt_op_id,
-        lease_released,
-        endpoint_identity: session.endpoint_identity,
-        endpoint_generation: session.endpoint_generation,
-        endpoint_generation_changed,
-        previous_endpoint_generation,
-        object_generation,
-        terminal_ref,
-        channel,
-        history_requested: args.history,
-        remote_cols,
-        remote_rows,
-        local_cols,
-        local_rows,
-        resize_notifications,
-        resize_events,
-        local_resize_events,
-        writer_resize_frames,
-        facts_events,
-        output_frames,
-        output_bytes,
-        input_frames,
-        input_bytes,
-        screen,
-        detach_reason: detach_reason.unwrap_or_else(|| "local_detach".to_owned()),
-    })
+    Ok(outcome)
 }
 
 #[cfg(all(test, unix))]
@@ -3218,19 +3713,27 @@ mod tests {
     use std::sync::{Arc, Mutex as StdMutex};
     use std::thread;
 
+    type OnDropHook = Box<dyn FnOnce(&mut FakeAttachCoreState) + Send>;
+
     struct FakeAttachCoreState {
         core_id: String,
         framed_reply: bool,
         terminal_state: String,
         terminal_address: String,
         terminal_created_ms: u64,
+        terminal_screen: String,
         terminal_reason: Option<String>,
         attach_error_kind: Option<String>,
         first_screen: Vec<u8>,
         live_output: Vec<u8>,
         send_resize_before_paint: Option<(u16, u16)>,
         drop_after_first_data: bool,
+        drop_after_live_output: bool,
+        transient_fail_connects_after_drop: u32,
+        dropped_once: bool,
+        on_drop: Option<OnDropHook>,
         // Observed protocol state:
+        get_count: usize,
         attach_requests: Vec<Value>,
         received_credits: Vec<u32>,
         received_data_frames: Vec<Vec<u8>>,
@@ -3242,8 +3745,10 @@ mod tests {
         first_paint_sent_tx: Option<std::sync::mpsc::Sender<()>>,
         live_trigger_rx: Option<std::sync::mpsc::Receiver<()>>,
         live_sent_tx: Option<std::sync::mpsc::Sender<()>>,
+        resumed_credited_tx: Option<std::sync::mpsc::Sender<()>>,
         credit_received_tx: Option<std::sync::mpsc::Sender<u32>>,
         data_received_tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+        client_resize_tx: Option<std::sync::mpsc::Sender<(u16, u16)>>,
     }
 
     impl FakeAttachCoreState {
@@ -3254,12 +3759,18 @@ mod tests {
                 terminal_state: "live".to_owned(),
                 terminal_address: address.to_owned(),
                 terminal_created_ms: 1_700_000_000_123,
+                terminal_screen: "exact".to_owned(),
                 terminal_reason: None,
                 attach_error_kind: None,
                 first_screen: b"\x1b[2JFIRST_SCREEN_HISTORY_LINE\r\n".to_vec(),
                 live_output: b"LIVE_STREAM_OUTPUT_OK\r\n".to_vec(),
                 send_resize_before_paint: Some((120, 40)),
                 drop_after_first_data: false,
+                drop_after_live_output: false,
+                transient_fail_connects_after_drop: 0,
+                dropped_once: false,
+                on_drop: None,
+                get_count: 0,
                 attach_requests: Vec::new(),
                 received_credits: Vec::new(),
                 received_data_frames: Vec::new(),
@@ -3271,8 +3782,19 @@ mod tests {
                 first_paint_sent_tx: None,
                 live_trigger_rx: None,
                 live_sent_tx: None,
+                resumed_credited_tx: None,
                 credit_received_tx: None,
                 data_received_tx: None,
+                client_resize_tx: None,
+            }
+        }
+
+        fn apply_after_drop(&mut self) {
+            self.dropped_once = true;
+            self.drop_after_first_data = false;
+            self.drop_after_live_output = false;
+            if let Some(f) = self.on_drop.take() {
+                f(self);
             }
         }
     }
@@ -3402,7 +3924,44 @@ mod tests {
         })
     }
 
+    #[derive(Default)]
+    struct VirtualResumeClock {
+        elapsed: Duration,
+        recorded_sleeps: Vec<Duration>,
+        on_sleep: Option<Box<dyn FnMut(usize, Duration)>>,
+    }
+
+    impl ResumeClock for VirtualResumeClock {
+        fn now(&self) -> Duration {
+            self.elapsed
+        }
+
+        fn sleep_backoff(
+            &mut self,
+            delay: Duration,
+            _stdin_fd: Option<RawFd>,
+            _wake_fd: Option<RawFd>,
+            drain: &mut dyn FnMut() -> Result<(), String>,
+        ) -> Result<(), String> {
+            drain()?;
+            self.recorded_sleeps.push(delay);
+            self.elapsed = self.elapsed.saturating_add(delay);
+            if let Some(hook) = self.on_sleep.as_mut() {
+                hook(self.recorded_sleeps.len(), delay);
+            }
+            drain()
+        }
+    }
+
     fn serve_fake_attach_conn(mut stream: UnixStream, state: &Arc<StdMutex<FakeAttachCoreState>>) {
+        {
+            let mut guard = state.lock().unwrap();
+            if guard.dropped_once && guard.transient_fail_connects_after_drop > 0 {
+                guard.transient_fail_connects_after_drop =
+                    guard.transient_fail_connects_after_drop.saturating_sub(1);
+                return;
+            }
+        }
         let hello_id = {
             let mut reader = BufReader::new(&stream);
             let mut line = String::new();
@@ -3450,6 +4009,8 @@ mod tests {
         let mut pending_live_rx: Option<std::sync::mpsc::Receiver<()>> = None;
         let mut pending_live_output: Vec<u8> = Vec::new();
         let mut pending_live_tx: Option<std::sync::mpsc::Sender<()>> = None;
+        let mut expected_resumed_credit = 0usize;
+        let mut pending_resumed_credit_tx: Option<std::sync::mpsc::Sender<()>> = None;
         let mut conn_observe = true;
         while let Some(frame) = read_fake_frame(&mut stream) {
             if frame.channel == CONTROL_CHANNEL && frame.kind == FRAME_KIND_DATA {
@@ -3469,7 +4030,8 @@ mod tests {
                         return;
                     }
                     "terminal.get" => {
-                        let guard = state.lock().unwrap();
+                        let mut guard = state.lock().unwrap();
+                        guard.get_count += 1;
                         let resp = json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -3480,7 +4042,7 @@ mod tests {
                                 "cwd": "/tmp",
                                 "state": guard.terminal_state,
                                 "created_ms": guard.terminal_created_ms,
-                                "screen": "exact",
+                                "screen": guard.terminal_screen,
                                 "cols": 80,
                                 "rows": 24,
                                 "reason": guard.terminal_reason,
@@ -3501,18 +4063,25 @@ mod tests {
                             .pointer("/params/observe")
                             .and_then(Value::as_bool)
                             .unwrap_or(true);
+                        let is_resumed = req
+                            .pointer("/params/resumed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
                         let (
                             err_kind,
                             address,
                             term_state,
                             created_ms,
+                            term_screen,
                             reason,
                             resize,
                             first_screen,
                             live_output,
+                            drop_after_live,
                             first_tx,
                             live_rx,
                             live_tx,
+                            resumed_credit_tx,
                         ) = {
                             let mut guard = state.lock().unwrap();
                             guard.attach_requests.push(req.clone());
@@ -3521,13 +4090,20 @@ mod tests {
                                 guard.terminal_address.clone(),
                                 guard.terminal_state.clone(),
                                 guard.terminal_created_ms,
+                                guard.terminal_screen.clone(),
                                 guard.terminal_reason.clone(),
                                 guard.send_resize_before_paint,
                                 guard.first_screen.clone(),
                                 guard.live_output.clone(),
+                                guard.drop_after_live_output,
                                 guard.first_paint_sent_tx.take(),
                                 guard.live_trigger_rx.take(),
                                 guard.live_sent_tx.take(),
+                                if is_resumed {
+                                    guard.resumed_credited_tx.take()
+                                } else {
+                                    None
+                                },
                             )
                         };
                         if let Some(kind) = err_kind {
@@ -3562,7 +4138,7 @@ mod tests {
                                     "cwd": "/tmp",
                                     "state": term_state,
                                     "created_ms": created_ms,
-                                    "screen": "exact",
+                                    "screen": term_screen,
                                     "cols": 80,
                                     "rows": 24,
                                     "reason": reason,
@@ -3623,14 +4199,28 @@ mod tests {
                             {
                                 return;
                             }
+                            let facts_payload = json!({ "screen": term_screen }).to_string();
                             let _ = write_fake_frame(
                                 &mut stream,
                                 attach_channel,
                                 FRAME_KIND_FACTS,
-                                br#"{"screen":"exact"}"#,
+                                facts_payload.as_bytes(),
                             );
                             if let Some(tx) = live_tx {
                                 let _ = tx.send(());
+                            }
+                            if let Some(tx) = resumed_credit_tx {
+                                expected_resumed_credit =
+                                    first_screen.len().saturating_add(live_output.len());
+                                if expected_resumed_credit == 0 {
+                                    let _ = tx.send(());
+                                } else {
+                                    pending_resumed_credit_tx = Some(tx);
+                                }
+                            }
+                            if drop_after_live {
+                                state.lock().unwrap().apply_after_drop();
+                                return;
                             }
                         }
                     }
@@ -3667,6 +4257,7 @@ mod tests {
                                 let _ = tx.send(frame.payload);
                             }
                             if guard.drop_after_first_data {
+                                guard.apply_after_drop();
                                 drop(guard);
                                 // Simulate abrupt Core disconnect without CLOSE frame.
                                 return;
@@ -3676,6 +4267,9 @@ mod tests {
                         FRAME_KIND_RESIZE if !conn_observe => {
                             if let Some(sz) = parse_resize_payload(&frame.payload) {
                                 guard.received_client_resizes.push(sz);
+                                if let Some(tx) = guard.client_resize_tx.as_ref() {
+                                    let _ = tx.send(sz);
+                                }
                             }
                             None
                         }
@@ -3689,6 +4283,12 @@ mod tests {
                 };
                 if let Some(n) = credit_received {
                     credited_bytes = credited_bytes.saturating_add(n);
+                    if pending_resumed_credit_tx.is_some()
+                        && credited_bytes >= expected_resumed_credit
+                        && let Some(tx) = pending_resumed_credit_tx.take()
+                    {
+                        let _ = tx.send(());
+                    }
                     if pending_first_tx.is_some() && credited_bytes >= expected_first_credit {
                         if let Some(tx) = pending_first_tx.take() {
                             let _ = tx.send(());
@@ -4526,13 +5126,14 @@ mod tests {
             assert!(termios_equal(&orig_termios, &pty.termios()));
         }
 
-        // Case 5: Unexpected disconnect after sending DATA -> `delivery_state = "unknown"` (exit 4),
-        // zero keystroke replay (DATA received exactly once, zero terminal.send/keys), lease released.
+        // Case 5: Unexpected disconnect after sending DATA (Core stays down across bounded
+        // virtual-time resume retries) -> `delivery_state = "unknown"` (exit 4), zero replay.
         {
             let (credit_tx, credit_rx) = std::sync::mpsc::channel();
             {
                 let mut guard = server.state.lock().unwrap();
                 guard.drop_after_first_data = true;
+                guard.transient_fail_connects_after_drop = u32::MAX;
                 guard.credit_received_tx = Some(credit_tx);
             }
             let master_fd = pty.master;
@@ -4543,7 +5144,8 @@ mod tests {
                 let msg = b"abc";
                 let _ = unsafe { libc::write(master_fd, msg.as_ptr().cast(), msg.len()) };
             });
-            let dropped = handle_attach_with_io(
+            let mut vclock = VirtualResumeClock::default();
+            let dropped = handle_attach_with_io_and_resume(
                 &["t7".to_owned(), "--write".to_owned()],
                 None,
                 OutputFormat::Json,
@@ -4553,6 +5155,10 @@ mod tests {
                     tty_fd: Some(pty.slave),
                     output: &mut out,
                     install_signals: false,
+                },
+                ResumeOptions {
+                    clock: Some(&mut vclock),
+                    ..ResumeOptions::default()
                 },
             );
             feeder.join().expect("disconnect feeder");
@@ -4621,6 +5227,397 @@ mod tests {
         assert!(termios_equal(&orig_termios, &pty.termios()));
 
         drop(server);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    fn write_fd(fd: RawFd, bytes: &[u8]) {
+        let _ = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+    }
+
+    fn recv5<T>(rx: &std::sync::mpsc::Receiver<T>, label: &str) -> T {
+        rx.recv_timeout(Duration::from_secs(5)).expect(label)
+    }
+
+    type ResumeRun = (
+        HmResponse,
+        String,
+        String,
+        Vec<Duration>,
+        FakeAttachCoreServer,
+    );
+
+    fn run_resume_case(
+        label: &str,
+        st: FakeAttachCoreState,
+        state_dir: Option<&Path>,
+        args: &[&str],
+        deadline_ms: Option<u64>,
+        on_sleep: impl FnMut(usize, RawFd) + 'static,
+        driver: impl FnOnce(RawFd) + Send + 'static,
+    ) -> ResumeRun {
+        let mut server = FakeAttachCoreServer::start(label, st);
+        let ctx = match state_dir {
+            Some(sd) => HmLocalCoreContext::for_core_socket_with_state_dir(
+                server.socket_path.clone(),
+                sd.to_path_buf(),
+            ),
+            None => HmLocalCoreContext::for_core_socket(server.socket_path.clone()),
+        };
+        let policy = deadline_ms
+            .map(|ms| ResumePolicy {
+                max_attempts: 10,
+                total_deadline: Duration::from_millis(ms),
+                ..ResumePolicy::default()
+            })
+            .unwrap_or_default();
+        let pty = PtyPair::open();
+        let (orig, master_fd) = (pty.termios(), pty.master);
+        let handle = thread::spawn(move || driver(master_fd));
+        let mut on_sleep = on_sleep;
+        let mut clock = VirtualResumeClock {
+            on_sleep: Some(Box::new(move |n, _| on_sleep(n, master_fd))),
+            ..VirtualResumeClock::default()
+        };
+        let (mut out, mut notices) = (Vec::new(), Vec::new());
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let resp = handle_attach_with_io_and_resume(
+            &owned,
+            None,
+            if deadline_ms.is_some() {
+                OutputFormat::Json
+            } else {
+                OutputFormat::Text
+            },
+            &ctx,
+            AttachIo {
+                stdin_fd: Some(pty.slave),
+                tty_fd: Some(pty.slave),
+                output: &mut out,
+                install_signals: false,
+            },
+            ResumeOptions {
+                notice_output: Some(&mut notices),
+                policy,
+                clock: Some(&mut clock),
+            },
+        );
+        handle.join().expect("resume test driver");
+        server.wait_and_stop();
+        assert!(termios_equal(&orig, &pty.termios()), "termios not restored");
+        (
+            resp,
+            String::from_utf8_lossy(&out).into_owned(),
+            String::from_utf8(notices).expect("utf-8 notices"),
+            clock.recorded_sleeps,
+            server,
+        )
+    }
+
+    #[test]
+    fn hm_attach_local_resume_main_path_repaints_with_gap_notice_and_handles_writer_lease() {
+        use std::sync::mpsc::channel;
+        let _env_lock = crate::test_env::lock();
+        let _ro = TestEnvVarGuard::remove("HERDR_MCP_READONLY");
+        let assert_resumed = |server: &FakeAttachCoreServer, expect_observe: bool| {
+            let g = server.state.lock().unwrap();
+            assert_eq!(g.attach_requests.len(), 2);
+            let p0 = &g.attach_requests[0]["params"];
+            let p1 = &g.attach_requests[1]["params"];
+            assert!(p0["resumed"] == false && p1["resumed"] == true);
+            assert_eq!(p1["observe"], json!(expect_observe));
+            let hist = p1["history"].as_u64().unwrap();
+            assert!(hist > 0 && hist <= HM_ATTACH_MAX_HISTORY);
+            assert!(g.received_send_or_keys_rpcs == 0 && !g.terminal_killed);
+        };
+
+        // Part A: Observer drop + 2 transient failures -> virtual backoff, gap input dropped,
+        // `terminal.get` re-checked, `resumed: true` + bounded history, `screen=inexact`, 1 notice.
+        {
+            let (resumed_tx, resumed_rx) = channel();
+            let mut st = FakeAttachCoreState::live("t7");
+            st.drop_after_live_output = true;
+            st.transient_fail_connects_after_drop = 2;
+            st.resumed_credited_tx = Some(resumed_tx);
+            st.on_drop = Some(Box::new(|s| {
+                s.terminal_screen = "inexact".to_owned();
+                s.first_screen = b"\x1b[2JREPLACEMENT_PAINT_AFTER_GAP\r\n".to_vec();
+                s.live_output = b"POST_RESUME_LIVE_OK\r\n".to_vec();
+            }));
+            let (resp, out, notice, sleeps, server) = run_resume_case(
+                "res-obs",
+                st,
+                None,
+                &["t7", "--observe"],
+                None,
+                |n, fd| {
+                    if n == 1 {
+                        write_fd(fd, b"typed-during-gap");
+                    }
+                },
+                move |fd| {
+                    recv5(&resumed_rx, "resumed credited");
+                    write_fd(fd, &[DETACH_KEY]);
+                },
+            );
+            assert_eq!(resp.exit_code, exit_code::OK, "payload={}", resp.payload);
+            let d = &resp.payload["data"];
+            assert_eq!(d["resume_count"], json!(1));
+            assert_eq!(d["resume_attempts"], json!(3));
+            assert_eq!(d["dropped_gap_input_bytes"], json!(16));
+            assert_eq!(
+                d["resume_history_requested"],
+                json!(HM_ATTACH_RESUME_DEFAULT_HISTORY)
+            );
+            assert_eq!(d["input_replayed"], json!(false));
+            assert_eq!(d["screen"], json!("inexact"));
+            assert_eq!(d["output_continuity"], json!("not_guaranteed"));
+            assert_eq!(d["terminal_killed"], json!(false));
+            assert_eq!(
+                sleeps,
+                [Duration::from_millis(100), Duration::from_millis(200)]
+            );
+            assert!(
+                out.contains("FIRST_SCREEN_HISTORY_LINE")
+                    && out.contains("REPLACEMENT_PAINT_AFTER_GAP")
+                    && out.contains("POST_RESUME_LIVE_OK")
+            );
+            assert_eq!(notice.lines().count(), 1, "notice={notice:?}");
+            for needle in [
+                "replacement paint",
+                "output continuity: not guaranteed",
+                "output during the gap may be missing",
+                "input during the gap dropped",
+                "no keystrokes replayed",
+                "screen=inexact",
+            ] {
+                assert!(notice.contains(needle), "missing {needle} in {notice}");
+            }
+            assert!(
+                !notice.contains("typed-during-gap")
+                    && !resp.payload.to_string().contains("typed-during-gap")
+            );
+            assert_resumed(&server, true);
+            let g = server.state.lock().unwrap();
+            assert!(
+                g.get_count >= 2
+                    && g.received_forbidden_client_frames.is_empty()
+                    && g.received_data_frames.is_empty()
+            );
+        }
+
+        // Part B1: Writer drops after `hi`, drops `gap_key`, re-acquires lease under A2 rules,
+        // sends local size `RESIZE`, never replays `hi`, and writes `ok`.
+        let state_dir = temp_state_dir("res-w");
+        {
+            let ((credit_tx, credit_rx), (data_tx, data_rx)) = (channel(), channel());
+            let ((resize_tx, resize_rx), (resumed_tx, resumed_rx)) = (channel(), channel());
+            let mut st = FakeAttachCoreState::live("t7");
+            seed_creation_receipt(&state_dir, &st.core_id, "t7", st.terminal_created_ms);
+            st.drop_after_first_data = true;
+            st.transient_fail_connects_after_drop = 1;
+            st.credit_received_tx = Some(credit_tx);
+            st.data_received_tx = Some(data_tx);
+            st.client_resize_tx = Some(resize_tx);
+            st.resumed_credited_tx = Some(resumed_tx);
+            st.on_drop = Some(Box::new(|s| {
+                s.first_screen = b"\x1b[2JWRITER_REPAINT_OK\r\n".to_vec();
+                s.live_output.clear();
+            }));
+            let (resp, _, notice, _, server) = run_resume_case(
+                "res-w1",
+                st,
+                Some(&state_dir),
+                &["t7", "--write"],
+                None,
+                |n, fd| {
+                    if n == 1 {
+                        write_fd(fd, b"gap_key");
+                    }
+                },
+                move |fd| {
+                    recv5(&credit_rx, "initial CREDIT");
+                    write_fd(fd, b"hi");
+                    assert_eq!(recv5(&data_rx, "hi"), b"hi");
+                    recv5(&resize_rx, "resumed RESIZE");
+                    recv5(&resumed_rx, "resumed credited");
+                    write_fd(fd, b"ok");
+                    assert_eq!(recv5(&data_rx, "ok"), b"ok");
+                    write_fd(fd, &[DETACH_KEY]);
+                },
+            );
+            assert_eq!(resp.exit_code, exit_code::OK, "payload={}", resp.payload);
+            let d = &resp.payload["data"];
+            assert_eq!(d["mode"], json!("write"));
+            assert_eq!(d["fell_back_to_observe"], json!(false));
+            assert_eq!(d["resume_count"], json!(1));
+            assert_eq!(d["dropped_gap_input_bytes"], json!(7));
+            assert_eq!(d["prior_in_flight_input_unknown"], json!(true));
+            assert_eq!(d["input_replayed"], json!(false));
+            assert_eq!(d["lease_released"], json!(true));
+            assert!(d["writer_resize_frames"].as_u64().unwrap_or(0) >= 1);
+            assert_eq!(notice.lines().count(), 1, "notice={notice:?}");
+            assert!(
+                notice.contains("prior in-flight input delivery: unknown")
+                    && notice.contains("input during the gap dropped")
+                    && notice.contains("no keystrokes replayed")
+                    && !notice.contains("gap_key")
+            );
+            assert_resumed(&server, false);
+            let g = server.state.lock().unwrap();
+            assert!(!g.received_client_resizes.is_empty());
+            assert_eq!(g.received_data_frames, vec![b"hi".to_vec(), b"ok".to_vec()]);
+        }
+
+        // Part B2: Competing writer takes lease during gap -> falls back to observe-only.
+        {
+            let ((credit_tx, credit_rx), (resumed_tx, resumed_rx)) = (channel(), channel());
+            let mut st = FakeAttachCoreState::live("t7");
+            let core_id = st.core_id.clone();
+            let obj_gen = format!("{core_id}:t7:{}", st.terminal_created_ms);
+            st.drop_after_first_data = true;
+            st.transient_fail_connects_after_drop = 1;
+            st.credit_received_tx = Some(credit_tx);
+            st.resumed_credited_tx = Some(resumed_tx);
+            st.on_drop = Some(Box::new(|s| {
+                s.first_screen = b"\x1b[2JFALLBACK_OBS_REPAINT\r\n".to_vec();
+                s.live_output.clear();
+            }));
+            let competing: Arc<StdMutex<Option<WriterLeaseGuard>>> = Arc::new(StdMutex::new(None));
+            let (lease_hook, sd_hook) = (Arc::clone(&competing), state_dir.clone());
+            let (resp, _, notice, _, server) = run_resume_case(
+                "res-w2",
+                st,
+                Some(&state_dir),
+                &["t7", "--write"],
+                None,
+                move |n, _| {
+                    if n == 1 {
+                        let store = StateStore::open_in_dir(&sd_hook, "state").unwrap();
+                        *lease_hook.lock().unwrap() = Some(
+                            WriterLeaseGuard::acquire(
+                                store,
+                                &core_id,
+                                "unix:1:2:3:fake-core-attach-1",
+                                &obj_gen,
+                                "t7",
+                                "core_run_ha2_t7",
+                                ATTACH_WRITER_IDLE_TIMEOUT,
+                            )
+                            .expect("competing lease"),
+                        );
+                    }
+                },
+                move |fd| {
+                    recv5(&credit_rx, "w1 CREDIT");
+                    write_fd(fd, b"w1");
+                    recv5(&resumed_rx, "fallback credited");
+                    write_fd(fd, &[b'x', b'y', DETACH_KEY]);
+                },
+            );
+            drop(competing.lock().unwrap().take());
+
+            assert_eq!(resp.exit_code, exit_code::OK, "payload={}", resp.payload);
+            let d = &resp.payload["data"];
+            assert_eq!(d["mode"], json!("observe"));
+            assert_eq!(d["fell_back_to_observe"], json!(true));
+            assert_eq!(d["observe_fallback_reason"], json!("attach_writer_busy"));
+            assert_eq!(notice.lines().count(), 1, "notice={notice:?}");
+            assert!(
+                notice.contains("fell back to observe-only")
+                    && notice.contains("attach_writer_busy")
+            );
+            assert_resumed(&server, true);
+            let g = server.state.lock().unwrap();
+            assert_eq!(g.received_data_frames, vec![b"w1".to_vec()]);
+            assert!(g.received_forbidden_client_frames.is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn hm_attach_local_resume_failure_path_stops_on_generation_change_finished_and_deadline_without_replay()
+     {
+        let _env_lock = crate::test_env::lock();
+        let _ro = TestEnvVarGuard::remove("HERDR_MCP_READONLY");
+        let state_dir = temp_state_dir("res-fail");
+
+        // Case 1: Generation changed (`created_ms`) after writer drop -> immediate
+        // `stale_generation` (`delivery_state = "unknown"`), zero re-attach, zero replay.
+        {
+            let (credit_tx, credit_rx) = std::sync::mpsc::channel();
+            let mut st = FakeAttachCoreState::live("t7");
+            let orig_ms = st.terminal_created_ms;
+            seed_creation_receipt(&state_dir, &st.core_id, "t7", orig_ms);
+            st.drop_after_first_data = true;
+            st.credit_received_tx = Some(credit_tx);
+            st.on_drop = Some(Box::new(move |s| s.terminal_created_ms = orig_ms + 9999));
+            let (resp, _, notice, sleeps, server) = run_resume_case(
+                "res-gen",
+                st,
+                Some(&state_dir),
+                &["t7", "--write"],
+                Some(15_000),
+                |_, _| {},
+                move |fd| {
+                    recv5(&credit_rx, "writer CREDIT");
+                    write_fd(fd, b"cmd1");
+                },
+            );
+            assert_eq!(resp.exit_code, exit_code::DELIVERY_UNKNOWN_OR_TRANSPORT);
+            assert_eq!(resp.payload["code"], json!("stale_generation"));
+            assert_eq!(resp.payload["delivery_state"], json!("unknown"));
+            let msg = resp.payload["message"].as_str().unwrap_or("");
+            assert!(
+                msg.contains("changed generation") && msg.contains("no keystrokes were replayed"),
+                "msg={msg}"
+            );
+            assert!(sleeps.is_empty() && notice.is_empty());
+            let g = server.state.lock().unwrap();
+            assert_eq!(g.attach_requests.len(), 1);
+            assert_eq!(g.received_data_frames, vec![b"cmd1".to_vec()]);
+            assert_eq!(g.received_send_or_keys_rpcs, 0);
+        }
+
+        // Case 2: Target finished after drop -> immediate `finished`, zero re-attach.
+        // Case 3: Bounded total deadline (350ms) stops before 400ms backoff under virtual time.
+        for (label, finished, exp_exit, exp_code, exp_sleeps) in [
+            ("res-fin", true, exit_code::FAILED, "finished", vec![]),
+            (
+                "res-ddl",
+                false,
+                exit_code::DELIVERY_UNKNOWN_OR_TRANSPORT,
+                "stream_interrupted",
+                vec![Duration::from_millis(100), Duration::from_millis(200)],
+            ),
+        ] {
+            let mut st = FakeAttachCoreState::live("t7");
+            st.drop_after_live_output = true;
+            if finished {
+                st.on_drop = Some(Box::new(|s| {
+                    s.terminal_state = "finished".to_owned();
+                    s.terminal_reason = Some("exited".to_owned());
+                }));
+            } else {
+                st.transient_fail_connects_after_drop = u32::MAX;
+            }
+            let (resp, _, _, sleeps, server) = run_resume_case(
+                label,
+                st,
+                None,
+                &["t7", "--observe"],
+                Some(350),
+                |_, _| {},
+                |_| {},
+            );
+            assert_eq!(resp.exit_code, exp_exit);
+            assert_eq!(resp.payload["code"], json!(exp_code));
+            assert_eq!(resp.payload["delivery_state"], json!("not_delivered"));
+            assert_eq!(resp.payload["retryable"], json!(false));
+            assert_eq!(sleeps, exp_sleeps);
+            assert_eq!(server.state.lock().unwrap().attach_requests.len(), 1);
+        }
+
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 }
