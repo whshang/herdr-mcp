@@ -10,6 +10,7 @@ import { EPOCH8_CONTRACT } from "../dist/contracts/epoch8.js";
 import { isCompatibleRuntimeContract, RUNTIME_EXECUTION_CONTRACT } from "../dist/contracts/runtime.js";
 import { encodeDeviceRef } from "../dist/device-refs.js";
 import { makeLimits } from "../dist/limits.js";
+import { createLogger } from "../dist/logger.js";
 import { handleMcp } from "../dist/mcp-handler.js";
 
 function deps(over = {}) {
@@ -23,7 +24,8 @@ function deps(over = {}) {
     value: {
       limits: makeLimits(),
       edgeEnv: over.edgeEnv,
-      logger: { warn(event, fields) { logs.push({ event, fields }); } },
+      crossDeviceGrantEnabled: over.crossDeviceGrantEnabled,
+      logger: over.logger ?? { warn(event, fields) { logs.push({ event, fields }); } },
       getStub: (workstationId) => {
         targets.push(workstationId);
         return { workstationId };
@@ -3276,4 +3278,203 @@ test("user calls tools across client request shapes | Given namespaced tool name
   assert.equal(misplacedResp.body.result.isError, true);
   assert.equal(misplacedResp.body.result.structuredContent.code, "invalid_params");
   assert.equal(d.calls.length, callsBeforeInvalidParams, "misplaced top-level keys must not forward");
+});
+
+test("user cross-device grant audit records bounded fields without params or credentials | Given a real redacting Edge logger and CROSS_DEVICE_GRANT_ENABLED | When device-credential reads succeed or fail and non-device principals attempt cross-device calls | Then audit logs contain request id, device ids, tool, class, switch state, decision, reason, target status, and transport with zero payload leakage", async () => {
+  const rawLines = [];
+  const realLogger = createLogger("edge-worker", {
+    sink: { write(line) { rawLines.push(line); } },
+  });
+  const parsedEntries = () => rawLines.map((line) => JSON.parse(line));
+  const grantEntries = () => parsedEntries().filter((entry) => entry.event === "mcp.tools_call.cross_device_grant");
+
+  const activeRouteB = () => ({
+    ok: true,
+    device_id: DEVICE_B,
+    device_name: "peer-box",
+    workstation_id: "ws-b",
+    routing_reason: "explicit_device",
+    execution_fence: {
+      device_id: DEVICE_B,
+      workstation_id: "ws-b",
+      authorization: "active",
+      scheduling: "enabled",
+      revision: 12,
+    },
+  });
+
+  // 1. Allowed cross-device read records all audit fields and shares requestId with forward.
+  const allowDeps = deps({
+    crossDeviceGrantEnabled: "true",
+    logger: realLogger,
+    client: { authSource: "device_credential", automationDeviceId: DEVICE_A },
+    resolveDevice: async () => activeRouteB(),
+  });
+  const allowed = await handleMcp(req("cd-allow", "tools/call", {
+    name: "herdr_fs_read",
+    arguments: {
+      device: DEVICE_B,
+      path: "/private/PAYLOAD_SENTINEL_PATH_1",
+    },
+  }), "legacy", allowDeps.value);
+  assert.equal(allowed.body.result.isError, undefined);
+  assert.equal(allowDeps.calls.length, 1);
+
+  const allowAudit = grantEntries().at(-1);
+  const forwardLog = parsedEntries().filter((entry) => entry.event === "mcp.tools_call.forward").at(-1);
+  assert.equal(allowAudit.fields.requestId, forwardLog.fields.requestId);
+  assert.equal(allowAudit.fields.sourceDeviceId, DEVICE_A);
+  assert.equal(allowAudit.fields.targetDeviceId, DEVICE_B);
+  assert.equal(allowAudit.fields.tool, "herdr_fs_read");
+  assert.equal(allowAudit.fields.opClass, "read");
+  assert.equal(allowAudit.fields.switchState, "enabled");
+  assert.equal(allowAudit.fields.decision, "allow");
+  assert.equal(allowAudit.fields.reason, "granted");
+  assert.deepEqual(allowAudit.fields.targetStatus, { authState: "active", scheduling: "enabled" });
+  assert.equal(allowAudit.fields.transport, "edge_mcp");
+
+  // 2. Disabled switch (missing / false / invalid) denies with zero forward and bounded switchState.
+  for (const [rawSwitch, expectedState] of [[undefined, "missing"], ["false", "false"], ["yes", "invalid"]]) {
+    const disabledDeps = deps({
+      crossDeviceGrantEnabled: rawSwitch,
+      logger: realLogger,
+      client: { authSource: "device_credential", automationDeviceId: DEVICE_A },
+      resolveDevice: async () => { throw new Error("must not query registry while disabled"); },
+    });
+    const res = await handleMcp(req(`cd-off-${expectedState}`, "tools/call", {
+      name: "herdr_fs_grep",
+      arguments: { device: DEVICE_B, query: "PAYLOAD_SENTINEL_QUERY_2" },
+    }), "legacy", disabledDeps.value);
+    assert.equal(res.body.result.isError, true);
+    assert.equal(res.body.result.structuredContent.code, "cross_device_grant_disabled");
+    assert.equal(res.body.result.structuredContent.delivery_state, "not_delivered");
+    assert.equal(disabledDeps.calls.length, 0);
+    const entry = grantEntries().at(-1);
+    assert.equal(entry.fields.switchState, expectedState);
+    assert.equal(entry.fields.decision, "deny");
+    assert.equal(entry.fields.reason, "cross_device_grant_disabled");
+    assert.equal(entry.fields.targetStatus, null);
+    assert.equal(entry.fields.transport, "edge_mcp");
+  }
+
+  // 3. Target revoked / suspended / paused record targetStatus snapshot and zero forward.
+  for (const [routeResult, expectedStatus] of [
+    [{ ok: false, code: "device_revoked", selected_device: { device_id: DEVICE_B, name: "peer-box" } }, { authState: "revoked", scheduling: null }],
+    [{ ok: false, code: "device_suspended", selected_device: { device_id: DEVICE_B, name: "peer-box" } }, { authState: "suspended", scheduling: null }],
+    [{ ok: false, code: "device_paused", selected_device: { device_id: DEVICE_B, name: "peer-box" } }, { authState: "active", scheduling: "not_enabled" }],
+  ]) {
+    const targetDeniedDeps = deps({
+      crossDeviceGrantEnabled: "true",
+      logger: realLogger,
+      client: { authSource: "device_credential", automationDeviceId: DEVICE_A },
+      resolveDevice: async () => routeResult,
+    });
+    const res = await handleMcp(req(`cd-${routeResult.code}`, "tools/call", {
+      name: "herdr_inspect",
+      arguments: { device: DEVICE_B },
+    }), "legacy", targetDeniedDeps.value);
+    assert.equal(res.body.result.isError, true);
+    assert.equal(res.body.result.structuredContent.code, routeResult.code);
+    assert.equal(res.body.result.structuredContent.delivery_state, "not_delivered");
+    assert.equal(targetDeniedDeps.calls.length, 0);
+    const entry = grantEntries().at(-1);
+    assert.equal(entry.fields.decision, "deny");
+    assert.equal(entry.fields.reason, routeResult.code);
+    assert.equal(entry.fields.targetDeviceId, DEVICE_B);
+    assert.deepEqual(entry.fields.targetStatus, expectedStatus);
+  }
+
+  // 4. Raw non-canonical selector string never leaks into targetDeviceId.
+  const rawSelectorDeps = deps({
+    crossDeviceGrantEnabled: "false",
+    logger: realLogger,
+    client: { authSource: "device_credential", automationDeviceId: DEVICE_A },
+  });
+  await handleMcp(req("cd-raw-sel", "tools/call", {
+    name: "herdr_inspect",
+    arguments: { device: "RAW_SELECTOR_PAYLOAD_SENTINEL_3" },
+  }), "legacy", rawSelectorDeps.value);
+  assert.equal(grantEntries().at(-1).fields.targetDeviceId, null);
+  assert.equal(rawSelectorDeps.calls.length, 0);
+
+  // 5. Cross-device mutation logs op_not_read with opClass="mutating" and zero forward.
+  const mutDeps = deps({
+    crossDeviceGrantEnabled: "true",
+    logger: realLogger,
+    client: { authSource: "device_credential", automationDeviceId: DEVICE_A },
+    resolveDevice: async () => activeRouteB(),
+  });
+  const mutRes = await handleMcp(req("cd-mut", "tools/call", {
+    name: "herdr_call",
+    arguments: {
+      device: DEVICE_B,
+      method: "herdr_mcp.terminal.run",
+      params: JSON.stringify({ argv: ["echo", "PAYLOAD_SENTINEL_CMD_4"], cwd: "/tmp" }),
+    },
+  }), "legacy", mutDeps.value);
+  assert.equal(mutRes.body.result.isError, true);
+  assert.equal(mutRes.body.result.structuredContent.code, "automation_device_scope_violation");
+  assert.equal(mutDeps.calls.length, 0);
+  const mutAudit = grantEntries().at(-1);
+  assert.equal(mutAudit.fields.tool, "herdr_call");
+  assert.equal(mutAudit.fields.opClass, "mutating");
+  assert.equal(mutAudit.fields.decision, "deny");
+  assert.equal(mutAudit.fields.reason, "op_not_read");
+
+  // 6. Non-device bound principals (legacy_secret, oauth_edge automation, bound fleet-admin, unknown) stay rejected.
+  for (const client of [
+    { authSource: "legacy_secret", automationDeviceId: DEVICE_A },
+    { authSource: "oauth_edge", automationDeviceId: DEVICE_A, oauthClientId: "auto-1" },
+    { authSource: "dev_bearer", fleetAdmin: true, automationDeviceId: DEVICE_A },
+    { authSource: null, automationDeviceId: DEVICE_A },
+  ]) {
+    const nonDeviceDeps = deps({
+      crossDeviceGrantEnabled: "true",
+      logger: realLogger,
+      client,
+      resolveDevice: async () => activeRouteB(),
+    });
+    const res = await handleMcp(req(`cd-principal-${client.authSource ?? "unknown"}`, "tools/call", {
+      name: "herdr_inspect",
+      arguments: { device: DEVICE_B },
+    }), "legacy", nonDeviceDeps.value);
+    assert.equal(res.body.result.isError, true);
+    assert.equal(res.body.result.structuredContent.code, "automation_device_scope_violation");
+    assert.equal(res.body.result.structuredContent.delivery_state, "not_delivered");
+    assert.equal(nonDeviceDeps.calls.length, 0);
+    assert.equal(grantEntries().at(-1).fields.reason, "principal_not_eligible");
+  }
+
+  // 7. Unbound OAuth connector keeps normal routing without entering cross_device_grant.
+  const grantCountBeforeOAuth = grantEntries().length;
+  const oauthConnectorDeps = deps({
+    crossDeviceGrantEnabled: "false",
+    logger: realLogger,
+    client: { authSource: "oauth_edge", connectorId: "conn_1", grantGeneration: 1 },
+    resolveDevice: async () => activeRouteB(),
+  });
+  const oauthRes = await handleMcp(req("cd-oauth-conn", "tools/call", {
+    name: "herdr_inspect",
+    arguments: { device: DEVICE_B },
+  }), "legacy", oauthConnectorDeps.value);
+  assert.equal(oauthRes.body.result.isError, undefined);
+  assert.equal(oauthConnectorDeps.calls.length, 1);
+  assert.equal(grantEntries().length, grantCountBeforeOAuth);
+
+  // 8. Verify zero payload/credential leakage and no accidental field redaction in audit logs.
+  const serializedGrantLogs = JSON.stringify(grantEntries());
+  for (const forbidden of [
+    "PAYLOAD_SENTINEL_PATH_1",
+    "PAYLOAD_SENTINEL_QUERY_2",
+    "RAW_SELECTOR_PAYLOAD_SENTINEL_3",
+    "PAYLOAD_SENTINEL_CMD_4",
+    "[redacted]",
+    "[omitted]",
+  ]) {
+    assert.equal(
+      serializedGrantLogs.includes(forbidden),
+      false,
+      `cross_device_grant audit log must not contain ${forbidden}`,
+    );
+  }
 });

@@ -9,6 +9,7 @@ import {
   MAX_REQUEST_TIMEOUT_MS,
   REQUEST_SETTLEMENT_GRACE_MS,
   type EdgeLimits,
+  type OpClass,
 } from "./limits.js";
 import { checkArgsBudget } from "./payload.js";
 import { newRequestId } from "./pending.js";
@@ -195,7 +196,7 @@ export interface McpClientContext {
   /** Display identity only. Never used as a grant principal. */
   platformAccount?: string | null;
   grantGeneration?: number | null;
-  authSource?: "dev_bearer" | "static_bearer" | "oauth_jwt" | "oauth_edge" | "device_credential" | null;
+  authSource?: "dev_bearer" | "static_bearer" | "oauth_jwt" | "oauth_edge" | "device_credential" | "legacy_secret" | null;
   webchatControlGrants?: readonly WebChatControlGrant[];
   pageAssistGrants?: readonly PageAssistGrant[];
   /** Bound device_id for an automation principal; forces routing to that device. */
@@ -206,6 +207,8 @@ export interface McpClientContext {
 
 export interface McpDeps {
   edgeEnv?: string;
+  /** Raw CROSS_DEVICE_GRANT_ENABLED switch value; only exact "true" enables grants. */
+  crossDeviceGrantEnabled?: string;
   limits: EdgeLimits;
   forward(stub: unknown, body: string): Promise<Response>;
   getStub(workstationId: string): unknown;
@@ -468,6 +471,250 @@ function rpcError(id: JsonRpcId, code: number, message: string, data?: unknown):
       },
     },
   };
+}
+
+type CrossDeviceGrantSwitchState = "enabled" | "missing" | "false" | "invalid";
+
+interface CrossDeviceGrantSwitch {
+  enabled: boolean;
+  state: CrossDeviceGrantSwitchState;
+}
+
+function parseCrossDeviceGrantSwitch(raw: unknown): CrossDeviceGrantSwitch {
+  if (raw === "true") return { enabled: true, state: "enabled" };
+  if (raw === undefined) return { enabled: false, state: "missing" };
+  if (raw === "false") return { enabled: false, state: "false" };
+  return { enabled: false, state: "invalid" };
+}
+
+interface CrossDeviceTargetStatusSnapshot {
+  authState: "active" | "suspended" | "revoked" | null;
+  scheduling: "enabled" | "draining" | "paused" | "not_enabled" | null;
+}
+
+function targetStatusSnapshotFromRoute(route: DeviceRouteResult): CrossDeviceTargetStatusSnapshot | null {
+  if (route.ok) {
+    return {
+      authState: route.execution_fence?.authorization ?? "active",
+      scheduling: route.execution_fence?.scheduling ?? "enabled",
+    };
+  }
+  switch (route.code) {
+    case "device_revoked":
+      return { authState: "revoked", scheduling: null };
+    case "device_suspended":
+      return { authState: "suspended", scheduling: null };
+    case "device_paused":
+      return { authState: "active", scheduling: "not_enabled" };
+    default:
+      return null;
+  }
+}
+
+function automationScopeViolationResponse(
+  id: JsonRpcId,
+  boundDeviceId: string,
+  viaSelector: boolean,
+): McpResponse {
+  return rpcResult(id, callToolResult({
+    ok: false,
+    code: "automation_device_scope_violation",
+    message: viaSelector
+      ? "This automation principal is bound to one device and cannot route to another enrolled device. Use the bound device id or omit the device selector."
+      : "This automation principal is bound to one device and cannot route to another enrolled device via a device ref.",
+    retryable: false,
+    delivery_state: "not_delivered",
+    failure_layer: "edge_routing",
+    bound_device_id: boundDeviceId,
+  }, true));
+}
+
+type CrossDeviceGrantOutcome =
+  | { kind: "same_device" }
+  | { kind: "allow"; route: Extract<DeviceRouteResult, { ok: true }> }
+  | { kind: "deny"; response: McpResponse };
+
+/**
+ * Single Edge decision point for same-registry cross-device read grants.
+ *
+ * A bound device-credential principal may target another enrolled device in
+ * the same DeviceRegistryDO only when:
+ *   1. caller authenticated with an enrolled `device_credential` (never legacy
+ *      shared secret, OAuth client, fleet-admin, or unknown principal);
+ *   2. `classifyRequestOp(...) === "read"` (mutations keep the existing scope
+ *      violation rejection);
+ *   3. `CROSS_DEVICE_GRANT_ENABLED` is explicitly `"true"` (missing/invalid
+ *      fails closed with `cross_device_grant_disabled`, zero business frames);
+ *   4. the target resolves authoritatively in the same `DeviceRegistryDO` on
+ *      this request and is active + enabled per `isRoutableDevice`.
+ */
+async function evaluateCrossDeviceGrant(params: {
+  id: JsonRpcId;
+  requestId: string;
+  tool: string;
+  args: Record<string, unknown>;
+  selectorValue: string | undefined;
+  boundDeviceId: string;
+  opClass: OpClass;
+  deps: McpDeps;
+  callerBrowserDevices: () => ReadonlySet<string>;
+}): Promise<CrossDeviceGrantOutcome> {
+  const { id, requestId, tool, args, selectorValue, boundDeviceId, opClass, deps, callerBrowserDevices } = params;
+  const ref = extractDeviceIdFromArgs(args);
+  const refTarget = ref ? ref.deviceId : null;
+  const trimmedSelector = selectorValue !== undefined ? selectorValue.trim() : "";
+  const hasExplicitSelector = trimmedSelector !== "";
+  const normalizedSelector = hasExplicitSelector ? normalizeDeviceId(trimmedSelector) : null;
+  const selectorTarget = hasExplicitSelector ? (normalizedSelector ?? trimmedSelector) : null;
+
+  const targetsOtherBySelector = hasExplicitSelector && selectorTarget !== boundDeviceId;
+  const targetsOtherByRef = !hasExplicitSelector && refTarget !== null && refTarget !== boundDeviceId;
+  if (!targetsOtherBySelector && !targetsOtherByRef) {
+    return { kind: "same_device" };
+  }
+
+  const grantSwitch = parseCrossDeviceGrantSwitch(deps.crossDeviceGrantEnabled);
+  const requestedCanonicalTargetId = hasExplicitSelector
+    ? normalizedSelector
+    : (refTarget !== null ? normalizeDeviceId(refTarget) : null);
+
+  const audit = (
+    decision: "allow" | "deny",
+    reason: string,
+    targetDeviceId: string | null,
+    targetStatus: CrossDeviceTargetStatusSnapshot | null,
+  ) => {
+    deps.logger.warn("mcp.tools_call.cross_device_grant", {
+      requestId,
+      sourceDeviceId: boundDeviceId,
+      targetDeviceId,
+      tool,
+      opClass,
+      switchState: grantSwitch.state,
+      decision,
+      reason,
+      targetStatus,
+      transport: "edge_mcp",
+    });
+  };
+
+  const isDeviceCredentialPrincipal =
+    deps.client?.authSource === "device_credential"
+    && normalizeDeviceId(boundDeviceId) === boundDeviceId;
+  if (!isDeviceCredentialPrincipal) {
+    audit("deny", "principal_not_eligible", requestedCanonicalTargetId, null);
+    return {
+      kind: "deny",
+      response: automationScopeViolationResponse(id, boundDeviceId, targetsOtherBySelector),
+    };
+  }
+
+  if (opClass !== "read") {
+    audit("deny", "op_not_read", requestedCanonicalTargetId, null);
+    return {
+      kind: "deny",
+      response: automationScopeViolationResponse(id, boundDeviceId, targetsOtherBySelector),
+    };
+  }
+
+  if (!grantSwitch.enabled) {
+    audit("deny", "cross_device_grant_disabled", requestedCanonicalTargetId, null);
+    return {
+      kind: "deny",
+      response: rpcResult(id, callToolResult({
+        ok: false,
+        code: "cross_device_grant_disabled",
+        message: "Cross-device read grants are disabled on this Edge deployment.",
+        retryable: false,
+        delivery_state: "not_delivered",
+        failure_layer: "edge_routing",
+        bound_device_id: boundDeviceId,
+      }, true)),
+    };
+  }
+
+  if (!deps.resolveDevice) {
+    audit("deny", "device_registry_unavailable", requestedCanonicalTargetId, null);
+    return {
+      kind: "deny",
+      response: rpcResult(id, callToolResult({
+        ok: false,
+        code: "device_registry_unavailable",
+        retryable: true,
+        delivery_state: "not_delivered",
+        failure_layer: "edge_routing",
+      }, true)),
+    };
+  }
+
+  let resolved: DeviceRouteResult;
+  try {
+    resolved = await deps.resolveDevice(hasExplicitSelector ? trimmedSelector : undefined, args);
+  } catch {
+    audit("deny", "device_registry_unavailable", requestedCanonicalTargetId, null);
+    return {
+      kind: "deny",
+      response: rpcResult(id, callToolResult({
+        ok: false,
+        code: "device_registry_unavailable",
+        retryable: true,
+        delivery_state: "not_delivered",
+        failure_layer: "edge_routing",
+      }, true)),
+    };
+  }
+
+  if (!resolved.ok) {
+    const resolvedTargetId = resolved.selected_device?.device_id
+      ? normalizeDeviceId(resolved.selected_device.device_id)
+      : requestedCanonicalTargetId;
+    audit("deny", resolved.code, resolvedTargetId, targetStatusSnapshotFromRoute(resolved));
+    return {
+      kind: "deny",
+      response: routeErrorResponse(id, args, resolved, deps.client, callerBrowserDevices()),
+    };
+  }
+
+  const resolvedTargetId = resolved.device_id ? normalizeDeviceId(resolved.device_id) : null;
+  if (!resolvedTargetId || resolvedTargetId !== resolved.device_id) {
+    audit("deny", "device_not_found", null, null);
+    return {
+      kind: "deny",
+      response: routeErrorResponse(id, args, { ok: false, code: "device_not_found" }, deps.client, callerBrowserDevices()),
+    };
+  }
+
+  if (
+    resolved.execution_fence &&
+    (resolved.execution_fence.authorization !== "active" || resolved.execution_fence.scheduling !== "enabled")
+  ) {
+    const code = resolved.execution_fence.authorization === "revoked"
+      ? "device_revoked"
+      : resolved.execution_fence.authorization === "suspended"
+        ? "device_suspended"
+        : "device_paused";
+    const deniedRoute: Extract<DeviceRouteResult, { ok: false }> = {
+      ok: false,
+      code,
+      ...(resolved.device_name ? { selected_device: { device_id: resolvedTargetId, name: resolved.device_name } } : {}),
+    };
+    audit("deny", code, resolvedTargetId, {
+      authState: resolved.execution_fence.authorization,
+      scheduling: resolved.execution_fence.scheduling,
+    });
+    return {
+      kind: "deny",
+      response: routeErrorResponse(id, args, deniedRoute, deps.client, callerBrowserDevices()),
+    };
+  }
+
+  audit(
+    "allow",
+    resolvedTargetId === boundDeviceId ? "same_device_resolved" : "granted",
+    resolvedTargetId,
+    targetStatusSnapshotFromRoute(resolved),
+  );
+  return { kind: "allow", route: resolved };
 }
 
 function routeErrorResponse(
@@ -1544,48 +1791,38 @@ export async function handleMcp(
         }, true));
       }
     }
+    const requestId = newRequestId();
+    const requestOpClass = classifyRequestOp(name, args);
     const boundAutomationDevice = deps.client?.automationDeviceId ?? null;
     let route: DeviceRouteResult;
     let usedCanonicalFastRoute = false;
     try {
       if (boundAutomationDevice) {
-        // An automation principal is scoped to exactly one enrolled device. An
-        // omitted selector routes automatically to the bound device; any explicit
-        // selector or device ref referring to a different device fails closed so
-        // the automation client can never route to or discover another device.
-        const ref = extractDeviceIdFromArgs(args);
-        const refTarget = ref ? ref.deviceId : null;
-        if (selectorValue !== undefined && selectorValue.trim() !== "") {
-          const normalizedSelector = normalizeDeviceId(selectorValue.trim());
-          const selectorTarget = normalizedSelector ?? selectorValue.trim();
-          if (selectorTarget !== boundAutomationDevice) {
-            return rpcResult(id, callToolResult({
-              ok: false,
-              code: "automation_device_scope_violation",
-              message: "This automation principal is bound to one device and cannot route to another enrolled device. Use the bound device id or omit the device selector.",
-              retryable: false,
-              delivery_state: "not_delivered",
-              failure_layer: "edge_routing",
-              bound_device_id: boundAutomationDevice,
-            }, true));
-          }
-        } else if (refTarget !== null && refTarget !== boundAutomationDevice) {
-          return rpcResult(id, callToolResult({
-            ok: false,
-            code: "automation_device_scope_violation",
-            message: "This automation principal is bound to one device and cannot route to another enrolled device via a device ref.",
-            retryable: false,
-            delivery_state: "not_delivered",
-            failure_layer: "edge_routing",
-            bound_device_id: boundAutomationDevice,
-          }, true));
+        const crossDeviceDecision = await evaluateCrossDeviceGrant({
+          id,
+          requestId,
+          tool: name,
+          args,
+          selectorValue,
+          boundDeviceId: boundAutomationDevice,
+          opClass: requestOpClass,
+          deps,
+          callerBrowserDevices: callerBrowserDeviceIds,
+        });
+        if (crossDeviceDecision.kind === "deny") {
+          return crossDeviceDecision.response;
         }
-        const fast = canonicalDeviceRouteCandidate(boundAutomationDevice, args);
-        if (fast !== null) {
-          route = fast;
-          usedCanonicalFastRoute = fast.ok;
+        if (crossDeviceDecision.kind === "allow") {
+          route = crossDeviceDecision.route;
+          usedCanonicalFastRoute = false;
         } else {
-          route = await deps.resolveDevice!(boundAutomationDevice, args);
+          const fast = canonicalDeviceRouteCandidate(boundAutomationDevice, args);
+          if (fast !== null) {
+            route = fast;
+            usedCanonicalFastRoute = fast.ok;
+          } else {
+            route = await deps.resolveDevice!(boundAutomationDevice, args);
+          }
         }
       } else {
         const fast = canonicalDeviceRouteCandidate(selectorValue, args);
@@ -1647,7 +1884,6 @@ export async function handleMcp(
     // runtimeArgs already strips device and binding fields
 
     const now = deps.now?.() ?? Date.now();
-    const requestId = newRequestId();
     const opClass = classifyRequestOp(name, runtimeArgs);
     const idempotencyKey = validRelayIdempotencyKey(runtimeArgs.idempotency_key)
       ? runtimeArgs.idempotency_key

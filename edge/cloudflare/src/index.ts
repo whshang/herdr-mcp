@@ -1384,7 +1384,8 @@ async function handleMcpRouter(request: Request, env: Env): Promise<Response> {
   // same-machine stdio shim fast path). It mints a bound `device:<id>`
   // principal — never fleet admin, never force takeover — so a stolen device
   // credential cannot mint identity, revoke devices, or approve connectors.
-  const deviceFleetPrincipal = devAuth.ok ? null : await authenticateFleetDevice(request, env);
+  const deviceFleetAuth = devAuth.ok ? null : await authenticateFleetDeviceIdentity(request, env);
+  const deviceFleetPrincipal = deviceFleetAuth?.principal ?? null;
   if (!devAuth.ok && !deviceFleetPrincipal) {
     return mcpUnauthorized(env);
   }
@@ -1436,6 +1437,7 @@ async function handleMcpRouter(request: Request, env: Env): Promise<Response> {
     const pageAssistGrants = authed?.pageAssistGrants ?? [];
     const dev = await handleMcp(parsed.value, workstationId, {
       edgeEnv: env.EDGE_ENV,
+      crossDeviceGrantEnabled: env.CROSS_DEVICE_GRANT_ENABLED,
       limits,
       client: {
         userAgent: request.headers.get("user-agent"),
@@ -1443,13 +1445,13 @@ async function handleMcpRouter(request: Request, env: Env): Promise<Response> {
         connectorId: authed?.connectorId ?? null,
         platformAccount: authed?.platformAccount ?? null,
         grantGeneration: authed?.grantGeneration ?? null,
-        authSource: deviceFleetPrincipal ? "device_credential" : authed?.source,
+        authSource: deviceFleetAuth ? deviceFleetAuth.authSource : authed?.source,
         webchatControlGrants,
         pageAssistGrants,
-        // A device credential binds routing to its own device: the shim's
-        // credential must not be usable to reach another workstation.
-        automationDeviceId: deviceFleetPrincipal
-          ? deviceFleetPrincipal.slice("device:".length)
+        // A device credential binds routing to its own device; cross-device
+        // read grants are gated by the single decision point in handleMcp.
+        automationDeviceId: deviceFleetAuth
+          ? deviceFleetAuth.deviceId
           : authed?.principalType === "automation"
             ? (authed.deviceId ?? null)
             : null,
@@ -2019,7 +2021,10 @@ async function authenticateLabelAuthority(
   return { ok: false, code: "connector_owner_device_required", status: 401 };
 }
 
-async function authenticateFleetDevice(request: Request, env: Env): Promise<string | null> {
+async function authenticateFleetDeviceIdentity(
+  request: Request,
+  env: Env,
+): Promise<{ principal: string; deviceId: string; authSource: "device_credential" | "legacy_secret" } | null> {
   const workstationId = request.headers.get("x-herdr-workstation")?.trim() ?? "";
   if (!workstationId || !/^[A-Za-z0-9_.-]{1,64}$/.test(workstationId)) return null;
   const extracted = extractLinkCredential(request);
@@ -2027,7 +2032,13 @@ async function authenticateFleetDevice(request: Request, env: Env): Promise<stri
 
   const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
   const deviceAuth = await authenticateDeviceCredential(registry, workstationId, extracted.credential);
-  if (deviceAuth.ok) return `device:${deviceAuth.device_id}`;
+  if (deviceAuth.ok) {
+    return {
+      principal: `device:${deviceAuth.device_id}`,
+      deviceId: deviceAuth.device_id,
+      authSource: "device_credential",
+    };
+  }
   if (deviceAuth.code !== "device_not_found" && deviceAuth.code !== "device_credential_missing") {
     return null;
   }
@@ -2039,10 +2050,18 @@ async function authenticateFleetDevice(request: Request, env: Env): Promise<stri
   if (!legacy.authenticate(request, workstationId, Date.now()).ok) return null;
   try {
     const registered = await ensureLegacyDeviceRegistration(registry, workstationId);
-    return `device:${registered.device_id}`;
+    return {
+      principal: `device:${registered.device_id}`,
+      deviceId: registered.device_id,
+      authSource: "legacy_secret",
+    };
   } catch {
     return null;
   }
+}
+
+async function authenticateFleetDevice(request: Request, env: Env): Promise<string | null> {
+  return (await authenticateFleetDeviceIdentity(request, env))?.principal ?? null;
 }
 
 /**
