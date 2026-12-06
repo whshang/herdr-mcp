@@ -20,12 +20,12 @@ use super::{
     GITHUB_STATUS_METHOD, LOCAL_DESCRIBE_METHOD, LOCAL_LIST_METHOD, LOCAL_LOAD_METHOD,
     ORCHESTRATION_LEASE_ACQUIRE_METHOD, ORCHESTRATION_LEASE_LIST_METHOD,
     ORCHESTRATION_LEASE_RELEASE_METHOD, ORCHESTRATION_LEASE_RENEW_METHOD, PLANNING_ADVISE_METHOD,
-    REQUEST_STATUS_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD,
-    TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD, TEXT_READ_METHOD,
-    TEXT_WRITE_METHOD, VALIDATION_ADVISE_METHOD, WORK_MEMORY_APPEND_EVIDENCE_METHOD,
-    WORK_MEMORY_APPEND_TURN_METHOD, WORK_MEMORY_BIND_METHOD, WORK_MEMORY_CHECKPOINT_PUT_METHOD,
-    WORK_MEMORY_RESUME_METHOD, WORK_MEMORY_SEARCH_METHOD, WORK_PICKUP_METHOD,
-    WORKSTATION_PREFLIGHT_METHOD, X_SEARCH_POSTS_METHOD, X_THREAD_READ_METHOD,
+    REQUEST_STATUS_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LIST_METHOD,
+    TERMINAL_READ_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
+    TEXT_READ_METHOD, TEXT_WRITE_METHOD, VALIDATION_ADVISE_METHOD,
+    WORK_MEMORY_APPEND_EVIDENCE_METHOD, WORK_MEMORY_APPEND_TURN_METHOD, WORK_MEMORY_BIND_METHOD,
+    WORK_MEMORY_CHECKPOINT_PUT_METHOD, WORK_MEMORY_RESUME_METHOD, WORK_MEMORY_SEARCH_METHOD,
+    WORK_PICKUP_METHOD, WORKSTATION_PREFLIGHT_METHOD, X_SEARCH_POSTS_METHOD, X_THREAD_READ_METHOD,
 };
 use crate::prompt::{
     AGENT_TASK_ACK_METHOD, AGENT_TASK_DISPATCH_METHOD, AGENT_TASK_INBOX_METHOD,
@@ -1418,22 +1418,22 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Start a runtime-owned terminal on the built-in local Herdr Core backend ('core') or a registered local Rex endpoint (config.terminals.rex alias via com.superlogical.terminal.shell verified against block_creator.list) with explicit argv and canonical cwd, persisting a durable creation receipt. Labels never authorize ownership. wait=true and keep=true are refused; other backends and missing backend_instance fail closed with write_refused. Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
+            "description": "Start a runtime-owned terminal on the built-in local Herdr Core backend ('core'), a registered local Rex endpoint (config.terminals.rex alias via com.superlogical.terminal.shell verified against block_creator.list), or a registered local tmux endpoint (config.terminals.tmux alias via 'tmux -N -S <socket>' without starting a server) with explicit bounded argv and canonical cwd, persisting a durable creation receipt. Labels never authorize ownership. wait=true and keep=true are refused; other backends and missing backend_instance fail closed with write_refused. Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
-                    "backend_instance": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Required explicit endpoint selector: 'core' or a registered config.terminals.rex alias; omitted or unsupported backends fail closed with write_refused."},
+                    "backend_instance": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Required explicit endpoint selector: 'core', a registered config.terminals.rex alias, or a registered config.terminals.tmux alias; omitted or unsupported backends fail closed with write_refused."},
                     "argv": {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": 64,
                         "items": {"type": "string", "maxLength": 4096},
-                        "description": "Executable and arguments (no raw shell line string; on Rex runs directly with shell='none')."
+                        "description": "Executable and arguments (no raw shell line string; on Rex runs directly with shell='none'; on tmux runs via direct execvp argv without shell fallback)."
                     },
                     "cwd": {"type": "string", "minLength": 1, "maxLength": 4096, "description": "Existing non-credential directory path."},
                     "name": {"type": ["string", "null"], "maxLength": 128},
                     "label": {"type": ["string", "null"], "maxLength": 128, "description": "Optional Rex block/window label (Rex only)."},
-                    "session_id": {"type": ["string", "null"], "maxLength": 128, "description": "Optional existing canonical Rex session ('session:<uuid>') to open a non-focused window in; omitted creates an isolated Rex session (Rex only)."},
+                    "session_id": {"type": ["string", "null"], "maxLength": 128, "description": "Optional existing canonical session ('session:<uuid>' on Rex, '$<digits>' on tmux) to open a detached window in; omitted creates an isolated detached session."},
                     "session_label": {"type": ["string", "null"], "maxLength": 128, "description": "Optional label for a newly created Rex session when session_id is omitted (Rex only)."},
                     "labels": {"type": ["object", "null"], "additionalProperties": {"type": "string", "maxLength": 128}, "description": "Optional Core terminal labels (Core only; never grants ownership)."},
                     "expected_generation": {"type": ["string", "null"], "maxLength": 256},
@@ -1449,17 +1449,17 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Send text to a runtime-created terminal verified by durable creation receipt. On Core: conditional send requiring 'if' ('idle'|'working'), rejecting non-OSC-7501 terminals and stale core_ref_v1 generations. On Rex: UNCONDITIONAL text write or paste (Rex has no 'if' equivalent; passing 'if' is refused), requiring an explicit 'backend_instance' selector and canonical target or rex_ref_v1; endpoint generation and block placement are verified on the same attach connection before sending, returning a three-state receipt (sent/not_sent/unknown) where disconnect, server restart, or detached block always returns unknown and never resends. Labels never authorize writes; user blocks are refused. Locks force=false and wait=false, respects HERDR_MCP_READONLY, fallback_allowed=false.",
+            "description": "Send text to a runtime-created terminal verified by durable creation receipt. On Core: conditional send requiring 'if' ('idle'|'working'), rejecting non-OSC-7501 terminals and stale core_ref_v1 generations. On Rex: UNCONDITIONAL text write or paste (Rex has no 'if' equivalent; passing 'if' is refused), requiring an explicit 'backend_instance' selector and canonical target or rex_ref_v1; endpoint generation and block placement are verified on the same attach connection before sending. On tmux: literal text send ('send-keys -l') with no implicit Enter (rejects control chars/newlines and 'if'), verifying durable creation receipt, live endpoint generation, and pane identity atomically via 'if-shell -F' before sending; user panes without a receipt are refused (creation_receipt_missing). Locks force=false and wait=false, respects HERDR_MCP_READONLY, fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
-                    "backend_instance": {"type": ["string", "null"], "maxLength": 64, "description": "Required explicit registered alias for Rex unconditional sends; optional for Core when target/terminal_ref identifies Core."},
-                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'core:<address>' or 'rex:session:<uuid>/block:<uuid>' (human label selectors are refused for writes)."},
-                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Fresh generation-bound 'core_ref_v1|...' or 'rex_ref_v1|...' reference; stale endpoint_generation is refused for write."},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64, "description": "Required explicit registered alias for Rex unconditional sends; optional for Core/tmux when target/terminal_ref uniquely identifies the endpoint."},
+                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'core:<address>', 'rex:session:<uuid>/block:<uuid>', or 'tmux:%<digits>' (human selectors are refused for writes)."},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Fresh generation-bound 'core_ref_v1|...', 'rex_ref_v1|...', or 'tmux_ref_v1|...' reference; stale endpoint_generation is refused for write."},
                     "expected_generation": {"type": ["string", "null"], "maxLength": 256},
                     "text": {"type": "string", "minLength": 1, "maxLength": 65536},
                     "mode": {"type": ["string", "null"], "enum": ["write", "paste", null], "description": "Rex send mode: 'write' (default, block.method write) or 'paste' (block.event paste)."},
-                    "if": {"type": ["string", "null"], "enum": ["idle", "working", null], "description": "Required on Core ('idle' or 'working'); unsupported and refused on Rex because Rex has no conditional send equivalent."},
+                    "if": {"type": ["string", "null"], "enum": ["idle", "working", null], "description": "Required on Core ('idle' or 'working'); unsupported and refused on Rex and tmux."},
                     "force": {"type": ["boolean", "null"], "enum": [false, null]},
                     "wait": {"type": ["boolean", "null"], "enum": [false, null]}
                 },
@@ -1472,7 +1472,7 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Send approved named keys to a runtime-created Herdr Core terminal verified by durable creation receipt ({core_id, address, created_ms, op_id}). Rejects stale core_ref_v1 endpoint generations, requires explicit allow_submit=true for submit keys (enter/return/ctrl+m/ctrl+j) and allow_interrupt=true for interrupt keys (ctrl+c/ctrl+d/ctrl+z/ctrl+\\), respects HERDR_MCP_READONLY. Non-Core backends fail closed with write_refused. fallback_allowed=false.",
+            "description": "Send approved named keys to a runtime-created Herdr Core terminal or tmux pane verified by durable creation receipt. Rejects stale endpoint generations and user objects without a receipt (creation_receipt_missing), requires explicit allow_submit=true for submit keys (enter/return/ctrl+m/ctrl+j) and allow_interrupt=true for interrupt keys (ctrl+c/ctrl+d/ctrl+z/ctrl+\\), respects HERDR_MCP_READONLY. Other backends fail closed with write_refused. fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
@@ -1490,6 +1490,24 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                     "allow_interrupt": {"type": ["boolean", "null"]}
                 },
                 "required": ["keys"],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": TERMINAL_KILL_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "write",
+            "description": "Kill (clean up) a runtime-created tmux pane verified by durable creation receipt ({endpoint_identity, endpoint_generation, pane_id, pane_pid, op_id}). Verifies endpoint generation and pane identity atomically via 'if-shell -F' before 'kill-pane', refuses user panes (creation_receipt_missing), never touches other panes on the same socket, and marks the receipt reclaimed. Bare calls and other backends fail closed with write_refused. Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"]},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64},
+                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'tmux:%<digits>' (human selectors are refused)."},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Fresh generation-bound 'tmux_ref_v1|...' reference."},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256}
+                },
+                "required": [],
                 "empty": false
             }
         }),
