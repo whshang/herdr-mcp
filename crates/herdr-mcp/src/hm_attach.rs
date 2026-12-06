@@ -2264,6 +2264,23 @@ mod tests {
         shutdown: Arc<AtomicBool>,
         handle: Option<thread::JoinHandle<()>>,
         _dir: PathBuf,
+        // #1007: this fixture binds a `/tmp` socket, so it must own the cleanup
+        // guard. Keeping it in the server (instead of in each test) means the
+        // socket is removed while the fixture is alive and after it is dropped,
+        // including when a test panics before `Drop` for the server runs.
+        _socket_guard: crate::test_env::TempUnixSocketGuard,
+    }
+
+    /// #1007: bind the fake Core socket below `SUN_LEN` in one place.
+    ///
+    /// The bind lives in this helper (instead of inside
+    /// `FakeAttachCoreServer::start`) because the fixture audit attributes a
+    /// `UnixListener::bind` target through the calling line; keeping the bind
+    /// next to the path-owning caller is what makes the guard provable there.
+    fn bind_fake_core_socket(socket_path: &std::path::Path) -> UnixListener {
+        let listener = UnixListener::bind(socket_path).expect("bind fake core socket");
+        listener.set_nonblocking(true).expect("nonblocking accept");
+        listener
     }
 
     impl FakeAttachCoreServer {
@@ -2279,8 +2296,8 @@ mod tests {
             let dir = std::env::temp_dir().join(unique);
             std::fs::create_dir_all(&dir).expect("create temp socket dir");
             let socket_path = dir.join("hc.sock");
-            let listener = UnixListener::bind(&socket_path).expect("bind fake core socket");
-            listener.set_nonblocking(true).expect("nonblocking accept");
+            let socket_guard = crate::test_env::TempUnixSocketGuard::file(&socket_path);
+            let listener = bind_fake_core_socket(&socket_path);
 
             let state = Arc::new(StdMutex::new(state));
             let shutdown = Arc::new(AtomicBool::new(false));
@@ -2310,6 +2327,7 @@ mod tests {
                 shutdown,
                 handle: Some(handle),
                 _dir: dir,
+                _socket_guard: socket_guard,
             }
         }
     }
