@@ -1,19 +1,9 @@
 /**
  * attach-stream.ts — Edge `attach_stream_v1` schema, capability negotiation,
- * error/close reason table, and strict frame encode/decode/validation.
+ * error/close reason table, and strict canonical frame encode/decode/validation.
  *
  * Wire-identical TypeScript counterpart of `crates/herdr-relay/src/attach_stream.rs`,
- * driven by the shared fixture `tests/fixtures/attach-stream-v1-shared.json`.
- * Pure schema & validation layer only: owns no WebSocket, Durable Object,
- * Link transport, or Core socket wiring (those land in slices A6-1+).
- *
- * Simplified personal-use ownership model (per H1-A6 decisions):
- * - Single owner principal; auth reuses existing owner OAuth session and
- *   existing device credential/route/revocation.
- * - Read/observe works on all terminals; write is restricted to herdr-mcp-created
- *   (receipt) terminals with a single writer lease at a time.
- * - Enabled by default with one global kill switch (`edge_enabled`); no
- *   multi-user grant, role-table, or canary cohort schemas.
+ * locked by `tests/fixtures/attach-stream-v1-shared.json`.
  */
 
 import {
@@ -24,7 +14,7 @@ import {
 import type { DeliveryState } from "./canonical-imports.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constants & Hard Caps
+// Constants, Enums & Hard Caps
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const ATTACH_STREAM_PROTOCOL_VERSION = 1 as const;
@@ -52,162 +42,99 @@ export const MAX_FACTS_REASON_LEN = 128;
 const CANONICAL_MAX_DEPTH = 16;
 const CHECKSUM_PREFIX = "crc32:";
 const CHECKSUM_RE = /^crc32:[0-9a-f]{8}$/;
-const STREAM_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
-const OBJECT_GEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
-const TERMINAL_ADDR_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
+const ID_NO_SLASH_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+const ID_WITH_SLASH_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 const STRICT_UINT_RE = /^(?:0|[1-9][0-9]*)$/;
 const I32_MIN = -2_147_483_648;
 const I32_MAX = 2_147_483_647;
 const U16_MAX = 65_535;
 
 export const ATTACH_FRAME_KINDS = [
-  "DATA",
-  "RESIZE",
-  "FOCUS",
-  "CREDIT",
-  "CLOSE",
-  "OUTPUT",
-  "FACTS",
-  "GAP",
+  "DATA", "RESIZE", "FOCUS", "CREDIT", "CLOSE", "OUTPUT", "FACTS", "GAP",
 ] as const;
 export type AttachFrameKind = (typeof ATTACH_FRAME_KINDS)[number];
 
 export const ATTACH_DIRECTIONS = ["client_to_link", "link_to_client"] as const;
 export type AttachDirection = (typeof ATTACH_DIRECTIONS)[number];
 
-export const CLIENT_TO_LINK_KINDS = [
-  "DATA",
-  "RESIZE",
-  "FOCUS",
-  "CREDIT",
-  "CLOSE",
-] as const;
-export const LINK_TO_CLIENT_KINDS = [
-  "OUTPUT",
-  "RESIZE",
-  "FACTS",
-  "CLOSE",
-  "GAP",
-] as const;
-
-const CLIENT_TO_LINK_KIND_SET: ReadonlySet<string> = new Set(CLIENT_TO_LINK_KINDS);
-const LINK_TO_CLIENT_KIND_SET: ReadonlySet<string> = new Set(LINK_TO_CLIENT_KINDS);
-const ATTACH_FRAME_KIND_SET: ReadonlySet<string> = new Set(ATTACH_FRAME_KINDS);
+export const CLIENT_TO_LINK_KINDS = ["DATA", "RESIZE", "FOCUS", "CREDIT", "CLOSE"] as const;
+export const LINK_TO_CLIENT_KINDS = ["OUTPUT", "RESIZE", "FACTS", "CLOSE", "GAP"] as const;
 
 export const ATTACH_STREAM_MODES = ["writer", "observer"] as const;
 export type AttachStreamMode = (typeof ATTACH_STREAM_MODES)[number];
 
-export const ATTACH_OUTPUT_STAGES = [
-  "initial_paint",
-  "replacement_paint",
-  "live",
-] as const;
+export const ATTACH_OUTPUT_STAGES = ["initial_paint", "replacement_paint", "live"] as const;
 export type AttachOutputStage = (typeof ATTACH_OUTPUT_STAGES)[number];
 
-export const ATTACH_GAP_REASONS = [
-  "possible_output_gap",
-  "screen_inexact",
-] as const;
+export const ATTACH_GAP_REASONS = ["possible_output_gap", "screen_inexact"] as const;
 export type AttachGapReason = (typeof ATTACH_GAP_REASONS)[number];
 
-export type AttachTerminalState = "live" | "finished";
-export type AttachScreenExactness = "exact" | "inexact";
+const DELIVERY_STATES = ["not_delivered", "delivery_unknown", "delivered"] as const;
+const TERMINAL_STATES = ["live", "finished"] as const;
+const SCREEN_EXACTNESS_VALUES = ["exact", "inexact"] as const;
+export type AttachTerminalState = (typeof TERMINAL_STATES)[number];
+export type AttachScreenExactness = (typeof SCREEN_EXACTNESS_VALUES)[number];
 
 export const ATTACH_VALIDATION_CODES = [
-  "not_json",
-  "not_object",
-  "missing_header",
-  "invalid_header",
-  "missing_payload",
-  "invalid_payload",
-  "missing_version",
-  "unsupported_version",
-  "missing_kind",
-  "unknown_kind",
-  "missing_stream_id",
-  "invalid_stream_id",
-  "stream_id_mismatch",
-  "missing_seq",
-  "invalid_seq",
-  "seq_regression",
-  "missing_direction",
-  "invalid_direction",
-  "invalid_direction_for_kind",
-  "direction_mismatch",
-  "missing_object_generation",
-  "invalid_object_generation",
-  "generation_mismatch",
-  "missing_length",
-  "invalid_length",
-  "length_mismatch",
-  "missing_checksum",
-  "invalid_checksum",
-  "checksum_mismatch",
-  "frame_too_large",
-  "payload_too_large",
-  "unknown_field",
-  "invalid_base64",
-  "invalid_enum",
-  "invalid_number",
-  "invalid_boolean",
-  "invalid_string",
+  "not_json", "not_object", "missing_header", "invalid_header", "missing_payload", "invalid_payload",
+  "missing_version", "unsupported_version", "missing_kind", "unknown_kind", "missing_stream_id",
+  "invalid_stream_id", "stream_id_mismatch", "missing_seq", "invalid_seq", "seq_regression",
+  "missing_direction", "invalid_direction", "invalid_direction_for_kind", "direction_mismatch",
+  "missing_object_generation", "invalid_object_generation", "generation_mismatch", "missing_length",
+  "invalid_length", "length_mismatch", "missing_checksum", "invalid_checksum", "checksum_mismatch",
+  "frame_too_large", "payload_too_large", "unknown_field", "invalid_base64", "invalid_enum",
+  "invalid_number", "invalid_boolean", "invalid_string",
 ] as const;
 export type AttachValidationCode = (typeof ATTACH_VALIDATION_CODES)[number];
 
-const HEADER_FIELD_SET: ReadonlySet<string> = new Set([
-  "version",
-  "kind",
-  "stream_id",
-  "seq",
-  "direction",
-  "object_generation",
-  "length",
-  "checksum",
-]);
+const KIND_SET: ReadonlySet<string> = new Set(ATTACH_FRAME_KINDS);
+const DIRECTION_SET: ReadonlySet<string> = new Set(ATTACH_DIRECTIONS);
+const C2L_KIND_SET: ReadonlySet<string> = new Set(CLIENT_TO_LINK_KINDS);
+const L2C_KIND_SET: ReadonlySet<string> = new Set(LINK_TO_CLIENT_KINDS);
+const STREAM_MODE_SET: ReadonlySet<string> = new Set(ATTACH_STREAM_MODES);
+const OUTPUT_STAGE_SET: ReadonlySet<string> = new Set(ATTACH_OUTPUT_STAGES);
+const GAP_REASON_SET: ReadonlySet<string> = new Set(ATTACH_GAP_REASONS);
+const DELIVERY_STATE_SET: ReadonlySet<string> = new Set(DELIVERY_STATES);
+const TERMINAL_STATE_SET: ReadonlySet<string> = new Set(TERMINAL_STATES);
+const SCREEN_EXACTNESS_SET: ReadonlySet<string> = new Set(SCREEN_EXACTNESS_VALUES);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Error / Close Reason Table
+// Error / Close Reason Table (single static projection)
 // ─────────────────────────────────────────────────────────────────────────────
 
-export type AttachErrorCategory =
-  | "lifecycle"
-  | "capability"
-  | "auth"
-  | "ownership"
-  | "protocol"
-  | "capacity"
-  | "transport"
-  | "core";
+const ERROR_ROWS = [
+  ["client_detach", "lifecycle", "delivered", false, 1000],
+  ["idle_timeout", "lifecycle", "delivered", true, 1000],
+  ["expired", "lifecycle", "delivered", true, 1000],
+  ["disabled", "lifecycle", "not_delivered", false, 1008],
+  ["terminal_finished", "lifecycle", "delivered", false, 1000],
+  ["runtime_capability_unsupported", "capability", "not_delivered", false, 1008],
+  ["unknown_capability", "capability", "not_delivered", false, 1008],
+  ["capability_negotiation_failed", "capability", "not_delivered", false, 1008],
+  ["auth_rejected", "auth", "not_delivered", false, 1008],
+  ["device_revoked", "auth", "not_delivered", false, 1008],
+  ["device_route_unverified", "auth", "not_delivered", false, 1008],
+  ["write_refused", "ownership", "not_delivered", false, 1008],
+  ["attach_writer_busy", "ownership", "not_delivered", false, 1008],
+  ["protocol_violation", "protocol", "not_delivered", false, 1008],
+  ["unknown_kind", "protocol", "not_delivered", false, 1008],
+  ["frame_too_large", "protocol", "not_delivered", false, 1009],
+  ["generation_mismatch", "protocol", "not_delivered", false, 1008],
+  ["seq_regression", "protocol", "not_delivered", false, 1008],
+  ["stream_id_mismatch", "protocol", "not_delivered", false, 1008],
+  ["edge_limit", "capacity", "not_delivered", true, 1013],
+  ["credit_exhausted", "capacity", "not_delivered", true, 1013],
+  ["workstation_offline", "transport", "not_delivered", true, 1013],
+  ["link_disconnected", "transport", "delivery_unknown", false, 1011],
+  ["transport_error", "transport", "delivery_unknown", false, 1011],
+  ["core_not_found", "core", "not_delivered", false, 1008],
+  ["core_unavailable", "core", "not_delivered", true, 1013],
+  ["core_needs_framed", "core", "not_delivered", false, 1008],
+  ["internal_error", "transport", "delivery_unknown", false, 1011],
+] as const;
 
-export type AttachErrorCode =
-  | "client_detach"
-  | "idle_timeout"
-  | "expired"
-  | "disabled"
-  | "terminal_finished"
-  | "runtime_capability_unsupported"
-  | "unknown_capability"
-  | "capability_negotiation_failed"
-  | "auth_rejected"
-  | "device_revoked"
-  | "device_route_unverified"
-  | "write_refused"
-  | "attach_writer_busy"
-  | "protocol_violation"
-  | "unknown_kind"
-  | "frame_too_large"
-  | "generation_mismatch"
-  | "seq_regression"
-  | "stream_id_mismatch"
-  | "edge_limit"
-  | "credit_exhausted"
-  | "workstation_offline"
-  | "link_disconnected"
-  | "transport_error"
-  | "core_not_found"
-  | "core_unavailable"
-  | "core_needs_framed"
-  | "internal_error";
+export type AttachErrorCode = (typeof ERROR_ROWS)[number][0];
+export type AttachErrorCategory = (typeof ERROR_ROWS)[number][1];
 
 export interface AttachErrorSpec {
   readonly code: AttachErrorCode;
@@ -218,36 +145,16 @@ export interface AttachErrorSpec {
   readonly ws_close_code: number;
 }
 
-export const ATTACH_ERROR_TABLE: readonly AttachErrorSpec[] = [
-  { code: "client_detach", category: "lifecycle", default_delivery_state: "delivered", retryable: false, closes_stream: true, ws_close_code: 1000 },
-  { code: "idle_timeout", category: "lifecycle", default_delivery_state: "delivered", retryable: true, closes_stream: true, ws_close_code: 1000 },
-  { code: "expired", category: "lifecycle", default_delivery_state: "delivered", retryable: true, closes_stream: true, ws_close_code: 1000 },
-  { code: "disabled", category: "lifecycle", default_delivery_state: "not_delivered", retryable: false, closes_stream: true, ws_close_code: 1008 },
-  { code: "terminal_finished", category: "lifecycle", default_delivery_state: "delivered", retryable: false, closes_stream: true, ws_close_code: 1000 },
-  { code: "runtime_capability_unsupported", category: "capability", default_delivery_state: "not_delivered", retryable: false, closes_stream: true, ws_close_code: 1008 },
-  { code: "unknown_capability", category: "capability", default_delivery_state: "not_delivered", retryable: false, closes_stream: true, ws_close_code: 1008 },
-  { code: "capability_negotiation_failed", category: "capability", default_delivery_state: "not_delivered", retryable: false, closes_stream: true, ws_close_code: 1008 },
-  { code: "auth_rejected", category: "auth", default_delivery_state: "not_delivered", retryable: false, closes_stream: true, ws_close_code: 1008 },
-  { code: "device_revoked", category: "auth", default_delivery_state: "not_delivered", retryable: false, closes_stream: true, ws_close_code: 1008 },
-  { code: "device_route_unverified", category: "auth", default_delivery_state: "not_delivered", retryable: false, closes_stream: true, ws_close_code: 1008 },
-  { code: "write_refused", category: "ownership", default_delivery_state: "not_delivered", retryable: false, closes_stream: true, ws_close_code: 1008 },
-  { code: "attach_writer_busy", category: "ownership", default_delivery_state: "not_delivered", retryable: false, closes_stream: true, ws_close_code: 1008 },
-  { code: "protocol_violation", category: "protocol", default_delivery_state: "not_delivered", retryable: false, closes_stream: true, ws_close_code: 1008 },
-  { code: "unknown_kind", category: "protocol", default_delivery_state: "not_delivered", retryable: false, closes_stream: true, ws_close_code: 1008 },
-  { code: "frame_too_large", category: "protocol", default_delivery_state: "not_delivered", retryable: false, closes_stream: true, ws_close_code: 1009 },
-  { code: "generation_mismatch", category: "protocol", default_delivery_state: "not_delivered", retryable: false, closes_stream: true, ws_close_code: 1008 },
-  { code: "seq_regression", category: "protocol", default_delivery_state: "not_delivered", retryable: false, closes_stream: true, ws_close_code: 1008 },
-  { code: "stream_id_mismatch", category: "protocol", default_delivery_state: "not_delivered", retryable: false, closes_stream: true, ws_close_code: 1008 },
-  { code: "edge_limit", category: "capacity", default_delivery_state: "not_delivered", retryable: true, closes_stream: true, ws_close_code: 1013 },
-  { code: "credit_exhausted", category: "capacity", default_delivery_state: "not_delivered", retryable: true, closes_stream: true, ws_close_code: 1013 },
-  { code: "workstation_offline", category: "transport", default_delivery_state: "not_delivered", retryable: true, closes_stream: true, ws_close_code: 1013 },
-  { code: "link_disconnected", category: "transport", default_delivery_state: "delivery_unknown", retryable: false, closes_stream: true, ws_close_code: 1011 },
-  { code: "transport_error", category: "transport", default_delivery_state: "delivery_unknown", retryable: false, closes_stream: true, ws_close_code: 1011 },
-  { code: "core_not_found", category: "core", default_delivery_state: "not_delivered", retryable: false, closes_stream: true, ws_close_code: 1008 },
-  { code: "core_unavailable", category: "core", default_delivery_state: "not_delivered", retryable: true, closes_stream: true, ws_close_code: 1013 },
-  { code: "core_needs_framed", category: "core", default_delivery_state: "not_delivered", retryable: false, closes_stream: true, ws_close_code: 1008 },
-  { code: "internal_error", category: "transport", default_delivery_state: "delivery_unknown", retryable: false, closes_stream: true, ws_close_code: 1011 },
-] as const;
+export const ATTACH_ERROR_TABLE: readonly AttachErrorSpec[] = ERROR_ROWS.map(
+  ([code, category, default_delivery_state, retryable, ws_close_code]) => ({
+    code,
+    category,
+    default_delivery_state,
+    retryable,
+    closes_stream: true,
+    ws_close_code,
+  }),
+);
 
 const ATTACH_ERROR_BY_CODE: ReadonlyMap<string, AttachErrorSpec> = new Map(
   ATTACH_ERROR_TABLE.map((entry) => [entry.code, entry]),
@@ -281,14 +188,41 @@ export function isKindAllowedForDirection(
   kind: AttachFrameKind,
   direction: AttachDirection,
 ): boolean {
-  return direction === "client_to_link"
-    ? CLIENT_TO_LINK_KIND_SET.has(kind)
-    : LINK_TO_CLIENT_KIND_SET.has(kind);
+  return direction === "client_to_link" ? C2L_KIND_SET.has(kind) : L2C_KIND_SET.has(kind);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Capability Token & Negotiation (fail-closed)
 // ─────────────────────────────────────────────────────────────────────────────
+
+const CAP_INT_PARAMS = [
+  {
+    key: "max_frame",
+    field: "max_frame_bytes",
+    min: MIN_ATTACH_FRAME_BYTES,
+    max: ABSOLUTE_MAX_ATTACH_FRAME_BYTES,
+    def: DEFAULT_MAX_ATTACH_FRAME_BYTES,
+  },
+  {
+    key: "max_input_bps",
+    field: "max_input_bps",
+    min: MIN_INPUT_RATE_BPS,
+    max: ABSOLUTE_MAX_INPUT_RATE_BPS,
+    def: DEFAULT_MAX_INPUT_RATE_BPS,
+  },
+  {
+    key: "max_streams",
+    field: "max_streams",
+    min: 1,
+    max: ABSOLUTE_MAX_CONCURRENT_STREAMS,
+    def: DEFAULT_MAX_CONCURRENT_STREAMS,
+  },
+] as const;
+
+type CapIntField = (typeof CAP_INT_PARAMS)[number]["field"];
+const CAP_INT_BY_KEY = new Map<string, (typeof CAP_INT_PARAMS)[number]>(
+  CAP_INT_PARAMS.map((spec) => [spec.key, spec]),
+);
 
 export interface AttachCapabilityToken {
   version: typeof ATTACH_STREAM_PROTOCOL_VERSION;
@@ -299,12 +233,10 @@ export interface AttachCapabilityToken {
 }
 
 export interface AttachNegotiationPolicy {
-  /** Single global kill switch (enabled by default per personal-use decision). */
   edge_enabled: boolean;
   max_frame_bytes: number;
   max_input_bps: number;
   max_streams: number;
-  /** Phase 1 does not provide a lossless output cursor. */
   output_cursor: boolean;
   max_lifetime_ms: number;
   idle_timeout_ms: number;
@@ -350,14 +282,14 @@ export function defaultAttachCapabilityToken(): AttachCapabilityToken {
 }
 
 export function formatAttachCapabilityToken(cap: AttachCapabilityToken): string {
-  return `${ATTACH_STREAM_CAPABILITY_NAME};max_frame=${cap.max_frame_bytes};max_input_bps=${cap.max_input_bps};max_streams=${cap.max_streams};output_cursor=${cap.output_cursor ? 1 : 0}`;
+  const intParts = CAP_INT_PARAMS.map((spec) => `${spec.key}=${cap[spec.field]}`).join(";");
+  return `${ATTACH_STREAM_CAPABILITY_NAME};${intParts};output_cursor=${cap.output_cursor ? 1 : 0}`;
 }
 
 function parseStrictUint(raw: string): number | null {
   if (!STRICT_UINT_RE.test(raw)) return null;
   const num = Number(raw);
-  if (!Number.isSafeInteger(num)) return null;
-  return num;
+  return Number.isSafeInteger(num) ? num : null;
 }
 
 export function parseAttachCapabilityToken(token: string): CapabilityParseResult {
@@ -372,16 +304,10 @@ export function parseAttachCapabilityToken(token: string): CapabilityParseResult
   const parts = token.split(";");
   const name = parts[0] ?? "";
   if (name !== ATTACH_STREAM_CAPABILITY_NAME) {
-    return {
-      ok: false,
-      code: "unknown_capability",
-      reason: `unknown attach capability '${name}'`,
-    };
+    return { ok: false, code: "unknown_capability", reason: `unknown attach capability '${name}'` };
   }
 
-  let maxFrameBytes: number | undefined;
-  let maxInputBps: number | undefined;
-  let maxStreams: number | undefined;
+  const parsedInts: Partial<Record<CapIntField, number>> = {};
   let outputCursor: boolean | undefined;
 
   for (let i = 1; i < parts.length; i += 1) {
@@ -396,82 +322,53 @@ export function parseAttachCapabilityToken(token: string): CapabilityParseResult
     }
     const key = segment.slice(0, eq);
     const val = segment.slice(eq + 1);
-    switch (key) {
-      case "max_frame": {
-        if (maxFrameBytes !== undefined) {
-          return { ok: false, code: "capability_negotiation_failed", reason: "duplicate max_frame parameter" };
-        }
-        const parsed = parseStrictUint(val);
-        if (parsed === null || parsed < MIN_ATTACH_FRAME_BYTES || parsed > ABSOLUTE_MAX_ATTACH_FRAME_BYTES) {
-          return {
-            ok: false,
-            code: "capability_negotiation_failed",
-            reason: `max_frame outside ${MIN_ATTACH_FRAME_BYTES}..=${ABSOLUTE_MAX_ATTACH_FRAME_BYTES}`,
-          };
-        }
-        maxFrameBytes = parsed;
-        break;
-      }
-      case "max_input_bps": {
-        if (maxInputBps !== undefined) {
-          return { ok: false, code: "capability_negotiation_failed", reason: "duplicate max_input_bps parameter" };
-        }
-        const parsed = parseStrictUint(val);
-        if (parsed === null || parsed < MIN_INPUT_RATE_BPS || parsed > ABSOLUTE_MAX_INPUT_RATE_BPS) {
-          return {
-            ok: false,
-            code: "capability_negotiation_failed",
-            reason: `max_input_bps outside ${MIN_INPUT_RATE_BPS}..=${ABSOLUTE_MAX_INPUT_RATE_BPS}`,
-          };
-        }
-        maxInputBps = parsed;
-        break;
-      }
-      case "max_streams": {
-        if (maxStreams !== undefined) {
-          return { ok: false, code: "capability_negotiation_failed", reason: "duplicate max_streams parameter" };
-        }
-        const parsed = parseStrictUint(val);
-        if (parsed === null || parsed < 1 || parsed > ABSOLUTE_MAX_CONCURRENT_STREAMS) {
-          return {
-            ok: false,
-            code: "capability_negotiation_failed",
-            reason: `max_streams outside 1..=${ABSOLUTE_MAX_CONCURRENT_STREAMS}`,
-          };
-        }
-        maxStreams = parsed;
-        break;
-      }
-      case "output_cursor": {
-        if (outputCursor !== undefined) {
-          return { ok: false, code: "capability_negotiation_failed", reason: "duplicate output_cursor parameter" };
-        }
-        if (val === "0") {
-          outputCursor = false;
-        } else if (val === "1") {
-          outputCursor = true;
-        } else {
-          return {
-            ok: false,
-            code: "capability_negotiation_failed",
-            reason: "output_cursor must be 0 or 1",
-          };
-        }
-        break;
-      }
-      default:
+    const intSpec = CAP_INT_BY_KEY.get(key);
+    if (intSpec) {
+      if (parsedInts[intSpec.field] !== undefined) {
         return {
           ok: false,
-          code: "unknown_capability",
-          reason: `unknown attach capability parameter '${key}'`,
+          code: "capability_negotiation_failed",
+          reason: `duplicate ${key} parameter`,
         };
+      }
+      const parsed = parseStrictUint(val);
+      if (parsed === null || parsed < intSpec.min || parsed > intSpec.max) {
+        return {
+          ok: false,
+          code: "capability_negotiation_failed",
+          reason: `${key} outside ${intSpec.min}..=${intSpec.max}`,
+        };
+      }
+      parsedInts[intSpec.field] = parsed;
+    } else if (key === "output_cursor") {
+      if (outputCursor !== undefined) {
+        return {
+          ok: false,
+          code: "capability_negotiation_failed",
+          reason: "duplicate output_cursor parameter",
+        };
+      }
+      if (val !== "0" && val !== "1") {
+        return {
+          ok: false,
+          code: "capability_negotiation_failed",
+          reason: "output_cursor must be 0 or 1",
+        };
+      }
+      outputCursor = val === "1";
+    } else {
+      return {
+        ok: false,
+        code: "unknown_capability",
+        reason: `unknown attach capability parameter '${key}'`,
+      };
     }
   }
 
   if (
-    maxFrameBytes === undefined ||
-    maxInputBps === undefined ||
-    maxStreams === undefined ||
+    parsedInts.max_frame_bytes === undefined ||
+    parsedInts.max_input_bps === undefined ||
+    parsedInts.max_streams === undefined ||
     outputCursor === undefined
   ) {
     return {
@@ -485,9 +382,9 @@ export function parseAttachCapabilityToken(token: string): CapabilityParseResult
     ok: true,
     capability: {
       version: ATTACH_STREAM_PROTOCOL_VERSION,
-      max_frame_bytes: maxFrameBytes,
-      max_input_bps: maxInputBps,
-      max_streams: maxStreams,
+      max_frame_bytes: parsedInts.max_frame_bytes,
+      max_input_bps: parsedInts.max_input_bps,
+      max_streams: parsedInts.max_streams,
       output_cursor: outputCursor,
     },
   };
@@ -496,6 +393,28 @@ export function parseAttachCapabilityToken(token: string): CapabilityParseResult
 function isAttachStreamNamespace(token: string): boolean {
   const head = token.split(";", 1)[0] ?? "";
   return head === "attach_stream" || head.startsWith("attach_stream_");
+}
+
+function parseSingleCapability(
+  tokens: readonly string[],
+  filterNamespace: boolean,
+  missingReason: string,
+  dupReason: string,
+): CapabilityParseResult {
+  let found: AttachCapabilityToken | undefined;
+  for (const token of tokens) {
+    if (filterNamespace && !isAttachStreamNamespace(token)) continue;
+    const parsed = parseAttachCapabilityToken(token);
+    if (!parsed.ok) return parsed;
+    if (found !== undefined) {
+      return { ok: false, code: "capability_negotiation_failed", reason: dupReason };
+    }
+    found = parsed.capability;
+  }
+  if (found === undefined) {
+    return { ok: false, code: "runtime_capability_unsupported", reason: missingReason };
+  }
+  return { ok: true, capability: found };
 }
 
 export function negotiateAttachCapabilities(
@@ -511,22 +430,14 @@ export function negotiateAttachCapabilities(
     };
   }
 
-  if (
-    !Number.isSafeInteger(policy.max_frame_bytes) ||
-    policy.max_frame_bytes < MIN_ATTACH_FRAME_BYTES ||
-    policy.max_frame_bytes > ABSOLUTE_MAX_ATTACH_FRAME_BYTES ||
-    !Number.isSafeInteger(policy.max_input_bps) ||
-    policy.max_input_bps < MIN_INPUT_RATE_BPS ||
-    policy.max_input_bps > ABSOLUTE_MAX_INPUT_RATE_BPS ||
-    !Number.isSafeInteger(policy.max_streams) ||
-    policy.max_streams < 1 ||
-    policy.max_streams > ABSOLUTE_MAX_CONCURRENT_STREAMS ||
+  const invalidPolicy =
+    CAP_INT_PARAMS.some((spec) => !checkSafeIntRange(policy[spec.field], spec.min, spec.max)) ||
     !Number.isSafeInteger(policy.max_lifetime_ms) ||
     policy.max_lifetime_ms <= 0 ||
     !Number.isSafeInteger(policy.idle_timeout_ms) ||
     policy.idle_timeout_ms <= 0 ||
-    policy.idle_timeout_ms > policy.max_lifetime_ms
-  ) {
+    policy.idle_timeout_ms > policy.max_lifetime_ms;
+  if (invalidPolicy) {
     return {
       ok: false,
       code: "capability_negotiation_failed",
@@ -542,55 +453,41 @@ export function negotiateAttachCapabilities(
     };
   }
 
-  let clientCap: AttachCapabilityToken | undefined;
-  for (const token of requestedCapabilities) {
-    const parsed = parseAttachCapabilityToken(token);
-    if (!parsed.ok) return parsed;
-    if (clientCap !== undefined) {
-      return {
-        ok: false,
-        code: "capability_negotiation_failed",
-        reason: "duplicate attach_stream_v1 capability requested",
-      };
-    }
-    clientCap = parsed.capability;
-  }
-  if (clientCap === undefined) {
-    return {
-      ok: false,
-      code: "runtime_capability_unsupported",
-      reason: "caller did not request attach_stream_v1 capability",
-    };
-  }
+  const clientRes = parseSingleCapability(
+    requestedCapabilities,
+    false,
+    "caller did not request attach_stream_v1 capability",
+    "duplicate attach_stream_v1 capability requested",
+  );
+  if (!clientRes.ok) return clientRes;
 
-  let linkCap: AttachCapabilityToken | undefined;
-  for (const token of linkCapabilities) {
-    if (!isAttachStreamNamespace(token)) continue;
-    const parsed = parseAttachCapabilityToken(token);
-    if (!parsed.ok) return parsed;
-    if (linkCap !== undefined) {
-      return {
-        ok: false,
-        code: "capability_negotiation_failed",
-        reason: "link advertised duplicate attach_stream_v1 capability",
-      };
-    }
-    linkCap = parsed.capability;
-  }
-  if (linkCap === undefined) {
-    return {
-      ok: false,
-      code: "runtime_capability_unsupported",
-      reason: "target link did not advertise attach_stream_v1 capability",
-    };
-  }
+  const linkRes = parseSingleCapability(
+    linkCapabilities,
+    true,
+    "target link did not advertise attach_stream_v1 capability",
+    "link advertised duplicate attach_stream_v1 capability",
+  );
+  if (!linkRes.ok) return linkRes;
 
   const negotiatedToken: AttachCapabilityToken = {
     version: ATTACH_STREAM_PROTOCOL_VERSION,
-    max_frame_bytes: Math.min(clientCap.max_frame_bytes, linkCap.max_frame_bytes, policy.max_frame_bytes),
-    max_input_bps: Math.min(clientCap.max_input_bps, linkCap.max_input_bps, policy.max_input_bps),
-    max_streams: Math.min(clientCap.max_streams, linkCap.max_streams, policy.max_streams),
-    output_cursor: clientCap.output_cursor && linkCap.output_cursor && policy.output_cursor,
+    max_frame_bytes: Math.min(
+      clientRes.capability.max_frame_bytes,
+      linkRes.capability.max_frame_bytes,
+      policy.max_frame_bytes,
+    ),
+    max_input_bps: Math.min(
+      clientRes.capability.max_input_bps,
+      linkRes.capability.max_input_bps,
+      policy.max_input_bps,
+    ),
+    max_streams: Math.min(
+      clientRes.capability.max_streams,
+      linkRes.capability.max_streams,
+      policy.max_streams,
+    ),
+    output_cursor:
+      clientRes.capability.output_cursor && linkRes.capability.output_cursor && policy.output_cursor,
   };
 
   return {
@@ -623,35 +520,12 @@ export interface AttachFrameHeader {
   checksum: string;
 }
 
-export interface AttachDataPayload {
-  data_b64: string;
-}
-
-export interface AttachResizePayload {
-  cols: number;
-  rows: number;
-  before_replacement_paint?: boolean;
-}
-
-export interface AttachFocusPayload {
-  focused: boolean;
-}
-
-export interface AttachCreditPayload {
-  bytes: number;
-}
-
-export interface AttachClosePayload {
-  reason: AttachErrorCode;
-  delivery_state: DeliveryState;
-  message?: string;
-}
-
-export interface AttachOutputPayload {
-  stage: AttachOutputStage;
-  data_b64: string;
-}
-
+export interface AttachDataPayload { data_b64: string; }
+export interface AttachResizePayload { cols: number; rows: number; before_replacement_paint?: boolean; }
+export interface AttachFocusPayload { focused: boolean; }
+export interface AttachCreditPayload { bytes: number; }
+export interface AttachClosePayload { reason: AttachErrorCode; delivery_state: DeliveryState; message?: string; }
+export interface AttachOutputPayload { stage: AttachOutputStage; data_b64: string; }
 export interface AttachFactsPayload {
   address: string;
   state: AttachTerminalState;
@@ -663,7 +537,6 @@ export interface AttachFactsPayload {
   exit_code?: number | null;
   reason?: string | null;
 }
-
 export interface AttachGapPayload {
   reason: AttachGapReason;
   resumed: boolean;
@@ -693,24 +566,19 @@ export interface AttachStreamContext {
   last_seq?: number;
 }
 
-export type AttachValidationResult =
-  | { ok: true }
-  | { ok: false; validation_code: AttachValidationCode; error_code: AttachErrorCode; reason: string };
-
-export type AttachDecodeResult =
-  | { ok: true; frame: AttachFrame }
-  | { ok: false; validation_code: AttachValidationCode; error_code: AttachErrorCode; reason: string };
-
-export type AttachEncodeResult =
-  | { ok: true; raw: string; bytes: number }
-  | { ok: false; validation_code: AttachValidationCode; error_code: AttachErrorCode; reason: string };
+type AttachFailure = {
+  ok: false;
+  validation_code: AttachValidationCode;
+  error_code: AttachErrorCode;
+  reason: string;
+};
+export type AttachValidationResult = { ok: true } | AttachFailure;
+export type AttachDecodeResult = { ok: true; frame: AttachFrame } | AttachFailure;
+export type AttachEncodeResult = { ok: true; raw: string; bytes: number } | AttachFailure;
 
 const TEXT_ENCODER = new TextEncoder();
 
-function fail(
-  validationCode: AttachValidationCode,
-  reason: string,
-): { ok: false; validation_code: AttachValidationCode; error_code: AttachErrorCode; reason: string } {
+function fail(validationCode: AttachValidationCode, reason: string): AttachFailure {
   return {
     ok: false,
     validation_code: validationCode,
@@ -725,8 +593,7 @@ export function crc32Ieee(bytes: Uint8Array): number {
   for (let i = 0; i < bytes.length; i += 1) {
     crc ^= bytes[i]!;
     for (let bit = 0; bit < 8; bit += 1) {
-      const mask = -(crc & 1);
-      crc = (crc >>> 1) ^ (0xedb88320 & mask);
+      crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
     }
   }
   return (~crc) >>> 0;
@@ -737,9 +604,7 @@ export function formatCrc32(bytes: Uint8Array): string {
 }
 
 function canonicalJson(value: unknown, depth: number): string {
-  if (depth > CANONICAL_MAX_DEPTH) {
-    throw new Error(`nesting exceeds max depth ${CANONICAL_MAX_DEPTH}`);
-  }
+  if (depth > CANONICAL_MAX_DEPTH) throw new Error(`nesting exceeds max depth ${CANONICAL_MAX_DEPTH}`);
   if (value === null) return "null";
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number") {
@@ -755,39 +620,20 @@ function canonicalJson(value: unknown, depth: number): string {
     const keys = Object.keys(obj)
       .filter((key) => obj[key] !== undefined)
       .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    return (
-      "{" +
-      keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(obj[key], depth + 1)}`).join(",") +
-      "}"
-    );
+    return "{" + keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k], depth + 1)}`).join(",") + "}";
   }
   throw new Error("unsupported JSON value");
 }
 
 export function computePayloadLengthAndChecksum(
   payload: unknown,
-): { ok: true; length: number; checksum: string } | { ok: false; validation_code: AttachValidationCode; error_code: AttachErrorCode; reason: string } {
+): { ok: true; length: number; checksum: string } | AttachFailure {
   try {
-    const text = canonicalJson(payload, 0);
-    const bytes = TEXT_ENCODER.encode(text);
-    return {
-      ok: true,
-      length: bytes.byteLength,
-      checksum: formatCrc32(bytes),
-    };
+    const bytes = TEXT_ENCODER.encode(canonicalJson(payload, 0));
+    return { ok: true, length: bytes.byteLength, checksum: formatCrc32(bytes) };
   } catch (err) {
     return fail("invalid_payload", `canonicalize payload: ${err instanceof Error ? err.message : String(err)}`);
   }
-}
-
-function isBase64Code(code: number): boolean {
-  return (
-    (code >= 65 && code <= 90) || // A-Z
-    (code >= 97 && code <= 122) || // a-z
-    (code >= 48 && code <= 57) || // 0-9
-    code === 43 || // +
-    code === 47 // /
-  );
 }
 
 function base64Sextet(code: number): number {
@@ -799,16 +645,13 @@ function base64Sextet(code: number): number {
   return -1;
 }
 
-/**
- * Strictly validates canonical RFC 4648 standard base64 and returns the
- * decoded byte count, or null if invalid.
- */
+/** Strictly validates canonical RFC 4648 standard base64 and returns decoded byte count, or null. */
 export function validateStandardBase64(input: string): number | null {
   if (input.length === 0) return 0;
-  if (input.length % 4 !== 0) return null;
   const len = input.length;
+  if (len % 4 !== 0) return null;
   for (let i = 0; i < len - 2; i += 1) {
-    if (!isBase64Code(input.charCodeAt(i))) return null;
+    if (base64Sextet(input.charCodeAt(i)) < 0) return null;
   }
   const cLast = input.charCodeAt(len - 1);
   const cPrev = input.charCodeAt(len - 2);
@@ -819,13 +662,12 @@ export function validateStandardBase64(input: string): number | null {
       if (s2 < 0 || (s2 & 0x0f) !== 0) return null;
       pad = 2;
     } else {
-      if (!isBase64Code(cPrev)) return null;
       const s3 = base64Sextet(cPrev);
       if (s3 < 0 || (s3 & 0x03) !== 0) return null;
       pad = 1;
     }
-  } else {
-    if (!isBase64Code(cPrev) || !isBase64Code(cLast)) return null;
+  } else if (base64Sextet(cPrev) < 0 || base64Sextet(cLast) < 0) {
+    return null;
   }
   return (len / 4) * 3 - pad;
 }
@@ -835,18 +677,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 function effectiveLimits(options?: AttachValidationOptions): { maxFrameBytes: number; maxPayloadBytes: number } {
-  const rawFrame = options?.max_frame_bytes ?? DEFAULT_MAX_ATTACH_FRAME_BYTES;
-  const maxFrameBytes = Math.min(rawFrame, ABSOLUTE_MAX_ATTACH_FRAME_BYTES);
-  const rawPayload = options?.max_payload_bytes ?? maxFrameBytes;
-  const maxPayloadBytes = Math.min(rawPayload, maxFrameBytes, ABSOLUTE_MAX_ATTACH_FRAME_BYTES);
+  const maxFrameBytes = Math.min(options?.max_frame_bytes ?? DEFAULT_MAX_ATTACH_FRAME_BYTES, ABSOLUTE_MAX_ATTACH_FRAME_BYTES);
+  const maxPayloadBytes = Math.min(options?.max_payload_bytes ?? maxFrameBytes, maxFrameBytes, ABSOLUTE_MAX_ATTACH_FRAME_BYTES);
   return { maxFrameBytes, maxPayloadBytes };
 }
 
-function checkAllowedKeys(
-  obj: Record<string, unknown>,
-  allowed: ReadonlySet<string>,
-  context: string,
-): { ok: true } | { ok: false; validation_code: AttachValidationCode; error_code: AttachErrorCode; reason: string } {
+function checkAllowedKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>, context: string): AttachValidationResult {
   for (const key of Object.keys(obj)) {
     if (obj[key] !== undefined && !allowed.has(key)) {
       return fail("unknown_field", `unknown field '${key}' in ${context}`);
@@ -859,52 +695,76 @@ function checkSafeIntRange(value: unknown, min: number, max: number): value is n
   return typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
 }
 
-const DATA_KEYS = new Set(["data_b64"]);
-const RESIZE_C2L_KEYS = new Set(["cols", "rows"]);
-const RESIZE_L2C_KEYS = new Set(["cols", "rows", "before_replacement_paint"]);
-const FOCUS_KEYS = new Set(["focused"]);
-const CREDIT_KEYS = new Set(["bytes"]);
-const CLOSE_KEYS = new Set(["reason", "delivery_state", "message"]);
-const OUTPUT_KEYS = new Set(["stage", "data_b64"]);
-const FACTS_KEYS = new Set([
-  "address",
-  "state",
-  "screen",
-  "cols",
-  "rows",
-  "object_generation",
-  "mode",
-  "exit_code",
-  "reason",
-]);
-const GAP_KEYS = new Set(["reason", "resumed", "history_lines", "message"]);
+function isValidId(value: unknown, maxLen: number, allowSlash: boolean): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= maxLen &&
+    (allowSlash ? ID_WITH_SLASH_RE : ID_NO_SLASH_RE).test(value)
+  );
+}
+
+function checkBase64Field(
+  value: unknown,
+  kindLabel: string,
+  requireNonEmpty: boolean,
+): { ok: true; value: string } | AttachFailure {
+  if (typeof value !== "string") return fail("invalid_string", `${kindLabel}.data_b64 must be a string`);
+  const decodedLen = validateStandardBase64(value);
+  if (decodedLen === null) return fail("invalid_base64", `${kindLabel}.data_b64 must be canonical standard base64`);
+  if (requireNonEmpty && decodedLen === 0) return fail("invalid_payload", `${kindLabel} payload must contain at least 1 byte`);
+  return { ok: true, value };
+}
+
+function checkOptString(
+  value: unknown,
+  name: string,
+  minLen: number,
+  maxLen: number,
+): { ok: true; value: string | undefined } | AttachFailure {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (typeof value !== "string" || value.length < minLen || value.length > maxLen) {
+    return fail("invalid_string", `${name} length must be ${minLen}..=${maxLen}`);
+  }
+  return { ok: true, value };
+}
+
 const ROOT_KEYS = new Set(["header", "payload"]);
+const HEADER_KEYS = new Set([
+  "version", "kind", "stream_id", "seq", "direction", "object_generation", "length", "checksum",
+]);
+const PAYLOAD_KEYS = {
+  DATA: new Set(["data_b64"]),
+  RESIZE_C2L: new Set(["cols", "rows"]),
+  RESIZE_L2C: new Set(["cols", "rows", "before_replacement_paint"]),
+  FOCUS: new Set(["focused"]),
+  CREDIT: new Set(["bytes"]),
+  CLOSE: new Set(["reason", "delivery_state", "message"]),
+  OUTPUT: new Set(["stage", "data_b64"]),
+  FACTS: new Set(["address", "state", "screen", "cols", "rows", "object_generation", "mode", "exit_code", "reason"]),
+  GAP: new Set(["reason", "resumed", "history_lines", "message"]),
+} as const;
 
 function parseHeader(
   raw: Record<string, unknown>,
   maxPayloadBytes: number,
-): { ok: true; header: AttachFrameHeader } | { ok: false; validation_code: AttachValidationCode; error_code: AttachErrorCode; reason: string } {
-  const unknownCheck = checkAllowedKeys(raw, HEADER_FIELD_SET, "header");
+): { ok: true; header: AttachFrameHeader } | AttachFailure {
+  const unknownCheck = checkAllowedKeys(raw, HEADER_KEYS, "header");
   if (!unknownCheck.ok) return unknownCheck;
 
   if (raw.version === undefined) return fail("missing_version", "header.version required");
-  if (typeof raw.version !== "number" || !Number.isSafeInteger(raw.version) || raw.version !== ATTACH_STREAM_PROTOCOL_VERSION) {
+  if (!checkSafeIntRange(raw.version, ATTACH_STREAM_PROTOCOL_VERSION, ATTACH_STREAM_PROTOCOL_VERSION)) {
     return fail("unsupported_version", `unsupported attach_stream version ${String(raw.version)}`);
   }
 
   if (raw.kind === undefined) return fail("missing_kind", "header.kind required");
-  if (typeof raw.kind !== "string" || !ATTACH_FRAME_KIND_SET.has(raw.kind)) {
+  if (typeof raw.kind !== "string" || !KIND_SET.has(raw.kind)) {
     return fail("unknown_kind", "unknown attach frame kind");
   }
   const kind = raw.kind as AttachFrameKind;
 
   if (raw.stream_id === undefined) return fail("missing_stream_id", "header.stream_id required");
-  if (
-    typeof raw.stream_id !== "string" ||
-    raw.stream_id.length === 0 ||
-    raw.stream_id.length > MAX_STREAM_ID_LEN ||
-    !STREAM_ID_RE.test(raw.stream_id)
-  ) {
+  if (!isValidId(raw.stream_id, MAX_STREAM_ID_LEN, false)) {
     return fail("invalid_stream_id", "header.stream_id invalid");
   }
 
@@ -914,27 +774,16 @@ function parseHeader(
   }
 
   if (raw.direction === undefined) return fail("missing_direction", "header.direction required");
-  if (raw.direction !== "client_to_link" && raw.direction !== "link_to_client") {
+  if (typeof raw.direction !== "string" || !DIRECTION_SET.has(raw.direction)) {
     return fail("invalid_direction", "header.direction invalid");
   }
-  const direction: AttachDirection = raw.direction;
-
+  const direction = raw.direction as AttachDirection;
   if (!isKindAllowedForDirection(kind, direction)) {
-    return fail(
-      "invalid_direction_for_kind",
-      `frame kind ${kind} is not allowed in direction ${direction}`,
-    );
+    return fail("invalid_direction_for_kind", `frame kind ${kind} is not allowed in direction ${direction}`);
   }
 
-  if (raw.object_generation === undefined) {
-    return fail("missing_object_generation", "header.object_generation required");
-  }
-  if (
-    typeof raw.object_generation !== "string" ||
-    raw.object_generation.length === 0 ||
-    raw.object_generation.length > MAX_OBJECT_GENERATION_LEN ||
-    !OBJECT_GEN_RE.test(raw.object_generation)
-  ) {
+  if (raw.object_generation === undefined) return fail("missing_object_generation", "header.object_generation required");
+  if (!isValidId(raw.object_generation, MAX_OBJECT_GENERATION_LEN, true)) {
     return fail("invalid_object_generation", "header.object_generation invalid");
   }
 
@@ -966,273 +815,151 @@ function parseHeader(
   };
 }
 
-function checkContext(
-  header: AttachFrameHeader,
-  context: AttachStreamContext,
-): AttachValidationResult {
+function checkContext(header: AttachFrameHeader, context: AttachStreamContext): AttachValidationResult {
   if (context.expected_stream_id !== undefined && header.stream_id !== context.expected_stream_id) {
-    return fail(
-      "stream_id_mismatch",
-      `frame stream_id '${header.stream_id}' does not match active stream '${context.expected_stream_id}'`,
-    );
+    return fail("stream_id_mismatch", `frame stream_id '${header.stream_id}' != expected '${context.expected_stream_id}'`);
   }
   if (context.expected_direction !== undefined && header.direction !== context.expected_direction) {
-    return fail(
-      "direction_mismatch",
-      `frame direction '${header.direction}' does not match expected '${context.expected_direction}'`,
-    );
+    return fail("direction_mismatch", `frame direction '${header.direction}' != expected '${context.expected_direction}'`);
   }
-  if (
-    context.expected_object_generation !== undefined &&
-    header.object_generation !== context.expected_object_generation
-  ) {
-    return fail(
-      "generation_mismatch",
-      `frame object_generation '${header.object_generation}' does not match bound '${context.expected_object_generation}'`,
-    );
+  if (context.expected_object_generation !== undefined && header.object_generation !== context.expected_object_generation) {
+    return fail("generation_mismatch", `frame object_generation '${header.object_generation}' != bound '${context.expected_object_generation}'`);
   }
   if (context.last_seq !== undefined && header.seq <= context.last_seq) {
-    return fail(
-      "seq_regression",
-      `frame seq ${header.seq} must be strictly greater than last_seq ${context.last_seq}`,
-    );
+    return fail("seq_regression", `frame seq ${header.seq} <= last_seq ${context.last_seq}`);
   }
   return { ok: true };
 }
 
-function parsePayload(
-  header: AttachFrameHeader,
-  raw: Record<string, unknown>,
-): AttachDecodeResult {
+function parsePayload(header: AttachFrameHeader, raw: Record<string, unknown>): AttachDecodeResult {
   switch (header.kind) {
     case "DATA": {
-      const k = checkAllowedKeys(raw, DATA_KEYS, "DATA payload");
+      const k = checkAllowedKeys(raw, PAYLOAD_KEYS.DATA, "DATA payload");
       if (!k.ok) return k;
-      if (typeof raw.data_b64 !== "string") {
-        return fail("invalid_string", "DATA.data_b64 must be a string");
-      }
-      const decodedLen = validateStandardBase64(raw.data_b64);
-      if (decodedLen === null) {
-        return fail("invalid_base64", "DATA.data_b64 must be canonical standard base64");
-      }
-      if (decodedLen === 0) {
-        return fail("invalid_payload", "DATA payload must contain at least 1 byte");
-      }
-      return {
-        ok: true,
-        frame: { header: header as AttachFrameHeader & { kind: "DATA" }, payload: { data_b64: raw.data_b64 } },
-      };
+      const b64 = checkBase64Field(raw.data_b64, "DATA", true);
+      if (!b64.ok) return b64;
+      return { ok: true, frame: { header: header as AttachFrameHeader & { kind: "DATA" }, payload: { data_b64: b64.value } } };
     }
     case "RESIZE": {
-      const allowed = header.direction === "client_to_link" ? RESIZE_C2L_KEYS : RESIZE_L2C_KEYS;
+      const allowed = header.direction === "client_to_link" ? PAYLOAD_KEYS.RESIZE_C2L : PAYLOAD_KEYS.RESIZE_L2C;
       const k = checkAllowedKeys(raw, allowed, "RESIZE payload");
       if (!k.ok) return k;
-      if (!checkSafeIntRange(raw.cols, 1, U16_MAX)) {
-        return fail("invalid_number", `payload.cols must be in 1..=${U16_MAX}`);
-      }
-      if (!checkSafeIntRange(raw.rows, 1, U16_MAX)) {
-        return fail("invalid_number", `payload.rows must be in 1..=${U16_MAX}`);
-      }
+      if (!checkSafeIntRange(raw.cols, 1, U16_MAX)) return fail("invalid_number", `RESIZE.cols must be in 1..=${U16_MAX}`);
+      if (!checkSafeIntRange(raw.rows, 1, U16_MAX)) return fail("invalid_number", `RESIZE.rows must be in 1..=${U16_MAX}`);
       if (raw.before_replacement_paint !== undefined && typeof raw.before_replacement_paint !== "boolean") {
         return fail("invalid_boolean", "RESIZE.before_replacement_paint must be boolean");
       }
       const payload: AttachResizePayload = {
         cols: raw.cols,
         rows: raw.rows,
-        ...(raw.before_replacement_paint !== undefined
-          ? { before_replacement_paint: raw.before_replacement_paint }
-          : {}),
+        ...(raw.before_replacement_paint !== undefined ? { before_replacement_paint: raw.before_replacement_paint } : {}),
       };
-      return {
-        ok: true,
-        frame: { header: header as AttachFrameHeader & { kind: "RESIZE" }, payload },
-      };
+      return { ok: true, frame: { header: header as AttachFrameHeader & { kind: "RESIZE" }, payload } };
     }
     case "FOCUS": {
-      const k = checkAllowedKeys(raw, FOCUS_KEYS, "FOCUS payload");
+      const k = checkAllowedKeys(raw, PAYLOAD_KEYS.FOCUS, "FOCUS payload");
       if (!k.ok) return k;
-      if (typeof raw.focused !== "boolean") {
-        return fail("invalid_boolean", "FOCUS.focused must be boolean");
-      }
-      return {
-        ok: true,
-        frame: { header: header as AttachFrameHeader & { kind: "FOCUS" }, payload: { focused: raw.focused } },
-      };
+      if (typeof raw.focused !== "boolean") return fail("invalid_boolean", "FOCUS.focused must be boolean");
+      return { ok: true, frame: { header: header as AttachFrameHeader & { kind: "FOCUS" }, payload: { focused: raw.focused } } };
     }
     case "CREDIT": {
-      const k = checkAllowedKeys(raw, CREDIT_KEYS, "CREDIT payload");
+      const k = checkAllowedKeys(raw, PAYLOAD_KEYS.CREDIT, "CREDIT payload");
       if (!k.ok) return k;
       if (!checkSafeIntRange(raw.bytes, 1, MAX_CREDIT_BYTES)) {
         return fail("invalid_number", `CREDIT.bytes must be in 1..=${MAX_CREDIT_BYTES}`);
       }
-      return {
-        ok: true,
-        frame: { header: header as AttachFrameHeader & { kind: "CREDIT" }, payload: { bytes: raw.bytes } },
-      };
+      return { ok: true, frame: { header: header as AttachFrameHeader & { kind: "CREDIT" }, payload: { bytes: raw.bytes } } };
     }
     case "CLOSE": {
-      const k = checkAllowedKeys(raw, CLOSE_KEYS, "CLOSE payload");
+      const k = checkAllowedKeys(raw, PAYLOAD_KEYS.CLOSE, "CLOSE payload");
       if (!k.ok) return k;
       if (typeof raw.reason !== "string" || !ATTACH_ERROR_BY_CODE.has(raw.reason)) {
-        return fail("invalid_enum", "CLOSE.reason must be a known attach close reason");
+        return fail("invalid_enum", "CLOSE.reason invalid");
       }
-      if (
-        raw.delivery_state !== "not_delivered" &&
-        raw.delivery_state !== "delivery_unknown" &&
-        raw.delivery_state !== "delivered"
-      ) {
-        return fail("invalid_enum", "CLOSE.delivery_state must be not_delivered|delivery_unknown|delivered");
+      if (typeof raw.delivery_state !== "string" || !DELIVERY_STATE_SET.has(raw.delivery_state)) {
+        return fail("invalid_enum", "CLOSE.delivery_state invalid");
       }
-      if (raw.message !== undefined) {
-        if (typeof raw.message !== "string" || raw.message.length > MAX_CLOSE_MESSAGE_LEN) {
-          return fail("invalid_string", `CLOSE.message length must be 0..=${MAX_CLOSE_MESSAGE_LEN}`);
-        }
-      }
+      const msg = checkOptString(raw.message, "CLOSE.message", 0, MAX_CLOSE_MESSAGE_LEN);
+      if (!msg.ok) return msg;
       const payload: AttachClosePayload = {
         reason: raw.reason as AttachErrorCode,
-        delivery_state: raw.delivery_state,
-        ...(raw.message !== undefined ? { message: raw.message } : {}),
+        delivery_state: raw.delivery_state as DeliveryState,
+        ...(msg.value !== undefined ? { message: msg.value } : {}),
       };
-      return {
-        ok: true,
-        frame: { header: header as AttachFrameHeader & { kind: "CLOSE" }, payload },
-      };
+      return { ok: true, frame: { header: header as AttachFrameHeader & { kind: "CLOSE" }, payload } };
     }
     case "OUTPUT": {
-      const k = checkAllowedKeys(raw, OUTPUT_KEYS, "OUTPUT payload");
+      const k = checkAllowedKeys(raw, PAYLOAD_KEYS.OUTPUT, "OUTPUT payload");
       if (!k.ok) return k;
-      if (
-        raw.stage !== "initial_paint" &&
-        raw.stage !== "replacement_paint" &&
-        raw.stage !== "live"
-      ) {
-        return fail("invalid_enum", "OUTPUT.stage must be initial_paint|replacement_paint|live");
+      if (typeof raw.stage !== "string" || !OUTPUT_STAGE_SET.has(raw.stage)) {
+        return fail("invalid_enum", "OUTPUT.stage invalid");
       }
-      if (typeof raw.data_b64 !== "string") {
-        return fail("invalid_string", "OUTPUT.data_b64 must be a string");
-      }
-      const decodedLen = validateStandardBase64(raw.data_b64);
-      if (decodedLen === null) {
-        return fail("invalid_base64", "OUTPUT.data_b64 must be canonical standard base64");
-      }
-      if (raw.stage === "live" && decodedLen === 0) {
-        return fail("invalid_payload", "OUTPUT(live) must contain at least 1 byte");
-      }
-      return {
-        ok: true,
-        frame: {
-          header: header as AttachFrameHeader & { kind: "OUTPUT" },
-          payload: { stage: raw.stage, data_b64: raw.data_b64 },
-        },
-      };
+      const stage = raw.stage as AttachOutputStage;
+      const b64 = checkBase64Field(raw.data_b64, "OUTPUT", stage === "live");
+      if (!b64.ok) return b64;
+      return { ok: true, frame: { header: header as AttachFrameHeader & { kind: "OUTPUT" }, payload: { stage, data_b64: b64.value } } };
     }
     case "FACTS": {
-      const k = checkAllowedKeys(raw, FACTS_KEYS, "FACTS payload");
+      const k = checkAllowedKeys(raw, PAYLOAD_KEYS.FACTS, "FACTS payload");
       if (!k.ok) return k;
-      if (
-        typeof raw.address !== "string" ||
-        raw.address.length === 0 ||
-        raw.address.length > MAX_TERMINAL_ADDRESS_LEN ||
-        !TERMINAL_ADDR_RE.test(raw.address)
-      ) {
-        return fail("invalid_string", "FACTS.address invalid");
-      }
-      if (raw.state !== "live" && raw.state !== "finished") {
-        return fail("invalid_enum", "FACTS.state must be live|finished");
-      }
-      if (raw.screen !== "exact" && raw.screen !== "inexact") {
-        return fail("invalid_enum", "FACTS.screen must be exact|inexact");
-      }
-      if (!checkSafeIntRange(raw.cols, 0, U16_MAX)) {
-        return fail("invalid_number", `payload.cols must be in 0..=${U16_MAX}`);
-      }
-      if (!checkSafeIntRange(raw.rows, 0, U16_MAX)) {
-        return fail("invalid_number", `payload.rows must be in 0..=${U16_MAX}`);
-      }
-      if (
-        typeof raw.object_generation !== "string" ||
-        raw.object_generation.length === 0 ||
-        raw.object_generation.length > MAX_OBJECT_GENERATION_LEN ||
-        !OBJECT_GEN_RE.test(raw.object_generation)
-      ) {
+      if (!isValidId(raw.address, MAX_TERMINAL_ADDRESS_LEN, true)) return fail("invalid_string", "FACTS.address invalid");
+      if (typeof raw.state !== "string" || !TERMINAL_STATE_SET.has(raw.state)) return fail("invalid_enum", "FACTS.state invalid");
+      if (typeof raw.screen !== "string" || !SCREEN_EXACTNESS_SET.has(raw.screen)) return fail("invalid_enum", "FACTS.screen invalid");
+      if (!checkSafeIntRange(raw.cols, 0, U16_MAX)) return fail("invalid_number", `FACTS.cols must be in 0..=${U16_MAX}`);
+      if (!checkSafeIntRange(raw.rows, 0, U16_MAX)) return fail("invalid_number", `FACTS.rows must be in 0..=${U16_MAX}`);
+      if (!isValidId(raw.object_generation, MAX_OBJECT_GENERATION_LEN, true)) {
         return fail("invalid_object_generation", "FACTS.object_generation invalid");
       }
       if (raw.object_generation !== header.object_generation) {
-        return fail(
-          "generation_mismatch",
-          "FACTS.object_generation does not match header.object_generation",
-        );
+        return fail("generation_mismatch", "FACTS.object_generation does not match header.object_generation");
       }
-      if (raw.mode !== "writer" && raw.mode !== "observer") {
-        return fail("invalid_enum", "FACTS.mode must be writer|observer");
-      }
+      if (typeof raw.mode !== "string" || !STREAM_MODE_SET.has(raw.mode)) return fail("invalid_enum", "FACTS.mode invalid");
+
       let exitCode: number | null | undefined;
       if (raw.exit_code !== undefined) {
-        if (raw.exit_code === null) {
-          exitCode = null;
-        } else if (checkSafeIntRange(raw.exit_code, I32_MIN, I32_MAX)) {
-          exitCode = raw.exit_code;
-        } else {
-          return fail("invalid_number", "FACTS.exit_code must be i32 or null");
-        }
+        if (raw.exit_code === null) exitCode = null;
+        else if (checkSafeIntRange(raw.exit_code, I32_MIN, I32_MAX)) exitCode = raw.exit_code;
+        else return fail("invalid_number", "FACTS.exit_code must be i32 or null");
       }
       let reason: string | null | undefined;
       if (raw.reason !== undefined) {
-        if (raw.reason === null) {
-          reason = null;
-        } else if (
-          typeof raw.reason === "string" &&
-          raw.reason.length >= 1 &&
-          raw.reason.length <= MAX_FACTS_REASON_LEN
-        ) {
-          reason = raw.reason;
-        } else {
-          return fail("invalid_string", `FACTS.reason length must be 1..=${MAX_FACTS_REASON_LEN}`);
+        if (raw.reason === null) reason = null;
+        else {
+          const r = checkOptString(raw.reason, "FACTS.reason", 1, MAX_FACTS_REASON_LEN);
+          if (!r.ok) return r;
+          reason = r.value;
         }
       }
       const payload: AttachFactsPayload = {
         address: raw.address,
-        state: raw.state,
-        screen: raw.screen,
+        state: raw.state as AttachTerminalState,
+        screen: raw.screen as AttachScreenExactness,
         cols: raw.cols,
         rows: raw.rows,
         object_generation: raw.object_generation,
-        mode: raw.mode,
+        mode: raw.mode as AttachStreamMode,
         ...(exitCode !== undefined ? { exit_code: exitCode } : {}),
         ...(reason !== undefined ? { reason } : {}),
       };
-      return {
-        ok: true,
-        frame: { header: header as AttachFrameHeader & { kind: "FACTS" }, payload },
-      };
+      return { ok: true, frame: { header: header as AttachFrameHeader & { kind: "FACTS" }, payload } };
     }
     case "GAP": {
-      const k = checkAllowedKeys(raw, GAP_KEYS, "GAP payload");
+      const k = checkAllowedKeys(raw, PAYLOAD_KEYS.GAP, "GAP payload");
       if (!k.ok) return k;
-      if (raw.reason !== "possible_output_gap" && raw.reason !== "screen_inexact") {
-        return fail("invalid_enum", "GAP.reason must be possible_output_gap|screen_inexact");
-      }
-      if (typeof raw.resumed !== "boolean") {
-        return fail("invalid_boolean", "GAP.resumed must be boolean");
-      }
+      if (typeof raw.reason !== "string" || !GAP_REASON_SET.has(raw.reason)) return fail("invalid_enum", "GAP.reason invalid");
+      if (typeof raw.resumed !== "boolean") return fail("invalid_boolean", "GAP.resumed must be boolean");
       if (raw.history_lines !== undefined && !checkSafeIntRange(raw.history_lines, 0, U16_MAX)) {
-        return fail("invalid_number", `payload.history_lines must be in 0..=${U16_MAX}`);
+        return fail("invalid_number", `GAP.history_lines must be in 0..=${U16_MAX}`);
       }
-      if (raw.message !== undefined) {
-        if (typeof raw.message !== "string" || raw.message.length > MAX_CLOSE_MESSAGE_LEN) {
-          return fail("invalid_string", `GAP.message length must be 0..=${MAX_CLOSE_MESSAGE_LEN}`);
-        }
-      }
+      const msg = checkOptString(raw.message, "GAP.message", 0, MAX_CLOSE_MESSAGE_LEN);
+      if (!msg.ok) return msg;
       const payload: AttachGapPayload = {
-        reason: raw.reason,
+        reason: raw.reason as AttachGapReason,
         resumed: raw.resumed,
         ...(raw.history_lines !== undefined ? { history_lines: raw.history_lines } : {}),
-        ...(raw.message !== undefined ? { message: raw.message } : {}),
+        ...(msg.value !== undefined ? { message: msg.value } : {}),
       };
-      return {
-        ok: true,
-        frame: { header: header as AttachFrameHeader & { kind: "GAP" }, payload },
-      };
+      return { ok: true, frame: { header: header as AttachFrameHeader & { kind: "GAP" }, payload } };
     }
   }
 }
@@ -1250,20 +977,22 @@ export function buildAttachFrame<K extends AttachFrameKind>(
 ): AttachDecodeResult {
   const computed = computePayloadLengthAndChecksum(input.payload);
   if (!computed.ok) return computed;
-  const candidate = {
-    header: {
-      version: ATTACH_STREAM_PROTOCOL_VERSION,
-      kind: input.kind,
-      stream_id: input.stream_id,
-      seq: input.seq,
-      direction: input.direction,
-      object_generation: input.object_generation,
-      length: computed.length,
-      checksum: computed.checksum,
+  return decodeAttachValue(
+    {
+      header: {
+        version: ATTACH_STREAM_PROTOCOL_VERSION,
+        kind: input.kind,
+        stream_id: input.stream_id,
+        seq: input.seq,
+        direction: input.direction,
+        object_generation: input.object_generation,
+        length: computed.length,
+        checksum: computed.checksum,
+      },
+      payload: input.payload,
     },
-    payload: input.payload,
-  };
-  return decodeAttachValue(candidate, options);
+    options,
+  );
 }
 
 export function validateAttachValue(
@@ -1272,8 +1001,7 @@ export function validateAttachValue(
   context?: AttachStreamContext,
 ): AttachValidationResult {
   const res = decodeAttachValue(value, options, context);
-  if (!res.ok) return res;
-  return { ok: true };
+  return res.ok ? { ok: true } : res;
 }
 
 export function decodeAttachValue(
@@ -1282,21 +1010,13 @@ export function decodeAttachValue(
   context?: AttachStreamContext,
 ): AttachDecodeResult {
   const { maxPayloadBytes } = effectiveLimits(options);
-  if (!isPlainObject(value)) {
-    return fail("not_object", "frame must be a JSON object");
-  }
-  if (value.header === undefined) {
-    return fail("missing_header", "frame.header required");
-  }
-  if (value.payload === undefined) {
-    return fail("missing_payload", "frame.payload required");
-  }
+  if (!isPlainObject(value)) return fail("not_object", "frame must be a JSON object");
+  if (value.header === undefined) return fail("missing_header", "frame.header required");
+  if (value.payload === undefined) return fail("missing_payload", "frame.payload required");
   const rootUnknown = checkAllowedKeys(value, ROOT_KEYS, "frame");
   if (!rootUnknown.ok) return rootUnknown;
 
-  if (!isPlainObject(value.header)) {
-    return fail("invalid_header", "frame.header must be an object");
-  }
+  if (!isPlainObject(value.header)) return fail("invalid_header", "frame.header must be an object");
   const headerRes = parseHeader(value.header, maxPayloadBytes);
   if (!headerRes.ok) return headerRes;
 
@@ -1305,29 +1025,18 @@ export function decodeAttachValue(
     if (!ctxRes.ok) return ctxRes;
   }
 
-  if (!isPlainObject(value.payload)) {
-    return fail("invalid_payload", "frame.payload must be an object");
-  }
+  if (!isPlainObject(value.payload)) return fail("invalid_payload", "frame.payload must be an object");
 
   const computed = computePayloadLengthAndChecksum(value.payload);
   if (!computed.ok) return computed;
   if (computed.length > maxPayloadBytes) {
-    return fail(
-      "payload_too_large",
-      `canonical payload is ${computed.length} bytes; budget is ${maxPayloadBytes}`,
-    );
+    return fail("payload_too_large", `canonical payload is ${computed.length} bytes; budget is ${maxPayloadBytes}`);
   }
   if (computed.length !== headerRes.header.length) {
-    return fail(
-      "length_mismatch",
-      `header.length ${headerRes.header.length} does not match canonical payload length ${computed.length}`,
-    );
+    return fail("length_mismatch", `header.length ${headerRes.header.length} != canonical ${computed.length}`);
   }
   if (computed.checksum !== headerRes.header.checksum) {
-    return fail(
-      "checksum_mismatch",
-      `header.checksum ${headerRes.header.checksum} does not match computed ${computed.checksum}`,
-    );
+    return fail("checksum_mismatch", `header.checksum ${headerRes.header.checksum} != computed ${computed.checksum}`);
   }
 
   return parsePayload(headerRes.header, value.payload);
@@ -1357,11 +1066,11 @@ export function encodeAttachFrame(
   options?: AttachValidationOptions,
 ): AttachEncodeResult {
   const { maxFrameBytes } = effectiveLimits(options);
-  const check = validateAttachValue(frame, options);
+  const check = decodeAttachValue(frame, options);
   if (!check.ok) return check;
   let raw: string;
   try {
-    raw = JSON.stringify(frame);
+    raw = canonicalJson(check.frame, 0);
   } catch {
     return fail("invalid_payload", "JSON encode failed");
   }

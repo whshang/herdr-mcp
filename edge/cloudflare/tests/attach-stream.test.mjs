@@ -35,7 +35,6 @@ import {
   negotiateAttachCapabilities,
   DEFAULT_ATTACH_NEGOTIATION_POLICY,
   buildAttachFrame,
-  decodeAttachValue,
   decodeAttachFrame,
   encodeAttachFrame,
 } from "../dist/attach-stream.js";
@@ -46,6 +45,12 @@ const repoRoot = resolve(here, "../../..");
 
 function loadJson(relPath) {
   return JSON.parse(readFileSync(resolve(repoRoot, relPath), "utf8"));
+}
+
+function hexToBuffer(hex) {
+  assert.equal(typeof hex, "string");
+  assert.match(hex, /^(?:[0-9a-f]{2})*$/);
+  return Buffer.from(hex, "hex");
 }
 
 const sharedFixture = loadJson("tests/fixtures/attach-stream-v1-shared.json");
@@ -101,15 +106,8 @@ test("user cannot negotiate unknown attach capability | Given shared capability 
   }
 
   for (const nc of sharedFixture.capability_negotiation_cases) {
-    const policy = {
-      ...DEFAULT_ATTACH_NEGOTIATION_POLICY,
-      edge_enabled: nc.edge_enabled,
-    };
-    const res = negotiateAttachCapabilities(
-      nc.requested_capabilities,
-      nc.link_capabilities,
-      policy,
-    );
+    const policy = { ...DEFAULT_ATTACH_NEGOTIATION_POLICY, edge_enabled: nc.edge_enabled };
+    const res = negotiateAttachCapabilities(nc.requested_capabilities, nc.link_capabilities, policy);
     if (nc.ok) {
       assert.equal(res.ok, true, `${nc.name}: expected ok`);
       assert.deepEqual(res.negotiated, nc.expected, nc.name);
@@ -120,40 +118,44 @@ test("user cannot negotiate unknown attach capability | Given shared capability 
   }
 });
 
-test("user round-trips all attach_stream_v1 frames cleanly | Given shared representative frames for all 8 kinds | When decoding, re-encoding, and rebuilding frames on Edge | Then header length, crc32 checksum, and payload stay identical", () => {
+test("user gets byte-for-byte wire parity across all attach_stream_v1 frames | Given shared representative frames with canonical wire hex bytes | When decoding wire bytes, rebuilding, and encoding on Edge | Then emitted bytes match expected_wire_hex exactly and decode back to the same value", () => {
   assert.equal(sharedFixture.representative_frames.length, 13);
   for (const entry of sharedFixture.representative_frames) {
-    const decoded = decodeAttachValue(entry.value);
-    assert.equal(decoded.ok, true, `${entry.name}: ${decoded.ok ? "" : decoded.reason}`);
-    assert.deepEqual(decoded.frame, entry.value, `${entry.name}: decoded shape`);
+    const expectedBytes = hexToBuffer(entry.expected_wire_hex);
+    const expectedRaw = expectedBytes.toString("utf8");
 
-    const encoded = encodeAttachFrame(decoded.frame);
-    assert.equal(encoded.ok, true, `${entry.name}: encode failed`);
-    const redecoded = decodeAttachFrame(encoded.raw);
-    assert.equal(redecoded.ok, true, `${entry.name}: raw decode failed`);
-    assert.deepEqual(redecoded.frame, decoded.frame, `${entry.name}: raw round-trip`);
+    const fromWire = decodeAttachFrame(expectedRaw);
+    assert.equal(fromWire.ok, true, `${entry.name}: ${fromWire.ok ? "" : fromWire.reason}`);
+    assert.deepEqual(fromWire.frame, entry.value, `${entry.name}: decoded shape`);
 
     const rebuilt = buildAttachFrame({
-      kind: decoded.frame.header.kind,
-      stream_id: decoded.frame.header.stream_id,
-      seq: decoded.frame.header.seq,
-      direction: decoded.frame.header.direction,
-      object_generation: decoded.frame.header.object_generation,
-      payload: decoded.frame.payload,
+      kind: fromWire.frame.header.kind,
+      stream_id: fromWire.frame.header.stream_id,
+      seq: fromWire.frame.header.seq,
+      direction: fromWire.frame.header.direction,
+      object_generation: fromWire.frame.header.object_generation,
+      payload: fromWire.frame.payload,
     });
     assert.equal(rebuilt.ok, true, `${entry.name}: rebuild failed`);
-    assert.deepEqual(rebuilt.frame, decoded.frame, `${entry.name}: builder checksum/length parity`);
+    assert.deepEqual(rebuilt.frame, fromWire.frame, `${entry.name}: builder checksum/length parity`);
+
+    const encoded = encodeAttachFrame(rebuilt.frame);
+    assert.equal(encoded.ok, true, `${entry.name}: encode failed`);
+    assert.equal(encoded.bytes, expectedBytes.byteLength, `${entry.name}: encoded byte count`);
+    assert.deepEqual(
+      Buffer.from(encoded.raw, "utf8"),
+      expectedBytes,
+      `${entry.name}: encoded wire bytes mismatch`,
+    );
   }
 });
 
-test("user is protected from malformed or stale attach frames | Given the shared rejection fixture set | When decoding invalid, oversized, mismatched-generation, or seq-regressed frames on Edge | Then every case is rejected with the exact validation and attach error code", () => {
+test("user is protected from malformed or stale attach frames | Given the shared rejection fixture set with raw wire bytes | When decoding invalid, oversized, mismatched-generation, or seq-regressed raw frames on Edge | Then every case is rejected with the exact validation and attach error code", () => {
   assert.equal(sharedFixture.rejection_cases.length, 23);
   for (const rc of sharedFixture.rejection_cases) {
-    const res =
-      typeof rc.raw === "string"
-        ? decodeAttachFrame(rc.raw, rc.options, rc.context)
-        : decodeAttachValue(rc.value, rc.options, rc.context);
-    assert.equal(res.ok, false, `${rc.name}: expected rejection`);
+    const rawStr = hexToBuffer(rc.raw_bytes_hex).toString("utf8");
+    const res = decodeAttachFrame(rawStr, rc.options, rc.context);
+    assert.equal(res.ok, false, `${rc.name}: expected wire rejection`);
     assert.equal(res.validation_code, rc.expected_validation_code, `${rc.name}: validation_code`);
     assert.equal(res.error_code, rc.expected_error_code, `${rc.name}: error_code`);
   }

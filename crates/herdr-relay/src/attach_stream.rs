@@ -1,20 +1,10 @@
 //! Edge `attach_stream_v1` schema, capability negotiation, error/close table,
-//! and strict frame encode/decode/validation.
+//! and strict canonical frame encode/decode/validation.
 //!
-//! Pure schema and validation foundation shared with `edge/cloudflare/src/attach-stream.ts`
-//! via `tests/fixtures/attach-stream-v1-shared.json`. Owns no WebSocket, Durable Object,
-//! Link transport, or Core socket wiring (those land in slices A6-1+).
-//!
-//! Simplified personal-use ownership model (per H1-A6 decisions):
-//! - Single owner principal (auth reuses owner OAuth session + device credential/route/revocation).
-//! - Read/observe works on all live Core terminals; write is limited to herdr-mcp-created
-//!   (creation-receipt) terminals with a single writer lease at a time.
-//! - Enabled by default with one global kill switch (`edge_enabled`); no multi-user grant,
-//!   role-table, or canary cohort schemas.
-//! - Hard caps (frame size, input rate, concurrency, 30-min lifetime, 5-min idle) and
-//!   no-payload metadata boundaries are enforced in the schema itself.
+//! Wire-identical counterpart of `edge/cloudflare/src/attach-stream.ts`,
+//! locked by `tests/fixtures/attach-stream-v1-shared.json`.
 
-use crate::canonical_json::canonical_bytes;
+use crate::canonical_json::{canonical_bytes, canonical_json};
 use crate::protocol::{DeliveryState, OptionalNullable};
 use crate::validation::{DEFAULT_MAX_FRAME_BYTES, MAX_CAPABILITY_LEN};
 use serde_json::{Map, Value};
@@ -40,28 +30,16 @@ pub const MAX_OBJECT_GENERATION_LEN: usize = 256;
 pub const MAX_TERMINAL_ADDRESS_LEN: usize = 128;
 pub const MAX_CLOSE_MESSAGE_LEN: usize = 512;
 pub const MAX_FACTS_REASON_LEN: usize = 128;
+
 const MAX_SAFE_INTEGER_U64: u64 = 9_007_199_254_740_991;
 const CANONICAL_MAX_DEPTH: usize = 16;
 const CHECKSUM_PREFIX: &str = "crc32:";
 const CHECKSUM_LEN: usize = 6 + 8;
 
-pub const ATTACH_FRAME_KINDS: [&str; 8] = [
-    "DATA", "RESIZE", "FOCUS", "CREDIT", "CLOSE", "OUTPUT", "FACTS", "GAP",
-];
+pub const CLIENT_TO_LINK_KINDS: &[&str] = &["DATA", "RESIZE", "FOCUS", "CREDIT", "CLOSE"];
+pub const LINK_TO_CLIENT_KINDS: &[&str] = &["OUTPUT", "RESIZE", "FACTS", "CLOSE", "GAP"];
 
-pub const ATTACH_DIRECTIONS: [&str; 2] = ["client_to_link", "link_to_client"];
-
-pub const CLIENT_TO_LINK_KINDS: [&str; 5] = ["DATA", "RESIZE", "FOCUS", "CREDIT", "CLOSE"];
-
-pub const LINK_TO_CLIENT_KINDS: [&str; 5] = ["OUTPUT", "RESIZE", "FACTS", "CLOSE", "GAP"];
-
-pub const ATTACH_STREAM_MODES: [&str; 2] = ["writer", "observer"];
-
-pub const ATTACH_OUTPUT_STAGES: [&str; 3] = ["initial_paint", "replacement_paint", "live"];
-
-pub const ATTACH_GAP_REASONS: [&str; 2] = ["possible_output_gap", "screen_inexact"];
-
-pub const ATTACH_VALIDATION_CODES: [&str; 37] = [
+pub const ATTACH_VALIDATION_CODES: &[&str] = &[
     "not_json",
     "not_object",
     "missing_header",
@@ -101,7 +79,7 @@ pub const ATTACH_VALIDATION_CODES: [&str; 37] = [
     "invalid_string",
 ];
 
-const HEADER_FIELDS: [&str; 8] = [
+const HEADER_FIELDS: &[&str] = &[
     "version",
     "kind",
     "stream_id",
@@ -112,278 +90,89 @@ const HEADER_FIELDS: [&str; 8] = [
     "checksum",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AttachFrameKind {
-    Data,
-    Resize,
-    Focus,
-    Credit,
-    Close,
-    Output,
-    Facts,
-    Gap,
+macro_rules! str_enum {
+    ($vis:vis enum $name:ident, const $strings:ident { $($var:ident => $wire:literal),+ $(,)? }) => {
+        str_enum!($vis enum $name { $($var => $wire,)+ });
+        pub const $strings: &[&str] = &[$($wire,)+];
+    };
+    ($vis:vis enum $name:ident { $($var:ident => $wire:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        $vis enum $name { $($var,)+ }
+
+        impl $name {
+            pub const ALL: &'static [Self] = &[$(Self::$var,)+];
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$var => $wire,)+ }
+            }
+            pub fn parse(value: &str) -> Option<Self> {
+                match value { $($wire => Some(Self::$var),)+ _ => None }
+            }
+        }
+    };
 }
+
+str_enum!(pub enum AttachFrameKind, const ATTACH_FRAME_KINDS {
+    Data => "DATA",
+    Resize => "RESIZE",
+    Focus => "FOCUS",
+    Credit => "CREDIT",
+    Close => "CLOSE",
+    Output => "OUTPUT",
+    Facts => "FACTS",
+    Gap => "GAP",
+});
 
 impl AttachFrameKind {
-    pub const ALL: [Self; 8] = [
-        Self::Data,
-        Self::Resize,
-        Self::Focus,
-        Self::Credit,
-        Self::Close,
-        Self::Output,
-        Self::Facts,
-        Self::Gap,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Data => "DATA",
-            Self::Resize => "RESIZE",
-            Self::Focus => "FOCUS",
-            Self::Credit => "CREDIT",
-            Self::Close => "CLOSE",
-            Self::Output => "OUTPUT",
-            Self::Facts => "FACTS",
-            Self::Gap => "GAP",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "DATA" => Some(Self::Data),
-            "RESIZE" => Some(Self::Resize),
-            "FOCUS" => Some(Self::Focus),
-            "CREDIT" => Some(Self::Credit),
-            "CLOSE" => Some(Self::Close),
-            "OUTPUT" => Some(Self::Output),
-            "FACTS" => Some(Self::Facts),
-            "GAP" => Some(Self::Gap),
-            _ => None,
-        }
-    }
-
     pub fn is_allowed_for_direction(self, direction: AttachDirection) -> bool {
-        match direction {
-            AttachDirection::ClientToLink => matches!(
-                self,
-                Self::Data | Self::Resize | Self::Focus | Self::Credit | Self::Close
-            ),
-            AttachDirection::LinkToClient => matches!(
-                self,
-                Self::Output | Self::Resize | Self::Facts | Self::Close | Self::Gap
-            ),
-        }
+        let allowed = match direction {
+            AttachDirection::ClientToLink => CLIENT_TO_LINK_KINDS,
+            AttachDirection::LinkToClient => LINK_TO_CLIENT_KINDS,
+        };
+        allowed.contains(&self.as_str())
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AttachDirection {
-    ClientToLink,
-    LinkToClient,
-}
+str_enum!(pub enum AttachDirection, const ATTACH_DIRECTIONS {
+    ClientToLink => "client_to_link",
+    LinkToClient => "link_to_client",
+});
 
-impl AttachDirection {
-    pub const ALL: [Self; 2] = [Self::ClientToLink, Self::LinkToClient];
+str_enum!(pub enum AttachStreamMode, const ATTACH_STREAM_MODES {
+    Writer => "writer",
+    Observer => "observer",
+});
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ClientToLink => "client_to_link",
-            Self::LinkToClient => "link_to_client",
-        }
-    }
+str_enum!(pub enum AttachOutputStage, const ATTACH_OUTPUT_STAGES {
+    InitialPaint => "initial_paint",
+    ReplacementPaint => "replacement_paint",
+    Live => "live",
+});
 
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "client_to_link" => Some(Self::ClientToLink),
-            "link_to_client" => Some(Self::LinkToClient),
-            _ => None,
-        }
-    }
-}
+str_enum!(pub enum AttachGapReason, const ATTACH_GAP_REASONS {
+    PossibleOutputGap => "possible_output_gap",
+    ScreenInexact => "screen_inexact",
+});
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AttachStreamMode {
-    Writer,
-    Observer,
-}
+str_enum!(pub enum AttachTerminalState {
+    Live => "live",
+    Finished => "finished",
+});
 
-impl AttachStreamMode {
-    pub const ALL: [Self; 2] = [Self::Writer, Self::Observer];
+str_enum!(pub enum AttachScreenExactness {
+    Exact => "exact",
+    Inexact => "inexact",
+});
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Writer => "writer",
-            Self::Observer => "observer",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "writer" => Some(Self::Writer),
-            "observer" => Some(Self::Observer),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AttachOutputStage {
-    InitialPaint,
-    ReplacementPaint,
-    Live,
-}
-
-impl AttachOutputStage {
-    pub const ALL: [Self; 3] = [Self::InitialPaint, Self::ReplacementPaint, Self::Live];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::InitialPaint => "initial_paint",
-            Self::ReplacementPaint => "replacement_paint",
-            Self::Live => "live",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "initial_paint" => Some(Self::InitialPaint),
-            "replacement_paint" => Some(Self::ReplacementPaint),
-            "live" => Some(Self::Live),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AttachGapReason {
-    PossibleOutputGap,
-    ScreenInexact,
-}
-
-impl AttachGapReason {
-    pub const ALL: [Self; 2] = [Self::PossibleOutputGap, Self::ScreenInexact];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::PossibleOutputGap => "possible_output_gap",
-            Self::ScreenInexact => "screen_inexact",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "possible_output_gap" => Some(Self::PossibleOutputGap),
-            "screen_inexact" => Some(Self::ScreenInexact),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AttachTerminalState {
-    Live,
-    Finished,
-}
-
-impl AttachTerminalState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Live => "live",
-            Self::Finished => "finished",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "live" => Some(Self::Live),
-            "finished" => Some(Self::Finished),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AttachScreenExactness {
-    Exact,
-    Inexact,
-}
-
-impl AttachScreenExactness {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Exact => "exact",
-            Self::Inexact => "inexact",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "exact" => Some(Self::Exact),
-            "inexact" => Some(Self::Inexact),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AttachErrorCategory {
-    Lifecycle,
-    Capability,
-    Auth,
-    Ownership,
-    Protocol,
-    Capacity,
-    Transport,
-    Core,
-}
-
-impl AttachErrorCategory {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Lifecycle => "lifecycle",
-            Self::Capability => "capability",
-            Self::Auth => "auth",
-            Self::Ownership => "ownership",
-            Self::Protocol => "protocol",
-            Self::Capacity => "capacity",
-            Self::Transport => "transport",
-            Self::Core => "core",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AttachErrorCode {
-    ClientDetach,
-    IdleTimeout,
-    Expired,
-    Disabled,
-    TerminalFinished,
-    RuntimeCapabilityUnsupported,
-    UnknownCapability,
-    CapabilityNegotiationFailed,
-    AuthRejected,
-    DeviceRevoked,
-    DeviceRouteUnverified,
-    WriteRefused,
-    AttachWriterBusy,
-    ProtocolViolation,
-    UnknownKind,
-    FrameTooLarge,
-    GenerationMismatch,
-    SeqRegression,
-    StreamIdMismatch,
-    EdgeLimit,
-    CreditExhausted,
-    WorkstationOffline,
-    LinkDisconnected,
-    TransportError,
-    CoreNotFound,
-    CoreUnavailable,
-    CoreNeedsFramed,
-    InternalError,
-}
+str_enum!(pub enum AttachErrorCategory {
+    Lifecycle => "lifecycle",
+    Capability => "capability",
+    Auth => "auth",
+    Ownership => "ownership",
+    Protocol => "protocol",
+    Capacity => "capacity",
+    Transport => "transport",
+    Core => "core",
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttachErrorSpec {
@@ -395,286 +184,69 @@ pub struct AttachErrorSpec {
     pub ws_close_code: u16,
 }
 
-pub const ATTACH_ERROR_TABLE: [AttachErrorSpec; 28] = [
-    AttachErrorSpec {
-        code: AttachErrorCode::ClientDetach,
-        category: AttachErrorCategory::Lifecycle,
-        default_delivery_state: DeliveryState::Delivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1000,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::IdleTimeout,
-        category: AttachErrorCategory::Lifecycle,
-        default_delivery_state: DeliveryState::Delivered,
-        retryable: true,
-        closes_stream: true,
-        ws_close_code: 1000,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::Expired,
-        category: AttachErrorCategory::Lifecycle,
-        default_delivery_state: DeliveryState::Delivered,
-        retryable: true,
-        closes_stream: true,
-        ws_close_code: 1000,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::Disabled,
-        category: AttachErrorCategory::Lifecycle,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1008,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::TerminalFinished,
-        category: AttachErrorCategory::Lifecycle,
-        default_delivery_state: DeliveryState::Delivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1000,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::RuntimeCapabilityUnsupported,
-        category: AttachErrorCategory::Capability,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1008,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::UnknownCapability,
-        category: AttachErrorCategory::Capability,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1008,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::CapabilityNegotiationFailed,
-        category: AttachErrorCategory::Capability,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1008,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::AuthRejected,
-        category: AttachErrorCategory::Auth,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1008,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::DeviceRevoked,
-        category: AttachErrorCategory::Auth,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1008,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::DeviceRouteUnverified,
-        category: AttachErrorCategory::Auth,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1008,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::WriteRefused,
-        category: AttachErrorCategory::Ownership,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1008,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::AttachWriterBusy,
-        category: AttachErrorCategory::Ownership,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1008,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::ProtocolViolation,
-        category: AttachErrorCategory::Protocol,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1008,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::UnknownKind,
-        category: AttachErrorCategory::Protocol,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1008,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::FrameTooLarge,
-        category: AttachErrorCategory::Protocol,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1009,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::GenerationMismatch,
-        category: AttachErrorCategory::Protocol,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1008,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::SeqRegression,
-        category: AttachErrorCategory::Protocol,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1008,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::StreamIdMismatch,
-        category: AttachErrorCategory::Protocol,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1008,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::EdgeLimit,
-        category: AttachErrorCategory::Capacity,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: true,
-        closes_stream: true,
-        ws_close_code: 1013,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::CreditExhausted,
-        category: AttachErrorCategory::Capacity,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: true,
-        closes_stream: true,
-        ws_close_code: 1013,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::WorkstationOffline,
-        category: AttachErrorCategory::Transport,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: true,
-        closes_stream: true,
-        ws_close_code: 1013,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::LinkDisconnected,
-        category: AttachErrorCategory::Transport,
-        default_delivery_state: DeliveryState::DeliveryUnknown,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1011,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::TransportError,
-        category: AttachErrorCategory::Transport,
-        default_delivery_state: DeliveryState::DeliveryUnknown,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1011,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::CoreNotFound,
-        category: AttachErrorCategory::Core,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1008,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::CoreUnavailable,
-        category: AttachErrorCategory::Core,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: true,
-        closes_stream: true,
-        ws_close_code: 1013,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::CoreNeedsFramed,
-        category: AttachErrorCategory::Core,
-        default_delivery_state: DeliveryState::NotDelivered,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1008,
-    },
-    AttachErrorSpec {
-        code: AttachErrorCode::InternalError,
-        category: AttachErrorCategory::Transport,
-        default_delivery_state: DeliveryState::DeliveryUnknown,
-        retryable: false,
-        closes_stream: true,
-        ws_close_code: 1011,
-    },
-];
+macro_rules! define_attach_errors {
+    {$($var:ident => ($wire:literal, $cat:ident, $deliv:ident, $retry:expr, $ws:expr);)+} => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum AttachErrorCode { $($var,)+ }
 
-impl AttachErrorCode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ClientDetach => "client_detach",
-            Self::IdleTimeout => "idle_timeout",
-            Self::Expired => "expired",
-            Self::Disabled => "disabled",
-            Self::TerminalFinished => "terminal_finished",
-            Self::RuntimeCapabilityUnsupported => "runtime_capability_unsupported",
-            Self::UnknownCapability => "unknown_capability",
-            Self::CapabilityNegotiationFailed => "capability_negotiation_failed",
-            Self::AuthRejected => "auth_rejected",
-            Self::DeviceRevoked => "device_revoked",
-            Self::DeviceRouteUnverified => "device_route_unverified",
-            Self::WriteRefused => "write_refused",
-            Self::AttachWriterBusy => "attach_writer_busy",
-            Self::ProtocolViolation => "protocol_violation",
-            Self::UnknownKind => "unknown_kind",
-            Self::FrameTooLarge => "frame_too_large",
-            Self::GenerationMismatch => "generation_mismatch",
-            Self::SeqRegression => "seq_regression",
-            Self::StreamIdMismatch => "stream_id_mismatch",
-            Self::EdgeLimit => "edge_limit",
-            Self::CreditExhausted => "credit_exhausted",
-            Self::WorkstationOffline => "workstation_offline",
-            Self::LinkDisconnected => "link_disconnected",
-            Self::TransportError => "transport_error",
-            Self::CoreNotFound => "core_not_found",
-            Self::CoreUnavailable => "core_unavailable",
-            Self::CoreNeedsFramed => "core_needs_framed",
-            Self::InternalError => "internal_error",
+        impl AttachErrorCode {
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$var => $wire,)+ }
+            }
+            pub fn parse(value: &str) -> Option<Self> {
+                match value { $($wire => Some(Self::$var),)+ _ => None }
+            }
+            pub fn spec(self) -> &'static AttachErrorSpec {
+                &ATTACH_ERROR_TABLE[self as usize]
+            }
         }
-    }
 
-    pub fn parse(value: &str) -> Option<Self> {
-        ATTACH_ERROR_TABLE
-            .iter()
-            .find(|entry| entry.code.as_str() == value)
-            .map(|entry| entry.code)
-    }
+        pub const ATTACH_ERROR_TABLE: &[AttachErrorSpec] = &[$(
+            AttachErrorSpec {
+                code: AttachErrorCode::$var,
+                category: AttachErrorCategory::$cat,
+                default_delivery_state: DeliveryState::$deliv,
+                retryable: $retry,
+                closes_stream: true,
+                ws_close_code: $ws,
+            },
+        )+];
+    };
+}
 
-    pub fn spec(self) -> &'static AttachErrorSpec {
-        ATTACH_ERROR_TABLE
-            .iter()
-            .find(|entry| entry.code == self)
-            .expect("every AttachErrorCode variant is present in ATTACH_ERROR_TABLE")
-    }
+define_attach_errors! {
+    ClientDetach => ("client_detach", Lifecycle, Delivered, false, 1000);
+    IdleTimeout => ("idle_timeout", Lifecycle, Delivered, true, 1000);
+    Expired => ("expired", Lifecycle, Delivered, true, 1000);
+    Disabled => ("disabled", Lifecycle, NotDelivered, false, 1008);
+    TerminalFinished => ("terminal_finished", Lifecycle, Delivered, false, 1000);
+    RuntimeCapabilityUnsupported => ("runtime_capability_unsupported", Capability, NotDelivered, false, 1008);
+    UnknownCapability => ("unknown_capability", Capability, NotDelivered, false, 1008);
+    CapabilityNegotiationFailed => ("capability_negotiation_failed", Capability, NotDelivered, false, 1008);
+    AuthRejected => ("auth_rejected", Auth, NotDelivered, false, 1008);
+    DeviceRevoked => ("device_revoked", Auth, NotDelivered, false, 1008);
+    DeviceRouteUnverified => ("device_route_unverified", Auth, NotDelivered, false, 1008);
+    WriteRefused => ("write_refused", Ownership, NotDelivered, false, 1008);
+    AttachWriterBusy => ("attach_writer_busy", Ownership, NotDelivered, false, 1008);
+    ProtocolViolation => ("protocol_violation", Protocol, NotDelivered, false, 1008);
+    UnknownKind => ("unknown_kind", Protocol, NotDelivered, false, 1008);
+    FrameTooLarge => ("frame_too_large", Protocol, NotDelivered, false, 1009);
+    GenerationMismatch => ("generation_mismatch", Protocol, NotDelivered, false, 1008);
+    SeqRegression => ("seq_regression", Protocol, NotDelivered, false, 1008);
+    StreamIdMismatch => ("stream_id_mismatch", Protocol, NotDelivered, false, 1008);
+    EdgeLimit => ("edge_limit", Capacity, NotDelivered, true, 1013);
+    CreditExhausted => ("credit_exhausted", Capacity, NotDelivered, true, 1013);
+    WorkstationOffline => ("workstation_offline", Transport, NotDelivered, true, 1013);
+    LinkDisconnected => ("link_disconnected", Transport, DeliveryUnknown, false, 1011);
+    TransportError => ("transport_error", Transport, DeliveryUnknown, false, 1011);
+    CoreNotFound => ("core_not_found", Core, NotDelivered, false, 1008);
+    CoreUnavailable => ("core_unavailable", Core, NotDelivered, true, 1013);
+    CoreNeedsFramed => ("core_needs_framed", Core, NotDelivered, false, 1008);
+    InternalError => ("internal_error", Transport, DeliveryUnknown, false, 1011);
 }
 
 pub fn lookup_attach_error(code: &str) -> Option<&'static AttachErrorSpec> {
-    ATTACH_ERROR_TABLE
-        .iter()
-        .find(|entry| entry.code.as_str() == code)
+    AttachErrorCode::parse(code).map(AttachErrorCode::spec)
 }
 
 pub fn map_validation_code_to_attach_error(validation_code: &str) -> AttachErrorCode {
@@ -691,6 +263,34 @@ pub fn map_validation_code_to_attach_error(validation_code: &str) -> AttachError
 // ─────────────────────────────────────────────────────────────────────────────
 // Capability token & negotiation (fail-closed)
 // ─────────────────────────────────────────────────────────────────────────────
+
+struct CapIntSpec {
+    key: &'static str,
+    min: u64,
+    max: u64,
+}
+
+impl CapIntSpec {
+    const fn in_bounds(&self, value: u64) -> bool {
+        value >= self.min && value <= self.max
+    }
+}
+
+const CAP_FRAME: CapIntSpec = CapIntSpec {
+    key: "max_frame",
+    min: MIN_ATTACH_FRAME_BYTES as u64,
+    max: ABSOLUTE_MAX_ATTACH_FRAME_BYTES as u64,
+};
+const CAP_INPUT_BPS: CapIntSpec = CapIntSpec {
+    key: "max_input_bps",
+    min: MIN_INPUT_RATE_BPS,
+    max: ABSOLUTE_MAX_INPUT_RATE_BPS,
+};
+const CAP_STREAMS: CapIntSpec = CapIntSpec {
+    key: "max_streams",
+    min: 1,
+    max: ABSOLUTE_MAX_CONCURRENT_STREAMS as u64,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttachCapabilityToken {
@@ -716,11 +316,14 @@ impl Default for AttachCapabilityToken {
 impl AttachCapabilityToken {
     pub fn format_token(self) -> String {
         format!(
-            "{ATTACH_STREAM_CAPABILITY_NAME};max_frame={};max_input_bps={};max_streams={};output_cursor={}",
+            "{ATTACH_STREAM_CAPABILITY_NAME};{}={};{}={};{}={};output_cursor={}",
+            CAP_FRAME.key,
             self.max_frame_bytes,
+            CAP_INPUT_BPS.key,
             self.max_input_bps,
+            CAP_STREAMS.key,
             self.max_streams,
-            if self.output_cursor { 1 } else { 0 }
+            u8::from(self.output_cursor),
         )
     }
 }
@@ -742,12 +345,10 @@ impl AttachCapabilityError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttachNegotiationPolicy {
-    /// Single global kill switch (on by default per personal-use decision).
     pub edge_enabled: bool,
     pub max_frame_bytes: usize,
     pub max_input_bps: u64,
     pub max_streams: u32,
-    /// Phase 1 does not expose a lossless output cursor.
     pub output_cursor: bool,
     pub max_lifetime_ms: u64,
     pub idle_timeout_ms: u64,
@@ -789,9 +390,31 @@ fn parse_strict_u64(raw: &str) -> Option<u64> {
     raw.parse::<u64>().ok()
 }
 
-/// Parse a single `attach_stream_v1;...` capability token. Any unknown capability
-/// name, unsupported version, unknown parameter, duplicate/missing parameter, or
-/// out-of-bounds limit fails closed.
+fn parse_cap_int(
+    slot: &mut Option<u64>,
+    spec: &CapIntSpec,
+    raw: &str,
+) -> Result<(), AttachCapabilityError> {
+    if slot.is_some() {
+        return Err(AttachCapabilityError::new(
+            AttachErrorCode::CapabilityNegotiationFailed,
+            format!("duplicate {} parameter", spec.key),
+        ));
+    }
+    let parsed = parse_strict_u64(raw)
+        .filter(|&v| spec.in_bounds(v))
+        .ok_or_else(|| {
+            AttachCapabilityError::new(
+                AttachErrorCode::CapabilityNegotiationFailed,
+                format!("{} outside {}..={}", spec.key, spec.min, spec.max),
+            )
+        })?;
+    *slot = Some(parsed);
+    Ok(())
+}
+
+/// Parse a single `attach_stream_v1;...` capability token; unknown capabilities,
+/// parameters, duplicates, missing parameters, or out-of-bounds limits fail closed.
 pub fn parse_attach_capability_token(
     token: &str,
 ) -> Result<AttachCapabilityToken, AttachCapabilityError> {
@@ -811,10 +434,8 @@ pub fn parse_attach_capability_token(
         ));
     }
 
-    let mut max_frame_bytes: Option<usize> = None;
-    let mut max_input_bps: Option<u64> = None;
-    let mut max_streams: Option<u32> = None;
-    let mut output_cursor: Option<bool> = None;
+    let (mut max_frame, mut max_input_bps, mut max_streams, mut output_cursor) =
+        (None, None, None, None);
 
     for segment in parts {
         let Some((key, val)) = segment.split_once('=') else {
@@ -824,79 +445,9 @@ pub fn parse_attach_capability_token(
             ));
         };
         match key {
-            "max_frame" => {
-                if max_frame_bytes.is_some() {
-                    return Err(AttachCapabilityError::new(
-                        AttachErrorCode::CapabilityNegotiationFailed,
-                        "duplicate max_frame parameter",
-                    ));
-                }
-                let parsed = parse_strict_u64(val)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or_else(|| {
-                        AttachCapabilityError::new(
-                            AttachErrorCode::CapabilityNegotiationFailed,
-                            "invalid max_frame integer",
-                        )
-                    })?;
-                if !(MIN_ATTACH_FRAME_BYTES..=ABSOLUTE_MAX_ATTACH_FRAME_BYTES).contains(&parsed) {
-                    return Err(AttachCapabilityError::new(
-                        AttachErrorCode::CapabilityNegotiationFailed,
-                        format!(
-                            "max_frame {parsed} outside {MIN_ATTACH_FRAME_BYTES}..={ABSOLUTE_MAX_ATTACH_FRAME_BYTES}"
-                        ),
-                    ));
-                }
-                max_frame_bytes = Some(parsed);
-            }
-            "max_input_bps" => {
-                if max_input_bps.is_some() {
-                    return Err(AttachCapabilityError::new(
-                        AttachErrorCode::CapabilityNegotiationFailed,
-                        "duplicate max_input_bps parameter",
-                    ));
-                }
-                let parsed = parse_strict_u64(val).ok_or_else(|| {
-                    AttachCapabilityError::new(
-                        AttachErrorCode::CapabilityNegotiationFailed,
-                        "invalid max_input_bps integer",
-                    )
-                })?;
-                if !(MIN_INPUT_RATE_BPS..=ABSOLUTE_MAX_INPUT_RATE_BPS).contains(&parsed) {
-                    return Err(AttachCapabilityError::new(
-                        AttachErrorCode::CapabilityNegotiationFailed,
-                        format!(
-                            "max_input_bps {parsed} outside {MIN_INPUT_RATE_BPS}..={ABSOLUTE_MAX_INPUT_RATE_BPS}"
-                        ),
-                    ));
-                }
-                max_input_bps = Some(parsed);
-            }
-            "max_streams" => {
-                if max_streams.is_some() {
-                    return Err(AttachCapabilityError::new(
-                        AttachErrorCode::CapabilityNegotiationFailed,
-                        "duplicate max_streams parameter",
-                    ));
-                }
-                let parsed = parse_strict_u64(val)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .ok_or_else(|| {
-                        AttachCapabilityError::new(
-                            AttachErrorCode::CapabilityNegotiationFailed,
-                            "invalid max_streams integer",
-                        )
-                    })?;
-                if !(1..=ABSOLUTE_MAX_CONCURRENT_STREAMS).contains(&parsed) {
-                    return Err(AttachCapabilityError::new(
-                        AttachErrorCode::CapabilityNegotiationFailed,
-                        format!(
-                            "max_streams {parsed} outside 1..={ABSOLUTE_MAX_CONCURRENT_STREAMS}"
-                        ),
-                    ));
-                }
-                max_streams = Some(parsed);
-            }
+            k if k == CAP_FRAME.key => parse_cap_int(&mut max_frame, &CAP_FRAME, val)?,
+            k if k == CAP_INPUT_BPS.key => parse_cap_int(&mut max_input_bps, &CAP_INPUT_BPS, val)?,
+            k if k == CAP_STREAMS.key => parse_cap_int(&mut max_streams, &CAP_STREAMS, val)?,
             "output_cursor" => {
                 if output_cursor.is_some() {
                     return Err(AttachCapabilityError::new(
@@ -904,16 +455,16 @@ pub fn parse_attach_capability_token(
                         "duplicate output_cursor parameter",
                     ));
                 }
-                match val {
-                    "0" => output_cursor = Some(false),
-                    "1" => output_cursor = Some(true),
+                output_cursor = Some(match val {
+                    "0" => false,
+                    "1" => true,
                     _ => {
                         return Err(AttachCapabilityError::new(
                             AttachErrorCode::CapabilityNegotiationFailed,
                             "output_cursor must be 0 or 1",
                         ));
                     }
-                }
+                });
             }
             _ => {
                 return Err(AttachCapabilityError::new(
@@ -924,8 +475,8 @@ pub fn parse_attach_capability_token(
         }
     }
 
-    let (Some(max_frame_bytes), Some(max_input_bps), Some(max_streams), Some(output_cursor)) =
-        (max_frame_bytes, max_input_bps, max_streams, output_cursor)
+    let (Some(max_frame), Some(max_input_bps), Some(max_streams), Some(output_cursor)) =
+        (max_frame, max_input_bps, max_streams, output_cursor)
     else {
         return Err(AttachCapabilityError::new(
             AttachErrorCode::CapabilityNegotiationFailed,
@@ -935,9 +486,9 @@ pub fn parse_attach_capability_token(
 
     Ok(AttachCapabilityToken {
         version: ATTACH_STREAM_PROTOCOL_VERSION,
-        max_frame_bytes,
+        max_frame_bytes: max_frame as usize,
         max_input_bps,
-        max_streams,
+        max_streams: max_streams as u32,
         output_cursor,
     })
 }
@@ -947,17 +498,35 @@ fn is_attach_stream_namespace(token: &str) -> bool {
     head == "attach_stream" || head.starts_with("attach_stream_")
 }
 
-/// Negotiate `attach_stream_v1` capabilities between the attach caller, the
-/// target Link's Relay `hello.capabilities`, and the Edge policy/kill-switch.
-///
-/// Fail-closed rules:
-/// - `policy.edge_enabled == false` -> `Disabled`
-/// - Every token in `requested_capabilities` must be a known attach capability;
-///   any unknown capability fails closed with `UnknownCapability`.
-/// - In `link_capabilities` (which also carries Relay v1 capabilities like
-///   `relay.request`), unrelated Relay tokens are ignored; any unknown or
-///   malformed `attach_stream_*` token fails closed; absence of `attach_stream_v1`
-///   returns `RuntimeCapabilityUnsupported`.
+fn parse_single_capability(
+    tokens: &[String],
+    filter_namespace: bool,
+    missing_reason: &'static str,
+    dup_reason: &'static str,
+) -> Result<AttachCapabilityToken, AttachCapabilityError> {
+    let mut found: Option<AttachCapabilityToken> = None;
+    for token in tokens {
+        if filter_namespace && !is_attach_stream_namespace(token) {
+            continue;
+        }
+        let parsed = parse_attach_capability_token(token)?;
+        if found.is_some() {
+            return Err(AttachCapabilityError::new(
+                AttachErrorCode::CapabilityNegotiationFailed,
+                dup_reason,
+            ));
+        }
+        found = Some(parsed);
+    }
+    found.ok_or_else(|| {
+        AttachCapabilityError::new(
+            AttachErrorCode::RuntimeCapabilityUnsupported,
+            missing_reason,
+        )
+    })
+}
+
+/// Fail-closed negotiation across caller, target Link capabilities, and Edge policy.
 pub fn negotiate_attach_capabilities(
     requested_capabilities: &[String],
     link_capabilities: &[String],
@@ -970,12 +539,9 @@ pub fn negotiate_attach_capabilities(
         ));
     }
 
-    if policy.max_frame_bytes < MIN_ATTACH_FRAME_BYTES
-        || policy.max_frame_bytes > ABSOLUTE_MAX_ATTACH_FRAME_BYTES
-        || policy.max_input_bps < MIN_INPUT_RATE_BPS
-        || policy.max_input_bps > ABSOLUTE_MAX_INPUT_RATE_BPS
-        || policy.max_streams == 0
-        || policy.max_streams > ABSOLUTE_MAX_CONCURRENT_STREAMS
+    if !CAP_FRAME.in_bounds(policy.max_frame_bytes as u64)
+        || !CAP_INPUT_BPS.in_bounds(policy.max_input_bps)
+        || !CAP_STREAMS.in_bounds(u64::from(policy.max_streams))
         || policy.max_lifetime_ms == 0
         || policy.idle_timeout_ms == 0
         || policy.idle_timeout_ms > policy.max_lifetime_ms
@@ -986,51 +552,18 @@ pub fn negotiate_attach_capabilities(
         ));
     }
 
-    if requested_capabilities.is_empty() {
-        return Err(AttachCapabilityError::new(
-            AttachErrorCode::RuntimeCapabilityUnsupported,
-            "caller did not request attach_stream_v1 capability",
-        ));
-    }
-
-    let mut client_cap: Option<AttachCapabilityToken> = None;
-    for token in requested_capabilities {
-        let parsed = parse_attach_capability_token(token)?;
-        if client_cap.is_some() {
-            return Err(AttachCapabilityError::new(
-                AttachErrorCode::CapabilityNegotiationFailed,
-                "duplicate attach_stream_v1 capability requested",
-            ));
-        }
-        client_cap = Some(parsed);
-    }
-    let client_cap = client_cap.ok_or_else(|| {
-        AttachCapabilityError::new(
-            AttachErrorCode::RuntimeCapabilityUnsupported,
-            "caller did not request attach_stream_v1 capability",
-        )
-    })?;
-
-    let mut link_cap: Option<AttachCapabilityToken> = None;
-    for token in link_capabilities {
-        if !is_attach_stream_namespace(token) {
-            continue;
-        }
-        let parsed = parse_attach_capability_token(token)?;
-        if link_cap.is_some() {
-            return Err(AttachCapabilityError::new(
-                AttachErrorCode::CapabilityNegotiationFailed,
-                "link advertised duplicate attach_stream_v1 capability",
-            ));
-        }
-        link_cap = Some(parsed);
-    }
-    let link_cap = link_cap.ok_or_else(|| {
-        AttachCapabilityError::new(
-            AttachErrorCode::RuntimeCapabilityUnsupported,
-            "target link did not advertise attach_stream_v1 capability",
-        )
-    })?;
+    let client_cap = parse_single_capability(
+        requested_capabilities,
+        false,
+        "caller did not request attach_stream_v1 capability",
+        "duplicate attach_stream_v1 capability requested",
+    )?;
+    let link_cap = parse_single_capability(
+        link_capabilities,
+        true,
+        "target link did not advertise attach_stream_v1 capability",
+        "link advertised duplicate attach_stream_v1 capability",
+    )?;
 
     let negotiated_token = AttachCapabilityToken {
         version: ATTACH_STREAM_PROTOCOL_VERSION,
@@ -1062,7 +595,7 @@ pub fn negotiate_attach_capabilities(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Frame types, CRC32 checksum, validation, and encode/decode
+// Frame types, CRC32 checksum, validation, and canonical encode/decode
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1121,6 +654,28 @@ pub enum AttachFramePayload {
     },
 }
 
+fn insert_val(map: &mut Map<String, Value>, key: &str, val: impl Into<Value>) {
+    map.insert(key.to_owned(), val.into());
+}
+
+fn insert_opt<T: Into<Value>>(map: &mut Map<String, Value>, key: &str, val: Option<T>) {
+    if let Some(v) = val {
+        insert_val(map, key, v);
+    }
+}
+
+fn insert_opt_nullable<T: Into<Value> + Clone>(
+    map: &mut Map<String, Value>,
+    key: &str,
+    val: &OptionalNullable<T>,
+) {
+    match val {
+        OptionalNullable::Absent => {}
+        OptionalNullable::Null => insert_val(map, key, Value::Null),
+        OptionalNullable::Value(v) => insert_val(map, key, v.clone()),
+    }
+}
+
 impl AttachFramePayload {
     pub fn kind(&self) -> AttachFrameKind {
         match self {
@@ -1138,43 +693,34 @@ impl AttachFramePayload {
     pub fn to_value(&self) -> Value {
         let mut map = Map::new();
         match self {
-            Self::Data { data_b64 } => {
-                map.insert("data_b64".to_owned(), Value::from(data_b64.as_str()));
-            }
+            Self::Data { data_b64 } => insert_val(&mut map, "data_b64", data_b64.as_str()),
             Self::Resize {
                 cols,
                 rows,
                 before_replacement_paint,
             } => {
-                map.insert("cols".to_owned(), Value::from(*cols));
-                map.insert("rows".to_owned(), Value::from(*rows));
-                if let Some(before) = before_replacement_paint {
-                    map.insert("before_replacement_paint".to_owned(), Value::Bool(*before));
-                }
+                insert_val(&mut map, "cols", *cols);
+                insert_val(&mut map, "rows", *rows);
+                insert_opt(
+                    &mut map,
+                    "before_replacement_paint",
+                    *before_replacement_paint,
+                );
             }
-            Self::Focus { focused } => {
-                map.insert("focused".to_owned(), Value::Bool(*focused));
-            }
-            Self::Credit { bytes } => {
-                map.insert("bytes".to_owned(), Value::from(*bytes));
-            }
+            Self::Focus { focused } => insert_val(&mut map, "focused", *focused),
+            Self::Credit { bytes } => insert_val(&mut map, "bytes", *bytes),
             Self::Close {
                 reason,
                 delivery_state,
                 message,
             } => {
-                map.insert("reason".to_owned(), Value::from(reason.as_str()));
-                map.insert(
-                    "delivery_state".to_owned(),
-                    Value::from(delivery_state.code()),
-                );
-                if let Some(message) = message {
-                    map.insert("message".to_owned(), Value::from(message.as_str()));
-                }
+                insert_val(&mut map, "reason", reason.as_str());
+                insert_val(&mut map, "delivery_state", delivery_state.code());
+                insert_opt(&mut map, "message", message.as_deref());
             }
             Self::Output { stage, data_b64 } => {
-                map.insert("stage".to_owned(), Value::from(stage.as_str()));
-                map.insert("data_b64".to_owned(), Value::from(data_b64.as_str()));
+                insert_val(&mut map, "stage", stage.as_str());
+                insert_val(&mut map, "data_b64", data_b64.as_str());
             }
             Self::Facts {
                 address,
@@ -1187,34 +733,15 @@ impl AttachFramePayload {
                 exit_code,
                 reason,
             } => {
-                map.insert("address".to_owned(), Value::from(address.as_str()));
-                map.insert("state".to_owned(), Value::from(state.as_str()));
-                map.insert("screen".to_owned(), Value::from(screen.as_str()));
-                map.insert("cols".to_owned(), Value::from(*cols));
-                map.insert("rows".to_owned(), Value::from(*rows));
-                map.insert(
-                    "object_generation".to_owned(),
-                    Value::from(object_generation.as_str()),
-                );
-                map.insert("mode".to_owned(), Value::from(mode.as_str()));
-                match exit_code {
-                    OptionalNullable::Absent => {}
-                    OptionalNullable::Null => {
-                        map.insert("exit_code".to_owned(), Value::Null);
-                    }
-                    OptionalNullable::Value(code) => {
-                        map.insert("exit_code".to_owned(), Value::from(*code));
-                    }
-                }
-                match reason {
-                    OptionalNullable::Absent => {}
-                    OptionalNullable::Null => {
-                        map.insert("reason".to_owned(), Value::Null);
-                    }
-                    OptionalNullable::Value(text) => {
-                        map.insert("reason".to_owned(), Value::from(text.as_str()));
-                    }
-                }
+                insert_val(&mut map, "address", address.as_str());
+                insert_val(&mut map, "state", state.as_str());
+                insert_val(&mut map, "screen", screen.as_str());
+                insert_val(&mut map, "cols", *cols);
+                insert_val(&mut map, "rows", *rows);
+                insert_val(&mut map, "object_generation", object_generation.as_str());
+                insert_val(&mut map, "mode", mode.as_str());
+                insert_opt_nullable(&mut map, "exit_code", exit_code);
+                insert_opt_nullable(&mut map, "reason", reason);
             }
             Self::Gap {
                 reason,
@@ -1222,14 +749,10 @@ impl AttachFramePayload {
                 history_lines,
                 message,
             } => {
-                map.insert("reason".to_owned(), Value::from(reason.as_str()));
-                map.insert("resumed".to_owned(), Value::Bool(*resumed));
-                if let Some(lines) = history_lines {
-                    map.insert("history_lines".to_owned(), Value::from(*lines));
-                }
-                if let Some(message) = message {
-                    map.insert("message".to_owned(), Value::from(message.as_str()));
-                }
+                insert_val(&mut map, "reason", reason.as_str());
+                insert_val(&mut map, "resumed", *resumed);
+                insert_opt(&mut map, "history_lines", *history_lines);
+                insert_opt(&mut map, "message", message.as_deref());
             }
         }
         Value::Object(map)
@@ -1245,30 +768,22 @@ pub struct AttachFrame {
 impl AttachFrame {
     pub fn to_value(&self) -> Value {
         let mut header = Map::new();
-        header.insert("version".to_owned(), Value::from(self.header.version));
-        header.insert("kind".to_owned(), Value::from(self.header.kind.as_str()));
-        header.insert(
-            "stream_id".to_owned(),
-            Value::from(self.header.stream_id.as_str()),
+        insert_val(&mut header, "version", self.header.version);
+        insert_val(&mut header, "kind", self.header.kind.as_str());
+        insert_val(&mut header, "stream_id", self.header.stream_id.as_str());
+        insert_val(&mut header, "seq", self.header.seq);
+        insert_val(&mut header, "direction", self.header.direction.as_str());
+        insert_val(
+            &mut header,
+            "object_generation",
+            self.header.object_generation.as_str(),
         );
-        header.insert("seq".to_owned(), Value::from(self.header.seq));
-        header.insert(
-            "direction".to_owned(),
-            Value::from(self.header.direction.as_str()),
-        );
-        header.insert(
-            "object_generation".to_owned(),
-            Value::from(self.header.object_generation.as_str()),
-        );
-        header.insert("length".to_owned(), Value::from(self.header.length));
-        header.insert(
-            "checksum".to_owned(),
-            Value::from(self.header.checksum.as_str()),
-        );
+        insert_val(&mut header, "length", self.header.length);
+        insert_val(&mut header, "checksum", self.header.checksum.as_str());
 
         let mut frame = Map::new();
-        frame.insert("header".to_owned(), Value::Object(header));
-        frame.insert("payload".to_owned(), self.payload.to_value());
+        insert_val(&mut frame, "header", Value::Object(header));
+        insert_val(&mut frame, "payload", self.payload.to_value());
         Value::Object(frame)
     }
 }
@@ -1327,8 +842,7 @@ pub fn compute_payload_length_and_checksum(
     let bytes = canonical_bytes(payload, CANONICAL_MAX_DEPTH).map_err(|err| {
         AttachValidationError::new("invalid_payload", format!("canonicalize payload: {err}"))
     })?;
-    let checksum = format_crc32(&bytes);
-    Ok((bytes.len(), checksum))
+    Ok((bytes.len(), format_crc32(&bytes)))
 }
 
 fn effective_limits(options: Option<&AttachValidationOptions>) -> (usize, usize) {
@@ -1344,49 +858,21 @@ fn effective_limits(options: Option<&AttachValidationOptions>) -> (usize, usize)
     (max_frame, max_payload)
 }
 
-fn valid_stream_id(value: &str) -> bool {
+fn valid_id(value: &str, max_len: usize, allow_slash: bool) -> bool {
     let len = value.encode_utf16().count();
-    if len == 0 || len > MAX_STREAM_ID_LEN {
+    if len == 0 || len > max_len {
         return false;
     }
     let mut bytes = value.bytes();
     let Some(first) = bytes.next() else {
         return false;
     };
-    if !first.is_ascii_alphanumeric() {
-        return false;
-    }
-    bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
-}
-
-fn valid_object_generation(value: &str) -> bool {
-    let len = value.encode_utf16().count();
-    if len == 0 || len > MAX_OBJECT_GENERATION_LEN {
-        return false;
-    }
-    let mut bytes = value.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    if !first.is_ascii_alphanumeric() {
-        return false;
-    }
-    bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
-}
-
-fn valid_terminal_address(value: &str) -> bool {
-    let len = value.encode_utf16().count();
-    if len == 0 || len > MAX_TERMINAL_ADDRESS_LEN {
-        return false;
-    }
-    let mut bytes = value.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    if !first.is_ascii_alphanumeric() {
-        return false;
-    }
-    bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+    first.is_ascii_alphanumeric()
+        && bytes.all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'.' | b'_' | b':' | b'-')
+                || (allow_slash && b == b'/')
+        })
 }
 
 fn valid_checksum_shape(value: &str) -> bool {
@@ -1398,17 +884,13 @@ fn valid_checksum_shape(value: &str) -> bool {
 }
 
 fn value_as_exact_u64(value: &Value) -> Option<u64> {
-    if let Some(n) = value.as_u64() {
-        return (n <= MAX_SAFE_INTEGER_U64).then_some(n);
-    }
-    None
+    value.as_u64().filter(|&n| n <= MAX_SAFE_INTEGER_U64)
 }
 
 fn value_as_exact_i64(value: &Value) -> Option<i64> {
-    if let Some(n) = value.as_i64() {
-        return (n.unsigned_abs() <= MAX_SAFE_INTEGER_U64).then_some(n);
-    }
-    None
+    value
+        .as_i64()
+        .filter(|&n| n.unsigned_abs() <= MAX_SAFE_INTEGER_U64)
 }
 
 fn is_base64_char(b: u8) -> bool {
@@ -1426,46 +908,33 @@ fn base64_sextet(b: u8) -> Option<u8> {
     }
 }
 
-/// Strictly validates standard RFC 4648 base64 (canonical padding, non-zero
-/// unused trailing bits rejected) and returns the decoded raw byte count.
+/// Strictly validates standard RFC 4648 base64 (canonical padding, zero unused
+/// trailing bits) and returns the decoded byte count.
 pub fn validate_standard_base64(input: &str) -> Option<usize> {
     if input.is_empty() {
         return Some(0);
     }
     let bytes = input.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
-        return None;
-    }
     let len = bytes.len();
-    for &b in &bytes[..len - 2] {
-        if !is_base64_char(b) {
-            return None;
-        }
+    if !len.is_multiple_of(4) || !bytes[..len - 2].iter().all(|&b| is_base64_char(b)) {
+        return None;
     }
     let pad = if bytes[len - 1] == b'=' {
         if bytes[len - 2] == b'=' {
-            // Last 4 bits of bytes[len - 3] must be zero.
-            let c2 = base64_sextet(bytes[len - 3])?;
-            if (c2 & 0x0F) != 0 {
+            if (base64_sextet(bytes[len - 3])? & 0x0F) != 0 {
                 return None;
             }
             2
         } else {
-            if !is_base64_char(bytes[len - 2]) {
-                return None;
-            }
-            // Last 2 bits of bytes[len - 2] must be zero.
-            let c3 = base64_sextet(bytes[len - 2])?;
-            if (c3 & 0x03) != 0 {
+            if !is_base64_char(bytes[len - 2]) || (base64_sextet(bytes[len - 2])? & 0x03) != 0 {
                 return None;
             }
             1
         }
-    } else {
-        if !is_base64_char(bytes[len - 2]) || !is_base64_char(bytes[len - 1]) {
-            return None;
-        }
+    } else if is_base64_char(bytes[len - 2]) && is_base64_char(bytes[len - 1]) {
         0
+    } else {
+        return None;
     };
     Some((len / 4) * 3 - pad)
 }
@@ -1486,55 +955,176 @@ fn check_allowed_keys(
     Ok(())
 }
 
+fn req_field<'a>(
+    map: &'a Map<String, Value>,
+    key: &str,
+    code: &'static str,
+    name: &str,
+) -> Result<&'a Value, AttachValidationError> {
+    map.get(key)
+        .ok_or_else(|| AttachValidationError::new(code, format!("{name} required")))
+}
+
+fn req_enum<T>(
+    map: &Map<String, Value>,
+    key: &str,
+    parse: fn(&str) -> Option<T>,
+    msg: &str,
+) -> Result<T, AttachValidationError> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .and_then(parse)
+        .ok_or_else(|| AttachValidationError::new("invalid_enum", msg))
+}
+
+fn req_u64_range(
+    map: &Map<String, Value>,
+    key: &str,
+    min: u64,
+    max: u64,
+    msg: &str,
+) -> Result<u64, AttachValidationError> {
+    map.get(key)
+        .and_then(value_as_exact_u64)
+        .filter(|&v| v >= min && v <= max)
+        .ok_or_else(|| AttachValidationError::new("invalid_number", msg))
+}
+
+fn req_u16(map: &Map<String, Value>, key: &str, min: u16) -> Result<u16, AttachValidationError> {
+    req_u64_range(
+        map,
+        key,
+        u64::from(min),
+        u64::from(u16::MAX),
+        "u16 out of range",
+    )
+    .map(|v| v as u16)
+}
+
+fn req_id(
+    map: &Map<String, Value>,
+    key: &str,
+    max_len: usize,
+    allow_slash: bool,
+    code: &'static str,
+) -> Result<String, AttachValidationError> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| valid_id(s, max_len, allow_slash))
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| AttachValidationError::new(code, format!("{key} invalid")))
+}
+
+fn req_bool(map: &Map<String, Value>, key: &str, msg: &str) -> Result<bool, AttachValidationError> {
+    map.get(key)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| AttachValidationError::new("invalid_boolean", msg))
+}
+
+fn opt_bool(
+    map: &Map<String, Value>,
+    key: &str,
+    msg: &str,
+) -> Result<Option<bool>, AttachValidationError> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(v)) => Ok(Some(*v)),
+        Some(_) => Err(AttachValidationError::new("invalid_boolean", msg)),
+    }
+}
+
+fn parse_bounded_str(
+    val: &Value,
+    name: &str,
+    min_len: usize,
+    max_len: usize,
+) -> Result<String, AttachValidationError> {
+    let s = val.as_str().ok_or_else(|| {
+        AttachValidationError::new("invalid_string", format!("{name} must be a string"))
+    })?;
+    let len = s.encode_utf16().count();
+    if len < min_len || len > max_len {
+        return Err(AttachValidationError::new(
+            "invalid_string",
+            format!("{name} length must be {min_len}..={max_len}"),
+        ));
+    }
+    Ok(s.to_owned())
+}
+
+fn opt_bounded_str(
+    map: &Map<String, Value>,
+    key: &str,
+    name: &str,
+    min_len: usize,
+    max_len: usize,
+) -> Result<Option<String>, AttachValidationError> {
+    map.get(key)
+        .map(|val| parse_bounded_str(val, name, min_len, max_len))
+        .transpose()
+}
+
+fn req_base64(
+    map: &Map<String, Value>,
+    kind_label: &str,
+    require_non_empty: bool,
+) -> Result<String, AttachValidationError> {
+    let data_b64 = map.get("data_b64").and_then(Value::as_str).ok_or_else(|| {
+        AttachValidationError::new(
+            "invalid_string",
+            format!("{kind_label}.data_b64 must be a string"),
+        )
+    })?;
+    let decoded_len = validate_standard_base64(data_b64).ok_or_else(|| {
+        AttachValidationError::new(
+            "invalid_base64",
+            format!("{kind_label}.data_b64 must be canonical standard base64"),
+        )
+    })?;
+    if require_non_empty && decoded_len == 0 {
+        return Err(AttachValidationError::new(
+            "invalid_payload",
+            format!("{kind_label} payload must contain at least 1 byte"),
+        ));
+    }
+    Ok(data_b64.to_owned())
+}
+
 fn parse_header(
     map: &Map<String, Value>,
     max_payload_bytes: usize,
 ) -> Result<AttachFrameHeader, AttachValidationError> {
-    check_allowed_keys(map, &HEADER_FIELDS, "header")?;
+    check_allowed_keys(map, HEADER_FIELDS, "header")?;
 
-    let version_val = map
-        .get("version")
-        .ok_or_else(|| AttachValidationError::new("missing_version", "header.version required"))?;
-    let version = value_as_exact_u64(version_val).ok_or_else(|| {
-        AttachValidationError::new("unsupported_version", "header.version must be integer 1")
+    let version = value_as_exact_u64(req_field(
+        map,
+        "version",
+        "missing_version",
+        "header.version",
+    )?)
+    .filter(|&v| v == ATTACH_STREAM_PROTOCOL_VERSION)
+    .ok_or_else(|| {
+        AttachValidationError::new("unsupported_version", "unsupported attach_stream version")
     })?;
-    if version != ATTACH_STREAM_PROTOCOL_VERSION {
-        return Err(AttachValidationError::new(
-            "unsupported_version",
-            format!("unsupported attach_stream version {version}"),
-        ));
-    }
 
-    let kind_val = map
-        .get("kind")
-        .ok_or_else(|| AttachValidationError::new("missing_kind", "header.kind required"))?;
-    let kind = kind_val
+    let kind = req_field(map, "kind", "missing_kind", "header.kind")?
         .as_str()
         .and_then(AttachFrameKind::parse)
         .ok_or_else(|| AttachValidationError::new("unknown_kind", "unknown attach frame kind"))?;
 
-    let stream_id_val = map.get("stream_id").ok_or_else(|| {
-        AttachValidationError::new("missing_stream_id", "header.stream_id required")
-    })?;
-    let stream_id = stream_id_val
+    let stream_id = req_field(map, "stream_id", "missing_stream_id", "header.stream_id")?
         .as_str()
-        .filter(|s| valid_stream_id(s))
+        .filter(|s| valid_id(s, MAX_STREAM_ID_LEN, false))
         .ok_or_else(|| AttachValidationError::new("invalid_stream_id", "header.stream_id invalid"))?
         .to_owned();
 
-    let seq_val = map
-        .get("seq")
-        .ok_or_else(|| AttachValidationError::new("missing_seq", "header.seq required"))?;
-    let seq = value_as_exact_u64(seq_val)
+    let seq = value_as_exact_u64(req_field(map, "seq", "missing_seq", "header.seq")?)
         .filter(|&v| v >= 1)
         .ok_or_else(|| {
             AttachValidationError::new("invalid_seq", "header.seq must be a positive safe integer")
         })?;
 
-    let dir_val = map.get("direction").ok_or_else(|| {
-        AttachValidationError::new("missing_direction", "header.direction required")
-    })?;
-    let direction = dir_val
+    let direction = req_field(map, "direction", "missing_direction", "header.direction")?
         .as_str()
         .and_then(AttachDirection::parse)
         .ok_or_else(|| {
@@ -1552,32 +1142,30 @@ fn parse_header(
         ));
     }
 
-    let gen_val = map.get("object_generation").ok_or_else(|| {
+    let object_generation = req_field(
+        map,
+        "object_generation",
+        "missing_object_generation",
+        "header.object_generation",
+    )?
+    .as_str()
+    .filter(|s| valid_id(s, MAX_OBJECT_GENERATION_LEN, true))
+    .ok_or_else(|| {
         AttachValidationError::new(
-            "missing_object_generation",
-            "header.object_generation required",
+            "invalid_object_generation",
+            "header.object_generation invalid",
         )
-    })?;
-    let object_generation = gen_val
-        .as_str()
-        .filter(|s| valid_object_generation(s))
-        .ok_or_else(|| {
-            AttachValidationError::new(
-                "invalid_object_generation",
-                "header.object_generation invalid",
-            )
-        })?
-        .to_owned();
+    })?
+    .to_owned();
 
-    let length_val = map
-        .get("length")
-        .ok_or_else(|| AttachValidationError::new("missing_length", "header.length required"))?;
-    let length_u64 = value_as_exact_u64(length_val).ok_or_else(|| {
-        AttachValidationError::new(
-            "invalid_length",
-            "header.length must be a non-negative integer",
-        )
-    })?;
+    let length_u64 =
+        value_as_exact_u64(req_field(map, "length", "missing_length", "header.length")?)
+            .ok_or_else(|| {
+                AttachValidationError::new(
+                    "invalid_length",
+                    "header.length must be a non-negative integer",
+                )
+            })?;
     let length = usize::try_from(length_u64).map_err(|_| {
         AttachValidationError::new("payload_too_large", "header.length exceeds platform bounds")
     })?;
@@ -1588,10 +1176,7 @@ fn parse_header(
         ));
     }
 
-    let checksum_val = map.get("checksum").ok_or_else(|| {
-        AttachValidationError::new("missing_checksum", "header.checksum required")
-    })?;
-    let checksum = checksum_val
+    let checksum = req_field(map, "checksum", "missing_checksum", "header.checksum")?
         .as_str()
         .filter(|s| valid_checksum_shape(s))
         .ok_or_else(|| {
@@ -1621,8 +1206,8 @@ fn check_context(
         return Err(AttachValidationError::new(
             "stream_id_mismatch",
             format!(
-                "frame stream_id '{}' does not match active stream '{}'",
-                header.stream_id, expected
+                "frame stream_id '{}' != expected '{expected}'",
+                header.stream_id
             ),
         ));
     }
@@ -1632,7 +1217,7 @@ fn check_context(
         return Err(AttachValidationError::new(
             "direction_mismatch",
             format!(
-                "frame direction '{}' does not match expected '{}'",
+                "frame direction '{}' != expected '{}'",
                 header.direction.as_str(),
                 expected.as_str()
             ),
@@ -1644,8 +1229,8 @@ fn check_context(
         return Err(AttachValidationError::new(
             "generation_mismatch",
             format!(
-                "frame object_generation '{}' does not match bound '{}'",
-                header.object_generation, expected
+                "frame object_generation '{}' != bound '{expected}'",
+                header.object_generation
             ),
         ));
     }
@@ -1654,56 +1239,10 @@ fn check_context(
     {
         return Err(AttachValidationError::new(
             "seq_regression",
-            format!(
-                "frame seq {} must be strictly greater than last_seq {}",
-                header.seq, last_seq
-            ),
+            format!("frame seq {} <= last_seq {last_seq}", header.seq),
         ));
     }
     Ok(())
-}
-
-fn parse_u16_field(
-    map: &Map<String, Value>,
-    key: &str,
-    min: u16,
-    max: u16,
-) -> Result<u16, AttachValidationError> {
-    let val = map.get(key).ok_or_else(|| {
-        AttachValidationError::new("invalid_number", format!("payload.{key} required"))
-    })?;
-    let n = value_as_exact_u64(val).ok_or_else(|| {
-        AttachValidationError::new(
-            "invalid_number",
-            format!("payload.{key} must be an integer"),
-        )
-    })?;
-    let n = u16::try_from(n).ok().filter(|&v| v >= min && v <= max);
-    n.ok_or_else(|| {
-        AttachValidationError::new(
-            "invalid_number",
-            format!("payload.{key} must be in {min}..={max}"),
-        )
-    })
-}
-
-fn parse_bounded_string(
-    val: &Value,
-    name: &str,
-    min_len: usize,
-    max_len: usize,
-) -> Result<String, AttachValidationError> {
-    let s = val.as_str().ok_or_else(|| {
-        AttachValidationError::new("invalid_string", format!("{name} must be a string"))
-    })?;
-    let len = s.encode_utf16().count();
-    if len < min_len || len > max_len {
-        return Err(AttachValidationError::new(
-            "invalid_string",
-            format!("{name} length must be {min_len}..={max_len}"),
-        ));
-    }
-    Ok(s.to_owned())
 }
 
 fn parse_payload(
@@ -1717,74 +1256,42 @@ fn parse_payload(
     match header.kind {
         AttachFrameKind::Data => {
             check_allowed_keys(map, &["data_b64"], "DATA payload")?;
-            let data_b64 = map.get("data_b64").and_then(Value::as_str).ok_or_else(|| {
-                AttachValidationError::new("invalid_string", "DATA.data_b64 must be a string")
-            })?;
-            let decoded_len = validate_standard_base64(data_b64).ok_or_else(|| {
-                AttachValidationError::new(
-                    "invalid_base64",
-                    "DATA.data_b64 must be canonical standard base64",
-                )
-            })?;
-            if decoded_len == 0 {
-                return Err(AttachValidationError::new(
-                    "invalid_payload",
-                    "DATA payload must contain at least 1 byte",
-                ));
-            }
             Ok(AttachFramePayload::Data {
-                data_b64: data_b64.to_owned(),
+                data_b64: req_base64(map, "DATA", true)?,
             })
         }
         AttachFrameKind::Resize => {
-            if header.direction == AttachDirection::ClientToLink {
-                check_allowed_keys(map, &["cols", "rows"], "RESIZE payload")?;
+            let allowed: &[&str] = if header.direction == AttachDirection::ClientToLink {
+                &["cols", "rows"]
             } else {
-                check_allowed_keys(
-                    map,
-                    &["cols", "rows", "before_replacement_paint"],
-                    "RESIZE payload",
-                )?;
-            }
-            let cols = parse_u16_field(map, "cols", 1, u16::MAX)?;
-            let rows = parse_u16_field(map, "rows", 1, u16::MAX)?;
-            let before_replacement_paint = match map.get("before_replacement_paint") {
-                None => None,
-                Some(Value::Bool(v)) => Some(*v),
-                Some(_) => {
-                    return Err(AttachValidationError::new(
-                        "invalid_boolean",
-                        "RESIZE.before_replacement_paint must be boolean",
-                    ));
-                }
+                &["cols", "rows", "before_replacement_paint"]
             };
+            check_allowed_keys(map, allowed, "RESIZE payload")?;
             Ok(AttachFramePayload::Resize {
-                cols,
-                rows,
-                before_replacement_paint,
+                cols: req_u16(map, "cols", 1)?,
+                rows: req_u16(map, "rows", 1)?,
+                before_replacement_paint: opt_bool(
+                    map,
+                    "before_replacement_paint",
+                    "RESIZE.before_replacement_paint must be boolean",
+                )?,
             })
         }
         AttachFrameKind::Focus => {
             check_allowed_keys(map, &["focused"], "FOCUS payload")?;
-            let focused = map.get("focused").and_then(Value::as_bool).ok_or_else(|| {
-                AttachValidationError::new("invalid_boolean", "FOCUS.focused must be boolean")
-            })?;
-            Ok(AttachFramePayload::Focus { focused })
+            Ok(AttachFramePayload::Focus {
+                focused: req_bool(map, "focused", "FOCUS.focused must be boolean")?,
+            })
         }
         AttachFrameKind::Credit => {
             check_allowed_keys(map, &["bytes"], "CREDIT payload")?;
-            let bytes_val = map.get("bytes").ok_or_else(|| {
-                AttachValidationError::new("invalid_number", "CREDIT.bytes required")
-            })?;
-            let bytes = value_as_exact_u64(bytes_val)
-                .and_then(|v| u32::try_from(v).ok())
-                .filter(|&v| (1..=MAX_CREDIT_BYTES).contains(&v))
-                .ok_or_else(|| {
-                    AttachValidationError::new(
-                        "invalid_number",
-                        format!("CREDIT.bytes must be in 1..={MAX_CREDIT_BYTES}"),
-                    )
-                })?;
+            let bytes = req_u64_range(
+                map,
+                "bytes",
+                1,
+                u64::from(MAX_CREDIT_BYTES),
+                "CREDIT.bytes out of range",
+            )? as u32;
             Ok(AttachFramePayload::Credit { bytes })
         }
         AttachFrameKind::Close => {
@@ -1793,72 +1300,38 @@ fn parse_payload(
                 &["reason", "delivery_state", "message"],
                 "CLOSE payload",
             )?;
-            let reason = map
-                .get("reason")
-                .and_then(Value::as_str)
-                .and_then(AttachErrorCode::parse)
-                .ok_or_else(|| {
-                    AttachValidationError::new(
-                        "invalid_enum",
-                        "CLOSE.reason must be a known attach close reason",
-                    )
-                })?;
-            let delivery_state = map
-                .get("delivery_state")
-                .and_then(Value::as_str)
-                .and_then(DeliveryState::parse)
-                .ok_or_else(|| {
-                    AttachValidationError::new(
-                        "invalid_enum",
-                        "CLOSE.delivery_state must be not_delivered|delivery_unknown|delivered",
-                    )
-                })?;
-            let message = match map.get("message") {
-                None => None,
-                Some(val) => Some(parse_bounded_string(
-                    val,
+            Ok(AttachFramePayload::Close {
+                reason: req_enum(
+                    map,
+                    "reason",
+                    AttachErrorCode::parse,
+                    "CLOSE.reason invalid",
+                )?,
+                delivery_state: req_enum(
+                    map,
+                    "delivery_state",
+                    DeliveryState::parse,
+                    "CLOSE.delivery_state invalid",
+                )?,
+                message: opt_bounded_str(
+                    map,
+                    "message",
                     "CLOSE.message",
                     0,
                     MAX_CLOSE_MESSAGE_LEN,
-                )?),
-            };
-            Ok(AttachFramePayload::Close {
-                reason,
-                delivery_state,
-                message,
+                )?,
             })
         }
         AttachFrameKind::Output => {
             check_allowed_keys(map, &["stage", "data_b64"], "OUTPUT payload")?;
-            let stage = map
-                .get("stage")
-                .and_then(Value::as_str)
-                .and_then(AttachOutputStage::parse)
-                .ok_or_else(|| {
-                    AttachValidationError::new(
-                        "invalid_enum",
-                        "OUTPUT.stage must be initial_paint|replacement_paint|live",
-                    )
-                })?;
-            let data_b64 = map.get("data_b64").and_then(Value::as_str).ok_or_else(|| {
-                AttachValidationError::new("invalid_string", "OUTPUT.data_b64 must be a string")
-            })?;
-            let decoded_len = validate_standard_base64(data_b64).ok_or_else(|| {
-                AttachValidationError::new(
-                    "invalid_base64",
-                    "OUTPUT.data_b64 must be canonical standard base64",
-                )
-            })?;
-            if stage == AttachOutputStage::Live && decoded_len == 0 {
-                return Err(AttachValidationError::new(
-                    "invalid_payload",
-                    "OUTPUT(live) must contain at least 1 byte",
-                ));
-            }
-            Ok(AttachFramePayload::Output {
-                stage,
-                data_b64: data_b64.to_owned(),
-            })
+            let stage = req_enum(
+                map,
+                "stage",
+                AttachOutputStage::parse,
+                "OUTPUT.stage invalid",
+            )?;
+            let data_b64 = req_base64(map, "OUTPUT", stage == AttachOutputStage::Live)?;
+            Ok(AttachFramePayload::Output { stage, data_b64 })
         }
         AttachFrameKind::Facts => {
             check_allowed_keys(
@@ -1876,73 +1349,49 @@ fn parse_payload(
                 ],
                 "FACTS payload",
             )?;
-            let address = map
-                .get("address")
-                .and_then(Value::as_str)
-                .filter(|s| valid_terminal_address(s))
-                .ok_or_else(|| {
-                    AttachValidationError::new("invalid_string", "FACTS.address invalid")
-                })?
-                .to_owned();
-            let state = map
-                .get("state")
-                .and_then(Value::as_str)
-                .and_then(AttachTerminalState::parse)
-                .ok_or_else(|| {
-                    AttachValidationError::new("invalid_enum", "FACTS.state must be live|finished")
-                })?;
-            let screen = map
-                .get("screen")
-                .and_then(Value::as_str)
-                .and_then(AttachScreenExactness::parse)
-                .ok_or_else(|| {
-                    AttachValidationError::new("invalid_enum", "FACTS.screen must be exact|inexact")
-                })?;
-            let cols = parse_u16_field(map, "cols", 0, u16::MAX)?;
-            let rows = parse_u16_field(map, "rows", 0, u16::MAX)?;
-            let object_generation = map
-                .get("object_generation")
-                .and_then(Value::as_str)
-                .filter(|s| valid_object_generation(s))
-                .ok_or_else(|| {
-                    AttachValidationError::new(
-                        "invalid_object_generation",
-                        "FACTS.object_generation invalid",
-                    )
-                })?
-                .to_owned();
+            let address = req_id(
+                map,
+                "address",
+                MAX_TERMINAL_ADDRESS_LEN,
+                true,
+                "invalid_string",
+            )?;
+            let state = req_enum(map, "state", AttachTerminalState::parse, "FACTS.state")?;
+            let screen = req_enum(map, "screen", AttachScreenExactness::parse, "FACTS.screen")?;
+            let cols = req_u16(map, "cols", 0)?;
+            let rows = req_u16(map, "rows", 0)?;
+            let object_generation = req_id(
+                map,
+                "object_generation",
+                MAX_OBJECT_GENERATION_LEN,
+                true,
+                "invalid_object_generation",
+            )?;
             if object_generation != header.object_generation {
                 return Err(AttachValidationError::new(
                     "generation_mismatch",
                     "FACTS.object_generation does not match header.object_generation",
                 ));
             }
-            let mode = map
-                .get("mode")
-                .and_then(Value::as_str)
-                .and_then(AttachStreamMode::parse)
-                .ok_or_else(|| {
-                    AttachValidationError::new("invalid_enum", "FACTS.mode must be writer|observer")
-                })?;
+            let mode = req_enum(map, "mode", AttachStreamMode::parse, "FACTS.mode invalid")?;
             let exit_code = match map.get("exit_code") {
                 None => OptionalNullable::Absent,
                 Some(Value::Null) => OptionalNullable::Null,
-                Some(val) => {
-                    let parsed = value_as_exact_i64(val)
+                Some(val) => OptionalNullable::Value(
+                    value_as_exact_i64(val)
                         .and_then(|v| i32::try_from(v).ok())
                         .ok_or_else(|| {
                             AttachValidationError::new(
                                 "invalid_number",
                                 "FACTS.exit_code must be i32 or null",
                             )
-                        })?;
-                    OptionalNullable::Value(parsed)
-                }
+                        })?,
+                ),
             };
             let reason = match map.get("reason") {
                 None => OptionalNullable::Absent,
                 Some(Value::Null) => OptionalNullable::Null,
-                Some(val) => OptionalNullable::Value(parse_bounded_string(
+                Some(val) => OptionalNullable::Value(parse_bounded_str(
                     val,
                     "FACTS.reason",
                     1,
@@ -1967,37 +1416,15 @@ fn parse_payload(
                 &["reason", "resumed", "history_lines", "message"],
                 "GAP payload",
             )?;
-            let reason = map
-                .get("reason")
-                .and_then(Value::as_str)
-                .and_then(AttachGapReason::parse)
-                .ok_or_else(|| {
-                    AttachValidationError::new(
-                        "invalid_enum",
-                        "GAP.reason must be possible_output_gap|screen_inexact",
-                    )
-                })?;
-            let resumed = map.get("resumed").and_then(Value::as_bool).ok_or_else(|| {
-                AttachValidationError::new("invalid_boolean", "GAP.resumed must be boolean")
-            })?;
-            let history_lines = match map.get("history_lines") {
-                None => None,
-                Some(_) => Some(parse_u16_field(map, "history_lines", 0, u16::MAX)?),
-            };
-            let message = match map.get("message") {
-                None => None,
-                Some(val) => Some(parse_bounded_string(
-                    val,
-                    "GAP.message",
-                    0,
-                    MAX_CLOSE_MESSAGE_LEN,
-                )?),
-            };
+            let history_lines = map
+                .contains_key("history_lines")
+                .then(|| req_u16(map, "history_lines", 0))
+                .transpose()?;
             Ok(AttachFramePayload::Gap {
-                reason,
-                resumed,
+                reason: req_enum(map, "reason", AttachGapReason::parse, "GAP.reason invalid")?,
+                resumed: req_bool(map, "resumed", "GAP.resumed must be boolean")?,
                 history_lines,
-                message,
+                message: opt_bounded_str(map, "message", "GAP.message", 0, MAX_CLOSE_MESSAGE_LEN)?,
             })
         }
     }
@@ -2012,8 +1439,7 @@ pub fn build_attach_frame(
     payload: AttachFramePayload,
     options: Option<&AttachValidationOptions>,
 ) -> Result<AttachFrame, AttachValidationError> {
-    let payload_value = payload.to_value();
-    let (length, checksum) = compute_payload_length_and_checksum(&payload_value)?;
+    let (length, checksum) = compute_payload_length_and_checksum(&payload.to_value())?;
     let frame = AttachFrame {
         header: AttachFrameHeader {
             version: ATTACH_STREAM_PROTOCOL_VERSION,
@@ -2030,7 +1456,6 @@ pub fn build_attach_frame(
     decode_attach_value(&frame.to_value(), options, None)
 }
 
-/// Validate a parsed JSON value as an `attach_stream_v1` frame.
 pub fn validate_attach_value(
     value: &Value,
     options: Option<&AttachValidationOptions>,
@@ -2039,7 +1464,6 @@ pub fn validate_attach_value(
     decode_attach_value(value, options, context).map(|_| ())
 }
 
-/// Validate and decode a parsed JSON value into a typed `AttachFrame`.
 pub fn decode_attach_value(
     value: &Value,
     options: Option<&AttachValidationOptions>,
@@ -2050,19 +1474,14 @@ pub fn decode_attach_value(
     let root = value
         .as_object()
         .ok_or_else(|| AttachValidationError::new("not_object", "frame must be a JSON object"))?;
-    let header_val = root
-        .get("header")
-        .ok_or_else(|| AttachValidationError::new("missing_header", "frame.header required"))?;
-    let payload_val = root
-        .get("payload")
-        .ok_or_else(|| AttachValidationError::new("missing_payload", "frame.payload required"))?;
+    let header_val = req_field(root, "header", "missing_header", "frame.header")?;
+    let payload_val = req_field(root, "payload", "missing_payload", "frame.payload")?;
     check_allowed_keys(root, &["header", "payload"], "frame")?;
 
     let header_map = header_val.as_object().ok_or_else(|| {
         AttachValidationError::new("invalid_header", "frame.header must be an object")
     })?;
     let header = parse_header(header_map, max_payload_bytes)?;
-
     if let Some(ctx) = context {
         check_context(&header, ctx)?;
     }
@@ -2084,17 +1503,14 @@ pub fn decode_attach_value(
     if actual_len != header.length {
         return Err(AttachValidationError::new(
             "length_mismatch",
-            format!(
-                "header.length {} does not match canonical payload length {actual_len}",
-                header.length
-            ),
+            format!("header.length {} != canonical {actual_len}", header.length),
         ));
     }
     if actual_checksum != header.checksum {
         return Err(AttachValidationError::new(
             "checksum_mismatch",
             format!(
-                "header.checksum {} does not match computed {actual_checksum}",
+                "header.checksum {} != computed {actual_checksum}",
                 header.checksum
             ),
         ));
@@ -2104,8 +1520,8 @@ pub fn decode_attach_value(
     Ok(AttachFrame { header, payload })
 }
 
-/// Strict wire ingress: enforces UTF-8 byte gate before JSON parse, then runs
-/// full schema, length, checksum, and optional stream-context validation.
+/// Strict wire ingress: UTF-8 byte gate before JSON parse, then full schema,
+/// length, checksum, and optional stream-context validation.
 pub fn decode_attach_frame(
     raw: &str,
     options: Option<&AttachValidationOptions>,
@@ -2123,8 +1539,8 @@ pub fn decode_attach_frame(
     decode_attach_value(&parsed, options, context)
 }
 
-/// Revalidate a typed `AttachFrame`, serialize to JSON, and enforce the final
-/// UTF-8 byte budget before returning wire text.
+/// Revalidate a typed `AttachFrame`, serialize to canonical UTF-8 JSON, and
+/// enforce the final byte budget before returning wire text.
 pub fn encode_attach_frame(
     frame: &AttachFrame,
     options: Option<&AttachValidationOptions>,
@@ -2132,7 +1548,7 @@ pub fn encode_attach_frame(
     let (max_frame_bytes, _) = effective_limits(options);
     let value = frame.to_value();
     validate_attach_value(&value, options, None)?;
-    let raw = serde_json::to_string(&value).map_err(|err| {
+    let raw = canonical_json(&value, CANONICAL_MAX_DEPTH).map_err(|err| {
         AttachValidationError::new("invalid_payload", format!("JSON encode failed: {err}"))
     })?;
     if raw.len() > max_frame_bytes {
@@ -2161,23 +1577,34 @@ mod tests {
     }
 
     fn fixture_strings<'a>(fixture: &'a Value, key: &str) -> Vec<&'a str> {
-        fixture
-            .get(key)
-            .and_then(Value::as_array)
+        fixture[key]
+            .as_array()
             .unwrap_or_else(|| panic!("fixture array {key}"))
             .iter()
-            .map(|value| {
-                value
-                    .as_str()
+            .map(|v| {
+                v.as_str()
                     .unwrap_or_else(|| panic!("fixture string in {key}"))
             })
             .collect()
     }
 
-    #[test]
-    fn shared_fixture_constants_enums_and_error_table_match_rust() {
-        let fixture = shared_fixture();
+    fn decode_hex(hex: &str) -> Vec<u8> {
+        assert!(hex.len().is_multiple_of(2), "hex length must be even");
+        let bytes = hex.as_bytes();
+        let nibble = |b: u8| match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            _ => panic!("invalid lowercase hex byte {b}"),
+        };
+        bytes
+            .chunks_exact(2)
+            .map(|pair| (nibble(pair[0]) << 4) | nibble(pair[1]))
+            .collect()
+    }
 
+    #[test]
+    fn shared_fixture_schema_and_error_table_match_rust() {
+        let fixture = shared_fixture();
         assert_eq!(
             fixture
                 .pointer("/protocol_version/numeric")
@@ -2191,139 +1618,101 @@ mod tests {
             Some(ATTACH_STREAM_PROTOCOL_VERSION_STRING)
         );
         assert_eq!(
-            fixture.get("capability_name").and_then(Value::as_str),
+            fixture["capability_name"].as_str(),
             Some(ATTACH_STREAM_CAPABILITY_NAME)
         );
 
-        let caps = fixture.get("hard_caps").expect("hard_caps");
-        assert_eq!(
-            caps["absolute_max_frame_bytes"].as_u64(),
-            Some(ABSOLUTE_MAX_ATTACH_FRAME_BYTES as u64)
-        );
-        assert_eq!(
-            caps["default_max_frame_bytes"].as_u64(),
-            Some(DEFAULT_MAX_ATTACH_FRAME_BYTES as u64)
-        );
-        assert_eq!(
-            caps["min_frame_bytes"].as_u64(),
-            Some(MIN_ATTACH_FRAME_BYTES as u64)
-        );
-        assert_eq!(
-            caps["default_max_input_bps"].as_u64(),
-            Some(DEFAULT_MAX_INPUT_RATE_BPS)
-        );
-        assert_eq!(caps["min_input_bps"].as_u64(), Some(MIN_INPUT_RATE_BPS));
-        assert_eq!(
-            caps["absolute_max_input_bps"].as_u64(),
-            Some(ABSOLUTE_MAX_INPUT_RATE_BPS)
-        );
-        assert_eq!(
-            caps["default_max_streams"].as_u64(),
-            Some(u64::from(DEFAULT_MAX_CONCURRENT_STREAMS))
-        );
-        assert_eq!(
-            caps["absolute_max_streams"].as_u64(),
-            Some(u64::from(ABSOLUTE_MAX_CONCURRENT_STREAMS))
-        );
-        assert_eq!(
-            caps["default_max_lifetime_ms"].as_u64(),
-            Some(DEFAULT_MAX_LIFETIME_MS)
-        );
-        assert_eq!(
-            caps["default_idle_timeout_ms"].as_u64(),
-            Some(DEFAULT_IDLE_TIMEOUT_MS)
-        );
-        assert_eq!(
-            caps["max_credit_bytes"].as_u64(),
-            Some(u64::from(MAX_CREDIT_BYTES))
-        );
-
-        assert_eq!(fixture_strings(&fixture, "frame_kinds"), ATTACH_FRAME_KINDS);
-        assert_eq!(fixture_strings(&fixture, "directions"), ATTACH_DIRECTIONS);
-        assert_eq!(
-            fixture_strings(&fixture, "client_to_link_kinds"),
-            CLIENT_TO_LINK_KINDS
-        );
-        assert_eq!(
-            fixture_strings(&fixture, "link_to_client_kinds"),
-            LINK_TO_CLIENT_KINDS
-        );
-        assert_eq!(
-            fixture_strings(&fixture, "stream_modes"),
-            ATTACH_STREAM_MODES
-        );
-        assert_eq!(
-            fixture_strings(&fixture, "output_stages"),
-            ATTACH_OUTPUT_STAGES
-        );
-        assert_eq!(fixture_strings(&fixture, "gap_reasons"), ATTACH_GAP_REASONS);
-        assert_eq!(
-            fixture_strings(&fixture, "validation_codes"),
-            ATTACH_VALIDATION_CODES
-        );
-
-        let table = fixture["error_table"]
-            .as_array()
-            .expect("error_table array");
-        assert_eq!(table.len(), ATTACH_ERROR_TABLE.len());
-        for (entry, spec) in table.iter().zip(ATTACH_ERROR_TABLE.iter()) {
-            assert_eq!(entry["code"].as_str(), Some(spec.code.as_str()));
-            assert_eq!(entry["category"].as_str(), Some(spec.category.as_str()));
-            assert_eq!(
-                entry["default_delivery_state"].as_str(),
-                Some(spec.default_delivery_state.code())
-            );
-            assert_eq!(entry["retryable"].as_bool(), Some(spec.retryable));
-            assert_eq!(entry["closes_stream"].as_bool(), Some(spec.closes_stream));
-            assert_eq!(
-                entry["ws_close_code"].as_u64(),
-                Some(u64::from(spec.ws_close_code))
-            );
-            assert_eq!(lookup_attach_error(spec.code.as_str()), Some(spec));
-            assert_eq!(spec.code.spec(), spec);
+        let caps = &fixture["hard_caps"];
+        let expected_caps = [
+            (
+                "absolute_max_frame_bytes",
+                ABSOLUTE_MAX_ATTACH_FRAME_BYTES as u64,
+            ),
+            (
+                "default_max_frame_bytes",
+                DEFAULT_MAX_ATTACH_FRAME_BYTES as u64,
+            ),
+            ("min_frame_bytes", MIN_ATTACH_FRAME_BYTES as u64),
+            ("default_max_input_bps", DEFAULT_MAX_INPUT_RATE_BPS),
+            ("min_input_bps", MIN_INPUT_RATE_BPS),
+            ("absolute_max_input_bps", ABSOLUTE_MAX_INPUT_RATE_BPS),
+            (
+                "default_max_streams",
+                u64::from(DEFAULT_MAX_CONCURRENT_STREAMS),
+            ),
+            (
+                "absolute_max_streams",
+                u64::from(ABSOLUTE_MAX_CONCURRENT_STREAMS),
+            ),
+            ("default_max_lifetime_ms", DEFAULT_MAX_LIFETIME_MS),
+            ("default_idle_timeout_ms", DEFAULT_IDLE_TIMEOUT_MS),
+            ("max_credit_bytes", u64::from(MAX_CREDIT_BYTES)),
+        ];
+        for (key, actual) in expected_caps {
+            assert_eq!(caps[key].as_u64(), Some(actual), "hard_caps.{key}");
         }
+
+        for (key, actual) in [
+            ("frame_kinds", ATTACH_FRAME_KINDS),
+            ("directions", ATTACH_DIRECTIONS),
+            ("client_to_link_kinds", CLIENT_TO_LINK_KINDS),
+            ("link_to_client_kinds", LINK_TO_CLIENT_KINDS),
+            ("stream_modes", ATTACH_STREAM_MODES),
+            ("output_stages", ATTACH_OUTPUT_STAGES),
+            ("gap_reasons", ATTACH_GAP_REASONS),
+            ("validation_codes", ATTACH_VALIDATION_CODES),
+        ] {
+            assert_eq!(fixture_strings(&fixture, key), actual, "enum {key}");
+        }
+
+        let projected_table: Vec<Value> = ATTACH_ERROR_TABLE
+            .iter()
+            .map(|spec| {
+                assert_eq!(lookup_attach_error(spec.code.as_str()), Some(spec));
+                json!({
+                    "code": spec.code.as_str(),
+                    "category": spec.category.as_str(),
+                    "default_delivery_state": spec.default_delivery_state.code(),
+                    "retryable": spec.retryable,
+                    "closes_stream": spec.closes_stream,
+                    "ws_close_code": spec.ws_close_code,
+                })
+            })
+            .collect();
+        assert_eq!(Value::Array(projected_table), fixture["error_table"]);
     }
 
     #[test]
-    fn shared_fixture_capability_tokens_and_negotiation_conform_and_fail_closed() {
+    fn shared_fixture_capability_tokens_and_negotiation_fail_closed() {
         let fixture = shared_fixture();
 
         for case in fixture["capability_token_cases"]
             .as_array()
-            .expect("capability_token_cases")
+            .expect("token cases")
         {
             let name = case["name"].as_str().expect("name");
             let token = case["token"].as_str().expect("token");
-            let ok = case["ok"].as_bool().expect("ok");
             match parse_attach_capability_token(token) {
                 Ok(parsed) => {
-                    assert!(ok, "{name}: expected rejection, got {parsed:?}");
-                    let expected = &case["parsed"];
-                    assert_eq!(Some(parsed.version), expected["version"].as_u64(), "{name}");
+                    assert!(case["ok"].as_bool().unwrap(), "{name}: expected rejection");
                     assert_eq!(
-                        Some(parsed.max_frame_bytes as u64),
-                        expected["max_frame_bytes"].as_u64(),
+                        json!({
+                            "version": parsed.version,
+                            "max_frame_bytes": parsed.max_frame_bytes,
+                            "max_input_bps": parsed.max_input_bps,
+                            "max_streams": parsed.max_streams,
+                            "output_cursor": parsed.output_cursor,
+                        }),
+                        case["parsed"],
                         "{name}"
                     );
-                    assert_eq!(
-                        Some(parsed.max_input_bps),
-                        expected["max_input_bps"].as_u64(),
-                        "{name}"
-                    );
-                    assert_eq!(
-                        Some(u64::from(parsed.max_streams)),
-                        expected["max_streams"].as_u64(),
-                        "{name}"
-                    );
-                    assert_eq!(
-                        Some(parsed.output_cursor),
-                        expected["output_cursor"].as_bool(),
-                        "{name}"
-                    );
-                    assert_eq!(parsed.format_token(), token, "{name}: canonical round-trip");
+                    assert_eq!(parsed.format_token(), token, "{name}: canonical format");
                 }
                 Err(err) => {
-                    assert!(!ok, "{name}: expected ok, got {err:?}");
+                    assert!(
+                        !case["ok"].as_bool().unwrap(),
+                        "{name}: expected ok, got {err:?}"
+                    );
                     assert_eq!(
                         Some(err.code.as_str()),
                         case["expected_error_code"].as_str(),
@@ -2335,73 +1724,48 @@ mod tests {
 
         for case in fixture["capability_negotiation_cases"]
             .as_array()
-            .expect("capability_negotiation_cases")
+            .expect("neg cases")
         {
             let name = case["name"].as_str().expect("name");
             let policy = AttachNegotiationPolicy {
                 edge_enabled: case["edge_enabled"].as_bool().expect("edge_enabled"),
                 ..AttachNegotiationPolicy::default()
             };
-            let requested: Vec<String> = case["requested_capabilities"]
-                .as_array()
-                .expect("requested_capabilities")
-                .iter()
-                .map(|v| v.as_str().expect("string").to_owned())
-                .collect();
-            let link_caps: Vec<String> = case["link_capabilities"]
-                .as_array()
-                .expect("link_capabilities")
-                .iter()
-                .map(|v| v.as_str().expect("string").to_owned())
-                .collect();
-            let ok = case["ok"].as_bool().expect("ok");
-            match negotiate_attach_capabilities(&requested, &link_caps, &policy) {
-                Ok(negotiated) => {
-                    assert!(ok, "{name}: expected failure, got {negotiated:?}");
-                    let expected = &case["expected"];
+            let to_vec = |k: &str| -> Vec<String> {
+                case[k]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_owned())
+                    .collect()
+            };
+            match negotiate_attach_capabilities(
+                &to_vec("requested_capabilities"),
+                &to_vec("link_capabilities"),
+                &policy,
+            ) {
+                Ok(neg) => {
+                    assert!(case["ok"].as_bool().unwrap(), "{name}: expected failure");
                     assert_eq!(
-                        Some(negotiated.version),
-                        expected["version"].as_u64(),
-                        "{name}"
-                    );
-                    assert_eq!(
-                        Some(negotiated.capability_token.as_str()),
-                        expected["capability_token"].as_str(),
-                        "{name}"
-                    );
-                    assert_eq!(
-                        Some(negotiated.max_frame_bytes as u64),
-                        expected["max_frame_bytes"].as_u64(),
-                        "{name}"
-                    );
-                    assert_eq!(
-                        Some(negotiated.max_input_bps),
-                        expected["max_input_bps"].as_u64(),
-                        "{name}"
-                    );
-                    assert_eq!(
-                        Some(u64::from(negotiated.max_streams)),
-                        expected["max_streams"].as_u64(),
-                        "{name}"
-                    );
-                    assert_eq!(
-                        Some(negotiated.output_cursor),
-                        expected["output_cursor"].as_bool(),
-                        "{name}"
-                    );
-                    assert_eq!(
-                        Some(negotiated.max_lifetime_ms),
-                        expected["max_lifetime_ms"].as_u64(),
-                        "{name}"
-                    );
-                    assert_eq!(
-                        Some(negotiated.idle_timeout_ms),
-                        expected["idle_timeout_ms"].as_u64(),
+                        json!({
+                            "version": neg.version,
+                            "capability_token": neg.capability_token,
+                            "max_frame_bytes": neg.max_frame_bytes,
+                            "max_input_bps": neg.max_input_bps,
+                            "max_streams": neg.max_streams,
+                            "output_cursor": neg.output_cursor,
+                            "max_lifetime_ms": neg.max_lifetime_ms,
+                            "idle_timeout_ms": neg.idle_timeout_ms,
+                        }),
+                        case["expected"],
                         "{name}"
                     );
                 }
                 Err(err) => {
-                    assert!(!ok, "{name}: expected ok, got {err:?}");
+                    assert!(
+                        !case["ok"].as_bool().unwrap(),
+                        "{name}: expected ok, got {err:?}"
+                    );
                     assert_eq!(
                         Some(err.code.as_str()),
                         case["expected_error_code"].as_str(),
@@ -2413,41 +1777,49 @@ mod tests {
     }
 
     #[test]
-    fn shared_fixture_representative_frames_round_trip_and_match_builder() {
+    fn shared_fixture_representative_frames_match_exact_wire_bytes() {
         let fixture = shared_fixture();
-        let frames = fixture["representative_frames"]
-            .as_array()
-            .expect("representative_frames");
+        let frames = fixture["representative_frames"].as_array().expect("frames");
         assert_eq!(frames.len(), 13);
 
         for entry in frames {
             let name = entry["name"].as_str().expect("name");
             let wire_val = &entry["value"];
-            let decoded = decode_attach_value(wire_val, None, None)
-                .unwrap_or_else(|err| panic!("{name}: decode failed: {err:?}"));
-            assert_eq!(decoded.to_value(), *wire_val, "{name}: value round-trip");
+            let expected_bytes = decode_hex(
+                entry["expected_wire_hex"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{name}: missing expected_wire_hex")),
+            );
+            let expected_raw = std::str::from_utf8(&expected_bytes)
+                .unwrap_or_else(|err| panic!("{name}: expected_wire_hex invalid utf8: {err}"));
 
-            let encoded = encode_attach_frame(&decoded, None)
-                .unwrap_or_else(|err| panic!("{name}: encode failed: {err:?}"));
-            let redecoded = decode_attach_frame(&encoded, None, None)
-                .unwrap_or_else(|err| panic!("{name}: raw decode failed: {err:?}"));
-            assert_eq!(redecoded, decoded, "{name}: raw round-trip");
+            let from_wire = decode_attach_frame(expected_raw, None, None)
+                .unwrap_or_else(|err| panic!("{name}: decode wire failed: {err:?}"));
+            assert_eq!(from_wire.to_value(), *wire_val, "{name}: decoded value");
 
-            let rebuilt = build_attach_frame(
-                decoded.header.stream_id.clone(),
-                decoded.header.seq,
-                decoded.header.direction,
-                decoded.header.object_generation.clone(),
-                decoded.payload.clone(),
+            let built = build_attach_frame(
+                from_wire.header.stream_id.clone(),
+                from_wire.header.seq,
+                from_wire.header.direction,
+                from_wire.header.object_generation.clone(),
+                from_wire.payload.clone(),
                 None,
             )
-            .unwrap_or_else(|err| panic!("{name}: rebuild failed: {err:?}"));
-            assert_eq!(rebuilt, decoded, "{name}: builder checksum/length parity");
+            .unwrap_or_else(|err| panic!("{name}: build failed: {err:?}"));
+            assert_eq!(built, from_wire, "{name}: builder checksum/length parity");
+
+            let encoded = encode_attach_frame(&built, None)
+                .unwrap_or_else(|err| panic!("{name}: encode failed: {err:?}"));
+            assert_eq!(
+                encoded.as_bytes(),
+                expected_bytes.as_slice(),
+                "{name}: encoded wire bytes mismatch"
+            );
         }
     }
 
     #[test]
-    fn shared_fixture_rejection_set_matches_validation_and_error_codes() {
+    fn shared_fixture_rejection_set_matches_raw_bytes_and_error_codes() {
         let fixture = shared_fixture();
         let cases = fixture["rejection_cases"]
             .as_array()
@@ -2456,12 +1828,13 @@ mod tests {
 
         for case in cases {
             let name = case["name"].as_str().expect("name");
-            let expected_validation = case["expected_validation_code"]
-                .as_str()
-                .expect("expected_validation_code");
-            let expected_error = case["expected_error_code"]
-                .as_str()
-                .expect("expected_error_code");
+            let raw_bytes = decode_hex(
+                case["raw_bytes_hex"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{name}: missing raw_bytes_hex")),
+            );
+            let raw_str = std::str::from_utf8(&raw_bytes)
+                .unwrap_or_else(|err| panic!("{name}: raw_bytes_hex invalid utf8: {err}"));
 
             let options = case.get("options").map(|opt| AttachValidationOptions {
                 max_frame_bytes: opt
@@ -2473,7 +1846,6 @@ mod tests {
                     .and_then(Value::as_u64)
                     .map(|v| v as usize),
             });
-
             let context = case.get("context").map(|ctx| AttachStreamContext {
                 expected_stream_id: ctx
                     .get("expected_stream_id")
@@ -2490,29 +1862,23 @@ mod tests {
                 last_seq: ctx.get("last_seq").and_then(Value::as_u64),
             });
 
-            let err = if let Some(raw) = case.get("raw").and_then(Value::as_str) {
-                decode_attach_frame(raw, options.as_ref(), context.as_ref())
-                    .expect_err(&format!("{name}: expected raw rejection"))
-            } else {
-                let value = case.get("value").expect("case.value");
-                decode_attach_value(value, options.as_ref(), context.as_ref())
-                    .expect_err(&format!("{name}: expected value rejection"))
-            };
-
+            let err = decode_attach_frame(raw_str, options.as_ref(), context.as_ref())
+                .expect_err(&format!("{name}: expected wire rejection"));
             assert_eq!(
-                err.validation_code, expected_validation,
-                "{name}: validation_code mismatch ({err:?})"
+                Some(err.validation_code),
+                case["expected_validation_code"].as_str(),
+                "{name}: validation_code ({err:?})"
             );
             assert_eq!(
-                err.error_code.as_str(),
-                expected_error,
-                "{name}: error_code mismatch ({err:?})"
+                Some(err.error_code.as_str()),
+                case["expected_error_code"].as_str(),
+                "{name}: error_code ({err:?})"
             );
         }
     }
 
     #[test]
-    fn relay_v1_hello_accepts_canonical_attach_stream_capability_token() {
+    fn relay_v1_hello_and_outbound_encode_guards() {
         let token = AttachCapabilityToken::default().format_token();
         let hello = json!({
             "protocol_version": 1,
@@ -2522,15 +1888,8 @@ mod tests {
             "link_version": "1.4.1",
             "capabilities": ["relay.request", "relay.cancel", token],
         });
-        let check = validate_relay_message(&hello, None);
-        assert!(
-            check.ok,
-            "Relay v1 hello should accept attach_stream_v1 token: {check:?}"
-        );
-    }
+        assert!(validate_relay_message(&hello, None).ok);
 
-    #[test]
-    fn outbound_encode_enforces_frame_budget_and_checksum_integrity() {
         let frame = build_attach_frame(
             "astr_01",
             1,
@@ -2548,13 +1907,13 @@ mod tests {
             max_frame_bytes: Some(raw.len() - 1),
             max_payload_bytes: None,
         };
-        let err = encode_attach_frame(&frame, Some(&tight)).expect_err("must reject oversize");
+        let err = encode_attach_frame(&frame, Some(&tight)).expect_err("reject oversize");
         assert_eq!(err.validation_code, "frame_too_large");
         assert_eq!(err.error_code, AttachErrorCode::FrameTooLarge);
 
-        let mut tampered = frame.clone();
+        let mut tampered = frame;
         tampered.header.checksum = "crc32:deadbeef".to_owned();
-        let err = encode_attach_frame(&tampered, None).expect_err("must reject bad checksum");
+        let err = encode_attach_frame(&tampered, None).expect_err("reject bad checksum");
         assert_eq!(err.validation_code, "checksum_mismatch");
         assert_eq!(err.error_code, AttachErrorCode::ProtocolViolation);
     }
