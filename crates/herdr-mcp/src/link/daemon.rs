@@ -290,6 +290,21 @@ pub(crate) async fn run_link_daemon_with_shutdown(
     stop_rx: watch::Receiver<bool>,
     on_transport_state: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
 ) -> Result<LinkExitKind, String> {
+    run_link_daemon_with_options(
+        config,
+        stop_rx,
+        on_transport_state,
+        crate::tailnet_sync::TAILNET_FINAL_REVOCATION_SYNC_TIMEOUT,
+    )
+    .await
+}
+
+async fn run_link_daemon_with_options(
+    config: LinkDaemonConfig,
+    stop_rx: watch::Receiver<bool>,
+    on_transport_state: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
+    final_revocation_sync_timeout: std::time::Duration,
+) -> Result<LinkExitKind, String> {
     if config.contract_epoch != LOCAL_MCP_CONTRACT_EPOCH {
         return Err(format!(
             "herdr-link daemon: staged Rust assembly requires contract epoch {LOCAL_MCP_CONTRACT_EPOCH}"
@@ -471,13 +486,25 @@ pub(crate) async fn run_link_daemon_with_shutdown(
     let exit = match io.run(stop_rx).await {
         Ok(kind) => kind,
         Err(LinkIoError::Runner(error)) => {
-            shutdown_tailnet_sync_task(&sync_stop_tx, tailnet_sync_task).await;
+            shutdown_tailnet_sync_task(
+                &sync_stop_tx,
+                tailnet_sync_task,
+                false,
+                final_revocation_sync_timeout,
+            )
+            .await;
             stop_forward_task.abort();
             runtime_control.close();
             return Err(format!("herdr-link daemon: runner error: {error:?}"));
         }
         Err(error) => {
-            shutdown_tailnet_sync_task(&sync_stop_tx, tailnet_sync_task).await;
+            shutdown_tailnet_sync_task(
+                &sync_stop_tx,
+                tailnet_sync_task,
+                false,
+                final_revocation_sync_timeout,
+            )
+            .await;
             stop_forward_task.abort();
             runtime_control.close();
             return Err(format!("herdr-link daemon: io error: {error:?}"));
@@ -489,10 +516,22 @@ pub(crate) async fn run_link_daemon_with_shutdown(
         "[herdr-link-daemon] info exit kind={}",
         exit.as_str()
     );
-    shutdown_tailnet_sync_task(&sync_stop_tx, tailnet_sync_task).await;
+    let run_final_revocation_sync = exit == LinkExitKind::AuthRejected;
+    shutdown_tailnet_sync_task(
+        &sync_stop_tx,
+        tailnet_sync_task,
+        run_final_revocation_sync,
+        final_revocation_sync_timeout,
+    )
+    .await;
     stop_forward_task.abort();
     runtime_control.close();
     Ok(exit)
+}
+
+struct TailnetSyncHandle {
+    worker: Arc<crate::tailnet_sync::TailnetSyncWorker>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -505,7 +544,7 @@ fn spawn_tailnet_sync_task(
     runtime_token: &str,
     manager: Arc<RuntimeGenerationManager>,
     stop_rx: watch::Receiver<bool>,
-) -> Option<tokio::task::JoinHandle<()>> {
+) -> Option<TailnetSyncHandle> {
     if crate::config::normalize_device_id(workstation_id).is_err() {
         return None;
     }
@@ -551,21 +590,61 @@ fn spawn_tailnet_sync_task(
                 return None;
             }
         };
-    Some(tokio::spawn(worker.run(stop_rx)))
+    let task = tokio::spawn(Arc::clone(&worker).run(stop_rx));
+    Some(TailnetSyncHandle { worker, task })
 }
 
 async fn shutdown_tailnet_sync_task(
     stop_tx: &watch::Sender<bool>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    handle: Option<TailnetSyncHandle>,
+    run_final_revocation_sync: bool,
+    final_sync_timeout: std::time::Duration,
 ) {
     let _ = stop_tx.send(true);
-    if let Some(mut task) = task {
-        tokio::select! {
-            _ = &mut task => {}
-            _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
-                task.abort();
-                let _ = task.await;
+    let Some(mut handle) = handle else {
+        return;
+    };
+    if run_final_revocation_sync {
+        // Cancel the periodic sync loop immediately (including any parked sleep
+        // or stale/slow in-flight tick) so one bounded final revocation sync can
+        // pull Edge's signed denial snapshot right away without exceeding the
+        // shutdown bound.
+        handle.task.abort();
+        let _ = handle.task.await;
+        match handle
+            .worker
+            .final_revocation_sync(final_sync_timeout)
+            .await
+        {
+            crate::tailnet_sync::SyncStepOutcome::Completed {
+                snapshot_synced, ..
+            } => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "[herdr-link-daemon] info final-revocation-sync completed snapshot_synced={snapshot_synced}"
+                );
             }
+            crate::tailnet_sync::SyncStepOutcome::TailnetDisabled => {}
+            crate::tailnet_sync::SyncStepOutcome::SkippedInFlight => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "[herdr-link-daemon] warn final-revocation-sync skipped_in_flight"
+                );
+            }
+            crate::tailnet_sync::SyncStepOutcome::Error(err) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "[herdr-link-daemon] warn final-revocation-sync failed error={err}"
+                );
+            }
+        }
+        return;
+    }
+    tokio::select! {
+        _ = &mut handle.task => {}
+        _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
+            handle.task.abort();
+            let _ = handle.task.await;
         }
     }
 }
@@ -742,6 +821,7 @@ async fn wait_for_stop_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tailnet_auth::TailnetClock;
 
     fn env(overrides: &[(&str, &str)]) -> HashMap<String, String> {
         let mut map = HashMap::from([
@@ -1191,5 +1271,669 @@ mod tests {
             DEFAULT_RUNTIME_GENERATION
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    struct RevocationTestLocalApi {
+        self_ip: std::net::Ipv4Addr,
+        caller_ip: std::net::Ipv4Addr,
+    }
+
+    impl crate::tailnet_localapi::TailscaleLocalApi for RevocationTestLocalApi {
+        fn status(
+            &self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            crate::tailnet_localapi::TailnetStatus,
+                            crate::tailnet_localapi::LocalApiError,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            let ip = self.self_ip;
+            Box::pin(async move {
+                Ok(crate::tailnet_localapi::TailnetStatus {
+                    backend_state: "Running".to_owned(),
+                    self_node_stable_id: "nSELF001CNTRL".to_owned(),
+                    self_user_id: "987654321".to_owned(),
+                    tailscale_ipv4s: vec![ip],
+                })
+            })
+        }
+
+        fn whois(
+            &self,
+            _peer_addr: std::net::SocketAddr,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            crate::tailnet_localapi::TailnetWhoIs,
+                            crate::tailnet_localapi::LocalApiError,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            let caller_ip = self.caller_ip;
+            Box::pin(async move {
+                Ok(crate::tailnet_localapi::TailnetWhoIs {
+                    node_stable_id: "nCALLER2CNTRL".to_owned(),
+                    node_key: "nodekey:0123456789abcdef".to_owned(),
+                    addresses: vec![std::net::IpAddr::V4(caller_ip)],
+                    user_id: "987654321".to_owned(),
+                    tags: vec![],
+                    expired: false,
+                    has_sharer: false,
+                })
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct RevocationFakeEdgeHttp {
+        clock: Arc<crate::tailnet_auth::test_support::FakeTailnetClock>,
+        keys: Arc<crate::tailnet_auth::test_support::TestEd25519Keypair>,
+        device_id: String,
+        link_token: String,
+        target_device_active: Arc<std::sync::atomic::AtomicBool>,
+        revocation_seq: Arc<std::sync::atomic::AtomicU64>,
+        sync_gate: Arc<tokio::sync::Mutex<Option<Arc<tokio::sync::Notify>>>>,
+        sync_started: Arc<tokio::sync::Notify>,
+    }
+
+    async fn revocation_fake_edge_sync(
+        axum::extract::State(state): axum::extract::State<RevocationFakeEdgeHttp>,
+        headers: axum::http::HeaderMap,
+    ) -> impl axum::response::IntoResponse {
+        use axum::http::{StatusCode, header::AUTHORIZATION};
+        use serde_json::json;
+        use std::sync::atomic::Ordering;
+
+        let dev = headers
+            .get(crate::tailnet_sync::WORKSTATION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim);
+        let auth = headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        if dev != Some(state.device_id.as_str()) || auth != Some(state.link_token.as_str()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(json!({ "ok": false, "code": "link_auth_failed" })),
+            );
+        }
+
+        state.sync_started.notify_waiters();
+        let gate = state.sync_gate.lock().await.clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+
+        let seq = state.revocation_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let wall_now = state.clock.wall_ms();
+        let active = state.target_device_active.load(Ordering::SeqCst);
+        let snapshot = crate::tailnet_auth::DirectRevocationSnapshot {
+            v: 1,
+            kid: state.keys.kid.clone(),
+            iss: "https://edge.example.test".to_owned(),
+            target_device_id: state.device_id.clone(),
+            target_device_active: active,
+            revocation_seq: seq,
+            issued_at_ms: wall_now,
+            valid_until_ms: wall_now + crate::tailnet_auth::DIRECT_REVOCATION_SNAPSHOT_TTL_MS,
+            deny_all: false,
+            revoked_token_digests: vec![],
+            revoked_caller_device_ids: vec![],
+        };
+        let envelope = state.keys.sign_revocation_snapshot(&snapshot);
+        (
+            StatusCode::OK,
+            axum::Json(json!({
+                "ok": true,
+                "snapshot_envelope": envelope,
+                "snapshot": snapshot,
+                "public_keys": state.keys.public_keys_map(),
+            })),
+        )
+    }
+
+    async fn revocation_fake_edge_binding(
+        axum::extract::State(state): axum::extract::State<RevocationFakeEdgeHttp>,
+    ) -> impl axum::response::IntoResponse {
+        use axum::http::StatusCode;
+        use serde_json::json;
+        use std::sync::atomic::Ordering;
+
+        if !state.target_device_active.load(Ordering::SeqCst) {
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(json!({ "ok": false, "code": "device_revoked" })),
+            );
+        }
+        (
+            StatusCode::OK,
+            axum::Json(json!({
+                "ok": true,
+                "device_id": state.device_id,
+                "unbound": false,
+                "binding": null,
+            })),
+        )
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn spawn_revocation_fake_ws_edge(
+        device_id: String,
+        revoke_trigger: Arc<tokio::sync::Notify>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
+
+        let listener = tokio::net::TcpListener::bind(std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+        ))
+        .await
+        .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let callback = |_req: &Request, response: Response| {
+                let (parts, body) = response.into_parts();
+                let mut response = Response::from_parts(parts, body);
+                response.headers_mut().insert(
+                    "Sec-WebSocket-Protocol",
+                    LINK_SUBPROTOCOL.parse().expect("header value"),
+                );
+                Ok(response)
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await else {
+                return;
+            };
+            // Wait for Link's initial hello frame, then acknowledge it.
+            while let Some(frame) = ws.next().await {
+                if matches!(frame, Ok(Message::Text(_))) {
+                    break;
+                }
+            }
+            let ack = crate::relay::wire::encode_relay_message(
+                &crate::relay::protocol::RelayMessage::HelloAck(
+                    crate::relay::protocol::HelloAckMessage {
+                        envelope: crate::relay::protocol::RelayEnvelope::new(device_id),
+                        outcome: crate::relay::protocol::HelloAckOutcome::Success {
+                            server_version: Some("edge-test".to_owned()),
+                            edge_deployment_id: None,
+                            capabilities: None,
+                            reconnect: None,
+                            resume: None,
+                            completed: None,
+                        },
+                    },
+                ),
+                None,
+            )
+            .expect("hello_ack encodes");
+            let _ = ws.send(Message::Text(ack.into())).await;
+            revoke_trigger.notified().await;
+            let _ = ws
+                .close(Some(CloseFrame {
+                    code: CloseCode::from(4401),
+                    reason: "device revoked".into(),
+                }))
+                .await;
+            let _ = ws.flush().await;
+        });
+        (addr, handle)
+    }
+
+    async fn post_tailnet_discover_for_daemon_test(
+        runtime: &crate::mcp_http::IsolatedTailnetRuntimeForSyncTest,
+        token: &str,
+    ) -> (u16, serde_json::Value) {
+        use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST};
+        use serde_json::json;
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let resp = client
+            .post(format!("http://{}/mcp", runtime.tailnet_addr))
+            .header(HOST, &runtime.expected_tailnet_host)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": "disc-revoke",
+                    "method": "server/discover",
+                    "params": {}
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body: serde_json::Value = resp.json().await.unwrap();
+        (status, body)
+    }
+
+    fn make_revocation_test_direct_token(
+        keys: &crate::tailnet_auth::test_support::TestEd25519Keypair,
+        target_device_id: &str,
+        wall_now: u64,
+        jti_suffix: &str,
+    ) -> String {
+        let claims = crate::tailnet_auth::DirectTokenClaims {
+            v: 1,
+            kid: keys.kid.clone(),
+            jti: format!("dtok_{jti_suffix:0<32}"),
+            iss: "https://edge.example.test".to_owned(),
+            caller_device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAW".to_owned(),
+            caller_tailnet_node_id: "nCALLER2CNTRL".to_owned(),
+            caller_tailnet_user_id: "987654321".to_owned(),
+            target_device_id: target_device_id.to_owned(),
+            iat_ms: wall_now,
+            exp_ms: wall_now + 900_000,
+            min_revocation_seq: 0,
+        };
+        keys.sign_direct_token(&claims)
+    }
+
+    #[tokio::test]
+    async fn revocation_exit_pushes_device_revoked_to_local_runtime_immediately() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let target_dev = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let link_token = "r-revoke-test-link-secret";
+        let root = std::env::temp_dir().join(format!(
+            "herdr-link-final-revocation-main-{}-{}",
+            std::process::id(),
+            system_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let clock = Arc::new(crate::tailnet_auth::test_support::FakeTailnetClock::new(
+            1_796_352_000_000,
+            0,
+        ));
+        let keys = Arc::new(
+            crate::tailnet_auth::test_support::TestEd25519Keypair::from_seed(
+                "dtk-2026-12",
+                [0x55; 32],
+            ),
+        );
+        let local_api: Arc<dyn crate::tailnet_localapi::TailscaleLocalApi> =
+            Arc::new(RevocationTestLocalApi {
+                self_ip: Ipv4Addr::new(100, 64, 20, 10),
+                caller_ip: Ipv4Addr::new(100, 64, 20, 11),
+            });
+
+        let runtime = crate::mcp_http::IsolatedTailnetRuntimeForSyncTest::spawn(
+            &root,
+            target_dev,
+            "nSELF001CNTRL",
+            "987654321",
+            Ipv4Addr::new(100, 64, 20, 10),
+            8773,
+            Ipv4Addr::new(100, 64, 20, 11),
+            "rust-rrevoke-gen",
+            "default",
+            clock.clone(),
+            local_api,
+        )
+        .await;
+
+        let edge_http_state = RevocationFakeEdgeHttp {
+            clock: clock.clone(),
+            keys: keys.clone(),
+            device_id: target_dev.to_owned(),
+            link_token: link_token.to_owned(),
+            target_device_active: Arc::new(AtomicBool::new(true)),
+            revocation_seq: Arc::new(AtomicU64::new(0)),
+            sync_gate: Arc::new(tokio::sync::Mutex::new(None)),
+            sync_started: Arc::new(tokio::sync::Notify::new()),
+        };
+        let http_listener =
+            tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_app = axum::Router::new()
+            .route(
+                crate::tailnet_sync::EDGE_DIRECT_TOKENS_SYNC_PATH,
+                axum::routing::get(revocation_fake_edge_sync),
+            )
+            .route(
+                crate::tailnet_sync::EDGE_TAILNET_BINDING_PATH,
+                axum::routing::post(revocation_fake_edge_binding),
+            )
+            .with_state(edge_http_state.clone());
+        let http_task = tokio::spawn(async move {
+            let _ = axum::serve(http_listener, http_app).await;
+        });
+
+        let revoke_trigger = Arc::new(tokio::sync::Notify::new());
+        let (ws_addr, ws_task) =
+            spawn_revocation_fake_ws_edge(target_dev.to_owned(), Arc::clone(&revoke_trigger)).await;
+
+        let ws_base_url = format!("ws://{ws_addr}/ws");
+        let ladder = super::super::ladder::TransportLadder::from_config(
+            &ws_base_url,
+            None,
+            None,
+            target_dev,
+            None,
+            &[],
+            1,
+        )
+        .unwrap();
+        let cfg = LinkDaemonConfig {
+            edge_url: ws_base_url,
+            workstation_id: target_dev.to_owned(),
+            device_name: None,
+            link_token: link_token.to_owned(),
+            runtime_token: runtime.runtime_token.clone(),
+            runtime_endpoint: format!("http://{}/mcp", runtime.loopback_addr),
+            runtime_generation: "rust-rrevoke-gen".to_owned(),
+            runtime_version: None,
+            contract_epoch: PUBLIC_CONTRACT_EPOCH,
+            contract_hash: PUBLIC_CONTRACT_HASH.to_owned(),
+            runtime_control_path: root.join("runtime-control.json"),
+            runtime_status_path: root.join("runtime-status.json"),
+            runtime_control_poll_ms: 1_000,
+            public_origin: None,
+            link_upstream_origin: Some(format!("http://{http_addr}")),
+            preferred_route_kind: None,
+            ladder: Some(ladder),
+        };
+
+        let (online_tx, mut online_rx) = watch::channel(false);
+        let on_state: Arc<dyn Fn(&'static str) + Send + Sync> = Arc::new(move |state| {
+            if state == super::super::telemetry::STATE_ONLINE {
+                let _ = online_tx.send(true);
+            }
+        });
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let daemon_task = tokio::spawn(run_link_daemon_with_options(
+            cfg,
+            stop_rx,
+            Some(on_state),
+            crate::tailnet_sync::TAILNET_FINAL_REVOCATION_SYNC_TIMEOUT,
+        ));
+
+        // Wait for Link WSS to reach Online and initial tick 0 snapshot to arrive.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            online_rx.wait_for(|&online| online),
+        )
+        .await
+        .expect("Link should reach Online")
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !runtime.admission.summary().initialized {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("initial revocation snapshot should be delivered");
+
+        // Pre-revoke direct-token call succeeds with HTTP 200.
+        let token = make_revocation_test_direct_token(&keys, target_dev, clock.wall_ms(), "a1");
+        let (status_before, body_before) =
+            post_tailnet_discover_for_daemon_test(&runtime, &token).await;
+        assert_eq!(
+            status_before, 200,
+            "pre-revoke call should succeed: {body_before}"
+        );
+
+        // Simulate Edge revocation: registry commits target_device_active=false,
+        // then WorkstationDO closes WSS with 4401 ("device revoked").
+        clock.advance_ms(1_000);
+        edge_http_state
+            .target_device_active
+            .store(false, Ordering::SeqCst);
+        revoke_trigger.notify_one();
+
+        let exit = tokio::time::timeout(std::time::Duration::from_secs(5), daemon_task)
+            .await
+            .expect("daemon should exit after revocation")
+            .unwrap()
+            .expect("daemon should return Ok(AuthRejected)");
+        assert_eq!(exit, LinkExitKind::AuthRejected);
+
+        // Local runtime must IMMEDIATELY report device_revoked and reject the
+        // pre-revoke direct token with HTTP 403 device_revoked.
+        let summary = runtime.admission.summary();
+        assert!(runtime.admission.is_target_device_revoked());
+        assert_eq!(summary.target_device_active, Some(false));
+        assert_eq!(summary.revocation_seq, Some(2));
+
+        let (status_after, body_after) =
+            post_tailnet_discover_for_daemon_test(&runtime, &token).await;
+        assert_eq!(
+            status_after, 403,
+            "post-revocation call must immediately return 403: {body_after}"
+        );
+        assert_eq!(body_after["error"]["data"]["code"], "device_revoked");
+        assert_eq!(
+            body_after["error"]["data"]["delivery_state"],
+            "not_delivered"
+        );
+
+        ws_task.abort();
+        http_task.abort();
+        runtime.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn revocation_exit_final_sync_timeout_still_fails_closed_without_blocking_shutdown() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let target_dev = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let link_token = "r-revoke-timeout-link-secret";
+        let root = std::env::temp_dir().join(format!(
+            "herdr-link-final-revocation-timeout-{}-{}",
+            std::process::id(),
+            system_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let clock = Arc::new(crate::tailnet_auth::test_support::FakeTailnetClock::new(
+            1_796_352_000_000,
+            0,
+        ));
+        let keys = Arc::new(
+            crate::tailnet_auth::test_support::TestEd25519Keypair::from_seed(
+                "dtk-2026-12",
+                [0x66; 32],
+            ),
+        );
+        let local_api: Arc<dyn crate::tailnet_localapi::TailscaleLocalApi> =
+            Arc::new(RevocationTestLocalApi {
+                self_ip: Ipv4Addr::new(100, 64, 20, 10),
+                caller_ip: Ipv4Addr::new(100, 64, 20, 11),
+            });
+
+        let runtime = crate::mcp_http::IsolatedTailnetRuntimeForSyncTest::spawn(
+            &root,
+            target_dev,
+            "nSELF001CNTRL",
+            "987654321",
+            Ipv4Addr::new(100, 64, 20, 10),
+            8773,
+            Ipv4Addr::new(100, 64, 20, 11),
+            "rust-rrevoke-gen",
+            "default",
+            clock.clone(),
+            local_api,
+        )
+        .await;
+
+        let edge_http_state = RevocationFakeEdgeHttp {
+            clock: clock.clone(),
+            keys: keys.clone(),
+            device_id: target_dev.to_owned(),
+            link_token: link_token.to_owned(),
+            target_device_active: Arc::new(AtomicBool::new(true)),
+            revocation_seq: Arc::new(AtomicU64::new(0)),
+            sync_gate: Arc::new(tokio::sync::Mutex::new(None)),
+            sync_started: Arc::new(tokio::sync::Notify::new()),
+        };
+        let http_listener =
+            tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_app = axum::Router::new()
+            .route(
+                crate::tailnet_sync::EDGE_DIRECT_TOKENS_SYNC_PATH,
+                axum::routing::get(revocation_fake_edge_sync),
+            )
+            .route(
+                crate::tailnet_sync::EDGE_TAILNET_BINDING_PATH,
+                axum::routing::post(revocation_fake_edge_binding),
+            )
+            .with_state(edge_http_state.clone());
+        let http_task = tokio::spawn(async move {
+            let _ = axum::serve(http_listener, http_app).await;
+        });
+
+        let revoke_trigger = Arc::new(tokio::sync::Notify::new());
+        let (ws_addr, ws_task) =
+            spawn_revocation_fake_ws_edge(target_dev.to_owned(), Arc::clone(&revoke_trigger)).await;
+
+        let ws_base_url = format!("ws://{ws_addr}/ws");
+        let ladder = super::super::ladder::TransportLadder::from_config(
+            &ws_base_url,
+            None,
+            None,
+            target_dev,
+            None,
+            &[],
+            1,
+        )
+        .unwrap();
+        let cfg = LinkDaemonConfig {
+            edge_url: ws_base_url,
+            workstation_id: target_dev.to_owned(),
+            device_name: None,
+            link_token: link_token.to_owned(),
+            runtime_token: runtime.runtime_token.clone(),
+            runtime_endpoint: format!("http://{}/mcp", runtime.loopback_addr),
+            runtime_generation: "rust-rrevoke-gen".to_owned(),
+            runtime_version: None,
+            contract_epoch: PUBLIC_CONTRACT_EPOCH,
+            contract_hash: PUBLIC_CONTRACT_HASH.to_owned(),
+            runtime_control_path: root.join("runtime-control.json"),
+            runtime_status_path: root.join("runtime-status.json"),
+            runtime_control_poll_ms: 1_000,
+            public_origin: None,
+            link_upstream_origin: Some(format!("http://{http_addr}")),
+            preferred_route_kind: None,
+            ladder: Some(ladder),
+        };
+
+        let (online_tx, mut online_rx) = watch::channel(false);
+        let on_state: Arc<dyn Fn(&'static str) + Send + Sync> = Arc::new(move |state| {
+            if state == super::super::telemetry::STATE_ONLINE {
+                let _ = online_tx.send(true);
+            }
+        });
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let final_sync_bound = std::time::Duration::from_millis(250);
+        let daemon_task = tokio::spawn(run_link_daemon_with_options(
+            cfg,
+            stop_rx,
+            Some(on_state),
+            final_sync_bound,
+        ));
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            online_rx.wait_for(|&online| online),
+        )
+        .await
+        .expect("Link should reach Online")
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !runtime.admission.summary().initialized {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("initial revocation snapshot should be delivered");
+
+        let token = make_revocation_test_direct_token(&keys, target_dev, clock.wall_ms(), "b1");
+        let (status_before, body_before) =
+            post_tailnet_discover_for_daemon_test(&runtime, &token).await;
+        assert_eq!(
+            status_before, 200,
+            "pre-revoke call should succeed: {body_before}"
+        );
+        assert_eq!(runtime.admission.summary().revocation_seq, Some(1));
+
+        // Block Edge /sync indefinitely so the final sync hits the hard timeout bound.
+        let hang_gate = Arc::new(tokio::sync::Notify::new());
+        *edge_http_state.sync_gate.lock().await = Some(Arc::clone(&hang_gate));
+        edge_http_state
+            .target_device_active
+            .store(false, Ordering::SeqCst);
+
+        let started = std::time::Instant::now();
+        revoke_trigger.notify_one();
+
+        let exit = tokio::time::timeout(std::time::Duration::from_secs(3), daemon_task)
+            .await
+            .expect("shutdown must not hang past the final-sync bound")
+            .unwrap()
+            .expect("daemon should return Ok(AuthRejected)");
+        let elapsed = started.elapsed();
+        assert_eq!(exit, LinkExitKind::AuthRejected);
+        assert!(
+            elapsed >= final_sync_bound && elapsed < std::time::Duration::from_secs(2),
+            "shutdown must stay tightly bounded by final_sync_bound (got {elapsed:?})"
+        );
+
+        // Failed/timed-out final sync must never extend admission freshness; once
+        // the original 5-minute snapshot window expires, tailnet fails closed (503).
+        assert_eq!(runtime.admission.summary().revocation_seq, Some(1));
+        clock.advance_ms(crate::tailnet_auth::REVOCATION_SYNC_MAX_AGE_MS + 1_000);
+        let (status_expired, body_expired) =
+            post_tailnet_discover_for_daemon_test(&runtime, &token).await;
+        assert_eq!(
+            status_expired, 503,
+            "expired snapshot must fail closed with 503: {body_expired}"
+        );
+        assert_eq!(
+            body_expired["error"]["data"]["code"],
+            "tailnet_revocation_sync_unavailable"
+        );
+        assert_eq!(
+            body_expired["error"]["data"]["delivery_state"],
+            "not_delivered"
+        );
+
+        hang_gate.notify_waiters();
+        ws_task.abort();
+        http_task.abort();
+        runtime.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

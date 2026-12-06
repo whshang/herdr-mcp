@@ -40,6 +40,7 @@ pub const TAILNET_ON_DEMAND_REFRESH_MIN_INTERVAL_MS: u64 = 5_000;
 pub const TAILNET_EDGE_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 pub const TAILNET_RUNTIME_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 pub const TAILNET_SHUTDOWN_WITHDRAW_TIMEOUT: Duration = Duration::from_secs(2);
+pub const TAILNET_FINAL_REVOCATION_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 pub const TAILNET_BINDING_TTL_SECONDS: u64 = 600;
 const MAX_SYNC_RESPONSE_BYTES: usize = 256 * 1024;
 
@@ -906,6 +907,79 @@ impl TailnetSyncWorker {
             Err(err) => {
                 self.record_error(&err).await;
                 BindingAction::None
+            }
+        }
+    }
+
+    /// Execute one bounded final revocation snapshot pull from Edge and deliver
+    /// it to the local runtime before Link shuts down on terminal revocation
+    /// (`LinkExitKind::AuthRejected`).
+    ///
+    /// Edge's `GET /devices/direct-tokens/sync` explicitly accepts a revoked or
+    /// suspended device's stored credential (`allow_inactive: true`) to return
+    /// its signed `ds1` denial envelope (`target_device_active: false`), and
+    /// `DeviceRegistryDO` commits revocation before `WorkstationDO` closes the
+    /// WSS with `4401`. Forwarding only the Edge-signed envelope preserves DG-1
+    /// option B (signature verification + monotonic `revocation_seq` floor) and
+    /// avoids introducing an unsigned local override. On any failure or timeout,
+    /// nothing is posted to the local runtime, so admission freshness is never
+    /// extended and the runtime still fails closed within its <=5-minute window.
+    pub async fn final_revocation_sync(&self, timeout: Duration) -> SyncStepOutcome {
+        match tokio::time::timeout(timeout, self.final_revocation_sync_inner()).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                let err = TailnetSyncError::EdgeUnreachable;
+                self.record_error(&err).await;
+                SyncStepOutcome::Error(err)
+            }
+        }
+    }
+
+    async fn final_revocation_sync_inner(&self) -> SyncStepOutcome {
+        let _flight_guard = self.in_flight.lock().await;
+        let (runtime_endpoint, _fallback_generation) = (self.runtime_endpoint_resolver)();
+
+        let runtime_state = match self.runtime.fetch_state(&runtime_endpoint).await {
+            Ok(state) => state,
+            Err(err) => {
+                self.record_error(&err).await;
+                return SyncStepOutcome::Error(err);
+            }
+        };
+        if !runtime_state.tailnet.enabled {
+            return SyncStepOutcome::TailnetDisabled;
+        }
+        if runtime_state
+            .revocation
+            .as_ref()
+            .is_some_and(|summary| summary.target_device_active == Some(false))
+        {
+            self.state.lock().await.published_binding = None;
+            return SyncStepOutcome::Completed {
+                snapshot_synced: false,
+                binding_action: BindingAction::None,
+            };
+        }
+
+        match self.pull_and_deliver_snapshot(&runtime_endpoint).await {
+            Ok(delivery) => {
+                let binding_action = if !delivery.target_device_active {
+                    // Revoked/suspended devices already had their Edge binding cleared
+                    // atomically on revoke.
+                    self.state.lock().await.published_binding = None;
+                    BindingAction::None
+                } else {
+                    self.withdraw_if_published().await
+                };
+                self.clear_error().await;
+                SyncStepOutcome::Completed {
+                    snapshot_synced: true,
+                    binding_action,
+                }
+            }
+            Err(err) => {
+                self.record_error(&err).await;
+                SyncStepOutcome::Error(err)
             }
         }
     }
