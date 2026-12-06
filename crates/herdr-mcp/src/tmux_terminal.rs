@@ -39,18 +39,24 @@
 
 use crate::child_process;
 use crate::config::{TerminalsConfig, validate_terminal_endpoint_alias};
+use crate::progressive_skills::{
+    TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEND_METHOD,
+};
 #[cfg(test)]
 use crate::progressive_skills::{
     TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD, TERMINAL_SEARCH_METHOD,
 };
+use crate::runtime_adapter::validate_core_spawn_cwd;
+use crate::state_store::{OperationLedgerInput, StateStore};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -81,6 +87,20 @@ const CAPTURE_STDOUT_HARD_CAP_BYTES: usize = 512 * 1024;
 
 const SEARCH_MAX_QUERY_BYTES: usize = 512;
 
+const TMUX_CREATION_RECEIPT_KIND: &str = "tmux_creation_receipt_v1";
+const TMUX_SPAWN_GAP_KIND: &str = "tmux_run_gap_v1";
+const TMUX_RUN_MAX_ARGV_ITEMS: usize = 64;
+const TMUX_RUN_MAX_ARG_BYTES: usize = 4096;
+const TMUX_RUN_MAX_TOTAL_ARGV_BYTES: usize = 32 * 1024;
+const TMUX_RUN_MAX_NAME_BYTES: usize = 64;
+const TMUX_SEND_MAX_BYTES: usize = 8 * 1024;
+/// Stay comfortably below tmux's 16 KiB `MAX_IMSGSIZE` so one atomic `if-shell`
+/// invocation never hits `command too long` or splits across partial writes.
+const TMUX_IF_SHELL_CMD_MAX_BYTES: usize = 12 * 1024;
+const TMUX_KEYS_MAX_ITEMS: usize = 64;
+const TMUX_KEYS_MAX_TOKEN_BYTES: usize = 32;
+const WRITE_STDOUT_CAP_BYTES: usize = 16 * 1024;
+
 /// Every `after-*` hook that can be triggered by slice-1 read-only or hook-probe
 /// tmux commands. If any of these is configured at global, session, window, or
 /// pane scope, the endpoint is refused fail-closed (`tmux_hooks_present`).
@@ -93,7 +113,33 @@ const FORBIDDEN_AFTER_HOOKS: &[&str] = &[
     "after-show-options",
 ];
 
+/// Superset of `FORBIDDEN_AFTER_HOOKS` checked before any managed tmux write
+/// (`run`, `send`, `keys`, `kill`), adding write-side `after-*` hooks.
+const FORBIDDEN_WRITE_AFTER_HOOKS: &[&str] = &[
+    "after-display-message",
+    "after-list-panes",
+    "after-capture-pane",
+    "after-list-sessions",
+    "after-list-windows",
+    "after-show-options",
+    "after-new-session",
+    "after-new-window",
+    "after-send-keys",
+    "after-kill-pane",
+    "after-if-shell",
+];
+
 const PROBE_FIELDS: [&str; 3] = ["pid", "start_time", "version"];
+const RUN_CREATED_FIELD_COUNT: usize = 7;
+const RUN_CREATED_FIELDS: [&str; RUN_CREATED_FIELD_COUNT] = [
+    "pid",
+    "start_time",
+    "session_id",
+    "window_id",
+    "pane_id",
+    "pane_pid",
+    "pane_dead",
+];
 const HOOK_PANES_FIELDS: [&str; 2] = ["window_id", "pane_id"];
 const LIST_PANES_FIELD_COUNT: usize = 19;
 const LIST_PANES_FIELDS: [&str; LIST_PANES_FIELD_COUNT] = [
@@ -160,6 +206,10 @@ fn build_probe_format(sep: &str) -> String {
     build_field_format(&PROBE_FIELDS, sep)
 }
 
+fn build_run_created_format(sep: &str) -> String {
+    build_field_format(&RUN_CREATED_FIELDS, sep)
+}
+
 fn build_hook_panes_format(sep: &str) -> String {
     build_field_format(&HOOK_PANES_FIELDS, sep)
 }
@@ -195,11 +245,30 @@ impl ReadSource {
     }
 }
 
+/// Unified per-endpoint capability matrix for tmux (B7: `run`/`send`/`keys`/`kill`
+/// on runtime-created panes verified by durable creation receipts; raw `send_keys`,
+/// `send_text`, and `exec` remain unsupported).
+pub(crate) fn capabilities_json() -> Value {
+    json!({
+        "list": "supported",
+        "read": "supported",
+        "search": "supported",
+        "run": "supported",
+        "send": "supported",
+        "keys": "supported",
+        "kill": "supported",
+        "send_keys": "unsupported",
+        "send_text": "unsupported",
+        "exec": "unsupported",
+    })
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct TmuxError {
     pub(crate) code: &'static str,
     pub(crate) message: String,
     pub(crate) retryable: bool,
+    pub(crate) delivery_state: &'static str,
 }
 
 impl TmuxError {
@@ -208,6 +277,7 @@ impl TmuxError {
             code,
             message: message.into(),
             retryable: false,
+            delivery_state: "not_delivered",
         }
     }
 
@@ -216,6 +286,16 @@ impl TmuxError {
             code,
             message: message.into(),
             retryable: true,
+            delivery_state: "not_delivered",
+        }
+    }
+
+    pub(crate) fn unknown(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            retryable: false,
+            delivery_state: "unknown",
         }
     }
 
@@ -226,7 +306,7 @@ impl TmuxError {
             "method": method,
             "runtime": "tmux",
             "fallback_allowed": false,
-            "delivery_state": "not_delivered",
+            "delivery_state": self.delivery_state,
             "retryable": self.retryable,
             "message": self.message,
         });
@@ -679,7 +759,41 @@ pub(crate) fn probe_and_list_endpoint(
     socket_path: &str,
     deadline: Instant,
 ) -> Result<(EndpointProbe, Vec<TmuxPane>), TmuxError> {
-    let probe_before = probe_endpoint(tmux_bin, alias, socket_path, deadline)?;
+    probe_and_list_endpoint_with_hooks(
+        tmux_bin,
+        alias,
+        socket_path,
+        deadline,
+        FORBIDDEN_AFTER_HOOKS,
+    )
+}
+
+#[cfg(unix)]
+fn probe_and_list_endpoint_for_write(
+    tmux_bin: &Path,
+    alias: &str,
+    socket_path: &str,
+    deadline: Instant,
+) -> Result<(EndpointProbe, Vec<TmuxPane>), TmuxError> {
+    probe_and_list_endpoint_with_hooks(
+        tmux_bin,
+        alias,
+        socket_path,
+        deadline,
+        FORBIDDEN_WRITE_AFTER_HOOKS,
+    )
+}
+
+#[cfg(unix)]
+fn probe_and_list_endpoint_with_hooks(
+    tmux_bin: &Path,
+    alias: &str,
+    socket_path: &str,
+    deadline: Instant,
+    forbidden_hooks: &[&'static str],
+) -> Result<(EndpointProbe, Vec<TmuxPane>), TmuxError> {
+    let probe_before =
+        probe_endpoint_with_hooks(tmux_bin, alias, socket_path, deadline, forbidden_hooks)?;
     let field_sep = generate_field_separator()?;
     let list_format = build_list_panes_format(&field_sep);
     let output = run_tmux_readonly(
@@ -702,7 +816,8 @@ pub(crate) fn probe_and_list_endpoint(
 
     // Re-verify endpoint generation after list-panes so a server restart mid-list
     // never binds panes from a new server to an older generation.
-    let probe_after = probe_endpoint(tmux_bin, alias, socket_path, deadline)?;
+    let probe_after =
+        probe_endpoint_with_hooks(tmux_bin, alias, socket_path, deadline, forbidden_hooks)?;
     if probe_before.endpoint_generation != probe_after.endpoint_generation {
         return Err(TmuxError::retryable(
             "stale_target",
@@ -763,11 +878,28 @@ fn stat_socket_dev_ino(_path: &Path, _alias: &str) -> Result<(u64, u64), TmuxErr
 }
 
 #[cfg(unix)]
-fn probe_endpoint(
+fn probe_endpoint_for_write(
     tmux_bin: &Path,
     alias: &str,
     socket_path: &str,
     deadline: Instant,
+) -> Result<EndpointProbe, TmuxError> {
+    probe_endpoint_with_hooks(
+        tmux_bin,
+        alias,
+        socket_path,
+        deadline,
+        FORBIDDEN_WRITE_AFTER_HOOKS,
+    )
+}
+
+#[cfg(unix)]
+fn probe_endpoint_with_hooks(
+    tmux_bin: &Path,
+    alias: &str,
+    socket_path: &str,
+    deadline: Instant,
+    forbidden_hooks: &[&'static str],
 ) -> Result<EndpointProbe, TmuxError> {
     let path = PathBuf::from(socket_path);
     let (dev, ino) = stat_socket_dev_ino(&path, alias)?;
@@ -780,6 +912,7 @@ fn probe_endpoint(
         "global",
         &["show-hooks", "-g"],
         deadline,
+        forbidden_hooks,
     )?;
 
     let field_sep = generate_field_separator()?;
@@ -813,7 +946,7 @@ fn probe_endpoint(
     // Inspect the session, window, and pane hook layers across the endpoint (the
     // global layer ran above, before the first display-message); fail closed on any
     // configured forbidden after-* hook or unreadable hook state.
-    verify_session_and_window_hooks_clean(tmux_bin, &path, alias, deadline)?;
+    verify_session_and_window_hooks_clean(tmux_bin, &path, alias, deadline, forbidden_hooks)?;
 
     let endpoint_identity = endpoint_identity_for_socket(socket_path);
     let endpoint_generation = format!("tmuxgen_{server_pid}_{server_start_time}_{dev}_{ino}");
@@ -839,6 +972,7 @@ fn verify_session_and_window_hooks_clean(
     socket_path: &Path,
     alias: &str,
     deadline: Instant,
+    forbidden_hooks: &[&'static str],
 ) -> Result<(), TmuxError> {
     let sessions_out = run_tmux_readonly(
         tmux_bin,
@@ -886,6 +1020,7 @@ fn verify_session_and_window_hooks_clean(
             &scope,
             &["show-hooks", "-t", &sid],
             deadline,
+            forbidden_hooks,
         )?;
     }
 
@@ -961,6 +1096,7 @@ fn verify_session_and_window_hooks_clean(
             &format!("window:{wid}"),
             &["show-hooks", "-t", &wid],
             deadline,
+            forbidden_hooks,
         )?;
         verify_scope_hooks_clean(
             tmux_bin,
@@ -969,6 +1105,7 @@ fn verify_session_and_window_hooks_clean(
             &format!("window-table:{wid}"),
             &["show-hooks", "-w", "-t", &wid],
             deadline,
+            forbidden_hooks,
         )?;
     }
     for pid in pane_ids {
@@ -979,6 +1116,7 @@ fn verify_session_and_window_hooks_clean(
             &format!("pane:{pid}"),
             &["show-hooks", "-p", "-t", &pid],
             deadline,
+            forbidden_hooks,
         )?;
     }
     Ok(())
@@ -992,6 +1130,7 @@ fn verify_scope_hooks_clean(
     scope: &str,
     args: &[&str],
     deadline: Instant,
+    forbidden_hooks: &[&'static str],
 ) -> Result<(), TmuxError> {
     let output = run_tmux_readonly(
         tmux_bin,
@@ -1015,18 +1154,18 @@ fn verify_scope_hooks_clean(
             format!("tmux endpoint '{alias}' show-hooks ({scope}) returned non-UTF-8 output"),
         )
     })?;
-    match scan_configured_hooks(&text) {
+    match scan_configured_hooks_against(&text, forbidden_hooks) {
         HookScan::Clean => Ok(()),
         HookScan::Forbidden(hook_name) => Err(TmuxError::new(
             "tmux_hooks_present",
             format!(
-                "tmux endpoint '{alias}' has configured '{hook_name}' hook at {scope} scope; read-only slice 1 refuses endpoints with after-* hooks on read/probe commands"
+                "tmux endpoint '{alias}' has configured '{hook_name}' hook at {scope} scope; refusing endpoint with after-* hooks"
             ),
         )),
         HookScan::Unrecognized => Err(TmuxError::new(
             "tmux_hook_check_failed",
             format!(
-                "tmux endpoint '{alias}' show-hooks ({scope}) returned a line this slice cannot interpret; refusing the endpoint fail-closed rather than assuming no hook is configured"
+                "tmux endpoint '{alias}' show-hooks ({scope}) returned a line this backend cannot interpret; refusing the endpoint fail-closed rather than assuming no hook is configured"
             ),
         )),
     }
@@ -1108,12 +1247,20 @@ enum HookScan {
     Unrecognized,
 }
 
+#[cfg(test)]
 fn scan_configured_hooks(show_hooks_output: &str) -> HookScan {
+    scan_configured_hooks_against(show_hooks_output, FORBIDDEN_AFTER_HOOKS)
+}
+
+fn scan_configured_hooks_against(
+    show_hooks_output: &str,
+    forbidden_hooks: &[&'static str],
+) -> HookScan {
     for line in show_hooks_output.split('\n') {
         match classify_hook_line(line) {
             HookLine::Blank | HookLine::Unconfigured(_) => {}
             HookLine::Configured(names) => {
-                if let Some(&matched) = FORBIDDEN_AFTER_HOOKS.iter().find(|&&h| h == names) {
+                if let Some(&matched) = forbidden_hooks.iter().find(|&&h| h == names) {
                     return HookScan::Forbidden(matched);
                 }
             }
@@ -2260,6 +2407,1858 @@ pub(crate) fn optional_usize_in_range(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Managed tmux write path (slice B7: receipt-gated run / send / keys / kill)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub(crate) struct TmuxCreationReceipt {
+    pub(crate) schema_version: u32,
+    pub(crate) op_id: String,
+    pub(crate) source: String,
+    pub(crate) backend_instance: String,
+    pub(crate) endpoint_identity: String,
+    pub(crate) endpoint_generation: String,
+    pub(crate) server_pid: u64,
+    pub(crate) server_start_time: u64,
+    pub(crate) socket_dev: u64,
+    pub(crate) socket_ino: u64,
+    pub(crate) session_id: String,
+    pub(crate) window_id: String,
+    pub(crate) pane_id: String,
+    pub(crate) pane_pid: u64,
+    pub(crate) created_session: bool,
+    pub(crate) cwd: String,
+    pub(crate) recorded_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+struct TmuxSpawnGapRecord {
+    schema_version: u32,
+    op_id: String,
+    backend_instance: String,
+    endpoint_identity: String,
+    endpoint_generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
+    cwd: String,
+    since_ms: u64,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct CreatedTmuxPane {
+    server_pid: u64,
+    server_start_time: u64,
+    session_id: String,
+    window_id: String,
+    pane_id: String,
+    pane_pid: u64,
+    pane_dead: bool,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum AtomicWriteOutcome {
+    Delivered,
+    TargetChanged,
+    Unknown,
+}
+
+#[cfg(unix)]
+struct ResolvedOwnedTmuxPane {
+    probe: EndpointProbe,
+    pane: TmuxPane,
+    receipt: TmuxCreationReceipt,
+}
+
+fn now_epoch_ms_u64() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
+fn now_epoch_ms_i64() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+fn generate_tmux_run_op_id() -> Result<String, TmuxError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| {
+        TmuxError::new(
+            "rng_failed",
+            format!("failed to generate tmux creation op_id: {error}"),
+        )
+    })?;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("tmux_run_{hex}"))
+}
+
+fn tmux_receipt_row_id(op_id: &str) -> String {
+    format!("tmux_receipt:{op_id}")
+}
+
+fn tmux_gap_row_id(op_id: &str) -> String {
+    format!("tmux_run_gap:{op_id}")
+}
+
+fn find_active_creation_receipts_for_pane(
+    store: &StateStore,
+    endpoint_identity: &str,
+    pane_id: &str,
+) -> Result<Vec<TmuxCreationReceipt>, String> {
+    let rows = store.operation_ledgers_by_phase(TMUX_CREATION_RECEIPT_KIND, "active")?;
+    let mut matched = Vec::new();
+    for row in rows {
+        let Some(raw) = row.result_json.as_deref() else {
+            continue;
+        };
+        let Ok(receipt) = serde_json::from_str::<TmuxCreationReceipt>(raw) else {
+            continue;
+        };
+        if receipt.endpoint_identity == endpoint_identity && receipt.pane_id == pane_id {
+            matched.push(receipt);
+        }
+    }
+    Ok(matched)
+}
+
+fn mark_creation_receipt_reclaimed(
+    store: &mut StateStore,
+    receipt: &TmuxCreationReceipt,
+) -> Result<(), String> {
+    let encoded = serde_json::to_string(receipt)
+        .map_err(|error| format!("cannot encode reclaimed tmux creation receipt: {error}"))?;
+    let row_id = tmux_receipt_row_id(&receipt.op_id);
+    store.put_operation_ledger(OperationLedgerInput {
+        op_id: &row_id,
+        kind: TMUX_CREATION_RECEIPT_KIND,
+        idempotency_key: None,
+        request_hash: None,
+        phase: "reclaimed",
+        state: "reclaimed",
+        result_json: &encoded,
+        now_ms: now_epoch_ms_i64(),
+        expires_at: None,
+    })
+}
+
+fn reserve_tmux_run_gap(store: &mut StateStore, gap: &TmuxSpawnGapRecord) -> Result<(), String> {
+    let encoded = serde_json::to_string(gap)
+        .map_err(|error| format!("cannot encode tmux launch reservation: {error}"))?;
+    let row_id = tmux_gap_row_id(&gap.op_id);
+    store.put_operation_ledger(OperationLedgerInput {
+        op_id: &row_id,
+        kind: TMUX_SPAWN_GAP_KIND,
+        idempotency_key: None,
+        request_hash: None,
+        phase: "pending",
+        state: "reserved",
+        result_json: &encoded,
+        now_ms: now_epoch_ms_i64(),
+        expires_at: None,
+    })
+}
+
+fn update_tmux_run_gap(
+    store: &mut StateStore,
+    gap: &TmuxSpawnGapRecord,
+    phase: &str,
+    state: &str,
+) -> Result<(), String> {
+    let encoded = serde_json::to_string(gap)
+        .map_err(|error| format!("cannot encode tmux launch reservation update: {error}"))?;
+    let row_id = tmux_gap_row_id(&gap.op_id);
+    store.put_operation_ledger(OperationLedgerInput {
+        op_id: &row_id,
+        kind: TMUX_SPAWN_GAP_KIND,
+        idempotency_key: None,
+        request_hash: None,
+        phase,
+        state,
+        result_json: &encoded,
+        now_ms: now_epoch_ms_i64(),
+        expires_at: None,
+    })
+}
+
+fn commit_tmux_run_receipt_atomic(
+    store: &mut StateStore,
+    receipt: &TmuxCreationReceipt,
+    gap: &TmuxSpawnGapRecord,
+) -> Result<(), String> {
+    let receipt_json = serde_json::to_string(receipt)
+        .map_err(|error| format!("cannot encode tmux creation receipt: {error}"))?;
+    let gap_json = serde_json::to_string(gap)
+        .map_err(|error| format!("cannot encode tmux launch reservation update: {error}"))?;
+    let receipt_id = tmux_receipt_row_id(&receipt.op_id);
+    let gap_id = tmux_gap_row_id(&gap.op_id);
+    let now = now_epoch_ms_i64();
+    store.put_operation_ledgers_atomic(&[
+        OperationLedgerInput {
+            op_id: &receipt_id,
+            kind: TMUX_CREATION_RECEIPT_KIND,
+            idempotency_key: None,
+            request_hash: None,
+            phase: "active",
+            state: "created",
+            result_json: &receipt_json,
+            now_ms: now,
+            expires_at: None,
+        },
+        OperationLedgerInput {
+            op_id: &gap_id,
+            kind: TMUX_SPAWN_GAP_KIND,
+            idempotency_key: None,
+            request_hash: None,
+            phase: "cleared",
+            state: "receipt_recorded",
+            result_json: &gap_json,
+            now_ms: now,
+            expires_at: None,
+        },
+    ])
+}
+
+fn check_readonly_guard(action: &str) -> Result<(), TmuxError> {
+    crate::mutation::check_global(action).map_err(|refusal| {
+        TmuxError::new(
+            "readonly_mode",
+            refusal
+                .get("hint")
+                .and_then(Value::as_str)
+                .unwrap_or("all mutating operations are disabled"),
+        )
+    })
+}
+
+fn validate_write_allowed_keys(
+    object: &Map<String, Value>,
+    allowed: &[&str],
+    method: &str,
+) -> Result<(), TmuxError> {
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(TmuxError::new(
+                "invalid_params",
+                format!("{method} does not accept parameter '{key}' for tmux"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_false_or_omitted(
+    object: &Map<String, Value>,
+    key: &str,
+    method: &str,
+    true_message: &str,
+) -> Result<(), TmuxError> {
+    match object.get(key) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(()),
+        Some(Value::Bool(true)) => Err(TmuxError::new("invalid_params", true_message)),
+        Some(_) => Err(TmuxError::new(
+            "invalid_params",
+            format!("{method} '{key}' must be false or omitted"),
+        )),
+    }
+}
+
+fn validate_tmux_run_argv(object: &Map<String, Value>) -> Result<Vec<String>, TmuxError> {
+    let Some(items) = object.get("argv").and_then(Value::as_array) else {
+        return Err(TmuxError::new(
+            "invalid_params",
+            "herdr_mcp.terminal.run requires a non-empty 'argv' string array",
+        ));
+    };
+    if items.is_empty() || items.len() > TMUX_RUN_MAX_ARGV_ITEMS {
+        return Err(TmuxError::new(
+            "invalid_params",
+            format!("herdr_mcp.terminal.run 'argv' must have 1..={TMUX_RUN_MAX_ARGV_ITEMS} items"),
+        ));
+    }
+    let mut argv = Vec::with_capacity(items.len());
+    let mut total_bytes = 0usize;
+    for (idx, item) in items.iter().enumerate() {
+        let Some(arg) = item.as_str() else {
+            return Err(TmuxError::new(
+                "invalid_params",
+                "every 'argv' entry must be a string",
+            ));
+        };
+        if idx == 0 && arg.trim().is_empty() {
+            return Err(TmuxError::new(
+                "invalid_params",
+                "'argv[0]' must be a non-empty executable",
+            ));
+        }
+        if arg.contains('\0') {
+            return Err(TmuxError::new(
+                "invalid_params",
+                "'argv' entries must not contain NUL bytes",
+            ));
+        }
+        if arg.len() > TMUX_RUN_MAX_ARG_BYTES {
+            return Err(TmuxError::new(
+                "invalid_params",
+                format!("'argv' entry exceeds {TMUX_RUN_MAX_ARG_BYTES} bytes"),
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(arg.len());
+        if total_bytes > TMUX_RUN_MAX_TOTAL_ARGV_BYTES {
+            return Err(TmuxError::new(
+                "invalid_params",
+                format!("total 'argv' size exceeds {TMUX_RUN_MAX_TOTAL_ARGV_BYTES} bytes"),
+            ));
+        }
+        argv.push(arg.to_owned());
+    }
+    // Single-argument `tmux new-session/new-window` passes the string to `/bin/sh -c`,
+    // so we wrap 1-arg commands with `/usr/bin/env -- <argv[0]>`. Reject `=` here so
+    // BSD/macOS `env` can never treat `argv[0]` as an environment assignment.
+    if argv.len() == 1 && argv[0].contains('=') {
+        return Err(TmuxError::new(
+            "invalid_params",
+            "single-element 'argv[0]' must not contain '='",
+        ));
+    }
+    Ok(argv)
+}
+
+/// Builds the argument vector passed after `--` to `tmux new-session`/`new-window`.
+///
+/// tmux passes a 1-element command to `/bin/sh -c` and uses `execvp` directly only
+/// when 2+ arguments are given. Wrapping a 1-element argv in `["/usr/bin/env", "--", argv[0]]`
+/// forces direct `execvp` with zero shell interpretation while keeping `pane_pid` identical.
+fn build_tmux_run_exec_argv(argv: &[String]) -> Vec<&str> {
+    if argv.len() == 1 {
+        vec!["/usr/bin/env", "--", argv[0].as_str()]
+    } else {
+        argv.iter().map(String::as_str).collect()
+    }
+}
+
+fn validate_tmux_run_name(raw: &str) -> Result<String, TmuxError> {
+    if raw.is_empty()
+        || raw.len() > TMUX_RUN_MAX_NAME_BYTES
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(TmuxError::new(
+            "invalid_params",
+            format!(
+                "herdr_mcp.terminal.run 'name' must match [A-Za-z0-9_-]{{1,{TMUX_RUN_MAX_NAME_BYTES}}}"
+            ),
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn validate_tmux_send_text(raw: &str) -> Result<(), TmuxError> {
+    if raw.is_empty() {
+        return Err(TmuxError::new(
+            "invalid_params",
+            "herdr_mcp.terminal.send 'text' must not be empty",
+        ));
+    }
+    if raw.len() > TMUX_SEND_MAX_BYTES {
+        return Err(TmuxError::new(
+            "invalid_params",
+            format!(
+                "herdr_mcp.terminal.send 'text' exceeds tmux single-command limit of {TMUX_SEND_MAX_BYTES} bytes"
+            ),
+        ));
+    }
+    if raw.contains('\0') {
+        return Err(TmuxError::new(
+            "invalid_params",
+            "herdr_mcp.terminal.send 'text' must not contain NUL bytes",
+        ));
+    }
+    // Reject CR/LF and all other control characters (except horizontal tab) so literal
+    // text send can never smuggle an implicit Enter/submit or terminal escape sequence.
+    if raw.chars().any(|ch| ch.is_control() && ch != '\t') {
+        return Err(TmuxError::new(
+            "invalid_params",
+            "herdr_mcp.terminal.send on tmux accepts literal text without control or newline characters; use herdr_mcp.terminal.keys with allow_submit=true for Enter",
+        ));
+    }
+    Ok(())
+}
+
+/// Single-quotes a literal string for tmux's `cmd-parse` command parser inside `if-shell -F`.
+fn tmux_single_quote(raw: &str) -> String {
+    let mut quoted = String::with_capacity(raw.len() + 2);
+    quoted.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+fn map_tmux_named_key(lower: &str) -> Option<&'static str> {
+    match lower {
+        "enter" | "return" => Some("Enter"),
+        "kp_enter" => Some("KPEnter"),
+        "esc" | "escape" => Some("Escape"),
+        "tab" => Some("Tab"),
+        "backtab" => Some("BTab"),
+        "space" => Some("Space"),
+        "backspace" | "bs" => Some("BSpace"),
+        "delete" | "del" => Some("DC"),
+        "insert" | "ins" => Some("IC"),
+        "home" => Some("Home"),
+        "end" => Some("End"),
+        "pageup" | "pgup" => Some("PPage"),
+        "pagedown" | "pgdn" => Some("NPage"),
+        "up" => Some("Up"),
+        "down" => Some("Down"),
+        "left" => Some("Left"),
+        "right" => Some("Right"),
+        "f1" => Some("F1"),
+        "f2" => Some("F2"),
+        "f3" => Some("F3"),
+        "f4" => Some("F4"),
+        "f5" => Some("F5"),
+        "f6" => Some("F6"),
+        "f7" => Some("F7"),
+        "f8" => Some("F8"),
+        "f9" => Some("F9"),
+        "f10" => Some("F10"),
+        "f11" => Some("F11"),
+        "f12" => Some("F12"),
+        _ => None,
+    }
+}
+
+fn is_single_printable_ascii(token: &str) -> bool {
+    let mut chars = token.chars();
+    let Some(ch) = chars.next() else {
+        return false;
+    };
+    chars.next().is_none() && ch.is_ascii_graphic()
+}
+
+fn is_submit_key_token(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "enter" | "return" | "kp_enter" | "ctrl+m" | "ctrl+j"
+    ) {
+        return true;
+    }
+    if let Some((_, base)) = lower.rsplit_once('+') {
+        return matches!(base, "enter" | "return" | "kp_enter");
+    }
+    false
+}
+
+fn is_interrupt_key_token(raw: &str) -> bool {
+    matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "ctrl+c" | "ctrl+d" | "ctrl+z" | "ctrl+\\"
+    )
+}
+
+fn map_key_token_to_tmux(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.len() > TMUX_KEYS_MAX_TOKEN_BYTES
+        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    if is_single_printable_ascii(raw) {
+        return Some(raw.to_owned());
+    }
+    let lower = raw.to_ascii_lowercase();
+    if let Some(named) = map_tmux_named_key(&lower) {
+        return Some(named.to_owned());
+    }
+    let (prefix, base) = lower.rsplit_once('+')?;
+    let tmux_base = if let Some(named) = map_tmux_named_key(base) {
+        named.to_owned()
+    } else if is_single_printable_ascii(base) {
+        base.to_owned()
+    } else {
+        return None;
+    };
+    let mut seen = HashSet::new();
+    let mut has_ctrl = false;
+    let mut has_meta = false;
+    let mut has_shift = false;
+    for modifier in prefix.split('+') {
+        let canonical = match modifier {
+            "ctrl" => {
+                has_ctrl = true;
+                "ctrl"
+            }
+            "alt" | "meta" => {
+                has_meta = true;
+                "meta"
+            }
+            "shift" => {
+                has_shift = true;
+                "shift"
+            }
+            _ => return None,
+        };
+        if !seen.insert(canonical) {
+            return None;
+        }
+    }
+    if seen.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    if has_ctrl {
+        out.push_str("C-");
+    }
+    if has_meta {
+        out.push_str("M-");
+    }
+    if has_shift {
+        out.push_str("S-");
+    }
+    out.push_str(&tmux_base);
+    Some(out)
+}
+
+fn validate_and_map_tmux_keys(
+    object: &Map<String, Value>,
+    allow_submit: bool,
+    allow_interrupt: bool,
+) -> Result<Vec<String>, TmuxError> {
+    let Some(items) = object.get("keys").and_then(Value::as_array) else {
+        return Err(TmuxError::new(
+            "invalid_params",
+            "herdr_mcp.terminal.keys requires a non-empty 'keys' string array",
+        ));
+    };
+    if items.is_empty() || items.len() > TMUX_KEYS_MAX_ITEMS {
+        return Err(TmuxError::new(
+            "invalid_params",
+            format!("herdr_mcp.terminal.keys 'keys' must have 1..={TMUX_KEYS_MAX_ITEMS} entries"),
+        ));
+    }
+    let mut mapped = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(token) = item.as_str() else {
+            return Err(TmuxError::new(
+                "invalid_params",
+                "every entry in 'keys' must be a string",
+            ));
+        };
+        let Some(tmux_key) = map_key_token_to_tmux(token) else {
+            return Err(TmuxError::new(
+                "invalid_params",
+                format!("unsupported or malformed tmux key token '{token}'"),
+            ));
+        };
+        if is_submit_key_token(token) && !allow_submit {
+            return Err(TmuxError::new(
+                "submit_key_authorization_required",
+                format!(
+                    "submit key '{token}' requires explicit allow_submit=true on herdr_mcp.terminal.keys"
+                ),
+            ));
+        }
+        if is_interrupt_key_token(token) && !allow_interrupt {
+            return Err(TmuxError::new(
+                "interrupt_key_authorization_required",
+                format!(
+                    "interrupt key '{token}' requires explicit allow_interrupt=true on herdr_mcp.terminal.keys"
+                ),
+            ));
+        }
+        mapped.push(tmux_key);
+    }
+    Ok(mapped)
+}
+
+fn parse_run_created_output(raw: &str, sep: &str) -> Result<CreatedTmuxPane, TmuxError> {
+    if raw.contains('\0') {
+        return Err(TmuxError::unknown(
+            "ambiguous_format",
+            "tmux run output contained NUL byte; delivery is unknown",
+        ));
+    }
+    let line = raw.strip_suffix('\n').unwrap_or(raw);
+    if line.is_empty() || line.contains('\n') || line.contains('\r') {
+        return Err(TmuxError::unknown(
+            "ambiguous_format",
+            "tmux run output contained unexpected line breaks; delivery is unknown",
+        ));
+    }
+    if line.chars().any(char::is_control) {
+        return Err(TmuxError::unknown(
+            "ambiguous_format",
+            "tmux run output contained control characters; delivery is unknown",
+        ));
+    }
+    let parts: Vec<&str> = line.split(sep).collect();
+    if parts.len() != RUN_CREATED_FIELD_COUNT {
+        return Err(TmuxError::unknown(
+            "ambiguous_format",
+            format!(
+                "tmux run expected {RUN_CREATED_FIELD_COUNT} fields, got {}; delivery is unknown",
+                parts.len()
+            ),
+        ));
+    }
+    let parse_unknown =
+        |res: Result<u64, TmuxError>| res.map_err(|err| TmuxError::unknown(err.code, err.message));
+    let validate_id_unknown = |val: &str, prefix: char, label: &str| {
+        validate_prefixed_id(val, prefix, label)
+            .map_err(|err| TmuxError::unknown(err.code, err.message))
+    };
+    Ok(CreatedTmuxPane {
+        server_pid: parse_unknown(parse_u64_field(parts[0], "server_pid"))?,
+        server_start_time: parse_unknown(parse_u64_field(parts[1], "server_start_time"))?,
+        session_id: validate_id_unknown(parts[2], '$', "session_id")?,
+        window_id: validate_id_unknown(parts[3], '@', "window_id")?,
+        pane_id: validate_id_unknown(parts[4], '%', "pane_id")?,
+        pane_pid: parse_unknown(parse_u64_field(parts[5], "pane_pid"))?,
+        pane_dead: parse_bool_flag(parts[6], "pane_dead")
+            .map_err(|err| TmuxError::unknown(err.code, err.message))?,
+    })
+}
+
+/// Builds the tmux format condition evaluated atomically inside `if-shell -F` in
+/// the server's own command queue immediately before `send-keys` or `kill-pane`.
+fn build_atomic_guard_condition(
+    probe: &EndpointProbe,
+    pane: &TmuxPane,
+    require_alive: bool,
+) -> String {
+    if require_alive {
+        format!(
+            "#{{==:#{{pid}}_#{{start_time}}_#{{pane_id}}_#{{pane_pid}}_#{{pane_dead}},{}_{}_{}_{}_0}}",
+            probe.server_pid, probe.server_start_time, pane.pane_id, pane.pane_pid
+        )
+    } else {
+        format!(
+            "#{{==:#{{pid}}_#{{start_time}}_#{{pane_id}}_#{{pane_pid}},{}_{}_{}_{}}}",
+            probe.server_pid, probe.server_start_time, pane.pane_id, pane.pane_pid
+        )
+    }
+}
+
+fn parse_atomic_write_outcome(raw: &[u8], ok_tag: &str, mismatch_tag: &str) -> AtomicWriteOutcome {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return AtomicWriteOutcome::Unknown;
+    };
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    if trimmed == ok_tag {
+        AtomicWriteOutcome::Delivered
+    } else if trimmed == mismatch_tag {
+        AtomicWriteOutcome::TargetChanged
+    } else {
+        AtomicWriteOutcome::Unknown
+    }
+}
+
+#[cfg(unix)]
+fn run_tmux_write(
+    tmux_bin: &Path,
+    socket_path: &Path,
+    subcommand_args: &[&str],
+    stdout_cap_bytes: usize,
+    deadline: Instant,
+) -> Result<child_process::BoundedOutput, TmuxError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(TmuxError::new(
+            "deadline_exceeded",
+            "overall tmux write request deadline exceeded before invoking tmux",
+        ));
+    }
+    let timeout = TMUX_CLI_TIMEOUT.min(remaining);
+
+    let mut command = Command::new(tmux_bin);
+    command.env_clear();
+    for key in [
+        "PATH", "HOME", "USER", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
+    ] {
+        if let Ok(value) = env::var(key) {
+            command.env(key, value);
+        }
+    }
+    // `-N` guarantees tmux NEVER starts a server when the socket is absent or dead.
+    command.arg("-N").arg("-S").arg(socket_path);
+    command.args(subcommand_args);
+
+    let output = match child_process::run_bounded_output(&mut command, timeout, stdout_cap_bytes) {
+        Ok(Some(output)) => output,
+        Ok(None) => {
+            let code = if Instant::now() >= deadline {
+                "deadline_exceeded"
+            } else {
+                "tmux_timeout"
+            };
+            return Err(TmuxError::unknown(
+                code,
+                "tmux write command timed out; delivery is unknown (never resend blindly)",
+            ));
+        }
+        Err(error) => {
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) {
+                return Err(TmuxError::new(
+                    "tmux_exec_failed",
+                    format!("failed to spawn tmux executable: {error}"),
+                ));
+            }
+            return Err(TmuxError::unknown(
+                "tmux_exec_failed",
+                format!("failed during tmux write execution: {error}; delivery is unknown"),
+            ));
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("no server running")
+            || lower.contains("no such file or directory")
+            || lower.contains("connection refused")
+        {
+            return Err(TmuxError::new(
+                "tmux_server_unavailable",
+                "tmux server is not running on the registered socket",
+            ));
+        }
+        if lower.contains("duplicate session") {
+            return Err(TmuxError::new(
+                "duplicate_session",
+                "tmux session with the requested name already exists",
+            ));
+        }
+        if lower.contains("can't find session") {
+            return Err(TmuxError::new(
+                "target_not_found",
+                "requested tmux session does not exist on the registered socket",
+            ));
+        }
+        if lower.contains("can't find pane") {
+            return Err(TmuxError::new(
+                "stale_target",
+                "managed tmux pane no longer exists on the registered socket",
+            ));
+        }
+        if lower.contains("command too long") {
+            return Err(TmuxError::new(
+                "invalid_params",
+                "tmux write command exceeded IPC message size limit",
+            ));
+        }
+        return Err(TmuxError::unknown(
+            "tmux_command_failed",
+            format!(
+                "tmux write command exited with status {}; delivery is unknown",
+                output.status.code().unwrap_or(-1)
+            ),
+        ));
+    }
+
+    Ok(output)
+}
+
+#[cfg(unix)]
+fn verify_session_exists(
+    tmux_bin: &Path,
+    socket_path: &Path,
+    alias: &str,
+    session_id: &str,
+    deadline: Instant,
+) -> Result<(), TmuxError> {
+    let sessions_out = run_tmux_readonly(
+        tmux_bin,
+        socket_path,
+        &["list-sessions", "-F", "#{session_id}"],
+        HOOKS_STDOUT_CAP_BYTES,
+        deadline,
+    )?;
+    if sessions_out.truncated {
+        return Err(TmuxError::new(
+            "output_limit_exceeded",
+            "tmux list-sessions output exceeded bounded read limit",
+        ));
+    }
+    let text = String::from_utf8(sessions_out.stdout).map_err(|_| {
+        TmuxError::new(
+            "parse_error",
+            "tmux list-sessions returned non-UTF-8 output",
+        )
+    })?;
+    let found = text
+        .strip_suffix('\n')
+        .unwrap_or(&text)
+        .split('\n')
+        .any(|line| line == session_id);
+    if !found {
+        return Err(TmuxError::new(
+            "target_not_found",
+            format!("tmux session '{session_id}' not found on endpoint '{alias}'"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn resolve_owned_pane_for_write(
+    terminals: &TerminalsConfig,
+    tmux_bin: &Path,
+    store: &StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+    require_alive: bool,
+) -> Result<ResolvedOwnedTmuxPane, TmuxError> {
+    let explicit_alias = optional_endpoint_alias(object, "backend_instance")?;
+    let expected_generation = optional_non_empty_string(object, "expected_generation", 256)?;
+    let raw_terminal_ref = optional_non_empty_string(object, "terminal_ref", 512)?;
+    let raw_target = optional_non_empty_string(object, "target", 256)?;
+
+    if raw_terminal_ref.is_none() && raw_target.is_none() {
+        return Err(TmuxError::new(
+            "invalid_params",
+            "requires canonical 'target' ('tmux:%<pane_id>') or 'terminal_ref'",
+        ));
+    }
+
+    let parsed_ref = match raw_terminal_ref.as_deref() {
+        Some(value) => Some(parse_terminal_ref(value)?),
+        None => None,
+    };
+    let target_pane_id = match raw_target.as_deref() {
+        Some(value) => match parse_tmux_target(value)? {
+            TmuxTargetSelector::PaneId(pane_id) => Some(pane_id),
+            TmuxTargetSelector::SessionWindowPane { .. } => {
+                return Err(TmuxError::new(
+                    "invalid_target",
+                    "human tmux selectors are discovery-only and refused for writes; use canonical 'tmux:%<pane_id>' or 'terminal_ref'",
+                ));
+            }
+        },
+        None => None,
+    };
+
+    let alias: &str = match (&parsed_ref, explicit_alias.as_deref()) {
+        (Some(tref), Some(alias)) => {
+            if tref.backend_instance != alias {
+                return Err(TmuxError::new(
+                    "invalid_params",
+                    "backend_instance conflicts with terminal_ref endpoint",
+                ));
+            }
+            alias
+        }
+        (Some(tref), None) => tref.backend_instance.as_str(),
+        (None, Some(alias)) => alias,
+        (None, None) => match terminals.tmux.len() {
+            0 => {
+                return Err(TmuxError::new(
+                    "endpoint_not_registered",
+                    "no tmux endpoints are registered in config.terminals.tmux",
+                ));
+            }
+            1 => terminals
+                .tmux
+                .keys()
+                .next()
+                .map(String::as_str)
+                .unwrap_or_default(),
+            _ => {
+                return Err(TmuxError::new(
+                    "ambiguous_endpoint",
+                    "multiple tmux endpoints are registered; specify 'backend_instance' or pass 'terminal_ref'",
+                ));
+            }
+        },
+    };
+
+    let Some(socket_path) = terminals.tmux.get(alias) else {
+        return Err(TmuxError::new(
+            "endpoint_not_registered",
+            format!("tmux endpoint '{alias}' is not registered in config.terminals.tmux"),
+        ));
+    };
+
+    let configured_identity = endpoint_identity_for_socket(socket_path);
+    if let Some(tref) = parsed_ref.as_ref() {
+        if tref.endpoint_identity != configured_identity {
+            return Err(TmuxError::new(
+                "stale_target",
+                "terminal_ref endpoint_identity no longer matches registered endpoint",
+            ));
+        }
+        if let Some(pid) = target_pane_id.as_deref()
+            && pid != tref.pane_id
+        {
+            return Err(TmuxError::new(
+                "invalid_params",
+                "target conflicts with terminal_ref pane_id",
+            ));
+        }
+    }
+
+    let pane_id = parsed_ref
+        .as_ref()
+        .map(|tref| tref.pane_id.as_str())
+        .or(target_pane_id.as_deref())
+        .expect("pane_id resolved from terminal_ref or target");
+
+    // Check durable creation receipts BEFORE touching tmux so existing user panes
+    // fail closed offline with `creation_receipt_missing`.
+    let active_receipts =
+        find_active_creation_receipts_for_pane(store, &configured_identity, pane_id).map_err(
+            |error| {
+                TmuxError::new(
+                    "state_store_unavailable",
+                    format!("cannot verify tmux creation receipt: {error}"),
+                )
+            },
+        )?;
+    if active_receipts.is_empty() {
+        return Err(TmuxError::new(
+            "creation_receipt_missing",
+            format!(
+                "refusing write to tmux pane '{pane_id}' on endpoint '{alias}': no active runtime creation receipt for ({configured_identity}, {pane_id}); user panes are read-only"
+            ),
+        ));
+    }
+
+    let (probe, panes) = probe_and_list_endpoint_for_write(tmux_bin, alias, socket_path, deadline)?;
+
+    if let Some(tref) = parsed_ref.as_ref()
+        && probe.endpoint_generation != tref.endpoint_generation
+    {
+        return Err(TmuxError::new(
+            "stale_target",
+            "tmux server generation changed since terminal_ref was issued (server restarted or recreated)",
+        ));
+    }
+
+    let receipt = active_receipts
+        .into_iter()
+        .find(|candidate| {
+            candidate.endpoint_generation == probe.endpoint_generation
+                && candidate.server_pid == probe.server_pid
+                && candidate.server_start_time == probe.server_start_time
+                && candidate.socket_dev == probe.socket_dev
+                && candidate.socket_ino == probe.socket_ino
+        })
+        .ok_or_else(|| {
+            TmuxError::new(
+                "stale_target",
+                format!(
+                    "tmux endpoint '{alias}' generation changed since pane '{pane_id}' was created (server restarted or recreated)"
+                ),
+            )
+        })?;
+
+    let pane = panes
+        .into_iter()
+        .find(|pane| pane.pane_id == pane_id)
+        .ok_or_else(|| {
+            TmuxError::new(
+                "stale_target",
+                format!("managed tmux pane '{pane_id}' no longer exists on endpoint '{alias}'"),
+            )
+        })?;
+
+    if pane.pane_pid != receipt.pane_pid {
+        return Err(TmuxError::new(
+            "stale_target",
+            format!(
+                "managed tmux pane '{pane_id}' process identity was replaced (expected pid {}, observed {})",
+                receipt.pane_pid, pane.pane_pid
+            ),
+        ));
+    }
+    if let Some(tref) = parsed_ref.as_ref()
+        && pane.pane_pid != tref.pane_pid
+    {
+        return Err(TmuxError::new(
+            "stale_target",
+            "pane process identity changed since terminal_ref was issued",
+        ));
+    }
+
+    if let Some(expected) = expected_generation.as_deref() {
+        let object_gen = pane.object_generation(&probe.endpoint_generation);
+        if expected != probe.endpoint_generation && expected != object_gen {
+            return Err(TmuxError::new(
+                "stale_target",
+                "expected_generation does not match the live tmux endpoint/pane generation",
+            ));
+        }
+    }
+
+    if require_alive && pane.pane_dead {
+        return Err(TmuxError::new(
+            "pane_dead",
+            format!("managed tmux pane '{pane_id}' is dead; refusing write"),
+        ));
+    }
+
+    Ok(ResolvedOwnedTmuxPane {
+        probe,
+        pane,
+        receipt,
+    })
+}
+
+#[cfg(unix)]
+fn execute_atomic_guarded_tmux_command(
+    tmux_bin: &Path,
+    owned: &ResolvedOwnedTmuxPane,
+    require_alive: bool,
+    true_cmd: &str,
+    ok_tag: &str,
+    mismatch_tag: &str,
+    deadline: Instant,
+) -> Result<(), TmuxError> {
+    if true_cmd.len() > TMUX_IF_SHELL_CMD_MAX_BYTES {
+        return Err(TmuxError::new(
+            "invalid_params",
+            format!(
+                "encoded tmux command exceeds single-invocation limit ({TMUX_IF_SHELL_CMD_MAX_BYTES} bytes)"
+            ),
+        ));
+    }
+
+    // Re-verify socket (dev, ino) immediately before invoking tmux.
+    let (pre_dev, pre_ino) = stat_socket_dev_ino(&owned.probe.socket_path, &owned.probe.alias)?;
+    if pre_dev != owned.probe.socket_dev || pre_ino != owned.probe.socket_ino {
+        return Err(TmuxError::new(
+            "stale_target",
+            "tmux socket inode changed before write (server restarted or recreated)",
+        ));
+    }
+
+    let cond = build_atomic_guard_condition(&owned.probe, &owned.pane, require_alive);
+    let false_cmd = format!("display-message -p {}", tmux_single_quote(mismatch_tag));
+    let output = run_tmux_write(
+        tmux_bin,
+        &owned.probe.socket_path,
+        &[
+            "if-shell",
+            "-t",
+            owned.pane.pane_id.as_str(),
+            "-F",
+            cond.as_str(),
+            true_cmd,
+            false_cmd.as_str(),
+        ],
+        WRITE_STDOUT_CAP_BYTES,
+        deadline,
+    )?;
+    if output.truncated {
+        return Err(TmuxError::unknown(
+            "ambiguous_format",
+            "tmux guarded write output exceeded bounded cap; delivery is unknown",
+        ));
+    }
+    match parse_atomic_write_outcome(&output.stdout, ok_tag, mismatch_tag) {
+        AtomicWriteOutcome::Delivered => Ok(()),
+        AtomicWriteOutcome::TargetChanged => Err(TmuxError::new(
+            "stale_target",
+            format!(
+                "managed tmux pane '{}' changed, died, or server restarted before write ran",
+                owned.pane.pane_id
+            ),
+        )),
+        AtomicWriteOutcome::Unknown => Err(TmuxError::unknown(
+            "ambiguous_format",
+            "tmux guarded write did not return an expected delivery marker; delivery is unknown",
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn generate_atomic_outcome_tags() -> Result<(String, String), TmuxError> {
+    let mut nonce_bytes = [0u8; 16];
+    getrandom::fill(&mut nonce_bytes).map_err(|error| {
+        TmuxError::new(
+            "rng_failed",
+            format!("failed to generate random tmux write outcome nonce: {error}"),
+        )
+    })?;
+    let hex: String = nonce_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Ok((format!("__HM_OK_{hex}__"), format!("__HM_MM_{hex}__")))
+}
+
+/// Handles `herdr_mcp.terminal.run` on a registered local tmux socket (slice B7).
+pub(crate) fn handle_run(
+    tmux_bin: &Path,
+    alias: &str,
+    socket_path: &str,
+    store: &mut StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_RUN_METHOD;
+    if let Err(err) = validate_write_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "argv",
+            "cwd",
+            "name",
+            "session_id",
+            "expected_generation",
+            "wait",
+            "keep",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = reject_cross_machine(object) {
+        return err.into_json(method);
+    }
+    if let Err(err) = validate_false_or_omitted(
+        object,
+        "wait",
+        method,
+        "wait=true is unsupported on herdr_mcp.terminal.run; start asynchronously and observe with terminal.read",
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = validate_false_or_omitted(
+        object,
+        "keep",
+        method,
+        "keep=true is unsupported on herdr_mcp.terminal.run for tmux",
+    ) {
+        return err.into_json(method);
+    }
+
+    let argv = match validate_tmux_run_argv(object) {
+        Ok(argv) => argv,
+        Err(err) => return err.into_json(method),
+    };
+    let Some(raw_cwd) = object.get("cwd").and_then(Value::as_str) else {
+        return TmuxError::new(
+            "invalid_params",
+            "herdr_mcp.terminal.run requires a non-empty directory path 'cwd'",
+        )
+        .into_json(method);
+    };
+    let canonical_cwd = match validate_core_spawn_cwd(raw_cwd) {
+        Ok(path) => path,
+        Err(refusal) => {
+            let code = match refusal.get("code").and_then(Value::as_str) {
+                Some("protected_path") => "protected_path",
+                Some("path_outside_allowed_roots") => "path_outside_allowed_roots",
+                _ => "invalid_params",
+            };
+            let message = refusal
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("invalid cwd for herdr_mcp.terminal.run");
+            return TmuxError::new(code, message).into_json(method);
+        }
+    };
+    let name = match optional_non_empty_string(object, "name", TMUX_RUN_MAX_NAME_BYTES) {
+        Ok(Some(raw)) => match validate_tmux_run_name(&raw) {
+            Ok(valid) => Some(valid),
+            Err(err) => return err.into_json(method),
+        },
+        Ok(None) => None,
+        Err(err) => return err.into_json(method),
+    };
+    let session_id = match optional_non_empty_string(object, "session_id", 64) {
+        Ok(Some(raw)) => match validate_prefixed_id(&raw, '$', "session_id") {
+            Ok(valid) => Some(valid),
+            Err(_) => {
+                return TmuxError::new(
+                    "invalid_params",
+                    "tmux 'session_id' must have the canonical form '$<digits>'",
+                )
+                .into_json(method);
+            }
+        },
+        Ok(None) => None,
+        Err(err) => return err.into_json(method),
+    };
+    let expected_generation = match optional_non_empty_string(object, "expected_generation", 256) {
+        Ok(val) => val,
+        Err(err) => return err.into_json(method),
+    };
+
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            tmux_bin,
+            alias,
+            socket_path,
+            store,
+            argv,
+            canonical_cwd,
+            name,
+            session_id,
+            expected_generation,
+            deadline,
+        );
+        return TmuxError::new(
+            "tmux_unsupported_platform",
+            "local tmux Unix sockets are only supported on Unix platforms",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(unix)]
+    {
+        let probe = match probe_endpoint_for_write(tmux_bin, alias, socket_path, deadline) {
+            Ok(probe) => probe,
+            Err(err) => return err.into_json(method),
+        };
+        if let Some(expected) = expected_generation.as_deref()
+            && expected != probe.endpoint_generation
+        {
+            return TmuxError::new(
+                "stale_target",
+                "expected_generation does not match the live tmux endpoint generation",
+            )
+            .into_json(method);
+        }
+        if let Some(sid) = session_id.as_deref()
+            && let Err(err) =
+                verify_session_exists(tmux_bin, &probe.socket_path, alias, sid, deadline)
+        {
+            return err.into_json(method);
+        }
+        let (pre_dev, pre_ino) = match stat_socket_dev_ino(&probe.socket_path, alias) {
+            Ok(pair) => pair,
+            Err(err) => return err.into_json(method),
+        };
+        if pre_dev != probe.socket_dev || pre_ino != probe.socket_ino {
+            return TmuxError::new(
+                "stale_target",
+                "tmux socket inode changed before terminal.run (server restarted or recreated)",
+            )
+            .into_json(method);
+        }
+
+        let op_id = match generate_tmux_run_op_id() {
+            Ok(id) => id,
+            Err(err) => return err.into_json(method),
+        };
+        let cwd_string = canonical_cwd.to_string_lossy().into_owned();
+        let gap = TmuxSpawnGapRecord {
+            schema_version: 1,
+            op_id: op_id.clone(),
+            backend_instance: probe.alias.clone(),
+            endpoint_identity: probe.endpoint_identity.clone(),
+            endpoint_generation: probe.endpoint_generation.clone(),
+            session_id: session_id.clone(),
+            cwd: cwd_string.clone(),
+            since_ms: now_epoch_ms_u64(),
+        };
+        if let Err(error) = reserve_tmux_run_gap(store, &gap) {
+            return TmuxError::new(
+                "state_store_unavailable",
+                format!("cannot persist tmux launch reservation before terminal.run: {error}"),
+            )
+            .into_json(method);
+        }
+
+        let field_sep = match generate_field_separator() {
+            Ok(sep) => sep,
+            Err(err) => {
+                let _ = update_tmux_run_gap(store, &gap, "cleared", "not_delivered");
+                return err.into_json(method);
+            }
+        };
+        let run_format = build_run_created_format(&field_sep);
+        let exec_argv = build_tmux_run_exec_argv(&argv);
+        let created_session = session_id.is_none();
+
+        let mut args: Vec<&str> = Vec::with_capacity(12 + exec_argv.len());
+        if let Some(sid) = session_id.as_deref() {
+            args.extend_from_slice(&[
+                "new-window",
+                "-d",
+                "-P",
+                "-F",
+                run_format.as_str(),
+                "-t",
+                sid,
+                "-c",
+                cwd_string.as_str(),
+            ]);
+            if let Some(window_name) = name.as_deref() {
+                args.push("-n");
+                args.push(window_name);
+            }
+        } else {
+            args.extend_from_slice(&[
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                run_format.as_str(),
+                "-c",
+                cwd_string.as_str(),
+            ]);
+            if let Some(session_name) = name.as_deref() {
+                args.push("-s");
+                args.push(session_name);
+            }
+        }
+        args.push("--");
+        args.extend(exec_argv);
+
+        let output = match run_tmux_write(
+            tmux_bin,
+            &probe.socket_path,
+            &args,
+            WRITE_STDOUT_CAP_BYTES,
+            deadline,
+        ) {
+            Ok(output) => output,
+            Err(err) => {
+                if err.delivery_state == "not_delivered" {
+                    let _ = update_tmux_run_gap(store, &gap, "cleared", "not_delivered");
+                    return err.into_json(method);
+                }
+                let _ = update_tmux_run_gap(store, &gap, "pending", "receipt_lost");
+                let mut payload = err.into_json(method);
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("op_id".to_owned(), json!(op_id));
+                    obj.insert("receipt_recorded".to_owned(), json!(false));
+                }
+                return payload;
+            }
+        };
+
+        let receipt_lost = |store: &mut StateStore, err: TmuxError| -> Value {
+            let _ = update_tmux_run_gap(store, &gap, "pending", "receipt_lost");
+            let mut payload = err.into_json(method);
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("op_id".to_owned(), json!(op_id));
+                obj.insert("receipt_recorded".to_owned(), json!(false));
+            }
+            payload
+        };
+
+        if output.truncated {
+            return receipt_lost(
+                store,
+                TmuxError::unknown(
+                    "ambiguous_format",
+                    "tmux run output exceeded bounded cap; pane is not claimed",
+                ),
+            );
+        }
+        let stdout = match String::from_utf8(output.stdout) {
+            Ok(stdout) => stdout,
+            Err(_) => {
+                return receipt_lost(
+                    store,
+                    TmuxError::unknown(
+                        "parse_error",
+                        "tmux run returned non-UTF-8 output; pane is not claimed",
+                    ),
+                );
+            }
+        };
+        let created = match parse_run_created_output(&stdout, &field_sep) {
+            Ok(created) => created,
+            Err(err) => return receipt_lost(store, err),
+        };
+
+        let post_stat = stat_socket_dev_ino(&probe.socket_path, alias);
+        let generation_matches = matches!(post_stat, Ok((d, i)) if d == probe.socket_dev && i == probe.socket_ino)
+            && created.server_pid == probe.server_pid
+            && created.server_start_time == probe.server_start_time;
+        if !generation_matches {
+            return receipt_lost(
+                store,
+                TmuxError::unknown(
+                    "stale_target",
+                    "tmux server generation changed during terminal.run; pane is not claimed",
+                ),
+            );
+        }
+
+        let receipt = TmuxCreationReceipt {
+            schema_version: 1,
+            op_id: op_id.clone(),
+            source: "terminal_run".to_owned(),
+            backend_instance: probe.alias.clone(),
+            endpoint_identity: probe.endpoint_identity.clone(),
+            endpoint_generation: probe.endpoint_generation.clone(),
+            server_pid: probe.server_pid,
+            server_start_time: probe.server_start_time,
+            socket_dev: probe.socket_dev,
+            socket_ino: probe.socket_ino,
+            session_id: created.session_id.clone(),
+            window_id: created.window_id.clone(),
+            pane_id: created.pane_id.clone(),
+            pane_pid: created.pane_pid,
+            created_session,
+            cwd: cwd_string.clone(),
+            recorded_at_ms: now_epoch_ms_u64(),
+        };
+        if let Err(error) = commit_tmux_run_receipt_atomic(store, &receipt, &gap) {
+            return receipt_lost(
+                store,
+                TmuxError::unknown(
+                    "creation_receipt_persist_failed",
+                    format!(
+                        "pane '{}' started on tmux endpoint '{}', but persisting creation receipt failed: {error}; pane is not claimed",
+                        created.pane_id, probe.alias
+                    ),
+                ),
+            );
+        }
+
+        let object_generation = format!(
+            "{}:{}:{}",
+            probe.endpoint_generation, created.pane_id, created.pane_pid
+        );
+        let terminal_ref = format!(
+            "tmux_ref_v1|{}|{}|{}|{}|{}",
+            probe.alias,
+            probe.endpoint_identity,
+            probe.endpoint_generation,
+            created.pane_id,
+            created.pane_pid
+        );
+        json!({
+            "ok": true,
+            "runtime": "tmux",
+            "backend_kind": "tmux",
+            "backend_instance": probe.alias,
+            "delivery_state": "delivered",
+            "fallback_allowed": false,
+            "op_id": op_id,
+            "receipt_recorded": true,
+            "creation_receipt": {
+                "op_id": receipt.op_id,
+                "endpoint_identity": receipt.endpoint_identity,
+                "endpoint_generation": receipt.endpoint_generation,
+                "session_id": receipt.session_id,
+                "window_id": receipt.window_id,
+                "pane_id": receipt.pane_id,
+                "pane_pid": receipt.pane_pid,
+                "recorded_at_ms": receipt.recorded_at_ms,
+            },
+            "endpoint_identity": probe.endpoint_identity,
+            "endpoint_generation": probe.endpoint_generation,
+            "session_id": created.session_id,
+            "window_id": created.window_id,
+            "pane_id": created.pane_id,
+            "pane_pid": created.pane_pid,
+            "pane_dead": created.pane_dead,
+            "target": format!("tmux:{}", created.pane_id),
+            "terminal_ref": terminal_ref,
+            "cwd": cwd_string,
+            "created_session": created_session,
+            "identity": {
+                "backend_kind": "tmux",
+                "backend_instance": probe.alias,
+                "endpoint_identity": probe.endpoint_identity,
+                "endpoint_generation": probe.endpoint_generation,
+                "object_id": created.pane_id,
+                "object_generation": object_generation,
+            },
+            "capabilities": capabilities_json(),
+        })
+    }
+}
+
+/// Handles `herdr_mcp.terminal.send` (literal text via `send-keys -l`, no implicit
+/// Enter) on a runtime-created tmux pane verified by durable creation receipt.
+pub(crate) fn handle_send(
+    terminals: &TerminalsConfig,
+    tmux_bin: &Path,
+    store: &StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_SEND_METHOD;
+    if let Err(err) = validate_write_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "text",
+            "if",
+            "force",
+            "wait",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = reject_cross_machine(object) {
+        return err.into_json(method);
+    }
+    if let Err(err) = validate_false_or_omitted(
+        object,
+        "force",
+        method,
+        "force=true is prohibited on herdr_mcp.terminal.send",
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = validate_false_or_omitted(
+        object,
+        "wait",
+        method,
+        "wait=true is unsupported on herdr_mcp.terminal.send; send asynchronously and observe with terminal.read",
+    ) {
+        return err.into_json(method);
+    }
+    if object.get("if").is_some_and(|v| !v.is_null()) {
+        return TmuxError::new(
+            "unsupported",
+            "herdr_mcp.terminal.send 'if' conditional status check is unsupported on tmux",
+        )
+        .into_json(method);
+    }
+    let Some(text) = object.get("text").and_then(Value::as_str) else {
+        return TmuxError::new(
+            "invalid_params",
+            "herdr_mcp.terminal.send requires a non-empty string 'text'",
+        )
+        .into_json(method);
+    };
+    if let Err(err) = validate_tmux_send_text(text) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (terminals, tmux_bin, store, deadline);
+        return TmuxError::new(
+            "tmux_unsupported_platform",
+            "local tmux Unix sockets are only supported on Unix platforms",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(unix)]
+    {
+        let owned = match resolve_owned_pane_for_write(
+            terminals, tmux_bin, store, object, deadline, true,
+        ) {
+            Ok(owned) => owned,
+            Err(err) => return err.into_json(method),
+        };
+        let (ok_tag, mismatch_tag) = match generate_atomic_outcome_tags() {
+            Ok(tags) => tags,
+            Err(err) => return err.into_json(method),
+        };
+        let true_cmd = format!(
+            "send-keys -l -t {} -- {} ; display-message -p {}",
+            owned.pane.pane_id,
+            tmux_single_quote(text),
+            tmux_single_quote(&ok_tag),
+        );
+        if let Err(err) = execute_atomic_guarded_tmux_command(
+            tmux_bin,
+            &owned,
+            true,
+            &true_cmd,
+            &ok_tag,
+            &mismatch_tag,
+            deadline,
+        ) {
+            return err.into_json(method);
+        }
+
+        let terminal_ref = owned.pane.terminal_ref(&owned.probe);
+        let object_generation = owned
+            .pane
+            .object_generation(&owned.probe.endpoint_generation);
+        json!({
+            "ok": true,
+            "runtime": "tmux",
+            "backend_kind": "tmux",
+            "backend_instance": owned.probe.alias,
+            "delivery_state": "delivered",
+            "conditional": false,
+            "literal": true,
+            "fallback_allowed": false,
+            "endpoint_identity": owned.probe.endpoint_identity,
+            "endpoint_generation": owned.probe.endpoint_generation,
+            "pane_id": owned.pane.pane_id,
+            "pane_pid": owned.pane.pane_pid,
+            "target": format!("tmux:{}", owned.pane.pane_id),
+            "terminal_ref": terminal_ref,
+            "bytes_sent": text.len(),
+            "creation_receipt_op_id": owned.receipt.op_id,
+            "identity": {
+                "backend_kind": "tmux",
+                "backend_instance": owned.probe.alias,
+                "endpoint_identity": owned.probe.endpoint_identity,
+                "endpoint_generation": owned.probe.endpoint_generation,
+                "object_id": owned.pane.pane_id,
+                "object_generation": object_generation,
+            },
+            "capabilities": capabilities_json(),
+        })
+    }
+}
+
+/// Handles `herdr_mcp.terminal.keys` (approved named keys via `send-keys`, with
+/// explicit `allow_submit`/`allow_interrupt` gates) on a runtime-created tmux pane.
+pub(crate) fn handle_keys(
+    terminals: &TerminalsConfig,
+    tmux_bin: &Path,
+    store: &StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_KEYS_METHOD;
+    if let Err(err) = validate_write_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "keys",
+            "allow_submit",
+            "allow_interrupt",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = reject_cross_machine(object) {
+        return err.into_json(method);
+    }
+    let allow_submit = match optional_bool(object, "allow_submit", false) {
+        Ok(v) => v,
+        Err(err) => return err.into_json(method),
+    };
+    let allow_interrupt = match optional_bool(object, "allow_interrupt", false) {
+        Ok(v) => v,
+        Err(err) => return err.into_json(method),
+    };
+    let mapped_keys = match validate_and_map_tmux_keys(object, allow_submit, allow_interrupt) {
+        Ok(keys) => keys,
+        Err(err) => return err.into_json(method),
+    };
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (terminals, tmux_bin, store, mapped_keys, deadline);
+        return TmuxError::new(
+            "tmux_unsupported_platform",
+            "local tmux Unix sockets are only supported on Unix platforms",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(unix)]
+    {
+        let owned = match resolve_owned_pane_for_write(
+            terminals, tmux_bin, store, object, deadline, true,
+        ) {
+            Ok(owned) => owned,
+            Err(err) => return err.into_json(method),
+        };
+        let (ok_tag, mismatch_tag) = match generate_atomic_outcome_tags() {
+            Ok(tags) => tags,
+            Err(err) => return err.into_json(method),
+        };
+        let quoted_keys: Vec<String> = mapped_keys
+            .iter()
+            .map(|key| tmux_single_quote(key))
+            .collect();
+        let true_cmd = format!(
+            "send-keys -t {} -- {} ; display-message -p {}",
+            owned.pane.pane_id,
+            quoted_keys.join(" "),
+            tmux_single_quote(&ok_tag),
+        );
+        if let Err(err) = execute_atomic_guarded_tmux_command(
+            tmux_bin,
+            &owned,
+            true,
+            &true_cmd,
+            &ok_tag,
+            &mismatch_tag,
+            deadline,
+        ) {
+            return err.into_json(method);
+        }
+
+        let terminal_ref = owned.pane.terminal_ref(&owned.probe);
+        let object_generation = owned
+            .pane
+            .object_generation(&owned.probe.endpoint_generation);
+        json!({
+            "ok": true,
+            "runtime": "tmux",
+            "backend_kind": "tmux",
+            "backend_instance": owned.probe.alias,
+            "delivery_state": "delivered",
+            "fallback_allowed": false,
+            "endpoint_identity": owned.probe.endpoint_identity,
+            "endpoint_generation": owned.probe.endpoint_generation,
+            "pane_id": owned.pane.pane_id,
+            "pane_pid": owned.pane.pane_pid,
+            "target": format!("tmux:{}", owned.pane.pane_id),
+            "terminal_ref": terminal_ref,
+            "keys_sent": mapped_keys.len(),
+            "creation_receipt_op_id": owned.receipt.op_id,
+            "identity": {
+                "backend_kind": "tmux",
+                "backend_instance": owned.probe.alias,
+                "endpoint_identity": owned.probe.endpoint_identity,
+                "endpoint_generation": owned.probe.endpoint_generation,
+                "object_id": owned.pane.pane_id,
+                "object_generation": object_generation,
+            },
+            "capabilities": capabilities_json(),
+        })
+    }
+}
+
+/// Handles `herdr_mcp.terminal.kill` (cleanup of a runtime-created tmux pane
+/// verified by durable creation receipt; never touches user panes).
+pub(crate) fn handle_kill(
+    terminals: &TerminalsConfig,
+    tmux_bin: &Path,
+    store: &mut StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_KILL_METHOD;
+    if let Err(err) = validate_write_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = reject_cross_machine(object) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (terminals, tmux_bin, store, deadline);
+        return TmuxError::new(
+            "tmux_unsupported_platform",
+            "local tmux Unix sockets are only supported on Unix platforms",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(unix)]
+    {
+        let owned =
+            match resolve_owned_pane_for_write(terminals, tmux_bin, store, object, deadline, false)
+            {
+                Ok(owned) => owned,
+                Err(err) => return err.into_json(method),
+            };
+        let (ok_tag, mismatch_tag) = match generate_atomic_outcome_tags() {
+            Ok(tags) => tags,
+            Err(err) => return err.into_json(method),
+        };
+        // Emit the outcome marker before `kill-pane` so killing the last pane on a
+        // server still reports clean delivery when `kill-pane` exits 0; if `kill-pane`
+        // fails, `run_tmux_write` rejects the non-zero status.
+        let true_cmd = format!(
+            "display-message -p {} ; kill-pane -t {}",
+            tmux_single_quote(&ok_tag),
+            owned.pane.pane_id,
+        );
+        if let Err(err) = execute_atomic_guarded_tmux_command(
+            tmux_bin,
+            &owned,
+            false,
+            &true_cmd,
+            &ok_tag,
+            &mismatch_tag,
+            deadline,
+        ) {
+            return err.into_json(method);
+        }
+
+        let receipt_reclaimed = mark_creation_receipt_reclaimed(store, &owned.receipt).is_ok();
+        let terminal_ref = owned.pane.terminal_ref(&owned.probe);
+        let object_generation = owned
+            .pane
+            .object_generation(&owned.probe.endpoint_generation);
+        json!({
+            "ok": true,
+            "runtime": "tmux",
+            "backend_kind": "tmux",
+            "backend_instance": owned.probe.alias,
+            "delivery_state": "delivered",
+            "fallback_allowed": false,
+            "killed": true,
+            "receipt_reclaimed": receipt_reclaimed,
+            "endpoint_identity": owned.probe.endpoint_identity,
+            "endpoint_generation": owned.probe.endpoint_generation,
+            "pane_id": owned.pane.pane_id,
+            "pane_pid": owned.pane.pane_pid,
+            "target": format!("tmux:{}", owned.pane.pane_id),
+            "terminal_ref": terminal_ref,
+            "creation_receipt_op_id": owned.receipt.op_id,
+            "identity": {
+                "backend_kind": "tmux",
+                "backend_instance": owned.probe.alias,
+                "endpoint_identity": owned.probe.endpoint_identity,
+                "endpoint_generation": owned.probe.endpoint_generation,
+                "object_id": owned.pane.pane_id,
+                "object_generation": object_generation,
+            },
+            "capabilities": capabilities_json(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2775,5 +4774,153 @@ pane-focus-in[0] display-message ok
         assert_eq!(parse_tmux_version("next-3.5"), Some((3, 5)));
         assert!(parse_tmux_version("3.2a").unwrap() < TMUX_MIN_VERSION);
         assert!(parse_tmux_version("3.3").unwrap() >= TMUX_MIN_VERSION);
+    }
+
+    #[test]
+    fn managed_write_parsing_and_gates_enforce_literal_text_keys_hooks_and_atomic_markers() {
+        // 1. argv validation & single-arg shell-fallback prevention.
+        let single_argv =
+            validate_tmux_run_argv(json!({"argv": ["/bin/sh"]}).as_object().unwrap()).unwrap();
+        assert_eq!(
+            build_tmux_run_exec_argv(&single_argv),
+            vec!["/usr/bin/env", "--", "/bin/sh"]
+        );
+        let multi_argv = validate_tmux_run_argv(
+            json!({"argv": ["/bin/sh", "-c", "exec cat"]})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            build_tmux_run_exec_argv(&multi_argv),
+            vec!["/bin/sh", "-c", "exec cat"]
+        );
+        assert_eq!(
+            validate_tmux_run_argv(json!({"argv": ["FOO=bar"]}).as_object().unwrap())
+                .unwrap_err()
+                .code,
+            "invalid_params"
+        );
+        assert_eq!(
+            validate_tmux_run_argv(json!({"argv": ["a\0b"]}).as_object().unwrap())
+                .unwrap_err()
+                .code,
+            "invalid_params"
+        );
+
+        // 2. Literal text validation: no implicit Enter/CR/LF or escape sequences.
+        assert!(validate_tmux_send_text("hello 'world' ; #(id) \\ \t ok").is_ok());
+        for bad in ["", "line1\nline2", "line1\r", "\x1b[2J", "a\0b", "\x03"] {
+            assert_eq!(
+                validate_tmux_send_text(bad).unwrap_err().code,
+                "invalid_params",
+                "expected invalid_params for {bad:?}"
+            );
+        }
+        assert_eq!(tmux_single_quote("a'b\\c"), "'a'\\''b\\c'");
+
+        // 3. Key mapping and submit/interrupt authorization gates.
+        let submit_denied = validate_and_map_tmux_keys(
+            json!({"keys": ["enter"]}).as_object().unwrap(),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(submit_denied.code, "submit_key_authorization_required");
+        assert_eq!(submit_denied.delivery_state, "not_delivered");
+
+        let interrupt_denied = validate_and_map_tmux_keys(
+            json!({"keys": ["ctrl+c"]}).as_object().unwrap(),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            interrupt_denied.code,
+            "interrupt_key_authorization_required"
+        );
+        assert_eq!(interrupt_denied.delivery_state, "not_delivered");
+
+        let mapped = validate_and_map_tmux_keys(
+            json!({"keys": ["a", "enter", "ctrl+c", "alt+x", "shift+tab", "bs", "f1", ";"]})
+                .as_object()
+                .unwrap(),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            mapped,
+            vec!["a", "Enter", "C-c", "M-x", "S-Tab", "BSpace", "F1", ";"]
+        );
+        assert_eq!(
+            validate_and_map_tmux_keys(
+                json!({"keys": ["super+a"]}).as_object().unwrap(),
+                true,
+                true,
+            )
+            .unwrap_err()
+            .code,
+            "invalid_params"
+        );
+
+        // 4. Run output parser and atomic write guard / outcome markers.
+        let sep = generate_field_separator().unwrap();
+        let created = parse_run_created_output(
+            &format!("100{sep}1700000000{sep}$1{sep}@2{sep}%3{sep}456{sep}0\n"),
+            &sep,
+        )
+        .unwrap();
+        assert_eq!(created.pane_id, "%3");
+        assert_eq!(created.pane_pid, 456);
+        assert!(!created.pane_dead);
+
+        let bad_run = parse_run_created_output("malformed\n", &sep).unwrap_err();
+        assert_eq!(bad_run.delivery_state, "unknown");
+        assert!(!bad_run.retryable);
+
+        let (probe, pane) = sample_probe_and_pane();
+        assert_eq!(
+            build_atomic_guard_condition(&probe, &pane, true),
+            "#{==:#{pid}_#{start_time}_#{pane_id}_#{pane_pid}_#{pane_dead},100_1700000000_%0_200_0}"
+        );
+        assert_eq!(
+            build_atomic_guard_condition(&probe, &pane, false),
+            "#{==:#{pid}_#{start_time}_#{pane_id}_#{pane_pid},100_1700000000_%0_200}"
+        );
+        assert_eq!(
+            parse_atomic_write_outcome(b"__OK__\n", "__OK__", "__MM__"),
+            AtomicWriteOutcome::Delivered
+        );
+        assert_eq!(
+            parse_atomic_write_outcome(b"__MM__\n", "__OK__", "__MM__"),
+            AtomicWriteOutcome::TargetChanged
+        );
+        assert_eq!(
+            parse_atomic_write_outcome(b"unexpected\n", "__OK__", "__MM__"),
+            AtomicWriteOutcome::Unknown
+        );
+        assert_eq!(
+            parse_atomic_write_outcome(&[0xff, 0xfe], "__OK__", "__MM__"),
+            AtomicWriteOutcome::Unknown
+        );
+
+        // 5. Write-side after-* hooks are caught fail-closed.
+        for hook in [
+            "after-new-session",
+            "after-new-window",
+            "after-send-keys",
+            "after-kill-pane",
+            "after-if-shell",
+        ] {
+            let line = format!("{hook}[0] run-shell 'echo hi'\n");
+            assert!(
+                matches!(
+                    scan_configured_hooks_against(&line, FORBIDDEN_WRITE_AFTER_HOOKS),
+                    HookScan::Forbidden(found) if found == hook
+                ),
+                "write hook must be rejected: {hook}"
+            );
+        }
     }
 }

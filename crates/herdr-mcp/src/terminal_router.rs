@@ -40,8 +40,8 @@ use crate::config::{
 use crate::core_terminal::{self, CORE_BUILTIN_ALIAS, CORE_REF_PREFIX, CoreEndpointConfig};
 use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
-    TERMINAL_KEYS_METHOD, TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD, TERMINAL_RUN_METHOD,
-    TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
+    TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD,
+    TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
 };
 use crate::rex_terminal::{self, RexEndpoint};
 use crate::runtime_adapter::{AdmittedBackendConfig, EnvOverrides, resolve_herdr_core_socket_path};
@@ -908,11 +908,12 @@ fn terminal_readonly_call_for_caller(
 }
 
 /// Namespace entrypoint used by `herdr_call` dispatch: the three read methods
-/// route across all configured backends; `terminal.{run,send,keys}` route to
-/// the built-in Core backend (`run`/`send`/`keys`, B4) and registered Rex
-/// endpoints (`run`/`send` only, B5) with strict receipt-based ownership
-/// admission, while other backends and write-shaped or unknown verbs fail
-/// closed with `write_refused` before any backend interaction.
+/// route across all configured backends; `terminal.{run,send,keys,kill}` route
+/// to the built-in Core backend (`run`/`send`/`keys`, B4), registered Rex
+/// endpoints (`run`/`send` only, B5), and registered tmux endpoints
+/// (`run`/`send`/`keys`/`kill` on runtime-created panes, B7) with strict
+/// receipt-based ownership admission, while other backends and write-shaped or
+/// unknown verbs fail closed with `write_refused` before any backend interaction.
 ///
 /// For non-loopback/remote callers, only read methods admitted by
 /// `config.terminals.remote_read_allowlist` execute; writes always fail closed
@@ -947,10 +948,24 @@ pub fn terminal_namespace_call(
     terminal_namespace_call_for_caller(admitted_config, method, params, false)
 }
 
-/// Receipt-gated write entrypoint for `herdr_mcp.terminal.{run,send,keys}`
-/// (Core in B4, Rex `run`/`send` in B5). Other backends and bare calls without
-/// an explicit selector fail closed with `write_refused` before touching any
-/// backend or state store.
+#[cfg(test)]
+thread_local! {
+    static TMUX_WRITE_BIN_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn resolve_tmux_binary_for_write() -> Result<std::path::PathBuf, TmuxError> {
+    #[cfg(test)]
+    if let Some(path) = TMUX_WRITE_BIN_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return Ok(path);
+    }
+    resolve_tmux_binary()
+}
+
+/// Receipt-gated write entrypoint for `herdr_mcp.terminal.{run,send,keys,kill}`
+/// (Core in B4, Rex `run`/`send` in B5, tmux `run`/`send`/`keys`/`kill` in B7).
+/// Other backends and bare calls without an explicit selector fail closed with
+/// `write_refused` before touching any backend or state store.
 fn terminal_write_call(
     admitted_config: Option<&AdmittedBackendConfig>,
     method: &str,
@@ -1002,10 +1017,35 @@ fn terminal_write_call(
             };
             return rex_terminal::handle_run(&endpoint, object, deadline);
         }
+        if let Some(socket_path) = config.terminals.tmux.get(&alias) {
+            if config.terminals.rex.contains_key(&alias) || alias == TUI_BUILTIN_ALIAS {
+                return router_error_json(
+                    method,
+                    "ambiguous_endpoint",
+                    format!("endpoint alias '{alias}' is registered for multiple backends"),
+                );
+            }
+            let tmux_bin = match resolve_tmux_binary_for_write() {
+                Ok(bin) => bin,
+                Err(err) => return err.into_json(method),
+            };
+            let mut store = match core_terminal::open_default_state_store() {
+                Ok(store) => store,
+                Err(error) => return router_error_json(method, "state_store_unavailable", error),
+            };
+            return tmux_terminal::handle_run(
+                &tmux_bin,
+                &alias,
+                socket_path,
+                &mut store,
+                object,
+                deadline,
+            );
+        }
         return terminal_write_refusal(method);
     }
 
-    // `terminal.send` and `terminal.keys`: refuse bare calls with no backend/target hint.
+    // `terminal.{send,keys,kill}`: refuse bare calls with no backend/target hint.
     let has_any_selector = object.get("target").is_some_and(|v| !v.is_null())
         || object.get("terminal_ref").is_some_and(|v| !v.is_null())
         || object.get("backend_instance").is_some_and(|v| !v.is_null())
@@ -1071,9 +1111,76 @@ fn terminal_write_call(
             };
             rex_terminal::handle_send(&endpoint, object, deadline)
         }
-        Ok(SingleRoute::Tmux | SingleRoute::Tui) => terminal_write_refusal(method),
+        Ok(SingleRoute::Tmux) => {
+            let tmux_bin = match resolve_tmux_binary_for_write() {
+                Ok(bin) => bin,
+                Err(err) => return err.into_json(method),
+            };
+            match method {
+                TERMINAL_SEND_METHOD => {
+                    let store = match core_terminal::open_default_state_store() {
+                        Ok(store) => store,
+                        Err(error) => {
+                            return router_error_json(method, "state_store_unavailable", error);
+                        }
+                    };
+                    tmux_terminal::handle_send(
+                        &config.terminals,
+                        &tmux_bin,
+                        &store,
+                        object,
+                        deadline,
+                    )
+                }
+                TERMINAL_KEYS_METHOD => {
+                    let store = match core_terminal::open_default_state_store() {
+                        Ok(store) => store,
+                        Err(error) => {
+                            return router_error_json(method, "state_store_unavailable", error);
+                        }
+                    };
+                    tmux_terminal::handle_keys(
+                        &config.terminals,
+                        &tmux_bin,
+                        &store,
+                        object,
+                        deadline,
+                    )
+                }
+                TERMINAL_KILL_METHOD => {
+                    let mut store = match core_terminal::open_default_state_store() {
+                        Ok(store) => store,
+                        Err(error) => {
+                            return router_error_json(method, "state_store_unavailable", error);
+                        }
+                    };
+                    tmux_terminal::handle_kill(
+                        &config.terminals,
+                        &tmux_bin,
+                        &mut store,
+                        object,
+                        deadline,
+                    )
+                }
+                _ => terminal_write_refusal(method),
+            }
+        }
+        Ok(SingleRoute::Tui) => terminal_write_refusal(method),
         Err(err) if err.code == "invalid_target" => {
             router_error_json(method, err.code, err.message)
+        }
+        Err(err)
+            if err.code == "ambiguous_endpoint"
+                && (object
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.starts_with("tmux:"))
+                    || object
+                        .get("terminal_ref")
+                        .and_then(Value::as_str)
+                        .is_some_and(|r| r.starts_with("tmux_ref_v1|"))) =>
+        {
+            err.into_json(method)
         }
         Err(err)
             if method == TERMINAL_SEND_METHOD
@@ -1117,7 +1224,7 @@ pub fn terminal_write_refusal(method: &str) -> Value {
         "fallback_allowed": false,
         "delivery_state": "not_delivered",
         "retryable": false,
-        "message": format!("terminal writes are open only for runtime-created Core terminals (terminal.run/send/keys) and Rex blocks (terminal.run/send) bound to a durable creation receipt; refusing '{sanitized}'. Other backends and write verbs (keys on Rex, input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
+        "message": format!("terminal writes are open only for runtime-created Core terminals (terminal.run/send/keys), Rex blocks (terminal.run/send), and tmux panes (terminal.run/send/keys/kill) bound to a durable creation receipt; refusing '{sanitized}'. Other backends and write verbs (keys on Rex, kill on non-tmux, input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
         "incomplete": false,
         "deadline_exceeded": false,
         "capabilities": capabilities_json(),
@@ -1486,7 +1593,10 @@ pub(crate) fn terminal_readonly_get_for_cli(
                 );
                 obj.insert("endpoint_generation_changed".to_owned(), json!(false));
                 obj.insert("previous_endpoint_generation".to_owned(), Value::Null);
-                obj.insert("capabilities".to_owned(), capabilities_json());
+                obj.insert(
+                    "capabilities".to_owned(),
+                    tmux_terminal::capabilities_json(),
+                );
             }
             projected
         }
@@ -2431,7 +2541,7 @@ fn handle_list_with_builtins_and_options(
                             "endpoint_generation": probe.endpoint_generation,
                             "tmux_version": probe.tmux_version,
                             "pane_count": visible_panes.len(),
-                            "capabilities": capabilities_json(),
+                            "capabilities": tmux_terminal::capabilities_json(),
                         }));
                         for pane in visible_panes {
                             all_panes.push(pane.to_json(&probe));
@@ -9750,5 +9860,814 @@ mod tests {
 
         drop(work_server);
         drop(secret_server);
+    }
+
+    // -----------------------------------------------------------------------
+    // 1.5 Slice B7: tmux managed-pane write acceptance tests (two temp sockets)
+    // -----------------------------------------------------------------------
+
+    #[cfg(unix)]
+    struct B7TmuxSocketFixture {
+        tmux_bin: std::path::PathBuf,
+        socket: std::path::PathBuf,
+        // Guard is declared after `socket` and dropped after `Drop::drop` runs
+        // `kill-server`, ensuring the temp Unix socket is always cleaned up.
+        _sock_guard: crate::test_env::TempUnixSocketGuard,
+    }
+
+    #[cfg(unix)]
+    impl B7TmuxSocketFixture {
+        fn new(tmux_bin: &std::path::Path, socket: std::path::PathBuf) -> Self {
+            let sock_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+            Self {
+                tmux_bin: tmux_bin.to_path_buf(),
+                socket,
+                _sock_guard: sock_guard,
+            }
+        }
+
+        fn run_setup(&self, args: &[&str]) {
+            let mut cmd = std::process::Command::new(&self.tmux_bin);
+            cmd.env_remove("TMUX").env_remove("TMUX_PANE");
+            cmd.arg("-f")
+                .arg("/dev/null")
+                .arg("-S")
+                .arg(&self.socket)
+                .args(args);
+            let out = cmd.output().expect("tmux setup command");
+            assert!(
+                out.status.success(),
+                "tmux setup {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        fn run_no_start(&self, args: &[&str]) -> std::process::Output {
+            let mut cmd = std::process::Command::new(&self.tmux_bin);
+            cmd.env_remove("TMUX").env_remove("TMUX_PANE");
+            cmd.arg("-N").arg("-S").arg(&self.socket).args(args);
+            cmd.output().expect("tmux -N command")
+        }
+
+        fn start_user_pane(&self, session: &str) {
+            self.run_setup(&[
+                "new-session",
+                "-d",
+                "-x",
+                "200",
+                "-y",
+                "50",
+                "-s",
+                session,
+                "--",
+                "/bin/sh",
+                "-c",
+                "exec cat",
+            ]);
+        }
+
+        fn kill_server(&self) {
+            let _ = self.run_no_start(&["kill-server"]);
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for B7TmuxSocketFixture {
+        fn drop(&mut self) {
+            self.kill_server();
+        }
+    }
+
+    #[cfg(unix)]
+    fn b7_tmux_binary_or_skip() -> Option<std::path::PathBuf> {
+        let Ok(tmux_bin) = resolve_tmux_binary() else {
+            eprintln!("skip: tmux not installed; skipping live tmux managed-write test");
+            return None;
+        };
+        let out = std::process::Command::new(&tmux_bin)
+            .arg("-V")
+            .output()
+            .ok()?;
+        let version_text = String::from_utf8_lossy(&out.stdout);
+        let raw_ver = version_text
+            .trim()
+            .strip_prefix("tmux ")
+            .unwrap_or(version_text.trim());
+        match crate::tmux_terminal::parse_tmux_version(raw_ver) {
+            Some(ver) if ver >= crate::tmux_terminal::TMUX_MIN_VERSION => Some(tmux_bin),
+            _ => {
+                eprintln!(
+                    "skip: tmux version '{raw_ver}' is below minimum {}.{}",
+                    crate::tmux_terminal::TMUX_MIN_VERSION.0,
+                    crate::tmux_terminal::TMUX_MIN_VERSION.1
+                );
+                None
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn b7_setup_dir(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let base = if std::path::Path::new("/private/tmp").is_dir() {
+            std::path::PathBuf::from("/private/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base.join(format!(
+            "hm-b7-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        (root, state_dir, work_dir)
+    }
+
+    #[cfg(unix)]
+    fn b7_write_config(
+        root: &std::path::Path,
+        sockets: &[(&str, &std::path::Path)],
+    ) -> AdmittedBackendConfig {
+        let config_path = root.join("config.json");
+        let mut cfg = Config::default();
+        for (alias, sock) in sockets {
+            cfg.terminals
+                .tmux
+                .insert((*alias).to_owned(), sock.to_string_lossy().into_owned());
+        }
+        std::fs::write(&config_path, cfg.render()).unwrap();
+        AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn b7_poll_pane_contains(
+        admitted: &AdmittedBackendConfig,
+        terminal_ref: &str,
+        needle: &str,
+    ) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last = String::new();
+        while Instant::now() < deadline {
+            let read = terminal_namespace_call(
+                Some(admitted),
+                TERMINAL_READ_METHOD,
+                &json!({"terminal_ref": terminal_ref, "source": "visible"}),
+            );
+            if read["ok"] == json!(true) {
+                last = read["text"].as_str().unwrap_or_default().to_owned();
+                if last.contains(needle) {
+                    return last;
+                }
+            }
+            std::thread::yield_now();
+        }
+        last
+    }
+
+    /// B7 main path across two isolated temp tmux sockets:
+    /// `run` (durable receipt + idempotent replay) -> `send` literal text (no implicit Enter,
+    /// special chars intact, idempotent replay) -> `read` back shows text -> `keys` with
+    /// explicit submit gate -> cross-socket `%N` refused -> `kill` own pane leaves user panes
+    /// on both sockets intact.
+    #[cfg(unix)]
+    #[test]
+    fn b7_tmux_managed_main_path_run_send_keys_read_and_kill_across_two_sockets() {
+        let Some(tmux_bin) = b7_tmux_binary_or_skip() else {
+            return;
+        };
+        let _env_guard = crate::test_env::lock();
+        let (root, state_dir, work_dir) = b7_setup_dir("main");
+        let sock_a_path = root.join("a.sock");
+        let sock_b_path = root.join("b.sock");
+        let sock_a = B7TmuxSocketFixture::new(&tmux_bin, sock_a_path.clone());
+        let sock_b = B7TmuxSocketFixture::new(&tmux_bin, sock_b_path.clone());
+        sock_a.start_user_pane("usera");
+        sock_b.start_user_pane("userb");
+        // Also create a second user pane on sock_b so `%1` collides with sock_a's managed `%1`.
+        sock_b.run_setup(&[
+            "new-window",
+            "-d",
+            "-t",
+            "userb",
+            "--",
+            "/bin/sh",
+            "-c",
+            "exec cat",
+        ]);
+
+        let admitted =
+            b7_write_config(&root, &[("sock-a", &sock_a_path), ("sock-b", &sock_b_path)]);
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::state_store::StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        let client = crate::herdr::HerdrClient::detached();
+        let cache = crate::state_cache::EventCache::detached();
+        let exec = crate::exec_sessions::ExecRegistry::new(root.join("exec")).unwrap();
+        let prompt =
+            crate::prompt::PromptRegistry::with_store_only(std::sync::Arc::clone(&state_store));
+        let skill = crate::skill::SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let ctx = crate::mcp::RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("ws-b7-main"),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        };
+        let call_mcp = |id: u64, method: &str, key: &str, params: Value| -> Value {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "herdr_call",
+                    "arguments": {
+                        "method": method,
+                        "client_request_id": key,
+                        "params": params,
+                    }
+                }
+            });
+            let resp = crate::mcp::handle(&req, &ctx).unwrap();
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // 1. Create a managed pane on sock-a with durable creation receipt; replay is idempotent.
+        let run_params = json!({
+            "backend_instance": "sock-a",
+            "argv": ["/bin/sh", "-c", "exec cat"],
+            "cwd": work_dir.to_string_lossy(),
+        });
+        let created = call_mcp(1, TERMINAL_RUN_METHOD, "b7-run-0001", run_params.clone());
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(created["runtime"], json!("tmux"));
+        assert_eq!(created["delivery_state"], json!("delivered"));
+        assert_eq!(created["receipt_recorded"], json!(true));
+        let pane_id = created["pane_id"].as_str().unwrap().to_owned();
+        let terminal_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        assert_eq!(created["creation_receipt"]["pane_id"], json!(pane_id));
+        assert!(terminal_ref.starts_with("tmux_ref_v1|sock-a|"));
+        // Socket path must never leak into the response.
+        assert!(
+            !serde_json::to_string(&created)
+                .unwrap()
+                .contains(sock_a_path.to_string_lossy().as_ref())
+        );
+
+        let created_replay = call_mcp(2, TERMINAL_RUN_METHOD, "b7-run-0001", run_params);
+        assert_eq!(created_replay["ok"], json!(true), "{created_replay}");
+        assert_eq!(
+            created_replay["deduplicated"],
+            json!(true),
+            "{created_replay}"
+        );
+        let list_a = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_LIST_METHOD,
+            &json!({"backend_instance": "sock-a"}),
+        );
+        assert_eq!(
+            list_a["terminals"].as_array().unwrap().len(),
+            2,
+            "idempotent run replay must not spawn a second pane: {list_a}"
+        );
+
+        // 2. Send literal text (special chars, no implicit Enter) + verify replay does not duplicate.
+        let literal_payload = "B7_LITERAL 'q' ; #(id) \\ok";
+        let send_params = json!({
+            "terminal_ref": terminal_ref,
+            "text": literal_payload,
+        });
+        let sent = call_mcp(3, TERMINAL_SEND_METHOD, "b7-send-0001", send_params.clone());
+        assert_eq!(sent["ok"], json!(true), "{sent}");
+        assert_eq!(sent["delivery_state"], json!("delivered"));
+        assert_eq!(sent["literal"], json!(true));
+        let sent_replay = call_mcp(4, TERMINAL_SEND_METHOD, "b7-send-0001", send_params);
+        assert_eq!(sent_replay["ok"], json!(true), "{sent_replay}");
+        assert_eq!(sent_replay["deduplicated"], json!(true), "{sent_replay}");
+
+        let content = b7_poll_pane_contains(&admitted, &terminal_ref, literal_payload);
+        assert!(
+            content.contains(literal_payload),
+            "read-back must show sent literal text: {content:?}"
+        );
+        assert_eq!(
+            content.matches(literal_payload).count(),
+            1,
+            "replayed client_request_id must not send twice, and no implicit Enter should echo a second line: {content:?}"
+        );
+
+        // 3. Keys are separate from text; submit requires explicit allow_submit=true.
+        let submit_refused = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KEYS_METHOD,
+            &json!({"terminal_ref": terminal_ref, "keys": ["enter"]}),
+        );
+        assert_eq!(submit_refused["ok"], json!(false), "{submit_refused}");
+        assert_eq!(
+            submit_refused["code"],
+            json!("submit_key_authorization_required")
+        );
+        assert_eq!(submit_refused["delivery_state"], json!("not_delivered"));
+
+        let submit_ok = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KEYS_METHOD,
+            &json!({"terminal_ref": terminal_ref, "keys": ["enter"], "allow_submit": true}),
+        );
+        assert_eq!(submit_ok["ok"], json!(true), "{submit_ok}");
+        assert_eq!(submit_ok["delivery_state"], json!("delivered"));
+        // After Enter, `cat` echoes a second copy of the line.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut echoed_count = 0usize;
+        while Instant::now() < deadline {
+            let read = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_READ_METHOD,
+                &json!({"terminal_ref": terminal_ref, "source": "visible"}),
+            );
+            echoed_count = read["text"]
+                .as_str()
+                .unwrap_or_default()
+                .matches(literal_payload)
+                .count();
+            if echoed_count >= 2 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            echoed_count >= 2,
+            "explicit Enter key should flush cat echo (saw {echoed_count} copies)"
+        );
+
+        // 4. Cross-socket isolation: same `%N` on sock-b has no creation receipt -> refused.
+        let cross_sock = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "backend_instance": "sock-b",
+                "target": format!("tmux:{pane_id}"),
+                "text": "WRONG_SOCKET",
+            }),
+        );
+        assert_eq!(cross_sock["ok"], json!(false), "{cross_sock}");
+        assert_eq!(cross_sock["code"], json!("creation_receipt_missing"));
+        assert_eq!(cross_sock["delivery_state"], json!("not_delivered"));
+
+        // 5. Kill own managed pane on sock-a; user panes on sock-a and sock-b stay alive.
+        let killed = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KILL_METHOD,
+            &json!({"terminal_ref": terminal_ref}),
+        );
+        assert_eq!(killed["ok"], json!(true), "{killed}");
+        assert_eq!(killed["delivery_state"], json!("delivered"));
+        assert_eq!(killed["killed"], json!(true));
+        assert_eq!(killed["receipt_reclaimed"], json!(true));
+
+        let list_a_after = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_LIST_METHOD,
+            &json!({"backend_instance": "sock-a"}),
+        );
+        let panes_a = list_a_after["terminals"].as_array().unwrap();
+        assert_eq!(
+            panes_a.len(),
+            1,
+            "only user pane should remain on sock-a: {list_a_after}"
+        );
+        assert_eq!(panes_a[0]["pane_id"], json!("%0"));
+
+        let list_b_after = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_LIST_METHOD,
+            &json!({"backend_instance": "sock-b"}),
+        );
+        assert_eq!(
+            list_b_after["terminals"].as_array().unwrap().len(),
+            2,
+            "sock-b user panes must remain untouched: {list_b_after}"
+        );
+
+        drop(sock_a);
+        drop(sock_b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// B7 key failure paths across two isolated temp tmux sockets:
+    /// - absent socket never auto-starts a tmux server (`-N`);
+    /// - existing user pane refused (`creation_receipt_missing`) for send/keys/kill;
+    /// - cross-machine, human selector, `if`, newline, and `HERDR_MCP_READONLY` refused;
+    /// - replaced pane id (server restart reusing `%1` AND in-place `respawn-pane -k`
+    ///   replacing `pane_pid`) -> `not_delivered`, zero input delivered;
+    /// - unknown delivery on ambiguous tmux failure -> `delivery_state: "unknown"`,
+    ///   `retryable: false`, and replaying the same `client_request_id` never resends.
+    #[cfg(unix)]
+    #[test]
+    fn b7_tmux_managed_failure_path_user_pane_replaced_pane_and_no_resend_on_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let Some(tmux_bin) = b7_tmux_binary_or_skip() else {
+            return;
+        };
+        let _env_guard = crate::test_env::lock();
+        let (root, state_dir, work_dir) = b7_setup_dir("fail");
+        let sock_a_path = root.join("a.sock");
+        let sock_b_path = root.join("b.sock");
+        let sock_absent_path = root.join("absent.sock");
+        let sock_a = B7TmuxSocketFixture::new(&tmux_bin, sock_a_path.clone());
+        let sock_b = B7TmuxSocketFixture::new(&tmux_bin, sock_b_path.clone());
+        let _absent_guard = crate::test_env::TempUnixSocketGuard::file(&sock_absent_path);
+        sock_a.start_user_pane("usera");
+        sock_b.start_user_pane("userb");
+
+        let admitted = b7_write_config(
+            &root,
+            &[
+                ("sock-a", &sock_a_path),
+                ("sock-b", &sock_b_path),
+                ("sock-absent", &sock_absent_path),
+            ],
+        );
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        // 1. Absent socket: `run` fails closed without ever starting a tmux server.
+        let absent_run = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "sock-absent",
+                "argv": ["/bin/sh", "-c", "exec cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(absent_run["ok"], json!(false), "{absent_run}");
+        assert_eq!(absent_run["code"], json!("socket_not_found"));
+        assert_eq!(absent_run["delivery_state"], json!("not_delivered"));
+        assert!(
+            !sock_absent_path.exists(),
+            "tmux -N must never create or start an absent socket server"
+        );
+
+        // 2. Existing user pane `%0` on sock-a is refused for send, keys, and kill.
+        for (method, params) in [
+            (
+                TERMINAL_SEND_METHOD,
+                json!({"backend_instance": "sock-a", "target": "tmux:%0", "text": "NOPE"}),
+            ),
+            (
+                TERMINAL_KEYS_METHOD,
+                json!({"backend_instance": "sock-a", "target": "tmux:%0", "keys": ["a"]}),
+            ),
+            (
+                TERMINAL_KILL_METHOD,
+                json!({"backend_instance": "sock-a", "target": "tmux:%0"}),
+            ),
+        ] {
+            let refused = terminal_namespace_call(Some(&admitted), method, &params);
+            assert_eq!(refused["ok"], json!(false), "{method}: {refused}");
+            assert_eq!(
+                refused["code"],
+                json!("creation_receipt_missing"),
+                "{method}: {refused}"
+            );
+            assert_eq!(refused["delivery_state"], json!("not_delivered"));
+        }
+
+        // 3. Cross-machine, human selector, `if`, newline, and HERDR_MCP_READONLY are refused.
+        let cross_machine = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "machine": "remote-box",
+                "backend_instance": "sock-a",
+                "argv": ["/bin/sh", "-c", "exec cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(cross_machine["code"], json!("cross_machine_unsupported"));
+        assert_eq!(cross_machine["delivery_state"], json!("not_delivered"));
+
+        let human_sel = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({"backend_instance": "sock-a", "target": "tmux:usera:0.0", "text": "hi"}),
+        );
+        assert_eq!(human_sel["code"], json!("invalid_target"));
+        assert_eq!(human_sel["delivery_state"], json!("not_delivered"));
+
+        let with_if = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({"backend_instance": "sock-a", "target": "tmux:%0", "text": "hi", "if": "idle"}),
+        );
+        assert_eq!(with_if["code"], json!("unsupported"));
+        assert_eq!(with_if["delivery_state"], json!("not_delivered"));
+
+        let with_newline = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({"backend_instance": "sock-a", "target": "tmux:%0", "text": "hi\n"}),
+        );
+        assert_eq!(with_newline["code"], json!("invalid_params"));
+        assert_eq!(with_newline["delivery_state"], json!("not_delivered"));
+
+        {
+            let _ro_on = RestoreEnvVar::set("HERDR_MCP_READONLY", "1");
+            let ro_run = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_RUN_METHOD,
+                &json!({
+                    "backend_instance": "sock-a",
+                    "argv": ["/bin/sh", "-c", "exec cat"],
+                    "cwd": work_dir.to_string_lossy(),
+                }),
+            );
+            assert_eq!(ro_run["code"], json!("readonly_mode"));
+            assert_eq!(ro_run["delivery_state"], json!("not_delivered"));
+        }
+
+        // 4. Replaced pane id via server restart on sock-a reusing `%1`.
+        let created_a = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "sock-a",
+                "argv": ["/bin/sh", "-c", "exec cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created_a["ok"], json!(true), "{created_a}");
+        let old_ref_a = created_a["terminal_ref"].as_str().unwrap().to_owned();
+        let old_pane_a = created_a["pane_id"].as_str().unwrap().to_owned();
+        assert_eq!(old_pane_a, "%1");
+
+        // Kill sock-a's server and start a fresh server on the same socket path with `%0` and `%1`.
+        sock_a.kill_server();
+        let _ = std::fs::remove_file(&sock_a_path);
+        sock_a.start_user_pane("restarted");
+        sock_a.run_setup(&[
+            "new-window",
+            "-d",
+            "-t",
+            "restarted",
+            "--",
+            "/bin/sh",
+            "-c",
+            "exec cat",
+        ]);
+
+        for params in [
+            json!({"terminal_ref": old_ref_a, "text": "MUST_NOT_LAND"}),
+            json!({"backend_instance": "sock-a", "target": "tmux:%1", "text": "MUST_NOT_LAND"}),
+        ] {
+            let stale = terminal_namespace_call(Some(&admitted), TERMINAL_SEND_METHOD, &params);
+            assert_eq!(stale["ok"], json!(false), "{stale}");
+            assert_eq!(stale["code"], json!("stale_target"), "{stale}");
+            assert_eq!(stale["delivery_state"], json!("not_delivered"));
+            assert_eq!(stale["retryable"], json!(false));
+        }
+        let stale_kill = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KILL_METHOD,
+            &json!({"backend_instance": "sock-a", "target": "tmux:%1"}),
+        );
+        assert_eq!(stale_kill["ok"], json!(false), "{stale_kill}");
+        assert_eq!(stale_kill["code"], json!("stale_target"));
+        assert_eq!(stale_kill["delivery_state"], json!("not_delivered"));
+
+        let restarted_read = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_READ_METHOD,
+            &json!({"backend_instance": "sock-a", "target": "tmux:%1", "source": "visible"}),
+        );
+        assert_eq!(restarted_read["ok"], json!(true), "{restarted_read}");
+        assert!(
+            !restarted_read["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("MUST_NOT_LAND"),
+            "replaced pane after restart must receive zero input: {restarted_read}"
+        );
+
+        // 5. Replaced pane id in-place on sock-b (same generation, same `%1`, new `pane_pid`).
+        let created_b = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "sock-b",
+                "argv": ["/bin/sh", "-c", "exec cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created_b["ok"], json!(true), "{created_b}");
+        let pane_b = created_b["pane_id"].as_str().unwrap().to_owned();
+        let respawn_out = sock_b.run_no_start(&[
+            "respawn-pane",
+            "-k",
+            "-t",
+            &pane_b,
+            "--",
+            "/bin/sh",
+            "-c",
+            "exec cat",
+        ]);
+        assert!(
+            respawn_out.status.success(),
+            "respawn-pane failed: {}",
+            String::from_utf8_lossy(&respawn_out.stderr)
+        );
+        let replaced_pid = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "backend_instance": "sock-b",
+                "target": format!("tmux:{pane_b}"),
+                "text": "MUST_NOT_LAND_RESPAWN",
+            }),
+        );
+        assert_eq!(replaced_pid["ok"], json!(false), "{replaced_pid}");
+        assert_eq!(
+            replaced_pid["code"],
+            json!("stale_target"),
+            "{replaced_pid}"
+        );
+        assert_eq!(replaced_pid["delivery_state"], json!("not_delivered"));
+
+        // 6. Unknown delivery on ambiguous write failure + idempotent replay never resends.
+        let created_b2 = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "sock-b",
+                "argv": ["/bin/sh", "-c", "exec cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created_b2["ok"], json!(true), "{created_b2}");
+        let ref_b2 = created_b2["terminal_ref"].as_str().unwrap().to_owned();
+
+        let fake_bin_dir = root.join("fake-bin");
+        std::fs::create_dir_all(&fake_bin_dir).unwrap();
+        let counter_file = root.join("if-shell-count.log");
+        let wrapper_path = fake_bin_dir.join("tmux");
+        let wrapper_script = format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"if-shell\" ]; then\n    echo x >> '{}'\n    echo 'simulated ambiguous transport drop' >&2\n    exit 1\n  fi\ndone\nexec '{}' \"$@\"\n",
+            counter_file.display(),
+            tmux_bin.display()
+        );
+        std::fs::write(&wrapper_path, wrapper_script).unwrap();
+        std::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        struct TmuxWriteBinOverrideGuard {
+            previous: Option<std::path::PathBuf>,
+        }
+        impl Drop for TmuxWriteBinOverrideGuard {
+            fn drop(&mut self) {
+                TMUX_WRITE_BIN_OVERRIDE.with(|slot| *slot.borrow_mut() = self.previous.take());
+            }
+        }
+        let prev_bin =
+            TMUX_WRITE_BIN_OVERRIDE.with(|slot| slot.borrow_mut().replace(wrapper_path.clone()));
+        let _bin_guard = TmuxWriteBinOverrideGuard { previous: prev_bin };
+
+        let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::state_store::StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        let client = crate::herdr::HerdrClient::detached();
+        let cache = crate::state_cache::EventCache::detached();
+        let exec = crate::exec_sessions::ExecRegistry::new(root.join("exec")).unwrap();
+        let prompt =
+            crate::prompt::PromptRegistry::with_store_only(std::sync::Arc::clone(&state_store));
+        let skill = crate::skill::SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let ctx = crate::mcp::RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("ws-b7-fail"),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        };
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "herdr_call",
+                "arguments": {
+                    "method": TERMINAL_SEND_METHOD,
+                    "client_request_id": "b7-unknown-0001",
+                    "params": {
+                        "terminal_ref": ref_b2,
+                        "text": "UNCERTAIN_WRITE",
+                    }
+                }
+            }
+        });
+        let first_resp = crate::mcp::handle(&req, &ctx).unwrap();
+        let first_body: Value =
+            serde_json::from_str(first_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(first_body["ok"], json!(false), "{first_body}");
+        assert_eq!(
+            first_body["delivery_state"],
+            json!("unknown"),
+            "{first_body}"
+        );
+        assert_eq!(first_body["retryable"], json!(false), "{first_body}");
+
+        let second_resp = crate::mcp::handle(&req, &ctx).unwrap();
+        let second_body: Value = serde_json::from_str(
+            second_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(second_body["ok"], json!(false), "{second_body}");
+        assert_eq!(
+            second_body["delivery_state"],
+            json!("delivery_unknown"),
+            "{second_body}"
+        );
+        assert_eq!(second_body["retryable"], json!(false), "{second_body}");
+        let calls = std::fs::read_to_string(&counter_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            calls, 1,
+            "unknown delivery must NEVER resend on client_request_id replay (got {calls} calls)"
+        );
+
+        drop(_bin_guard);
+        drop(sock_a);
+        drop(sock_b);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
