@@ -133,6 +133,7 @@ pub struct EnvOverrides {
     pub runtime_backend: Option<String>,
     pub hc_socket: Option<PathBuf>,
     pub hc_session: Option<std::ffi::OsString>,
+    pub xdg_runtime_dir: Option<PathBuf>,
     pub xdg_state_home: Option<PathBuf>,
     pub home: Option<PathBuf>,
 }
@@ -143,12 +144,46 @@ impl EnvOverrides {
             runtime_backend: optional_unicode_env(RUNTIME_BACKEND_ENV)?,
             hc_socket: std::env::var_os("HC_SOCKET").map(PathBuf::from),
             hc_session: std::env::var_os("HC_SESSION"),
+            xdg_runtime_dir: process_xdg_runtime_dir(),
             xdg_state_home: std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
             home: std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(PathBuf::from),
         })
     }
+}
+
+/// Resolve the runtime directory `hc` uses for Unix domain sockets.
+///
+/// Mirrors `hc` 0.1.23:
+/// - Non-empty `XDG_RUNTIME_DIR` wins on Unix platforms (`<dir>/herdr-core/<session>.sock`).
+/// - On Linux, when `XDG_RUNTIME_DIR` is unset or empty, `/run/user/<euid>` is used if
+///   that directory exists (`is_dir()`).
+/// - Otherwise returns `None`, so the caller falls back to the state directory
+///   (`<XDG_STATE_HOME|HOME/.local/state>/herdr-core/<session>/<session>.sock`).
+fn process_xdg_runtime_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_run_user_runtime_dir(
+            Path::new("/run/user"),
+            u64::from(hc_current_effective_uid()),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_run_user_runtime_dir(run_user_root: &Path, uid: u64) -> Option<PathBuf> {
+    let candidate = run_user_root.join(uid.to_string());
+    candidate.is_dir().then_some(candidate)
 }
 
 fn optional_unicode_env(name: &str) -> Result<Option<String>, String> {
@@ -268,6 +303,13 @@ pub fn resolve_herdr_core_socket_path(
         }
         None => "default",
     };
+    if let Some(xdg_runtime_dir) = &env.xdg_runtime_dir
+        && !xdg_runtime_dir.as_os_str().is_empty()
+    {
+        return Ok(xdg_runtime_dir
+            .join("herdr-core")
+            .join(format!("{session}.sock")));
+    }
     let state_base = if let Some(xdg) = &env.xdg_state_home
         && !xdg.as_os_str().is_empty()
     {
@@ -278,7 +320,7 @@ pub fn resolve_herdr_core_socket_path(
         home.join(".local/state")
     } else {
         return Err(
-            "cannot resolve herdr-core socket path: set runtime.herdr_core_socket, HC_SOCKET, XDG_STATE_HOME, or HOME"
+            "cannot resolve herdr-core socket path: set runtime.herdr_core_socket, HC_SOCKET, XDG_RUNTIME_DIR, XDG_STATE_HOME, or HOME"
                 .to_owned(),
         );
     };
@@ -428,10 +470,46 @@ pub fn unsupported_capability_error(
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
+struct HerdrCoreSessionDetail {
+    detail: &'static str,
+    socket_path: String,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct HerdrCoreError {
     pub code: String,
     pub kind: Option<String>,
     pub message: String,
+    session_detail: Option<Box<HerdrCoreSessionDetail>>,
+}
+
+impl HerdrCoreError {
+    fn new(code: impl Into<String>, kind: Option<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            kind,
+            message: message.into(),
+            session_detail: None,
+        }
+    }
+
+    fn with_session_detail(mut self, detail: &'static str, socket_path: &Path) -> Self {
+        self.session_detail = Some(Box::new(HerdrCoreSessionDetail {
+            detail,
+            socket_path: socket_path.to_string_lossy().into_owned(),
+        }));
+        self
+    }
+
+    pub fn detail(&self) -> Option<&'static str> {
+        self.session_detail.as_deref().map(|info| info.detail)
+    }
+
+    pub fn socket_path(&self) -> Option<&str> {
+        self.session_detail
+            .as_deref()
+            .map(|info| info.socket_path.as_str())
+    }
 }
 
 impl std::fmt::Display for HerdrCoreError {
@@ -602,7 +680,7 @@ impl HerdrCoreClient {
             .map_err(|failure| {
                 // Admission never sends a business RPC; even if `hello` timed out
                 // or failed to parse, the public tool itself was not delivered.
-                json!({
+                let mut payload = json!({
                     "ok": false,
                     "code": failure.error.code,
                     "message": failure.error.message,
@@ -610,7 +688,16 @@ impl HerdrCoreClient {
                     "fallback_allowed": false,
                     "retryable": false,
                     "delivery_state": "not_delivered",
-                })
+                });
+                if let Some(object) = payload.as_object_mut() {
+                    if let Some(detail) = failure.error.detail() {
+                        object.insert("detail".to_owned(), json!(detail));
+                    }
+                    if let Some(socket_path) = failure.error.socket_path() {
+                        object.insert("socket_path".to_owned(), json!(socket_path));
+                    }
+                }
+                payload
             })?;
         RuntimeCapabilities::from_herdr_core_methods(&hello.methods)
             .check_public_tool(tool_name)?;
@@ -698,11 +785,11 @@ impl HerdrCoreClient {
         self.with_negotiated_session(|hello, stream| {
             let capabilities = RuntimeCapabilities::from_herdr_core_methods(&hello.methods);
             if !capabilities.server_status {
-                return Err(HerdrCoreError {
-                    code: "runtime_capability_unsupported".to_owned(),
-                    kind: None,
-                    message: "herdr-core hello did not advertise server.status".to_owned(),
-                });
+                return Err(HerdrCoreError::new(
+                    "runtime_capability_unsupported",
+                    None,
+                    "herdr-core hello did not advertise server.status",
+                ));
             }
             let status = rpc_call_line(
                 stream,
@@ -736,14 +823,22 @@ impl HerdrCoreClient {
                 "finished_terminals": report.finished_terminals,
                 "capabilities": report.capabilities.as_json(),
             }),
-            Err(error) => json!({
-                "ok": false,
-                "backend": "herdr-core",
-                "socket_path": self.socket_path().to_string_lossy(),
-                "code": error.code,
-                "kind": error.kind,
-                "message": error.message,
-            }),
+            Err(error) => {
+                let mut payload = json!({
+                    "ok": false,
+                    "backend": "herdr-core",
+                    "socket_path": self.socket_path().to_string_lossy(),
+                    "code": error.code,
+                    "kind": error.kind,
+                    "message": error.message,
+                });
+                if let Some(detail) = error.detail()
+                    && let Some(object) = payload.as_object_mut()
+                {
+                    object.insert("detail".to_owned(), json!(detail));
+                }
+                payload
+            }
         }
     }
 
@@ -755,12 +850,11 @@ impl HerdrCoreClient {
             |hello, _peer_pid, stream| {
                 let capabilities = RuntimeCapabilities::from_herdr_core_methods(&hello.methods);
                 if !capabilities.server_status {
-                    return Err(HcSessionFailure::pre_business(HerdrCoreError {
-                        code: "runtime_capability_unsupported".to_owned(),
-                        kind: None,
-                        message: "herdr-core did not advertise server.status in hello.methods"
-                            .to_owned(),
-                    }));
+                    return Err(HcSessionFailure::pre_business(HerdrCoreError::new(
+                        "runtime_capability_unsupported",
+                        None,
+                        "herdr-core did not advertise server.status in hello.methods",
+                    )));
                 }
                 let status = rpc_call_line(
                     stream,
@@ -840,12 +934,11 @@ impl HerdrCoreClient {
         #[cfg(unix)]
         let expected_peer_pid = if let Some((pid, dev, ino)) = self.pre_hello_expected_target {
             if self.listener_node_fingerprint() != Some((dev, ino)) {
-                return Err(HcSessionFailure::pre_business(HerdrCoreError {
-                    code: "herdr_core_target_changed".to_owned(),
-                    kind: Some("core_target_changed".to_owned()),
-                    message: "the configured Core listener socket node changed before connect"
-                        .to_owned(),
-                }));
+                return Err(HcSessionFailure::pre_business(HerdrCoreError::new(
+                    "herdr_core_target_changed",
+                    Some("core_target_changed".to_owned()),
+                    "the configured Core listener socket node changed before connect",
+                )));
             }
             Some(pid)
         } else {
@@ -857,8 +950,11 @@ impl HerdrCoreClient {
         // every Unix connection — including unconditional first admission — so
         // an unverified peer never receives `hello` (#768 open question 4).
         #[cfg(unix)]
-        let peer_pid =
-            Some(hc_peer_pid(&stream, &self.socket_path).map_err(HcSessionFailure::pre_business)?);
+        let peer_pid = Some(
+            hc_peer_pid(&stream, &self.socket_path)
+                .map_err(|error| error.with_session_detail("connect_failed", &self.socket_path))
+                .map_err(HcSessionFailure::pre_business)?,
+        );
         #[cfg(not(unix))]
         let peer_pid: Option<i32> = None;
 
@@ -866,22 +962,21 @@ impl HerdrCoreClient {
         if let Some(expected_pid) = expected_peer_pid
             && peer_pid != Some(expected_pid.get())
         {
-            return Err(HcSessionFailure::pre_business(HerdrCoreError {
-                code: "herdr_core_target_changed".to_owned(),
-                kind: Some("core_target_changed".to_owned()),
-                message: "the connected Core peer PID differs from the expected target before admission hello".to_owned(),
-            }));
+            return Err(HcSessionFailure::pre_business(HerdrCoreError::new(
+                "herdr_core_target_changed",
+                Some("core_target_changed".to_owned()),
+                "the connected Core peer PID differs from the expected target before admission hello",
+            )));
         }
         #[cfg(unix)]
         if let Some(admitted_pid) = self.admitted_peer_pid
             && peer_pid != Some(admitted_pid)
         {
-            return Err(HcSessionFailure::pre_business(HerdrCoreError {
-                code: "herdr_core_target_changed".to_owned(),
-                kind: Some("core_target_changed".to_owned()),
-                message: "the OS-verified Core peer process changed after public tool admission"
-                    .to_owned(),
-            }));
+            return Err(HcSessionFailure::pre_business(HerdrCoreError::new(
+                "herdr_core_target_changed",
+                Some("core_target_changed".to_owned()),
+                "the OS-verified Core peer process changed after public tool admission",
+            )));
         }
         let hello_raw = rpc_call_line(
             &mut stream,
@@ -899,6 +994,7 @@ impl HerdrCoreClient {
             call_timeout,
         )
         .map_err(|error| {
+            let error = error.with_session_detail("handshake_failed", &self.socket_path);
             if hello_is_operation {
                 HcSessionFailure::business_transport(error)
             } else {
@@ -906,6 +1002,7 @@ impl HerdrCoreClient {
             }
         })?;
         let hello = parse_hello_result(&hello_raw).map_err(|error| {
+            let error = error.with_session_detail("handshake_failed", &self.socket_path);
             if hello_is_operation {
                 HcSessionFailure::business_transport(error)
             } else {
@@ -917,11 +1014,11 @@ impl HerdrCoreClient {
                 || admitted.version != hello.version
                 || admitted.core_id != hello.core_id)
         {
-            return Err(HcSessionFailure::pre_business(HerdrCoreError {
-                code: "herdr_core_identity_changed".to_owned(),
-                kind: Some("core_identity_changed".to_owned()),
-                message: "herdr-core hello identity changed after public tool admission; refusing to use a different Core connection".to_owned(),
-            }));
+            return Err(HcSessionFailure::pre_business(HerdrCoreError::new(
+                "herdr_core_identity_changed",
+                Some("core_identity_changed".to_owned()),
+                "herdr-core hello identity changed after public tool admission; refusing to use a different Core connection",
+            )));
         }
         op(hello, peer_pid, &mut stream)
     }
@@ -939,17 +1036,17 @@ impl HerdrCoreClient {
             if method.eq_ignore_ascii_case("terminal.send")
                 && params.get("force").and_then(Value::as_bool) == Some(true)
             {
-                return Err(HcSessionFailure::pre_business(HerdrCoreError {
-                    code: "human_boundary_prohibited".to_owned(),
-                    kind: None,
-                    message: "terminal.send force=true is prohibited (human boundary)".to_owned(),
-                }));
+                return Err(HcSessionFailure::pre_business(HerdrCoreError::new(
+                    "human_boundary_prohibited",
+                    None,
+                    "terminal.send force=true is prohibited (human boundary)",
+                )));
             }
-            return Err(HcSessionFailure::pre_business(HerdrCoreError {
-                code: "herdr_core_method_prohibited".to_owned(),
-                kind: None,
+            return Err(HcSessionFailure::pre_business(HerdrCoreError::new(
+                "herdr_core_method_prohibited",
+                None,
                 message,
-            }));
+            )));
         }
         let call_timeout = self.timeout;
         self.with_negotiated_session_budget_with_phase(
@@ -957,11 +1054,11 @@ impl HerdrCoreClient {
             false,
             |hello, _peer_pid, stream| {
                 if !hello.methods.contains(method) {
-                    return Err(HcSessionFailure::pre_business(HerdrCoreError {
-                        code: "runtime_capability_unsupported".to_owned(),
-                        kind: None,
-                        message: format!("herdr-core hello.methods did not advertise '{method}'"),
-                    }));
+                    return Err(HcSessionFailure::pre_business(HerdrCoreError::new(
+                        "runtime_capability_unsupported",
+                        None,
+                        format!("herdr-core hello.methods did not advertise '{method}'"),
+                    )));
                 }
                 rpc_call_line(stream, &self.socket_path, method, params, call_timeout)
                     .map_err(HcSessionFailure::business_transport)
@@ -974,24 +1071,25 @@ fn hc_require_method(hello: &HerdrCoreHello, method: &str) -> Result<(), HerdrCo
     if hello.methods.contains(method) {
         return Ok(());
     }
-    Err(HerdrCoreError {
-        code: "runtime_capability_unsupported".to_owned(),
-        kind: None,
-        message: format!("herdr-core hello.methods did not advertise '{method}'"),
-    })
+    Err(HerdrCoreError::new(
+        "runtime_capability_unsupported",
+        None,
+        format!("herdr-core hello.methods did not advertise '{method}'"),
+    ))
 }
 
 /// Global readonly gate (`HERDR_MCP_READONLY=1`) shared with every other mutating
 /// surface, applied before any socket work so a refusal never reaches `hc`.
 fn hc_mutation_guard(action: &str) -> Result<(), HerdrCoreError> {
-    crate::mutation::check_global(action).map_err(|refusal| HerdrCoreError {
-        code: "readonly_mode".to_owned(),
-        kind: Some("readonly_mode".to_owned()),
-        message: refusal
-            .get("hint")
-            .and_then(Value::as_str)
-            .unwrap_or("all mutating operations are disabled")
-            .to_owned(),
+    crate::mutation::check_global(action).map_err(|refusal| {
+        HerdrCoreError::new(
+            "readonly_mode",
+            Some("readonly_mode".to_owned()),
+            refusal
+                .get("hint")
+                .and_then(Value::as_str)
+                .unwrap_or("all mutating operations are disabled"),
+        )
     })
 }
 
@@ -1004,24 +1102,28 @@ pub(crate) fn parse_hello_result(raw: &Value) -> Result<HerdrCoreHello, HerdrCor
     let generation_u64 = raw
         .get("generation")
         .and_then(Value::as_u64)
-        .ok_or_else(|| HerdrCoreError {
-            code: "parse_error".to_owned(),
-            kind: None,
-            message: "herdr-core hello response missing integer generation".to_owned(),
+        .ok_or_else(|| {
+            HerdrCoreError::new(
+                "parse_error",
+                None,
+                "herdr-core hello response missing integer generation",
+            )
         })?;
-    let generation = u32::try_from(generation_u64).map_err(|_| HerdrCoreError {
-        code: "unsupported_generation".to_owned(),
-        kind: None,
-        message: format!("herdr-core protocol generation {generation_u64} out of range"),
+    let generation = u32::try_from(generation_u64).map_err(|_| {
+        HerdrCoreError::new(
+            "unsupported_generation",
+            None,
+            format!("herdr-core protocol generation {generation_u64} out of range"),
+        )
     })?;
     if generation != HERDR_CORE_PROTOCOL_GENERATION {
-        return Err(HerdrCoreError {
-            code: "unsupported_generation".to_owned(),
-            kind: Some("unsupported_generation".to_owned()),
-            message: format!(
+        return Err(HerdrCoreError::new(
+            "unsupported_generation",
+            Some("unsupported_generation".to_owned()),
+            format!(
                 "herdr-core reported protocol generation {generation}, expected {HERDR_CORE_PROTOCOL_GENERATION}"
             ),
-        });
+        ));
     }
     let version = raw
         .get("version")
@@ -1033,19 +1135,21 @@ pub(crate) fn parse_hello_result(raw: &Value) -> Result<HerdrCoreHello, HerdrCor
     // JSON-RPC, so a framed peer would desynchronize the connection: refuse it
     // instead of parsing framed bytes as lines.
     if framed {
-        return Err(HerdrCoreError {
-            code: "herdr_core_framed_unsupported".to_owned(),
-            kind: Some("framed_unsupported".to_owned()),
-            message: "herdr-core switched this connection to framed mode; herdr-mcp only speaks newline-delimited JSON-RPC".to_owned(),
-        });
+        return Err(HerdrCoreError::new(
+            "herdr_core_framed_unsupported",
+            Some("framed_unsupported".to_owned()),
+            "herdr-core switched this connection to framed mode; herdr-mcp only speaks newline-delimited JSON-RPC",
+        ));
     }
     let methods = raw
         .get("methods")
         .and_then(Value::as_array)
-        .ok_or_else(|| HerdrCoreError {
-            code: "parse_error".to_owned(),
-            kind: None,
-            message: "herdr-core hello response missing methods[]".to_owned(),
+        .ok_or_else(|| {
+            HerdrCoreError::new(
+                "parse_error",
+                None,
+                "herdr-core hello response missing methods[]",
+            )
         })?
         .iter()
         .filter_map(|v| v.as_str().map(str::to_owned))
@@ -1469,16 +1573,37 @@ fn public_tool_route_for_selection(
             let capability_check = client.admit_public_tool(tool_name).map_err(|mut rejection| {
                 if let Some(object) = rejection.as_object_mut() {
                     object.insert("operation".to_owned(), json!(tool_name));
-                    object.insert("failure_phase".to_owned(), json!("backend_capability"));
-                    let message = match object.get("required_capability").and_then(Value::as_str) {
-                        Some(capability) => format!(
-                            "the selected herdr-core backend does not serve '{tool_name}' (required capability '{capability}'); no TUI fallback is allowed"
-                        ),
-                        None => format!(
-                            "the selected herdr-core backend cannot serve '{tool_name}'; no TUI fallback is allowed"
-                        ),
-                    };
-                    object.insert("message".to_owned(), json!(message));
+                    let session_detail = object
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let socket_path = object
+                        .get("socket_path")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if let Some(detail) = session_detail {
+                        object.insert("failure_phase".to_owned(), json!("herdr_core_session"));
+                        let message = match socket_path.as_deref() {
+                            Some(socket) => format!(
+                                "the selected herdr-core backend cannot establish a session for '{tool_name}' ({detail}, socket={socket}); no TUI fallback is allowed"
+                            ),
+                            None => format!(
+                                "the selected herdr-core backend cannot establish a session for '{tool_name}' ({detail}); no TUI fallback is allowed"
+                            ),
+                        };
+                        object.insert("message".to_owned(), json!(message));
+                    } else {
+                        object.insert("failure_phase".to_owned(), json!("backend_capability"));
+                        let message = match object.get("required_capability").and_then(Value::as_str) {
+                            Some(capability) => format!(
+                                "the selected herdr-core backend does not serve '{tool_name}' (required capability '{capability}'); no TUI fallback is allowed"
+                            ),
+                            None => format!(
+                                "the selected herdr-core backend cannot serve '{tool_name}'; no TUI fallback is allowed"
+                            ),
+                        };
+                        object.insert("message".to_owned(), json!(message));
+                    }
                 }
                 rejection
             });
@@ -1998,6 +2123,12 @@ pub(crate) fn herdr_core_error_json(
         if let Some(kind) = &error.kind {
             object.insert("kind".to_owned(), json!(kind));
         }
+        if let Some(detail) = error.detail() {
+            object.insert("detail".to_owned(), json!(detail));
+        }
+        if let Some(socket_path) = error.socket_path() {
+            object.insert("socket_path".to_owned(), json!(socket_path));
+        }
         if error.code == "runtime_capability_unsupported" {
             object.insert("required_capability".to_owned(), json!("herdr_core_method"));
             object.insert("failure_phase".to_owned(), json!("backend_capability"));
@@ -2038,13 +2169,22 @@ fn explicit_core_error_json(
 }
 
 fn explicit_core_session_error(operation: &str, failure: &HcSessionFailure) -> Value {
-    explicit_core_error_json(
+    let mut payload = explicit_core_error_json(
         &failure.error.code,
         failure.error.kind.as_deref(),
         operation,
         failure.error.message.clone(),
         hc_delivery_state(&failure.error, failure.phase),
-    )
+    );
+    if let Some(object) = payload.as_object_mut() {
+        if let Some(detail) = failure.error.detail() {
+            object.insert("detail".to_owned(), json!(detail));
+        }
+        if let Some(socket_path) = failure.error.socket_path() {
+            object.insert("socket_path".to_owned(), json!(socket_path));
+        }
+    }
+    payload
 }
 
 fn validate_explicit_core_params_object<'a>(
@@ -2184,11 +2324,11 @@ pub fn herdr_core_explicit_readonly_call(
                 |hello, peer_pid, stream| {
                     let capabilities = RuntimeCapabilities::from_herdr_core_methods(&hello.methods);
                     if !capabilities.server_status {
-                        return Err(HcSessionFailure::pre_business(HerdrCoreError {
-                            code: "runtime_capability_unsupported".to_owned(),
-                            kind: None,
-                            message: "herdr-core hello did not advertise server.status".to_owned(),
-                        }));
+                        return Err(HcSessionFailure::pre_business(HerdrCoreError::new(
+                            "runtime_capability_unsupported",
+                            None,
+                            "herdr-core hello did not advertise server.status",
+                        )));
                     }
                     let status = rpc_call_line(
                         stream,
@@ -2452,11 +2592,11 @@ pub fn herdr_core_explicit_readonly_call(
                     if let Some((expected_raw, _)) = expected_target
                         && target_ref.as_deref() != Some(expected_raw)
                     {
-                        return Err(HcSessionFailure::pre_business(HerdrCoreError {
-                            code: "herdr_core_target_changed".to_owned(),
-                            kind: Some("core_target_changed".to_owned()),
-                            message: "the Core listener target differs from expected_core_target; terminal.get was not delivered".to_owned(),
-                        }));
+                        return Err(HcSessionFailure::pre_business(HerdrCoreError::new(
+                            "herdr_core_target_changed",
+                            Some("core_target_changed".to_owned()),
+                            "the Core listener target differs from expected_core_target; terminal.get was not delivered",
+                        )));
                     }
                     let raw = rpc_call_line(
                         stream,
@@ -2772,11 +2912,11 @@ pub fn herdr_core_explicit_readonly_call(
                     if let Some((expected_raw, _)) = expected_target
                         && target_ref.as_deref() != Some(expected_raw)
                     {
-                        return Err(HcSessionFailure::pre_business(HerdrCoreError {
-                            code: "herdr_core_target_changed".to_owned(),
-                            kind: Some("core_target_changed".to_owned()),
-                            message: "the Core listener target differs from expected_core_target; terminal.send was not delivered".to_owned(),
-                        }));
+                        return Err(HcSessionFailure::pre_business(HerdrCoreError::new(
+                            "herdr_core_target_changed",
+                            Some("core_target_changed".to_owned()),
+                            "the Core listener target differs from expected_core_target; terminal.send was not delivered",
+                        )));
                     }
                     let mut rpc_params = Map::new();
                     rpc_params.insert("terminal".to_owned(), json!(terminal));
@@ -3179,11 +3319,11 @@ pub fn herdr_core_spawn_template_terminal(
             if input.keep.is_some()
                 && !probe_core_keep_capability(&hello, stream, &client.socket_path, client.timeout)
             {
-                return Err(HcSessionFailure::pre_business(HerdrCoreError {
-                    code: "runtime_capability_unsupported".to_owned(),
-                    kind: Some("runtime_capability_unsupported".to_owned()),
-                    message: "herdr-core server does not advertise terminal.run keep (OSC 7577) support".to_owned(),
-                }));
+                return Err(HcSessionFailure::pre_business(HerdrCoreError::new(
+                    "runtime_capability_unsupported",
+                    Some("runtime_capability_unsupported".to_owned()),
+                    "herdr-core server does not advertise terminal.run keep (OSC 7577) support",
+                )));
             }
 
             // 1. Verify template exists and is usable via `templates.list`.
@@ -3205,14 +3345,14 @@ pub fn herdr_core_spawn_template_terminal(
                 });
             match matched_template {
                 None => {
-                    return Err(HcSessionFailure::pre_business(HerdrCoreError {
-                        code: "template_not_found".to_owned(),
-                        kind: Some("template_not_found".to_owned()),
-                        message: format!(
+                    return Err(HcSessionFailure::pre_business(HerdrCoreError::new(
+                        "template_not_found",
+                        Some("template_not_found".to_owned()),
+                        format!(
                             "herdr-core template '{}' was not found in templates.list",
                             input.template
                         ),
-                    }));
+                    )));
                 }
                 Some(entry)
                     if entry
@@ -3221,14 +3361,14 @@ pub fn herdr_core_spawn_template_terminal(
                         .is_some_and(|s| !s.is_empty()) =>
                 {
                     let detail = entry["error"].as_str().unwrap_or("invalid template");
-                    return Err(HcSessionFailure::pre_business(HerdrCoreError {
-                        code: "invalid_template".to_owned(),
-                        kind: Some("invalid_template".to_owned()),
-                        message: format!(
+                    return Err(HcSessionFailure::pre_business(HerdrCoreError::new(
+                        "invalid_template",
+                        Some("invalid_template".to_owned()),
+                        format!(
                             "herdr-core template '{}' is unusable: {detail}",
                             input.template
                         ),
-                    }));
+                    )));
                 }
                 Some(_) => {}
             }
@@ -3262,13 +3402,13 @@ pub fn herdr_core_spawn_template_terminal(
                 })
                 .unwrap_or(0);
             if live_managed_count >= max_managed {
-                return Err(HcSessionFailure::pre_business(HerdrCoreError {
-                    code: "core_managed_terminal_limit_exceeded".to_owned(),
-                    kind: Some("core_managed_terminal_limit_exceeded".to_owned()),
-                    message: format!(
+                return Err(HcSessionFailure::pre_business(HerdrCoreError::new(
+                    "core_managed_terminal_limit_exceeded",
+                    Some("core_managed_terminal_limit_exceeded".to_owned()),
+                    format!(
                         "live herdr-mcp managed core terminals ({live_managed_count}) reached cap ({max_managed}); reclaim finished terminals before spawning another"
                     ),
-                }));
+                )));
             }
 
             // 3. Spawn template terminal with first task message; hard-lock
@@ -3330,12 +3470,11 @@ pub fn herdr_core_spawn_template_terminal(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    HcSessionFailure::business_transport(HerdrCoreError {
-                        code: "parse_error".to_owned(),
-                        kind: None,
-                        message: "herdr-core terminal.run response missing terminal address"
-                            .to_owned(),
-                    })
+                    HcSessionFailure::business_transport(HerdrCoreError::new(
+                        "parse_error",
+                        None,
+                        "herdr-core terminal.run response missing terminal address",
+                    ))
                 })?;
 
             let first_message = raw.get("first_message").cloned().unwrap_or(Value::Null);
@@ -3499,26 +3638,26 @@ pub fn herdr_core_reclaim_managed_terminal(
                 .and_then(Value::as_str)
                 == Some(CORE_MANAGED_LABEL_VALUE);
             if !is_managed {
-                return Err(HcSessionFailure::pre_business(HerdrCoreError {
-                    code: "terminal_not_managed".to_owned(),
-                    kind: Some("terminal_not_managed".to_owned()),
-                    message: format!(
+                return Err(HcSessionFailure::pre_business(HerdrCoreError::new(
+                    "terminal_not_managed",
+                    Some("terminal_not_managed".to_owned()),
+                    format!(
                         "refusing to reclaim terminal '{terminal}': missing {CORE_MANAGED_LABEL_KEY}={CORE_MANAGED_LABEL_VALUE} label"
                     ),
-                }));
+                )));
             }
             if let Some(expected_tid) = expected_task_id {
                 let observed_tid = info
                     .pointer(&format!("/labels/{CORE_TASK_ID_LABEL_KEY}"))
                     .and_then(Value::as_str);
                 if observed_tid != Some(expected_tid) {
-                    return Err(HcSessionFailure::pre_business(HerdrCoreError {
-                        code: "terminal_task_mismatch".to_owned(),
-                        kind: Some("terminal_task_mismatch".to_owned()),
-                        message: format!(
+                    return Err(HcSessionFailure::pre_business(HerdrCoreError::new(
+                        "terminal_task_mismatch",
+                        Some("terminal_task_mismatch".to_owned()),
+                        format!(
                             "refusing to reclaim terminal '{terminal}': label {CORE_TASK_ID_LABEL_KEY} does not match task '{expected_tid}'"
                         ),
-                    }));
+                    )));
                 }
             }
 
@@ -3599,7 +3738,7 @@ pub fn inspect_herdr_core_with_client(
                 HcFailurePhase::PreBusinessRpc => "herdr_core_handshake",
                 HcFailurePhase::BusinessRpcTransport => "herdr_core_rpc",
             };
-            json!({
+            let mut payload = json!({
                 "ok": false,
                 "code": failure.error.code,
                 "kind": failure.error.kind,
@@ -3610,7 +3749,16 @@ pub fn inspect_herdr_core_with_client(
                 "delivery_state": delivery_state,
                 "context": "herdr_inspect",
                 "failure_phase": failure_phase,
-            })
+            });
+            if let Some(object) = payload.as_object_mut() {
+                if let Some(detail) = failure.error.detail() {
+                    object.insert("detail".to_owned(), json!(detail));
+                }
+                if let Some(socket_path) = failure.error.socket_path() {
+                    object.insert("socket_path".to_owned(), json!(socket_path));
+                }
+            }
+            payload
         }
     }
 }
@@ -3736,16 +3884,25 @@ fn connect_hc_socket(
     socket_path: &Path,
     timeout: Duration,
 ) -> Result<HcSocketStream, HerdrCoreError> {
-    let stream = std::os::unix::net::UnixStream::connect(socket_path)
-        .map_err(|error| map_hc_io_error(error, socket_path))?;
+    let stream = std::os::unix::net::UnixStream::connect(socket_path).map_err(|error| {
+        let detail = if error.kind() == std::io::ErrorKind::NotFound {
+            "socket_missing"
+        } else {
+            "connect_failed"
+        };
+        map_hc_io_error(error, socket_path).with_session_detail(detail, socket_path)
+    })?;
     // #768: the pinned path is not an identity. Verify the peer's OS
     // credential before the first `hello` byte can be written.
-    verify_hc_peer_uid(&stream, socket_path)?;
+    verify_hc_peer_uid(&stream, socket_path)
+        .map_err(|error| error.with_session_detail("connect_failed", socket_path))?;
     // No read timeout is armed here: `hc_wait_readable` owns the monotonic call
     // budget on the read path, and macOS rejects `setsockopt(SO_RCVTIMEO)` with
     // `EINVAL` once the peer has closed its end (#1124) — a redundant arming
     // call would turn a clean EOF into a connection error.
-    hc_arm_write_timeout(&stream, timeout).map_err(|error| map_hc_io_error(error, socket_path))?;
+    hc_arm_write_timeout(&stream, timeout).map_err(|error| {
+        map_hc_io_error(error, socket_path).with_session_detail("connect_failed", socket_path)
+    })?;
     Ok(stream)
 }
 
@@ -3796,14 +3953,14 @@ fn ensure_hc_peer_uid(
     if peer_uid == current_uid {
         return Ok(());
     }
-    Err(HerdrCoreError {
-        code: "herdr_core_peer_uid_mismatch".to_owned(),
-        kind: Some("peer_uid_mismatch".to_owned()),
-        message: format!(
+    Err(HerdrCoreError::new(
+        "herdr_core_peer_uid_mismatch",
+        Some("peer_uid_mismatch".to_owned()),
+        format!(
             "herdr-core socket {} is served by effective uid {peer_uid}, not this process's effective uid {current_uid}; refusing to negotiate with an unverified peer",
             socket_path.display()
         ),
-    })
+    ))
 }
 
 #[cfg(unix)]
@@ -3857,14 +4014,14 @@ fn hc_peer_pid(stream: &HcSocketStream, socket_path: &Path) -> Result<i32, Herdr
             }
         }
     }
-    Err(HerdrCoreError {
-        code: "herdr_core_peer_pid_unverified".to_owned(),
-        kind: Some("peer_pid_unverified".to_owned()),
-        message: format!(
+    Err(HerdrCoreError::new(
+        "herdr_core_peer_pid_unverified",
+        Some("peer_pid_unverified".to_owned()),
+        format!(
             "cannot verify connected Core peer PID at {}; refusing conditional target binding",
             socket_path.display()
         ),
-    })
+    ))
 }
 
 #[cfg(unix)]
@@ -3943,14 +4100,14 @@ fn hc_peer_credential_is_complete(len: libc::socklen_t) -> bool {
 
 #[cfg(unix)]
 fn hc_peer_uid_unverified(socket_path: &Path, error: &std::io::Error) -> HerdrCoreError {
-    HerdrCoreError {
-        code: "herdr_core_peer_uid_unverified".to_owned(),
-        kind: Some("peer_uid_unverified".to_owned()),
-        message: format!(
+    HerdrCoreError::new(
+        "herdr_core_peer_uid_unverified",
+        Some("peer_uid_unverified".to_owned()),
+        format!(
             "cannot verify the peer effective uid of herdr-core socket {}: {error}; refusing to negotiate with an unverified peer",
             socket_path.display()
         ),
-    }
+    )
 }
 
 #[cfg(not(unix))]
@@ -3958,14 +4115,15 @@ fn connect_hc_socket(
     socket_path: &Path,
     _timeout: Duration,
 ) -> Result<HcSocketStream, HerdrCoreError> {
-    Err(HerdrCoreError {
-        code: "herdr_core_windows_ipc_unverified".to_owned(),
-        kind: None,
-        message: format!(
+    Err(HerdrCoreError::new(
+        "herdr_core_windows_ipc_unverified",
+        None,
+        format!(
             "herdr-core Windows local IPC transport and ACL model are not yet verified ({})",
             socket_path.display()
         ),
-    })
+    )
+    .with_session_detail("connect_failed", socket_path))
 }
 
 fn rpc_call_line(
@@ -3986,11 +4144,8 @@ fn rpc_call_line(
         "method": method,
         "params": params,
     });
-    let mut encoded = serde_json::to_vec(&request).map_err(|error| HerdrCoreError {
-        code: "encode_error".to_owned(),
-        kind: None,
-        message: error.to_string(),
-    })?;
+    let mut encoded = serde_json::to_vec(&request)
+        .map_err(|error| HerdrCoreError::new("encode_error", None, error.to_string()))?;
     encoded.push(b'\n');
     hc_apply_write_budget(stream, socket_path, deadline)?;
     stream
@@ -3998,23 +4153,20 @@ fn rpc_call_line(
         .map_err(|error| map_hc_io_error(error, socket_path))?;
 
     let line = read_hc_line(stream, socket_path, deadline, call_timeout)?;
-    let envelope: Value = serde_json::from_slice(&line).map_err(|error| HerdrCoreError {
-        code: "parse_error".to_owned(),
-        kind: None,
-        message: error.to_string(),
-    })?;
+    let envelope: Value = serde_json::from_slice(&line)
+        .map_err(|error| HerdrCoreError::new("parse_error", None, error.to_string()))?;
 
     // Fail closed on a mismatched or missing id: a reordered/crossed reply must
     // never be reported as the result of this request.
     if envelope.get("id").and_then(Value::as_u64) != Some(id) {
-        return Err(HerdrCoreError {
-            code: "herdr_core_response_id_mismatch".to_owned(),
-            kind: Some("response_id_mismatch".to_owned()),
-            message: format!(
+        return Err(HerdrCoreError::new(
+            "herdr_core_response_id_mismatch",
+            Some("response_id_mismatch".to_owned()),
+            format!(
                 "herdr-core reply for '{method}' carried id {:?}, expected {id}",
                 envelope.get("id").cloned().unwrap_or(Value::Null)
             ),
-        });
+        ));
     }
 
     if let Some(error) = envelope.get("error") {
@@ -4039,11 +4191,7 @@ fn rpc_call_line(
         } else {
             "herdr_core_rpc_error".to_owned()
         };
-        return Err(HerdrCoreError {
-            code,
-            kind,
-            message,
-        });
+        return Err(HerdrCoreError::new(code, kind, message));
     }
 
     Ok(envelope.get("result").cloned().unwrap_or_else(|| json!({})))
@@ -4082,20 +4230,15 @@ fn read_hc_line(
             ) {
                 hc_deadline_exceeded(socket_path, call_timeout)
             } else {
-                HerdrCoreError {
-                    code: "herdr_core_socket_error".to_owned(),
-                    kind: None,
-                    message: error.to_string(),
-                }
+                HerdrCoreError::new("herdr_core_socket_error", None, error.to_string())
             }
         })?;
         if count == 0 {
-            return Err(HerdrCoreError {
-                code: "unexpected_eof".to_owned(),
-                kind: None,
-                message: "herdr-core socket closed before newline-delimited JSON-RPC reply"
-                    .to_owned(),
-            });
+            return Err(HerdrCoreError::new(
+                "unexpected_eof",
+                None,
+                "herdr-core socket closed before newline-delimited JSON-RPC reply",
+            ));
         }
         match chunk[..count].iter().position(|byte| *byte == b'\n') {
             Some(newline) => {
@@ -4114,23 +4257,23 @@ fn read_hc_line(
 }
 
 fn hc_response_too_large() -> HerdrCoreError {
-    HerdrCoreError {
-        code: "response_too_large".to_owned(),
-        kind: None,
-        message: format!("herdr-core reply exceeded {HC_MAX_LINE_BYTES} bytes"),
-    }
+    HerdrCoreError::new(
+        "response_too_large",
+        None,
+        format!("herdr-core reply exceeded {HC_MAX_LINE_BYTES} bytes"),
+    )
 }
 
 fn hc_deadline_exceeded(socket_path: &Path, call_timeout: Duration) -> HerdrCoreError {
-    HerdrCoreError {
-        code: "timeout".to_owned(),
-        kind: Some("timeout".to_owned()),
-        message: format!(
+    HerdrCoreError::new(
+        "timeout",
+        Some("timeout".to_owned()),
+        format!(
             "{}: no complete herdr-core reply within the {:.1}s call budget",
             socket_path.display(),
             call_timeout.as_secs_f64()
         ),
-    }
+    )
 }
 
 /// Wait until the connection answers without blocking, or the deadline passes.
@@ -4200,11 +4343,7 @@ fn map_hc_io_error(error: std::io::Error, socket_path: &Path) -> HerdrCoreError 
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => "timeout",
         _ => "herdr_core_socket_error",
     };
-    HerdrCoreError {
-        code: code.to_owned(),
-        kind: None,
-        message: format!("{}: {error}", socket_path.display()),
-    }
+    HerdrCoreError::new(code, None, format!("{}: {error}", socket_path.display()))
 }
 
 #[cfg(test)]
@@ -4650,6 +4789,302 @@ mod tests {
                 "HC_SESSION {rejected_session:?} must be rejected"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_default_socket_resolves_to_xdg_runtime_dir_not_state_dir() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        let _guard = crate::test_env::lock();
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = [
+            RUNTIME_BACKEND_ENV,
+            "HC_SOCKET",
+            "HC_SESSION",
+            "XDG_RUNTIME_DIR",
+            "XDG_STATE_HOME",
+            "HOME",
+        ]
+        .into_iter()
+        .map(|k| (k, std::env::var_os(k)))
+        .collect();
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            % 1_000_000;
+        let root = PathBuf::from(format!("/tmp/b1172-repro-{}-{nonce}", std::process::id()));
+        let rt_dir = root.join("rt");
+        let st_dir = root.join("st");
+        let hc_rt_dir = rt_dir.join("herdr-core");
+        let hc_st_dir = st_dir.join("herdr-core").join("default");
+        std::fs::create_dir_all(&hc_rt_dir).unwrap();
+        std::fs::create_dir_all(&hc_st_dir).unwrap();
+        // State directory exists (like Linux ~/.local/state/herdr-core/default) with no socket.
+        std::fs::write(hc_st_dir.join("core.json"), r#"{"id":"testcore"}"#).unwrap();
+
+        let expected_socket = hc_rt_dir.join("default.sock");
+        let listener = UnixListener::bind(&expected_socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].clone();
+                let reply = match req["method"].as_str() {
+                    Some("hello") => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "generation": HERDR_CORE_PROTOCOL_GENERATION,
+                            "version": "0.1.23",
+                            "core": { "id": "testcore", "name": "linux-host" },
+                            "framed": false,
+                            "methods": ["hello", "server.status"],
+                            "features": []
+                        }
+                    }),
+                    Some("server.status") => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "live": 1, "finished": 0 }
+                    }),
+                    _ => break,
+                };
+                let mut bytes = serde_json::to_vec(&reply).unwrap();
+                bytes.push(b'\n');
+                let _ = stream.write_all(&bytes);
+            }
+        });
+
+        unsafe {
+            std::env::remove_var(RUNTIME_BACKEND_ENV);
+            std::env::remove_var("HC_SOCKET");
+            std::env::remove_var("HC_SESSION");
+            std::env::set_var("XDG_RUNTIME_DIR", &rt_dir);
+            std::env::set_var("XDG_STATE_HOME", &st_dir);
+            std::env::set_var("HOME", &root);
+        }
+
+        let cfg = Config {
+            runtime_backend: RuntimeBackend::HerdrCore,
+            ..Default::default()
+        };
+        let resolved = resolve_backend_selection(&cfg);
+        let summary = resolved
+            .as_ref()
+            .ok()
+            .and_then(|sel| sel.herdr_core_socket.as_deref())
+            .map(|sock| HerdrCoreClient::new(sock).status_summary());
+
+        unsafe {
+            for (k, v) in saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+
+        let resolved = resolved.unwrap();
+        let summary = summary.unwrap();
+        // Wake the listener thread if our resolver missed the socket so cleanup never hangs.
+        if summary["ok"] != json!(true) {
+            let _ = std::os::unix::net::UnixStream::connect(&expected_socket);
+        }
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            resolved.herdr_core_socket.as_deref(),
+            Some(expected_socket.as_path()),
+            "resolved socket should match $XDG_RUNTIME_DIR/herdr-core/default.sock; summary={summary}"
+        );
+        assert_eq!(summary["ok"], json!(true), "summary={summary}");
+        assert_eq!(summary["version"], json!("0.1.23"));
+        assert_eq!(summary["live_terminals"], json!(1));
+
+        // Precedence: config > HC_SOCKET > XDG_RUNTIME_DIR (default & custom session) > state dir.
+        let custom_session_env = EnvOverrides {
+            runtime_backend: Some("herdr-core".to_owned()),
+            hc_session: Some("work".into()),
+            xdg_runtime_dir: Some(PathBuf::from("/run/user/1000")),
+            xdg_state_home: Some(PathBuf::from("/home/u/.local/state")),
+            home: Some(PathBuf::from("/home/u")),
+            ..EnvOverrides::default()
+        };
+        assert_eq!(
+            resolve_herdr_core_socket_path(None, &custom_session_env).unwrap(),
+            PathBuf::from("/run/user/1000/herdr-core/work.sock")
+        );
+        let hc_socket_env = EnvOverrides {
+            hc_socket: Some(PathBuf::from("/override/env.sock")),
+            ..custom_session_env.clone()
+        };
+        assert_eq!(
+            resolve_herdr_core_socket_path(None, &hc_socket_env).unwrap(),
+            PathBuf::from("/override/env.sock")
+        );
+        let cfg_override = Config {
+            runtime_backend: RuntimeBackend::HerdrCore,
+            runtime_herdr_core_socket: Some("/override/cfg.sock".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_herdr_core_socket_path(Some(&cfg_override), &hc_socket_env).unwrap(),
+            PathBuf::from("/override/cfg.sock")
+        );
+
+        // macOS / unset-XDG_RUNTIME_DIR path stays `<state>/herdr-core/<session>/<session>.sock`.
+        let macos_env = EnvOverrides {
+            runtime_backend: Some("herdr-core".to_owned()),
+            xdg_runtime_dir: None,
+            xdg_state_home: None,
+            home: Some(PathBuf::from("/Users/example")),
+            ..EnvOverrides::default()
+        };
+        assert_eq!(
+            resolve_herdr_core_socket_path(None, &macos_env).unwrap(),
+            PathBuf::from("/Users/example/.local/state/herdr-core/default/default.sock")
+        );
+
+        // Linux `/run/user/<uid>` fallback only triggers when `/run/user/<uid>` is a directory.
+        let run_user_root = PathBuf::from(format!(
+            "/tmp/b1172-run-user-{}-{nonce}",
+            std::process::id()
+        ));
+        let uid0 = run_user_root.join("0");
+        let uid1_file = run_user_root.join("1");
+        std::fs::create_dir_all(&uid0).unwrap();
+        std::fs::write(&uid1_file, b"").unwrap();
+        assert_eq!(linux_run_user_runtime_dir(&run_user_root, 0), Some(uid0));
+        assert_eq!(linux_run_user_runtime_dir(&run_user_root, 1), None);
+        assert_eq!(linux_run_user_runtime_dir(&run_user_root, 2), None);
+        let _ = std::fs::remove_dir_all(&run_user_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_session_failure_reports_phase_detail_and_socket_in_status_and_refusal() {
+        use std::os::unix::net::UnixListener;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            % 1_000_000;
+        let root = PathBuf::from(format!("/tmp/b1172-fail-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. socket_missing: socket path does not exist -> herdr_core_unreachable + socket_missing.
+        let missing_sock = root.join("missing.sock");
+        let missing_str = missing_sock.to_string_lossy().into_owned();
+        let missing_sel = RuntimeBackendSelection {
+            backend: RuntimeBackend::HerdrCore,
+            source: "config",
+            herdr_core_socket: Some(missing_sock.clone()),
+        };
+        let missing_status = HerdrCoreClient::new(&missing_sock).status_summary();
+        assert_eq!(missing_status["code"], json!("herdr_core_unreachable"));
+        assert_eq!(missing_status["detail"], json!("socket_missing"));
+        assert_eq!(missing_status["socket_path"], json!(missing_str));
+
+        let missing_refusal = public_tool_route_for_selection("herdr_inspect", &missing_sel, None)
+            .err()
+            .expect("missing socket must fail closed");
+        assert_eq!(missing_refusal["code"], json!("herdr_core_unreachable"));
+        assert_eq!(missing_refusal["detail"], json!("socket_missing"));
+        assert_eq!(missing_refusal["socket_path"], json!(missing_str));
+        assert_eq!(
+            missing_refusal["failure_phase"],
+            json!("herdr_core_session")
+        );
+        assert!(
+            missing_refusal["message"]
+                .as_str()
+                .unwrap()
+                .contains("socket_missing"),
+            "{missing_refusal}"
+        );
+        assert!(
+            missing_refusal["message"]
+                .as_str()
+                .unwrap()
+                .contains(&missing_str),
+            "{missing_refusal}"
+        );
+
+        let missing_inspect =
+            inspect_herdr_core_with_client(&missing_sel, &HerdrCoreClient::new(&missing_sock));
+        assert_eq!(missing_inspect["code"], json!("herdr_core_unreachable"));
+        assert_eq!(missing_inspect["detail"], json!("socket_missing"));
+        assert_eq!(missing_inspect["socket_path"], json!(missing_str));
+
+        // 2. connect_failed: stale socket file on disk with no listener -> ConnectionRefused.
+        let stale_sock = root.join("stale.sock");
+        let stale_str = stale_sock.to_string_lossy().into_owned();
+        {
+            let _bound = UnixListener::bind(&stale_sock).unwrap();
+        }
+        let stale_sel = RuntimeBackendSelection {
+            backend: RuntimeBackend::HerdrCore,
+            source: "config",
+            herdr_core_socket: Some(stale_sock.clone()),
+        };
+        let stale_status = HerdrCoreClient::new(&stale_sock).status_summary();
+        assert_eq!(stale_status["code"], json!("herdr_core_unreachable"));
+        assert_eq!(stale_status["detail"], json!("connect_failed"));
+        assert_eq!(stale_status["socket_path"], json!(stale_str));
+
+        let stale_refusal = public_tool_route_for_selection("herdr_inspect", &stale_sel, None)
+            .err()
+            .expect("stale socket must fail closed");
+        assert_eq!(stale_refusal["code"], json!("herdr_core_unreachable"));
+        assert_eq!(stale_refusal["detail"], json!("connect_failed"));
+        assert_eq!(stale_refusal["socket_path"], json!(stale_str));
+
+        // 3. handshake_failed: listener accepts, reads the hello request, then drops without replying.
+        let eof_sock = root.join("eof.sock");
+        let eof_str = eof_sock.to_string_lossy().into_owned();
+        let listener = UnixListener::bind(&eof_sock).unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            for _ in 0..2 {
+                if let Ok((stream, _)) = listener.accept() {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    let _ = reader.read_line(&mut line);
+                }
+            }
+        });
+        let eof_sel = RuntimeBackendSelection {
+            backend: RuntimeBackend::HerdrCore,
+            source: "config",
+            herdr_core_socket: Some(eof_sock.clone()),
+        };
+        let eof_status = HerdrCoreClient::new(&eof_sock).status_summary();
+        assert_eq!(eof_status["code"], json!("unexpected_eof"));
+        assert_eq!(eof_status["detail"], json!("handshake_failed"));
+        assert_eq!(eof_status["socket_path"], json!(eof_str));
+
+        let eof_refusal = public_tool_route_for_selection("herdr_inspect", &eof_sel, None)
+            .err()
+            .expect("eof handshake must fail closed");
+        assert_eq!(eof_refusal["code"], json!("unexpected_eof"));
+        assert_eq!(eof_refusal["detail"], json!("handshake_failed"));
+        assert_eq!(eof_refusal["socket_path"], json!(eof_str));
+        assert_eq!(eof_refusal["failure_phase"], json!("herdr_core_session"));
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

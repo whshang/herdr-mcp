@@ -409,11 +409,18 @@ pub fn print_status(
                 .pointer("/herdr_core_session/code")
                 .and_then(Value::as_str)
                 .unwrap_or("unreachable");
+            let detail = runtime_backend_json
+                .pointer("/herdr_core_session/detail")
+                .and_then(Value::as_str);
+            let socket_path = runtime_backend_json
+                .pointer("/herdr_core_session/socket_path")
+                .and_then(Value::as_str);
             println!(
-                "Herdr Core: {} · {} · {}",
+                "Herdr Core: {} · {} · {}{}",
                 if session_ok { "OK" } else { "FAIL" },
                 core_version,
-                reason
+                reason,
+                format_herdr_core_status_failure_suffix(detail, socket_path)
             );
         }
     } else {
@@ -563,24 +570,13 @@ fn print_status_verbose(paths: &RuntimePaths, config: &Config, language: crate::
         && let Some(session) = runtime_backend_json.get("herdr_core_session")
     {
         println!(
-            "{}: ok={} version={} live={} finished={}",
+            "{}: {}",
             language.text(
                 "herdr core session",
                 "Herdr Core 会话",
                 "Herdr Core セッション"
             ),
-            session["ok"].as_bool().unwrap_or(false),
-            session["version"].as_str().unwrap_or("unknown"),
-            session["live_terminals"]
-                .as_u64()
-                .map(|value| value.to_string())
-                .as_deref()
-                .unwrap_or("unknown"),
-            session["finished_terminals"]
-                .as_u64()
-                .map(|value| value.to_string())
-                .as_deref()
-                .unwrap_or("unknown"),
+            format_herdr_core_verbose_session_fields(session),
         );
     }
     println!(
@@ -660,6 +656,75 @@ fn print_status_verbose(paths: &RuntimePaths, config: &Config, language: crate::
         .unwrap_or(false);
     if tui_selected && herdr_core.present {
         println!("{}", crate::herdr_core::warning_line(&herdr_core, language));
+    }
+}
+
+fn format_herdr_core_status_failure_suffix(
+    detail: Option<&str>,
+    socket_path: Option<&str>,
+) -> String {
+    match (detail, socket_path) {
+        (Some(detail), Some(socket_path)) => format!(" ({detail} · {socket_path})"),
+        (Some(detail), None) => format!(" ({detail})"),
+        (None, Some(socket_path)) => format!(" ({socket_path})"),
+        (None, None) => String::new(),
+    }
+}
+
+fn format_herdr_core_verbose_session_fields(session: &Value) -> String {
+    let ok = session["ok"].as_bool().unwrap_or(false);
+    let version = session["version"].as_str().unwrap_or("unknown");
+    let live = session["live_terminals"]
+        .as_u64()
+        .map(|value| value.to_string());
+    let finished = session["finished_terminals"]
+        .as_u64()
+        .map(|value| value.to_string());
+    let base = format!(
+        "ok={ok} version={version} live={} finished={}",
+        live.as_deref().unwrap_or("unknown"),
+        finished.as_deref().unwrap_or("unknown"),
+    );
+    if ok {
+        return base;
+    }
+    let mut extras = Vec::new();
+    if let Some(code) = session["code"].as_str() {
+        extras.push(format!("code={code}"));
+    }
+    if let Some(detail) = session["detail"].as_str() {
+        extras.push(format!("detail={detail}"));
+    }
+    if let Some(socket) = session["socket_path"].as_str() {
+        extras.push(format!("socket={socket}"));
+    }
+    if extras.is_empty() {
+        base
+    } else {
+        format!("{base} {}", extras.join(" "))
+    }
+}
+
+fn format_herdr_core_doctor_failure_label(
+    base_label: &str,
+    code: Option<&str>,
+    detail: Option<&str>,
+    socket_path: Option<&str>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(code) = code {
+        parts.push(format!("code={code}"));
+    }
+    if let Some(detail) = detail {
+        parts.push(format!("detail={detail}"));
+    }
+    if let Some(socket_path) = socket_path {
+        parts.push(format!("socket={socket_path}"));
+    }
+    if parts.is_empty() {
+        base_label.to_owned()
+    } else {
+        format!("{base_label} ({})", parts.join(" "))
     }
 }
 
@@ -896,14 +961,28 @@ pub fn print_doctor(
         runtime_healthy,
     );
     if core_backend_selected {
-        print_check(
-            language.text(
-                "herdr-core session",
-                "herdr-core 会话",
-                "herdr-core セッション",
-            ),
-            core_session_healthy,
+        let base_label = language.text(
+            "herdr-core session",
+            "herdr-core 会话",
+            "herdr-core セッション",
         );
+        if core_session_healthy {
+            print_check(base_label, true);
+        } else {
+            let label = format_herdr_core_doctor_failure_label(
+                base_label,
+                runtime_backend_json
+                    .pointer("/herdr_core_session/code")
+                    .and_then(Value::as_str),
+                runtime_backend_json
+                    .pointer("/herdr_core_session/detail")
+                    .and_then(Value::as_str),
+                runtime_backend_json
+                    .pointer("/herdr_core_session/socket_path")
+                    .and_then(Value::as_str),
+            );
+            print_check(&label, false);
+        }
     }
     print_tui_check(
         language.text(
@@ -4039,6 +4118,36 @@ mod tests {
                 None => std::env::remove_var("HERDR_MCP_RUNTIME_BACKEND"),
             }
         }
+    }
+
+    #[test]
+    fn core_session_failure_formatting_shows_phase_detail_and_socket_path() {
+        let session = json!({
+            "ok": false,
+            "code": "herdr_core_unreachable",
+            "detail": "socket_missing",
+            "socket_path": "/run/user/1000/herdr-core/default.sock",
+        });
+        assert_eq!(
+            format_herdr_core_status_failure_suffix(
+                session["detail"].as_str(),
+                session["socket_path"].as_str(),
+            ),
+            " (socket_missing · /run/user/1000/herdr-core/default.sock)"
+        );
+        assert_eq!(
+            format_herdr_core_verbose_session_fields(&session),
+            "ok=false version=unknown live=unknown finished=unknown code=herdr_core_unreachable detail=socket_missing socket=/run/user/1000/herdr-core/default.sock"
+        );
+        assert_eq!(
+            format_herdr_core_doctor_failure_label(
+                "herdr-core session",
+                session["code"].as_str(),
+                session["detail"].as_str(),
+                session["socket_path"].as_str(),
+            ),
+            "herdr-core session (code=herdr_core_unreachable detail=socket_missing socket=/run/user/1000/herdr-core/default.sock)"
+        );
     }
 
     #[test]
