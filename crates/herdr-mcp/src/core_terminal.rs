@@ -628,17 +628,32 @@ pub(crate) fn list_endpoint(
     socket_path: &Path,
     deadline: Instant,
 ) -> Result<CoreListResult, CoreError> {
+    list_endpoint_with_all(socket_path, None, deadline)
+}
+
+/// Lists terminals from the built-in local Core endpoint (metadata only, no body),
+/// optionally requesting finished terminals via `all: Some(true)`.
+pub(crate) fn list_endpoint_with_all(
+    socket_path: &Path,
+    all: Option<bool>,
+    deadline: Instant,
+) -> Result<CoreListResult, CoreError> {
     if Instant::now() >= deadline {
         return Err(CoreError::deadline_exceeded(
             "overall terminal.list deadline exceeded before contacting the core endpoint",
         ));
     }
     let selection = core_selection(socket_path);
+    let mut params = Map::new();
+    params.insert("limit".to_owned(), json!(HC_TERMINALS_LIST_MAX_ITEMS));
+    if let Some(all) = all {
+        params.insert("all".to_owned(), json!(all));
+    }
     let resp = herdr_core_explicit_readonly_call(
         &selection,
         None,
         CORE_TERMINALS_LIST_METHOD,
-        &json!({ "limit": HC_TERMINALS_LIST_MAX_ITEMS }),
+        &Value::Object(params),
     );
     if resp.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(map_core_rpc_error(&resp, socket_path, deadline, false));
@@ -1085,6 +1100,7 @@ pub(crate) fn handle_search_single(
     let mut matches_truncated = false;
     let mut endpoint_generation_changed = resolved.endpoint_generation_changed;
     let mut previous_endpoint_generation = resolved.previous_endpoint_generation.clone();
+    let mut active_info = resolved.info.clone();
     let searched_panes;
 
     match read_snapshot_for_record(
@@ -1107,6 +1123,7 @@ pub(crate) fn handle_search_single(
             searched_panes = 1usize;
             endpoint_generation_changed = snapshot.endpoint_generation_changed;
             previous_endpoint_generation = snapshot.previous_endpoint_generation.clone();
+            active_info = snapshot.info.clone();
             if !snapshot.complete {
                 truncated_panes += 1;
             }
@@ -1150,12 +1167,18 @@ pub(crate) fn handle_search_single(
         }
     }
 
+    let object_generation = resolved
+        .record
+        .object_generation(&active_info.endpoint_identity);
     let incomplete =
         deadline_exceeded || matches_truncated || truncated_panes > 0 || !errors.is_empty();
     json!({
         "ok": true,
         "runtime": "core",
         "fallback_allowed": false,
+        "endpoint_identity": active_info.endpoint_identity,
+        "endpoint_generation": active_info.endpoint_generation,
+        "object_generation": object_generation,
         "endpoint_generation_changed": endpoint_generation_changed,
         "previous_endpoint_generation": previous_endpoint_generation,
         "query": query,
@@ -1315,6 +1338,8 @@ pub(crate) fn handle_search_endpoint(
         "ok": true,
         "runtime": "core",
         "fallback_allowed": false,
+        "endpoint_identity": listed.info.endpoint_identity,
+        "endpoint_generation": listed.info.endpoint_generation,
         "query": query,
         "case_sensitive": case_sensitive,
         "requested_source": source.as_str(),

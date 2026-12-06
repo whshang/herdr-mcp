@@ -660,11 +660,11 @@ impl HerdrCoreClient {
         self.with_negotiated_session(|hello, _stream| Ok(hello))
     }
 
-    fn handshake_with_phase(&self) -> Result<HerdrCoreHello, HcSessionFailure> {
+    fn handshake_with_phase(&self) -> Result<(HerdrCoreHello, Option<i32>), HcSessionFailure> {
         self.with_negotiated_session_budget_with_phase(
             self.timeout,
             true,
-            |hello, _peer_pid, _stream| Ok(hello),
+            |hello, peer_pid, _stream| Ok((hello, peer_pid)),
         )
     }
 
@@ -1899,8 +1899,8 @@ pub fn herdr_core_local_method_refusal(method: &str) -> Option<(&'static str, &'
 /// `hello.methods` plus the herdr-mcp local method registry, filtered by
 /// `query` (case-insensitive substring, matching the TUI inventory).
 pub fn herdr_core_methods(client: &HerdrCoreClient, query: &str) -> Value {
-    let hello = match client.handshake_with_phase() {
-        Ok(hello) => hello,
+    let (hello, peer_pid) = match client.handshake_with_phase() {
+        Ok(result) => result,
         Err(failure) => {
             return herdr_core_error_json(
                 &failure.error,
@@ -1909,6 +1909,11 @@ pub fn herdr_core_methods(client: &HerdrCoreClient, query: &str) -> Value {
             );
         }
     };
+    let mut target_client = client.clone();
+    if target_client.admitted_peer_pid.is_none() {
+        target_client.admitted_peer_pid = peer_pid;
+    }
+    let target_ref = target_client.advisory_target_ref(hello.core_id.as_deref());
     let needle = query.trim().to_ascii_lowercase();
     let mut methods: Vec<Value> = hello
         .methods
@@ -1965,7 +1970,7 @@ pub fn herdr_core_methods(client: &HerdrCoreClient, query: &str) -> Value {
             "core_id": hello.core_id,
             "core_name": hello.core_name,
             "protocol_generation": hello.generation,
-            "target_ref": client.advisory_target_ref(hello.core_id.as_deref()),
+            "target_ref": target_ref,
             "identity_scope": "advisory hello and Unix socket identity; not an authenticated or pinned process identity",
         },
     })
