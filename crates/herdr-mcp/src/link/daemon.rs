@@ -483,30 +483,75 @@ async fn run_link_daemon_with_options(
         sync_stop_rx,
     );
 
-    let exit = match io.run(stop_rx).await {
+    // RAII unwind/abort cleanup guard: if `io.run` panics or is cancelled inside
+    // single-host mode, abort sibling tasks and break `RuntimeControlLoop`'s
+    // internal polling task so repeated restarts never leak tasks or FDs.
+    struct LinkDaemonCleanupGuard {
+        runtime_control: Option<RuntimeControlLoop>,
+        stop_tx: watch::Sender<bool>,
+        stop_forward_task: Option<tokio::task::JoinHandle<()>>,
+        tailnet_sync_task: Option<TailnetSyncHandle>,
+    }
+
+    impl Drop for LinkDaemonCleanupGuard {
+        fn drop(&mut self) {
+            let _ = self.stop_tx.send(true);
+            if let Some(handle) = self.stop_forward_task.take() {
+                handle.abort();
+            }
+            if let Some(handle) = self.tailnet_sync_task.take() {
+                handle.task.abort();
+            }
+            if let Some(control) = self.runtime_control.take() {
+                control.close();
+            }
+        }
+    }
+
+    let mut cleanup = LinkDaemonCleanupGuard {
+        runtime_control: Some(runtime_control),
+        stop_tx: sync_stop_tx,
+        stop_forward_task: Some(stop_forward_task),
+        tailnet_sync_task,
+    };
+
+    let io_result = io.run(stop_rx).await;
+    let tailnet_sync_task = cleanup.tailnet_sync_task.take();
+    let stop_forward_task = cleanup.stop_forward_task.take();
+    let runtime_control = cleanup.runtime_control.take();
+
+    let exit = match io_result {
         Ok(kind) => kind,
         Err(LinkIoError::Runner(error)) => {
             shutdown_tailnet_sync_task(
-                &sync_stop_tx,
+                &cleanup.stop_tx,
                 tailnet_sync_task,
                 false,
                 final_revocation_sync_timeout,
             )
             .await;
-            stop_forward_task.abort();
-            runtime_control.close();
+            if let Some(task) = stop_forward_task {
+                task.abort();
+            }
+            if let Some(control) = runtime_control {
+                control.close();
+            }
             return Err(format!("herdr-link daemon: runner error: {error:?}"));
         }
         Err(error) => {
             shutdown_tailnet_sync_task(
-                &sync_stop_tx,
+                &cleanup.stop_tx,
                 tailnet_sync_task,
                 false,
                 final_revocation_sync_timeout,
             )
             .await;
-            stop_forward_task.abort();
-            runtime_control.close();
+            if let Some(task) = stop_forward_task {
+                task.abort();
+            }
+            if let Some(control) = runtime_control {
+                control.close();
+            }
             return Err(format!("herdr-link daemon: io error: {error:?}"));
         }
     };
@@ -518,14 +563,18 @@ async fn run_link_daemon_with_options(
     );
     let run_final_revocation_sync = exit == LinkExitKind::AuthRejected;
     shutdown_tailnet_sync_task(
-        &sync_stop_tx,
+        &cleanup.stop_tx,
         tailnet_sync_task,
         run_final_revocation_sync,
         final_revocation_sync_timeout,
     )
     .await;
-    stop_forward_task.abort();
-    runtime_control.close();
+    if let Some(task) = stop_forward_task {
+        task.abort();
+    }
+    if let Some(control) = runtime_control {
+        control.close();
+    }
     Ok(exit)
 }
 

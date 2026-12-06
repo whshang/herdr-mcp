@@ -860,6 +860,112 @@ pub fn run_status() -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Advisory OS lock file guarding single-Link ownership within an instance
+/// config/runtime-control directory (prevents duplicate Link connections on
+/// restart, accidental double-launch, or update handoff).
+pub(crate) const LINK_OWNER_LOCK_FILE: &str = "link-owner.lock";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LinkOwnerInfo {
+    pub(crate) pid: u32,
+    pub(crate) owner: String,
+    pub(crate) workstation_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) port: Option<u16>,
+    pub(crate) acquired_at_ms: u64,
+}
+
+#[derive(Debug)]
+pub(crate) enum LinkOwnerLockStatus {
+    Acquired(LinkOwnerLock),
+    HeldBy(Option<LinkOwnerInfo>),
+}
+
+/// Process-scoped exclusive OS file lock on `<dir>/link-owner.lock`.
+///
+/// The lock file is intentionally never unlinked on drop so all contenders lock
+/// the same inode; the OS kernel releases the lock immediately on drop or crash.
+#[derive(Debug)]
+pub(crate) struct LinkOwnerLock {
+    file: fs::File,
+}
+
+impl LinkOwnerLock {
+    pub(crate) fn path_in_dir(dir: &Path) -> PathBuf {
+        dir.join(LINK_OWNER_LOCK_FILE)
+    }
+
+    pub(crate) fn try_acquire(
+        dir: &Path,
+        owner: &str,
+        workstation_id: &str,
+        port: Option<u16>,
+    ) -> Result<LinkOwnerLockStatus, String> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        if let Err(error) = fs::create_dir_all(dir) {
+            return Err(format!(
+                "cannot create Link owner lock directory {}: {error}",
+                dir.display()
+            ));
+        }
+        let path = Self::path_in_dir(dir);
+        let mut options = fs::OpenOptions::new();
+        options.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path).map_err(|error| {
+            format!(
+                "cannot open Link owner lock file {}: {error}",
+                path.display()
+            )
+        })?;
+        match file.try_lock() {
+            Ok(()) => {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+                    .unwrap_or(0);
+                let info = LinkOwnerInfo {
+                    pid: std::process::id(),
+                    owner: owner.to_owned(),
+                    workstation_id: workstation_id.to_owned(),
+                    port,
+                    acquired_at_ms: now_ms,
+                };
+                if let Ok(encoded) = serde_json::to_vec(&info) {
+                    let _ = file.set_len(0);
+                    let _ = file.seek(SeekFrom::Start(0));
+                    let _ = file.write_all(&encoded);
+                    let _ = file.write_all(b"\n");
+                    let _ = file.flush();
+                }
+                Ok(LinkOwnerLockStatus::Acquired(Self { file }))
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                let mut raw = String::new();
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = file.read_to_string(&mut raw);
+                let holder = serde_json::from_str::<LinkOwnerInfo>(raw.trim()).ok();
+                Ok(LinkOwnerLockStatus::HeldBy(holder))
+            }
+            Err(fs::TryLockError::Error(error)) => Err(format!(
+                "cannot acquire Link owner lock {}: {error}",
+                path.display()
+            )),
+        }
+    }
+}
+
+impl Drop for LinkOwnerLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
