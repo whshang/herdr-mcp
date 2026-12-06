@@ -51,12 +51,17 @@ use crate::config::{
 };
 use crate::core_terminal::{self, CORE_BUILTIN_ALIAS, CORE_REF_PREFIX, CoreEndpointConfig};
 use crate::core_topology;
+use crate::device_refs;
 use crate::exec_sessions::ExecRegistry;
+use crate::mcp_stdio_shim::{
+    self, CrossDeviceClientConfig, CrossDeviceTailnetRouter, RemoteRouteEvidence,
+};
 use crate::mutation;
 use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
-    CORE_STATUS_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD,
-    TERMINAL_SEND_METHOD,
+    CORE_STATUS_METHOD, CORE_TERMINALS_GET_METHOD, CORE_TERMINALS_LIST_METHOD,
+    CORE_TERMINALS_READ_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD,
+    TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
 };
 use crate::projects;
 use crate::rex_terminal;
@@ -73,10 +78,12 @@ use crate::tmux_terminal::{self, ReadSource};
 use crate::tui_terminal::{self, TUI_BUILTIN_ALIAS, TUI_REF_PREFIX, TuiEndpointConfig};
 use crate::utility_exec;
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -942,6 +949,8 @@ pub(crate) struct HmLocalCoreContext {
     pub(crate) config_error: Option<String>,
     pub(crate) tmux_bin_override: Option<PathBuf>,
     pub(crate) state_dir_override: Option<PathBuf>,
+    pub(crate) cross_device_config: Option<CrossDeviceClientConfig>,
+    pub(crate) cross_device_tailnet: Option<Rc<RefCell<CrossDeviceTailnetRouter>>>,
 }
 
 impl HmLocalCoreContext {
@@ -957,6 +966,8 @@ impl HmLocalCoreContext {
                     config_error: Some(error),
                     tmux_bin_override: None,
                     state_dir_override: None,
+                    cross_device_config: None,
+                    cross_device_tailnet: None,
                 };
             }
         };
@@ -971,6 +982,8 @@ impl HmLocalCoreContext {
                     config_error: Some(error),
                     tmux_bin_override: None,
                     state_dir_override: None,
+                    cross_device_config: None,
+                    cross_device_tailnet: None,
                 };
             }
         };
@@ -985,6 +998,8 @@ impl HmLocalCoreContext {
                     config_error: Some(error),
                     tmux_bin_override: None,
                     state_dir_override: None,
+                    cross_device_config: None,
+                    cross_device_tailnet: None,
                 };
             }
         };
@@ -994,6 +1009,10 @@ impl HmLocalCoreContext {
             runtime_adapter::resolve_backend_selection_with_env(Some(&config), explicit, &env).ok();
         let core_config = resolve_builtin_core_config(&config);
         let tui_config = resolve_builtin_tui_config();
+        let cross_device_config = CrossDeviceClientConfig::from_paths_and_config(&paths, &config);
+        let cross_device_tailnet = cross_device_config
+            .as_ref()
+            .map(|_| Rc::new(RefCell::new(CrossDeviceTailnetRouter::new_production())));
         Self {
             terminals: config.terminals,
             core_config,
@@ -1002,6 +1021,8 @@ impl HmLocalCoreContext {
             config_error: None,
             tmux_bin_override: None,
             state_dir_override: None,
+            cross_device_config,
+            cross_device_tailnet,
         }
     }
 
@@ -1037,6 +1058,8 @@ impl HmLocalCoreContext {
             config_error: None,
             tmux_bin_override: None,
             state_dir_override: None,
+            cross_device_config: None,
+            cross_device_tailnet: None,
         }
     }
 
@@ -1075,7 +1098,20 @@ impl HmLocalCoreContext {
             config_error: None,
             tmux_bin_override,
             state_dir_override: None,
+            cross_device_config: None,
+            cross_device_tailnet: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_cross_device(
+        mut self,
+        cfg: CrossDeviceClientConfig,
+        router: CrossDeviceTailnetRouter,
+    ) -> Self {
+        self.cross_device_config = Some(cfg);
+        self.cross_device_tailnet = Some(Rc::new(RefCell::new(router)));
+        self
     }
 }
 
@@ -2280,14 +2316,14 @@ fn handle_ls(
         None => {
             if let Some(dev) = on_device {
                 let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
-                return cross_device_unsupported_response(
-                    "ls",
+                return handle_remote_ls(
                     &resolved,
                     None,
-                    "all",
-                    None,
+                    show_all,
+                    limit,
                     &resolved.normalized_device,
                     format,
+                    ctx,
                 );
             }
             (None, None)
@@ -2337,8 +2373,8 @@ fn handle_ls(
                     ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::InlinePrefix);
                 if local_sel.is_empty() {
                     let canonical = format!("{}/", resolved.normalized_device);
-                    return cross_device_unsupported_response(
-                        "ls", &resolved, None, "all", None, &canonical, format,
+                    return handle_remote_ls(
+                        &resolved, None, show_all, limit, &canonical, format, ctx,
                     );
                 }
                 if let Err(reason) = validate_terminal_endpoint_alias(local_sel, "endpoint") {
@@ -2354,14 +2390,14 @@ fn handle_ls(
                     );
                 }
                 let canonical = format!("{}/{local_sel}", resolved.normalized_device);
-                return cross_device_unsupported_response(
-                    "ls",
+                return handle_remote_ls(
                     &resolved,
                     Some(local_sel),
-                    "endpoint",
-                    Some(local_sel),
+                    show_all,
+                    limit,
                     &canonical,
                     format,
+                    ctx,
                 );
             }
 
@@ -2380,14 +2416,14 @@ fn handle_ls(
                 }
                 let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
                 let canonical = format!("{}/{local_sel}", resolved.normalized_device);
-                return cross_device_unsupported_response(
-                    "ls",
+                return handle_remote_ls(
                     &resolved,
                     Some(local_sel),
-                    "endpoint",
-                    Some(local_sel),
+                    show_all,
+                    limit,
                     &canonical,
                     format,
+                    ctx,
                 );
             }
 
@@ -2671,28 +2707,16 @@ fn handle_get(
     }
 
     let Some(raw_target) = raw_target else {
-        if let Some(dev) = on_device {
-            let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
-            return cross_device_unsupported_response(
-                "get",
-                &resolved,
-                None,
-                "none",
-                endpoint_flag.as_deref(),
-                &resolved.normalized_device,
-                format,
-            );
-        }
         return usage_error_response(
             "get",
-            None,
+            on_device,
             "'hm get' requires a terminal target",
-            "Usage: hm get <target> (e.g. 'hm get t7', 'hm get tui:w1:p1', 'hm get tmux:%0', 'hm get rex:session:<uuid>/block:<uuid>')",
+            "Usage: hm get <target> (e.g. 'hm get t7', 'hm get tui:w1:p1', 'hm get <device>/t7', 'hm --on <device> get t7')",
             format,
         );
     };
 
-    let target = match parse_single_target_for_verb(
+    let target = match parse_single_target_maybe_remote(
         "get",
         &raw_target,
         on_device,
@@ -2700,7 +2724,16 @@ fn handle_get(
         ctx,
         format,
     ) {
-        Ok(target) => target,
+        Ok(SingleTargetDispatch::Local(target)) => target,
+        Ok(SingleTargetDispatch::Remote(remote)) => {
+            return handle_remote_get(
+                &remote,
+                endpoint_flag.as_deref(),
+                expected_generation.as_deref(),
+                format,
+                ctx,
+            );
+        }
         Err(resp) => return resp,
     };
 
@@ -3006,28 +3039,16 @@ fn handle_read(
     }
 
     let Some(raw_target) = raw_target else {
-        if let Some(dev) = on_device {
-            let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
-            return cross_device_unsupported_response(
-                "read",
-                &resolved,
-                None,
-                "none",
-                endpoint_flag.as_deref(),
-                &resolved.normalized_device,
-                format,
-            );
-        }
         return usage_error_response(
             "read",
-            None,
+            on_device,
             "'hm read' requires a terminal target",
-            "Usage: hm read <target> [--history] (e.g. 'hm read t7', 'hm read tui:w1:p1', 'hm read tmux:%0')",
+            "Usage: hm read <target> [--history] (e.g. 'hm read t7', 'hm read <device>/t7', 'hm --on <device> read t7')",
             format,
         );
     };
 
-    let target = match parse_single_target_for_verb(
+    let target = match parse_single_target_maybe_remote(
         "read",
         &raw_target,
         on_device,
@@ -3035,7 +3056,19 @@ fn handle_read(
         ctx,
         format,
     ) {
-        Ok(target) => target,
+        Ok(SingleTargetDispatch::Local(target)) => target,
+        Ok(SingleTargetDispatch::Remote(remote)) => {
+            return handle_remote_read(
+                &remote,
+                endpoint_flag.as_deref(),
+                history,
+                lines,
+                max_bytes,
+                expected_generation.as_deref(),
+                format,
+                ctx,
+            );
+        }
         Err(resp) => return resp,
     };
 
@@ -3809,19 +3842,6 @@ fn handle_schema(
     format: OutputFormat,
     ctx: &HmLocalCoreContext,
 ) -> HmResponse {
-    if let Some(dev) = on_device {
-        let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
-        return cross_device_unsupported_response(
-            "schema",
-            &resolved,
-            None,
-            "none",
-            None,
-            &resolved.normalized_device,
-            format,
-        );
-    }
-
     let mut query: Option<String> = None;
     let mut index = 0usize;
     let mut after_double_dash = false;
@@ -3836,7 +3856,7 @@ fn handle_schema(
             if query.is_some() {
                 return usage_error_response(
                     "schema",
-                    None,
+                    on_device,
                     "duplicate query argument for 'hm schema'",
                     "Usage: hm schema [query]",
                     format,
@@ -3845,7 +3865,7 @@ fn handle_schema(
             let Some(val) = rest.get(index + 1) else {
                 return usage_error_response(
                     "schema",
-                    None,
+                    on_device,
                     "'--query' requires a filter string",
                     "Usage: hm schema [--query <filter>]",
                     format,
@@ -3859,7 +3879,7 @@ fn handle_schema(
             if query.is_some() {
                 return usage_error_response(
                     "schema",
-                    None,
+                    on_device,
                     "duplicate query argument for 'hm schema'",
                     "Usage: hm schema [query]",
                     format,
@@ -3872,7 +3892,7 @@ fn handle_schema(
         if !after_double_dash && arg.starts_with('-') {
             return usage_error_response(
                 "schema",
-                None,
+                on_device,
                 format!(
                     "unknown option '{}' for 'hm schema'",
                     sanitize_for_message(arg)
@@ -3884,7 +3904,7 @@ fn handle_schema(
         if query.is_some() {
             return usage_error_response(
                 "schema",
-                None,
+                on_device,
                 "too many positional arguments for 'hm schema'",
                 "Usage: hm schema [query]",
                 format,
@@ -3892,6 +3912,11 @@ fn handle_schema(
         }
         query = Some(arg.to_owned());
         index += 1;
+    }
+
+    if let Some(dev) = on_device {
+        let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+        return handle_remote_schema(&resolved, query.as_deref().unwrap_or(""), format, ctx);
     }
 
     let socket_path =
@@ -3991,22 +4016,10 @@ fn handle_status(
     format: OutputFormat,
     ctx: &HmLocalCoreContext,
 ) -> HmResponse {
-    if let Some(dev) = on_device {
-        let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
-        return cross_device_unsupported_response(
-            "status",
-            &resolved,
-            None,
-            "none",
-            None,
-            &resolved.normalized_device,
-            format,
-        );
-    }
     if let Some(unexpected) = rest.first() {
         return usage_error_response(
             "status",
-            None,
+            on_device,
             format!(
                 "unexpected argument '{}' for 'hm status'",
                 sanitize_for_message(unexpected)
@@ -4014,6 +4027,10 @@ fn handle_status(
             "Usage: hm status [--json]",
             format,
         );
+    }
+    if let Some(dev) = on_device {
+        let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+        return handle_remote_status(&resolved, format, ctx);
     }
 
     let socket_path =
@@ -4329,6 +4346,9 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         "unsupported"
         | "runtime_capability_unsupported"
         | "capability_unsupported"
+        | "edge_credential_unsupported"
+        | "device_revoked"
+        | "device_suspended"
         | "herdr_core_method_prohibited"
         | "herdr_core_peer_uid_mismatch"
         | "herdr_core_peer_uid_unverified"
@@ -4380,6 +4400,7 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "connection_lost"
         | "response_lost"
         | "stream_interrupted"
+        | "device_inventory_unavailable"
         | "invalid_runtime_response" => exit_code::DELIVERY_UNKNOWN_OR_TRANSPORT,
 
         // 5: local CLI/runtime config or active-runtime ownership unavailable
@@ -4433,6 +4454,27 @@ fn default_next_step(code: &str, delivery_state: Option<&str>) -> String {
     match code {
         "unsupported" | "runtime_capability_unsupported" | "capability_unsupported" => {
             "This operation is not supported by the current runtime or backend; no fallback was attempted. Run 'hm --help' or 'hm doctor' to inspect supported capabilities.".to_owned()
+        }
+        "edge_credential_unsupported" => {
+            "Enroll this device with 'herdr-mcp worker connect' (or restore its Edge device credential) to run cross-device reads; local fallback is forbidden.".to_owned()
+        }
+        "device_not_found" => {
+            "Run 'herdr-mcp device list' to inspect enrolled herdr-mcp devices (only enrolled devices are valid targets; local fallback is forbidden).".to_owned()
+        }
+        "device_ambiguous" => {
+            "Disambiguate the target using its canonical 'dev_...' device_id from 'herdr-mcp device list'.".to_owned()
+        }
+        "device_offline" | "device_paused" | "device_unavailable" => {
+            "Verify the target device's herdr-mcp Link is online and enabled before retrying; local fallback is forbidden.".to_owned()
+        }
+        "device_revoked" | "device_suspended" => {
+            "Target device authorization is revoked or suspended; inspect 'herdr-mcp device list' before re-enrolling.".to_owned()
+        }
+        "device_ref_conflict" => {
+            "Pass a target or opaque reference belonging to the selected device; never mix refs across devices.".to_owned()
+        }
+        "device_inventory_unavailable" => {
+            "Check Edge connectivity and device credentials, then retry; local fallback is forbidden.".to_owned()
         }
         "readonly_mode" => {
             "Unset HERDR_MCP_READONLY (or set it to 0) to allow mutating operations.".to_owned()
@@ -4576,6 +4618,9 @@ fn render_error_text(payload: &Value) -> String {
     }
     if let Some(target) = payload.get("target").and_then(Value::as_str) {
         out.push_str(&format!("  target: {target}\n"));
+    }
+    if let Some(device_line) = format_remote_device_text_line(payload) {
+        out.push_str(&format!("  {device_line}\n"));
     }
     if let Some(runtime) = payload.get("runtime").and_then(Value::as_str) {
         out.push_str(&format!("  runtime: {runtime}\n"));
@@ -4785,6 +4830,9 @@ fn render_ls_text(payload: &Value) -> String {
             total_count
         )
     };
+    if let Some(device_line) = format_remote_device_text_line(payload) {
+        out.push_str(&format!("{device_line}\n"));
+    }
     if endpoints.len() > 1 {
         for ep in endpoints {
             let kind = ep
@@ -4941,6 +4989,9 @@ fn render_get_text(payload: &Value) -> String {
     if requested != canonical {
         out.push_str(&format!("requested_target: {requested}\n"));
     }
+    if let Some(device_line) = format_remote_device_text_line(payload) {
+        out.push_str(&format!("{device_line}\n"));
+    }
     out.push_str(&format!("runtime: {runtime}\n"));
     if let Some(alias) = backend_instance {
         out.push_str(&format!("backend_instance: {alias}\n"));
@@ -5008,6 +5059,9 @@ fn render_read_text(payload: &Value) -> String {
     let mut out = format!(
         "# target={canonical} requested={requested} runtime={runtime} endpoint_identity={endpoint_id} object_generation={object_gen} status={status} lines={lines} bytes={bytes}\n"
     );
+    if let Some(device_line) = format_remote_device_text_line(payload) {
+        out.push_str(&format!("# {device_line}\n"));
+    }
     if data
         .and_then(|d| d.get("endpoint_generation_changed"))
         .and_then(Value::as_bool)
@@ -5118,6 +5172,9 @@ fn render_schema_text(payload: &Value) -> String {
         "runtime={runtime} endpoint_identity={endpoint_id} endpoint_generation={endpoint_gen} methods={}\n",
         methods.len()
     );
+    if let Some(device_line) = format_remote_device_text_line(payload) {
+        out.push_str(&format!("{device_line}\n"));
+    }
     if let Some(projection) = data
         .and_then(|d| d.get("capability_projection"))
         .and_then(Value::as_str)
@@ -5194,6 +5251,9 @@ fn render_status_text(payload: &Value) -> String {
         .unwrap_or(false);
 
     let mut out = String::new();
+    if let Some(device_line) = format_remote_device_text_line(payload) {
+        out.push_str(&format!("{device_line}\n"));
+    }
     out.push_str(&format!("runtime: {runtime}\n"));
     out.push_str(&format!("endpoint_identity: {endpoint_id}\n"));
     out.push_str(&format!("endpoint_generation: {endpoint_gen}\n"));
@@ -6733,6 +6793,2018 @@ fn render_exec_text(payload: &Value) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// H1-5: Cross-device read-only verbs (`ls`, `get`, `read`, `schema`, `status`)
+//
+// Reuses:
+// - Source identity: `CrossDeviceClientConfig::from_paths_and_config`
+//   (`paths::RuntimePaths::discover`, `config::Config::read_only_for_instance`,
+//   `config::normalize_device_id`, `worker::stored_bootstrap_credential`,
+//   `contract::identity`, `device_refs::decode_device_ref`).
+// - Device inventory: `mcp_stdio_shim::fetch_cross_device_inventory`
+//   (`mcp_stdio_shim::build_edge_client`, `mcp_stdio_shim::edge_headers`,
+//   `mcp_stdio_shim::forward_edge_devices` -> Edge `GET /devices`).
+// - Direct (tailnet) / Edge routes: `mcp_stdio_shim::call_cross_device_readonly_rpc`
+//   (`mcp_stdio_shim::forward_tailnet_or_edge` -> `TailnetRouter`,
+//   `ensure_peer_session`, `issue_direct_token`, `verify_peer_handshake`,
+//   `post_tailnet_json`, `forward_edge_mcp`, `verify_upstream_response`).
+//
+// Invariants:
+// - Enrolled herdr-mcp devices only (never SSH profiles or hostnames).
+// - Offline, unknown, ambiguous, paused, suspended, or revoked devices fail
+//   closed with `delivery_state: "not_delivered"`, `fallback_allowed: false`,
+//   zero local calls, and zero remote MCP calls.
+// - Reads work on all terminals on the target device (no creation receipt gate).
+// - Direct (tailnet) and Edge routes emit one shared `hm` output contract with
+//   auditable `target_device`, `source_device`, and `route` metadata.
+// - Writes with `--on` stay `unsupported` (never routed here).
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemoteSingleTarget {
+    device: ResolvedDeviceSelector,
+    local_target: String,
+    target_namespace: &'static str,
+    canonical_target: String,
+}
+
+enum SingleTargetDispatch {
+    Local(LocalSingleTarget),
+    Remote(RemoteSingleTarget),
+}
+
+fn validate_remote_endpoint_namespace_compat(
+    command: &str,
+    raw_target: &str,
+    target_namespace: &str,
+    endpoint_flag: Option<&str>,
+    format: OutputFormat,
+) -> Result<(), HmResponse> {
+    let Some(ep) = endpoint_flag else {
+        return Ok(());
+    };
+    let conflict = match target_namespace {
+        "short" | "core" => ep != CORE_BUILTIN_ALIAS,
+        "tui" => ep != TUI_BUILTIN_ALIAS,
+        "tmux" | "rex" => ep == CORE_BUILTIN_ALIAS || ep == TUI_BUILTIN_ALIAS,
+        _ => false,
+    };
+    if conflict {
+        return Err(invalid_target_response(
+            command,
+            Some(raw_target),
+            format!(
+                "conflicting target hints: '--endpoint {}' does not match target '{}'",
+                sanitize_for_message(ep),
+                sanitize_for_message(raw_target)
+            ),
+            "Omit '--endpoint' or pass the endpoint alias that matches the target namespace.",
+            format,
+        ));
+    }
+    Ok(())
+}
+
+fn parse_single_target_maybe_remote(
+    command: &str,
+    raw: &str,
+    on_device: Option<&str>,
+    endpoint_flag: Option<&str>,
+    ctx: &HmLocalCoreContext,
+    format: OutputFormat,
+) -> Result<SingleTargetDispatch, HmResponse> {
+    let parsed = match ParsedTarget::parse(raw, on_device) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return Err(invalid_target_response(
+                command,
+                Some(&err.raw),
+                err.message,
+                err.next_step,
+                format,
+            ));
+        }
+    };
+    let namespace = classify_target_namespace(&parsed.local);
+    if let Some(resolved_dev) = parsed.resolved_device() {
+        validate_remote_endpoint_namespace_compat(command, raw, namespace, endpoint_flag, format)?;
+        return Ok(SingleTargetDispatch::Remote(RemoteSingleTarget {
+            device: resolved_dev,
+            local_target: parsed.local,
+            target_namespace: namespace,
+            canonical_target: parsed.canonical,
+        }));
+    }
+    parse_single_target_for_verb(command, raw, None, endpoint_flag, ctx, format)
+        .map(SingleTargetDispatch::Local)
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedInventoryDevice {
+    device_id: String,
+    name: String,
+    authorization: String,
+    scheduling: String,
+    connection: String,
+    health: String,
+    runtime_version: Option<String>,
+    runtime_generation: Option<String>,
+    last_seen_at_ms: Option<u64>,
+}
+
+impl ResolvedInventoryDevice {
+    fn from_json(item: &Value) -> Option<Self> {
+        let obj = item.as_object()?;
+        let raw_id = obj.get("device_id").and_then(Value::as_str)?;
+        let device_id = normalize_device_id(raw_id).ok()?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&device_id)
+            .to_owned();
+        let authorization = obj
+            .get("authorization")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        let scheduling = obj
+            .get("scheduling")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        let connection = obj
+            .get("connection")
+            .and_then(Value::as_str)
+            .unwrap_or("offline")
+            .to_owned();
+        let health = obj
+            .get("health")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        let runtime_version = obj
+            .get("runtime_version")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let runtime_generation = obj
+            .get("runtime_generation")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let last_seen_at_ms = obj.get("last_seen_at_ms").and_then(Value::as_u64);
+        Some(Self {
+            device_id,
+            name,
+            authorization,
+            scheduling,
+            connection,
+            health,
+            runtime_version,
+            runtime_generation,
+            last_seen_at_ms,
+        })
+    }
+
+    fn matches_name(&self, item: &Value, selector: &str) -> bool {
+        if self.name == selector {
+            return true;
+        }
+        item.get("aliases")
+            .and_then(Value::as_array)
+            .is_some_and(|aliases| aliases.iter().any(|alias| alias.as_str() == Some(selector)))
+    }
+
+    fn target_device_json(
+        &self,
+        selector: &ResolvedDeviceSelector,
+        route: Option<&RemoteRouteEvidence>,
+    ) -> Value {
+        json!({
+            "device_id": self.device_id,
+            "name": self.name,
+            "selector": selector.raw_device,
+            "selector_kind": selector.kind.as_str(),
+            "selector_source": selector.source.as_str(),
+            "authorization": self.authorization,
+            "scheduling": self.scheduling,
+            "connection": self.connection,
+            "health": self.health,
+            "runtime_version": self.runtime_version,
+            "runtime_generation": self.runtime_generation,
+            "last_seen_at_ms": self.last_seen_at_ms,
+            "verified_peer_instance": route.and_then(|r| r.peer_instance.clone()),
+            "verified_peer_runtime_generation": route.and_then(|r| r.peer_runtime_generation.clone()),
+        })
+    }
+}
+
+fn resolved_selector_json(
+    selector: &ResolvedDeviceSelector,
+    local_target: Option<&str>,
+    target_namespace: &'static str,
+    endpoint_hint: Option<&str>,
+    canonical_target: &str,
+) -> Value {
+    json!({
+        "device": selector.normalized_device,
+        "raw_device": selector.raw_device,
+        "device_selector_kind": selector.kind.as_str(),
+        "selector_source": selector.source.as_str(),
+        "local_target": local_target,
+        "target_namespace": target_namespace,
+        "endpoint": endpoint_hint,
+        "canonical_target": canonical_target,
+    })
+}
+
+fn source_device_json(cfg: &CrossDeviceClientConfig) -> Value {
+    json!({
+        "device_id": cfg.source_device_id,
+        "instance": cfg.source_instance,
+    })
+}
+
+fn route_evidence_json(route: Option<&RemoteRouteEvidence>) -> Value {
+    match route {
+        Some(r) => json!({
+            "transport": r.transport.as_str(),
+            "fallback_from_tailnet": r.fallback_from_tailnet,
+            "local_fallback_allowed": false,
+        }),
+        None => json!({
+            "transport": "none",
+            "fallback_from_tailnet": false,
+            "local_fallback_allowed": false,
+        }),
+    }
+}
+
+fn cross_device_credential_refusal(
+    command: &str,
+    selector: &ResolvedDeviceSelector,
+    local_target: Option<&str>,
+    target_namespace: &'static str,
+    endpoint_hint: Option<&str>,
+    canonical_target: &str,
+    format: OutputFormat,
+) -> HmResponse {
+    let raw = json!({
+        "ok": false,
+        "code": "edge_credential_unsupported",
+        "runtime": "hm",
+        "delivery_state": "not_delivered",
+        "retryable": false,
+        "fallback_allowed": false,
+        "message": format!(
+            "cannot route 'hm {command}' to '{}': enrolled herdr-mcp Edge identity/credential is unavailable; local fallback is forbidden",
+            sanitize_for_message(&selector.normalized_device)
+        ),
+        "data": {
+            "reason": "cross_device_credential_unavailable",
+            "resolved_selector": resolved_selector_json(
+                selector,
+                local_target,
+                target_namespace,
+                endpoint_hint,
+                canonical_target,
+            ),
+            "target_device": {
+                "device_id": (selector.kind == DeviceSelectorKind::DeviceId).then_some(selector.normalized_device.as_str()),
+                "name": (selector.kind == DeviceSelectorKind::DeviceName).then_some(selector.raw_device.as_str()),
+                "selector": selector.raw_device,
+                "selector_kind": selector.kind.as_str(),
+                "selector_source": selector.source.as_str(),
+                "status": "unverified",
+            },
+            "route": route_evidence_json(None),
+        }
+    });
+    project_tool_response(command, Some(canonical_target), raw, format)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_enrolled_target_device<'a>(
+    command: &str,
+    selector: &ResolvedDeviceSelector,
+    local_target: Option<&str>,
+    target_namespace: &'static str,
+    endpoint_hint: Option<&str>,
+    canonical_target: &str,
+    format: OutputFormat,
+    ctx: &'a HmLocalCoreContext,
+) -> Result<(&'a CrossDeviceClientConfig, ResolvedInventoryDevice), HmResponse> {
+    let Some(cfg) = ctx.cross_device_config.as_ref() else {
+        return Err(cross_device_credential_refusal(
+            command,
+            selector,
+            local_target,
+            target_namespace,
+            endpoint_hint,
+            canonical_target,
+            format,
+        ));
+    };
+
+    let inventory = match mcp_stdio_shim::fetch_cross_device_inventory(cfg) {
+        Ok(payload) => payload,
+        Err(err) => {
+            let raw = json!({
+                "ok": false,
+                "code": err.code,
+                "runtime": "hm",
+                "delivery_state": err.delivery_state,
+                "retryable": err.retryable,
+                "fallback_allowed": false,
+                "message": format!(
+                    "cannot resolve target device '{}' from herdr-mcp device inventory: {}; local fallback is forbidden",
+                    sanitize_for_message(&selector.normalized_device),
+                    err.message
+                ),
+                "data": {
+                    "resolved_selector": resolved_selector_json(
+                        selector,
+                        local_target,
+                        target_namespace,
+                        endpoint_hint,
+                        canonical_target,
+                    ),
+                    "source_device": source_device_json(cfg),
+                    "target_device": {
+                        "device_id": (selector.kind == DeviceSelectorKind::DeviceId).then_some(selector.normalized_device.as_str()),
+                        "name": (selector.kind == DeviceSelectorKind::DeviceName).then_some(selector.raw_device.as_str()),
+                        "selector": selector.raw_device,
+                        "selector_kind": selector.kind.as_str(),
+                        "selector_source": selector.source.as_str(),
+                        "status": "inventory_unavailable",
+                    },
+                    "route": route_evidence_json(None),
+                }
+            });
+            return Err(project_tool_response(
+                command,
+                Some(canonical_target),
+                raw,
+                format,
+            ));
+        }
+    };
+
+    if inventory.get("ok").and_then(Value::as_bool) != Some(true) {
+        let code = inventory
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("device_inventory_unavailable");
+        let msg = inventory
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Edge device inventory returned ok=false");
+        let raw = json!({
+            "ok": false,
+            "code": code,
+            "runtime": "hm",
+            "delivery_state": "not_delivered",
+            "retryable": false,
+            "fallback_allowed": false,
+            "message": format!(
+                "cannot resolve target device '{}': {msg}; local fallback is forbidden",
+                sanitize_for_message(&selector.normalized_device)
+            ),
+            "data": {
+                "resolved_selector": resolved_selector_json(
+                    selector,
+                    local_target,
+                    target_namespace,
+                    endpoint_hint,
+                    canonical_target,
+                ),
+                "source_device": source_device_json(cfg),
+                "route": route_evidence_json(None),
+            }
+        });
+        return Err(project_tool_response(
+            command,
+            Some(canonical_target),
+            raw,
+            format,
+        ));
+    }
+
+    let Some(raw_devices) = inventory.get("devices").and_then(Value::as_array) else {
+        let raw = json!({
+            "ok": false,
+            "code": "invalid_runtime_response",
+            "runtime": "hm",
+            "delivery_state": "unknown",
+            "retryable": false,
+            "fallback_allowed": false,
+            "message": "herdr-mcp device inventory response missing 'devices' array; local fallback is forbidden",
+            "data": {
+                "source_device": source_device_json(cfg),
+                "route": route_evidence_json(None),
+            }
+        });
+        return Err(project_tool_response(
+            command,
+            Some(canonical_target),
+            raw,
+            format,
+        ));
+    };
+
+    let mut matches: Vec<ResolvedInventoryDevice> = Vec::new();
+    for item in raw_devices {
+        let Some(dev) = ResolvedInventoryDevice::from_json(item) else {
+            continue;
+        };
+        let hit = match selector.kind {
+            DeviceSelectorKind::DeviceId => dev.device_id == selector.normalized_device,
+            DeviceSelectorKind::DeviceName => dev.matches_name(item, &selector.raw_device),
+        };
+        if hit {
+            matches.push(dev);
+        }
+    }
+
+    if matches.is_empty() {
+        let raw = json!({
+            "ok": false,
+            "code": "device_not_found",
+            "runtime": "hm",
+            "delivery_state": "not_delivered",
+            "retryable": false,
+            "fallback_allowed": false,
+            "message": format!(
+                "target device '{}' is not an enrolled herdr-mcp device; local fallback is forbidden",
+                sanitize_for_message(&selector.normalized_device)
+            ),
+            "data": {
+                "resolved_selector": resolved_selector_json(
+                    selector,
+                    local_target,
+                    target_namespace,
+                    endpoint_hint,
+                    canonical_target,
+                ),
+                "source_device": source_device_json(cfg),
+                "target_device": {
+                    "device_id": Value::Null,
+                    "name": Value::Null,
+                    "selector": selector.raw_device,
+                    "selector_kind": selector.kind.as_str(),
+                    "selector_source": selector.source.as_str(),
+                    "status": "not_found",
+                },
+                "route": route_evidence_json(None),
+            }
+        });
+        return Err(project_tool_response(
+            command,
+            Some(canonical_target),
+            raw,
+            format,
+        ));
+    }
+
+    if matches.len() > 1 {
+        let candidates: Vec<Value> = matches
+            .iter()
+            .map(|dev| {
+                json!({
+                    "device_id": dev.device_id,
+                    "name": dev.name,
+                    "connection": dev.connection,
+                })
+            })
+            .collect();
+        let raw = json!({
+            "ok": false,
+            "code": "device_ambiguous",
+            "runtime": "hm",
+            "delivery_state": "not_delivered",
+            "retryable": false,
+            "fallback_allowed": false,
+            "message": format!(
+                "target device selector '{}' matches {} enrolled herdr-mcp devices; specify a canonical 'dev_...' device_id",
+                sanitize_for_message(&selector.raw_device),
+                matches.len()
+            ),
+            "data": {
+                "resolved_selector": resolved_selector_json(
+                    selector,
+                    local_target,
+                    target_namespace,
+                    endpoint_hint,
+                    canonical_target,
+                ),
+                "source_device": source_device_json(cfg),
+                "candidate_devices": candidates,
+                "target_device": {
+                    "device_id": Value::Null,
+                    "name": Value::Null,
+                    "selector": selector.raw_device,
+                    "selector_kind": selector.kind.as_str(),
+                    "selector_source": selector.source.as_str(),
+                    "status": "ambiguous",
+                },
+                "route": route_evidence_json(None),
+            }
+        });
+        return Err(project_tool_response(
+            command,
+            Some(canonical_target),
+            raw,
+            format,
+        ));
+    }
+
+    let target = matches.remove(0);
+    let refusal: Option<(&'static str, String)> = if target.authorization == "revoked" {
+        Some((
+            "device_revoked",
+            format!(
+                "target device '{}' ({}) is revoked; local fallback is forbidden",
+                target.device_id, target.name
+            ),
+        ))
+    } else if target.authorization == "suspended" {
+        Some((
+            "device_suspended",
+            format!(
+                "target device '{}' ({}) is suspended; local fallback is forbidden",
+                target.device_id, target.name
+            ),
+        ))
+    } else if target.scheduling != "enabled" {
+        Some((
+            "device_paused",
+            format!(
+                "target device '{}' ({}) has scheduling '{}'; local fallback is forbidden",
+                target.device_id, target.name, target.scheduling
+            ),
+        ))
+    } else if target.connection != "online" {
+        Some((
+            "device_offline",
+            format!(
+                "target device '{}' ({}) is {} (not online); local fallback is forbidden",
+                target.device_id, target.name, target.connection
+            ),
+        ))
+    } else {
+        None
+    };
+
+    if let Some((code, message)) = refusal {
+        let audited_target = match local_target {
+            Some(local) => format!("{}/{local}", target.device_id),
+            None => target.device_id.clone(),
+        };
+        let raw = json!({
+            "ok": false,
+            "code": code,
+            "runtime": "hm",
+            "delivery_state": "not_delivered",
+            "retryable": false,
+            "fallback_allowed": false,
+            "message": message,
+            "data": {
+                "resolved_selector": resolved_selector_json(
+                    selector,
+                    local_target,
+                    target_namespace,
+                    endpoint_hint,
+                    &audited_target,
+                ),
+                "source_device": source_device_json(cfg),
+                "target_device": target.target_device_json(selector, None),
+                "route": route_evidence_json(None),
+            }
+        });
+        return Err(project_tool_response(
+            command,
+            Some(&audited_target),
+            raw,
+            format,
+        ));
+    }
+
+    Ok((cfg, target))
+}
+
+fn attach_remote_audit_metadata(
+    payload: &mut Value,
+    cfg: &CrossDeviceClientConfig,
+    selector: &ResolvedDeviceSelector,
+    target_device: &ResolvedInventoryDevice,
+    route: &RemoteRouteEvidence,
+) {
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("fallback_allowed".to_owned(), json!(false));
+        obj.insert(
+            "target_device".to_owned(),
+            target_device.target_device_json(selector, Some(route)),
+        );
+        obj.insert("source_device".to_owned(), source_device_json(cfg));
+        obj.insert("route".to_owned(), route_evidence_json(Some(route)));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_remote_readonly_tool_call(
+    command: &str,
+    audited_target: &str,
+    cfg: &CrossDeviceClientConfig,
+    selector: &ResolvedDeviceSelector,
+    target_device: &ResolvedInventoryDevice,
+    tool_name: &str,
+    mut arguments: Map<String, Value>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> Result<(Value, RemoteRouteEvidence), HmResponse> {
+    arguments.insert("device".to_owned(), json!(target_device.device_id));
+    let request_id = json!(format!("hm-{command}-{}", target_device.device_id));
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "tools/call",
+        "params": {
+            "name": tool_name,
+            "arguments": Value::Object(arguments),
+        }
+    });
+
+    let outcome = match ctx.cross_device_tailnet.as_ref() {
+        Some(shared_router) => {
+            let mut router = shared_router.borrow_mut();
+            mcp_stdio_shim::call_cross_device_readonly_rpc(
+                cfg,
+                &mut router,
+                &target_device.device_id,
+                &request,
+                &request_id,
+            )
+        }
+        None => {
+            let mut router = CrossDeviceTailnetRouter::new_production();
+            mcp_stdio_shim::call_cross_device_readonly_rpc(
+                cfg,
+                &mut router,
+                &target_device.device_id,
+                &request,
+                &request_id,
+            )
+        }
+    };
+
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let raw = json!({
+                "ok": false,
+                "code": err.code,
+                "runtime": "hm",
+                "delivery_state": err.delivery_state,
+                "retryable": err.retryable,
+                "fallback_allowed": false,
+                "message": format!(
+                    "cross-device read '{}' on '{}' ({}) failed: {}; local fallback is forbidden",
+                    command, target_device.device_id, target_device.name, err.message
+                ),
+                "data": {
+                    "source_device": source_device_json(cfg),
+                    "target_device": target_device.target_device_json(selector, None),
+                    "route": route_evidence_json(None),
+                }
+            });
+            return Err(project_tool_response(
+                command,
+                Some(audited_target),
+                raw,
+                format,
+            ));
+        }
+    };
+
+    if let Some(rpc_err) = outcome.response.get("error").and_then(Value::as_object) {
+        let data = rpc_err.get("data").and_then(Value::as_object);
+        let code = data
+            .and_then(|d| d.get("code"))
+            .and_then(Value::as_str)
+            .unwrap_or("command_failed");
+        let delivery_state = data
+            .and_then(|d| d.get("delivery_state"))
+            .and_then(Value::as_str)
+            .unwrap_or("not_delivered");
+        let retryable = data
+            .and_then(|d| d.get("retryable"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let message = rpc_err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("remote runtime returned JSON-RPC error");
+        let mut raw = json!({
+            "ok": false,
+            "code": code,
+            "runtime": "hm",
+            "delivery_state": delivery_state,
+            "retryable": retryable,
+            "fallback_allowed": false,
+            "message": message,
+        });
+        attach_remote_audit_metadata(&mut raw, cfg, selector, target_device, &outcome.route);
+        return Err(project_tool_response(
+            command,
+            Some(audited_target),
+            raw,
+            format,
+        ));
+    }
+
+    let Some(result) = outcome.response.get("result").and_then(Value::as_object) else {
+        let mut raw = json!({
+            "ok": false,
+            "code": "invalid_runtime_response",
+            "runtime": "hm",
+            "delivery_state": "unknown",
+            "retryable": false,
+            "fallback_allowed": false,
+            "message": "remote runtime returned a JSON-RPC envelope missing 'result'",
+        });
+        attach_remote_audit_metadata(&mut raw, cfg, selector, target_device, &outcome.route);
+        return Err(project_tool_response(
+            command,
+            Some(audited_target),
+            raw,
+            format,
+        ));
+    };
+
+    let Some(text) = result
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("text"))
+        .and_then(Value::as_str)
+    else {
+        let mut raw = json!({
+            "ok": false,
+            "code": "invalid_runtime_response",
+            "runtime": "hm",
+            "delivery_state": "unknown",
+            "retryable": false,
+            "fallback_allowed": false,
+            "message": "remote MCP tool result missing text content payload",
+        });
+        attach_remote_audit_metadata(&mut raw, cfg, selector, target_device, &outcome.route);
+        return Err(project_tool_response(
+            command,
+            Some(audited_target),
+            raw,
+            format,
+        ));
+    };
+
+    let parsed = match serde_json::from_str::<Value>(text) {
+        Ok(val) if val.is_object() => val,
+        _ => {
+            let mut raw = json!({
+                "ok": false,
+                "code": "invalid_runtime_response",
+                "runtime": "hm",
+                "delivery_state": "unknown",
+                "retryable": false,
+                "fallback_allowed": false,
+                "message": "remote MCP tool result text is not a JSON object",
+            });
+            attach_remote_audit_metadata(&mut raw, cfg, selector, target_device, &outcome.route);
+            return Err(project_tool_response(
+                command,
+                Some(audited_target),
+                raw,
+                format,
+            ));
+        }
+    };
+
+    Ok((parsed, outcome.route))
+}
+
+fn strip_list_body_fields(item: &mut Value) {
+    if let Some(obj) = item.as_object_mut() {
+        for forbidden in [
+            "text",
+            "content",
+            "preview",
+            "body",
+            "screen",
+            "scrollback",
+            "argv",
+            "socket_path",
+        ] {
+            obj.remove(forbidden);
+        }
+    }
+}
+
+fn normalize_remote_core_list_item(
+    item: &Value,
+    core_id: Option<&str>,
+    endpoint_gen: Option<&str>,
+    device_id: &str,
+) -> Value {
+    let mut normalized = item.clone();
+    strip_list_body_fields(&mut normalized);
+    if let Some(obj) = normalized.as_object_mut() {
+        let address = obj
+            .get("address")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(addr) = address.as_deref() {
+            obj.entry("target".to_owned())
+                .or_insert_with(|| json!(format!("core:{addr}")));
+            obj.insert(
+                "device_target".to_owned(),
+                json!(format!("{device_id}/core:{addr}")),
+            );
+            if let (Some(cid), Some(created_ms)) =
+                (core_id, obj.get("created_ms").and_then(Value::as_u64))
+            {
+                let obj_gen = format!("{cid}:{addr}:{created_ms}");
+                obj.entry("object_generation".to_owned())
+                    .or_insert_with(|| json!(obj_gen));
+                if let Some(ep_gen) = endpoint_gen {
+                    let tref = format!(
+                        "{CORE_REF_PREFIX}{CORE_BUILTIN_ALIAS}|{cid}|{ep_gen}|{addr}|{created_ms}"
+                    );
+                    obj.entry("terminal_ref".to_owned())
+                        .or_insert_with(|| json!(tref));
+                }
+            }
+        }
+        obj.entry("runtime".to_owned())
+            .or_insert_with(|| json!("herdr-core"));
+        obj.entry("backend_instance".to_owned())
+            .or_insert_with(|| json!(CORE_BUILTIN_ALIAS));
+        if let Some(cid) = core_id {
+            obj.entry("endpoint_identity".to_owned())
+                .or_insert_with(|| json!(cid));
+        }
+        if let Some(ep_gen) = endpoint_gen {
+            obj.entry("endpoint_generation".to_owned())
+                .or_insert_with(|| json!(ep_gen));
+        }
+    }
+    normalized
+}
+
+fn handle_remote_ls(
+    selector: &ResolvedDeviceSelector,
+    endpoint_selector: Option<&str>,
+    show_all: bool,
+    limit: Option<usize>,
+    canonical_target: &str,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    let namespace = if endpoint_selector.is_some() {
+        "endpoint"
+    } else {
+        "all"
+    };
+    let (cfg, target_device) = match resolve_enrolled_target_device(
+        "ls",
+        selector,
+        endpoint_selector,
+        namespace,
+        endpoint_selector,
+        canonical_target,
+        format,
+        ctx,
+    ) {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+
+    let audited_target = match endpoint_selector {
+        Some(ep) => format!("{}/{ep}", target_device.device_id),
+        None => target_device.device_id.clone(),
+    };
+    let effective_limit = limit.unwrap_or(HM_LIST_DEFAULT_LIMIT);
+    let use_core_method =
+        endpoint_selector.is_none() || endpoint_selector == Some(CORE_BUILTIN_ALIAS);
+
+    let (method, params) = if use_core_method {
+        let mut p = Map::new();
+        p.insert("all".to_owned(), json!(show_all));
+        p.insert("limit".to_owned(), json!(effective_limit));
+        (CORE_TERMINALS_LIST_METHOD, Value::Object(p))
+    } else {
+        let mut p = Map::new();
+        if let Some(alias) = endpoint_selector {
+            p.insert("backend_instance".to_owned(), json!(alias));
+        }
+        p.insert("limit".to_owned(), json!(effective_limit));
+        (TERMINAL_LIST_METHOD, Value::Object(p))
+    };
+
+    let mut args = Map::new();
+    args.insert("method".to_owned(), json!(method));
+    args.insert("params".to_owned(), params);
+
+    let (mut raw, route) = match execute_remote_readonly_tool_call(
+        "ls",
+        &audited_target,
+        cfg,
+        selector,
+        &target_device,
+        "herdr_call",
+        args,
+        format,
+        ctx,
+    ) {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+
+    if let Some(core_obj) = raw.get_mut("core").and_then(Value::as_object_mut) {
+        core_obj.remove("socket_path");
+    }
+
+    if raw.get("ok").and_then(Value::as_bool) != Some(true) {
+        attach_remote_audit_metadata(&mut raw, cfg, selector, &target_device, &route);
+        return project_tool_response("ls", Some(&audited_target), raw, format);
+    }
+
+    if use_core_method {
+        let core_id = raw
+            .get("core")
+            .and_then(|c| c.get("core_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let endpoint_gen = raw
+            .get("core")
+            .and_then(|c| c.get("target_ref"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let normalized_terminals: Vec<Value> = raw
+            .get("terminals")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        normalize_remote_core_list_item(
+                            item,
+                            core_id.as_deref(),
+                            endpoint_gen.as_deref(),
+                            &target_device.device_id,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let count = normalized_terminals.len();
+        if let Some(obj) = raw.as_object_mut() {
+            obj.insert("terminals".to_owned(), Value::Array(normalized_terminals));
+            obj.insert("count".to_owned(), json!(count));
+            obj.insert("all".to_owned(), json!(show_all));
+            obj.insert("metadata_only".to_owned(), json!(true));
+            if let Some(cid) = core_id {
+                obj.entry("endpoint_identity".to_owned())
+                    .or_insert_with(|| json!(cid));
+            }
+            if let Some(ep_gen) = endpoint_gen {
+                obj.entry("endpoint_generation".to_owned())
+                    .or_insert_with(|| json!(ep_gen));
+            }
+        }
+    } else if let Some(obj) = raw.as_object_mut() {
+        if let Some(items) = obj.get_mut("terminals").and_then(Value::as_array_mut) {
+            for item in items.iter_mut() {
+                strip_list_body_fields(item);
+                if let Some(item_obj) = item.as_object_mut()
+                    && let Some(t) = item_obj
+                        .get("target")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                {
+                    item_obj.insert(
+                        "device_target".to_owned(),
+                        json!(format!("{}/{t}", target_device.device_id)),
+                    );
+                }
+            }
+        }
+        let count = obj
+            .get("terminals")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        obj.insert("count".to_owned(), json!(count));
+        obj.insert("all".to_owned(), json!(show_all));
+        obj.insert("metadata_only".to_owned(), json!(true));
+    }
+
+    attach_remote_audit_metadata(&mut raw, cfg, selector, &target_device, &route);
+    project_tool_response("ls", Some(&audited_target), raw, format)
+}
+
+enum ResolvedRemoteTarget {
+    Core {
+        address: String,
+        pinned_core_id: Option<String>,
+        pinned_endpoint_generation: Option<String>,
+        pinned_created_ms: Option<u64>,
+    },
+    NonCore {
+        canonical_target: Option<String>,
+        terminal_ref: Option<String>,
+        endpoint_alias: Option<String>,
+    },
+}
+
+fn resolve_remote_target_for_device(
+    command: &str,
+    remote: &RemoteSingleTarget,
+    endpoint_flag: Option<&str>,
+    target_device: &ResolvedInventoryDevice,
+    audited_target: &str,
+    format: OutputFormat,
+) -> Result<ResolvedRemoteTarget, HmResponse> {
+    let local = remote.local_target.as_str();
+    if local.starts_with("herdr_ref_") {
+        let Some(decoded) = device_refs::decode_device_ref(local) else {
+            return Err(invalid_target_response(
+                command,
+                Some(audited_target),
+                "malformed device-bound 'herdr_ref_*' reference",
+                "Pass a valid target ('<device>/t7', '<device>/core:t7', '<device>/tui:w1:p1') or opaque reference belonging to the target device.",
+                format,
+            ));
+        };
+        if decoded.device_id != target_device.device_id {
+            let raw = json!({
+                "ok": false,
+                "code": "device_ref_conflict",
+                "runtime": "hm",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "fallback_allowed": false,
+                "message": format!(
+                    "opaque reference belongs to device '{}', which conflicts with selected device '{}'",
+                    decoded.device_id, target_device.device_id
+                ),
+            });
+            return Err(project_tool_response(
+                command,
+                Some(audited_target),
+                raw,
+                format,
+            ));
+        }
+        let Some(pane_id) = decoded.pane_id else {
+            return Err(invalid_target_response(
+                command,
+                Some(audited_target),
+                "workspace 'herdr_ref_*' cannot be used as a single terminal target",
+                "Pass a pane reference or explicit terminal target.",
+                format,
+            ));
+        };
+        return Ok(ResolvedRemoteTarget::NonCore {
+            canonical_target: Some(format!("tui:{pane_id}")),
+            terminal_ref: None,
+            endpoint_alias: Some(TUI_BUILTIN_ALIAS.to_owned()),
+        });
+    }
+
+    if local.starts_with(CORE_REF_PREFIX) {
+        let parsed = core_terminal::parse_core_terminal_ref(local).map_err(|err| {
+            invalid_target_response(
+                command,
+                Some(audited_target),
+                err.message,
+                "Pass a valid core_ref_v1 reference returned by 'hm ls' or 'hm get'.",
+                format,
+            )
+        })?;
+        return Ok(ResolvedRemoteTarget::Core {
+            address: parsed.address,
+            pinned_core_id: Some(parsed.endpoint_identity),
+            pinned_endpoint_generation: Some(parsed.endpoint_generation),
+            pinned_created_ms: Some(parsed.created_ms),
+        });
+    }
+
+    if local.starts_with("core:") {
+        let address = core_terminal::parse_core_target(local).map_err(|err| {
+            invalid_target_response(
+                command,
+                Some(audited_target),
+                err.message,
+                "Use '<device>/t7' or '<device>/core:t7'.",
+                format,
+            )
+        })?;
+        return Ok(ResolvedRemoteTarget::Core {
+            address,
+            pinned_core_id: None,
+            pinned_endpoint_generation: None,
+            pinned_created_ms: None,
+        });
+    }
+
+    if local.starts_with(TUI_REF_PREFIX)
+        || local.starts_with("tmux_ref_v1|")
+        || local.starts_with("rex_ref_v1|")
+    {
+        let inferred_ep = if local.starts_with(TUI_REF_PREFIX) {
+            Some(TUI_BUILTIN_ALIAS.to_owned())
+        } else {
+            endpoint_flag.map(str::to_owned)
+        };
+        return Ok(ResolvedRemoteTarget::NonCore {
+            canonical_target: None,
+            terminal_ref: Some(local.to_owned()),
+            endpoint_alias: inferred_ep,
+        });
+    }
+
+    if local.starts_with("tui:") || local.starts_with("tmux:") || local.starts_with("rex:") {
+        let inferred_ep = if local.starts_with("tui:") {
+            Some(TUI_BUILTIN_ALIAS.to_owned())
+        } else {
+            endpoint_flag.map(str::to_owned)
+        };
+        return Ok(ResolvedRemoteTarget::NonCore {
+            canonical_target: Some(local.to_owned()),
+            terminal_ref: None,
+            endpoint_alias: inferred_ep,
+        });
+    }
+
+    // Bare short address (`device/t7` or `--on device t7`) maps to remote Core `t7`.
+    let canonical = format!("core:{local}");
+    let address = core_terminal::parse_core_target(&canonical).map_err(|err| {
+        invalid_target_response(
+            command,
+            Some(audited_target),
+            err.message,
+            "Use '<device>/t7', '<device>/core:t7', '<device>/tui:w1:p1', '<device>/tmux:%0', or '<device>/rex:...'.",
+            format,
+        )
+    })?;
+    Ok(ResolvedRemoteTarget::Core {
+        address,
+        pinned_core_id: None,
+        pinned_endpoint_generation: None,
+        pinned_created_ms: None,
+    })
+}
+
+fn handle_remote_get(
+    remote: &RemoteSingleTarget,
+    endpoint_flag: Option<&str>,
+    expected_generation: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    let (cfg, target_device) = match resolve_enrolled_target_device(
+        "get",
+        &remote.device,
+        Some(&remote.local_target),
+        remote.target_namespace,
+        endpoint_flag,
+        &remote.canonical_target,
+        format,
+        ctx,
+    ) {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+
+    let audited_target = format!("{}/{}", target_device.device_id, remote.local_target);
+    let resolved_target = match resolve_remote_target_for_device(
+        "get",
+        remote,
+        endpoint_flag,
+        &target_device,
+        &audited_target,
+        format,
+    ) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+
+    match resolved_target {
+        ResolvedRemoteTarget::Core {
+            address,
+            pinned_core_id,
+            pinned_endpoint_generation,
+            pinned_created_ms,
+        } => {
+            let mut params = Map::new();
+            params.insert("terminal".to_owned(), json!(address));
+            if let Some(expected) = expected_generation
+                && expected.starts_with("unix:")
+            {
+                params.insert("expected_core_target".to_owned(), json!(expected));
+            }
+            let mut args = Map::new();
+            args.insert("method".to_owned(), json!(CORE_TERMINALS_GET_METHOD));
+            args.insert("params".to_owned(), Value::Object(params));
+
+            let (mut raw, route) = match execute_remote_readonly_tool_call(
+                "get",
+                &audited_target,
+                cfg,
+                &remote.device,
+                &target_device,
+                "herdr_call",
+                args,
+                format,
+                ctx,
+            ) {
+                Ok(res) => res,
+                Err(resp) => return resp,
+            };
+
+            if let Some(core_obj) = raw.get_mut("core").and_then(Value::as_object_mut) {
+                core_obj.remove("socket_path");
+            }
+            if raw.get("ok").and_then(Value::as_bool) != Some(true) {
+                attach_remote_audit_metadata(&mut raw, cfg, &remote.device, &target_device, &route);
+                return project_tool_response("get", Some(&audited_target), raw, format);
+            }
+
+            let core_id = raw
+                .get("core")
+                .and_then(|c| c.get("core_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let endpoint_gen = raw
+                .get("core")
+                .and_then(|c| c.get("target_ref"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let term_obj = raw
+                .get("terminal")
+                .and_then(|v| {
+                    v.get("terminal")
+                        .filter(|inner| inner.is_object())
+                        .or(Some(v))
+                })
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+
+            let term_addr = term_obj
+                .get("address")
+                .and_then(Value::as_str)
+                .unwrap_or(&address)
+                .to_owned();
+            let created_ms = term_obj.get("created_ms").and_then(Value::as_u64);
+
+            if let Some(ref expected_cid) = pinned_core_id
+                && core_id.as_deref() != Some(expected_cid.as_str())
+            {
+                let mut err = json!({
+                    "ok": false,
+                    "code": "stale_target",
+                    "runtime": "herdr-core",
+                    "delivery_state": "not_delivered",
+                    "retryable": false,
+                    "fallback_allowed": false,
+                    "message": "remote Core endpoint identity does not match terminal_ref",
+                });
+                attach_remote_audit_metadata(&mut err, cfg, &remote.device, &target_device, &route);
+                return project_tool_response("get", Some(&audited_target), err, format);
+            }
+            if let Some(expected_created) = pinned_created_ms
+                && created_ms != Some(expected_created)
+            {
+                let mut err = json!({
+                    "ok": false,
+                    "code": "stale_target",
+                    "runtime": "herdr-core",
+                    "delivery_state": "not_delivered",
+                    "retryable": false,
+                    "fallback_allowed": false,
+                    "message": "remote Core terminal creation timestamp does not match terminal_ref",
+                });
+                attach_remote_audit_metadata(&mut err, cfg, &remote.device, &target_device, &route);
+                return project_tool_response("get", Some(&audited_target), err, format);
+            }
+
+            let object_gen = match (core_id.as_deref(), created_ms) {
+                (Some(cid), Some(ms)) => Some(format!("{cid}:{term_addr}:{ms}")),
+                _ => None,
+            };
+            let terminal_ref = match (core_id.as_deref(), endpoint_gen.as_deref(), created_ms) {
+                (Some(cid), Some(ep_gen), Some(ms)) => Some(format!(
+                    "{CORE_REF_PREFIX}{CORE_BUILTIN_ALIAS}|{cid}|{ep_gen}|{term_addr}|{ms}"
+                )),
+                _ => None,
+            };
+            if let Some(expected) = expected_generation {
+                let matches_ep = endpoint_gen.as_deref() == Some(expected);
+                let matches_obj = object_gen.as_deref() == Some(expected);
+                if !matches_ep && !matches_obj {
+                    let mut err = json!({
+                        "ok": false,
+                        "code": "stale_generation",
+                        "runtime": "herdr-core",
+                        "delivery_state": "not_delivered",
+                        "retryable": false,
+                        "fallback_allowed": false,
+                        "message": "remote Core endpoint/object generation does not match --expected-generation",
+                        "endpoint_identity": core_id,
+                        "endpoint_generation": endpoint_gen,
+                        "object_generation": object_gen,
+                    });
+                    attach_remote_audit_metadata(
+                        &mut err,
+                        cfg,
+                        &remote.device,
+                        &target_device,
+                        &route,
+                    );
+                    return project_tool_response("get", Some(&audited_target), err, format);
+                }
+            }
+
+            let ep_changed = pinned_endpoint_generation
+                .as_deref()
+                .is_some_and(|prev| endpoint_gen.as_deref() != Some(prev));
+
+            let mut projected = Map::new();
+            projected.insert("ok".to_owned(), json!(true));
+            projected.insert("runtime".to_owned(), json!("herdr-core"));
+            projected.insert("backend_instance".to_owned(), json!(CORE_BUILTIN_ALIAS));
+            projected.insert("target".to_owned(), json!(format!("core:{term_addr}")));
+            projected.insert(
+                "device_target".to_owned(),
+                json!(format!("{}/core:{term_addr}", target_device.device_id)),
+            );
+            projected.insert("address".to_owned(), json!(term_addr));
+            if let Some(cid) = core_id {
+                projected.insert("endpoint_identity".to_owned(), json!(cid));
+            }
+            if let Some(ep_gen) = endpoint_gen {
+                projected.insert("endpoint_generation".to_owned(), json!(ep_gen));
+            }
+            if let Some(obj_gen) = object_gen {
+                projected.insert("object_generation".to_owned(), json!(obj_gen));
+            }
+            if let Some(tref) = terminal_ref {
+                projected.insert("terminal_ref".to_owned(), json!(tref));
+            }
+            projected.insert("endpoint_generation_changed".to_owned(), json!(ep_changed));
+            projected.insert(
+                "previous_endpoint_generation".to_owned(),
+                if ep_changed {
+                    json!(pinned_endpoint_generation)
+                } else {
+                    Value::Null
+                },
+            );
+            for (k, v) in term_obj {
+                if k != "socket_path" {
+                    projected.entry(k).or_insert(v);
+                }
+            }
+            if let Some(core_meta) = raw.get("core") {
+                projected.insert("core".to_owned(), core_meta.clone());
+            }
+
+            let mut projected_val = Value::Object(projected);
+            attach_remote_audit_metadata(
+                &mut projected_val,
+                cfg,
+                &remote.device,
+                &target_device,
+                &route,
+            );
+            project_tool_response("get", Some(&audited_target), projected_val, format)
+        }
+        ResolvedRemoteTarget::NonCore {
+            canonical_target,
+            terminal_ref,
+            endpoint_alias,
+        } => {
+            let mut params = Map::new();
+            if let Some(alias) = endpoint_alias.as_deref() {
+                params.insert("backend_instance".to_owned(), json!(alias));
+            }
+            params.insert("limit".to_owned(), json!(HM_LIST_MAX_LIMIT));
+            let mut args = Map::new();
+            args.insert("method".to_owned(), json!(TERMINAL_LIST_METHOD));
+            args.insert("params".to_owned(), Value::Object(params));
+
+            let (mut raw, route) = match execute_remote_readonly_tool_call(
+                "get",
+                &audited_target,
+                cfg,
+                &remote.device,
+                &target_device,
+                "herdr_call",
+                args,
+                format,
+                ctx,
+            ) {
+                Ok(res) => res,
+                Err(resp) => return resp,
+            };
+
+            if raw.get("ok").and_then(Value::as_bool) != Some(true) {
+                attach_remote_audit_metadata(&mut raw, cfg, &remote.device, &target_device, &route);
+                return project_tool_response("get", Some(&audited_target), raw, format);
+            }
+
+            let found = raw
+                .get("terminals")
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    items.iter().find(|item| {
+                        let match_ref = terminal_ref.as_deref().is_some_and(|r| {
+                            item.get("terminal_ref").and_then(Value::as_str) == Some(r)
+                        });
+                        let match_target = canonical_target
+                            .as_deref()
+                            .is_some_and(|t| item.get("target").and_then(Value::as_str) == Some(t));
+                        match_ref || match_target
+                    })
+                })
+                .cloned();
+
+            let Some(mut item) = found else {
+                let mut err = json!({
+                    "ok": false,
+                    "code": "terminal_not_found",
+                    "runtime": raw.get("runtime").cloned().unwrap_or_else(|| json!("terminal")),
+                    "delivery_state": "not_delivered",
+                    "retryable": false,
+                    "fallback_allowed": false,
+                    "message": format!(
+                        "terminal '{}' was not found on remote device '{}' ({})",
+                        sanitize_for_message(&remote.local_target),
+                        target_device.device_id,
+                        target_device.name
+                    ),
+                });
+                attach_remote_audit_metadata(&mut err, cfg, &remote.device, &target_device, &route);
+                return project_tool_response("get", Some(&audited_target), err, format);
+            };
+
+            strip_list_body_fields(&mut item);
+            if let Some(expected) = expected_generation {
+                let ep_gen = item.get("endpoint_generation").and_then(Value::as_str);
+                let obj_gen = item.get("object_generation").and_then(Value::as_str);
+                if ep_gen != Some(expected) && obj_gen != Some(expected) {
+                    let mut err = json!({
+                        "ok": false,
+                        "code": "stale_generation",
+                        "runtime": item.get("runtime").cloned().unwrap_or_else(|| json!("terminal")),
+                        "delivery_state": "not_delivered",
+                        "retryable": false,
+                        "fallback_allowed": false,
+                        "message": "remote terminal generation does not match --expected-generation",
+                    });
+                    attach_remote_audit_metadata(
+                        &mut err,
+                        cfg,
+                        &remote.device,
+                        &target_device,
+                        &route,
+                    );
+                    return project_tool_response("get", Some(&audited_target), err, format);
+                }
+            }
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("ok".to_owned(), json!(true));
+                if let Some(t) = obj.get("target").and_then(Value::as_str).map(str::to_owned) {
+                    obj.insert(
+                        "device_target".to_owned(),
+                        json!(format!("{}/{t}", target_device.device_id)),
+                    );
+                }
+            }
+            attach_remote_audit_metadata(&mut item, cfg, &remote.device, &target_device, &route);
+            project_tool_response("get", Some(&audited_target), item, format)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_remote_read(
+    remote: &RemoteSingleTarget,
+    endpoint_flag: Option<&str>,
+    history: bool,
+    lines: Option<usize>,
+    max_bytes: Option<usize>,
+    expected_generation: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    let (cfg, target_device) = match resolve_enrolled_target_device(
+        "read",
+        &remote.device,
+        Some(&remote.local_target),
+        remote.target_namespace,
+        endpoint_flag,
+        &remote.canonical_target,
+        format,
+        ctx,
+    ) {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+
+    let audited_target = format!("{}/{}", target_device.device_id, remote.local_target);
+    let resolved_target = match resolve_remote_target_for_device(
+        "read",
+        remote,
+        endpoint_flag,
+        &target_device,
+        &audited_target,
+        format,
+    ) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+
+    let source = if history {
+        ReadSource::History
+    } else {
+        ReadSource::Visible
+    };
+    let effective_lines = lines.unwrap_or(HC_TERMINAL_READ_DEFAULT_LINES as usize);
+    let effective_max_bytes = max_bytes.unwrap_or(HC_TERMINAL_READ_DEFAULT_MAX_BYTES);
+
+    match resolved_target {
+        ResolvedRemoteTarget::Core {
+            address,
+            pinned_core_id,
+            pinned_endpoint_generation,
+            ..
+        } => {
+            let mut params = Map::new();
+            params.insert("terminal".to_owned(), json!(address));
+            params.insert("lines".to_owned(), json!(effective_lines));
+            params.insert("max_bytes".to_owned(), json!(effective_max_bytes));
+            let mut args = Map::new();
+            args.insert("method".to_owned(), json!(CORE_TERMINALS_READ_METHOD));
+            args.insert("params".to_owned(), Value::Object(params));
+
+            let (mut raw, route) = match execute_remote_readonly_tool_call(
+                "read",
+                &audited_target,
+                cfg,
+                &remote.device,
+                &target_device,
+                "herdr_call",
+                args,
+                format,
+                ctx,
+            ) {
+                Ok(res) => res,
+                Err(resp) => return resp,
+            };
+
+            if let Some(core_obj) = raw.get_mut("core").and_then(Value::as_object_mut) {
+                core_obj.remove("socket_path");
+            }
+            if raw.get("ok").and_then(Value::as_bool) != Some(true) {
+                attach_remote_audit_metadata(&mut raw, cfg, &remote.device, &target_device, &route);
+                return project_tool_response("read", Some(&audited_target), raw, format);
+            }
+
+            let core_id = raw
+                .get("core")
+                .and_then(|c| c.get("core_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let endpoint_gen = raw
+                .get("core")
+                .and_then(|c| c.get("target_ref"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+
+            if let Some(ref expected_cid) = pinned_core_id
+                && core_id.as_deref() != Some(expected_cid.as_str())
+            {
+                let mut err = json!({
+                    "ok": false,
+                    "code": "stale_target",
+                    "runtime": "herdr-core",
+                    "delivery_state": "not_delivered",
+                    "retryable": false,
+                    "fallback_allowed": false,
+                    "message": "remote Core endpoint identity does not match terminal_ref",
+                });
+                attach_remote_audit_metadata(&mut err, cfg, &remote.device, &target_device, &route);
+                return project_tool_response("read", Some(&audited_target), err, format);
+            }
+            if let Some(expected) = expected_generation
+                && endpoint_gen.as_deref() != Some(expected)
+            {
+                let mut err = json!({
+                    "ok": false,
+                    "code": "stale_generation",
+                    "runtime": "herdr-core",
+                    "delivery_state": "not_delivered",
+                    "retryable": false,
+                    "fallback_allowed": false,
+                    "message": "remote Core endpoint generation does not match --expected-generation",
+                    "endpoint_identity": core_id,
+                    "endpoint_generation": endpoint_gen,
+                });
+                attach_remote_audit_metadata(&mut err, cfg, &remote.device, &target_device, &route);
+                return project_tool_response("read", Some(&audited_target), err, format);
+            }
+
+            let ep_changed = pinned_endpoint_generation
+                .as_deref()
+                .is_some_and(|prev| endpoint_gen.as_deref() != Some(prev));
+
+            if let Some(obj) = raw.as_object_mut() {
+                let text = obj
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let lines_returned = if text.is_empty() {
+                    0
+                } else {
+                    text.lines().count()
+                };
+                let bytes_returned = obj
+                    .get("returned_bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(text.len() as u64);
+                let truncated = obj
+                    .get("truncated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let complete = obj
+                    .get("complete")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!truncated);
+                let status = if truncated {
+                    "truncated"
+                } else if complete {
+                    "ok"
+                } else {
+                    "partial"
+                };
+                obj.insert("target".to_owned(), json!(format!("core:{address}")));
+                obj.insert(
+                    "device_target".to_owned(),
+                    json!(format!("{}/core:{address}", target_device.device_id)),
+                );
+                obj.entry("backend_instance".to_owned())
+                    .or_insert_with(|| json!(CORE_BUILTIN_ALIAS));
+                if let Some(cid) = core_id {
+                    obj.entry("endpoint_identity".to_owned())
+                        .or_insert_with(|| json!(cid));
+                }
+                if let Some(ep_gen) = endpoint_gen {
+                    obj.entry("endpoint_generation".to_owned())
+                        .or_insert_with(|| json!(ep_gen));
+                }
+                obj.entry("requested_source".to_owned())
+                    .or_insert_with(|| json!(source.as_str()));
+                obj.entry("lines_returned".to_owned())
+                    .or_insert_with(|| json!(lines_returned));
+                obj.entry("bytes_returned".to_owned())
+                    .or_insert_with(|| json!(bytes_returned));
+                obj.entry("status".to_owned())
+                    .or_insert_with(|| json!(status));
+                obj.insert("endpoint_generation_changed".to_owned(), json!(ep_changed));
+                obj.insert(
+                    "previous_endpoint_generation".to_owned(),
+                    if ep_changed {
+                        json!(pinned_endpoint_generation)
+                    } else {
+                        Value::Null
+                    },
+                );
+            }
+
+            attach_remote_audit_metadata(&mut raw, cfg, &remote.device, &target_device, &route);
+            project_tool_response("read", Some(&audited_target), raw, format)
+        }
+        ResolvedRemoteTarget::NonCore {
+            canonical_target,
+            terminal_ref,
+            endpoint_alias,
+        } => {
+            let mut params = Map::new();
+            if let Some(target) = canonical_target {
+                params.insert("target".to_owned(), json!(target));
+            }
+            if let Some(tref) = terminal_ref {
+                params.insert("terminal_ref".to_owned(), json!(tref));
+            }
+            if let Some(alias) = endpoint_alias {
+                params.insert("backend_instance".to_owned(), json!(alias));
+            }
+            if let Some(expected) = expected_generation {
+                params.insert("expected_generation".to_owned(), json!(expected));
+            }
+            params.insert("source".to_owned(), json!(source.as_str()));
+            params.insert("lines".to_owned(), json!(effective_lines));
+            params.insert("max_bytes".to_owned(), json!(effective_max_bytes));
+
+            let mut args = Map::new();
+            args.insert("method".to_owned(), json!(TERMINAL_READ_METHOD));
+            args.insert("params".to_owned(), Value::Object(params));
+
+            let (mut raw, route) = match execute_remote_readonly_tool_call(
+                "read",
+                &audited_target,
+                cfg,
+                &remote.device,
+                &target_device,
+                "herdr_call",
+                args,
+                format,
+                ctx,
+            ) {
+                Ok(res) => res,
+                Err(resp) => return resp,
+            };
+
+            if raw.get("ok").and_then(Value::as_bool) == Some(true)
+                && raw.get("runtime").and_then(Value::as_str) == Some("rex")
+                && let Some(obj) = raw.as_object_mut()
+            {
+                if !obj.contains_key("text")
+                    && let Some(content) = obj
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                {
+                    let lines_returned = if content.is_empty() {
+                        0
+                    } else {
+                        content.lines().count()
+                    };
+                    obj.insert("text".to_owned(), json!(content));
+                    obj.entry("lines_returned".to_owned())
+                        .or_insert_with(|| json!(lines_returned));
+                }
+                obj.entry("requested_source".to_owned())
+                    .or_insert_with(|| json!(source.as_str()));
+                if let Some(gen_str) = obj
+                    .get("endpoint_generation_string")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    && obj.get("endpoint_generation").is_some_and(Value::is_object)
+                    && let Some(detail) =
+                        obj.insert("endpoint_generation".to_owned(), json!(gen_str))
+                {
+                    obj.insert("endpoint_generation_detail".to_owned(), detail);
+                }
+            }
+
+            attach_remote_audit_metadata(&mut raw, cfg, &remote.device, &target_device, &route);
+            project_tool_response("read", Some(&audited_target), raw, format)
+        }
+    }
+}
+
+fn handle_remote_schema(
+    selector: &ResolvedDeviceSelector,
+    query_str: &str,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    let (cfg, target_device) = match resolve_enrolled_target_device(
+        "schema",
+        selector,
+        None,
+        "none",
+        None,
+        &selector.normalized_device,
+        format,
+        ctx,
+    ) {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+
+    let audited_target = target_device.device_id.clone();
+    let mut args = Map::new();
+    if !query_str.is_empty() {
+        args.insert("query".to_owned(), json!(query_str));
+    }
+
+    let (mut raw, route) = match execute_remote_readonly_tool_call(
+        "schema",
+        &audited_target,
+        cfg,
+        selector,
+        &target_device,
+        "herdr_methods",
+        args,
+        format,
+        ctx,
+    ) {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+
+    if raw.get("ok").and_then(Value::as_bool) != Some(true) {
+        attach_remote_audit_metadata(&mut raw, cfg, selector, &target_device, &route);
+        return project_tool_response("schema", Some(&audited_target), raw, format);
+    }
+
+    let is_core_schema = raw.get("herdr_core").is_some_and(Value::is_object);
+    let mut hello_methods = BTreeSet::new();
+    if is_core_schema && let Some(methods) = raw.get_mut("methods").and_then(Value::as_array_mut) {
+        for entry in methods.iter_mut() {
+            let source = entry
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let method_name = entry
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if source == "herdr_core_hello" {
+                hello_methods.insert(method_name.clone());
+                if entry.get("forwardable").and_then(Value::as_bool) == Some(false)
+                    && let Some(obj) = entry.as_object_mut()
+                {
+                    obj.insert(
+                        "refusal_reason".to_owned(),
+                        json!("not on herdr_call read-only forwarding allowlist"),
+                    );
+                }
+            } else if let Some((capability, reason)) =
+                runtime_adapter::herdr_core_local_method_refusal(&method_name)
+                && let Some(obj) = entry.as_object_mut()
+            {
+                obj.insert("status".to_owned(), json!("unsupported"));
+                obj.insert("required_capability".to_owned(), json!(capability));
+                obj.insert("refusal_reason".to_owned(), json!(reason));
+            }
+        }
+    }
+
+    let endpoint_identity = raw
+        .get("herdr_core")
+        .and_then(|v| v.get("core_id"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let endpoint_generation = raw
+        .get("herdr_core")
+        .and_then(|v| v.get("target_ref"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let capabilities = if is_core_schema && query_str.is_empty() {
+        Some(RuntimeCapabilities::from_herdr_core_methods(&hello_methods).as_json())
+    } else {
+        None
+    };
+
+    if let Some(obj) = raw.as_object_mut() {
+        if is_core_schema {
+            obj.insert("runtime".to_owned(), json!("herdr-core"));
+            obj.insert("endpoint_identity".to_owned(), endpoint_identity);
+            obj.insert("endpoint_generation".to_owned(), endpoint_generation);
+            obj.insert(
+                "terminal_capabilities".to_owned(),
+                core_terminal::capabilities_json(),
+            );
+            if let Some(caps) = capabilities {
+                obj.insert("runtime_capabilities".to_owned(), caps);
+            }
+        } else {
+            obj.entry("runtime".to_owned())
+                .or_insert_with(|| json!("herdr-tui"));
+        }
+        obj.insert("query".to_owned(), json!(query_str));
+    }
+
+    attach_remote_audit_metadata(&mut raw, cfg, selector, &target_device, &route);
+    project_tool_response("schema", Some(&audited_target), raw, format)
+}
+
+fn handle_remote_status(
+    selector: &ResolvedDeviceSelector,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    let (cfg, target_device) = match resolve_enrolled_target_device(
+        "status",
+        selector,
+        None,
+        "none",
+        None,
+        &selector.normalized_device,
+        format,
+        ctx,
+    ) {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+
+    let audited_target = target_device.device_id.clone();
+    let mut args = Map::new();
+    args.insert("method".to_owned(), json!(CORE_STATUS_METHOD));
+    args.insert("params".to_owned(), json!({}));
+
+    let (mut raw, route) = match execute_remote_readonly_tool_call(
+        "status",
+        &audited_target,
+        cfg,
+        selector,
+        &target_device,
+        "herdr_call",
+        args,
+        format,
+        ctx,
+    ) {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+
+    if let Some(core_obj) = raw.get_mut("core").and_then(Value::as_object_mut) {
+        core_obj.remove("socket_path");
+    }
+
+    if raw.get("ok").and_then(Value::as_bool) != Some(true) {
+        attach_remote_audit_metadata(&mut raw, cfg, selector, &target_device, &route);
+        return project_tool_response("status", Some(&audited_target), raw, format);
+    }
+
+    let endpoint_identity = raw
+        .get("core")
+        .and_then(|v| v.get("core_id"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let endpoint_generation = raw
+        .get("core")
+        .and_then(|v| v.get("target_ref"))
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    if let Some(obj) = raw.as_object_mut() {
+        obj.insert("endpoint_identity".to_owned(), endpoint_identity);
+        obj.insert("endpoint_generation".to_owned(), endpoint_generation);
+        obj.insert("core_status".to_owned(), json!("reachable"));
+        obj.insert(
+            "link_health".to_owned(),
+            json!(format!(
+                "{} (health={})",
+                target_device.connection, target_device.health
+            )),
+        );
+        // Permissions on the remote device are not probed by `core.status`.
+        obj.insert("ready".to_owned(), json!(false));
+        obj.insert(
+            "readiness_note".to_owned(),
+            json!("remote Core endpoint responded and device inventory is online; remote permission state is unknown in this status check"),
+        );
+    }
+
+    attach_remote_audit_metadata(&mut raw, cfg, selector, &target_device, &route);
+    project_tool_response("status", Some(&audited_target), raw, format)
+}
+
+fn format_remote_device_text_line(payload: &Value) -> Option<String> {
+    let data = payload.get("data").and_then(Value::as_object)?;
+    let target_device = data.get("target_device").and_then(Value::as_object)?;
+    let device_id = target_device
+        .get("device_id")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let device_name = target_device
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| target_device.get("selector").and_then(Value::as_str))
+        .unwrap_or("-");
+    let route = data
+        .get("route")
+        .and_then(|r| r.get("transport"))
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+    let source_id = data
+        .get("source_device")
+        .and_then(|s| s.get("device_id"))
+        .and_then(Value::as_str);
+    match source_id {
+        Some(src) => Some(format!(
+            "device={device_id} ({device_name}) route={route} source_device={src}"
+        )),
+        None => Some(format!("device={device_id} ({device_name}) route={route}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7888,7 +9960,7 @@ mod tests {
                 exit_code::PERMISSION_OR_UNSUPPORTED,
                 "expected exit 3 for {cross_args:?}"
             );
-            assert_eq!(resp.payload["code"], json!("unsupported"));
+            assert_eq!(resp.payload["code"], json!("edge_credential_unsupported"));
             assert_eq!(resp.payload["fallback_allowed"], json!(false));
         }
         assert_eq!(
@@ -8594,7 +10666,10 @@ for cmd in cmds:
             &ctx,
         );
         assert_eq!(on_ulid_ls.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
-        assert_eq!(on_ulid_ls.payload["code"], json!("unsupported"));
+        assert_eq!(
+            on_ulid_ls.payload["code"],
+            json!("edge_credential_unsupported")
+        );
         assert_eq!(on_ulid_ls.payload["fallback_allowed"], json!(false));
         assert_eq!(
             on_ulid_ls.payload["data"]["resolved_selector"]["device"],
@@ -8611,7 +10686,10 @@ for cmd in cmds:
 
         let inline_short = execute_with_context(&args(&["get", "peer-box/t7"]), false, &ctx);
         assert_eq!(inline_short.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
-        assert_eq!(inline_short.payload["code"], json!("unsupported"));
+        assert_eq!(
+            inline_short.payload["code"],
+            json!("edge_credential_unsupported")
+        );
         assert_eq!(
             inline_short.payload["data"]["resolved_selector"]["device"],
             json!("peer-box")
@@ -8640,7 +10718,10 @@ for cmd in cmds:
             &ctx,
         );
         assert_eq!(on_tui_read.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
-        assert_eq!(on_tui_read.payload["code"], json!("unsupported"));
+        assert_eq!(
+            on_tui_read.payload["code"],
+            json!("edge_credential_unsupported")
+        );
         assert_eq!(
             on_tui_read.payload["data"]["resolved_selector"]["local_target"],
             json!("tui:w1:p1")
@@ -8655,7 +10736,10 @@ for cmd in cmds:
             ls_device_slash.exit_code,
             exit_code::PERMISSION_OR_UNSUPPORTED
         );
-        assert_eq!(ls_device_slash.payload["code"], json!("unsupported"));
+        assert_eq!(
+            ls_device_slash.payload["code"],
+            json!("edge_credential_unsupported")
+        );
         assert_eq!(
             ls_device_slash.payload["data"]["resolved_selector"]["target_namespace"],
             json!("all")
@@ -9494,6 +11578,722 @@ for cmd in cmds:
         );
 
         drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -----------------------------------------------------------------------
+    // H1-5: Cross-device read-only tests with fake direct (tailnet) & Edge HTTP routes
+    // -----------------------------------------------------------------------
+
+    struct FakeTailnetStatus {
+        status: crate::tailnet_localapi::TailnetStatus,
+    }
+
+    impl crate::mcp_stdio_shim::TailnetStatusProvider for FakeTailnetStatus {
+        fn local_status(
+            &self,
+        ) -> Result<crate::tailnet_localapi::TailnetStatus, crate::tailnet_localapi::LocalApiError>
+        {
+            Ok(self.status.clone())
+        }
+    }
+
+    struct FakeHttpRouteServer {
+        origin: String,
+        addr: String,
+        mcp_calls: Arc<std::sync::atomic::AtomicUsize>,
+        devices_calls: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeHttpRouteServer {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(&str, &str, &str) -> (u16, Value) + Send + Sync + 'static,
+        {
+            use std::io::{BufRead, BufReader, Read, Write};
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake HTTP route");
+            listener.set_nonblocking(true).expect("set_nonblocking");
+            let addr = listener.local_addr().expect("local_addr").to_string();
+            let origin = format!("http://{addr}");
+            let mcp_calls = Arc::new(AtomicUsize::new(0));
+            let devices_calls = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let mcp_calls_bg = Arc::clone(&mcp_calls);
+            let devices_calls_bg = Arc::clone(&devices_calls);
+            let stop_bg = Arc::clone(&stop);
+
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ =
+                                stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut req_line = String::new();
+                            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                                continue;
+                            }
+                            let mut parts = req_line.split_whitespace();
+                            let method = parts.next().unwrap_or("");
+                            let path = parts.next().unwrap_or("");
+                            let mut content_len = 0usize;
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                    break;
+                                }
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    break;
+                                }
+                                if let Some((k, v)) = trimmed.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            let mut body_bytes = vec![0u8; content_len];
+                            if content_len > 0 {
+                                let _ = reader.read_exact(&mut body_bytes);
+                            }
+                            let body = String::from_utf8_lossy(&body_bytes).into_owned();
+                            if path == "/devices" {
+                                devices_calls_bg.fetch_add(1, Ordering::Relaxed);
+                            } else if path == "/mcp" {
+                                mcp_calls_bg.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let (status, payload) = handler(method, path, &body);
+                            let status_text = match status {
+                                200 => "OK",
+                                400 => "Bad Request",
+                                401 => "Unauthorized",
+                                403 => "Forbidden",
+                                404 => "Not Found",
+                                _ => "Error",
+                            };
+                            let resp_body = serde_json::to_string(&payload).unwrap();
+                            let resp = format!(
+                                "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                                resp_body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                origin,
+                addr,
+                mcp_calls,
+                devices_calls,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn mcp_call_count(&self) -> usize {
+            self.mcp_calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn devices_call_count(&self) -> usize {
+            self.devices_calls
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for FakeHttpRouteServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = std::net::TcpStream::connect(&self.addr);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn fake_remote_tool_mcp_response(body: &str, remote_dev: &str) -> (u16, Value) {
+        let req: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        let rpc_method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        if rpc_method == "server/discover" {
+            return (
+                200,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "_meta": {
+                            "herdr_capabilities": ["runtime_identity_fence.v1"],
+                            "herdr_device_id": remote_dev,
+                            "herdr_contract_epoch": 6,
+                            "herdr_contract_hash": "hash-h15",
+                            "herdr_instance": "default",
+                            "herdr_runtime_generation": "rust-remote-gen-1"
+                        }
+                    }
+                }),
+            );
+        }
+        let tool_name = req
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let arguments = req
+            .pointer("/params/arguments")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            arguments.get("device").and_then(Value::as_str),
+            Some(remote_dev),
+            "remote MCP call must explicitly pin target device_id"
+        );
+
+        let tool_payload = match tool_name {
+            "herdr_methods" => json!({
+                "ok": true,
+                "runtime": "herdr-core",
+                "herdr_core": {
+                    "core_id": "core-remote-1",
+                    "target_ref": "unix:900:1:2:core-remote-1"
+                },
+                "methods": [
+                    {"method": "server.status", "source": "herdr_core_hello", "route": "herdr_core", "forwardable": true},
+                    {"method": "terminal.list", "source": "herdr_core_hello", "route": "herdr_core", "forwardable": true},
+                    {"method": "terminal.get", "source": "herdr_core_hello", "route": "herdr_core", "forwardable": true},
+                    {"method": "terminal.read", "source": "herdr_core_hello", "route": "herdr_core", "forwardable": true}
+                ]
+            }),
+            "herdr_call" => {
+                let inner = arguments
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match inner {
+                    CORE_TERMINALS_LIST_METHOD => json!({
+                        "ok": true,
+                        "runtime": "herdr-core",
+                        "core": {
+                            "core_id": "core-remote-1",
+                            "core_name": "herdr-core",
+                            "version": "0.1.23",
+                            "protocol_generation": 1,
+                            "target_ref": "unix:900:1:2:core-remote-1",
+                            "socket_path": "/tmp/secret-remote-core.sock"
+                        },
+                        "terminals": [
+                            {
+                                "address": "t7",
+                                "state": "live",
+                                "cwd": "/remote/repo",
+                                "title": "user-shell-no-receipt",
+                                "created_ms": 1700000000123_u64,
+                                "text": "MUST_BE_STRIPPED_FROM_LS"
+                            }
+                        ],
+                        "returned_count": 1,
+                        "total_count": 1,
+                        "limit": 100,
+                        "truncated": false,
+                        "hidden_finished": 0
+                    }),
+                    CORE_TERMINALS_GET_METHOD => json!({
+                        "ok": true,
+                        "runtime": "herdr-core",
+                        "core": {
+                            "core_id": "core-remote-1",
+                            "core_name": "herdr-core",
+                            "version": "0.1.23",
+                            "protocol_generation": 1,
+                            "target_ref": "unix:900:1:2:core-remote-1",
+                            "socket_path": "/tmp/secret-remote-core.sock"
+                        },
+                        "terminal": {
+                            "terminal": {
+                                "address": "t7",
+                                "state": "live",
+                                "cwd": "/remote/repo",
+                                "title": "user-shell-no-receipt",
+                                "created_ms": 1700000000123_u64
+                            }
+                        }
+                    }),
+                    CORE_TERMINALS_READ_METHOD => json!({
+                        "ok": true,
+                        "runtime": "herdr-core",
+                        "core": {
+                            "core_id": "core-remote-1",
+                            "core_name": "herdr-core",
+                            "version": "0.1.23",
+                            "protocol_generation": 1,
+                            "target_ref": "unix:900:1:2:core-remote-1",
+                            "socket_path": "/tmp/secret-remote-core.sock"
+                        },
+                        "terminal": "t7",
+                        "text": "remote-output-line-1\nremote-output-line-2\n",
+                        "returned_bytes": 42,
+                        "truncated": false,
+                        "complete": true
+                    }),
+                    CORE_STATUS_METHOD => json!({
+                        "ok": true,
+                        "runtime": "herdr-core",
+                        "core": {
+                            "core_id": "core-remote-1",
+                            "core_name": "herdr-core",
+                            "version": "0.1.23",
+                            "protocol_generation": 1,
+                            "target_ref": "unix:900:1:2:core-remote-1",
+                            "socket_path": "/tmp/secret-remote-core.sock"
+                        },
+                        "live_terminals": 3,
+                        "finished_terminals": 1
+                    }),
+                    other => json!({
+                        "ok": false,
+                        "code": "unsupported",
+                        "message": format!("unexpected method {other}")
+                    }),
+                }
+            }
+            other => json!({
+                "ok": false,
+                "code": "unsupported",
+                "message": format!("unexpected tool {other}")
+            }),
+        };
+
+        let text = serde_json::to_string(&tool_payload).unwrap();
+        (
+            200,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{"type": "text", "text": text}]
+                }
+            }),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_cross_device_readonly_main_path_direct_and_edge_contract() {
+        const LOCAL_DEV: &str = "dev_01J9Z000000000000000000001";
+        const REMOTE_DEV: &str = "dev_01J9Z000000000000000000002";
+        const DEVICE_SECRET: &str = "sec_never_leak_this_device_credential";
+        const DIRECT_TOKEN: &str = "dt1.never_leak_this_direct_token_value";
+
+        let root = fake_core::temp_socket_dir("h15-main");
+        let sock_path = root.join("local-core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+        let local_server = fake_core::FakeCoreServer::start(
+            &sock_path,
+            fake_core::FakeCoreState {
+                core_id: "local-core-must-not-be-touched".to_owned(),
+                methods: vec![
+                    "server.status".to_owned(),
+                    "terminal.list".to_owned(),
+                    "terminal.get".to_owned(),
+                    "terminal.read".to_owned(),
+                ],
+                terminals: vec![],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+        );
+
+        let fake_peer = FakeHttpRouteServer::start(move |_method, path, body| {
+            assert_eq!(path, "/mcp");
+            fake_remote_tool_mcp_response(body, REMOTE_DEV)
+        });
+        let peer_addr = fake_peer.addr.clone();
+        let fake_edge =
+            FakeHttpRouteServer::start(move |method, path, body| match (method, path) {
+                ("GET", "/devices") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "devices": [
+                            {
+                                "device_id": LOCAL_DEV,
+                                "name": "local-workstation",
+                                "authorization": "active",
+                                "scheduling": "enabled",
+                                "connection": "online",
+                                "health": "ok",
+                                "runtime_version": "1.5.0",
+                                "runtime_generation": "rust-local-gen-1"
+                            },
+                            {
+                                "device_id": REMOTE_DEV,
+                                "name": "peer-laptop",
+                                "authorization": "active",
+                                "scheduling": "enabled",
+                                "connection": "online",
+                                "health": "ok",
+                                "runtime_version": "1.5.0",
+                                "runtime_generation": "rust-remote-gen-1",
+                                "last_seen_at_ms": 1700000000999_u64
+                            }
+                        ]
+                    }),
+                ),
+                ("POST", "/devices/direct-tokens/issue") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "token": DIRECT_TOKEN,
+                        "target_device_id": REMOTE_DEV,
+                        "iat_ms": 1_700_000_000_000_u64,
+                        "exp_ms": 9_999_999_999_999_u64,
+                        "target_tailnet_endpoint": {
+                            "ip": "100.64.0.42",
+                            "port": 44242
+                        }
+                    }),
+                ),
+                ("POST", "/mcp") => fake_remote_tool_mcp_response(body, REMOTE_DEV),
+                _ => (404, json!({"ok": false, "code": "not_found"})),
+            });
+
+        let cfg = CrossDeviceClientConfig::for_test(
+            LOCAL_DEV.to_owned(),
+            "default".to_owned(),
+            fake_edge.origin.clone(),
+            DEVICE_SECRET.to_owned(),
+            6,
+            "hash-h15".to_owned(),
+        );
+
+        let mut rewrites = std::collections::HashMap::new();
+        rewrites.insert("100.64.0.42:44242".to_owned(), peer_addr);
+        let direct_router = CrossDeviceTailnetRouter::new_for_test(
+            Box::new(FakeTailnetStatus {
+                status: crate::tailnet_localapi::TailnetStatus {
+                    backend_state: "Running".to_owned(),
+                    tailscale_ipv4s: vec!["100.64.0.10".parse().unwrap()],
+                    self_node_stable_id: "node-local-1".to_owned(),
+                    self_user_id: "user-1".to_owned(),
+                },
+            }),
+            rewrites,
+        );
+        let direct_ctx = HmLocalCoreContext::for_core_socket(sock_path.clone())
+            .with_cross_device(cfg.clone(), direct_router);
+        let edge_ctx = HmLocalCoreContext::for_core_socket(sock_path.clone())
+            .with_cross_device(cfg, CrossDeviceTailnetRouter::new_unavailable_for_test());
+
+        let cases: &[(&[&str], &str)] = &[
+            (&["--on", "peer-laptop", "ls"], "ls"),
+            (&["ls", "peer-laptop/"], "ls"),
+            (&["get", "peer-laptop/t7"], "get"),
+            (&["--on", "peer-laptop", "read", "t7"], "read"),
+            (&["--on", "peer-laptop", "schema"], "schema"),
+            (&["--on", "peer-laptop", "status"], "status"),
+        ];
+
+        for (argv, expected_cmd) in cases {
+            let direct_resp = execute_with_context(&args(argv), false, &direct_ctx);
+            let edge_resp = execute_with_context(&args(argv), false, &edge_ctx);
+
+            assert_eq!(
+                direct_resp.exit_code,
+                exit_code::OK,
+                "direct {argv:?} failed: {}",
+                direct_resp.payload
+            );
+            assert_eq!(
+                edge_resp.exit_code,
+                exit_code::OK,
+                "edge {argv:?} failed: {}",
+                edge_resp.payload
+            );
+            assert_eq!(direct_resp.payload["command"], json!(expected_cmd));
+            assert_eq!(edge_resp.payload["command"], json!(expected_cmd));
+            assert_eq!(direct_resp.payload["fallback_allowed"], json!(false));
+            assert_eq!(edge_resp.payload["fallback_allowed"], json!(false));
+
+            // Auditable target & source device identity on both direct and Edge.
+            for (resp, expected_transport) in
+                [(&direct_resp, "tailnet_direct"), (&edge_resp, "edge")]
+            {
+                assert_eq!(
+                    resp.payload["data"]["target_device"]["device_id"],
+                    json!(REMOTE_DEV)
+                );
+                assert_eq!(
+                    resp.payload["data"]["target_device"]["name"],
+                    json!("peer-laptop")
+                );
+                assert_eq!(
+                    resp.payload["data"]["source_device"]["device_id"],
+                    json!(LOCAL_DEV)
+                );
+                assert_eq!(
+                    resp.payload["data"]["route"]["transport"],
+                    json!(expected_transport)
+                );
+                assert_eq!(
+                    resp.payload["data"]["route"]["local_fallback_allowed"],
+                    json!(false)
+                );
+                // Secret & raw socket redaction.
+                assert!(!resp.stdout.contains(DEVICE_SECRET));
+                assert!(!resp.stdout.contains(DIRECT_TOKEN));
+                assert!(!resp.stdout.contains("/tmp/secret-remote-core.sock"));
+            }
+
+            // Direct and Edge share one contract: identical top-level keys and core business fields.
+            let direct_keys: BTreeSet<&String> =
+                direct_resp.payload.as_object().unwrap().keys().collect();
+            let edge_keys: BTreeSet<&String> =
+                edge_resp.payload.as_object().unwrap().keys().collect();
+            assert_eq!(direct_keys, edge_keys);
+            assert_eq!(direct_resp.payload["target"], edge_resp.payload["target"]);
+            assert_eq!(direct_resp.payload["runtime"], edge_resp.payload["runtime"]);
+            assert_eq!(
+                direct_resp.payload["endpoint_identity"],
+                edge_resp.payload["endpoint_identity"]
+            );
+            assert_eq!(
+                direct_resp.payload["object_generation"],
+                edge_resp.payload["object_generation"]
+            );
+        }
+
+        // Verify metadata-only ls stripped forbidden body fields and text output exposes device identity.
+        let ls_direct =
+            execute_with_context(&args(&["--on", "peer-laptop", "ls"]), false, &direct_ctx);
+        assert_eq!(ls_direct.payload["data"]["metadata_only"], json!(true));
+        assert!(
+            ls_direct.payload["data"]["terminals"][0]
+                .get("text")
+                .is_none()
+        );
+        assert!(!ls_direct.stdout.contains("MUST_BE_STRIPPED_FROM_LS"));
+
+        let read_text = execute_with_context(&args(&["read", "peer-laptop/t7"]), true, &direct_ctx);
+        assert_eq!(read_text.exit_code, exit_code::OK);
+        assert!(read_text.stdout.contains(REMOTE_DEV));
+        assert!(read_text.stdout.contains("peer-laptop"));
+        assert!(read_text.stdout.contains("route=tailnet_direct"));
+        assert!(read_text.stdout.contains("remote-output-line-1"));
+
+        // Both direct peer AND Edge /mcp were exercised, while local Core saw ZERO RPCs.
+        assert!(fake_peer.mcp_call_count() >= 6);
+        assert!(fake_edge.mcp_call_count() >= 6);
+        assert_eq!(
+            local_server.business_rpc_count(),
+            0,
+            "cross-device reads must never touch the local Core socket"
+        );
+
+        drop(fake_edge);
+        drop(fake_peer);
+        drop(local_server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_cross_device_readonly_failure_path_offline_unknown_and_writes_stay_unsupported() {
+        const LOCAL_DEV: &str = "dev_01J9Z000000000000000000001";
+        const ONLINE_DEV: &str = "dev_01J9Z000000000000000000002";
+        const OFFLINE_DEV: &str = "dev_01J9Z000000000000000000003";
+        const REVOKED_DEV: &str = "dev_01J9Z000000000000000000004";
+        const DUP_A: &str = "dev_01J9Z000000000000000000005";
+        const DUP_B: &str = "dev_01J9Z000000000000000000006";
+
+        let root = fake_core::temp_socket_dir("h15-fail");
+        let sock_path = root.join("local-core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+        let local_server = fake_core::FakeCoreServer::start(
+            &sock_path,
+            fake_core::FakeCoreState {
+                core_id: "local-core-live".to_owned(),
+                methods: vec![
+                    "server.status".to_owned(),
+                    "terminal.list".to_owned(),
+                    "terminal.get".to_owned(),
+                    "terminal.read".to_owned(),
+                ],
+                terminals: vec![json!({
+                    "address": "t7",
+                    "state": "live",
+                    "cwd": "/local/repo",
+                    "title": "local-shell-must-never-be-read",
+                    "created_ms": 1700000000001_u64
+                })],
+                hidden_finished: 0,
+                screen_by_addr: vec![("t7".to_owned(), "LOCAL_SECRET_OUTPUT\n".to_owned())],
+            },
+        );
+
+        let fake_edge =
+            FakeHttpRouteServer::start(move |method, path, _body| match (method, path) {
+                ("GET", "/devices") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "devices": [
+                            {
+                                "device_id": ONLINE_DEV,
+                                "name": "peer-laptop",
+                                "authorization": "active",
+                                "scheduling": "enabled",
+                                "connection": "online",
+                                "health": "ok"
+                            },
+                            {
+                                "device_id": OFFLINE_DEV,
+                                "name": "offline-box",
+                                "authorization": "active",
+                                "scheduling": "enabled",
+                                "connection": "offline",
+                                "health": "unknown"
+                            },
+                            {
+                                "device_id": REVOKED_DEV,
+                                "name": "revoked-box",
+                                "authorization": "revoked",
+                                "scheduling": "enabled",
+                                "connection": "offline",
+                                "health": "unknown"
+                            },
+                            {
+                                "device_id": DUP_A,
+                                "name": "dup-box",
+                                "authorization": "active",
+                                "scheduling": "enabled",
+                                "connection": "online",
+                                "health": "ok"
+                            },
+                            {
+                                "device_id": DUP_B,
+                                "name": "dup-box",
+                                "authorization": "active",
+                                "scheduling": "enabled",
+                                "connection": "online",
+                                "health": "ok"
+                            }
+                        ]
+                    }),
+                ),
+                _ => (500, json!({"ok": false, "code": "unexpected_call"})),
+            });
+
+        let cfg = CrossDeviceClientConfig::for_test(
+            LOCAL_DEV.to_owned(),
+            "default".to_owned(),
+            fake_edge.origin.clone(),
+            "sec_test_only".to_owned(),
+            6,
+            "hash-h15".to_owned(),
+        );
+        let ctx = HmLocalCoreContext::for_core_socket(sock_path.clone())
+            .with_cross_device(cfg, CrossDeviceTailnetRouter::new_unavailable_for_test());
+
+        // 1. Offline device refused across all five verbs; identity auditable; zero local/MCP calls.
+        for offline_args in [
+            &["--on", "offline-box", "ls"][..],
+            &["get", "offline-box/t7"][..],
+            &["--on", "offline-box", "read", "t7"][..],
+            &["--on", "offline-box", "schema"][..],
+            &["--on", "offline-box", "status"][..],
+        ] {
+            let resp = execute_with_context(&args(offline_args), false, &ctx);
+            assert_eq!(resp.exit_code, exit_code::FAILED, "args={offline_args:?}");
+            assert_eq!(resp.payload["ok"], json!(false));
+            assert_eq!(resp.payload["code"], json!("device_offline"));
+            assert_eq!(resp.payload["delivery_state"], json!("not_delivered"));
+            assert_eq!(resp.payload["fallback_allowed"], json!(false));
+            assert_eq!(
+                resp.payload["data"]["target_device"]["device_id"],
+                json!(OFFLINE_DEV)
+            );
+            assert_eq!(
+                resp.payload["data"]["target_device"]["connection"],
+                json!("offline")
+            );
+        }
+        let offline_text = execute_with_context(&args(&["read", "offline-box/t7"]), true, &ctx);
+        assert_eq!(offline_text.exit_code, exit_code::FAILED);
+        assert!(offline_text.stderr.contains(OFFLINE_DEV));
+        assert!(offline_text.stderr.contains("offline-box"));
+
+        // 2. Unknown, revoked, and ambiguous devices fail closed without local fallback.
+        let unknown = execute_with_context(&args(&["get", "nonexistent/t7"]), false, &ctx);
+        assert_eq!(unknown.exit_code, exit_code::FAILED);
+        assert_eq!(unknown.payload["code"], json!("device_not_found"));
+        assert_eq!(unknown.payload["delivery_state"], json!("not_delivered"));
+        assert_eq!(unknown.payload["fallback_allowed"], json!(false));
+
+        let revoked = execute_with_context(&args(&["--on", "revoked-box", "status"]), false, &ctx);
+        assert_eq!(revoked.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(revoked.payload["code"], json!("device_revoked"));
+        assert_eq!(revoked.payload["fallback_allowed"], json!(false));
+
+        let ambiguous = execute_with_context(&args(&["--on", "dup-box", "ls"]), false, &ctx);
+        assert_eq!(ambiguous.exit_code, exit_code::FAILED);
+        assert_eq!(ambiguous.payload["code"], json!("device_ambiguous"));
+        assert_eq!(
+            ambiguous.payload["data"]["candidate_devices"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let devices_calls_before_writes = fake_edge.devices_call_count();
+
+        // 3. Writes with `--on` stay `unsupported` (exit 3) and make zero remote or local calls.
+        for write_args in [
+            &["--on", "peer-laptop", "run", "--", "/bin/echo", "hi"][..],
+            &["--on", "peer-laptop", "send", "core:t7", "hi"][..],
+            &["--on", "peer-laptop", "keys", "core:t7", "a"][..],
+            &["--on", "peer-laptop", "exec", "--", "/bin/echo", "hi"][..],
+        ] {
+            let resp = execute_with_context(&args(write_args), false, &ctx);
+            assert_eq!(
+                resp.exit_code,
+                exit_code::PERMISSION_OR_UNSUPPORTED,
+                "write {write_args:?} must remain exit 3 unsupported"
+            );
+            assert_eq!(resp.payload["code"], json!("unsupported"));
+            assert_eq!(resp.payload["fallback_allowed"], json!(false));
+        }
+
+        assert_eq!(
+            fake_edge.devices_call_count(),
+            devices_calls_before_writes,
+            "writes with --on must not even query device inventory"
+        );
+        assert_eq!(
+            fake_edge.mcp_call_count(),
+            0,
+            "offline/unknown/revoked/ambiguous/write refusals must send zero /mcp calls"
+        );
+        assert_eq!(
+            local_server.business_rpc_count(),
+            0,
+            "refused cross-device calls must perform zero local Core calls"
+        );
+
+        drop(fake_edge);
+        drop(local_server);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

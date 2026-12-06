@@ -311,7 +311,7 @@ impl PeerSession {
     }
 }
 
-trait TailnetStatusProvider {
+pub(crate) trait TailnetStatusProvider {
     fn local_status(&self) -> Result<TailnetStatus, LocalApiError>;
 }
 
@@ -351,6 +351,7 @@ struct TailnetRouter {
     cached_local_status: Option<(Instant, TailnetStatus)>,
     peers: HashMap<String, PeerSession>,
     cooldowns: HashMap<String, Instant>,
+    last_route_evidence: Option<RemoteRouteEvidence>,
     #[cfg(test)]
     test_endpoint_rewrites: HashMap<String, String>,
 }
@@ -362,6 +363,7 @@ impl TailnetRouter {
             cached_local_status: None,
             peers: HashMap::new(),
             cooldowns: HashMap::new(),
+            last_route_evidence: None,
             #[cfg(test)]
             test_endpoint_rewrites: HashMap::new(),
         }
@@ -377,6 +379,7 @@ impl TailnetRouter {
             cached_local_status: None,
             peers: HashMap::new(),
             cooldowns: HashMap::new(),
+            last_route_evidence: None,
             test_endpoint_rewrites,
         }
     }
@@ -1677,8 +1680,10 @@ fn forward_tailnet_or_edge(
         ));
     };
 
+    tailnet.last_route_evidence = None;
     let now = Instant::now();
     if tailnet.is_in_cooldown(target_device_id, now) {
+        tailnet.last_route_evidence = Some(RemoteRouteEvidence::edge(true));
         return forward_edge_mcp(
             edge_client,
             shim,
@@ -1700,6 +1705,7 @@ fn forward_tailnet_or_edge(
     .is_err()
     {
         tailnet.mark_cooldown(target_device_id, Instant::now());
+        tailnet.last_route_evidence = Some(RemoteRouteEvidence::edge(true));
         return forward_edge_mcp(
             edge_client,
             shim,
@@ -1717,6 +1723,7 @@ fn forward_tailnet_or_edge(
         let write_gate = {
             let Some(peer) = tailnet.peers.get(target_device_id) else {
                 tailnet.mark_cooldown(target_device_id, Instant::now());
+                tailnet.last_route_evidence = Some(RemoteRouteEvidence::edge(true));
                 return forward_edge_mcp(
                     edge_client,
                     shim,
@@ -1733,6 +1740,7 @@ fn forward_tailnet_or_edge(
             PeerWriteGate::FallbackEdge => {
                 // Peer is healthy but does not advertise this write tool's
                 // durable dedupe kind; fall back to Edge without cooldown.
+                tailnet.last_route_evidence = Some(RemoteRouteEvidence::edge(true));
                 return forward_edge_mcp(
                     edge_client,
                     shim,
@@ -1783,6 +1791,22 @@ fn forward_tailnet_or_edge(
                         err.message
                     )));
                 }
+                let (peer_instance, peer_generation) = tailnet
+                    .peers
+                    .get(target_device_id)
+                    .map(|peer| {
+                        (
+                            Some(peer.pinned_instance.clone()),
+                            Some(peer.pinned_generation.clone()),
+                        )
+                    })
+                    .unwrap_or((None, None));
+                tailnet.last_route_evidence = Some(RemoteRouteEvidence {
+                    transport: RemoteTransportRoute::TailnetDirect,
+                    fallback_from_tailnet: false,
+                    peer_instance,
+                    peer_runtime_generation: peer_generation,
+                });
                 return Ok(ResponseBody::JsonRpc(parsed));
             }
             Err(TailnetPostError::TokenExpired) if !refreshed_token => {
@@ -1797,6 +1821,7 @@ fn forward_tailnet_or_edge(
                 .is_err()
                 {
                     tailnet.mark_cooldown(target_device_id, Instant::now());
+                    tailnet.last_route_evidence = Some(RemoteRouteEvidence::edge(true));
                     return forward_edge_mcp(
                         edge_client,
                         shim,
@@ -1811,6 +1836,7 @@ fn forward_tailnet_or_edge(
                 rehandshaked = true;
                 if rehandshake_existing_peer(shim, tailnet, target_device_id).is_err() {
                     tailnet.mark_cooldown(target_device_id, Instant::now());
+                    tailnet.last_route_evidence = Some(RemoteRouteEvidence::edge(true));
                     return forward_edge_mcp(
                         edge_client,
                         shim,
@@ -1828,6 +1854,7 @@ fn forward_tailnet_or_edge(
                 | TailnetPostError::PreDispatchRejected,
             ) => {
                 tailnet.mark_cooldown(target_device_id, Instant::now());
+                tailnet.last_route_evidence = Some(RemoteRouteEvidence::edge(true));
                 return forward_edge_mcp(
                     edge_client,
                     shim,
@@ -2596,6 +2623,310 @@ fn write_response(out: &mut impl Write, response: &Value) -> bool {
         return true;
     };
     out.write_all(text.as_bytes()).is_ok() && out.write_all(b"\n").is_ok() && out.flush().is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// H1-5: Cross-device read-only client facade for `hm`
+//
+// Reuses the enrolled source identity (`worker::stored_bootstrap_credential`,
+// `contract::identity`), Edge device inventory (`forward_edge_devices`), and
+// direct-tailnet / authorized-Edge routing (`TailnetRouter`,
+// `forward_tailnet_or_edge`, `forward_edge_mcp`) without duplicating transport,
+// handshake, token issuance, or delivery-safety logic.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteTransportRoute {
+    TailnetDirect,
+    Edge,
+}
+
+impl RemoteTransportRoute {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::TailnetDirect => "tailnet_direct",
+            Self::Edge => "edge",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteRouteEvidence {
+    pub(crate) transport: RemoteTransportRoute,
+    pub(crate) fallback_from_tailnet: bool,
+    pub(crate) peer_instance: Option<String>,
+    pub(crate) peer_runtime_generation: Option<String>,
+}
+
+impl RemoteRouteEvidence {
+    fn edge(fallback_from_tailnet: bool) -> Self {
+        Self {
+            transport: RemoteTransportRoute::Edge,
+            fallback_from_tailnet,
+            peer_instance: None,
+            peer_runtime_generation: None,
+        }
+    }
+}
+
+/// Enrolled source-device identity and Edge transport settings used by `hm`
+/// cross-device read-only operations. Secrets live in memory only and are
+/// redacted in `Debug` output.
+#[derive(Clone)]
+pub(crate) struct CrossDeviceClientConfig {
+    pub(crate) source_device_id: String,
+    pub(crate) source_instance: String,
+    pub(crate) edge_origin: String,
+    device_secret: String,
+    pub(crate) contract_epoch: u64,
+    pub(crate) contract_hash: String,
+}
+
+impl std::fmt::Debug for CrossDeviceClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrossDeviceClientConfig")
+            .field("source_device_id", &self.source_device_id)
+            .field("source_instance", &self.source_instance)
+            .field("edge_origin", &self.edge_origin)
+            .field("device_secret", &"[REDACTED]")
+            .field("contract_epoch", &self.contract_epoch)
+            .field("contract_hash", &self.contract_hash)
+            .finish()
+    }
+}
+
+impl CrossDeviceClientConfig {
+    /// Load enrolled source identity from existing `RuntimePaths` + `Config` +
+    /// `worker::stored_bootstrap_credential` + `contract::identity`.
+    pub(crate) fn from_paths_and_config(paths: &RuntimePaths, config: &Config) -> Option<Self> {
+        let raw_device_id = config.edge_device_id.as_deref()?;
+        let source_device_id = normalize_device_id(raw_device_id).ok()?;
+        let edge_origin = config
+            .edge_public_origin
+            .as_deref()
+            .map(|origin| origin.trim().trim_end_matches('/').to_owned())
+            .filter(|origin| !origin.is_empty())?;
+        let credential =
+            crate::worker::stored_bootstrap_credential(paths, &edge_origin, &source_device_id)
+                .ok()?;
+        if credential.device_secret.trim().is_empty() {
+            return None;
+        }
+        let identity = crate::contract::identity().ok()?;
+        Some(Self {
+            source_device_id,
+            source_instance: paths.instance.name().unwrap_or("default").to_owned(),
+            edge_origin,
+            device_secret: credential.device_secret,
+            contract_epoch: u64::from(identity.epoch),
+            contract_hash: identity.hash,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        source_device_id: String,
+        source_instance: String,
+        edge_origin: String,
+        device_secret: String,
+        contract_epoch: u64,
+        contract_hash: String,
+    ) -> Self {
+        Self {
+            source_device_id,
+            source_instance,
+            edge_origin: edge_origin.trim_end_matches('/').to_owned(),
+            device_secret,
+            contract_epoch,
+            contract_hash,
+        }
+    }
+
+    fn to_shim_config(&self) -> ShimConfig {
+        ShimConfig {
+            endpoint: String::new(),
+            device_id: self.source_device_id.clone(),
+            instance: self.source_instance.clone(),
+            expected_runtime_generation: None,
+            edge_origin: Some(self.edge_origin.clone()),
+            device_secret: Some(self.device_secret.clone()),
+            contract_epoch: self.contract_epoch,
+            contract_hash: self.contract_hash.clone(),
+            loopback_fast_path: false,
+            advertised_dedupe_kinds: Vec::new(),
+        }
+    }
+}
+
+pub(crate) struct CrossDeviceTailnetRouter(TailnetRouter);
+
+impl std::fmt::Debug for CrossDeviceTailnetRouter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrossDeviceTailnetRouter")
+            .field("peers", &self.0.peers.len())
+            .field("cooldowns", &self.0.cooldowns.len())
+            .finish()
+    }
+}
+
+impl CrossDeviceTailnetRouter {
+    pub(crate) fn new_production() -> Self {
+        Self(TailnetRouter::new_production())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        status_provider: Box<dyn TailnetStatusProvider>,
+        test_endpoint_rewrites: HashMap<String, String>,
+    ) -> Self {
+        Self(TailnetRouter::new_for_test(
+            status_provider,
+            test_endpoint_rewrites,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_unavailable_for_test() -> Self {
+        Self(TailnetRouter::new_unavailable_for_test())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteCallOutcome {
+    pub(crate) response: Value,
+    pub(crate) route: RemoteRouteEvidence,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteTransportFailure {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    pub(crate) delivery_state: &'static str,
+    pub(crate) retryable: bool,
+}
+
+/// Fetch enrolled herdr-mcp device inventory from Edge `GET /devices` by
+/// reusing `build_edge_client`, `edge_headers`, and `forward_edge_devices`.
+pub(crate) fn fetch_cross_device_inventory(
+    cfg: &CrossDeviceClientConfig,
+) -> Result<Value, RemoteTransportFailure> {
+    let shim = cfg.to_shim_config();
+    let Some(headers) = edge_headers(&shim) else {
+        return Err(RemoteTransportFailure {
+            code: "edge_credential_unsupported",
+            message: "enrolled device credential is unavailable; cross-device reads require Edge authorization".to_owned(),
+            delivery_state: "not_delivered",
+            retryable: false,
+        });
+    };
+    let client = build_edge_client().map_err(|message| RemoteTransportFailure {
+        code: "transport_error",
+        message,
+        delivery_state: "not_delivered",
+        retryable: false,
+    })?;
+    match forward_edge_devices(&client, &shim, &headers) {
+        Ok(ResponseBody::ToolResult(result)) => {
+            let Some(text) = result.pointer("/content/0/text").and_then(Value::as_str) else {
+                return Err(RemoteTransportFailure {
+                    code: "invalid_runtime_response",
+                    message: "Edge /devices inventory wrapper missing text payload".to_owned(),
+                    delivery_state: "unknown",
+                    retryable: false,
+                });
+            };
+            serde_json::from_str::<Value>(text).map_err(|_| RemoteTransportFailure {
+                code: "invalid_runtime_response",
+                message: "Edge /devices inventory payload is not valid JSON".to_owned(),
+                delivery_state: "unknown",
+                retryable: false,
+            })
+        }
+        Ok(ResponseBody::JsonRpc(value)) => Ok(value),
+        Err(err) => Err(RemoteTransportFailure {
+            code: if err.delivery_state == DeliveryState::Unknown {
+                "device_inventory_unavailable"
+            } else {
+                "transport_error"
+            },
+            message: err.message,
+            delivery_state: err.delivery_state.as_str(),
+            retryable: err.retryable,
+        }),
+    }
+}
+
+/// Send one read-only JSON-RPC MCP request to `target_device_id` via verified
+/// tailnet direct first, falling back to authorized Edge `/mcp` only on
+/// pre-send failures — reusing `build_edge_client` and `forward_tailnet_or_edge`.
+pub(crate) fn call_cross_device_readonly_rpc(
+    cfg: &CrossDeviceClientConfig,
+    tailnet: &mut CrossDeviceTailnetRouter,
+    target_device_id: &str,
+    request: &Value,
+    request_id: &Value,
+) -> Result<RemoteCallOutcome, RemoteTransportFailure> {
+    let shim = cfg.to_shim_config();
+    let client = build_edge_client().map_err(|message| RemoteTransportFailure {
+        code: "transport_error",
+        message,
+        delivery_state: "not_delivered",
+        retryable: false,
+    })?;
+    match forward_tailnet_or_edge(
+        &client,
+        &shim,
+        &mut tailnet.0,
+        target_device_id,
+        request,
+        false,
+        request_id,
+    ) {
+        Ok(ResponseBody::JsonRpc(response)) => {
+            let route = tailnet
+                .0
+                .last_route_evidence
+                .clone()
+                .unwrap_or_else(|| RemoteRouteEvidence::edge(false));
+            Ok(RemoteCallOutcome { response, route })
+        }
+        Ok(ResponseBody::ToolResult(result)) => {
+            let parsed = result
+                .pointer("/content/0/text")
+                .and_then(Value::as_str)
+                .and_then(|text| serde_json::from_str::<Value>(text).ok());
+            let code = match parsed
+                .as_ref()
+                .and_then(|v| v.get("code"))
+                .and_then(Value::as_str)
+            {
+                Some("edge_credential_unsupported") => "edge_credential_unsupported",
+                _ => "transport_error",
+            };
+            let message = parsed
+                .as_ref()
+                .and_then(|v| v.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("cross-device transport refused the request")
+                .to_owned();
+            Err(RemoteTransportFailure {
+                code,
+                message,
+                delivery_state: "not_delivered",
+                retryable: false,
+            })
+        }
+        Err(err) => Err(RemoteTransportFailure {
+            code: if err.delivery_state == DeliveryState::Unknown {
+                "delivery_unknown"
+            } else {
+                "transport_error"
+            },
+            message: err.message,
+            delivery_state: err.delivery_state.as_str(),
+            retryable: err.retryable,
+        }),
+    }
 }
 
 #[cfg(test)]
