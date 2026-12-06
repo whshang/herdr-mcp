@@ -2957,8 +2957,7 @@ test("user is refused first-fleet pairing while a live device exists | Given the
   }
 });
 
-test("user learns the Worker workers.dev upstream origin during pairing consume | Given a custom-domain Edge with authoritative LINK_UPSTREAM_ORIGIN or legacy workers.dev identity | When POST /devices/pairings/consume succeeds | Then the response includes canonical link_upstream_origin and ignores any caller-supplied value", async () => {
-  // 1) Explicit LINK_UPSTREAM_ORIGIN on a custom-domain Worker (caller body/header ignored).
+test("user learns the Worker workers.dev upstream origin during pairing consume | Given a custom-domain Edge with a valid LINK_UPSTREAM_ORIGIN | When POST /devices/pairings/consume succeeds | Then the response includes canonical link_upstream_origin and ignores any caller-supplied value", async () => {
   const explicit = makeEnv({
     OAUTH_ISSUER: "https://custom.edge.example",
     LINK_UPSTREAM_ORIGIN: "https://Herdr-Edge-Test.acct.workers.dev/",
@@ -2984,35 +2983,89 @@ test("user learns the Worker workers.dev upstream origin during pairing consume 
   assert.equal(consume1.status, 200);
   const body1 = await consume1.json();
   assert.equal(body1.link_upstream_origin, "https://herdr-edge-test.acct.workers.dev");
-
-  // 2) Migrated custom-domain Worker without LINK_UPSTREAM_ORIGIN falls back to proven OAUTH_LEGACY_ISSUER.
-  const legacy = makeEnv({
-    OAUTH_ISSUER: "https://custom.edge.example",
-    OAUTH_LEGACY_ISSUER: "https://legacy-worker.acct.workers.dev",
-  });
-  const body2 = await pair(legacy.env, "legacy-migrated");
-  assert.equal(body2.link_upstream_origin, "https://legacy-worker.acct.workers.dev");
 });
 
-test("user receives no invalid link_upstream_origin from pairing consume | Given a custom-domain Edge with an invalid or non-workers.dev LINK_UPSTREAM_ORIGIN or none configured | When POST /devices/pairings/consume succeeds | Then link_upstream_origin is omitted from the response", async () => {
-  for (const bad of [
-    undefined,
-    "https://custom.edge.example",
-    "http://insecure.acct.workers.dev",
-    "https://workers.dev",
-    "https://bad-port.acct.workers.dev:8443",
-    "https://bad-path.acct.workers.dev/ws",
-  ]) {
+test("user receives no link_upstream_origin when LINK_UPSTREAM_ORIGIN is missing | Given an Edge Worker without LINK_UPSTREAM_ORIGIN even with workers.dev OAuth issuers and request origin | When POST /devices/pairings/consume succeeds | Then link_upstream_origin is omitted from the response", async () => {
+  for (const configured of [undefined, "", "   "]) {
     const h = makeEnv({
-      OAUTH_ISSUER: "https://custom.edge.example",
-      ...(bad !== undefined ? { LINK_UPSTREAM_ORIGIN: bad } : {}),
+      OAUTH_ISSUER: "https://issuer.acct.workers.dev",
+      OAUTH_LEGACY_ISSUER: "https://legacy.acct.workers.dev",
+      ...(configured !== undefined ? { LINK_UPSTREAM_ORIGIN: configured } : {}),
     });
-    const body = await pair(h.env, "no-valid-upstream");
+    const create = await worker.fetch(
+      post("/devices/pairings", { ttl_seconds: 60, name: "missing-upstream" }, "owner-secret"),
+      h.env,
+    );
+    assert.equal(create.status, 200);
+    const session = await create.json();
+    const consume = await worker.fetch(
+      new Request("https://request-origin.acct.workers.dev/devices/pairings/consume", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://spoofed.workers.dev",
+        },
+        body: JSON.stringify({
+          pairing_id: session.pairing_id,
+          code: session.code,
+          link_upstream_origin: "https://caller-spoofed.workers.dev",
+        }),
+      }),
+      h.env,
+    );
+    assert.equal(consume.status, 200);
+    const body = await consume.json();
     assert.equal(body.ok, true);
     assert.equal(
       Object.prototype.hasOwnProperty.call(body, "link_upstream_origin"),
       false,
-      `invalid/absent LINK_UPSTREAM_ORIGIN (${String(bad)}) must not be emitted`,
+      `missing/blank LINK_UPSTREAM_ORIGIN (${String(configured)}) must omit link_upstream_origin without falling back`,
+    );
+  }
+});
+
+test("user receives no link_upstream_origin when LINK_UPSTREAM_ORIGIN is invalid | Given an Edge Worker with a non-workers.dev or malformed LINK_UPSTREAM_ORIGIN | When POST /devices/pairings/consume succeeds | Then link_upstream_origin is omitted from the response", async () => {
+  for (const bad of [
+    "https://custom.edge.example",
+    "http://insecure.acct.workers.dev",
+    "https://workers.dev",
+    "https://bad-port.acct.workers.dev:8443",
+    "https://bad-port.acct.workers.dev:443",
+    "https://bad-path.acct.workers.dev/ws",
+    "https://query.acct.workers.dev?x=1",
+    "https://user:pass@creds.acct.workers.dev",
+    "https://bad_host.acct.workers.dev",
+    "not-a-valid-url",
+  ]) {
+    const h = makeEnv({
+      OAUTH_ISSUER: "https://issuer.acct.workers.dev",
+      OAUTH_LEGACY_ISSUER: "https://legacy.acct.workers.dev",
+      LINK_UPSTREAM_ORIGIN: bad,
+    });
+    const create = await worker.fetch(
+      post("/devices/pairings", { ttl_seconds: 60, name: "invalid-upstream" }, "owner-secret"),
+      h.env,
+    );
+    assert.equal(create.status, 200);
+    const session = await create.json();
+    const consume = await worker.fetch(
+      new Request("https://request-origin.acct.workers.dev/devices/pairings/consume", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          pairing_id: session.pairing_id,
+          code: session.code,
+        }),
+      }),
+      h.env,
+    );
+    assert.equal(consume.status, 200);
+    const body = await consume.json();
+    assert.equal(body.ok, true);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(body, "link_upstream_origin"),
+      false,
+      `invalid LINK_UPSTREAM_ORIGIN (${bad}) must omit link_upstream_origin without falling back`,
     );
   }
 });

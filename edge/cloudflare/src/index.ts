@@ -911,7 +911,7 @@ export default {
       if (parsed.value.name !== undefined) input.name = parsed.value.name as string;
       const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
       const result = await consumePairingSession(registry, input);
-      const linkUpstreamOrigin = resolveWorkersDevLinkUpstreamOrigin(env, url);
+      const linkUpstreamOrigin = resolveWorkersDevLinkUpstreamOrigin(env);
       return result.ok
         ? noStoreJsonResponse({
             ok: true,
@@ -1868,19 +1868,13 @@ function normalizeWorkersDevOrigin(raw: string | undefined): string | null {
 }
 
 /**
- * Resolve this Worker's authoritative `*.workers.dev` upstream origin from
- * Worker-controlled bindings (never from caller headers or body). Returns null
- * when unavailable or misconfigured so callers remain backward compatible.
+ * Resolve this Worker's authoritative `*.workers.dev` upstream origin strictly
+ * from the explicit `LINK_UPSTREAM_ORIGIN` Worker binding (never from caller
+ * headers or body, OAuth issuer bindings, or request `url.origin`). Returns
+ * null when unset or invalid so the response omits `link_upstream_origin`.
  */
-function resolveWorkersDevLinkUpstreamOrigin(env: Env, url: URL): string | null {
-  if (env.LINK_UPSTREAM_ORIGIN !== undefined && env.LINK_UPSTREAM_ORIGIN.trim() !== "") {
-    return normalizeWorkersDevOrigin(env.LINK_UPSTREAM_ORIGIN);
-  }
-  return (
-    normalizeWorkersDevOrigin(env.OAUTH_ISSUER) ??
-    normalizeWorkersDevOrigin(env.OAUTH_LEGACY_ISSUER) ??
-    normalizeWorkersDevOrigin(url.origin)
-  );
+function resolveWorkersDevLinkUpstreamOrigin(env: Env): string | null {
+  return normalizeWorkersDevOrigin(env.LINK_UPSTREAM_ORIGIN);
 }
 
 /**
