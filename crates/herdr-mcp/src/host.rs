@@ -806,17 +806,21 @@ fn update_status(
 mod tests {
     use super::*;
     use crate::cli::{Command, HostCommand, LinkCommand, parse};
+    #[cfg(target_os = "macos")]
     use crate::exec_sessions::ExecRegistry;
+    #[cfg(target_os = "macos")]
     use crate::herdr::HerdrClient;
     use crate::instance::InstanceId;
     use crate::single_host::{
         HostOwnerMode, LiveSingleHostHealth, SingleHostLiveProbes, SubsystemOwner,
         TccAuthorizationState, collect_inventory_in,
     };
+    #[cfg(target_os = "macos")]
     use crate::state_store::StateStore;
     use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
+    #[cfg(target_os = "macos")]
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
