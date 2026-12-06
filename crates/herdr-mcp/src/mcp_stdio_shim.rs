@@ -411,12 +411,16 @@ impl TailnetRouter {
         );
     }
 
-    fn resolve_dial_url(&self, canonical_host: &str) -> String {
+    fn resolve_dial_host(&self, canonical_host: &str) -> String {
         #[cfg(test)]
         if let Some(rewritten) = self.test_endpoint_rewrites.get(canonical_host) {
-            return format!("http://{rewritten}/mcp");
+            return rewritten.clone();
         }
-        format!("http://{canonical_host}/mcp")
+        canonical_host.to_owned()
+    }
+
+    fn resolve_dial_url(&self, canonical_host: &str) -> String {
+        format!("http://{}/mcp", self.resolve_dial_host(canonical_host))
     }
 
     fn local_tailnet_status(&mut self, now: Instant, force_refresh: bool) -> Option<TailnetStatus> {
@@ -2803,6 +2807,77 @@ pub(crate) struct RemoteTransportFailure {
     pub(crate) message: String,
     pub(crate) delivery_state: &'static str,
     pub(crate) retryable: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct DirectAttachEndpoint {
+    pub(crate) dial_addr: String,
+    pub(crate) canonical_host: String,
+    direct_token: String,
+}
+
+impl std::fmt::Debug for DirectAttachEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectAttachEndpoint")
+            .field("dial_addr", &self.dial_addr)
+            .field("canonical_host", &self.canonical_host)
+            .field("direct_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl DirectAttachEndpoint {
+    pub(crate) fn direct_token(&self) -> &str {
+        &self.direct_token
+    }
+}
+
+/// Acquire a verified tailnet direct token (`dt1.*`) and dial endpoint for a
+/// cross-device `hm attach` observer stream. Never falls back to Edge Relay:
+/// when local Tailscale or target direct-token issuance is unavailable, fails
+/// closed with `runtime_capability_unsupported` (Edge attach is deferred to H1-A6).
+pub(crate) fn acquire_direct_attach_endpoint(
+    cfg: &CrossDeviceClientConfig,
+    tailnet: &mut CrossDeviceTailnetRouter,
+    target_device_id: &str,
+) -> Result<DirectAttachEndpoint, RemoteTransportFailure> {
+    let fail = |code: &'static str, message: String| RemoteTransportFailure {
+        code,
+        message,
+        delivery_state: "not_delivered",
+        retryable: false,
+    };
+    let shim = cfg.to_shim_config();
+    let Some(edge_hdrs) = edge_headers(&shim) else {
+        return Err(fail(
+            "edge_credential_unsupported",
+            "enrolled device credential is unavailable; cross-device attach requires Edge authorization".into(),
+        ));
+    };
+    let Some(local_status) = tailnet.0.local_tailnet_status(Instant::now(), true) else {
+        return Err(fail(
+            "runtime_capability_unsupported",
+            "local Tailscale direct route is unavailable and Edge attach is not yet supported (H1-A6); no fallback was attempted".into(),
+        ));
+    };
+    let edge_client = build_edge_client().map_err(|m| fail("transport_error", m))?;
+    let issued =
+        issue_direct_token(&edge_client, &shim, &edge_hdrs, target_device_id, &local_status)
+            .map_err(|reason| {
+                fail(
+                    "runtime_capability_unsupported",
+                    format!(
+                        "tailnet direct attach route to '{target_device_id}' is unavailable ({reason}); Edge attach is not yet supported (H1-A6) and no fallback was attempted"
+                    ),
+                )
+            })?;
+    let canonical_host = format!("{}:{}", issued.endpoint_ip, issued.endpoint_port);
+    let dial_addr = tailnet.0.resolve_dial_host(&canonical_host);
+    Ok(DirectAttachEndpoint {
+        dial_addr,
+        canonical_host,
+        direct_token: issued.token.as_str().to_owned(),
+    })
 }
 
 /// Fetch enrolled herdr-mcp device inventory from Edge `GET /devices` by
