@@ -1008,7 +1008,7 @@ fn authorization_pending_path(config_dir: &Path) -> PathBuf {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn authorization_required(config_dir: &Path) -> Result<bool, String> {
+pub(crate) fn authorization_required(config_dir: &Path) -> Result<bool, String> {
     let path = authorization_pending_path(config_dir);
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(

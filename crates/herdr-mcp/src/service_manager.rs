@@ -111,6 +111,53 @@ pub fn rollback_target_runtime_binary() -> Result<Option<std::path::PathBuf>, St
     }
 }
 
+/// Read-only snapshot of on-disk service artifacts (plist + `runtime/current`).
+/// Never reads or returns `HERDR_MCP_TOKEN` or other secrets, and never mutates
+/// launchd, plists, or `runtime/current`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServiceArtifactSnapshot {
+    pub(crate) label: String,
+    pub(crate) implementation: &'static str,
+    pub(crate) host_owner_marker: Option<String>,
+    pub(crate) plist_generation: Option<String>,
+    pub(crate) current_generation: Option<String>,
+    pub(crate) current_target_present: bool,
+    pub(crate) current_target_error: Option<String>,
+    pub(crate) plist_error: Option<String>,
+}
+
+/// Read-only inspection of on-disk service artifacts for a given `(home, config_dir, instance)`.
+pub(crate) fn inspect_service_artifacts(
+    home: &std::path::Path,
+    config_dir: &std::path::Path,
+    instance: &crate::instance::InstanceId,
+) -> ServiceArtifactSnapshot {
+    #[cfg(target_os = "macos")]
+    {
+        macos::inspect_service_artifacts(home, config_dir, instance)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (home, config_dir);
+        ServiceArtifactSnapshot {
+            label: instance.service_label(),
+            implementation: "unsupported",
+            host_owner_marker: None,
+            plist_generation: None,
+            current_generation: None,
+            current_target_present: false,
+            current_target_error: Some(format!(
+                "service_artifact_inspection_not_supported_on_{}",
+                std::env::consts::OS
+            )),
+            plist_error: Some(format!(
+                "service_artifact_inspection_not_supported_on_{}",
+                std::env::consts::OS
+            )),
+        }
+    }
+}
+
 /// Read-only service ownership snapshot for `doctor`. Never mutates launchd.
 pub fn doctor_status() -> Result<serde_json::Value, String> {
     #[cfg(target_os = "linux")]

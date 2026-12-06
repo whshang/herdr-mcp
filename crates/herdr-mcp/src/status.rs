@@ -1239,6 +1239,16 @@ pub fn print_doctor(
     for line in format_repair_guide_verbose_lines(&repair_guide) {
         println!("{line}");
     }
+    let service_status = service_manager::doctor_status().ok();
+    let single_host = crate::single_host::collect_doctor_inventory(
+        paths,
+        config,
+        runtime_healthy,
+        service_status.as_ref(),
+        link_status_report.as_ref(),
+        &macos_permissions,
+        &documents_permission,
+    );
     let doctor_json = json!({
         "service_health": if service_health { "pass" } else { "fail" },
         "authenticated_local_mcp": authenticated_local_mcp.state.as_str(),
@@ -1262,6 +1272,7 @@ pub fn print_doctor(
         "major_upgrade_backup": major_upgrade_backup_json(&major_upgrade_backup),
         "repair_guide": repair_guide_json(&repair_guide),
         "orphan_candidates": crate::residue::orphan_candidates_json(&orphan_candidates),
+        "single_host": single_host,
         "overall": readiness.as_str(),
     });
     println!("DOCTOR_JSON {doctor_json}");
