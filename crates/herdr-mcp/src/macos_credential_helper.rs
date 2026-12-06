@@ -452,12 +452,23 @@ fn call(
     secret: Option<&str>,
 ) -> Result<Option<String>, String> {
     let config = crate::paths::RuntimePaths::discover()?.config_dir;
-    preserve_or_install(&config)?;
+    call_in(&config, op, service, account, secret)
+}
+
+#[cfg(target_os = "macos")]
+fn call_in(
+    config: &Path,
+    op: &str,
+    service: &str,
+    account: &str,
+    secret: Option<&str>,
+) -> Result<Option<String>, String> {
+    preserve_or_install(config)?;
     let mut request = json!({"protocol":"herdr-keychain-helper","version":PROTOCOL_VERSION,"op":op,"service":service,"account":account});
     if let Some(secret) = secret {
         request["secret"] = json!(secret);
     }
-    let helper = helper_path(&config);
+    let helper = helper_path(config);
     let metadata = std::fs::symlink_metadata(&helper)
         .map_err(|e| format!("cannot inspect credential helper: {e}"))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -523,6 +534,25 @@ pub fn store(service: &str, account: &str, secret: &str) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 pub fn delete(service: &str, account: &str) -> Result<(), String> {
     call("delete", service, account, None).map(|_| ())
+}
+
+#[cfg(target_os = "macos")]
+pub fn load_in(config_dir: &Path, service: &str, account: &str) -> Result<String, String> {
+    call_in(config_dir, "load", service, account, None)?
+        .ok_or_else(|| "credential helper returned no secret".to_owned())
+}
+#[cfg(target_os = "macos")]
+pub fn store_in(
+    config_dir: &Path,
+    service: &str,
+    account: &str,
+    secret: &str,
+) -> Result<(), String> {
+    call_in(config_dir, "store", service, account, Some(secret)).map(|_| ())
+}
+#[cfg(target_os = "macos")]
+pub fn delete_in(config_dir: &Path, service: &str, account: &str) -> Result<(), String> {
+    call_in(config_dir, "delete", service, account, None).map(|_| ())
 }
 
 #[cfg(test)]

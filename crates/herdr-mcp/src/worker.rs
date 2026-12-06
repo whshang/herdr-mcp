@@ -30,7 +30,7 @@ use std::io::BufRead;
 use std::io::Write;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 use std::path::Path;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 use std::path::PathBuf;
 use std::process::ExitCode;
 #[cfg(test)]
@@ -41,7 +41,7 @@ use time::format_description::well_known::Rfc3339;
 use url::Url;
 
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 const LEGACY_LINK_KEYCHAIN_SERVICE: &str = "herdr-edge-prod-link-secret";
@@ -594,9 +594,22 @@ fn worker_command_requires_supported_workstation(command: &WorkerCommand) -> boo
     )
 }
 
+fn worker_command_allows_named_instance(command: &WorkerCommand) -> bool {
+    matches!(
+        command,
+        WorkerCommand::Connect {
+            isolated_config_dir: Some(_),
+            ..
+        } | WorkerCommand::Revoke {
+            isolated_config_dir: Some(_),
+            ..
+        }
+    )
+}
+
 pub fn run(command: WorkerCommand, language: Locale) -> Result<ExitCode, String> {
     let paths = RuntimePaths::discover()?;
-    if paths.instance.is_named() {
+    if paths.instance.is_named() && !worker_command_allows_named_instance(&command) {
         return Err(language
             .text(
                 "Worker pairing is available only on the default Herdr instance",
@@ -632,22 +645,43 @@ pub fn run(command: WorkerCommand, language: Locale) -> Result<ExitCode, String>
             pairing_address,
             name,
             pairing_via_relay,
+            isolated_config_dir,
         } => {
             let name = name.or_else(crate::device_name::system_device_display_name);
             let pairing_via_relay = pairing_via_relay_enabled(
                 pairing_via_relay,
                 env::var(PAIRING_VIA_RELAY_ENV).ok().as_deref(),
             );
-            connect_existing_worker(
-                &paths,
-                &pairing_address,
-                name.as_deref(),
-                pairing_via_relay,
-                language,
-            )
+            if let Some(isolated_dir) = isolated_config_dir {
+                connect_isolated_worker(
+                    &paths,
+                    &isolated_dir,
+                    &pairing_address,
+                    name.as_deref(),
+                    pairing_via_relay,
+                    language,
+                )
+            } else {
+                connect_existing_worker(
+                    &paths,
+                    &pairing_address,
+                    name.as_deref(),
+                    pairing_via_relay,
+                    language,
+                )
+            }
         }
         WorkerCommand::Rename { name } => rename_current_device(&paths, &name),
-        WorkerCommand::Revoke { device_id } => revoke_device(&paths, &device_id),
+        WorkerCommand::Revoke {
+            device_id,
+            isolated_config_dir,
+        } => {
+            if let Some(isolated_dir) = isolated_config_dir {
+                revoke_isolated_device(&paths, &isolated_dir, &device_id)
+            } else {
+                revoke_device(&paths, &device_id)
+            }
+        }
         WorkerCommand::CredentialRepairPrepare => prepare_device_credential_repair(&paths),
         WorkerCommand::CredentialRepairApply {
             device_id,
@@ -1418,7 +1452,471 @@ fn connect_existing_worker(
     )
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConnectMode {
+    Standard,
+    Isolated { config_dir: PathBuf },
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn production_config_dirs() -> Result<Vec<PathBuf>, String> {
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .ok_or_else(|| "cannot determine user home directory".to_owned())?;
+    let mut dirs = vec![
+        home.join(".config")
+            .join(crate::instance::DEFAULT_CONFIG_LEAF),
+    ];
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        let xdg_prod = PathBuf::from(xdg).join(crate::instance::DEFAULT_CONFIG_LEAF);
+        if !dirs.contains(&xdg_prod) {
+            dirs.push(xdg_prod);
+        }
+    }
+    Ok(dirs)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn canonicalize_or_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let normalized = normalize_lexical(path);
+    if let Ok(canon) = fs::canonicalize(&normalized) {
+        return Some(canon);
+    }
+    let mut tail = Vec::new();
+    let mut cursor = normalized.as_path();
+    while let Some(name) = cursor.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut resolved = canon_parent;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+        cursor = parent;
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn validate_isolated_config_dir(
+    dir: &Path,
+    prod_config_dirs: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let raw = dir.as_os_str();
+    if raw.is_empty() || dir.to_string_lossy().chars().any(char::is_control) {
+        return Err("isolated config dir must be a non-empty valid path".to_owned());
+    }
+    // Strip trailing separators and trailing `/.` so `symlink_metadata` inspects
+    // the leaf itself instead of following a directory symlink via trailing `/`.
+    let trimmed: PathBuf = dir.components().collect();
+    if trimmed.as_os_str().is_empty() {
+        return Err("isolated config dir must be a non-empty valid path".to_owned());
+    }
+    let meta = fs::symlink_metadata(&trimmed).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            format!(
+                "isolated config dir {} does not exist; create it first with mode 0700",
+                trimmed.display()
+            )
+        } else {
+            format!(
+                "cannot inspect isolated config dir {}: {error}",
+                trimmed.display()
+            )
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "isolated config dir {} must not be a symlink",
+            trimmed.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "isolated config dir {} must be an existing directory",
+            trimmed.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o700 {
+            return Err(format!(
+                "isolated config dir {} must have mode 0700 (found {:04o})",
+                trimmed.display(),
+                mode
+            ));
+        }
+    }
+
+    let canon = fs::canonicalize(&trimmed).map_err(|error| {
+        format!(
+            "cannot canonicalize isolated config dir {}: {error}",
+            trimmed.display()
+        )
+    })?;
+    let canon_meta = fs::symlink_metadata(&canon).map_err(|error| {
+        format!(
+            "cannot re-inspect isolated config dir {}: {error}",
+            canon.display()
+        )
+    })?;
+    if canon_meta.file_type().is_symlink() || !canon_meta.is_dir() {
+        return Err(format!(
+            "isolated config dir {} must be a real non-symlink directory",
+            canon.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let mode = canon_meta.permissions().mode() & 0o777;
+        if mode != 0o700 {
+            return Err(format!(
+                "isolated config dir {} must have mode 0700 (found {:04o})",
+                canon.display(),
+                mode
+            ));
+        }
+    }
+
+    for prod_dir in prod_config_dirs {
+        let lexical_prod = normalize_lexical(prod_dir);
+        if canon == lexical_prod || canon.starts_with(&lexical_prod) {
+            return Err(format!(
+                "refusing isolated config dir {}: must not equal or be inside production config dir {}",
+                canon.display(),
+                prod_dir.display()
+            ));
+        }
+        if let Some(canon_prod) = canonicalize_or_existing_ancestor(prod_dir)
+            && (canon == canon_prod || canon.starts_with(&canon_prod))
+        {
+            return Err(format!(
+                "refusing isolated config dir {}: must not equal or be inside production config dir {}",
+                canon.display(),
+                prod_dir.display()
+            ));
+        }
+    }
+
+    for file_name in ["config.json", "config.toml"] {
+        let candidate = canon.join(file_name);
+        match fs::symlink_metadata(&candidate) {
+            Ok(file_meta) if file_meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "isolated config file {} must not be a symlink",
+                    candidate.display()
+                ));
+            }
+            Ok(file_meta) if !file_meta.is_file() => {
+                return Err(format!(
+                    "isolated config path {} must be a regular file",
+                    candidate.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect isolated config file {}: {error}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+
+    Ok(canon)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn write_isolated_config_atomic(paths: &RuntimePaths, config: &Config) -> Result<(), String> {
+    let dir_meta = fs::symlink_metadata(&paths.config_dir).map_err(|error| {
+        format!(
+            "cannot inspect isolated config directory {}: {error}",
+            paths.config_dir.display()
+        )
+    })?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(format!(
+            "isolated config directory {} must be a real non-symlink directory",
+            paths.config_dir.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let mode = dir_meta.permissions().mode() & 0o777;
+        if mode != 0o700 {
+            return Err(format!(
+                "isolated config directory {} must have mode 0700 (found {:04o})",
+                paths.config_dir.display(),
+                mode
+            ));
+        }
+    }
+    match fs::symlink_metadata(&paths.config_file) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(format!(
+                "refusing to replace non-regular isolated config {}",
+                paths.config_file.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect isolated config {}: {error}",
+                paths.config_file.display()
+            ));
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let temp = paths
+        .config_dir
+        .join(format!(".config.json.tmp-{}-{nanos}", std::process::id()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&temp).map_err(|error| {
+        format!(
+            "cannot create temporary isolated config {}: {error}",
+            temp.display()
+        )
+    })?;
+    if let Err(error) = file
+        .write_all(config.render().as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        let _ = fs::remove_file(&temp);
+        return Err(format!(
+            "cannot persist temporary isolated config {}: {error}",
+            temp.display()
+        ));
+    }
+    fs::rename(&temp, &paths.config_file).map_err(|error| {
+        let _ = fs::remove_file(&temp);
+        format!(
+            "cannot replace isolated config {}: {error}",
+            paths.config_file.display()
+        )
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn connect_isolated_worker(
+    _paths: &RuntimePaths,
+    _isolated_dir: &Path,
+    _pairing_address: &str,
+    _name: Option<&str>,
+    _pairing_via_relay: bool,
+    language: Locale,
+) -> Result<ExitCode, String> {
+    Err(language
+        .text(
+            "worker connect is unsupported on this platform",
+            "当前平台不支持 worker connect",
+            "このプラットフォームでは worker connect を利用できません",
+        )
+        .to_owned())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn resolve_isolated_device_identity<L>(
+    config: &Config,
+    load_secret: L,
+) -> Result<FleetLinkIdentity, String>
+where
+    L: FnOnce(&str, &str) -> Result<String, String>,
+{
+    let raw_device_id = config
+        .edge_device_id
+        .as_deref()
+        .ok_or_else(|| "isolated config has no enrolled edge.device_id".to_owned())?;
+    let device_id = crate::config::normalize_device_id(raw_device_id)?;
+    let raw_origin = config
+        .edge_public_origin
+        .as_deref()
+        .ok_or_else(|| "isolated config has no edge.public_origin".to_owned())?;
+    let edge_origin = normalize_edge_origin(raw_origin)?;
+    let credential_service = format!("herdr-edge-link-{device_id}");
+    let account = current_account()?;
+    let credential = load_secret(&credential_service, &account).map_err(|error| {
+        format!("isolated device credential ({credential_service}) is unavailable: {error}")
+    })?;
+    Ok(FleetLinkIdentity {
+        edge_origin,
+        workstation_id: device_id,
+        credential,
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn isolated_device_inventory_with<L, C>(
+    config: &Config,
+    load_secret: L,
+    client_for: C,
+) -> Result<Value, String>
+where
+    L: FnOnce(&str, &str) -> Result<String, String>,
+    C: FnOnce(&str) -> Result<Client, String>,
+{
+    let owner = resolve_isolated_device_identity(config, load_secret)?;
+    let client = client_for(&owner.edge_origin)?;
+    let fetch = fetch_device_inventory(&owner, &client)?;
+    if !fetch.ok {
+        return Ok(fetch.failure_payload());
+    }
+    Ok(fetch.payload)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
+fn connect_isolated_worker_with<Inv, R, Store, Rev, Del, Act, Rec, Cons>(
+    paths: &RuntimePaths,
+    isolated_dir: &Path,
+    prod_config_dirs: &[PathBuf],
+    pairing_address: &str,
+    name: Option<&str>,
+    inventory: Inv,
+    read_code: R,
+    store_secret: Store,
+    revoke_fn: Rev,
+    delete_secret: Del,
+    activate: Act,
+    reconcile_restore: Rec,
+    consume: Cons,
+) -> Result<Value, String>
+where
+    Inv: FnOnce(&RuntimePaths, &Config, &str) -> Result<Value, String>,
+    R: FnOnce() -> Result<String, String>,
+    Store: Fn(&str, &str, &str) -> Result<(), String>,
+    Rev: Fn(&str, &str, &str) -> Result<bool, String>,
+    Del: Fn(&str, &str) -> Result<(), String>,
+    Act: Fn(&RuntimePaths, bool, &str, &str) -> Result<(), String>,
+    Rec: Fn(&RuntimePaths) -> Result<(), String>,
+    Cons: Fn(&str, &str, &str, Option<&str>) -> Result<EnrolledCredential, String>,
+{
+    let canon_dir = validate_isolated_config_dir(isolated_dir, prod_config_dirs)?;
+    let isolated_paths = RuntimePaths {
+        instance: paths.instance.clone(),
+        config_dir: canon_dir.clone(),
+        config_file: canon_dir.join("config.json"),
+        dev_state_dir: paths.dev_state_dir.clone(),
+        herdr_socket: paths.herdr_socket.clone(),
+    };
+    let mode = ConnectMode::Isolated {
+        config_dir: canon_dir,
+    };
+    let config = Config::load_for_instance(&isolated_paths.config_file, &isolated_paths.instance)?;
+    let (edge_origin, pairing_id) = parse_pairing_address(pairing_address)?;
+    if let Some(device_id) = existing_enrollment_for_worker(&config, &edge_origin)? {
+        let snapshot = inventory(&isolated_paths, &config, &device_id)?;
+        if !inventory_has_active_device(&snapshot, &device_id) {
+            return Err(format!(
+                "existing enrollment {device_id} is not active on Worker {edge_origin}; refusing to create a second device identity"
+            ));
+        }
+        return Ok(worker_connect_reused_json_for_mode(
+            &device_id,
+            &edge_origin,
+            &mode,
+        ));
+    }
+    let code = read_code()?;
+    connect_macos_inner_with_mode(
+        &isolated_paths,
+        &edge_origin,
+        &pairing_id,
+        &code,
+        name,
+        store_secret,
+        Config::load_for_instance,
+        write_isolated_config_atomic,
+        revoke_fn,
+        delete_secret,
+        activate,
+        reconcile_restore,
+        consume,
+        false,
+        &mode,
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn connect_isolated_worker(
+    paths: &RuntimePaths,
+    isolated_dir: &Path,
+    pairing_address: &str,
+    name: Option<&str>,
+    pairing_via_relay: bool,
+    language: Locale,
+) -> Result<ExitCode, String> {
+    let prod_dirs = production_config_dirs()?;
+    let canon_dir = validate_isolated_config_dir(isolated_dir, &prod_dirs)?;
+    let store_dir = canon_dir.clone();
+    let delete_dir = canon_dir.clone();
+    let output = connect_isolated_worker_with(
+        paths,
+        &canon_dir,
+        &prod_dirs,
+        pairing_address,
+        name,
+        |isolated_paths, config, _device_id| {
+            let load_dir = isolated_paths.config_dir.clone();
+            isolated_device_inventory_with(
+                config,
+                move |service, account| {
+                    crate::credential_store::load_in_config_dir(&load_dir, service, account)
+                },
+                client_for_origin,
+            )
+        },
+        || read_pairing_code_tty(language),
+        move |service, account, secret| {
+            crate::credential_store::store_in_config_dir(&store_dir, service, account, secret)
+        },
+        revoke_self,
+        move |service, account| {
+            crate::credential_store::delete_in_config_dir(&delete_dir, service, account)
+        },
+        |_, _, _, _| Ok(()),
+        |_| Ok(()),
+        move |origin, id, code, name| consume_pairing(origin, id, code, name, pairing_via_relay),
+    )?;
+    print_json(&output)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 fn existing_enrollment_for_worker(
     config: &Config,
     requested_origin: &str,
@@ -1435,7 +1933,7 @@ fn existing_enrollment_for_worker(
     Ok(Some(crate::config::normalize_device_id(device_id)?))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 fn inventory_has_active_device(snapshot: &Value, device_id: &str) -> bool {
     snapshot.get("ok").and_then(Value::as_bool) == Some(true)
         && snapshot
@@ -1447,6 +1945,37 @@ fn inventory_has_active_device(snapshot: &Value, device_id: &str) -> bool {
                         && device.get("authorization").and_then(Value::as_str) == Some("active")
                 })
             })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn worker_connect_reused_json_for_mode(
+    device_id: &str,
+    edge_origin: &str,
+    mode: &ConnectMode,
+) -> Value {
+    let mut output = json!({
+        "ok": true,
+        "action": "worker_connect",
+        "device_id": device_id,
+        "workstation_id": device_id,
+        "edge_origin": edge_origin,
+        "pairing_consumed": false,
+        "reused_existing_enrollment": true,
+        "secret_printed": false,
+    });
+    if let ConnectMode::Isolated { config_dir } = mode
+        && let Some(object) = output.as_object_mut()
+    {
+        object.insert("mode".to_owned(), Value::String("isolated".to_owned()));
+        object.insert(
+            "isolated_config_dir".to_owned(),
+            Value::String(config_dir.display().to_string()),
+        );
+        object.insert("service_ready".to_owned(), Value::Bool(false));
+        object.insert("link_ready".to_owned(), Value::Bool(false));
+        object.insert("link_reconciled".to_owned(), Value::Bool(false));
+    }
+    output
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
@@ -1472,16 +2001,11 @@ where
                 "existing enrollment {device_id} is not active on Worker {edge_origin}; refusing to create a second device identity"
             ));
         }
-        print_json(&json!({
-            "ok": true,
-            "action": "worker_connect",
-            "device_id": device_id,
-            "workstation_id": device_id,
-            "edge_origin": edge_origin,
-            "pairing_consumed": false,
-            "reused_existing_enrollment": true,
-            "secret_printed": false,
-        }))?;
+        print_json(&worker_connect_reused_json_for_mode(
+            &device_id,
+            &edge_origin,
+            &ConnectMode::Standard,
+        ))?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1652,6 +2176,113 @@ pub(crate) fn adopt_bootstrap_enrollment(
         message: "first-Worker enrollment activation is unsupported on this platform".to_owned(),
         device_revoked: false,
     })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn revoke_isolated_device(
+    _paths: &RuntimePaths,
+    _isolated_dir: &Path,
+    _device_id: &str,
+) -> Result<ExitCode, String> {
+    Err(
+        "worker revoke is supported on macOS, Linux, and Windows enrolled devices; this platform has no supported enrolled-device credential backend"
+            .to_owned(),
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn revoke_isolated_device_with<L, C, D>(
+    paths: &RuntimePaths,
+    isolated_dir: &Path,
+    prod_config_dirs: &[PathBuf],
+    device_id: &str,
+    load_secret: L,
+    client_for: C,
+    delete_secret: D,
+) -> Result<Value, String>
+where
+    L: FnOnce(&str, &str) -> Result<String, String>,
+    C: FnOnce(&str) -> Result<Client, String>,
+    D: FnOnce(&str, &str) -> Result<(), String>,
+{
+    let device_id = crate::config::normalize_device_id(device_id)?;
+    let canon_dir = validate_isolated_config_dir(isolated_dir, prod_config_dirs)?;
+    let config_file = canon_dir.join("config.json");
+    let config = Config::load_for_instance(&config_file, &paths.instance)?;
+    let enrolled_device_id = config
+        .edge_device_id
+        .as_deref()
+        .ok_or_else(|| {
+            format!(
+                "isolated config {} has no enrolled edge.device_id",
+                config_file.display()
+            )
+        })
+        .and_then(crate::config::normalize_device_id)?;
+    if enrolled_device_id != device_id {
+        return Err(format!(
+            "refusing isolated revoke of {device_id}: isolated config {} is enrolled as {enrolled_device_id}",
+            config_file.display()
+        ));
+    }
+    let identity = resolve_isolated_device_identity(&config, load_secret)?;
+    let keychain_service = format!("herdr-edge-link-{device_id}");
+    let account = current_account()?;
+    let response = client_for(&identity.edge_origin)?
+        .post(endpoint(&identity.edge_origin, "/devices/revoke-self")?)
+        .headers(bearer_headers(&identity.credential)?)
+        .json(&json!({ "workstation_id": device_id }))
+        .send()
+        .map_err(|error| format!("cannot revoke isolated Worker device: {error}"))?;
+    let payload = parse_json_response(response, "isolated device revoke")?;
+    let revoked_device_id = required_string(&payload, "device_id")?;
+    if crate::config::normalize_device_id(&revoked_device_id)? != device_id {
+        return Err(format!(
+            "Worker revoke-self returned unexpected device_id {revoked_device_id} (expected {device_id})"
+        ));
+    }
+    let (local_credential_deleted, local_credential_delete_error) =
+        match delete_secret(&keychain_service, &account) {
+            Ok(()) => (true, Value::Null),
+            Err(error) => (false, Value::String(error)),
+        };
+    Ok(json!({
+        "ok": true,
+        "action": "worker_revoke",
+        "mode": "isolated",
+        "device_id": device_id,
+        "isolated_config_dir": canon_dir.display().to_string(),
+        "keychain_service": keychain_service,
+        "local_credential_deleted": local_credential_deleted,
+        "local_credential_delete_error": local_credential_delete_error,
+    }))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn revoke_isolated_device(
+    paths: &RuntimePaths,
+    isolated_dir: &Path,
+    device_id: &str,
+) -> Result<ExitCode, String> {
+    let prod_dirs = production_config_dirs()?;
+    let canon_dir = validate_isolated_config_dir(isolated_dir, &prod_dirs)?;
+    let load_dir = canon_dir.clone();
+    let delete_dir = canon_dir.clone();
+    let output = revoke_isolated_device_with(
+        paths,
+        &canon_dir,
+        &prod_dirs,
+        device_id,
+        move |service, account| {
+            crate::credential_store::load_in_config_dir(&load_dir, service, account)
+        },
+        client_for_origin,
+        move |service, account| {
+            crate::credential_store::delete_in_config_dir(&delete_dir, service, account)
+        },
+    )?;
+    print_json(&output)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -3192,6 +3823,57 @@ where
     L: Fn(&RuntimePaths) -> Result<(), String>,
     M: Fn(&str, &str, &str, Option<&str>) -> Result<EnrolledCredential, String>,
 {
+    let output = connect_macos_inner_with_mode(
+        paths,
+        edge_origin,
+        pairing_id,
+        code,
+        name,
+        store_secret,
+        load_config,
+        write_config,
+        revoke_fn,
+        delete_secret,
+        activate,
+        reconcile_restore,
+        consume,
+        preserve_bootstrap_binding,
+        &ConnectMode::Standard,
+    )?;
+    print_json(&output)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn connect_macos_inner_with_mode<F, G, H, I, J, K, L, M>(
+    paths: &RuntimePaths,
+    edge_origin: &str,
+    pairing_id: &str,
+    code: &str,
+    name: Option<&str>,
+    store_secret: F,
+    load_config: G,
+    write_config: H,
+    revoke_fn: I,
+    delete_secret: J,
+    activate: K,
+    reconcile_restore: L,
+    consume: M,
+    preserve_bootstrap_binding: bool,
+    mode: &ConnectMode,
+) -> Result<Value, String>
+where
+    F: Fn(&str, &str, &str) -> Result<(), String>,
+    G: Fn(&Path, &InstanceId) -> Result<Config, String>,
+    H: Fn(&RuntimePaths, &Config) -> Result<(), String>,
+    I: Fn(&str, &str, &str) -> Result<bool, String>,
+    J: Fn(&str, &str) -> Result<(), String>,
+    K: Fn(&RuntimePaths, bool, &str, &str) -> Result<(), String>,
+    L: Fn(&RuntimePaths) -> Result<(), String>,
+    M: Fn(&str, &str, &str, Option<&str>) -> Result<EnrolledCredential, String>,
+{
     // Snapshot the local binding before consuming the one-time pairing. The
     // server marker is authoritative, while the same-device local binding is
     // a mixed-version safety fence: an existing device must never be revoked
@@ -3408,7 +4090,9 @@ where
         return Err(post_store_failure("config update failed", &error));
     }
 
-    if let Err(error) = activate(paths, recovered_existing, &device_id, &keychain_service) {
+    if matches!(mode, ConnectMode::Standard)
+        && let Err(error) = activate(paths, recovered_existing, &device_id, &keychain_service)
+    {
         if preserve_bootstrap_binding {
             return Err(format!(
                 "first-Worker device {device_id} was persisted, but local activation failed: {error}; credential and config were preserved; retry worker bootstrap on this device"
@@ -3480,16 +4164,48 @@ where
         ));
     }
 
-    let output = worker_connect_success_json(
+    Ok(worker_connect_success_json_for_mode(
         &device_id,
         &enrolled.workstation_id,
         edge_origin,
         &keychain_service,
         recovered_existing,
         enrolled.pairing_transport.as_ref(),
+        mode,
+    ))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn worker_connect_success_json_for_mode(
+    device_id: &str,
+    workstation_id: &str,
+    edge_origin: &str,
+    keychain_service: &str,
+    recovered_existing: bool,
+    pairing_transport: Option<&PairingTransport>,
+    mode: &ConnectMode,
+) -> Value {
+    let mut output = worker_connect_success_json(
+        device_id,
+        workstation_id,
+        edge_origin,
+        keychain_service,
+        recovered_existing,
+        pairing_transport,
     );
-    print_json(&output)?;
-    Ok(ExitCode::SUCCESS)
+    if let ConnectMode::Isolated { config_dir } = mode
+        && let Some(object) = output.as_object_mut()
+    {
+        object.insert("mode".to_owned(), Value::String("isolated".to_owned()));
+        object.insert(
+            "isolated_config_dir".to_owned(),
+            Value::String(config_dir.display().to_string()),
+        );
+        object.insert("service_ready".to_owned(), Value::Bool(false));
+        object.insert("link_ready".to_owned(), Value::Bool(false));
+        object.insert("link_reconciled".to_owned(), Value::Bool(false));
+    }
+    output
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
@@ -4854,6 +5570,7 @@ mod tests {
                 pairing_address: "https://edge.example/pair#pair_test".to_owned(),
                 name: None,
                 pairing_via_relay: false,
+                isolated_config_dir: None,
             }
         ));
         assert!(worker_command_requires_supported_workstation(
@@ -8312,5 +9029,603 @@ mod pairing_via_relay_tests {
             ok_false_err,
             "device pairing consumption failed with HTTP 200 OK code=invalid_code"
         );
+    }
+
+    struct ScopedEnvGuard {
+        saved: Vec<(String, Option<std::ffi::OsString>)>,
+    }
+
+    impl ScopedEnvGuard {
+        fn set(updates: &[(&str, Option<&str>)]) -> Self {
+            let mut saved = Vec::with_capacity(updates.len());
+            for (key, value) in updates {
+                saved.push(((*key).to_owned(), env::var_os(key)));
+                unsafe {
+                    match value {
+                        Some(v) => env::set_var(key, v),
+                        None => env::remove_var(key),
+                    }
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for ScopedEnvGuard {
+        fn drop(&mut self) {
+            for (key, prev) in self.saved.drain(..).rev() {
+                unsafe {
+                    match prev {
+                        Some(v) => env::set_var(&key, v),
+                        None => env::remove_var(&key),
+                    }
+                }
+            }
+        }
+    }
+
+    fn sha256_file(path: &Path) -> String {
+        let bytes = fs::read(path).expect("read file for sha256");
+        let digest = Sha256::digest(&bytes);
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// user operator | Given a named instance with a 0700 isolated config dir and a live production config | When worker connect and worker revoke run in isolated mode | Then only the isolated config and per-device credential are touched, activate/reconcile counters stay zero, production config hash is unchanged, and standard mode remains byte-identical
+    #[test]
+    fn user_operator_given_named_instance_when_isolated_connect_and_revoke_then_only_isolated_dir_and_device_credential_touched()
+     {
+        let _env_lock = crate::test_env::lock();
+        let temp_home = env::temp_dir().join(format!(
+            "herdr-a5f-main-home-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let prod_dir = temp_home.join(".config").join("herdr-mcp");
+        let isolated_dir = temp_home.join("isolated-a5f");
+        let cred_store_dir = temp_home.join("isolated-creds");
+        fs::create_dir_all(&prod_dir).unwrap();
+        fs::create_dir_all(&isolated_dir).unwrap();
+        fs::create_dir_all(&cred_store_dir).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&isolated_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let prod_config_path = prod_dir.join("config.json");
+        let mut prod_cfg = Config::default();
+        prod_cfg
+            .set_edge_public_origin("https://prod-edge.example")
+            .unwrap();
+        prod_cfg
+            .set_edge_device_id("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV")
+            .unwrap();
+        fs::write(&prod_config_path, prod_cfg.render()).unwrap();
+        let prod_hash_before = sha256_file(&prod_config_path);
+
+        let _scoped_env = ScopedEnvGuard::set(&[
+            ("HOME", Some(temp_home.to_str().unwrap())),
+            ("HERDR_MCP_INSTANCE", Some("a5f-iso")),
+            ("HERDR_MCP_CONFIG_DIR", None),
+            ("XDG_CONFIG_HOME", None),
+        ]);
+        let test_account = current_account().unwrap();
+
+        let paths = RuntimePaths::discover().unwrap();
+        assert!(paths.instance.is_named());
+        let prod_dirs = production_config_dirs().unwrap();
+
+        let pki = TestPki::new("a5f-isolated");
+        let consume_hits = Arc::new(AtomicUsize::new(0));
+        let inventory_hits = Arc::new(AtomicUsize::new(0));
+        let revoke_hits = Arc::new(AtomicUsize::new(0));
+        let device_active = Arc::new(AtomicBool::new(false));
+
+        let consume_hits_srv = consume_hits.clone();
+        let inventory_hits_srv = inventory_hits.clone();
+        let revoke_hits_srv = revoke_hits.clone();
+        let device_active_srv = device_active.clone();
+
+        let edge_server =
+            LocalTlsServer::start(pki.server_config("edge.test"), move |req| {
+                match (
+            req.method.as_str(),
+            req.target.as_str(),
+        ) {
+            ("GET", "/health") => HttpAction::Respond {
+                status: 200,
+                reason: "OK",
+                headers: vec![("Content-Type", "application/json")],
+                body: serde_json::to_vec(&json!({
+                    "ok": true,
+                    "service": "herdr-edge-test",
+                    "currentRuntimeContractEpoch": crate::link::daemon::PUBLIC_CONTRACT_EPOCH,
+                    "currentRuntimeContractHash": crate::link::daemon::PUBLIC_CONTRACT_HASH,
+                }))
+                .unwrap(),
+            },
+            ("POST", "/devices/pairings/consume") => {
+                consume_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let parsed: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                assert_eq!(
+                    parsed.get("pairing_id").and_then(Value::as_str),
+                    Some(TEST_PAIRING_ID)
+                );
+                assert_eq!(parsed.get("code").and_then(Value::as_str), Some(TEST_CODE));
+                device_active_srv.store(true, Ordering::SeqCst);
+                HttpAction::Respond {
+                    status: 200,
+                    reason: "OK",
+                    headers: vec![("Content-Type", "application/json")],
+                    body: serde_json::to_vec(&json!({
+                        "ok": true,
+                        "device_id": TEST_DEVICE_ID,
+                        "workstation_id": TEST_DEVICE_ID,
+                        "device_secret": TEST_DEVICE_SECRET,
+                        "recovered_existing": false,
+                    }))
+                    .unwrap(),
+                }
+            }
+            ("GET", "/devices") => {
+                inventory_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let auth = req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v.as_str());
+                let ws = req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("x-herdr-workstation"))
+                    .map(|(_, v)| v.as_str());
+                assert_eq!(auth, Some(format!("Bearer {TEST_DEVICE_SECRET}").as_str()));
+                assert_eq!(ws, Some(TEST_DEVICE_ID));
+                let authorization = if device_active_srv.load(Ordering::SeqCst) {
+                    "active"
+                } else {
+                    "revoked"
+                };
+                HttpAction::Respond {
+                    status: 200,
+                    reason: "OK",
+                    headers: vec![("Content-Type", "application/json")],
+                    body: serde_json::to_vec(&json!({
+                        "ok": true,
+                        "devices": [{"device_id": TEST_DEVICE_ID, "authorization": authorization}],
+                        "observed_at_ms": 1_700_000_000_000_u64,
+                    }))
+                    .unwrap(),
+                }
+            }
+            ("POST", "/devices/revoke-self") => {
+                revoke_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let auth = req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v.as_str());
+                assert_eq!(auth, Some(format!("Bearer {TEST_DEVICE_SECRET}").as_str()));
+                let parsed: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                assert_eq!(
+                    parsed.get("workstation_id").and_then(Value::as_str),
+                    Some(TEST_DEVICE_ID)
+                );
+                device_active_srv.store(false, Ordering::SeqCst);
+                HttpAction::Respond {
+                    status: 200,
+                    reason: "OK",
+                    headers: vec![("Content-Type", "application/json")],
+                    body: serde_json::to_vec(&json!({
+                        "ok": true,
+                        "device_id": TEST_DEVICE_ID,
+                    }))
+                    .unwrap(),
+                }
+            }
+            _ => HttpAction::Respond {
+                status: 404,
+                reason: "Not Found",
+                headers: vec![("Content-Type", "application/json")],
+                body: br#"{"ok":false,"code":"not_found"}"#.to_vec(),
+            },
+        }
+            });
+
+        let edge_origin = format!("https://edge.test:{}", edge_server.port);
+        let pairing_address = format!("{edge_origin}/pair#{TEST_PAIRING_ID}");
+        let opts = test_client_options(&pki.ca_pem);
+
+        let activate_calls = Arc::new(AtomicUsize::new(0));
+        let reconcile_calls = Arc::new(AtomicUsize::new(0));
+        let activate_hook = activate_calls.clone();
+        let reconcile_hook = reconcile_calls.clone();
+
+        let cred_store_write = cred_store_dir.clone();
+        let cred_store_del = cred_store_dir.clone();
+        let opts_consume = opts.clone();
+
+        // 1) Isolated connect on named instance.
+        let connect_output = connect_isolated_worker_with(
+            &paths,
+            &isolated_dir,
+            &prod_dirs,
+            &pairing_address,
+            Some("a5f-throwaway"),
+            |_, _, _| panic!("fresh isolated dir must not query inventory"),
+            || Ok(TEST_CODE.to_owned()),
+            move |service, account, secret| {
+                assert_eq!(service, format!("herdr-edge-link-{TEST_DEVICE_ID}"));
+                assert_ne!(service, LEGACY_LINK_KEYCHAIN_SERVICE);
+                fs::write(
+                    cred_store_write.join(format!("{service}__{account}.cred")),
+                    secret,
+                )
+                .map_err(|error| error.to_string())
+            },
+            |_, _, _| panic!("revoke_self must not run on successful isolated connect"),
+            move |service, account| {
+                let _ = fs::remove_file(cred_store_del.join(format!("{service}__{account}.cred")));
+                Ok(())
+            },
+            move |_, _, _, _| {
+                activate_hook.fetch_add(1, Ordering::SeqCst);
+                Err("activate must never be called in isolated mode".to_owned())
+            },
+            move |_| {
+                reconcile_hook.fetch_add(1, Ordering::SeqCst);
+                Err("reconcile must never be called in isolated mode".to_owned())
+            },
+            move |origin, id, code, name| {
+                consume_pairing_with_options(origin, id, code, name, false, &opts_consume, &[])
+            },
+        )
+        .unwrap();
+
+        assert_eq!(connect_output["ok"], json!(true));
+        assert_eq!(connect_output["action"], json!("worker_connect"));
+        assert_eq!(connect_output["mode"], json!("isolated"));
+        assert_eq!(connect_output["device_id"], json!(TEST_DEVICE_ID));
+        assert_eq!(connect_output["service_ready"], json!(false));
+        assert_eq!(connect_output["link_ready"], json!(false));
+        assert_eq!(connect_output["link_reconciled"], json!(false));
+        assert_eq!(connect_output["pairing_consumed"], json!(true));
+        assert_eq!(consume_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(activate_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(reconcile_calls.load(Ordering::SeqCst), 0);
+
+        let isolated_cfg =
+            Config::load_for_instance(&isolated_dir.join("config.json"), &paths.instance).unwrap();
+        assert_eq!(isolated_cfg.edge_device_id.as_deref(), Some(TEST_DEVICE_ID));
+        assert_eq!(
+            isolated_cfg.edge_public_origin.as_deref(),
+            Some(edge_origin.as_str())
+        );
+        assert_ne!(
+            isolated_cfg.runtime_port,
+            crate::config::DEFAULT_RUNTIME_PORT,
+            "named instance isolated config must keep non-8772 instance port"
+        );
+        assert!(
+            !temp_home.join(".config").join("herdr-mcp-a5f-iso").exists(),
+            "isolated connect must write config ONLY into --isolated-config-dir"
+        );
+        let expected_cred_path = cred_store_dir.join(format!(
+            "herdr-edge-link-{TEST_DEVICE_ID}__{test_account}.cred"
+        ));
+        assert_eq!(
+            fs::read_to_string(&expected_cred_path).unwrap(),
+            TEST_DEVICE_SECRET
+        );
+        assert_eq!(sha256_file(&prod_config_path), prod_hash_before);
+
+        // 2) Second isolated connect against the same Worker reuses isolated enrollment only.
+        let cred_store_inv = cred_store_dir.clone();
+        let opts_inv = opts.clone();
+        let activate_hook_2 = activate_calls.clone();
+        let reconcile_hook_2 = reconcile_calls.clone();
+        let reused_output = connect_isolated_worker_with(
+            &paths,
+            &isolated_dir,
+            &prod_dirs,
+            &pairing_address,
+            Some("ignored"),
+            move |_iso_paths, cfg, _dev| {
+                let cred_dir = cred_store_inv.clone();
+                let opts_local = opts_inv.clone();
+                isolated_device_inventory_with(
+                    cfg,
+                    move |service, account| {
+                        fs::read_to_string(cred_dir.join(format!("{service}__{account}.cred")))
+                            .map_err(|error| error.to_string())
+                    },
+                    move |origin| {
+                        crate::worker_bootstrap::client_for_edge_origin_for_test(
+                            origin,
+                            &opts_local,
+                        )
+                    },
+                )
+            },
+            || panic!("existing active isolated enrollment must not prompt for a pairing code"),
+            |_, _, _| panic!("existing enrollment reuse must not store a new credential"),
+            |_, _, _| panic!("existing enrollment reuse must not revoke"),
+            |_, _| panic!("existing enrollment reuse must not delete credentials"),
+            move |_, _, _, _| {
+                activate_hook_2.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            move |_| {
+                reconcile_hook_2.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |_, _, _, _| panic!("existing enrollment reuse must not consume pairing"),
+        )
+        .unwrap();
+
+        assert_eq!(reused_output["ok"], json!(true));
+        assert_eq!(reused_output["mode"], json!("isolated"));
+        assert_eq!(reused_output["device_id"], json!(TEST_DEVICE_ID));
+        assert_eq!(reused_output["reused_existing_enrollment"], json!(true));
+        assert_eq!(reused_output["pairing_consumed"], json!(false));
+        assert_eq!(reused_output["service_ready"], json!(false));
+        assert_eq!(reused_output["link_ready"], json!(false));
+        assert_eq!(reused_output["link_reconciled"], json!(false));
+        assert_eq!(inventory_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(consume_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(activate_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(reconcile_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(sha256_file(&prod_config_path), prod_hash_before);
+
+        // 3) Isolated revoke revokes ONLY the isolated device via /devices/revoke-self and deletes local credential.
+        let cred_store_rev_load = cred_store_dir.clone();
+        let cred_store_rev_del = cred_store_dir.clone();
+        let opts_rev = opts.clone();
+        let revoke_output = revoke_isolated_device_with(
+            &paths,
+            &isolated_dir,
+            &prod_dirs,
+            TEST_DEVICE_ID,
+            move |service, account| {
+                fs::read_to_string(cred_store_rev_load.join(format!("{service}__{account}.cred")))
+                    .map_err(|error| error.to_string())
+            },
+            move |origin| {
+                crate::worker_bootstrap::client_for_edge_origin_for_test(origin, &opts_rev)
+            },
+            move |service, account| {
+                fs::remove_file(cred_store_rev_del.join(format!("{service}__{account}.cred")))
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(revoke_output["ok"], json!(true));
+        assert_eq!(revoke_output["action"], json!("worker_revoke"));
+        assert_eq!(revoke_output["mode"], json!("isolated"));
+        assert_eq!(revoke_output["device_id"], json!(TEST_DEVICE_ID));
+        assert_eq!(revoke_output["local_credential_deleted"], json!(true));
+        assert_eq!(revoke_hits.load(Ordering::SeqCst), 1);
+        assert!(!expected_cred_path.exists());
+        assert_eq!(sha256_file(&prod_config_path), prod_hash_before);
+
+        // 4) No-flag (Standard) path remains unchanged: calls activate once and emits byte-identical legacy JSON.
+        let std_dir = temp_home.join("standard-check");
+        fs::create_dir_all(&std_dir).unwrap();
+        let std_paths = RuntimePaths {
+            instance: InstanceId::default_instance(),
+            config_dir: std_dir.clone(),
+            config_file: std_dir.join("config.json"),
+            dev_state_dir: std_dir.join("dev-state"),
+            herdr_socket: None,
+        };
+        let std_activate_calls = Arc::new(AtomicUsize::new(0));
+        let std_activate_hook = std_activate_calls.clone();
+        let std_output = connect_macos_inner_with_mode(
+            &std_paths,
+            &edge_origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            Some("std-mac"),
+            |_, _, _| Ok(()),
+            Config::load_for_instance,
+            write_config_atomic,
+            |_, _, _| Ok(true),
+            |_, _| Ok(()),
+            move |_, _, _, _| {
+                std_activate_hook.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |_| Ok(()),
+            |_, _, _, _| {
+                Ok(EnrolledCredential {
+                    device_id: TEST_DEVICE_ID.to_owned(),
+                    workstation_id: TEST_DEVICE_ID.to_owned(),
+                    device_secret: TEST_DEVICE_SECRET.to_owned(),
+                    recovered_existing: false,
+                    credential_persisted: false,
+                    pairing_transport: None,
+                })
+            },
+            false,
+            &ConnectMode::Standard,
+        )
+        .unwrap();
+        assert_eq!(std_activate_calls.load(Ordering::SeqCst), 1);
+        let expected_legacy = worker_connect_success_json(
+            TEST_DEVICE_ID,
+            TEST_DEVICE_ID,
+            &edge_origin,
+            &format!("herdr-edge-link-{TEST_DEVICE_ID}"),
+            false,
+            None,
+        );
+        assert_eq!(
+            serde_json::to_string_pretty(&std_output).unwrap(),
+            serde_json::to_string_pretty(&expected_legacy).unwrap()
+        );
+        assert!(std_output.get("mode").is_none());
+        assert_eq!(sha256_file(&prod_config_path), prod_hash_before);
+
+        let _ = fs::remove_dir_all(&temp_home);
+    }
+
+    /// user operator | Given an unsafe isolated dir (inside production config dir, symlink, wrong perms, missing), cross-device revoke, or non-isolated worker commands on a named instance | When executed | Then every unsafe request is refused fail-closed and production config stays untouched
+    #[test]
+    fn user_operator_given_unsafe_isolated_dir_or_named_instance_when_running_worker_commands_then_fail_closed()
+     {
+        let _env_lock = crate::test_env::lock();
+        let temp_home = env::temp_dir().join(format!(
+            "herdr-a5f-fail-home-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let prod_dir = temp_home.join(".config").join("herdr-mcp");
+        let prod_sub = prod_dir.join("nested");
+        let xdg_root = temp_home.join("xdg");
+        let xdg_prod = xdg_root.join("herdr-mcp");
+        let xdg_prod_sub = xdg_prod.join("nested");
+        let real_isolated = temp_home.join("valid-0700");
+        let wrong_perms_dir = temp_home.join("wrong-perms-0755");
+        let symlink_config_dir = temp_home.join("symlink-config-dir");
+        let missing_dir = temp_home.join("does-not-exist");
+
+        for dir in [
+            &prod_dir,
+            &prod_sub,
+            &xdg_prod,
+            &xdg_prod_sub,
+            &real_isolated,
+            &wrong_perms_dir,
+            &symlink_config_dir,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let prod_config_path = prod_dir.join("config.json");
+        let mut prod_cfg = Config::default();
+        prod_cfg
+            .set_edge_public_origin("https://prod-edge.example")
+            .unwrap();
+        prod_cfg
+            .set_edge_device_id("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV")
+            .unwrap();
+        fs::write(&prod_config_path, prod_cfg.render()).unwrap();
+        let prod_hash_before = sha256_file(&prod_config_path);
+
+        #[cfg(unix)]
+        {
+            for dir in [
+                &prod_dir,
+                &prod_sub,
+                &xdg_prod,
+                &xdg_prod_sub,
+                &real_isolated,
+                &symlink_config_dir,
+            ] {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            fs::set_permissions(&wrong_perms_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(&real_isolated, temp_home.join("dir-symlink")).unwrap();
+            std::os::unix::fs::symlink(&prod_config_path, symlink_config_dir.join("config.json"))
+                .unwrap();
+        }
+
+        let _scoped_env = ScopedEnvGuard::set(&[
+            ("HOME", Some(temp_home.to_str().unwrap())),
+            ("HERDR_MCP_INSTANCE", Some("a5f-iso")),
+            ("HERDR_MCP_CONFIG_DIR", None),
+            ("XDG_CONFIG_HOME", Some(xdg_root.to_str().unwrap())),
+        ]);
+
+        let prod_dirs = production_config_dirs().unwrap();
+        assert!(validate_isolated_config_dir(&real_isolated, &prod_dirs).is_ok());
+
+        // 1) Refusal: DIR equals or is inside production config dir (HOME and XDG).
+        for bad in [&prod_dir, &prod_sub, &xdg_prod, &xdg_prod_sub] {
+            let err = validate_isolated_config_dir(bad, &prod_dirs).unwrap_err();
+            assert!(
+                err.contains("production config dir"),
+                "expected production dir refusal for {}, got: {err}",
+                bad.display()
+            );
+        }
+
+        // 2) Refusal: missing directory.
+        let missing_err = validate_isolated_config_dir(&missing_dir, &prod_dirs).unwrap_err();
+        assert!(missing_err.contains("does not exist"), "got: {missing_err}");
+
+        // 3) Refusal: symlink dir (bare and trailing slash), symlink config.json, wrong permissions.
+        #[cfg(unix)]
+        {
+            let dir_link = temp_home.join("dir-symlink");
+            let sym_err = validate_isolated_config_dir(&dir_link, &prod_dirs).unwrap_err();
+            assert!(sym_err.contains("symlink"), "got: {sym_err}");
+
+            let dir_link_slash = PathBuf::from(format!("{}/", dir_link.display()));
+            let slash_err = validate_isolated_config_dir(&dir_link_slash, &prod_dirs).unwrap_err();
+            assert!(slash_err.contains("symlink"), "got: {slash_err}");
+
+            let file_sym_err =
+                validate_isolated_config_dir(&symlink_config_dir, &prod_dirs).unwrap_err();
+            assert!(file_sym_err.contains("symlink"), "got: {file_sym_err}");
+
+            let perm_err = validate_isolated_config_dir(&wrong_perms_dir, &prod_dirs).unwrap_err();
+            assert!(perm_err.contains("0700"), "got: {perm_err}");
+        }
+
+        // 4) Refusal: other worker commands AND no-flag connect/revoke on a named instance.
+        let refused_commands = [
+            WorkerCommand::List,
+            WorkerCommand::Pair {
+                ttl_seconds: 600,
+                name: None,
+                recover_device_id: None,
+            },
+            WorkerCommand::Rename {
+                name: "x".to_owned(),
+            },
+            WorkerCommand::Connect {
+                pairing_address: format!("https://edge.test/pair#{TEST_PAIRING_ID}"),
+                name: None,
+                pairing_via_relay: false,
+                isolated_config_dir: None,
+            },
+            WorkerCommand::Revoke {
+                device_id: TEST_DEVICE_ID.to_owned(),
+                isolated_config_dir: None,
+            },
+        ];
+        for command in refused_commands {
+            let err = run(command, Locale::En).unwrap_err();
+            assert!(
+                err.contains("only on the default Herdr instance"),
+                "expected named-instance refusal, got: {err}"
+            );
+        }
+
+        // 5) Refusal: isolated revoke cannot target a device other than the one enrolled in DIR.
+        let paths = RuntimePaths::discover().unwrap();
+        let mut iso_cfg = Config::missing_file_default_for_instance(&paths.instance);
+        iso_cfg.set_edge_public_origin("https://edge.test").unwrap();
+        iso_cfg.set_edge_device_id(TEST_DEVICE_ID).unwrap();
+        fs::write(real_isolated.join("config.json"), iso_cfg.render()).unwrap();
+
+        let cross_err = revoke_isolated_device_with(
+            &paths,
+            &real_isolated,
+            &prod_dirs,
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            |_, _| panic!("must refuse cross-device isolated revoke before loading secret"),
+            |_| panic!("must refuse cross-device isolated revoke before HTTP"),
+            |_, _| panic!("must refuse cross-device isolated revoke before deleting secret"),
+        )
+        .unwrap_err();
+        assert!(
+            cross_err.contains("refusing isolated revoke"),
+            "got: {cross_err}"
+        );
+
+        // Production config file remained byte-for-byte identical.
+        assert_eq!(sha256_file(&prod_config_path), prod_hash_before);
+
+        let _ = fs::remove_dir_all(&temp_home);
     }
 }

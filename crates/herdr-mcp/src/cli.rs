@@ -186,12 +186,14 @@ pub enum WorkerCommand {
         pairing_address: String,
         name: Option<String>,
         pairing_via_relay: bool,
+        isolated_config_dir: Option<std::path::PathBuf>,
     },
     Rename {
         name: String,
     },
     Revoke {
         device_id: String,
+        isolated_config_dir: Option<std::path::PathBuf>,
     },
     CredentialRepairPrepare,
     CredentialRepairApply {
@@ -2553,10 +2555,21 @@ fn parse_worker_pair(args: &[String]) -> Result<Command, String> {
     }))
 }
 
+fn parse_isolated_config_dir_arg(value: &str) -> Result<std::path::PathBuf, String> {
+    if value.trim().is_empty() || value.chars().any(char::is_control) {
+        return Err("--isolated-config-dir requires a non-empty directory path".to_owned());
+    }
+    if value.starts_with('-') {
+        return Err("--isolated-config-dir requires a directory path".to_owned());
+    }
+    Ok(std::path::PathBuf::from(value))
+}
+
 fn parse_worker_connect(args: &[String]) -> Result<Command, String> {
     let mut pairing_address = None;
     let mut name = None;
     let mut pairing_via_relay = false;
+    let mut isolated_config_dir = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -2573,6 +2586,16 @@ fn parse_worker_connect(args: &[String]) -> Result<Command, String> {
             "--pairing-via-relay" => {
                 pairing_via_relay = true;
                 index += 1;
+            }
+            "--isolated-config-dir" => {
+                if isolated_config_dir.is_some() {
+                    return Err("--isolated-config-dir may be specified at most once".to_owned());
+                }
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--isolated-config-dir requires a directory path".to_owned())?;
+                isolated_config_dir = Some(parse_isolated_config_dir_arg(value)?);
+                index += 2;
             }
             "--code" | "--pin" => {
                 return Err(
@@ -2615,6 +2638,7 @@ fn parse_worker_connect(args: &[String]) -> Result<Command, String> {
             .ok_or_else(|| "worker connect requires a pairing address".to_owned())?,
         name,
         pairing_via_relay,
+        isolated_config_dir,
     }))
 }
 
@@ -2666,16 +2690,55 @@ fn parse_worker_credential_repair(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_worker_revoke(args: &[String]) -> Result<Command, String> {
-    let [device_id, confirm] = args else {
-        return Err(
-            "worker revoke requires: <device-id> --confirm; revocation is permanent".to_owned(),
-        );
-    };
-    if confirm != "--confirm" {
+    let mut device_id = None;
+    let mut confirm = false;
+    let mut isolated_config_dir = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--confirm" => {
+                if confirm {
+                    return Err("worker revoke accepts --confirm at most once".to_owned());
+                }
+                confirm = true;
+                index += 1;
+            }
+            "--isolated-config-dir" => {
+                if isolated_config_dir.is_some() {
+                    return Err("--isolated-config-dir may be specified at most once".to_owned());
+                }
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--isolated-config-dir requires a directory path".to_owned())?;
+                isolated_config_dir = Some(parse_isolated_config_dir_arg(value)?);
+                index += 2;
+            }
+            value if value.starts_with('-') => {
+                return Err(format!("unknown worker revoke argument '{value}'"));
+            }
+            value => {
+                if device_id.is_some() {
+                    return Err(
+                        "worker revoke requires: <device-id> --confirm [--isolated-config-dir DIR]; revocation is permanent"
+                            .to_owned(),
+                    );
+                }
+                device_id = Some(value.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let device_id = device_id.ok_or_else(|| {
+        "worker revoke requires: <device-id> --confirm; revocation is permanent".to_owned()
+    })?;
+    if !confirm {
         return Err("worker revoke requires --confirm because revocation is permanent".to_owned());
     }
-    let device_id = crate::config::normalize_device_id(device_id)?;
-    Ok(Command::Worker(WorkerCommand::Revoke { device_id }))
+    let device_id = crate::config::normalize_device_id(&device_id)?;
+    Ok(Command::Worker(WorkerCommand::Revoke {
+        device_id,
+        isolated_config_dir,
+    }))
 }
 
 fn parse_config(args: &[String]) -> Result<Command, String> {
@@ -3492,7 +3555,7 @@ commands require an enrolled-device credential.\n\n\
       Pass `update apply --with-worker` to chain it from an interactive terminal.\n\
 \n\
   herdr-mcp device list\n      Lists the non-secret enrolled-device inventory and local Link/runtime\n      alignment. herdr-mcp worker list is a compatibility alias.\n      current_configured_device is true only when the payload contains exactly\n      one row whose device_id equals the explicit edge.device_id from the same\n      config load that authenticated the request, and the final response origin\n      is the configured edge.public_origin. Otherwise it is null. It describes\n      the configured enrollment only (current_configured_device_scope), never the\n      physical machine, reachability, or permission to bypass the Worker.\n      Inventory is fetched from the configured Worker, which is the active\n      transport; there is no LAN/Tailscale peer-direct discovery or reachability\n      claim.\n\n\
-  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]\n      Creates a pairing address for another computer to enroll. --recover-device\n      binds a one-time recovery pairing to an existing active device and preserves\n      its immutable device_id.\n\n  herdr-mcp worker credential-repair prepare\n      Advanced headless recovery on the broken device: generates/stages a new\n      local device secret and prints only its SHA-256 verifier, never the secret.\n\n  herdr-mcp worker credential-repair apply <device-id> <sha256-verifier> --confirm\n      Run from another enrolled fleet-admin device. Rebinds only the target\n      device verifier; the target device secret never crosses machines.\n\n  herdr-mcp worker credential-repair finalize --confirm\n      Run back on the repaired device. Commits the staged local secret, explicitly\n      switches the owned production Link to the device-specific credential service,\n      verifies launchd convergence, then deletes staging.\n\n  herdr-mcp worker connect <pairing-address> [--name NAME] [--pairing-via-relay]\n      Enrolls this machine on macOS, Linux, or Windows; uses the platform credential store and reads the 6-digit code from an\n      interactive or stdin prompt, never argv. Pass --pairing-via-relay (or set HERDR_MCP_PAIRING_VIA_RELAY=1) to opt in to\n      built-in relay pairing when the direct Edge path is unreachable before sending.\n\n  herdr-mcp device rename <name>\n      Renames the current enrolled device.\n\n  herdr-mcp device revoke <device-id> --confirm\n      Revokes the given enrolled device id.\n"
+  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]\n      Creates a pairing address for another computer to enroll. --recover-device\n      binds a one-time recovery pairing to an existing active device and preserves\n      its immutable device_id.\n\n  herdr-mcp worker credential-repair prepare\n      Advanced headless recovery on the broken device: generates/stages a new\n      local device secret and prints only its SHA-256 verifier, never the secret.\n\n  herdr-mcp worker credential-repair apply <device-id> <sha256-verifier> --confirm\n      Run from another enrolled fleet-admin device. Rebinds only the target\n      device verifier; the target device secret never crosses machines.\n\n  herdr-mcp worker credential-repair finalize --confirm\n      Run back on the repaired device. Commits the staged local secret, explicitly\n      switches the owned production Link to the device-specific credential service,\n      verifies launchd convergence, then deletes staging.\n\n  herdr-mcp worker connect <pairing-address> [--name NAME] [--pairing-via-relay] [--isolated-config-dir DIR]\n      Enrolls this machine on macOS, Linux, or Windows; uses the platform credential store and reads the 6-digit code from an\n      interactive or stdin prompt, never argv. Pass --pairing-via-relay (or set HERDR_MCP_PAIRING_VIA_RELAY=1) to opt in to\n      built-in relay pairing when the direct Edge path is unreachable before sending. Pass --isolated-config-dir DIR to enroll\n      into an existing 0700 directory outside the production config dir without activating services or reconciling Link\n      (also allowed on named HERDR_MCP_INSTANCE instances).\n\n  herdr-mcp device rename <name>\n      Renames the current enrolled device.\n\n  herdr-mcp device revoke <device-id> --confirm [--isolated-config-dir DIR]\n      Revokes the given enrolled device id. With --isolated-config-dir DIR, revokes only the device enrolled in that isolated\n      config dir and deletes its local per-device credential without touching production config or services.\n"
 }
 
 pub fn connector_help() -> &'static str {
@@ -4884,6 +4947,7 @@ mod tests {
                 pairing_address: "https://edge.example/pair#pair_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
                 name: Some("mac-b".to_owned()),
                 pairing_via_relay: false,
+                isolated_config_dir: None,
             })
         );
         assert_eq!(
@@ -4901,8 +4965,54 @@ mod tests {
                 pairing_address: "https://edge.example/pair#pair_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
                 name: Some("linux-a".to_owned()),
                 pairing_via_relay: true,
+                isolated_config_dir: None,
             })
         );
+        assert_eq!(
+            parse(args(&[
+                "worker",
+                "connect",
+                "https://edge.example/pair#pair_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "--isolated-config-dir",
+                "/tmp/herdr-isolated-a5f",
+                "--name",
+                "isolated-a",
+            ]))
+            .unwrap()
+            .command,
+            Command::Worker(WorkerCommand::Connect {
+                pairing_address: "https://edge.example/pair#pair_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                name: Some("isolated-a".to_owned()),
+                pairing_via_relay: false,
+                isolated_config_dir: Some(std::path::PathBuf::from("/tmp/herdr-isolated-a5f")),
+            })
+        );
+        assert!(parse(args(&[
+            "worker",
+            "connect",
+            "https://edge.example/pair#pair_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--isolated-config-dir",
+        ]))
+        .is_err());
+        assert!(parse(args(&[
+            "worker",
+            "connect",
+            "https://edge.example/pair#pair_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--isolated-config-dir",
+            "--name",
+            "isolated-a",
+        ]))
+        .is_err());
+        assert!(parse(args(&[
+            "worker",
+            "connect",
+            "https://edge.example/pair#pair_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--isolated-config-dir",
+            "/tmp/a",
+            "--isolated-config-dir",
+            "/tmp/b",
+        ]))
+        .is_err());
         assert_eq!(
             parse(args(&["device", "pair"])).unwrap().command,
             Command::Worker(WorkerCommand::Pair {
@@ -4943,7 +5053,60 @@ mod tests {
             .command,
             Command::Worker(WorkerCommand::Revoke {
                 device_id: "dev_01M1E4VF6VGXAMGD0CN9WE8N7M".to_owned(),
+                isolated_config_dir: None,
             })
+        );
+        assert_eq!(
+            parse(args(&[
+                "worker",
+                "revoke",
+                "dev_01m1e4vf6vgxamgd0cn9we8n7m",
+                "--confirm",
+                "--isolated-config-dir",
+                "/tmp/herdr-isolated-a5f",
+            ]))
+            .unwrap()
+            .command,
+            Command::Worker(WorkerCommand::Revoke {
+                device_id: "dev_01M1E4VF6VGXAMGD0CN9WE8N7M".to_owned(),
+                isolated_config_dir: Some(std::path::PathBuf::from("/tmp/herdr-isolated-a5f")),
+            })
+        );
+        assert_eq!(
+            parse(args(&[
+                "device",
+                "revoke",
+                "dev_01m1e4vf6vgxamgd0cn9we8n7m",
+                "--isolated-config-dir",
+                "/tmp/herdr-isolated-a5f",
+                "--confirm",
+            ]))
+            .unwrap()
+            .command,
+            Command::Worker(WorkerCommand::Revoke {
+                device_id: "dev_01M1E4VF6VGXAMGD0CN9WE8N7M".to_owned(),
+                isolated_config_dir: Some(std::path::PathBuf::from("/tmp/herdr-isolated-a5f")),
+            })
+        );
+        assert!(
+            parse(args(&[
+                "worker",
+                "revoke",
+                "dev_01M1E4VF6VGXAMGD0CN9WE8N7M",
+                "--isolated-config-dir",
+                "/tmp/herdr-isolated-a5f",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse(args(&[
+                "worker",
+                "revoke",
+                "dev_01M1E4VF6VGXAMGD0CN9WE8N7M",
+                "--confirm",
+                "--isolated-config-dir",
+            ]))
+            .is_err()
         );
         assert!(
             parse(args(&[
