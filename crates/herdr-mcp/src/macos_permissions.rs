@@ -960,8 +960,7 @@ fn run_verify() -> Result<ExitCode, String> {
 
     #[cfg(target_os = "macos")]
     {
-        let config_dir = crate::paths::RuntimePaths::discover()?.config_dir;
-        let report = collect_macos_status(true)?;
+        let report = verify_status_for_hm()?;
         print_status(&report);
         // TCC verification must not make the rotating runtime (or a git child
         // spawned by it) the responsible client. The broker probe validates
@@ -977,6 +976,25 @@ fn run_verify() -> Result<ExitCode, String> {
                 "skipped"
             }
         );
+        Ok(if report.state == PermissionState::Granted {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(2)
+        })
+    }
+}
+
+/// Structured, stdout-silent counterpart of `run_verify` for `hm permissions verify`.
+pub(crate) fn verify_status_for_hm() -> Result<PermissionReport, String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        collect_status()
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let config_dir = crate::paths::RuntimePaths::discover()?.config_dir;
+        let report = collect_macos_status(true)?;
         let ok = report.state == PermissionState::Granted;
         let auth_state = match report.state {
             PermissionState::Granted => crate::single_host::TccAuthorizationState::Granted,
@@ -998,11 +1016,7 @@ fn run_verify() -> Result<ExitCode, String> {
             report.probe,
             auth_reason,
         );
-        Ok(if ok {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(2)
-        })
+        Ok(report)
     }
 }
 

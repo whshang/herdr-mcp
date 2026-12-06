@@ -882,44 +882,71 @@ fn call_private_trusted_read(method: &str, params: Value) -> Result<Value, Strin
     call_private_with_context(method, params, None, None, true)
 }
 
-fn call_private_with_context(
+fn dispatch_local_private_raw(
     method: &str,
-    params: Value,
-    webchat_grant: Option<&BrowserGrant>,
-    page_assist_grant: Option<&PageAssistGrant>,
+    params: &Value,
+    workstation_id: &str,
+    trace: Option<Map<String, Value>>,
     trusted_local_read: bool,
-) -> Result<Value, String> {
+    endpoint_override: Option<(&str, &str)>,
+) -> Result<RuntimeToolResult, (&'static str, String)> {
     if !params.is_object() {
-        return Err("local private call params must be an object".to_owned());
+        return Err((
+            "invalid_params",
+            "local private call params must be an object".to_owned(),
+        ));
     }
-    let paths = RuntimePaths::discover()?;
-    let token = crate::service_manager::doctor_runtime_token()?
-        .ok_or_else(|| "local Herdr-MCP runtime credential is unavailable".to_owned())?;
-    let contract = crate::contract::identity()?;
-    let config_file =
-        crate::config::Config::load_for_instance(&paths.config_file, &paths.instance)?;
+    let contract = crate::contract::identity().map_err(|e| ("runtime_unavailable", e))?;
+    let (endpoint, token, runtime_generation) = match endpoint_override {
+        Some((ep, tok)) => (ep.to_owned(), tok.to_owned(), None),
+        None => {
+            let paths = RuntimePaths::discover().map_err(|e| ("config_unavailable", e))?;
+            let token = crate::service_manager::doctor_runtime_token()
+                .map_err(|e| ("runtime_unavailable", e))?
+                .ok_or_else(|| {
+                    (
+                        "runtime_unavailable",
+                        "local Herdr-MCP runtime credential is unavailable".to_owned(),
+                    )
+                })?;
+            let cfg_file =
+                crate::config::Config::load_for_instance(&paths.config_file, &paths.instance)
+                    .map_err(|e| ("config_unavailable", e))?;
+            let gen_id = active_runtime_generation(&paths.config_dir)
+                .map_err(|e| ("active_runtime_unavailable", e))?;
+            (
+                format!("http://127.0.0.1:{}/mcp", cfg_file.runtime_port),
+                token,
+                gen_id,
+            )
+        }
+    };
     let mut config = LocalMcpConfig::new(token, contract.hash.clone());
-    config.endpoint = format!("http://127.0.0.1:{}/mcp", config_file.runtime_port);
+    config.endpoint = endpoint;
     config.contract_epoch = u64::from(contract.epoch);
-    config.runtime_generation = active_runtime_generation(&paths.config_dir)?;
-    let transport = LocalMcpTransport::new(config)
-        .map_err(|error| format!("cannot initialize local MCP transport: {error:?}"))?;
-    let arguments = json!({
-        "method": method,
-        "params": serde_json::to_string(&params)
-            .map_err(|error| format!("cannot encode local private call params: {error}"))?,
-    })
-    .as_object()
-    .cloned()
-    .ok_or_else(|| "cannot construct local private call".to_owned())?;
-    let trace = private_call_trace(webchat_grant, page_assist_grant);
-    let timeout_ms = local_private_timeout_ms(method, &params);
+    config.runtime_generation = runtime_generation;
+    let transport = LocalMcpTransport::new(config).map_err(|e| {
+        (
+            "runtime_unavailable",
+            format!("cannot initialize local MCP transport: {e:?}"),
+        )
+    })?;
+    let encoded_params = serde_json::to_string(params).map_err(|e| {
+        (
+            "invalid_params",
+            format!("cannot encode local private call params: {e}"),
+        )
+    })?;
+    let arguments = Map::from_iter([
+        ("method".to_owned(), json!(method)),
+        ("params".to_owned(), json!(encoded_params)),
+    ]);
     let request = RuntimeRequest {
-        workstation_id: "local-agent-cli".to_owned(),
+        workstation_id: workstation_id.to_owned(),
         request_id: local_request_id(),
         operation: "herdr_call".to_owned(),
         arguments: Some(arguments),
-        timeout_ms: Some(timeout_ms.into()),
+        timeout_ms: Some(local_private_timeout_ms(method, params).into()),
         contract_epoch: Some(u64::from(contract.epoch).into()),
         contract_hash: Some(contract.hash),
         idempotency_key: params
@@ -931,14 +958,38 @@ fn call_private_with_context(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| format!("cannot create local CLI runtime: {error}"))?;
-    let result = if method == AGENT_TASK_REPORT_METHOD {
+        .map_err(|e| {
+            (
+                "runtime_unavailable",
+                format!("cannot create local CLI runtime: {e}"),
+            )
+        })?;
+    Ok(if method == AGENT_TASK_REPORT_METHOD {
         runtime.block_on(transport.dispatch_worker_report_request(request))
     } else if trusted_local_read {
         runtime.block_on(transport.dispatch_trusted_local_read_request(request))
     } else {
         runtime.block_on(transport.dispatch_request(request))
-    };
+    })
+}
+
+fn call_private_with_context(
+    method: &str,
+    params: Value,
+    webchat_grant: Option<&BrowserGrant>,
+    page_assist_grant: Option<&PageAssistGrant>,
+    trusted_local_read: bool,
+) -> Result<Value, String> {
+    let trace = private_call_trace(webchat_grant, page_assist_grant);
+    let result = dispatch_local_private_raw(
+        method,
+        &params,
+        "local-agent-cli",
+        trace,
+        trusted_local_read,
+        None,
+    )
+    .map_err(|(_, message)| message)?;
     match result {
         RuntimeToolResult::Success { result } => decode_tool_result(result),
         RuntimeToolResult::Failure {
@@ -1135,6 +1186,71 @@ fn local_request_id() -> String {
 
 fn compact_json(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned())
+}
+
+/// Structured local MCP dispatch helper for `hm agent dispatch` (H1-4),
+/// reusing `dispatch_local_private_raw` without flattening tool errors.
+pub(crate) fn dispatch_agent_task_for_hm(
+    params: Value,
+    endpoint_override: Option<(&str, &str)>,
+) -> Value {
+    let err_json = |code: &str, delivery_state: &str, message: String, details: Option<Value>| {
+        let mut payload = json!({
+            "ok": false,
+            "code": code,
+            "runtime": "tui",
+            "delivery_state": delivery_state,
+            "retryable": false,
+            "fallback_allowed": false,
+            "message": message,
+        });
+        if let (Some(obj), Some(det)) = (payload.as_object_mut(), details) {
+            obj.insert("details".to_owned(), det);
+        }
+        payload
+    };
+    match dispatch_local_private_raw(
+        AGENT_TASK_DISPATCH_METHOD,
+        &params,
+        "hm-agent-dispatch",
+        None,
+        false,
+        endpoint_override,
+    ) {
+        Err((code, message)) => err_json(code, "not_delivered", message, None),
+        Ok(RuntimeToolResult::Success { result }) => match decode_tool_result(result) {
+            Ok(mut value) => {
+                if let Some(obj) = value.as_object_mut() {
+                    obj.entry("runtime".to_owned())
+                        .or_insert_with(|| json!("tui"));
+                    obj.entry("fallback_allowed".to_owned())
+                        .or_insert_with(|| json!(false));
+                }
+                value
+            }
+            Err(error) => err_json("invalid_runtime_response", "unknown", error, None),
+        },
+        Ok(RuntimeToolResult::Failure {
+            code,
+            retryable: _,
+            message,
+            details,
+        }) => {
+            let delivery_state = if matches!(
+                code.as_str(),
+                "bad_request"
+                    | "unauthorized"
+                    | "runtime_generation_mismatch"
+                    | "contract_mismatch"
+                    | "jsonrpc_error"
+            ) {
+                "not_delivered"
+            } else {
+                "unknown"
+            };
+            err_json(&code, delivery_state, message, details)
+        }
+    }
 }
 
 #[cfg(test)]

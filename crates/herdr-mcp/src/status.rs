@@ -3522,6 +3522,192 @@ fn diagnostic_label(state: DiagnosticState) -> &'static str {
     }
 }
 
+/// Inputs for building a structured `hm doctor` snapshot (live or test-isolated).
+pub(crate) struct HmDoctorInputs<'a> {
+    pub(crate) config: &'a Config,
+    pub(crate) admission: Option<&'a crate::runtime_adapter::RuntimeProcessAdmissionObservation>,
+    pub(crate) permissions: Option<Result<&'a crate::macos_permissions::PermissionReport, &'a str>>,
+    pub(crate) documents_ok: bool,
+    pub(crate) runtime_healthy: Option<bool>,
+    pub(crate) tui_layers_healthy: bool,
+    pub(crate) link_health: &'a str,
+    pub(crate) active_generation: Option<String>,
+    pub(crate) runtime_tcc_auth: Option<Value>,
+    pub(crate) mutation_leases: Option<Value>,
+}
+
+/// Shared structured builder for `hm doctor` / `hm status` (H1-4).
+/// Never reports unknown TCC/permission, unknown Link, or Core drift as `ready`.
+pub(crate) fn build_hm_doctor_snapshot(input: HmDoctorInputs<'_>) -> Value {
+    let mut backend_json =
+        crate::runtime_adapter::doctor_report_json_with_admission(input.config, input.admission);
+    let backend_status_line = crate::runtime_adapter::status_line(input.config);
+    if let Some(obj) = backend_json.as_object_mut() {
+        obj.remove("herdr_core_socket");
+        obj.remove("admitted_herdr_core_socket");
+        if let Some(s) = obj
+            .get_mut("herdr_core_session")
+            .and_then(Value::as_object_mut)
+        {
+            s.remove("socket_path");
+        }
+    }
+
+    let selected = backend_json["selected"].as_str().unwrap_or("invalid");
+    let admission_state = backend_json["process_admission"]
+        .as_str()
+        .unwrap_or("not_observed");
+    let drifted = admission_state == "drifted";
+    let drift_message = backend_json.get("drift_message").and_then(Value::as_str);
+    let core_ok = backend_json
+        .pointer("/herdr_core_session/ok")
+        .and_then(Value::as_bool)
+        == Some(true);
+
+    let (broker_status, broker_installed, broker_update, broker_probe, broker_hint, broker_ok) =
+        match input.permissions {
+            Some(Ok(p)) => (
+                p.state.as_str(),
+                Some(p.broker_installed),
+                Some(p.broker_update_available),
+                p.probe,
+                p.hint.as_str(),
+                crate::macos_permissions::report_doctor_pass(p),
+            ),
+            Some(Err(err)) => ("unknown", None, None, "error", err, false),
+            None => (
+                "unknown",
+                None,
+                None,
+                "unprobed",
+                "permission state was not probed; unknown is not ready",
+                false,
+            ),
+        };
+    let tcc_verified = broker_ok && input.documents_ok;
+    let tcc_status = if broker_status == "granted" && !input.documents_ok {
+        "unknown"
+    } else {
+        broker_status
+    };
+    let service_health = compute_doctor_service_health(
+        selected,
+        true,
+        input.runtime_healthy.unwrap_or(true),
+        drifted,
+        input.tui_layers_healthy,
+        core_ok,
+        tcc_verified,
+    );
+    let core_session_status = match (selected == "herdr-core", core_ok) {
+        (true, true) => "reachable",
+        (true, false) => "unreachable",
+        (false, _) => "not_applicable",
+    };
+
+    let mut reasons: Vec<&'static str> = Vec::new();
+    for (cond, reason) in [
+        (input.runtime_healthy == Some(false), "runtime_unhealthy"),
+        (drifted, "core_identity_drift"),
+        (
+            selected == "herdr-core" && !core_ok,
+            "core_session_unreachable",
+        ),
+        (
+            selected == "tui" && !input.tui_layers_healthy,
+            "tui_transport_unreachable",
+        ),
+        (!tcc_verified, "tcc_unverified"),
+        (input.link_health != "healthy", "link_health_not_ready"),
+    ] {
+        if cond {
+            reasons.push(reason);
+        }
+    }
+    let mut active_runtime = json!({
+        "version": crate::runtime_meta::runtime_version(),
+        "channel": crate::runtime_meta::runtime_channel(),
+        "generation": input.active_generation,
+    });
+    if let Some(healthy) = input.runtime_healthy {
+        active_runtime["endpoint_healthy"] = json!(healthy);
+        active_runtime["port"] = json!(input.config.runtime_port);
+    }
+    let mut doc = json!({
+        "active_runtime": active_runtime,
+        "runtime_backend": backend_json,
+        "backend_status_line": backend_status_line,
+        "broker_file_access": {
+            "status": broker_status, "verified": broker_ok,
+            "broker_installed": broker_installed, "broker_update_available": broker_update,
+            "probe": broker_probe, "hint": broker_hint,
+        },
+        "core_command_path": {
+            "session_status": core_session_status,
+            "protected_roots": "refused_unverified",
+            "protected_roots_allowed": false,
+            "note": "protected (macOS TCC) root execution under herdr-core remains refused pre-launch; broker file access does not authorize Core command execution",
+        },
+        "core_identity_drift": { "state": admission_state, "drifted": drifted, "message": drift_message },
+        "tcc_status": tcc_status,
+        "tcc_verified": tcc_verified,
+        "pending_authorizations": !tcc_verified,
+        "link_health": input.link_health,
+        "service_health": if service_health { "pass" } else { "fail" },
+        "ready": service_health && tcc_verified && !drifted && input.link_health == "healthy",
+        "readiness_reasons": reasons,
+    });
+    if let Some(val) = input.runtime_tcc_auth {
+        doc["runtime_tcc_auth"] = val;
+    }
+    if let Some(val) = input.mutation_leases {
+        doc["mutation_leases"] = val;
+    }
+    doc
+}
+
+/// Structured, stdout-silent live doctor snapshot for `hm doctor` and `hm status`.
+pub(crate) fn collect_hm_doctor_snapshot(paths: &RuntimePaths, config: &Config) -> Value {
+    let report = collect(paths, config);
+    let (admission, _) = probe_runtime_health(config.runtime_port);
+    let macos_permissions = crate::macos_permissions::collect_status();
+    let documents_permission = macos_privacy::probe_documents_permission(&paths.config_dir);
+    let runtime_tcc_auth = crate::tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, true);
+    let link_status = collect_doctor_link_status_report(paths);
+    let link_health = match link_status.as_ref() {
+        Some(v) => match (
+            v.get("state")
+                .or_else(|| v.get("status"))
+                .and_then(Value::as_str),
+            v.get("ok").and_then(Value::as_bool),
+        ) {
+            (Some("connected" | "running" | "healthy" | "ok"), _) | (None, Some(true)) => "healthy",
+            (Some(other), _) if !other.trim().is_empty() => other,
+            (None, Some(false)) => "degraded",
+            _ => "unknown",
+        },
+        None => "unknown",
+    };
+    let state_dir = std::env::var_os("HERDR_MCP_STATE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths.config_dir.clone());
+    let leases = probe_mutation_leases(&state_dir.join("state.db"), unix_now_ms());
+    build_hm_doctor_snapshot(HmDoctorInputs {
+        config,
+        admission: admission.as_ref(),
+        permissions: Some(macos_permissions.as_ref().map_err(String::as_str)),
+        documents_ok: documents_permission.doctor_pass(),
+        runtime_healthy: Some(matches!(report.runtime, RuntimeHealth::Healthy(_))),
+        tui_layers_healthy: report.herdr_transport_reachable,
+        link_health,
+        active_generation: read_runtime_generation(&paths.config_dir.join("runtime/current"))
+            .ok()
+            .flatten(),
+        runtime_tcc_auth: Some(runtime_tcc_auth.as_health_json()),
+        mutation_leases: Some(mutation_leases_json(&leases)),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

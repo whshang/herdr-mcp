@@ -17009,7 +17009,7 @@ fn fs_snapshot_for_backend<'a>(
 /// enabled, so the caller falls back to direct in-process execution. When
 /// routing is enabled, the broker result is returned as the tool result value
 /// (or an error value on broker failure).
-fn route_fs_git(op: &str, snapshot: &Value, arguments: &Value) -> Value {
+pub(crate) fn route_fs_git(op: &str, snapshot: &Value, arguments: &Value) -> Value {
     if let Some(refusal) = crate::tcc_auth::check_protected_root_fs_request(op, arguments) {
         return refusal;
     }
