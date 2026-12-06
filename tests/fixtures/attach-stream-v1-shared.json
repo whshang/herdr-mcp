@@ -1,0 +1,1305 @@
+{
+  "protocol_version": {
+    "numeric": 1,
+    "string": "1"
+  },
+  "capability_name": "attach_stream_v1",
+  "hard_caps": {
+    "absolute_max_frame_bytes": 1048576,
+    "default_max_frame_bytes": 65536,
+    "min_frame_bytes": 4096,
+    "default_max_input_bps": 65536,
+    "min_input_bps": 1024,
+    "absolute_max_input_bps": 262144,
+    "default_max_streams": 4,
+    "absolute_max_streams": 16,
+    "default_max_lifetime_ms": 1800000,
+    "default_idle_timeout_ms": 300000,
+    "max_credit_bytes": 4194304
+  },
+  "frame_kinds": [
+    "DATA",
+    "RESIZE",
+    "FOCUS",
+    "CREDIT",
+    "CLOSE",
+    "OUTPUT",
+    "FACTS",
+    "GAP"
+  ],
+  "directions": [
+    "client_to_link",
+    "link_to_client"
+  ],
+  "client_to_link_kinds": [
+    "DATA",
+    "RESIZE",
+    "FOCUS",
+    "CREDIT",
+    "CLOSE"
+  ],
+  "link_to_client_kinds": [
+    "OUTPUT",
+    "RESIZE",
+    "FACTS",
+    "CLOSE",
+    "GAP"
+  ],
+  "stream_modes": [
+    "writer",
+    "observer"
+  ],
+  "output_stages": [
+    "initial_paint",
+    "replacement_paint",
+    "live"
+  ],
+  "gap_reasons": [
+    "possible_output_gap",
+    "screen_inexact"
+  ],
+  "delivery_states": [
+    "not_delivered",
+    "delivery_unknown",
+    "delivered"
+  ],
+  "validation_codes": [
+    "not_json",
+    "not_object",
+    "missing_header",
+    "invalid_header",
+    "missing_payload",
+    "invalid_payload",
+    "missing_version",
+    "unsupported_version",
+    "missing_kind",
+    "unknown_kind",
+    "missing_stream_id",
+    "invalid_stream_id",
+    "stream_id_mismatch",
+    "missing_seq",
+    "invalid_seq",
+    "seq_regression",
+    "missing_direction",
+    "invalid_direction",
+    "invalid_direction_for_kind",
+    "direction_mismatch",
+    "missing_object_generation",
+    "invalid_object_generation",
+    "generation_mismatch",
+    "missing_length",
+    "invalid_length",
+    "length_mismatch",
+    "missing_checksum",
+    "invalid_checksum",
+    "checksum_mismatch",
+    "frame_too_large",
+    "payload_too_large",
+    "unknown_field",
+    "invalid_base64",
+    "invalid_enum",
+    "invalid_number",
+    "invalid_boolean",
+    "invalid_string"
+  ],
+  "error_table": [
+    {
+      "code": "client_detach",
+      "category": "lifecycle",
+      "default_delivery_state": "delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1000
+    },
+    {
+      "code": "idle_timeout",
+      "category": "lifecycle",
+      "default_delivery_state": "delivered",
+      "retryable": true,
+      "closes_stream": true,
+      "ws_close_code": 1000
+    },
+    {
+      "code": "expired",
+      "category": "lifecycle",
+      "default_delivery_state": "delivered",
+      "retryable": true,
+      "closes_stream": true,
+      "ws_close_code": 1000
+    },
+    {
+      "code": "disabled",
+      "category": "lifecycle",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "terminal_finished",
+      "category": "lifecycle",
+      "default_delivery_state": "delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1000
+    },
+    {
+      "code": "runtime_capability_unsupported",
+      "category": "capability",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "unknown_capability",
+      "category": "capability",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "capability_negotiation_failed",
+      "category": "capability",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "auth_rejected",
+      "category": "auth",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "device_revoked",
+      "category": "auth",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "device_route_unverified",
+      "category": "auth",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "write_refused",
+      "category": "ownership",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "attach_writer_busy",
+      "category": "ownership",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "protocol_violation",
+      "category": "protocol",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "unknown_kind",
+      "category": "protocol",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "frame_too_large",
+      "category": "protocol",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1009
+    },
+    {
+      "code": "generation_mismatch",
+      "category": "protocol",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "seq_regression",
+      "category": "protocol",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "stream_id_mismatch",
+      "category": "protocol",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "edge_limit",
+      "category": "capacity",
+      "default_delivery_state": "not_delivered",
+      "retryable": true,
+      "closes_stream": true,
+      "ws_close_code": 1013
+    },
+    {
+      "code": "credit_exhausted",
+      "category": "capacity",
+      "default_delivery_state": "not_delivered",
+      "retryable": true,
+      "closes_stream": true,
+      "ws_close_code": 1013
+    },
+    {
+      "code": "workstation_offline",
+      "category": "transport",
+      "default_delivery_state": "not_delivered",
+      "retryable": true,
+      "closes_stream": true,
+      "ws_close_code": 1013
+    },
+    {
+      "code": "link_disconnected",
+      "category": "transport",
+      "default_delivery_state": "delivery_unknown",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1011
+    },
+    {
+      "code": "transport_error",
+      "category": "transport",
+      "default_delivery_state": "delivery_unknown",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1011
+    },
+    {
+      "code": "core_not_found",
+      "category": "core",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "core_unavailable",
+      "category": "core",
+      "default_delivery_state": "not_delivered",
+      "retryable": true,
+      "closes_stream": true,
+      "ws_close_code": 1013
+    },
+    {
+      "code": "core_needs_framed",
+      "category": "core",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "internal_error",
+      "category": "transport",
+      "default_delivery_state": "delivery_unknown",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1011
+    }
+  ],
+  "capability_token_cases": [
+    {
+      "name": "canonical default token",
+      "token": "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0",
+      "ok": true,
+      "parsed": {
+        "version": 1,
+        "max_frame_bytes": 65536,
+        "max_input_bps": 65536,
+        "max_streams": 4,
+        "output_cursor": false
+      }
+    },
+    {
+      "name": "custom bounds with output_cursor=1",
+      "token": "attach_stream_v1;max_frame=32768;max_input_bps=16384;max_streams=2;output_cursor=1",
+      "ok": true,
+      "parsed": {
+        "version": 1,
+        "max_frame_bytes": 32768,
+        "max_input_bps": 16384,
+        "max_streams": 2,
+        "output_cursor": true
+      }
+    },
+    {
+      "name": "unknown capability version fails closed",
+      "token": "attach_stream_v2;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0",
+      "ok": false,
+      "expected_error_code": "unknown_capability"
+    },
+    {
+      "name": "unrelated capability name fails closed",
+      "token": "pty_raw_stream_v1",
+      "ok": false,
+      "expected_error_code": "unknown_capability"
+    },
+    {
+      "name": "unknown parameter fails closed",
+      "token": "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0;canary=1",
+      "ok": false,
+      "expected_error_code": "unknown_capability"
+    },
+    {
+      "name": "missing required parameter fails closed",
+      "token": "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4",
+      "ok": false,
+      "expected_error_code": "capability_negotiation_failed"
+    },
+    {
+      "name": "duplicate parameter fails closed",
+      "token": "attach_stream_v1;max_frame=65536;max_frame=32768;max_input_bps=65536;max_streams=4;output_cursor=0",
+      "ok": false,
+      "expected_error_code": "capability_negotiation_failed"
+    },
+    {
+      "name": "max_frame above 1 MiB absolute cap fails closed",
+      "token": "attach_stream_v1;max_frame=2097152;max_input_bps=65536;max_streams=4;output_cursor=0",
+      "ok": false,
+      "expected_error_code": "capability_negotiation_failed"
+    },
+    {
+      "name": "max_frame below minimum fails closed",
+      "token": "attach_stream_v1;max_frame=512;max_input_bps=65536;max_streams=4;output_cursor=0",
+      "ok": false,
+      "expected_error_code": "capability_negotiation_failed"
+    },
+    {
+      "name": "invalid output_cursor value fails closed",
+      "token": "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=true",
+      "ok": false,
+      "expected_error_code": "capability_negotiation_failed"
+    }
+  ],
+  "capability_negotiation_cases": [
+    {
+      "name": "negotiates min bounds across client, link, and edge with relay v1 capabilities coexisting",
+      "edge_enabled": true,
+      "requested_capabilities": [
+        "attach_stream_v1;max_frame=131072;max_input_bps=32768;max_streams=6;output_cursor=1"
+      ],
+      "link_capabilities": [
+        "relay.request",
+        "relay.cancel",
+        "runtime_identity_fence.v1",
+        "attach_stream_v1;max_frame=32768;max_input_bps=65536;max_streams=4;output_cursor=1"
+      ],
+      "ok": true,
+      "expected": {
+        "version": 1,
+        "capability_token": "attach_stream_v1;max_frame=32768;max_input_bps=32768;max_streams=4;output_cursor=0",
+        "max_frame_bytes": 32768,
+        "max_input_bps": 32768,
+        "max_streams": 4,
+        "output_cursor": false,
+        "max_lifetime_ms": 1800000,
+        "idle_timeout_ms": 300000
+      }
+    },
+    {
+      "name": "global kill switch off fails closed with disabled",
+      "edge_enabled": false,
+      "requested_capabilities": [
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "link_capabilities": [
+        "relay.request",
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "ok": false,
+      "expected_error_code": "disabled"
+    },
+    {
+      "name": "legacy link without attach capability fails closed with runtime_capability_unsupported",
+      "edge_enabled": true,
+      "requested_capabilities": [
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "link_capabilities": [
+        "relay.request",
+        "relay.cancel"
+      ],
+      "ok": false,
+      "expected_error_code": "runtime_capability_unsupported"
+    },
+    {
+      "name": "client requesting unknown capability fails closed",
+      "edge_enabled": true,
+      "requested_capabilities": [
+        "attach_stream_v2;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "link_capabilities": [
+        "relay.request",
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "ok": false,
+      "expected_error_code": "unknown_capability"
+    },
+    {
+      "name": "client requesting unrelated unknown capability alongside v1 fails closed",
+      "edge_enabled": true,
+      "requested_capabilities": [
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0",
+        "unknown_feature_v9"
+      ],
+      "link_capabilities": [
+        "relay.request",
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "ok": false,
+      "expected_error_code": "unknown_capability"
+    },
+    {
+      "name": "link advertising unknown attach_stream_v2 fails closed",
+      "edge_enabled": true,
+      "requested_capabilities": [
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "link_capabilities": [
+        "relay.request",
+        "attach_stream_v2;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "ok": false,
+      "expected_error_code": "unknown_capability"
+    },
+    {
+      "name": "link advertising duplicate attach_stream_v1 tokens fails closed",
+      "edge_enabled": true,
+      "requested_capabilities": [
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "link_capabilities": [
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0",
+        "attach_stream_v1;max_frame=32768;max_input_bps=32768;max_streams=2;output_cursor=0"
+      ],
+      "ok": false,
+      "expected_error_code": "capability_negotiation_failed"
+    },
+    {
+      "name": "empty requested_capabilities fails closed",
+      "edge_enabled": true,
+      "requested_capabilities": [],
+      "link_capabilities": [
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "ok": false,
+      "expected_error_code": "runtime_capability_unsupported"
+    }
+  ],
+  "representative_frames": [
+    {
+      "name": "DATA (client_to_link raw bytes)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "expected_wire_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3430653166376433222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a2244415441222c226c656e677468223a31392c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a312c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a2262484d4b227d7d"
+    },
+    {
+      "name": "RESIZE (client_to_link)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "RESIZE",
+          "stream_id": "astr_01H9",
+          "seq": 2,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 22,
+          "checksum": "crc32:e8b62d5f"
+        },
+        "payload": {
+          "cols": 120,
+          "rows": 40
+        }
+      },
+      "expected_wire_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a6538623632643566222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a22524553495a45222c226c656e677468223a32322c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a322c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22636f6c73223a3132302c22726f7773223a34307d7d"
+    },
+    {
+      "name": "RESIZE (link_to_client before replacement paint)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "RESIZE",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 54,
+          "checksum": "crc32:a056db88"
+        },
+        "payload": {
+          "cols": 120,
+          "rows": 40,
+          "before_replacement_paint": true
+        }
+      },
+      "expected_wire_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a6130353664623838222c22646972656374696f6e223a226c696e6b5f746f5f636c69656e74222c226b696e64223a22524553495a45222c226c656e677468223a35342c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a312c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b226265666f72655f7265706c6163656d656e745f7061696e74223a747275652c22636f6c73223a3132302c22726f7773223a34307d7d"
+    },
+    {
+      "name": "FOCUS (client_to_link)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "FOCUS",
+          "stream_id": "astr_01H9",
+          "seq": 3,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 16,
+          "checksum": "crc32:cfe899cc"
+        },
+        "payload": {
+          "focused": true
+        }
+      },
+      "expected_wire_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a6366653839396363222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a22464f435553222c226c656e677468223a31362c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a332c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22666f6375736564223a747275657d7d"
+    },
+    {
+      "name": "CREDIT (client_to_link)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "CREDIT",
+          "stream_id": "astr_01H9",
+          "seq": 4,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 15,
+          "checksum": "crc32:0ef4853a"
+        },
+        "payload": {
+          "bytes": 65536
+        }
+      },
+      "expected_wire_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3065663438353361222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a22435245444954222c226c656e677468223a31352c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a342c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b226279746573223a36353533367d7d"
+    },
+    {
+      "name": "CLOSE (client_to_link detach)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "CLOSE",
+          "stream_id": "astr_01H9",
+          "seq": 5,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 87,
+          "checksum": "crc32:9561075a"
+        },
+        "payload": {
+          "reason": "client_detach",
+          "delivery_state": "delivered",
+          "message": "detached by ctrl+\\"
+        }
+      },
+      "expected_wire_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3935363130373561222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a22434c4f5345222c226c656e677468223a38372c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a352c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b2264656c69766572795f7374617465223a2264656c697665726564222c226d657373616765223a226465746163686564206279206374726c2b5c5c222c22726561736f6e223a22636c69656e745f646574616368227d7d"
+    },
+    {
+      "name": "CLOSE (link_to_client expired)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "CLOSE",
+          "stream_id": "astr_01H9",
+          "seq": 6,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 49,
+          "checksum": "crc32:5c5a0138"
+        },
+        "payload": {
+          "reason": "expired",
+          "delivery_state": "delivered"
+        }
+      },
+      "expected_wire_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3563356130313338222c22646972656374696f6e223a226c696e6b5f746f5f636c69656e74222c226b696e64223a22434c4f5345222c226c656e677468223a34392c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a362c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b2264656c69766572795f7374617465223a2264656c697665726564222c22726561736f6e223a2265787069726564227d7d"
+    },
+    {
+      "name": "OUTPUT (link_to_client initial_paint)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "OUTPUT",
+          "stream_id": "astr_01H9",
+          "seq": 2,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 55,
+          "checksum": "crc32:6b9564ad"
+        },
+        "payload": {
+          "stage": "initial_paint",
+          "data_b64": "SGVsbG8gd29ybGQK"
+        }
+      },
+      "expected_wire_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3662393536346164222c22646972656374696f6e223a226c696e6b5f746f5f636c69656e74222c226b696e64223a224f5554505554222c226c656e677468223a35352c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a322c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a225347567362473867643239796247514b222c227374616765223a22696e697469616c5f7061696e74227d7d"
+    },
+    {
+      "name": "OUTPUT (link_to_client replacement_paint empty)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "OUTPUT",
+          "stream_id": "astr_01H9",
+          "seq": 3,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 43,
+          "checksum": "crc32:09146095"
+        },
+        "payload": {
+          "stage": "replacement_paint",
+          "data_b64": ""
+        }
+      },
+      "expected_wire_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3039313436303935222c22646972656374696f6e223a226c696e6b5f746f5f636c69656e74222c226b696e64223a224f5554505554222c226c656e677468223a34332c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a332c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a22222c227374616765223a227265706c6163656d656e745f7061696e74227d7d"
+    },
+    {
+      "name": "OUTPUT (link_to_client live)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "OUTPUT",
+          "stream_id": "astr_01H9",
+          "seq": 4,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 42,
+          "checksum": "crc32:d2e5c125"
+        },
+        "payload": {
+          "stage": "live",
+          "data_b64": "cHJvbXB0PiA="
+        }
+      },
+      "expected_wire_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a6432653563313235222c22646972656374696f6e223a226c696e6b5f746f5f636c69656e74222c226b696e64223a224f5554505554222c226c656e677468223a34322c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a342c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a2263484a76625842305069413d222c227374616765223a226c697665227d7d"
+    },
+    {
+      "name": "FACTS (link_to_client live writer)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "FACTS",
+          "stream_id": "astr_01H9",
+          "seq": 5,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 162,
+          "checksum": "crc32:65a6770f"
+        },
+        "payload": {
+          "address": "t7",
+          "state": "live",
+          "screen": "exact",
+          "cols": 120,
+          "rows": 40,
+          "object_generation": "core-1:t7:1700000000000",
+          "mode": "writer",
+          "exit_code": null,
+          "reason": null
+        }
+      },
+      "expected_wire_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3635613637373066222c22646972656374696f6e223a226c696e6b5f746f5f636c69656e74222c226b696e64223a224641435453222c226c656e677468223a3136322c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a352c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b2261646472657373223a227437222c22636f6c73223a3132302c22657869745f636f6465223a6e756c6c2c226d6f6465223a22777269746572222c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22726561736f6e223a6e756c6c2c22726f7773223a34302c2273637265656e223a226578616374222c227374617465223a226c697665227d7d"
+    },
+    {
+      "name": "FACTS (link_to_client finished observer inexact screen)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "FACTS",
+          "stream_id": "astr_01H9",
+          "seq": 7,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 168,
+          "checksum": "crc32:dff3fb73"
+        },
+        "payload": {
+          "address": "t7",
+          "state": "finished",
+          "screen": "inexact",
+          "cols": 0,
+          "rows": 0,
+          "object_generation": "core-1:t7:1700000000000",
+          "mode": "observer",
+          "exit_code": 0,
+          "reason": "exited"
+        }
+      },
+      "expected_wire_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a6466663366623733222c22646972656374696f6e223a226c696e6b5f746f5f636c69656e74222c226b696e64223a224641435453222c226c656e677468223a3136382c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a372c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b2261646472657373223a227437222c22636f6c73223a302c22657869745f636f6465223a302c226d6f6465223a226f62736572766572222c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22726561736f6e223a22657869746564222c22726f7773223a302c2273637265656e223a22696e6578616374222c227374617465223a2266696e6973686564227d7d"
+    },
+    {
+      "name": "GAP (link_to_client reconnect possible_output_gap)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "GAP",
+          "stream_id": "astr_01H9",
+          "seq": 8,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 131,
+          "checksum": "crc32:55c04a2a"
+        },
+        "payload": {
+          "reason": "possible_output_gap",
+          "resumed": true,
+          "history_lines": 200,
+          "message": "output continuity is not guaranteed after reconnect"
+        }
+      },
+      "expected_wire_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3535633034613261222c22646972656374696f6e223a226c696e6b5f746f5f636c69656e74222c226b696e64223a22474150222c226c656e677468223a3133312c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a382c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22686973746f72795f6c696e6573223a3230302c226d657373616765223a226f757470757420636f6e74696e75697479206973206e6f742067756172616e74656564206166746572207265636f6e6e656374222c22726561736f6e223a22706f737369626c655f6f75747075745f676170222c22726573756d6564223a747275657d7d"
+    }
+  ],
+  "rejection_cases": [
+    {
+      "name": "malformed json",
+      "raw": "{not-json",
+      "expected_validation_code": "not_json",
+      "expected_error_code": "protocol_violation",
+      "raw_bytes_hex": "7b6e6f742d6a736f6e"
+    },
+    {
+      "name": "oversize raw frame rejected before json parse",
+      "raw": "é{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "options": {
+        "max_frame_bytes": 16
+      },
+      "expected_validation_code": "frame_too_large",
+      "expected_error_code": "frame_too_large",
+      "raw_bytes_hex": "c3a97b6161616161616161616161616161616161616161616161616161616161616161"
+    },
+    {
+      "name": "unsupported version",
+      "value": {
+        "header": {
+          "version": 2,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "expected_validation_code": "unsupported_version",
+      "expected_error_code": "protocol_violation",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3430653166376433222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a2244415441222c226c656e677468223a31392c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a312c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a327d2c227061796c6f6164223a7b22646174615f623634223a2262484d4b227d7d"
+    },
+    {
+      "name": "unknown kind",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "TELEPORT",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "expected_validation_code": "unknown_kind",
+      "expected_error_code": "unknown_kind",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3430653166376433222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a2254454c45504f5254222c226c656e677468223a31392c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a312c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a2262484d4b227d7d"
+    },
+    {
+      "name": "DATA sent link_to_client rejected",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "expected_validation_code": "invalid_direction_for_kind",
+      "expected_error_code": "protocol_violation",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3430653166376433222c22646972656374696f6e223a226c696e6b5f746f5f636c69656e74222c226b696e64223a2244415441222c226c656e677468223a31392c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a312c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a2262484d4b227d7d"
+    },
+    {
+      "name": "OUTPUT sent client_to_link rejected",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "OUTPUT",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 34,
+          "checksum": "crc32:9c988ac0"
+        },
+        "payload": {
+          "stage": "live",
+          "data_b64": "bHMK"
+        }
+      },
+      "expected_validation_code": "invalid_direction_for_kind",
+      "expected_error_code": "protocol_violation",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3963393838616330222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a224f5554505554222c226c656e677468223a33342c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a312c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a2262484d4b222c227374616765223a226c697665227d7d"
+    },
+    {
+      "name": "client_to_link RESIZE rejects before_replacement_paint",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "RESIZE",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 53,
+          "checksum": "crc32:4e3472de"
+        },
+        "payload": {
+          "cols": 80,
+          "rows": 24,
+          "before_replacement_paint": true
+        }
+      },
+      "expected_validation_code": "unknown_field",
+      "expected_error_code": "protocol_violation",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3465333437326465222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a22524553495a45222c226c656e677468223a35332c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a312c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b226265666f72655f7265706c6163656d656e745f7061696e74223a747275652c22636f6c73223a38302c22726f7773223a32347d7d"
+    },
+    {
+      "name": "payload exceeds negotiated max_payload_bytes",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 47,
+          "checksum": "crc32:4d951d01"
+        },
+        "payload": {
+          "data_b64": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB"
+        }
+      },
+      "options": {
+        "max_payload_bytes": 16
+      },
+      "expected_validation_code": "payload_too_large",
+      "expected_error_code": "frame_too_large",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3464393531643031222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a2244415441222c226c656e677468223a34372c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a312c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a225155464251554642515546425155464251554642515546425155464251554642227d7d"
+    },
+    {
+      "name": "header length mismatch",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 20,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "expected_validation_code": "length_mismatch",
+      "expected_error_code": "protocol_violation",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3430653166376433222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a2244415441222c226c656e677468223a32302c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a312c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a2262484d4b227d7d"
+    },
+    {
+      "name": "header checksum mismatch",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:00000000"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "expected_validation_code": "checksum_mismatch",
+      "expected_error_code": "protocol_violation",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3030303030303030222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a2244415441222c226c656e677468223a31392c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a312c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a2262484d4b227d7d"
+    },
+    {
+      "name": "header checksum format invalid",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "sha256:00000000"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "expected_validation_code": "invalid_checksum",
+      "expected_error_code": "protocol_violation",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a227368613235363a3030303030303030222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a2244415441222c226c656e677468223a31392c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a312c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a2262484d4b227d7d"
+    },
+    {
+      "name": "object_generation mismatch against active stream context",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 2,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000009999",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "context": {
+        "expected_stream_id": "astr_01H9",
+        "expected_object_generation": "core-1:t7:1700000000000",
+        "last_seq": 1
+      },
+      "expected_validation_code": "generation_mismatch",
+      "expected_error_code": "generation_mismatch",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3430653166376433222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a2244415441222c226c656e677468223a31392c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303039393939222c22736571223a322c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a2262484d4b227d7d"
+    },
+    {
+      "name": "FACTS payload object_generation disagrees with header",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "FACTS",
+          "stream_id": "astr_01H9",
+          "seq": 2,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 132,
+          "checksum": "crc32:6d44963b"
+        },
+        "payload": {
+          "address": "t7",
+          "state": "live",
+          "screen": "exact",
+          "cols": 80,
+          "rows": 24,
+          "object_generation": "core-1:t7:1700000009999",
+          "mode": "observer"
+        }
+      },
+      "expected_validation_code": "generation_mismatch",
+      "expected_error_code": "generation_mismatch",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3664343439363362222c22646972656374696f6e223a226c696e6b5f746f5f636c69656e74222c226b696e64223a224641435453222c226c656e677468223a3133322c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a322c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b2261646472657373223a227437222c22636f6c73223a38302c226d6f6465223a226f62736572766572222c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303039393939222c22726f7773223a32342c2273637265656e223a226578616374222c227374617465223a226c697665227d7d"
+    },
+    {
+      "name": "seq regression equal to last_seq",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 5,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "context": {
+        "expected_stream_id": "astr_01H9",
+        "expected_object_generation": "core-1:t7:1700000000000",
+        "last_seq": 5
+      },
+      "expected_validation_code": "seq_regression",
+      "expected_error_code": "seq_regression",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3430653166376433222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a2244415441222c226c656e677468223a31392c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a352c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a2262484d4b227d7d"
+    },
+    {
+      "name": "seq regression strictly lower than last_seq",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 4,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "context": {
+        "expected_stream_id": "astr_01H9",
+        "expected_object_generation": "core-1:t7:1700000000000",
+        "last_seq": 5
+      },
+      "expected_validation_code": "seq_regression",
+      "expected_error_code": "seq_regression",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3430653166376433222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a2244415441222c226c656e677468223a31392c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a342c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a2262484d4b227d7d"
+    },
+    {
+      "name": "seq zero rejected",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 0,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "expected_validation_code": "invalid_seq",
+      "expected_error_code": "protocol_violation",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3430653166376433222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a2244415441222c226c656e677468223a31392c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a302c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a2262484d4b227d7d"
+    },
+    {
+      "name": "stream_id mismatch against active stream context",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_OTHER",
+          "seq": 2,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "context": {
+        "expected_stream_id": "astr_01H9",
+        "expected_object_generation": "core-1:t7:1700000000000",
+        "last_seq": 1
+      },
+      "expected_validation_code": "stream_id_mismatch",
+      "expected_error_code": "stream_id_mismatch",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3430653166376433222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a2244415441222c226c656e677468223a31392c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a322c2273747265616d5f6964223a22617374725f4f54484552222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a2262484d4b227d7d"
+    },
+    {
+      "name": "direction mismatch against active stream context",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "RESIZE",
+          "stream_id": "astr_01H9",
+          "seq": 2,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 21,
+          "checksum": "crc32:1cf4ee79"
+        },
+        "payload": {
+          "cols": 80,
+          "rows": 24
+        }
+      },
+      "context": {
+        "expected_stream_id": "astr_01H9",
+        "expected_direction": "client_to_link",
+        "expected_object_generation": "core-1:t7:1700000000000",
+        "last_seq": 1
+      },
+      "expected_validation_code": "direction_mismatch",
+      "expected_error_code": "protocol_violation",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3163663465653739222c22646972656374696f6e223a226c696e6b5f746f5f636c69656e74222c226b696e64223a22524553495a45222c226c656e677468223a32312c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a322c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22636f6c73223a38302c22726f7773223a32347d7d"
+    },
+    {
+      "name": "DATA rejects invalid base64",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 26,
+          "checksum": "crc32:8bfffe94"
+        },
+        "payload": {
+          "data_b64": "not*base64!"
+        }
+      },
+      "expected_validation_code": "invalid_base64",
+      "expected_error_code": "protocol_violation",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3862666666653934222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a2244415441222c226c656e677468223a32362c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a312c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a226e6f742a62617365363421227d7d"
+    },
+    {
+      "name": "DATA rejects empty payload bytes",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 15,
+          "checksum": "crc32:d3375c6c"
+        },
+        "payload": {
+          "data_b64": ""
+        }
+      },
+      "expected_validation_code": "invalid_payload",
+      "expected_error_code": "protocol_violation",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a6433333735633663222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226b696e64223a2244415441222c226c656e677468223a31352c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a312c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22646174615f623634223a22227d7d"
+    },
+    {
+      "name": "CLOSE rejects unknown close reason",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "CLOSE",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 56,
+          "checksum": "crc32:48dcfb60"
+        },
+        "payload": {
+          "reason": "made_up_reason",
+          "delivery_state": "delivered"
+        }
+      },
+      "expected_validation_code": "invalid_enum",
+      "expected_error_code": "protocol_violation",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a3438646366623630222c22646972656374696f6e223a226c696e6b5f746f5f636c69656e74222c226b696e64223a22434c4f5345222c226c656e677468223a35362c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a312c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b2264656c69766572795f7374617465223a2264656c697665726564222c22726561736f6e223a226d6164655f75705f726561736f6e227d7d"
+    },
+    {
+      "name": "FACTS rejects unknown screen_text field (no-payload guarantee)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "FACTS",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 161,
+          "checksum": "crc32:b9d94504"
+        },
+        "payload": {
+          "address": "t7",
+          "state": "live",
+          "screen": "exact",
+          "cols": 80,
+          "rows": 24,
+          "object_generation": "core-1:t7:1700000000000",
+          "mode": "observer",
+          "screen_text": "SECRET_TOKEN"
+        }
+      },
+      "expected_validation_code": "unknown_field",
+      "expected_error_code": "protocol_violation",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a6239643934353034222c22646972656374696f6e223a226c696e6b5f746f5f636c69656e74222c226b696e64223a224641435453222c226c656e677468223a3136312c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a312c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b2261646472657373223a227437222c22636f6c73223a38302c226d6f6465223a226f62736572766572222c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22726f7773223a32342c2273637265656e223a226578616374222c2273637265656e5f74657874223a225345435245545f544f4b454e222c227374617465223a226c697665227d7d"
+    },
+    {
+      "name": "header rejects unknown legacy grant_id field",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "FOCUS",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 16,
+          "checksum": "crc32:cfe899cc",
+          "grant_id": "legacy-grant"
+        },
+        "payload": {
+          "focused": true
+        }
+      },
+      "expected_validation_code": "unknown_field",
+      "expected_error_code": "protocol_violation",
+      "raw_bytes_hex": "7b22686561646572223a7b22636865636b73756d223a2263726333323a6366653839396363222c22646972656374696f6e223a22636c69656e745f746f5f6c696e6b222c226772616e745f6964223a226c65676163792d6772616e74222c226b696e64223a22464f435553222c226c656e677468223a31362c226f626a6563745f67656e65726174696f6e223a22636f72652d313a74373a31373030303030303030303030222c22736571223a312c2273747265616d5f6964223a22617374725f30314839222c2276657273696f6e223a317d2c227061796c6f6164223a7b22666f6375736564223a747275657d7d"
+    }
+  ]
+}
