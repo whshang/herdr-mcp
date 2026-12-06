@@ -40,6 +40,7 @@ mod herdr_core;
 mod herdr_dependency;
 mod herdr_native;
 mod herdr_supervisor;
+mod hm;
 mod inspect;
 mod instance;
 mod instance_admin;
@@ -132,7 +133,7 @@ mod workstation;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::{any::Any, panic, process::ExitCode};
+use std::{any::Any, io::IsTerminal, panic, process::ExitCode};
 
 fn main() -> ExitCode {
     let default_hook = panic::take_hook();
@@ -172,6 +173,14 @@ fn main_inner() -> ExitCode {
 }
 
 fn run() -> Result<ExitCode, String> {
+    let mut raw_args = std::env::args_os();
+    let argv0 = raw_args.next();
+    if hm::invoked_as_hm(argv0.as_deref()) {
+        let hm_args = raw_args
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        return Ok(hm::run(&hm_args, std::io::stdout().is_terminal()));
+    }
     let parsed = cli::parse(std::env::args().skip(1))?;
     if let Some(name) = parsed.instance.as_deref() {
         // SSOT for path/label/port discovery in this process.

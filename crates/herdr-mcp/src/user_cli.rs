@@ -1,20 +1,21 @@
-//! Stable user CLI entrypoint (`~/.local/bin/herdr-mcp`).
+//! Stable user CLI entrypoints (`~/.local/bin/herdr-mcp` and `~/.local/bin/hm`).
 //!
-//! Target architecture: the PATH entry resolves the installed active runtime
+//! Target architecture: the PATH entries resolve the installed active runtime
 //! (`runtime/current/herdr-mcp`), never a git checkout, `target/` artifact, or
-//! a fixed generation. `service install` / update activation maintains this
-//! entry.
+//! a fixed generation. `service install` / update activation maintains both
+//! entries.
 //!
 //! Ownership is per-platform:
-//! - Unix: `~/.local/bin/herdr-mcp` is a symlink to the active runtime binary.
-//! - Windows: `%USERPROFILE%\.local\bin\herdr-mcp.cmd` is a small forwarding
-//!   script to `runtime\current\herdr-mcp.exe`, and `%USERPROFILE%\.local\bin`
+//! - Unix: `~/.local/bin/herdr-mcp` and `~/.local/bin/hm` are symlinks to the
+//!   active runtime binary (`argv[0]` selects the `hm` command tree).
+//! - Windows: `%USERPROFILE%\.local\bin\herdr-mcp.cmd` (and `hm.cmd`) forward
+//!   to `runtime\current\herdr-mcp.exe`, and `%USERPROFILE%\.local\bin`
 //!   is registered in the current user's PATH (HKCU `Environment`, idempotent).
 //!   No admin elevation and no system-wide PATH mutation is used.
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,14 +36,21 @@ pub fn user_cli_path(home: &Path) -> PathBuf {
     home.join(".local").join("bin").join(name)
 }
 
-/// Ensure the stable user CLI entry resolves to the active runtime binary
-/// (`…/runtime/current/herdr-mcp[.exe]`). Replaces a missing path, a prior
-/// entry, or a regular-file bootstrap copy.
+/// `~/.local/bin/hm[.cmd]` path under the given home.
+pub fn hm_cli_path(home: &Path) -> PathBuf {
+    let name = if cfg!(windows) { "hm.cmd" } else { "hm" };
+    home.join(".local").join("bin").join(name)
+}
+
+/// Ensure the stable user CLI entries (`herdr-mcp` and `hm`) resolve to the
+/// active runtime binary (`…/runtime/current/herdr-mcp[.exe]`). Replaces a
+/// missing path, a prior entry, or a regular-file bootstrap copy.
 ///
 /// On Windows also registers the entry directory in the current user PATH in an
 /// idempotent, case-insensitive way.
 ///
-/// Refuses directories and other non-file/non-symlink nodes.
+/// Refuses directories, non-file/non-symlink nodes, and targets that do not
+/// resolve to `runtime/current/herdr-mcp[.exe]`.
 pub fn ensure_link(home: &Path, current_binary: &Path) -> Result<UserCliLink, String> {
     #[cfg(target_os = "windows")]
     {
@@ -50,87 +58,30 @@ pub fn ensure_link(home: &Path, current_binary: &Path) -> Result<UserCliLink, St
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let path = user_cli_path(home);
-        let target = absolute_target(current_binary)?;
+        let target = active_runtime_target(current_binary)?;
+        let herdr_path = user_cli_path(home);
+        let hm_path = hm_cli_path(home);
 
-        if let Some(existing) = read_existing_symlink(&path)?
-            && existing == target
-        {
-            return Ok(UserCliLink {
-                path,
-                target,
-                changed: false,
-            });
-        }
+        // Validate both destinations before mutating either so a failure on one
+        // entry never leaves the pair half-updated.
+        validate_symlink_destination(&herdr_path)?;
+        validate_symlink_destination(&hm_path)?;
 
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => {}
-            Ok(_) => {
-                return Err(format!(
-                    "refusing to replace non-file user CLI path {}",
-                    path.display()
-                ));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!(
-                    "cannot inspect user CLI path {}: {error}",
-                    path.display()
-                ));
-            }
-        }
-
-        let bin_dir = path
-            .parent()
-            .ok_or_else(|| "user CLI path has no parent directory".to_owned())?;
-        fs::create_dir_all(bin_dir).map_err(|error| {
-            format!(
-                "cannot create user CLI directory {}: {error}",
-                bin_dir.display()
-            )
-        })?;
-
-        let temp = bin_dir.join(format!(
-            ".herdr-mcp-link-{}-{}",
-            std::process::id(),
-            now_ms()
-        ));
-        if temp.exists() || fs::symlink_metadata(&temp).is_ok() {
-            return Err(format!(
-                "temporary user CLI link already exists: {}",
-                temp.display()
-            ));
-        }
-
-        {
-            use std::os::unix::fs::symlink;
-            symlink(&target, &temp).map_err(|error| {
-                format!(
-                    "cannot create temporary user CLI symlink {}: {error}",
-                    temp.display()
-                )
-            })?;
-        }
-
-        if let Err(error) = fs::rename(&temp, &path) {
-            let _ = fs::remove_file(&temp);
-            return Err(format!(
-                "cannot activate user CLI symlink {}: {error}",
-                path.display()
-            ));
-        }
+        let herdr_changed = install_symlink_entry(&herdr_path, &target, "herdr-mcp")?;
+        let hm_changed = install_symlink_entry(&hm_path, &target, "hm")?;
 
         Ok(UserCliLink {
-            path,
+            path: herdr_path,
             target,
-            changed: true,
+            changed: herdr_changed || hm_changed,
         })
     }
 }
 
-/// Remove the stable user CLI entry only when it is our managed entry to
-/// `current_binary`. Foreign binaries and unrelated symlinks/entries are left
-/// alone. On Windows also removes only our PATH directory entry.
+/// Remove the stable user CLI entries (`herdr-mcp` and `hm`) only when each is
+/// our managed entry to `current_binary`. Foreign binaries and unrelated
+/// symlinks/entries are left alone. On Windows also removes only our PATH
+/// directory entry.
 pub fn remove_link_if_owned(home: &Path, current_binary: &Path) -> Result<bool, String> {
     #[cfg(target_os = "windows")]
     {
@@ -138,32 +89,135 @@ pub fn remove_link_if_owned(home: &Path, current_binary: &Path) -> Result<bool, 
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let path = user_cli_path(home);
-        let target = absolute_target(current_binary)?;
-        match read_existing_symlink(&path)? {
-            Some(existing) if existing == target => {
-                fs::remove_file(&path).map_err(|error| {
-                    format!(
-                        "cannot remove owned user CLI symlink {}: {error}",
-                        path.display()
-                    )
-                })?;
-                Ok(true)
-            }
-            Some(_) | None => Ok(false),
-        }
+        let target = active_runtime_target(current_binary)?;
+        let herdr_removed = remove_symlink_entry_if_owned(&user_cli_path(home), &target)?;
+        let hm_removed = remove_symlink_entry_if_owned(&hm_cli_path(home), &target)?;
+        Ok(herdr_removed || hm_removed)
     }
 }
 
-fn absolute_target(current_binary: &Path) -> Result<PathBuf, String> {
-    if current_binary.is_absolute() {
-        Ok(current_binary.to_path_buf())
-    } else {
-        Err(format!(
+#[cfg(not(target_os = "windows"))]
+fn validate_symlink_destination(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => Ok(()),
+        Ok(_) => Err(format!(
+            "refusing to replace non-file user CLI path {}",
+            path.display()
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "cannot inspect user CLI path {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn install_symlink_entry(path: &Path, target: &Path, entry_name: &str) -> Result<bool, String> {
+    if let Some(existing) = read_existing_symlink(path)?
+        && existing == target
+    {
+        return Ok(false);
+    }
+
+    let bin_dir = path
+        .parent()
+        .ok_or_else(|| "user CLI path has no parent directory".to_owned())?;
+    fs::create_dir_all(bin_dir).map_err(|error| {
+        format!(
+            "cannot create user CLI directory {}: {error}",
+            bin_dir.display()
+        )
+    })?;
+
+    let temp = bin_dir.join(format!(
+        ".{entry_name}-link-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    if temp.exists() || fs::symlink_metadata(&temp).is_ok() {
+        return Err(format!(
+            "temporary user CLI link already exists: {}",
+            temp.display()
+        ));
+    }
+
+    {
+        use std::os::unix::fs::symlink;
+        symlink(target, &temp).map_err(|error| {
+            format!(
+                "cannot create temporary user CLI symlink {}: {error}",
+                temp.display()
+            )
+        })?;
+    }
+
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!(
+            "cannot activate user CLI symlink {}: {error}",
+            path.display()
+        ));
+    }
+
+    Ok(true)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn remove_symlink_entry_if_owned(path: &Path, target: &Path) -> Result<bool, String> {
+    match read_existing_symlink(path)? {
+        Some(existing) if existing == target => {
+            fs::remove_file(path).map_err(|error| {
+                format!(
+                    "cannot remove owned user CLI symlink {}: {error}",
+                    path.display()
+                )
+            })?;
+            Ok(true)
+        }
+        Some(_) | None => Ok(false),
+    }
+}
+
+fn active_runtime_target(current_binary: &Path) -> Result<PathBuf, String> {
+    if !current_binary.is_absolute() {
+        return Err(format!(
             "user CLI target must be absolute: {}",
             current_binary.display()
-        ))
+        ));
     }
+    if current_binary
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(format!(
+            "user CLI target must not contain parent-directory traversal: {}",
+            current_binary.display()
+        ));
+    }
+    let expected_bin = if cfg!(windows) {
+        "herdr-mcp.exe"
+    } else {
+        "herdr-mcp"
+    };
+    let tail = current_binary
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let valid_runtime_current = tail.len() >= 3
+        && tail[tail.len() - 3] == "runtime"
+        && tail[tail.len() - 2] == "current"
+        && tail[tail.len() - 1] == expected_bin;
+    if !valid_runtime_current {
+        return Err(format!(
+            "user CLI target must point to runtime/current/{expected_bin}, not a checkout, worktree, target, or fixed generation: {}",
+            current_binary.display()
+        ));
+    }
+    Ok(current_binary.to_path_buf())
 }
 
 fn read_existing_symlink(path: &Path) -> Result<Option<PathBuf>, String> {
@@ -228,53 +282,53 @@ fn cmd_payload(target: &Path) -> String {
 #[cfg(target_os = "windows")]
 fn ensure_windows_cmd(home: &Path, current_binary: &Path) -> Result<UserCliLink, String> {
     let path = user_cli_path(home);
-    let target = absolute_target(current_binary)?;
+    let hm_path = hm_cli_path(home);
+    let target = active_runtime_target(current_binary)?;
     let payload = cmd_payload(&target);
     let bin_dir = path
         .parent()
         .ok_or_else(|| "user CLI path has no parent directory".to_owned())?;
 
-    let mut changed = false;
-
-    // Reject a directory occupying the entry path (parity with unix guard).
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.is_dir() => {
-            return Err(format!(
-                "refusing to replace non-file user CLI path {}",
-                path.display()
-            ));
-        }
-        Ok(_) | Err(_) => {}
-    }
-
-    match fs::read_to_string(&path) {
-        Ok(existing) if existing == payload => {}
-        Ok(_) | Err(_) => {
-            fs::create_dir_all(bin_dir).map_err(|error| {
-                format!(
-                    "cannot create user CLI directory {}: {error}",
-                    bin_dir.display()
-                )
-            })?;
-            let temp = bin_dir.join(format!(
-                ".herdr-mcp-cmd-{}-{}",
-                std::process::id(),
-                now_ms()
-            ));
-            fs::write(&temp, payload.as_bytes()).map_err(|error| {
-                format!(
-                    "cannot write temporary user CLI entry {}: {error}",
-                    temp.display()
-                )
-            })?;
-            if let Err(error) = fs::rename(&temp, &path) {
-                let _ = fs::remove_file(&temp);
+    // Reject directories occupying either entry path before writing.
+    for candidate in [&path, &hm_path] {
+        match fs::symlink_metadata(candidate) {
+            Ok(metadata) if metadata.is_dir() => {
                 return Err(format!(
-                    "cannot activate user CLI entry {}: {error}",
-                    path.display()
+                    "refusing to replace non-file user CLI path {}",
+                    candidate.display()
                 ));
             }
-            changed = true;
+            Ok(_) | Err(_) => {}
+        }
+    }
+
+    let mut changed = false;
+    for (entry, stem) in [(&path, "herdr-mcp"), (&hm_path, "hm")] {
+        match fs::read_to_string(entry) {
+            Ok(existing) if existing == payload => {}
+            Ok(_) | Err(_) => {
+                fs::create_dir_all(bin_dir).map_err(|error| {
+                    format!(
+                        "cannot create user CLI directory {}: {error}",
+                        bin_dir.display()
+                    )
+                })?;
+                let temp = bin_dir.join(format!(".{stem}-cmd-{}-{}", std::process::id(), now_ms()));
+                fs::write(&temp, payload.as_bytes()).map_err(|error| {
+                    format!(
+                        "cannot write temporary user CLI entry {}: {error}",
+                        temp.display()
+                    )
+                })?;
+                if let Err(error) = fs::rename(&temp, entry) {
+                    let _ = fs::remove_file(&temp);
+                    return Err(format!(
+                        "cannot activate user CLI entry {}: {error}",
+                        entry.display()
+                    ));
+                }
+                changed = true;
+            }
         }
     }
 
@@ -292,26 +346,33 @@ fn ensure_windows_cmd(home: &Path, current_binary: &Path) -> Result<UserCliLink,
 #[cfg(target_os = "windows")]
 fn remove_windows_cmd_if_owned(home: &Path, current_binary: &Path) -> Result<bool, String> {
     let path = user_cli_path(home);
-    let target = absolute_target(current_binary)?;
+    let hm_path = hm_cli_path(home);
+    let target = active_runtime_target(current_binary)?;
     let payload = cmd_payload(&target);
 
-    let owned = match fs::read_to_string(&path) {
-        Ok(existing) => existing == payload,
-        Err(_) => false,
-    };
-    if !owned {
+    let mut removed_any = false;
+    for entry in [&path, &hm_path] {
+        let owned = match fs::read_to_string(entry) {
+            Ok(existing) => existing == payload,
+            Err(_) => false,
+        };
+        if owned {
+            fs::remove_file(entry).map_err(|error| {
+                format!(
+                    "cannot remove owned user CLI entry {}: {error}",
+                    entry.display()
+                )
+            })?;
+            removed_any = true;
+        }
+    }
+    if !removed_any {
         return Ok(false);
     }
 
     let bin_dir = path
         .parent()
         .ok_or_else(|| "user CLI path has no parent directory".to_owned())?;
-    fs::remove_file(&path).map_err(|error| {
-        format!(
-            "cannot remove owned user CLI entry {}: {error}",
-            path.display()
-        )
-    })?;
     unregister_user_path(bin_dir, home)?;
     Ok(true)
 }
@@ -643,6 +704,52 @@ mod tests {
         let home = home("relative");
         let error = ensure_link(&home, Path::new("runtime/current/herdr-mcp")).unwrap_err();
         assert!(error.contains("must be absolute"));
+    }
+
+    #[test]
+    fn maintains_and_removes_hm_symlink_only_when_owned() {
+        let owned_home = home("hm-owned");
+        let target = current_binary(&owned_home);
+
+        // Rejects checkout/worktree/target/fixed-generation paths before creating any link.
+        for disallowed in [
+            owned_home.join("repo/target/debug/herdr-mcp"),
+            owned_home.join(".config/herdr-mcp/runtime/generations/rust-abc/herdr-mcp"),
+        ] {
+            let err = ensure_link(&owned_home, &disallowed).unwrap_err();
+            assert!(
+                err.contains("runtime/current/herdr-mcp"),
+                "unexpected error: {err}"
+            );
+            assert!(fs::symlink_metadata(hm_cli_path(&owned_home)).is_err());
+        }
+
+        // Install creates both `herdr-mcp` and `hm` pointing to runtime/current/herdr-mcp.
+        let first = ensure_link(&owned_home, &target).unwrap();
+        assert!(first.changed);
+        assert_eq!(fs::read_link(user_cli_path(&owned_home)).unwrap(), target);
+        assert_eq!(fs::read_link(hm_cli_path(&owned_home)).unwrap(), target);
+
+        let second = ensure_link(&owned_home, &target).unwrap();
+        assert!(!second.changed);
+
+        // Uninstall removes both owned symlinks.
+        assert!(remove_link_if_owned(&owned_home, &target).unwrap());
+        assert!(fs::symlink_metadata(user_cli_path(&owned_home)).is_err());
+        assert!(fs::symlink_metadata(hm_cli_path(&owned_home)).is_err());
+
+        // Foreign `hm` symlink is left untouched on uninstall even when `herdr-mcp` is owned.
+        let mixed_home = home("hm-foreign");
+        let mixed_target = current_binary(&mixed_home);
+        ensure_link(&mixed_home, &mixed_target).unwrap();
+        let foreign_hm = mixed_home.join("other-hm");
+        fs::write(&foreign_hm, b"foreign").unwrap();
+        fs::remove_file(hm_cli_path(&mixed_home)).unwrap();
+        symlink(&foreign_hm, hm_cli_path(&mixed_home)).unwrap();
+
+        assert!(remove_link_if_owned(&mixed_home, &mixed_target).unwrap());
+        assert!(fs::symlink_metadata(user_cli_path(&mixed_home)).is_err());
+        assert_eq!(fs::read_link(hm_cli_path(&mixed_home)).unwrap(), foreign_hm);
     }
 }
 
