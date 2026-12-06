@@ -65,23 +65,74 @@ pub fn exec_snapshot(client: &HerdrCoreClient, prompt: &PromptRegistry) -> Resul
     let (listed, layout_doc) = client.list_terminals_and_workspace_layout()?;
     let (excluded, gaps) = prompt
         .runtime_core_terminal_ownership()
-        .map_err(|message| {
-            let mut result = json!({
-                "ok": false,
-                "code": "core_topology_unproven",
-                "operation": "herdr_exec",
-                "runtime_backend": "herdr-core",
-                "fallback_allowed": false,
-                "retryable": false,
-                "delivery_state": "not_delivered",
-                "message": message,
-            });
-            if let Some(object) = result.as_object_mut() {
-                exec_evidence::insert_control_plane_rejection(object);
-            }
-            result
-        })?;
+        .map_err(core_topology_unproven_exec_error)?;
     proven_workspace_snapshot(&listed, &layout_doc, &excluded, &gaps)
+}
+
+/// Read-only `StateStore` variant of `exec_snapshot` for short-lived CLI
+/// callers (`hm exec`) that must not instantiate a `PromptRegistry` or trigger
+/// background task reconciliation. Reads both `core_terminal` creation
+/// receipts/spawn gaps and persisted `herdr_prompt_task` ownership rows.
+pub(crate) fn exec_snapshot_with_store(
+    client: &HerdrCoreClient,
+    store: &crate::state_store::StateStore,
+) -> Result<Value, Value> {
+    let (listed, layout_doc) = client.list_terminals_and_workspace_layout()?;
+    let (excluded, gaps) =
+        runtime_core_ownership_from_store(store).map_err(core_topology_unproven_exec_error)?;
+    proven_workspace_snapshot(&listed, &layout_doc, &excluded, &gaps)
+}
+
+fn core_topology_unproven_exec_error(message: String) -> Value {
+    let mut result = json!({
+        "ok": false,
+        "code": "core_topology_unproven",
+        "operation": "herdr_exec",
+        "runtime_backend": "herdr-core",
+        "fallback_allowed": false,
+        "retryable": false,
+        "delivery_state": "not_delivered",
+        "message": message,
+    });
+    if let Some(object) = result.as_object_mut() {
+        exec_evidence::insert_control_plane_rejection(object);
+    }
+    result
+}
+
+fn runtime_core_ownership_from_store(
+    store: &crate::state_store::StateStore,
+) -> Result<(BTreeSet<String>, Vec<SpawnGap>), String> {
+    let (mut addresses, mut gaps) = crate::core_terminal::list_runtime_core_ownership(store)?;
+    for phase in ["active", "terminal"] {
+        for row in store.operation_ledgers_by_phase("herdr_prompt_task", phase)? {
+            let Some(raw) = row.result_json.as_deref() else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(raw) else {
+                continue;
+            };
+            if let Some(addr) = value
+                .get("managed_core_terminal")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                addresses.insert(addr.to_owned());
+            } else if let (Some(cwd), Some(since_ms)) = (
+                value
+                    .get("core_spawn_gap_cwd")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty()),
+                value.get("core_spawn_gap_since_ms").and_then(Value::as_u64),
+            ) {
+                gaps.push(SpawnGap {
+                    cwd: PathBuf::from(cwd),
+                    since_ms,
+                });
+            }
+        }
+    }
+    Ok((addresses, gaps))
 }
 
 fn proven_workspace_snapshot(
