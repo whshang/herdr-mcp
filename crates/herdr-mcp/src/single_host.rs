@@ -18,6 +18,7 @@ use crate::macos_permissions::{PermissionReport, PermissionState};
 use crate::macos_privacy::DocumentsPermission;
 use crate::paths::RuntimePaths;
 use crate::service_manager;
+use crate::tcc_auth::{self, RuntimeCodeIdentity, RuntimeTccAuthSnapshot};
 use crate::tcc_broker::{self, BrokerCodeIdentity};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
@@ -123,6 +124,16 @@ pub enum TccAuthorizationState {
     Unknown,
 }
 
+impl TccAuthorizationState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Granted => "granted",
+            Self::Required => "required",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Read-only facts about the stable TCC broker, reusing [`tcc_broker::BrokerCodeIdentity`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BrokerInventory {
@@ -143,13 +154,23 @@ pub struct BrokerInventory {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TccInventory {
     pub authorization_state: TccAuthorizationState,
+    /// Strictly `authorization_state == Granted`; `Unknown` is never ready.
+    pub ready: bool,
     pub authorization_required: bool,
     #[serde(serialize_with = "serialize_option_code_identity")]
     pub code_identity: Option<BrokerCodeIdentity>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_code_identity: Option<RuntimeCodeIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub code_identity_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probed_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
 }
 
 /// Top-level read-only single-host inventory snapshot.
@@ -482,9 +503,11 @@ pub(crate) struct SingleHostLiveProbes<'a> {
     pub(crate) supervisor_running: Option<bool>,
     pub(crate) permission_report: Option<&'a Result<PermissionReport, String>>,
     pub(crate) documents_permission: Option<&'a DocumentsPermission>,
+    pub(crate) runtime_tcc_auth: Option<&'a RuntimeTccAuthSnapshot>,
 }
 
 /// Read-only inventory collected by `doctor --json` reusing data `doctor` already probed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_doctor_inventory(
     paths: &RuntimePaths,
     config: &Config,
@@ -493,6 +516,7 @@ pub(crate) fn collect_doctor_inventory(
     link_status_report: Option<&Value>,
     permissions: &Result<PermissionReport, String>,
     documents_permission: &DocumentsPermission,
+    runtime_tcc_auth: &RuntimeTccAuthSnapshot,
 ) -> SingleHostState {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -516,6 +540,7 @@ pub(crate) fn collect_doctor_inventory(
         supervisor_running: None,
         permission_report: Some(permissions),
         documents_permission: Some(documents_permission),
+        runtime_tcc_auth: Some(runtime_tcc_auth),
     };
     collect_inventory_in(
         &home,
@@ -1067,21 +1092,55 @@ fn build_tcc_inventory_and_health(
     probes: &SingleHostLiveProbes<'_>,
 ) -> (TccInventory, SubsystemHealth) {
     let current_binary = config_dir.join("runtime/current/herdr-mcp");
-    let (code_identity, code_identity_reason) = match std::fs::metadata(&current_binary) {
-        Ok(meta) if meta.is_file() => (
-            Some(tcc_broker::inspect_code_identity(&current_binary)),
-            None,
-        ),
-        Ok(_) => (None, Some("runtime_binary_not_regular_file".to_owned())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            (None, Some("runtime_binary_missing".to_owned()))
-        }
-        Err(error) => (None, Some(format!("runtime_binary_unreadable: {error}"))),
-    };
+    let (code_identity, runtime_code_identity, code_identity_reason) =
+        match std::fs::metadata(&current_binary) {
+            Ok(meta) if meta.is_file() => (
+                Some(tcc_broker::inspect_code_identity(&current_binary)),
+                probes
+                    .runtime_tcc_auth
+                    .and_then(|auth| auth.code_identity.clone())
+                    .or_else(|| Some(tcc_auth::inspect_runtime_code_identity(&current_binary))),
+                None,
+            ),
+            Ok(_) => (
+                None,
+                probes
+                    .runtime_tcc_auth
+                    .and_then(|auth| auth.code_identity.clone()),
+                Some("runtime_binary_not_regular_file".to_owned()),
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+                None,
+                probes
+                    .runtime_tcc_auth
+                    .and_then(|auth| auth.code_identity.clone()),
+                Some("runtime_binary_missing".to_owned()),
+            ),
+            Err(error) => (
+                None,
+                probes
+                    .runtime_tcc_auth
+                    .and_then(|auth| auth.code_identity.clone()),
+                Some(format!("runtime_binary_unreadable: {error}")),
+            ),
+        };
 
     let (authorization_state, auth_reason) =
         classify_tcc_authorization(config_dir, broker, is_single_host_service, probes);
     let authorization_required = authorization_state == TccAuthorizationState::Required;
+    let ready = authorization_state == TccAuthorizationState::Granted;
+    let probe = probes.runtime_tcc_auth.map(|auth| auth.probe.clone());
+    let probed_at_ms = probes.runtime_tcc_auth.and_then(|auth| auth.probed_at_ms);
+    let next_action = if ready {
+        None
+    } else {
+        probes
+            .runtime_tcc_auth
+            .and_then(|auth| auth.next_action.clone())
+            .or_else(|| {
+                cfg!(target_os = "macos").then(|| tcc_auth::TCC_REAUTH_NEXT_STEP.to_owned())
+            })
+    };
 
     let (owner, owned, loaded) = if is_single_host_service && !broker.installed {
         (SubsystemOwner::SingleHost, Some(true), mcp.loaded)
@@ -1127,10 +1186,15 @@ fn build_tcc_inventory_and_health(
 
     let tcc_inventory = TccInventory {
         authorization_state,
+        ready,
         authorization_required,
         code_identity,
+        runtime_code_identity,
         code_identity_reason,
+        probe,
+        probed_at_ms,
         reason: auth_reason,
+        next_action,
     };
     let tcc_health = SubsystemHealth {
         state: health_state,
@@ -1184,6 +1248,34 @@ fn classify_tcc_authorization(
                 TccAuthorizationState::Unknown,
                 Some(format!("authorization_marker_unreadable: {error}")),
             );
+        }
+    }
+
+    if let Some(runtime_auth) = probes.runtime_tcc_auth {
+        match runtime_auth.authorization_state {
+            TccAuthorizationState::Required => {
+                return (
+                    TccAuthorizationState::Required,
+                    runtime_auth
+                        .reason
+                        .clone()
+                        .or_else(|| Some("tcc_authorization_required".to_owned())),
+                );
+            }
+            TccAuthorizationState::Unknown => {
+                return (
+                    TccAuthorizationState::Unknown,
+                    runtime_auth
+                        .reason
+                        .clone()
+                        .or_else(|| Some("tcc_probe_unknown".to_owned())),
+                );
+            }
+            TccAuthorizationState::Granted => {
+                if probes.permission_report.is_none() && probes.documents_permission.is_none() {
+                    return (TccAuthorizationState::Granted, None);
+                }
+            }
         }
     }
 
@@ -1594,6 +1686,7 @@ mod tests {
             supervisor_running: None,
             permission_report: Some(&permission_ok),
             documents_permission: Some(&docs_ok),
+            runtime_tcc_auth: None,
         };
 
         let state = collect_inventory_in(

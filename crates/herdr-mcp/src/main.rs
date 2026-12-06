@@ -102,6 +102,7 @@ mod status;
 mod tailnet_auth;
 mod tailnet_localapi;
 mod tailnet_sync;
+mod tcc_auth;
 mod tcc_broker;
 mod terminal_router;
 #[cfg(test)]

@@ -566,7 +566,7 @@ fn manual_apply_still_refuses_downgrade_to_older_stable_release() {
     let _guard = crate::test_env::lock();
     let scenario = Scenario::with_version("1.0.5", |_| {}, false);
 
-    let error = apply_inner(None, false, None, false, false).unwrap_err();
+    let error = apply_inner(None, false, None, false, false, false).unwrap_err();
     assert!(error.contains("refusing downgrade"), "{error}");
     assert!(error.contains("1.0.5"), "{error}");
     assert!(!scenario.root.join("update").exists());
@@ -677,7 +677,7 @@ fn manual_apply_and_check_still_refuse_older_stable_contract_identity() {
     let _guard = crate::test_env::lock();
     let scenario = Scenario::older_stable("1.0.5", |_| {}, false);
 
-    let apply_error = apply_inner(None, false, None, false, false).unwrap_err();
+    let apply_error = apply_inner(None, false, None, false, false, false).unwrap_err();
     assert!(
         apply_error.contains("contract identity mismatch"),
         "{apply_error}"

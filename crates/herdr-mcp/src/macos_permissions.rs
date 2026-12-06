@@ -785,12 +785,29 @@ fn run_setup(upgrade_broker: bool) -> Result<ExitCode, String> {
         }
     }
     let sync = preserve_or_install_broker(&config_dir)?;
+    let target_path = {
+        let runtime_bin = crate::tcc_auth::active_runtime_binary_path(&config_dir);
+        if runtime_bin.is_file() {
+            runtime_bin
+        } else {
+            sync.path.clone()
+        }
+    };
+    let target_identity = crate::tcc_auth::inspect_runtime_code_identity(&target_path);
+    for line in crate::tcc_auth::format_permissions_setup_guidance(&target_path, &target_identity) {
+        println!("{line}");
+    }
     println!("broker: {}", sync.path.display());
     println!("broker_installed: {}", sync.installed);
     println!("broker_update_available: {}", sync.broker_update_available);
     #[cfg(target_os = "macos")]
     {
         mark_authorization_required(&config_dir)?;
+        let _ = crate::tcc_auth::record_reauth_required_for_identity(
+            &config_dir,
+            target_identity,
+            "permissions_setup_requested",
+        );
         if std::env::var_os("HERDR_MCP_PERMISSIONS_DRY_RUN").is_some() {
             println!("opened: skipped");
         } else {
@@ -803,7 +820,7 @@ fn run_setup(upgrade_broker: bool) -> Result<ExitCode, String> {
             }
         }
         println!(
-            "hint: this does not grant permission; grant access, then `herdr-mcp permissions verify`"
+            "hint: this does not grant permission; click Allow once for the target above, then run `herdr-mcp permissions verify`"
         );
     }
     #[cfg(not(target_os = "macos"))]
@@ -961,10 +978,26 @@ fn run_verify() -> Result<ExitCode, String> {
             }
         );
         let ok = report.state == PermissionState::Granted;
+        let auth_state = match report.state {
+            PermissionState::Granted => crate::single_host::TccAuthorizationState::Granted,
+            PermissionState::Denied | PermissionState::NeedsSetup | PermissionState::Timeout => {
+                crate::single_host::TccAuthorizationState::Required
+            }
+            PermissionState::Unknown => crate::single_host::TccAuthorizationState::Unknown,
+            #[cfg(test)]
+            PermissionState::NotApplicable => crate::single_host::TccAuthorizationState::Unknown,
+        };
+        let auth_reason = (!ok).then(|| format!("permissions_verify_{}", report.state.as_str()));
         if ok {
             clear_authorization_required(&config_dir)?;
             tcc_broker::finalize_explicit_reauthorization(&config_dir)?;
         }
+        let _ = crate::tcc_auth::record_verify_outcome(
+            &config_dir,
+            auth_state,
+            report.probe,
+            auth_reason,
+        );
         Ok(if ok {
             ExitCode::SUCCESS
         } else {
@@ -1029,7 +1062,7 @@ pub(crate) fn authorization_required(config_dir: &Path) -> Result<bool, String> 
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn mark_authorization_required(config_dir: &Path) -> Result<(), String> {
+pub(crate) fn mark_authorization_required(config_dir: &Path) -> Result<(), String> {
     let path = authorization_pending_path(config_dir);
     if authorization_required(config_dir)? {
         return Ok(());
@@ -1127,6 +1160,10 @@ pub fn map_fs_git_result(mut value: Value) -> Value {
     }
     if value.get("code").and_then(Value::as_str) == Some("macos_tcc_access_blocked")
         || value.get("reason").and_then(Value::as_str) == Some("macos_tcc_access_blocked")
+        || value.get("code").and_then(Value::as_str)
+            == Some(crate::tcc_auth::TCC_AUTHORIZATION_REQUIRED_CODE)
+        || value.get("reason").and_then(Value::as_str)
+            == Some(crate::tcc_auth::TCC_AUTHORIZATION_REQUIRED_CODE)
     {
         return value;
     }

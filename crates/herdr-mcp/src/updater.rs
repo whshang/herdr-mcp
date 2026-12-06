@@ -204,7 +204,8 @@ pub fn run(command: UpdateCommand) -> Result<ExitCode, String> {
         UpdateCommand::Apply {
             manifest_url,
             with_worker,
-        } => apply(manifest_url.as_deref(), with_worker),
+            force,
+        } => apply(manifest_url.as_deref(), with_worker, force),
         UpdateCommand::MajorApply => major_apply(),
         UpdateCommand::MajorRollback => major_rollback(),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1096,8 +1097,12 @@ fn reconcile_worker_with_active_runtime(paths: &RuntimePaths) -> Value {
     }
 }
 
-fn apply(manifest_override: Option<&str>, with_worker: bool) -> Result<ExitCode, String> {
-    apply_inner(manifest_override, false, None, true, with_worker)
+fn apply(
+    manifest_override: Option<&str>,
+    with_worker: bool,
+    force: bool,
+) -> Result<ExitCode, String> {
+    apply_inner(manifest_override, false, None, true, with_worker, force)
 }
 
 fn auto() -> Result<ExitCode, String> {
@@ -1137,7 +1142,7 @@ fn auto() -> Result<ExitCode, String> {
     // into Preview if the config changes concurrently.
     // Scheduled/automatic updates are runtime-only and never opt into the
     // separate fleet Worker update.
-    apply_inner(None, true, Some(UpdateChannel::Stable), false, false)
+    apply_inner(None, true, Some(UpdateChannel::Stable), false, false, false)
 }
 
 /// No-op record for the scheduled/automatic path when the discovered release
@@ -1205,6 +1210,7 @@ fn apply_inner(
     channel_override: Option<UpdateChannel>,
     progress_enabled: bool,
     with_worker: bool,
+    force: bool,
 ) -> Result<ExitCode, String> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -1214,6 +1220,7 @@ fn apply_inner(
             channel_override,
             progress_enabled,
             with_worker,
+            force,
         );
         Err(
             "native update apply is currently supported on macOS and Linux service managers"
@@ -1454,6 +1461,90 @@ fn apply_inner(
         {
             cleanup_staging(&binary_path);
             return Err(error);
+        }
+        // P1-3: Before switching an installed macOS generation, verify whether
+        // the candidate's code identity preserves TCC authorization and whether
+        // the current authorization probe is known. Pause and guide instead of
+        // switching silently; `--force` stays explicit (`update auto` never forces).
+        let is_auto = channel_override.is_some();
+        let current_link = paths.config_dir.join("runtime/current");
+        let has_installed_generation = match fs::symlink_metadata(&current_link) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        };
+        if cfg!(target_os = "macos") && has_installed_generation {
+            let current_auth = crate::tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, true);
+            let candidate_identity = crate::tcc_auth::inspect_runtime_code_identity(&binary_path);
+            match crate::tcc_auth::evaluate_tcc_update_gate(
+                true,
+                force,
+                is_auto,
+                &current_auth,
+                &candidate_identity,
+                &plan.version.to_string(),
+                &plan.tag,
+                manifest_override,
+                crate::tcc_auth::unix_now_ms(),
+            ) {
+                crate::tcc_auth::TccUpdateGateDecision::Proceed => {
+                    crate::tcc_auth::clear_tcc_update_pause(&paths.config_dir);
+                }
+                crate::tcc_auth::TccUpdateGateDecision::ProceedForced { reason, .. } => {
+                    crate::tcc_auth::clear_tcc_update_pause(&paths.config_dir);
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = crate::macos_permissions::mark_authorization_required(
+                            &paths.config_dir,
+                        );
+                        let _ = crate::tcc_auth::record_reauth_required_for_identity(
+                            &paths.config_dir,
+                            candidate_identity,
+                            &reason,
+                        );
+                    }
+                    progress.phase(format!(
+                        "macOS TCC re-authorization will be required after switching ({reason}); --force given. Next: {}",
+                        crate::tcc_auth::TCC_REAUTH_NEXT_STEP
+                    ));
+                }
+                crate::tcc_auth::TccUpdateGateDecision::Pause(record) => {
+                    let record = *record;
+                    let _ = crate::tcc_auth::persist_tcc_update_pause(&paths.config_dir, &record);
+                    cleanup_staging(&binary_path);
+                    eprintln!(
+                        "[herdr-mcp update] Paused before switching to {}: macOS TCC re-authorization is required ({}).",
+                        record.target_version, record.reason
+                    );
+                    eprintln!(
+                        "[herdr-mcp update] One-command guidance: {}",
+                        record.one_command_guidance
+                    );
+                    eprintln!("[herdr-mcp update] Next step: {}", record.next_action);
+                    let mut payload = json!({
+                        "ok": is_auto,
+                        "paused": true,
+                        "switched": false,
+                        "code": record.code,
+                        "reason": record.reason,
+                        "update_channel": channel.as_str(),
+                        "current_version": current.to_string(),
+                        "release_version": record.target_version,
+                        "tag": record.target_tag,
+                        "update_queued": false,
+                        "one_command_guidance": record.one_command_guidance,
+                        "next_action": record.next_action,
+                        "tcc_update_pause": record,
+                    });
+                    attach_manifest_source(&mut payload, manifest_source);
+                    print_json(&payload)?;
+                    return Ok(if is_auto {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(2)
+                    });
+                }
+            }
         }
         progress.phase("Candidate identity verified. Starting installer...");
 
@@ -2891,6 +2982,7 @@ fn status() -> Result<ExitCode, String> {
             "tcc_broker_migration".to_owned(),
             persisted_broker_migration(&paths.config_dir),
         );
+        crate::tcc_auth::attach_tcc_update_pause_to_status(object, &paths.config_dir);
     }
     print_json(&view)?;
     Ok(ExitCode::SUCCESS)

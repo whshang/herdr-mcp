@@ -459,7 +459,17 @@ pub fn print_status(
             language.text("disabled", "已关闭", "無効")
         }
     );
-    println!("TCC: {tcc_summary}");
+    if let Some(pause) = crate::tcc_auth::persisted_tcc_update_pause(&paths.config_dir) {
+        println!(
+            "Update paused (TCC re-authorization): target={} reason={} · next: {}",
+            pause.target_version, pause.reason, pause.one_command_guidance
+        );
+    }
+    let runtime_tcc_auth = crate::tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, true);
+    println!(
+        "TCC: {}",
+        crate::tcc_auth::format_status_tcc_line(&runtime_tcc_auth, &tcc_summary, language)
+    );
     println!("{}", semantic_status_line(language));
     // #772/#791: WebChat grant evidence is part of the default status view.
     let webchat_grants = crate::webchat_grants::snapshot(paths);
@@ -555,6 +565,12 @@ fn print_status_verbose(paths: &RuntimePaths, config: &Config, language: crate::
         language.text("tcc broker", "TCC broker", "TCC broker"),
         crate::tcc_broker::status_line(&paths.config_dir)
     );
+    let runtime_tcc_auth = crate::tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, true);
+    println!(
+        "{}: {}",
+        language.text("tcc authorization", "TCC 授权状态", "TCC 認可状態"),
+        crate::tcc_auth::format_status_tcc_verbose_line(&runtime_tcc_auth)
+    );
     let admission = probe_runtime_admission(config.runtime_port);
     let runtime_backend_json =
         crate::runtime_adapter::doctor_report_json_with_admission(config, admission.as_ref());
@@ -603,6 +619,16 @@ fn print_status_verbose(paths: &RuntimePaths, config: &Config, language: crate::
         ),
         crate::update_scheduler::status_line()
     );
+    if let Some(pause) = crate::tcc_auth::persisted_tcc_update_pause(&paths.config_dir) {
+        println!(
+            "{}: paused=true target={} reason={} command=`{}` next_action={}",
+            language.text("update tcc pause", "更新 TCC 暂停", "更新 TCC 一時停止"),
+            pause.target_version,
+            pause.reason,
+            pause.one_command_guidance,
+            pause.next_action
+        );
+    }
     println!(
         "{}: {}",
         language.text("lifecycle residue", "生命周期残留", "ライフサイクル残留"),
@@ -1240,6 +1266,7 @@ pub fn print_doctor(
         println!("{line}");
     }
     let service_status = service_manager::doctor_status().ok();
+    let runtime_tcc_auth = crate::tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, true);
     let single_host = crate::single_host::collect_doctor_inventory(
         paths,
         config,
@@ -1248,6 +1275,7 @@ pub fn print_doctor(
         link_status_report.as_ref(),
         &macos_permissions,
         &documents_permission,
+        &runtime_tcc_auth,
     );
     let doctor_json = json!({
         "service_health": if service_health { "pass" } else { "fail" },

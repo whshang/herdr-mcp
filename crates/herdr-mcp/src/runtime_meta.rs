@@ -388,6 +388,21 @@ fn health_fields_base(exec: Option<&ExecRegistry>) -> Map<String, Value> {
         exec.map(ExecRegistry::health_diagnostics)
             .unwrap_or(Value::Null),
     );
+    let tcc_auth = crate::paths::RuntimePaths::discover()
+        .map(|paths| crate::tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, false))
+        .unwrap_or_else(|_| {
+            crate::tcc_auth::evaluate_runtime_tcc_auth(
+                cfg!(target_os = "macos"),
+                None,
+                None,
+                Ok(false),
+                Ok(None),
+                false,
+                crate::tcc_auth::unix_now_ms(),
+                || crate::tcc_auth::BoundedProbeOutcome::Unknown("paths_unavailable".to_owned()),
+            )
+        });
+    output.insert("tcc_authorization".to_owned(), tcc_auth.as_health_json());
     output
 }
 

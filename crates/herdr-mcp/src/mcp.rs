@@ -2966,6 +2966,11 @@ fn admitted_tool_output(
                         });
                     }
                 };
+            if let Some(refusal) =
+                crate::tcc_auth::check_protected_root_fs_request("fs_image", &arguments)
+            {
+                return Ok(AdmittedToolResult::Envelope(tool_result(refusal, true)));
+            }
             return Ok(AdmittedToolResult::Envelope(
                 match tcc_broker::route_fs_git("fs_image", fs_snapshot.as_ref(), &arguments) {
                     Some(Ok(value)) => {
@@ -2973,8 +2978,11 @@ fn admitted_tool_output(
                         match tcc_broker::image_tool_result_from_broker(&value) {
                             Ok(tool) => tool,
                             Err(_)
-                                if value.get("code").and_then(Value::as_str)
-                                    == Some("macos_tcc_access_blocked") =>
+                                if matches!(
+                                    value.get("code").and_then(Value::as_str),
+                                    Some("macos_tcc_access_blocked")
+                                        | Some(crate::tcc_auth::TCC_AUTHORIZATION_REQUIRED_CODE)
+                                ) =>
                             {
                                 tool_result(value, true)
                             }
@@ -17002,6 +17010,9 @@ fn fs_snapshot_for_backend<'a>(
 /// routing is enabled, the broker result is returned as the tool result value
 /// (or an error value on broker failure).
 fn route_fs_git(op: &str, snapshot: &Value, arguments: &Value) -> Value {
+    if let Some(refusal) = crate::tcc_auth::check_protected_root_fs_request(op, arguments) {
+        return refusal;
+    }
     let value = match tcc_broker::route_fs_git(op, snapshot, arguments) {
         None => match op {
             "fs_read" => fs_tools::read(snapshot, arguments),
