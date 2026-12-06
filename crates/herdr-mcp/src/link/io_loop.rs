@@ -50,6 +50,10 @@ pub(crate) struct LinkIoConfig {
     /// 1.2 S0: where the daemon publishes transport telemetry. `None` in tests
     /// and any caller that does not own a config dir.
     pub telemetry_path: Option<std::path::PathBuf>,
+    /// Optional in-process observer notified on every transport state transition
+    /// (used by P1-1 single-host mode to project live Link health without
+    /// polling disk).
+    pub on_transport_state: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
 }
 
 impl LinkIoConfig {
@@ -66,6 +70,7 @@ impl LinkIoConfig {
             rng_sample: Arc::new(system_rng_sample),
             ladder: None,
             telemetry_path: None,
+            on_transport_state: None,
         }
     }
 }
@@ -382,6 +387,9 @@ where
     /// best-effort: a status-file write failure must never disturb the
     /// transport loop.
     fn publish_telemetry(&self) {
+        if let Some(observer) = &self.config.on_transport_state {
+            observer(self.telemetry.transport_state());
+        }
         let Some(path) = self.telemetry_path.as_deref() else {
             return;
         };
@@ -1401,6 +1409,7 @@ mod tests {
             rng_sample: Arc::new(|| 0.0),
             ladder: None,
             telemetry_path: None,
+            on_transport_state: None,
         }
     }
     /// Bounded wait for the daemon-published telemetry document. The loop

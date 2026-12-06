@@ -289,6 +289,8 @@ struct AppState {
     admitted_config: crate::runtime_adapter::AdmittedBackendConfig,
     /// Loopback-only verified tailnet listener state (exposed in `GET /health`).
     tailnet_status: Arc<RwLock<tailnet::TailnetRuntimeStatus>>,
+    /// P1-1 single-host candidate live status (`None` for standalone `candidate`).
+    host_status: Option<Arc<RwLock<crate::host::HostRuntimeStatus>>>,
 }
 
 /// #768 Phase 2 slice 2b: the TUI-dependent background workers a candidate
@@ -376,10 +378,29 @@ fn candidate_workers(
     Ok((cache, exec, prompt))
 }
 
-pub fn serve_candidate(
+/// Prepared HTTP candidate server ready to be served by either standalone
+/// `herdr-mcp candidate` or P1-1 `herdr-mcp host run`.
+pub(crate) struct PreparedCandidateServer {
+    pub(crate) bound_address: SocketAddr,
+    pub(crate) paths: RuntimePaths,
+    pub(crate) config: crate::config::Config,
+    pub(crate) runtime_token: String,
+    pub(crate) runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
+    listener: tokio::net::TcpListener,
+    app: Router,
+    tailnet_supervisor: Option<tailnet::TailnetListenerSupervisor>,
+    #[cfg(unix)]
+    extension_ipc: Option<(
+        tokio::task::JoinHandle<Result<(), String>>,
+        ExtensionIpcSocket,
+    )>,
+}
+
+pub(crate) async fn prepare_candidate_server(
     port: u16,
     runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
-) -> Result<ExitCode, String> {
+    host_status: Option<Arc<RwLock<crate::host::HostRuntimeStatus>>>,
+) -> Result<PreparedCandidateServer, String> {
     let token = env::var("HERDR_MCP_TOKEN")
         .ok()
         .filter(|value| !value.is_empty())
@@ -404,6 +425,7 @@ pub fn serve_candidate(
     } else {
         let socket = paths
             .herdr_socket
+            .clone()
             .ok_or_else(|| "candidate runtime requires a Herdr local transport".to_owned())?;
         HerdrClient::new(socket)
     };
@@ -427,142 +449,173 @@ pub fn serve_candidate(
     // so a temporarily absent Herdr server must not prevent the managed runtime
     // from starting or make installation transactional rollback permanent.
 
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .map_err(|error| format!("cannot bind candidate runtime to {address}: {error}"))?;
+    let bound_address = listener.local_addr().unwrap_or(address);
+    tailnet_config.validate_for_runtime(bound_address.port(), runtime_backend.backend)?;
+    let initial_tailnet_status = if !tailnet_config.enabled {
+        tailnet::TailnetRuntimeStatus::disabled()
+    } else if !crate::tailnet_localapi::is_whois_platform_supported() {
+        tailnet::TailnetRuntimeStatus::stopped(
+            "stopped_unsupported",
+            "tailnet_whois_platform_unsupported",
+        )
+    } else if local_device_id.is_none() {
+        tailnet::TailnetRuntimeStatus::stopped(
+            "stopped_not_enrolled",
+            "tailnet_device_not_enrolled",
+        )
+    } else {
+        tailnet::TailnetRuntimeStatus::stopped(
+            "stopped_unavailable",
+            "tailnet_localapi_unavailable",
+        )
+    };
+    let tailnet_status = Arc::new(RwLock::new(initial_tailnet_status));
+    let state = AppState {
+        client,
+        cache,
+        exec,
+        prompt,
+        skill,
+        state_store,
+        sessions: SessionRegistry::default(),
+        activity: McpActivityRegistry::default(),
+        bearer_token: Arc::<[u8]>::from(token.as_bytes().to_vec()),
+        trusted_extension_ipc: false,
+        listen_port: bound_address.port(),
+        runtime_generation: runtime_meta::runtime_generation(),
+        local_device_id: local_device_id.clone(),
+        browser_actuation: BrowserActuationBroker::default(),
+        browser_mutation_gate: Arc::new(RwLock::new(())),
+        browser_mutation_admission: Arc::new(BrowserMutationAdmission::default()),
+        runtime_backend: runtime_backend.clone(),
+        admitted_config,
+        tailnet_status: tailnet_status.clone(),
+        host_status,
+    };
+    let (tailnet_admission, tailnet_supervisor) = if tailnet_config.enabled
+        && crate::tailnet_localapi::is_whois_platform_supported()
+        && let Some(device_id) = local_device_id.clone()
+    {
+        let floor_path = exec_state_dir.join(crate::tailnet_auth::REVOCATION_FLOOR_FILE_NAME);
+        let admission = Arc::new(crate::tailnet_auth::TailnetAdmissionState::new(
+            device_id,
+            Some(floor_path),
+            Arc::new(crate::tailnet_auth::SystemTailnetClock::new()),
+        )?);
+        let local_api: Arc<dyn crate::tailnet_localapi::TailscaleLocalApi> =
+            Arc::new(crate::tailnet_localapi::SystemTailscaleLocalApi::new());
+        let supervisor = tailnet::TailnetListenerSupervisor::spawn(
+            state.clone(),
+            tailnet_config.clone(),
+            admission.clone(),
+            local_api,
+            tailnet_status.clone(),
+        );
+        (Some(admission), Some(supervisor))
+    } else {
+        (None, None)
+    };
+
+    let tailnet_private_state = TailnetPrivateState {
+        bearer_token: state.bearer_token.clone(),
+        listen_port: state.listen_port,
+        runtime_generation: state.runtime_generation.clone(),
+        instance_label: runtime_meta::runtime_instance_label(),
+        local_device_id: state.local_device_id.clone(),
+        runtime_backend: state.runtime_backend.clone(),
+        admitted_config: state.admitted_config.clone(),
+        tailnet_status: tailnet_status.clone(),
+        tailnet_admission,
+    };
+    let app = loopback_candidate_router(state.clone(), tailnet_private_state);
+
+    #[cfg(unix)]
+    let extension_ipc = if let Some(socket_path) = env::var_os("HERDR_EXTENSION_IPC_SOCKET") {
+        let (extension_listener, guard) = ExtensionIpcSocket::bind(socket_path).await?;
+        let bounded_listener =
+            BoundedExtensionIpcListener::new(extension_listener, EXTENSION_IPC_FRAME_TIMEOUT)?;
+        let mut extension_state = state.clone();
+        extension_state.trusted_extension_ipc = true;
+        let extension_app = candidate_router(extension_state);
+        let task = tokio::spawn(async move {
+            axum::serve(bounded_listener, extension_app)
+                .await
+                .map_err(|error| format!("candidate extension IPC server failed: {error}"))
+        });
+        Some((task, guard))
+    } else {
+        None
+    };
+
+    #[cfg(not(unix))]
+    if env::var_os("HERDR_EXTENSION_IPC_SOCKET").is_some() {
+        return Err("HERDR_EXTENSION_IPC_SOCKET is not supported on this platform yet".to_owned());
+    }
+
+    Ok(PreparedCandidateServer {
+        bound_address,
+        paths,
+        config: loaded_config,
+        runtime_token: token,
+        runtime_backend,
+        listener,
+        app,
+        tailnet_supervisor,
+        #[cfg(unix)]
+        extension_ipc,
+    })
+}
+
+pub(crate) async fn serve_prepared_candidate<F>(
+    prepared: PreparedCandidateServer,
+    shutdown: F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let tcp_result = axum::serve(
+        prepared.listener,
+        prepared
+            .app
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await;
+
+    if let Some(supervisor) = prepared.tailnet_supervisor {
+        supervisor.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    if let Some((task, guard)) = prepared.extension_ipc {
+        task.abort();
+        let _ = task.await;
+        drop(guard);
+    }
+
+    tcp_result.map_err(|error| format!("candidate HTTP server failed: {error}"))
+}
+
+pub fn serve_candidate(
+    port: u16,
+    runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
+) -> Result<ExitCode, String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| format!("cannot build candidate Tokio runtime: {error}"))?;
     runtime.block_on(async move {
-        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-        let listener = tokio::net::TcpListener::bind(address)
-            .await
-            .map_err(|error| format!("cannot bind candidate runtime to {address}: {error}"))?;
-        let bound_address = listener.local_addr().unwrap_or(address);
-        tailnet_config.validate_for_runtime(bound_address.port(), runtime_backend.backend)?;
-        let initial_tailnet_status = if !tailnet_config.enabled {
-            tailnet::TailnetRuntimeStatus::disabled()
-        } else if !crate::tailnet_localapi::is_whois_platform_supported() {
-            tailnet::TailnetRuntimeStatus::stopped(
-                "stopped_unsupported",
-                "tailnet_whois_platform_unsupported",
-            )
-        } else if local_device_id.is_none() {
-            tailnet::TailnetRuntimeStatus::stopped(
-                "stopped_not_enrolled",
-                "tailnet_device_not_enrolled",
-            )
-        } else {
-            tailnet::TailnetRuntimeStatus::stopped(
-                "stopped_unavailable",
-                "tailnet_localapi_unavailable",
-            )
-        };
-        let tailnet_status = Arc::new(RwLock::new(initial_tailnet_status));
-        let state = AppState {
-            client,
-            cache,
-            exec,
-            prompt,
-            skill,
-            state_store,
-            sessions: SessionRegistry::default(),
-            activity: McpActivityRegistry::default(),
-            bearer_token: Arc::<[u8]>::from(token.into_bytes()),
-            trusted_extension_ipc: false,
-            listen_port: bound_address.port(),
-            runtime_generation: runtime_meta::runtime_generation(),
-            local_device_id: local_device_id.clone(),
-            browser_actuation: BrowserActuationBroker::default(),
-            browser_mutation_gate: Arc::new(RwLock::new(())),
-            browser_mutation_admission: Arc::new(BrowserMutationAdmission::default()),
-            runtime_backend,
-            admitted_config,
-            tailnet_status: tailnet_status.clone(),
-        };
-        let (tailnet_admission, tailnet_supervisor) = if tailnet_config.enabled
-            && crate::tailnet_localapi::is_whois_platform_supported()
-            && let Some(device_id) = local_device_id.clone()
-        {
-            let floor_path = exec_state_dir.join(crate::tailnet_auth::REVOCATION_FLOOR_FILE_NAME);
-            let admission = Arc::new(crate::tailnet_auth::TailnetAdmissionState::new(
-                device_id,
-                Some(floor_path),
-                Arc::new(crate::tailnet_auth::SystemTailnetClock::new()),
-            )?);
-            let local_api: Arc<dyn crate::tailnet_localapi::TailscaleLocalApi> =
-                Arc::new(crate::tailnet_localapi::SystemTailscaleLocalApi::new());
-            let supervisor = tailnet::TailnetListenerSupervisor::spawn(
-                state.clone(),
-                tailnet_config.clone(),
-                admission.clone(),
-                local_api,
-                tailnet_status.clone(),
-            );
-            (Some(admission), Some(supervisor))
-        } else {
-            (None, None)
-        };
-
-        let tailnet_private_state = TailnetPrivateState {
-            bearer_token: state.bearer_token.clone(),
-            listen_port: state.listen_port,
-            runtime_generation: state.runtime_generation.clone(),
-            instance_label: runtime_meta::runtime_instance_label(),
-            local_device_id: state.local_device_id.clone(),
-            runtime_backend: state.runtime_backend.clone(),
-            admitted_config: state.admitted_config.clone(),
-            tailnet_status: tailnet_status.clone(),
-            tailnet_admission,
-        };
-        let app = loopback_candidate_router(state.clone(), tailnet_private_state);
-
-        #[cfg(unix)]
-        let extension_ipc = if let Some(socket_path) = env::var_os("HERDR_EXTENSION_IPC_SOCKET") {
-            let (extension_listener, guard) = ExtensionIpcSocket::bind(socket_path).await?;
-            let bounded_listener =
-                BoundedExtensionIpcListener::new(extension_listener, EXTENSION_IPC_FRAME_TIMEOUT)?;
-            let mut extension_state = state.clone();
-            extension_state.trusted_extension_ipc = true;
-            let extension_app = candidate_router(extension_state);
-            let task = tokio::spawn(async move {
-                axum::serve(bounded_listener, extension_app)
-                    .await
-                    .map_err(|error| format!("candidate extension IPC server failed: {error}"))
-            });
-            Some((task, guard))
-        } else {
-            None
-        };
-
-        #[cfg(not(unix))]
-        if env::var_os("HERDR_EXTENSION_IPC_SOCKET").is_some() {
-            return Err(
-                "HERDR_EXTENSION_IPC_SOCKET is not supported on this platform yet".to_owned(),
-            );
-        }
-
+        let prepared = prepare_candidate_server(port, runtime_backend, None).await?;
+        let bound_address = prepared.bound_address;
         println!(
             "herdr-mcp candidate {} listening on http://{bound_address}/mcp",
             env!("CARGO_PKG_VERSION")
         );
-        let tcp_result = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
-
-        if let Some(supervisor) = tailnet_supervisor {
-            supervisor.shutdown().await;
-        }
-
-        #[cfg(unix)]
-        if let Some((task, guard)) = extension_ipc {
-            task.abort();
-            let _ = task.await;
-            drop(guard);
-        }
-
-        tcp_result.map_err(|error| format!("candidate HTTP server failed: {error}"))?;
+        serve_prepared_candidate(prepared, shutdown_signal()).await?;
         Ok(ExitCode::SUCCESS)
     })
 }
@@ -2434,7 +2487,7 @@ async fn post_extension_continuity_resolve(State(state): State<AppState>, body: 
     .unwrap_or_else(continuity_task_failed)
 }
 
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     #[cfg(unix)]
     {
         if let Ok(mut terminate) =
@@ -3448,6 +3501,11 @@ async fn health(State(state): State<AppState>) -> Response {
         .map(|guard| serde_json::to_value(&*guard).unwrap_or_else(|_| json!({"state": "unknown"})))
         .unwrap_or_else(|_| json!({"state": "unknown"}));
     payload.insert("tailnet".to_owned(), tailnet_snapshot);
+    if let Some(host_status) = &state.host_status
+        && let Ok(guard) = host_status.read()
+    {
+        payload.insert("single_host".to_owned(), guard.health_json());
+    }
     payload.insert("ok".to_owned(), json!(true));
     let payload = Value::Object(payload);
     json_response(StatusCode::OK, &payload)
@@ -4787,6 +4845,7 @@ impl IsolatedTailnetRuntimeForSyncTest {
             runtime_backend: crate::test_env::tui_backend_selection(),
             admitted_config: crate::test_env::pinned_tui_admission(root),
             tailnet_status: tailnet_status.clone(),
+            host_status: None,
         };
 
         let tailnet_private_state = TailnetPrivateState {
@@ -5244,6 +5303,7 @@ mod tests {
             runtime_backend: crate::test_env::tui_backend_selection(),
             admitted_config: crate::test_env::pinned_tui_admission(root),
             tailnet_status: Arc::new(RwLock::new(tailnet::TailnetRuntimeStatus::disabled())),
+            host_status: None,
         }
     }
 

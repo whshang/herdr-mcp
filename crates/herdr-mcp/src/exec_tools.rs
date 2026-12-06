@@ -65,6 +65,24 @@ fn core_protected_root_start_error(root: &Path, command: &str) -> Value {
     result
 }
 
+fn single_host_protected_root_start_error(root: &Path, command: &str) -> Value {
+    let mut result = json!({
+        "ok": false,
+        "code": "single_host_protected_root_exec_refused",
+        "operation": "herdr_exec_start",
+        "root": root.to_string_lossy(),
+        "command": command,
+        "delivery_state": "not_delivered",
+        "fallback_allowed": false,
+        "retryable": false,
+        "message": "protected (macOS TCC) root exec sessions remain refused in single-host candidate mode; no session was started",
+    });
+    if let Some(object) = result.as_object_mut() {
+        crate::exec_evidence::insert_control_plane_rejection(object);
+    }
+    result
+}
+
 pub fn start(
     client: &HerdrClient,
     snapshot: &Value,
@@ -106,6 +124,9 @@ fn start_with_mode(
     if protected_root && client.is_none() {
         return core_protected_root_start_error(Path::new(root), &rendered);
     }
+    if protected_root && crate::tcc_broker::in_process_readonly_enabled() {
+        return single_host_protected_root_start_error(Path::new(root), &rendered);
+    }
     let topology = projects::derive_routing(snapshot);
     let managed = match if protected_root {
         fs_security::validate_exact_validated_root_with_topology(&topology, root)
@@ -128,11 +149,15 @@ fn start_with_mode(
                 "project_root": managed.root.to_string_lossy(),
             });
         }
-        if client.is_none()
+        if (client.is_none() || crate::tcc_broker::in_process_readonly_enabled())
             && (crate::macos_permissions::project_path_needs_protected_transport(&managed.real)
                 || crate::macos_permissions::project_path_needs_protected_transport(&managed.root))
         {
-            return core_protected_root_start_error(&managed.root, &rendered);
+            return if client.is_none() {
+                core_protected_root_start_error(&managed.root, &rendered)
+            } else {
+                single_host_protected_root_start_error(&managed.root, &rendered)
+            };
         }
     }
     let working =
@@ -147,6 +172,9 @@ fn start_with_mode(
         let Some(client) = client else {
             return core_protected_root_start_error(&managed.root, &rendered);
         };
+        if crate::tcc_broker::in_process_readonly_enabled() {
+            return single_host_protected_root_start_error(&managed.root, &rendered);
+        }
         let Some(workspace_id) = workspace_id.as_deref() else {
             return json!({
                 "ok": false,

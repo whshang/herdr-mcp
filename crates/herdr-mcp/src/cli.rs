@@ -64,6 +64,9 @@ pub enum Command {
     Candidate {
         port: u16,
     },
+    /// P1-1: explicit single-host candidate mode (MCP + supervisor + lazy Link
+    /// + in-process read-only TCC in one process).
+    Host(HostCommand),
     Service(ServiceCommand),
     Update(UpdateCommand),
     Extension(ExtensionCommand),
@@ -91,6 +94,11 @@ pub enum Command {
 #[derive(Debug, PartialEq, Eq)]
 pub enum NetworkCommand {
     Repair,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HostCommand {
+    Run { port: u16 },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -732,6 +740,7 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
         "browser-page" => parse_browser_page(&args[1..]),
         "dev" => parse_dev(&args[1..]),
         "candidate" => parse_candidate(&args[1..]),
+        "host" => parse_host(&args[1..]),
         "service" => parse_service(&args[1..]),
         "update" => parse_update(&args[1..]),
         "extension" => parse_extension(&args[1..]),
@@ -3028,6 +3037,36 @@ fn parse_candidate(args: &[String]) -> Result<Command, String> {
         }
     }
     Ok(Command::Candidate { port })
+}
+
+fn parse_host(args: &[String]) -> Result<Command, String> {
+    let Some((subcommand, rest)) = args.split_first() else {
+        return Err("usage: herdr-mcp host run [--port 8873]".to_owned());
+    };
+    if subcommand != "run" {
+        return Err(format!(
+            "unknown host subcommand '{subcommand}' (expected: run)"
+        ));
+    }
+    let mut port = 8873_u16;
+    let mut index = 0;
+    while index < rest.len() {
+        match rest[index].as_str() {
+            "--port" => {
+                let value = rest
+                    .get(index + 1)
+                    .ok_or_else(|| "host run --port requires a value".to_owned())?;
+                port = value
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| "host run --port must be 1..65535".to_owned())?;
+                index += 2;
+            }
+            value => return Err(format!("unknown host run argument '{value}'")),
+        }
+    }
+    Ok(Command::Host(HostCommand::Run { port }))
 }
 
 fn parse_service(args: &[String]) -> Result<Command, String> {

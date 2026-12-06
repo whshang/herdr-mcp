@@ -508,6 +508,21 @@ fn core_protected_root_exec_error(workspace: &str, root: &Path, command: &str) -
     }))
 }
 
+fn single_host_protected_root_exec_error(workspace: &str, root: &Path, command: &str) -> Value {
+    pre_start_rejection(json!({
+        "ok": false,
+        "code": "single_host_protected_root_exec_refused",
+        "operation": "herdr_exec",
+        "workspace": workspace,
+        "project_root": root.to_string_lossy(),
+        "command": command,
+        "delivery_state": "not_delivered",
+        "fallback_allowed": false,
+        "retryable": false,
+        "message": "protected (macOS TCC) root execution remains refused in single-host candidate mode; no command was started",
+    }))
+}
+
 pub fn run_durable(
     client: &HerdrClient,
     snapshot: &Value,
@@ -555,17 +570,21 @@ fn run_durable_inner(
         Ok(value) => value,
         Err(error) => return error,
     };
-    if client.is_none()
+    if (client.is_none() || crate::tcc_broker::in_process_readonly_enabled())
         && let Some(requested_root) = project_root
         && crate::macos_permissions::project_path_needs_protected_transport(Path::new(
             requested_root,
         ))
     {
-        return core_protected_root_exec_error(
-            workspace_target,
-            Path::new(requested_root),
-            &command,
-        );
+        return if client.is_none() {
+            core_protected_root_exec_error(workspace_target, Path::new(requested_root), &command)
+        } else {
+            single_host_protected_root_exec_error(
+                workspace_target,
+                Path::new(requested_root),
+                &command,
+            )
+        };
     }
     let timeout_ms = match optional_u64(args, "timeout_ms", 1, MAX_TIMEOUT_MS) {
         Ok(value) => value.unwrap_or(DEFAULT_TIMEOUT_MS),
@@ -625,10 +644,14 @@ fn run_durable_inner(
             }));
         }
     };
-    if client.is_none()
+    if (client.is_none() || crate::tcc_broker::in_process_readonly_enabled())
         && crate::macos_permissions::project_path_needs_protected_transport(&effective_root)
     {
-        return core_protected_root_exec_error(&workspace.id, &effective_root, &command);
+        return if client.is_none() {
+            core_protected_root_exec_error(&workspace.id, &effective_root, &command)
+        } else {
+            single_host_protected_root_exec_error(&workspace.id, &effective_root, &command)
+        };
     }
     // Opt-in durable idempotency, resolved and reserved before the live busy
     // gate. An already-settled replay and an existing pending/conflict outcome
@@ -687,7 +710,7 @@ fn run_durable_inner(
     // client. Under Core (`client.is_none()`), protected paths are refused
     // before launch above and never fall through here.
     if crate::macos_permissions::project_path_needs_protected_transport(&effective_root) {
-        let Some(client) = client else {
+        if client.is_none() || crate::tcc_broker::in_process_readonly_enabled() {
             if let Some((key, fingerprint)) = reservation.as_ref()
                 && let Err(release_error) = release_durable_exec(store, key, fingerprint)
             {
@@ -698,8 +721,13 @@ fn run_durable_inner(
                     ),
                 );
             }
-            return core_protected_root_exec_error(&workspace.id, &effective_root, &command);
-        };
+            return if client.is_none() {
+                core_protected_root_exec_error(&workspace.id, &effective_root, &command)
+            } else {
+                single_host_protected_root_exec_error(&workspace.id, &effective_root, &command)
+            };
+        }
+        let client = client.expect("client checked above");
         #[cfg(unix)]
         {
             let _ = cleanup_stale_scripts();

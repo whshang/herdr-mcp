@@ -41,6 +41,7 @@ mod herdr_dependency;
 mod herdr_native;
 mod herdr_supervisor;
 mod hm;
+mod host;
 mod inspect;
 mod instance;
 mod instance_admin;
@@ -389,6 +390,18 @@ fn run() -> Result<ExitCode, String> {
                     eprintln!("{}", child_process::reap_confirmed_orphans_on_boot());
                 },
                 |admitted| mcp_http::serve_candidate(port, admitted),
+            )
+        }
+        cli::Command::Host(cli::HostCommand::Run { port }) => {
+            #[cfg(target_os = "windows")]
+            windows_service_manager::prepare_candidate_environment(port)?;
+            let selection = runtime_adapter::resolve_process_backend_selection();
+            candidate_startup(
+                selection,
+                || {
+                    eprintln!("{}", child_process::reap_confirmed_orphans_on_boot());
+                },
+                |admitted| host::run_host(port, admitted),
             )
         }
         cli::Command::Service(command) => {

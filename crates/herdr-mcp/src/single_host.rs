@@ -178,6 +178,9 @@ pub struct TccInventory {
 pub struct SingleHostState {
     pub schema_version: u32,
     pub platform: &'static str,
+    /// PID of the running single-host process when observed via live `/health`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_pid: Option<u32>,
     pub owner: OwnerMarker,
     pub subsystems: SubsystemsHealth,
     pub active_generation: Option<String>,
@@ -187,6 +190,30 @@ pub struct SingleHostState {
     pub link_device_id: Option<String>,
     pub broker: BrokerInventory,
     pub tcc: TccInventory,
+}
+
+/// Live single-host subsystem snapshot returned inside `GET /health` by
+/// `herdr-mcp host run` (P1-1).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct LiveSingleHostSubsystem {
+    pub(crate) state: SubsystemHealthState,
+    pub(crate) running: bool,
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct LiveSingleHostSubsystems {
+    pub(crate) mcp: LiveSingleHostSubsystem,
+    pub(crate) link: LiveSingleHostSubsystem,
+    pub(crate) supervisor: LiveSingleHostSubsystem,
+    pub(crate) tcc: LiveSingleHostSubsystem,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct LiveSingleHostHealth {
+    pub(crate) pid: u32,
+    pub(crate) subsystems: LiveSingleHostSubsystems,
 }
 
 fn serialize_option_code_identity<S>(
@@ -504,6 +531,7 @@ pub(crate) struct SingleHostLiveProbes<'a> {
     pub(crate) permission_report: Option<&'a Result<PermissionReport, String>>,
     pub(crate) documents_permission: Option<&'a DocumentsPermission>,
     pub(crate) runtime_tcc_auth: Option<&'a RuntimeTccAuthSnapshot>,
+    pub(crate) live_single_host: Option<&'a LiveSingleHostHealth>,
 }
 
 /// Read-only inventory collected by `doctor --json` reusing data `doctor` already probed.
@@ -517,6 +545,7 @@ pub(crate) fn collect_doctor_inventory(
     permissions: &Result<PermissionReport, String>,
     documents_permission: &DocumentsPermission,
     runtime_tcc_auth: &RuntimeTccAuthSnapshot,
+    live_single_host: Option<&LiveSingleHostHealth>,
 ) -> SingleHostState {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -541,6 +570,7 @@ pub(crate) fn collect_doctor_inventory(
         permission_report: Some(permissions),
         documents_permission: Some(documents_permission),
         runtime_tcc_auth: Some(runtime_tcc_auth),
+        live_single_host,
     };
     collect_inventory_in(
         &home,
@@ -609,7 +639,7 @@ pub(crate) fn collect_inventory_in(
         });
 
     let owner = classify_owner_marker(
-        is_single_host_service,
+        is_single_host_service || probes.live_single_host.is_some(),
         &mcp,
         &link,
         &supervisor,
@@ -619,6 +649,7 @@ pub(crate) fn collect_inventory_in(
     SingleHostState {
         schema_version: SINGLE_HOST_STATE_SCHEMA_VERSION,
         platform: std::env::consts::OS,
+        host_pid: probes.live_single_host.map(|live| live.pid),
         owner,
         subsystems: SubsystemsHealth {
             mcp,
@@ -663,6 +694,24 @@ fn build_mcp_health(
             owner: SubsystemOwner::Unknown,
             label: Some(snapshot.label.clone()),
             reason: Some(format!("service_plist_unreadable: {error}")),
+        };
+    }
+
+    if let Some(live) = probes.live_single_host
+        && (is_single_host_service || snapshot.implementation == "missing")
+    {
+        return SubsystemHealth {
+            state: live.subsystems.mcp.state,
+            loaded: Some(true),
+            running: Some(live.subsystems.mcp.running),
+            owned: Some(true),
+            owner: SubsystemOwner::SingleHost,
+            label: Some(if is_single_host_service {
+                snapshot.label.clone()
+            } else {
+                format!("single-host:pid={}", live.pid)
+            }),
+            reason: live.subsystems.mcp.reason.clone(),
         };
     }
 
@@ -783,6 +832,24 @@ fn build_link_health(
         .as_ref()
         .and_then(|value| value.get("transport_state"))
         .and_then(Value::as_str);
+
+    if let Some(live) = probes.live_single_host
+        && !prod.present
+        && !legacy.present
+    {
+        return (
+            SubsystemHealth {
+                state: live.subsystems.link.state,
+                loaded: Some(true),
+                running: Some(live.subsystems.link.running),
+                owned: Some(true),
+                owner: SubsystemOwner::SingleHost,
+                label: mcp.label.clone(),
+                reason: live.subsystems.link.reason.clone(),
+            },
+            prod.workstation_id,
+        );
+    }
 
     if is_single_host_service && !prod.present && !legacy.present {
         let running = probes.link_running.or(match telemetry_state {
@@ -930,6 +997,20 @@ fn build_supervisor_health(
             owner: SubsystemOwner::Unknown,
             label: Some(snapshot.label.to_owned()),
             reason: Some(format!("supervisor_plist_unreadable: {error}")),
+        };
+    }
+
+    if let Some(live) = probes.live_single_host
+        && !snapshot.plist_present
+    {
+        return SubsystemHealth {
+            state: live.subsystems.supervisor.state,
+            loaded: Some(true),
+            running: Some(live.subsystems.supervisor.running),
+            owned: Some(true),
+            owner: SubsystemOwner::SingleHost,
+            label: mcp.label.clone(),
+            reason: live.subsystems.supervisor.reason.clone(),
         };
     }
 
@@ -1125,8 +1206,10 @@ fn build_tcc_inventory_and_health(
             ),
         };
 
+    let single_host_tcc_active =
+        (is_single_host_service || probes.live_single_host.is_some()) && !broker.installed;
     let (authorization_state, auth_reason) =
-        classify_tcc_authorization(config_dir, broker, is_single_host_service, probes);
+        classify_tcc_authorization(config_dir, broker, single_host_tcc_active, probes);
     let authorization_required = authorization_state == TccAuthorizationState::Required;
     let ready = authorization_state == TccAuthorizationState::Granted;
     let probe = probes.runtime_tcc_auth.map(|auth| auth.probe.clone());
@@ -1142,7 +1225,7 @@ fn build_tcc_inventory_and_health(
             })
     };
 
-    let (owner, owned, loaded) = if is_single_host_service && !broker.installed {
+    let (owner, owned, loaded) = if single_host_tcc_active {
         (SubsystemOwner::SingleHost, Some(true), mcp.loaded)
     } else if broker.installed {
         if broker.metadata_invalid.is_some() {
@@ -1200,14 +1283,18 @@ fn build_tcc_inventory_and_health(
         state: health_state,
         loaded,
         // Broker is spawned on demand; never fabricate running=true without direct proof.
-        running: if is_single_host_service && !broker.installed {
+        running: if let Some(live) = probes.live_single_host
+            && !broker.installed
+        {
+            Some(live.subsystems.tcc.running)
+        } else if is_single_host_service && !broker.installed {
             mcp.running
         } else {
             None
         },
         owned,
         owner,
-        label: if is_single_host_service && !broker.installed {
+        label: if single_host_tcc_active {
             mcp.label.clone()
         } else {
             None
@@ -1687,6 +1774,7 @@ mod tests {
             permission_report: Some(&permission_ok),
             documents_permission: Some(&docs_ok),
             runtime_tcc_auth: None,
+            live_single_host: None,
         };
 
         let state = collect_inventory_in(
