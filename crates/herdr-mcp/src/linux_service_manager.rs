@@ -1924,7 +1924,7 @@ mod tests {
             configured_preferred_transport: "direct".to_owned(),
             proxy_source: "none".to_owned(),
             relay: "unknown".to_owned(),
-            relay_policy: "fallback-only-no-custom-domain".to_owned(),
+            relay_policy: crate::link::RELAY_POLICY_SLUG.to_owned(),
             relay_selection: "stable-weighted-per-device".to_owned(),
             pool_source: "embedded".to_owned(),
             failover_ready: false,
