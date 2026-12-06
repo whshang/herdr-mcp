@@ -81,7 +81,14 @@ fn validated_relay_route_available(config: &LinkDaemonConfig) -> Result<bool, St
         .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
         .unwrap_or(0);
     let pool = super::relay_manifest::load_cached_pool(&paths, now);
-    if !relay_pool_can_bridge_direct_outage(&pool) {
+    validated_relay_route_available_for_pool(config, &pool)
+}
+
+fn validated_relay_route_available_for_pool(
+    config: &LinkDaemonConfig,
+    pool: &super::relay_manifest::RelayPoolLoad,
+) -> Result<bool, String> {
+    if !relay_pool_can_bridge_direct_outage(pool) {
         return Ok(false);
     }
     let routes = super::ladder::build_ladder_routes(
@@ -985,6 +992,9 @@ mod tests {
 
     #[test]
     fn contract_probe_is_deferred_only_for_transport_unavailability_with_relay() {
+        use crate::link::ladder::default_embedded_relays;
+        use crate::link::relay_manifest::RelayPoolLoad;
+
         let transport = super::super::edge_contract::EdgeContractError::TransportUnavailable(
             "connection reset".to_owned(),
         );
@@ -993,6 +1003,56 @@ mod tests {
         assert!(should_defer_contract_probe_to_hello(&transport, true));
         assert!(!should_defer_contract_probe_to_hello(&transport, false));
         assert!(!should_defer_contract_probe_to_hello(&mismatch, true));
+
+        let embedded = RelayPoolLoad {
+            relays: default_embedded_relays(),
+            source: "embedded",
+            metadata: None,
+            freshness: "missing",
+            error_class: None,
+            revision_floor: None,
+        };
+        let make_cfg = |link_upstream_origin: Option<&str>| LinkDaemonConfig {
+            edge_url: "wss://custom.example.test/ws".to_owned(),
+            workstation_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+            device_name: None,
+            link_token: "test-token".to_owned(),
+            runtime_token: "runtime-token".to_owned(),
+            runtime_endpoint: "http://127.0.0.1:8772/mcp".to_owned(),
+            runtime_generation: "rust-test".to_owned(),
+            runtime_version: None,
+            contract_epoch: 6,
+            contract_hash: "sha256:test".to_owned(),
+            runtime_control_path: PathBuf::from("/tmp/runtime-control.json"),
+            runtime_status_path: PathBuf::from("/tmp/runtime-status.json"),
+            runtime_control_poll_ms: 1000,
+            public_origin: Some("https://custom.example.test".to_owned()),
+            link_upstream_origin: link_upstream_origin.map(str::to_owned),
+            preferred_route_kind: None,
+            ladder: None,
+        };
+
+        let with_workers_dev = make_cfg(Some("https://my-worker.workers.dev"));
+        let relay_with_wd =
+            validated_relay_route_available_for_pool(&with_workers_dev, &embedded).unwrap();
+        assert!(relay_with_wd);
+        assert!(should_defer_contract_probe_to_hello(
+            &transport,
+            relay_with_wd
+        ));
+        assert!(!should_defer_contract_probe_to_hello(
+            &mismatch,
+            relay_with_wd
+        ));
+
+        let without_workers_dev = make_cfg(None);
+        let relay_without_wd =
+            validated_relay_route_available_for_pool(&without_workers_dev, &embedded).unwrap();
+        assert!(!relay_without_wd);
+        assert!(!should_defer_contract_probe_to_hello(
+            &transport,
+            relay_without_wd
+        ));
     }
 
     #[test]

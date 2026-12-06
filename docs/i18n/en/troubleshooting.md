@@ -128,7 +128,7 @@ Grant exactly the missing permission and retry. Do not recreate a broader token 
 
 ## Symptom: one hostname fails while another hostname of the same Worker works
 
-If `*.workers.dev` times out or fails DNS/TLS while the same Worker's Custom Domain returns `/health` 200 (or the reverse), the Worker code is healthy and the failure is hostname/DNS/network-path specific. Do not redeploy the Worker and do not create another Worker/R2/Connector. Prefer a Custom Domain as the stable production origin when the user owns a domain; otherwise keep `workers.dev` and let the Link transport fallback (direct → validated local proxy → shared relay) handle the network path.
+If `*.workers.dev` times out or fails DNS/TLS while the same Worker's Custom Domain returns `/health` 200 (or the reverse), the Worker code is healthy and the failure is hostname/DNS/network-path specific. Do not redeploy the Worker and do not create another Worker/R2/Connector. Prefer a Custom Domain as the stable production origin when the user owns a domain; otherwise keep `workers.dev`. In both cases, Link transport falls back in order (direct Custom Domain → direct `workers.dev` → validated local proxy → shared relay) whenever a known `*.workers.dev` upstream is configured, with shared relay targeting only that Worker's `*.workers.dev` host as the last fallback.
 
 ## Symptom: Connector cannot be added or OAuth loops
 

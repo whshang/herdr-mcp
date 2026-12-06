@@ -128,7 +128,7 @@ HERDR_LINK_PROXY > HTTPS_PROXY/https_proxy > HTTP_PROXY/http_proxy > ALL_PROXY/a
 
 ## 症状：同じ Worker の別ホスト名は動くのに、一つのホスト名だけ失敗する
 
-`*.workers.dev` がタイムアウトする、あるいは DNS/TLS で失敗する一方で、同じ Worker の Custom Domain が `/health` 200 を返す場合（またはその逆）、Worker のコードは健全で、失敗はホスト名/DNS/ネットワーク経路に固有のものです。Worker を再デプロイせず、別の Worker/R2/Connector も作成しないでください。ユーザーがドメインを所有している場合は、安定した本番 origin として Custom Domain を優先してください。そうでない場合は `workers.dev` を維持し、Link transport のフォールバック（direct → validated local proxy → shared relay）にネットワーク経路を任せてください。
+`*.workers.dev` がタイムアウトする、あるいは DNS/TLS で失敗する一方で、同じ Worker の Custom Domain が `/health` 200 を返す場合（またはその逆）、Worker のコードは健全で、失敗はホスト名/DNS/ネットワーク経路に固有のものです。Worker を再デプロイせず、別の Worker/R2/Connector も作成しないでください。ユーザーがドメインを所有している場合は、安定した本番 origin として Custom Domain を優先してください。そうでない場合は `workers.dev` を維持してください。いずれの場合も、既知の `*.workers.dev` upstream が設定されていれば、Link transport は順にフォールバックし（direct Custom Domain → direct `workers.dev` → validated local proxy → shared relay）、共有 Relay は最後のフォールバックとして同じ Worker の `*.workers.dev` ホストのみを対象とします。
 
 ## 症状：Connector を追加できない、または OAuth がループする
 

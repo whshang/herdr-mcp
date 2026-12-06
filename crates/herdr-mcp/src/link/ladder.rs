@@ -158,9 +158,9 @@ pub struct RelayEndpoint {
     pub enabled: bool,
 }
 
-pub const RELAY_POLICY_SLUG: &str = "fallback-only-no-custom-domain";
+pub const RELAY_POLICY_SLUG: &str = "fallback-only-workers-dev-upstream";
 pub const RELAY_SELECTION_SLUG: &str = "stable-weighted-per-device";
-pub const RELAY_POLICY_DESCRIPTION: &str = "shared Relay is an outbound fallback only: it is used only when no Custom Domain is configured and direct workers.dev plus any local proxy path are unavailable";
+pub const RELAY_POLICY_DESCRIPTION: &str = "shared Relay is an outbound last-resort fallback only: it targets only a known *.workers.dev upstream after direct Custom Domain, direct workers.dev, and any local proxy path are unavailable";
 
 const FNV1A64_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV1A64_PRIME: u64 = 0x100000001b3;
@@ -355,7 +355,9 @@ fn normalize_origin_to_ws_base(raw: &str) -> Result<String, LadderError> {
 ///   1. Direct Custom Domain when configured
 ///   2. Direct workers.dev
 ///   3. Validated system/env local proxy (targeting workers.dev upstream)
-///   4. Shared Relay endpoints only when no Custom Domain exists. Equal-priority
+///   4. Shared Relay endpoints as the last fallback whenever a known
+///      `*.workers.dev` origin is configured (even alongside a Custom Domain),
+///      targeting only that validated `*.workers.dev` host. Equal-priority
 ///      providers use stable per-workstation weighted selection, then bounded failover.
 ///
 /// Fails explicitly if given malformed origins or if no valid route can be formed.
@@ -464,12 +466,10 @@ pub fn build_ladder_routes(
         routes.push(p_route);
     }
 
-    // 4. & 5. Sticky shared Relay endpoints & pool failovers. Relay is an
-    // emergency egress fallback, not a replacement for an operator-owned
-    // Custom Domain.
-    if custom_domain.is_none()
-        && let Some(wd) = workers_dev
-    {
+    // 4. & 5. Sticky shared Relay endpoints & pool failovers as the last
+    // fallback (even when a Custom Domain is configured), targeting only the
+    // known `*.workers.dev` origin for the same Worker.
+    if let Some(wd) = workers_dev {
         let host = extract_origin_host(wd)?;
         if validate_workers_dev_host(&host).is_ok() {
             for relay in order_relay_candidates(relay_pool, workstation_id) {
@@ -806,9 +806,53 @@ mod tests {
     }
 
     #[test]
-    fn relay_is_not_offered_when_custom_domain_exists() {
+    fn relay_is_appended_last_when_custom_domain_has_workers_dev_origin() {
         let relays = vec![relay_fixture("deno", 100), relay_fixture("supabase", 1)];
+        let env_proxy = Some(ResolvedProxy {
+            url: "http://127.0.0.1:7890".to_owned(),
+            source: ProxySource::HttpsProxy,
+        });
         let routes = build_ladder_routes(
+            "wss://herdr.example.test/ws",
+            Some("https://herdr.example.test"),
+            Some("https://my-worker.workers.dev"),
+            "dev_test",
+            env_proxy,
+            &relays,
+        )
+        .unwrap();
+
+        assert_eq!(routes.len(), 5);
+        assert_eq!(routes[0].kind, TransportRouteKind::DirectCustomDomain);
+        assert_eq!(routes[1].kind, TransportRouteKind::DirectWorkersDev);
+        assert_eq!(routes[2].kind, TransportRouteKind::LocalProxy);
+        assert_eq!(routes[3].kind, TransportRouteKind::SharedRelay);
+        assert_eq!(routes[4].kind, TransportRouteKind::SharedRelay);
+
+        let expected_relays = order_relay_candidates(&relays, "dev_test");
+        let actual_relay_ids = routes[3..]
+            .iter()
+            .map(|route| route.relay_id.as_deref().unwrap())
+            .collect::<Vec<_>>();
+        let expected_relay_ids = expected_relays
+            .iter()
+            .map(|relay| relay.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(actual_relay_ids, expected_relay_ids);
+        for route in &routes[3..] {
+            assert!(
+                route
+                    .endpoint_url
+                    .ends_with("/v1/my-worker.workers.dev/ws/dev_test"),
+                "relay route must target only the validated workers.dev host, got: {}",
+                route.endpoint_url
+            );
+            assert!(!route.endpoint_url.contains("herdr.example.test"));
+            assert!(route.proxy.is_none());
+        }
+
+        // Without proxy, relay routes remain appended last after direct routes.
+        let no_proxy_routes = build_ladder_routes(
             "wss://herdr.example.test/ws",
             Some("https://herdr.example.test"),
             Some("https://my-worker.workers.dev"),
@@ -817,9 +861,51 @@ mod tests {
             &relays,
         )
         .unwrap();
+        assert_eq!(no_proxy_routes.len(), 4);
+        assert_eq!(
+            no_proxy_routes[0].kind,
+            TransportRouteKind::DirectCustomDomain
+        );
+        assert_eq!(
+            no_proxy_routes[1].kind,
+            TransportRouteKind::DirectWorkersDev
+        );
+        assert_eq!(no_proxy_routes[2].kind, TransportRouteKind::SharedRelay);
+        assert_eq!(no_proxy_routes[3].kind, TransportRouteKind::SharedRelay);
+    }
 
+    #[test]
+    fn relay_is_omitted_when_custom_domain_lacks_workers_dev_origin() {
+        let relays = vec![relay_fixture("deno", 100), relay_fixture("supabase", 1)];
+        let routes = build_ladder_routes(
+            "wss://herdr.example.test/ws",
+            Some("https://herdr.example.test"),
+            None,
+            "dev_test",
+            None,
+            &relays,
+        )
+        .unwrap();
+
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].kind, TransportRouteKind::DirectCustomDomain);
         assert!(
             routes
+                .iter()
+                .all(|route| route.kind != TransportRouteKind::SharedRelay)
+        );
+
+        let non_workers_dev_upstream = build_ladder_routes(
+            "wss://herdr.example.test/ws",
+            Some("https://herdr.example.test"),
+            Some("https://alt.example.test"),
+            "dev_test",
+            None,
+            &relays,
+        )
+        .unwrap();
+        assert!(
+            non_workers_dev_upstream
                 .iter()
                 .all(|route| route.kind != TransportRouteKind::SharedRelay)
         );
