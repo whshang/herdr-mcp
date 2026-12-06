@@ -11896,16 +11896,9 @@ for cmd in cmds:
         const DEVICE_SECRET: &str = "sec_never_leak_this_device_credential";
         const DIRECT_TOKEN: &str = "dt1.never_leak_this_direct_token_value";
 
-        let root = std::env::temp_dir().join(format!(
-            "hm_h15_main_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = fake_core::temp_socket_dir("h15-main");
         let sock_path = root.join("local-core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
         let local_server = fake_core::FakeCoreServer::start(
             &sock_path,
             fake_core::FakeCoreState {
@@ -12124,16 +12117,9 @@ for cmd in cmds:
         const DUP_A: &str = "dev_01J9Z000000000000000000005";
         const DUP_B: &str = "dev_01J9Z000000000000000000006";
 
-        let root = std::env::temp_dir().join(format!(
-            "hm_h15_fail_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = fake_core::temp_socket_dir("h15-fail");
         let sock_path = root.join("local-core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
         let local_server = fake_core::FakeCoreServer::start(
             &sock_path,
             fake_core::FakeCoreState {
