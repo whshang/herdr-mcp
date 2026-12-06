@@ -124,6 +124,10 @@ const TAILNET_REQUEST_TIMEOUT: Duration = Duration::from_secs(70);
 const TAILNET_DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Idle pool timeout below the peer's 60s max connection lifetime / 30s WhoIs re-verify.
 const TAILNET_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+/// Proactive client-side pool retirement age below the server's 60s soft
+/// connection lifetime cap so sustained keep-alive traffic rotates to a fresh
+/// TCP connection before racing server-side idle close over high-RTT links.
+const TAILNET_CLIENT_MAX_CONN_AGE: Duration = Duration::from_secs(45);
 /// Short circuit-breaker cooldown after a pre-send tailnet failure (§4.1 / §4.4).
 const TAILNET_CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
 /// Local Tailscale LocalAPI status cache TTL (aligned with runtime's 15s supervisor poll).
@@ -287,10 +291,24 @@ struct PeerSession {
     /// local fake tailnet listener only in `#[cfg(test)]`).
     dial_url: String,
     client: reqwest::blocking::Client,
+    /// Creation timestamp of `client`'s connection pool; rotated before the
+    /// server's 60s connection lifetime cap.
+    pool_created_at: Instant,
     token: IssuedDirectToken,
     pinned_instance: String,
     pinned_generation: String,
     advertised_dedupe_kinds: Vec<String>,
+}
+
+impl PeerSession {
+    fn rotate_client_if_aged(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.pool_created_at) >= TAILNET_CLIENT_MAX_CONN_AGE
+            && let Ok(fresh) = build_tailnet_client()
+        {
+            self.client = fresh;
+            self.pool_created_at = now;
+        }
+    }
 }
 
 trait TailnetStatusProvider {
@@ -1730,8 +1748,9 @@ fn forward_tailnet_or_edge(
         let send_outcome = {
             let peer = tailnet
                 .peers
-                .get(target_device_id)
+                .get_mut(target_device_id)
                 .expect("peer session present above");
+            peer.rotate_client_if_aged(Instant::now());
             let headers = [
                 ("host".to_owned(), peer.canonical_host.clone()),
                 (
@@ -1884,6 +1903,7 @@ fn establish_peer_session(
     let canonical_host = format!("{}:{}", issued.endpoint_ip, issued.endpoint_port);
     let dial_url = tailnet.resolve_dial_url(&canonical_host);
     let client = build_tailnet_client()?;
+    let pool_created_at = Instant::now();
     let handshake = verify_peer_handshake(
         &client,
         &dial_url,
@@ -1900,6 +1920,7 @@ fn establish_peer_session(
             canonical_host,
             dial_url,
             client,
+            pool_created_at,
             token: issued,
             pinned_instance: handshake.pinned_instance,
             pinned_generation: handshake.pinned_generation,
@@ -1937,6 +1958,7 @@ fn refresh_peer_token_and_maybe_handshake(
     let canonical_host = format!("{}:{}", issued.endpoint_ip, issued.endpoint_port);
     let dial_url = tailnet.resolve_dial_url(&canonical_host);
     let client = build_tailnet_client()?;
+    let pool_created_at = Instant::now();
     let handshake = verify_peer_handshake(
         &client,
         &dial_url,
@@ -1953,6 +1975,7 @@ fn refresh_peer_token_and_maybe_handshake(
             canonical_host,
             dial_url,
             client,
+            pool_created_at,
             token: issued,
             pinned_instance: handshake.pinned_instance,
             pinned_generation: handshake.pinned_generation,
@@ -1971,6 +1994,7 @@ fn rehandshake_existing_peer(
         .peers
         .get_mut(target_device_id)
         .ok_or_else(|| "missing peer session for re-handshake".to_owned())?;
+    peer.rotate_client_if_aged(Instant::now());
     let handshake = verify_peer_handshake(
         &peer.client,
         &peer.dial_url,

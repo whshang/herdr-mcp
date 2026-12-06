@@ -19,8 +19,8 @@ image = { version = "0.25", default-features = false, features = ["gif", "jpeg",
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "multipart", "rustls", "socks"] }
 getrandom = "0.3"
