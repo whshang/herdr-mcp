@@ -8,6 +8,8 @@
 //! exactly.
 //!
 //! Modules:
+//!   attach_stream  — Edge `attach_stream_v1` schema, capability negotiation,
+//!                    error/close table, and strict frame encode/decode.
 //!   canonical_json — deterministic canonical JSON (contract-hash input).
 //!   contract       — contract manifest normalization, SHA-256 hash, shape check.
 //!   errors         — delivery-state & retryability taxonomy + error codes.
@@ -27,6 +29,7 @@
 //! suppression is needed: the public surface is consumed across the crate
 //! boundary and every module is exercised by unit tests.
 
+pub mod attach_stream;
 pub mod canonical_json;
 pub mod contract;
 pub mod errors;

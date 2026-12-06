@@ -1,0 +1,1269 @@
+{
+  "protocol_version": {
+    "numeric": 1,
+    "string": "1"
+  },
+  "capability_name": "attach_stream_v1",
+  "hard_caps": {
+    "absolute_max_frame_bytes": 1048576,
+    "default_max_frame_bytes": 65536,
+    "min_frame_bytes": 4096,
+    "default_max_input_bps": 65536,
+    "min_input_bps": 1024,
+    "absolute_max_input_bps": 262144,
+    "default_max_streams": 4,
+    "absolute_max_streams": 16,
+    "default_max_lifetime_ms": 1800000,
+    "default_idle_timeout_ms": 300000,
+    "max_credit_bytes": 4194304
+  },
+  "frame_kinds": [
+    "DATA",
+    "RESIZE",
+    "FOCUS",
+    "CREDIT",
+    "CLOSE",
+    "OUTPUT",
+    "FACTS",
+    "GAP"
+  ],
+  "directions": [
+    "client_to_link",
+    "link_to_client"
+  ],
+  "client_to_link_kinds": [
+    "DATA",
+    "RESIZE",
+    "FOCUS",
+    "CREDIT",
+    "CLOSE"
+  ],
+  "link_to_client_kinds": [
+    "OUTPUT",
+    "RESIZE",
+    "FACTS",
+    "CLOSE",
+    "GAP"
+  ],
+  "stream_modes": [
+    "writer",
+    "observer"
+  ],
+  "output_stages": [
+    "initial_paint",
+    "replacement_paint",
+    "live"
+  ],
+  "gap_reasons": [
+    "possible_output_gap",
+    "screen_inexact"
+  ],
+  "delivery_states": [
+    "not_delivered",
+    "delivery_unknown",
+    "delivered"
+  ],
+  "validation_codes": [
+    "not_json",
+    "not_object",
+    "missing_header",
+    "invalid_header",
+    "missing_payload",
+    "invalid_payload",
+    "missing_version",
+    "unsupported_version",
+    "missing_kind",
+    "unknown_kind",
+    "missing_stream_id",
+    "invalid_stream_id",
+    "stream_id_mismatch",
+    "missing_seq",
+    "invalid_seq",
+    "seq_regression",
+    "missing_direction",
+    "invalid_direction",
+    "invalid_direction_for_kind",
+    "direction_mismatch",
+    "missing_object_generation",
+    "invalid_object_generation",
+    "generation_mismatch",
+    "missing_length",
+    "invalid_length",
+    "length_mismatch",
+    "missing_checksum",
+    "invalid_checksum",
+    "checksum_mismatch",
+    "frame_too_large",
+    "payload_too_large",
+    "unknown_field",
+    "invalid_base64",
+    "invalid_enum",
+    "invalid_number",
+    "invalid_boolean",
+    "invalid_string"
+  ],
+  "error_table": [
+    {
+      "code": "client_detach",
+      "category": "lifecycle",
+      "default_delivery_state": "delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1000
+    },
+    {
+      "code": "idle_timeout",
+      "category": "lifecycle",
+      "default_delivery_state": "delivered",
+      "retryable": true,
+      "closes_stream": true,
+      "ws_close_code": 1000
+    },
+    {
+      "code": "expired",
+      "category": "lifecycle",
+      "default_delivery_state": "delivered",
+      "retryable": true,
+      "closes_stream": true,
+      "ws_close_code": 1000
+    },
+    {
+      "code": "disabled",
+      "category": "lifecycle",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "terminal_finished",
+      "category": "lifecycle",
+      "default_delivery_state": "delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1000
+    },
+    {
+      "code": "runtime_capability_unsupported",
+      "category": "capability",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "unknown_capability",
+      "category": "capability",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "capability_negotiation_failed",
+      "category": "capability",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "auth_rejected",
+      "category": "auth",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "device_revoked",
+      "category": "auth",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "device_route_unverified",
+      "category": "auth",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "write_refused",
+      "category": "ownership",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "attach_writer_busy",
+      "category": "ownership",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "protocol_violation",
+      "category": "protocol",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "unknown_kind",
+      "category": "protocol",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "frame_too_large",
+      "category": "protocol",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1009
+    },
+    {
+      "code": "generation_mismatch",
+      "category": "protocol",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "seq_regression",
+      "category": "protocol",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "stream_id_mismatch",
+      "category": "protocol",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "edge_limit",
+      "category": "capacity",
+      "default_delivery_state": "not_delivered",
+      "retryable": true,
+      "closes_stream": true,
+      "ws_close_code": 1013
+    },
+    {
+      "code": "credit_exhausted",
+      "category": "capacity",
+      "default_delivery_state": "not_delivered",
+      "retryable": true,
+      "closes_stream": true,
+      "ws_close_code": 1013
+    },
+    {
+      "code": "workstation_offline",
+      "category": "transport",
+      "default_delivery_state": "not_delivered",
+      "retryable": true,
+      "closes_stream": true,
+      "ws_close_code": 1013
+    },
+    {
+      "code": "link_disconnected",
+      "category": "transport",
+      "default_delivery_state": "delivery_unknown",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1011
+    },
+    {
+      "code": "transport_error",
+      "category": "transport",
+      "default_delivery_state": "delivery_unknown",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1011
+    },
+    {
+      "code": "core_not_found",
+      "category": "core",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "core_unavailable",
+      "category": "core",
+      "default_delivery_state": "not_delivered",
+      "retryable": true,
+      "closes_stream": true,
+      "ws_close_code": 1013
+    },
+    {
+      "code": "core_needs_framed",
+      "category": "core",
+      "default_delivery_state": "not_delivered",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1008
+    },
+    {
+      "code": "internal_error",
+      "category": "transport",
+      "default_delivery_state": "delivery_unknown",
+      "retryable": false,
+      "closes_stream": true,
+      "ws_close_code": 1011
+    }
+  ],
+  "capability_token_cases": [
+    {
+      "name": "canonical default token",
+      "token": "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0",
+      "ok": true,
+      "parsed": {
+        "version": 1,
+        "max_frame_bytes": 65536,
+        "max_input_bps": 65536,
+        "max_streams": 4,
+        "output_cursor": false
+      }
+    },
+    {
+      "name": "custom bounds with output_cursor=1",
+      "token": "attach_stream_v1;max_frame=32768;max_input_bps=16384;max_streams=2;output_cursor=1",
+      "ok": true,
+      "parsed": {
+        "version": 1,
+        "max_frame_bytes": 32768,
+        "max_input_bps": 16384,
+        "max_streams": 2,
+        "output_cursor": true
+      }
+    },
+    {
+      "name": "unknown capability version fails closed",
+      "token": "attach_stream_v2;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0",
+      "ok": false,
+      "expected_error_code": "unknown_capability"
+    },
+    {
+      "name": "unrelated capability name fails closed",
+      "token": "pty_raw_stream_v1",
+      "ok": false,
+      "expected_error_code": "unknown_capability"
+    },
+    {
+      "name": "unknown parameter fails closed",
+      "token": "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0;canary=1",
+      "ok": false,
+      "expected_error_code": "unknown_capability"
+    },
+    {
+      "name": "missing required parameter fails closed",
+      "token": "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4",
+      "ok": false,
+      "expected_error_code": "capability_negotiation_failed"
+    },
+    {
+      "name": "duplicate parameter fails closed",
+      "token": "attach_stream_v1;max_frame=65536;max_frame=32768;max_input_bps=65536;max_streams=4;output_cursor=0",
+      "ok": false,
+      "expected_error_code": "capability_negotiation_failed"
+    },
+    {
+      "name": "max_frame above 1 MiB absolute cap fails closed",
+      "token": "attach_stream_v1;max_frame=2097152;max_input_bps=65536;max_streams=4;output_cursor=0",
+      "ok": false,
+      "expected_error_code": "capability_negotiation_failed"
+    },
+    {
+      "name": "max_frame below minimum fails closed",
+      "token": "attach_stream_v1;max_frame=512;max_input_bps=65536;max_streams=4;output_cursor=0",
+      "ok": false,
+      "expected_error_code": "capability_negotiation_failed"
+    },
+    {
+      "name": "invalid output_cursor value fails closed",
+      "token": "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=true",
+      "ok": false,
+      "expected_error_code": "capability_negotiation_failed"
+    }
+  ],
+  "capability_negotiation_cases": [
+    {
+      "name": "negotiates min bounds across client, link, and edge with relay v1 capabilities coexisting",
+      "edge_enabled": true,
+      "requested_capabilities": [
+        "attach_stream_v1;max_frame=131072;max_input_bps=32768;max_streams=6;output_cursor=1"
+      ],
+      "link_capabilities": [
+        "relay.request",
+        "relay.cancel",
+        "runtime_identity_fence.v1",
+        "attach_stream_v1;max_frame=32768;max_input_bps=65536;max_streams=4;output_cursor=1"
+      ],
+      "ok": true,
+      "expected": {
+        "version": 1,
+        "capability_token": "attach_stream_v1;max_frame=32768;max_input_bps=32768;max_streams=4;output_cursor=0",
+        "max_frame_bytes": 32768,
+        "max_input_bps": 32768,
+        "max_streams": 4,
+        "output_cursor": false,
+        "max_lifetime_ms": 1800000,
+        "idle_timeout_ms": 300000
+      }
+    },
+    {
+      "name": "global kill switch off fails closed with disabled",
+      "edge_enabled": false,
+      "requested_capabilities": [
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "link_capabilities": [
+        "relay.request",
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "ok": false,
+      "expected_error_code": "disabled"
+    },
+    {
+      "name": "legacy link without attach capability fails closed with runtime_capability_unsupported",
+      "edge_enabled": true,
+      "requested_capabilities": [
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "link_capabilities": [
+        "relay.request",
+        "relay.cancel"
+      ],
+      "ok": false,
+      "expected_error_code": "runtime_capability_unsupported"
+    },
+    {
+      "name": "client requesting unknown capability fails closed",
+      "edge_enabled": true,
+      "requested_capabilities": [
+        "attach_stream_v2;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "link_capabilities": [
+        "relay.request",
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "ok": false,
+      "expected_error_code": "unknown_capability"
+    },
+    {
+      "name": "client requesting unrelated unknown capability alongside v1 fails closed",
+      "edge_enabled": true,
+      "requested_capabilities": [
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0",
+        "unknown_feature_v9"
+      ],
+      "link_capabilities": [
+        "relay.request",
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "ok": false,
+      "expected_error_code": "unknown_capability"
+    },
+    {
+      "name": "link advertising unknown attach_stream_v2 fails closed",
+      "edge_enabled": true,
+      "requested_capabilities": [
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "link_capabilities": [
+        "relay.request",
+        "attach_stream_v2;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "ok": false,
+      "expected_error_code": "unknown_capability"
+    },
+    {
+      "name": "link advertising duplicate attach_stream_v1 tokens fails closed",
+      "edge_enabled": true,
+      "requested_capabilities": [
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "link_capabilities": [
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0",
+        "attach_stream_v1;max_frame=32768;max_input_bps=32768;max_streams=2;output_cursor=0"
+      ],
+      "ok": false,
+      "expected_error_code": "capability_negotiation_failed"
+    },
+    {
+      "name": "empty requested_capabilities fails closed",
+      "edge_enabled": true,
+      "requested_capabilities": [],
+      "link_capabilities": [
+        "attach_stream_v1;max_frame=65536;max_input_bps=65536;max_streams=4;output_cursor=0"
+      ],
+      "ok": false,
+      "expected_error_code": "runtime_capability_unsupported"
+    }
+  ],
+  "representative_frames": [
+    {
+      "name": "DATA (client_to_link raw bytes)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      }
+    },
+    {
+      "name": "RESIZE (client_to_link)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "RESIZE",
+          "stream_id": "astr_01H9",
+          "seq": 2,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 22,
+          "checksum": "crc32:e8b62d5f"
+        },
+        "payload": {
+          "cols": 120,
+          "rows": 40
+        }
+      }
+    },
+    {
+      "name": "RESIZE (link_to_client before replacement paint)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "RESIZE",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 54,
+          "checksum": "crc32:a056db88"
+        },
+        "payload": {
+          "cols": 120,
+          "rows": 40,
+          "before_replacement_paint": true
+        }
+      }
+    },
+    {
+      "name": "FOCUS (client_to_link)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "FOCUS",
+          "stream_id": "astr_01H9",
+          "seq": 3,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 16,
+          "checksum": "crc32:cfe899cc"
+        },
+        "payload": {
+          "focused": true
+        }
+      }
+    },
+    {
+      "name": "CREDIT (client_to_link)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "CREDIT",
+          "stream_id": "astr_01H9",
+          "seq": 4,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 15,
+          "checksum": "crc32:0ef4853a"
+        },
+        "payload": {
+          "bytes": 65536
+        }
+      }
+    },
+    {
+      "name": "CLOSE (client_to_link detach)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "CLOSE",
+          "stream_id": "astr_01H9",
+          "seq": 5,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 87,
+          "checksum": "crc32:9561075a"
+        },
+        "payload": {
+          "reason": "client_detach",
+          "delivery_state": "delivered",
+          "message": "detached by ctrl+\\"
+        }
+      }
+    },
+    {
+      "name": "CLOSE (link_to_client expired)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "CLOSE",
+          "stream_id": "astr_01H9",
+          "seq": 6,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 49,
+          "checksum": "crc32:5c5a0138"
+        },
+        "payload": {
+          "reason": "expired",
+          "delivery_state": "delivered"
+        }
+      }
+    },
+    {
+      "name": "OUTPUT (link_to_client initial_paint)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "OUTPUT",
+          "stream_id": "astr_01H9",
+          "seq": 2,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 55,
+          "checksum": "crc32:6b9564ad"
+        },
+        "payload": {
+          "stage": "initial_paint",
+          "data_b64": "SGVsbG8gd29ybGQK"
+        }
+      }
+    },
+    {
+      "name": "OUTPUT (link_to_client replacement_paint empty)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "OUTPUT",
+          "stream_id": "astr_01H9",
+          "seq": 3,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 43,
+          "checksum": "crc32:09146095"
+        },
+        "payload": {
+          "stage": "replacement_paint",
+          "data_b64": ""
+        }
+      }
+    },
+    {
+      "name": "OUTPUT (link_to_client live)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "OUTPUT",
+          "stream_id": "astr_01H9",
+          "seq": 4,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 42,
+          "checksum": "crc32:d2e5c125"
+        },
+        "payload": {
+          "stage": "live",
+          "data_b64": "cHJvbXB0PiA="
+        }
+      }
+    },
+    {
+      "name": "FACTS (link_to_client live writer)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "FACTS",
+          "stream_id": "astr_01H9",
+          "seq": 5,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 162,
+          "checksum": "crc32:65a6770f"
+        },
+        "payload": {
+          "address": "t7",
+          "state": "live",
+          "screen": "exact",
+          "cols": 120,
+          "rows": 40,
+          "object_generation": "core-1:t7:1700000000000",
+          "mode": "writer",
+          "exit_code": null,
+          "reason": null
+        }
+      }
+    },
+    {
+      "name": "FACTS (link_to_client finished observer inexact screen)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "FACTS",
+          "stream_id": "astr_01H9",
+          "seq": 7,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 168,
+          "checksum": "crc32:dff3fb73"
+        },
+        "payload": {
+          "address": "t7",
+          "state": "finished",
+          "screen": "inexact",
+          "cols": 0,
+          "rows": 0,
+          "object_generation": "core-1:t7:1700000000000",
+          "mode": "observer",
+          "exit_code": 0,
+          "reason": "exited"
+        }
+      }
+    },
+    {
+      "name": "GAP (link_to_client reconnect possible_output_gap)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "GAP",
+          "stream_id": "astr_01H9",
+          "seq": 8,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 131,
+          "checksum": "crc32:55c04a2a"
+        },
+        "payload": {
+          "reason": "possible_output_gap",
+          "resumed": true,
+          "history_lines": 200,
+          "message": "output continuity is not guaranteed after reconnect"
+        }
+      }
+    }
+  ],
+  "rejection_cases": [
+    {
+      "name": "malformed json",
+      "raw": "{not-json",
+      "expected_validation_code": "not_json",
+      "expected_error_code": "protocol_violation"
+    },
+    {
+      "name": "oversize raw frame rejected before json parse",
+      "raw": "é{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "options": {
+        "max_frame_bytes": 16
+      },
+      "expected_validation_code": "frame_too_large",
+      "expected_error_code": "frame_too_large"
+    },
+    {
+      "name": "unsupported version",
+      "value": {
+        "header": {
+          "version": 2,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "expected_validation_code": "unsupported_version",
+      "expected_error_code": "protocol_violation"
+    },
+    {
+      "name": "unknown kind",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "TELEPORT",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "expected_validation_code": "unknown_kind",
+      "expected_error_code": "unknown_kind"
+    },
+    {
+      "name": "DATA sent link_to_client rejected",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "expected_validation_code": "invalid_direction_for_kind",
+      "expected_error_code": "protocol_violation"
+    },
+    {
+      "name": "OUTPUT sent client_to_link rejected",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "OUTPUT",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 34,
+          "checksum": "crc32:9c988ac0"
+        },
+        "payload": {
+          "stage": "live",
+          "data_b64": "bHMK"
+        }
+      },
+      "expected_validation_code": "invalid_direction_for_kind",
+      "expected_error_code": "protocol_violation"
+    },
+    {
+      "name": "client_to_link RESIZE rejects before_replacement_paint",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "RESIZE",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 53,
+          "checksum": "crc32:4e3472de"
+        },
+        "payload": {
+          "cols": 80,
+          "rows": 24,
+          "before_replacement_paint": true
+        }
+      },
+      "expected_validation_code": "unknown_field",
+      "expected_error_code": "protocol_violation"
+    },
+    {
+      "name": "payload exceeds negotiated max_payload_bytes",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 47,
+          "checksum": "crc32:4d951d01"
+        },
+        "payload": {
+          "data_b64": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB"
+        }
+      },
+      "options": {
+        "max_payload_bytes": 16
+      },
+      "expected_validation_code": "payload_too_large",
+      "expected_error_code": "frame_too_large"
+    },
+    {
+      "name": "header length mismatch",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 20,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "expected_validation_code": "length_mismatch",
+      "expected_error_code": "protocol_violation"
+    },
+    {
+      "name": "header checksum mismatch",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:00000000"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "expected_validation_code": "checksum_mismatch",
+      "expected_error_code": "protocol_violation"
+    },
+    {
+      "name": "header checksum format invalid",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "sha256:00000000"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "expected_validation_code": "invalid_checksum",
+      "expected_error_code": "protocol_violation"
+    },
+    {
+      "name": "object_generation mismatch against active stream context",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 2,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000009999",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "context": {
+        "expected_stream_id": "astr_01H9",
+        "expected_object_generation": "core-1:t7:1700000000000",
+        "last_seq": 1
+      },
+      "expected_validation_code": "generation_mismatch",
+      "expected_error_code": "generation_mismatch"
+    },
+    {
+      "name": "FACTS payload object_generation disagrees with header",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "FACTS",
+          "stream_id": "astr_01H9",
+          "seq": 2,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 132,
+          "checksum": "crc32:6d44963b"
+        },
+        "payload": {
+          "address": "t7",
+          "state": "live",
+          "screen": "exact",
+          "cols": 80,
+          "rows": 24,
+          "object_generation": "core-1:t7:1700000009999",
+          "mode": "observer"
+        }
+      },
+      "expected_validation_code": "generation_mismatch",
+      "expected_error_code": "generation_mismatch"
+    },
+    {
+      "name": "seq regression equal to last_seq",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 5,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "context": {
+        "expected_stream_id": "astr_01H9",
+        "expected_object_generation": "core-1:t7:1700000000000",
+        "last_seq": 5
+      },
+      "expected_validation_code": "seq_regression",
+      "expected_error_code": "seq_regression"
+    },
+    {
+      "name": "seq regression strictly lower than last_seq",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 4,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "context": {
+        "expected_stream_id": "astr_01H9",
+        "expected_object_generation": "core-1:t7:1700000000000",
+        "last_seq": 5
+      },
+      "expected_validation_code": "seq_regression",
+      "expected_error_code": "seq_regression"
+    },
+    {
+      "name": "seq zero rejected",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 0,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "expected_validation_code": "invalid_seq",
+      "expected_error_code": "protocol_violation"
+    },
+    {
+      "name": "stream_id mismatch against active stream context",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_OTHER",
+          "seq": 2,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 19,
+          "checksum": "crc32:40e1f7d3"
+        },
+        "payload": {
+          "data_b64": "bHMK"
+        }
+      },
+      "context": {
+        "expected_stream_id": "astr_01H9",
+        "expected_object_generation": "core-1:t7:1700000000000",
+        "last_seq": 1
+      },
+      "expected_validation_code": "stream_id_mismatch",
+      "expected_error_code": "stream_id_mismatch"
+    },
+    {
+      "name": "direction mismatch against active stream context",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "RESIZE",
+          "stream_id": "astr_01H9",
+          "seq": 2,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 21,
+          "checksum": "crc32:1cf4ee79"
+        },
+        "payload": {
+          "cols": 80,
+          "rows": 24
+        }
+      },
+      "context": {
+        "expected_stream_id": "astr_01H9",
+        "expected_direction": "client_to_link",
+        "expected_object_generation": "core-1:t7:1700000000000",
+        "last_seq": 1
+      },
+      "expected_validation_code": "direction_mismatch",
+      "expected_error_code": "protocol_violation"
+    },
+    {
+      "name": "DATA rejects invalid base64",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 26,
+          "checksum": "crc32:8bfffe94"
+        },
+        "payload": {
+          "data_b64": "not*base64!"
+        }
+      },
+      "expected_validation_code": "invalid_base64",
+      "expected_error_code": "protocol_violation"
+    },
+    {
+      "name": "DATA rejects empty payload bytes",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "DATA",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 15,
+          "checksum": "crc32:d3375c6c"
+        },
+        "payload": {
+          "data_b64": ""
+        }
+      },
+      "expected_validation_code": "invalid_payload",
+      "expected_error_code": "protocol_violation"
+    },
+    {
+      "name": "CLOSE rejects unknown close reason",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "CLOSE",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 56,
+          "checksum": "crc32:48dcfb60"
+        },
+        "payload": {
+          "reason": "made_up_reason",
+          "delivery_state": "delivered"
+        }
+      },
+      "expected_validation_code": "invalid_enum",
+      "expected_error_code": "protocol_violation"
+    },
+    {
+      "name": "FACTS rejects unknown screen_text field (no-payload guarantee)",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "FACTS",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "link_to_client",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 161,
+          "checksum": "crc32:b9d94504"
+        },
+        "payload": {
+          "address": "t7",
+          "state": "live",
+          "screen": "exact",
+          "cols": 80,
+          "rows": 24,
+          "object_generation": "core-1:t7:1700000000000",
+          "mode": "observer",
+          "screen_text": "SECRET_TOKEN"
+        }
+      },
+      "expected_validation_code": "unknown_field",
+      "expected_error_code": "protocol_violation"
+    },
+    {
+      "name": "header rejects unknown legacy grant_id field",
+      "value": {
+        "header": {
+          "version": 1,
+          "kind": "FOCUS",
+          "stream_id": "astr_01H9",
+          "seq": 1,
+          "direction": "client_to_link",
+          "object_generation": "core-1:t7:1700000000000",
+          "length": 16,
+          "checksum": "crc32:cfe899cc",
+          "grant_id": "legacy-grant"
+        },
+        "payload": {
+          "focused": true
+        }
+      },
+      "expected_validation_code": "unknown_field",
+      "expected_error_code": "protocol_violation"
+    }
+  ]
+}
