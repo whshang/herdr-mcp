@@ -4912,6 +4912,32 @@ mod tests {
         assert_eq!(summary["version"], json!("0.1.23"));
         assert_eq!(summary["live_terminals"], json!(1));
 
+        // macOS / unset-XDG_RUNTIME_DIR path stays `<state>/herdr-core/<session>/<session>.sock`.
+        // No `EnvOverrides.xdg_runtime_dir` here: this test must compile unchanged
+        // against the pre-fix tree so its failure is a genuine red-before signal.
+        let macos_env = EnvOverrides {
+            runtime_backend: Some("herdr-core".to_owned()),
+            xdg_state_home: None,
+            home: Some(PathBuf::from("/Users/example")),
+            ..EnvOverrides::default()
+        };
+        assert_eq!(
+            resolve_herdr_core_socket_path(None, &macos_env).unwrap(),
+            PathBuf::from("/Users/example/.local/state/herdr-core/default/default.sock")
+        );
+    }
+
+    /// Precedence and Linux `/run/user/<uid>` fallback for the runtime-directory
+    /// rules covered above. Uses the `EnvOverrides.xdg_runtime_dir` injection point
+    /// added together with the resolver fix.
+    #[test]
+    fn herdr_core_runtime_dir_precedence_and_linux_run_user_fallback() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            % 1_000_000;
+
         // Precedence: config > HC_SOCKET > XDG_RUNTIME_DIR (default & custom session) > state dir.
         let custom_session_env = EnvOverrides {
             runtime_backend: Some("herdr-core".to_owned()),
@@ -4941,19 +4967,6 @@ mod tests {
         assert_eq!(
             resolve_herdr_core_socket_path(Some(&cfg_override), &hc_socket_env).unwrap(),
             PathBuf::from("/override/cfg.sock")
-        );
-
-        // macOS / unset-XDG_RUNTIME_DIR path stays `<state>/herdr-core/<session>/<session>.sock`.
-        let macos_env = EnvOverrides {
-            runtime_backend: Some("herdr-core".to_owned()),
-            xdg_runtime_dir: None,
-            xdg_state_home: None,
-            home: Some(PathBuf::from("/Users/example")),
-            ..EnvOverrides::default()
-        };
-        assert_eq!(
-            resolve_herdr_core_socket_path(None, &macos_env).unwrap(),
-            PathBuf::from("/Users/example/.local/state/herdr-core/default/default.sock")
         );
 
         // Linux `/run/user/<uid>` fallback only triggers when `/run/user/<uid>` is a directory.
