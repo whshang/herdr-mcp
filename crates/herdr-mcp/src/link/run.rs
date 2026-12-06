@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use crate::config::Config;
@@ -100,9 +102,14 @@ fn relay_pool_can_bridge_direct_outage(pool: &super::relay_manifest::RelayPoolLo
     !pool.relays.is_empty() && matches!(pool.source, "embedded" | "cached-remote")
 }
 
-/// Build daemon config from process environment (+ macOS credential fallbacks).
+/// Build daemon config from process environment (+ platform credential fallbacks).
 pub fn load_link_run_config() -> Result<LinkDaemonConfig, DaemonConfigError> {
-    let mut env_map = env_map_from_process();
+    load_link_run_config_from_env(env_map_from_process())
+}
+
+fn load_link_run_config_from_env(
+    mut env_map: HashMap<String, String>,
+) -> Result<LinkDaemonConfig, DaemonConfigError> {
     enrich_macos_credentials(&mut env_map)?;
     read_link_daemon_config(&env_map)
 }
@@ -145,7 +152,11 @@ fn enrich_macos_credentials(
     env_map: &mut HashMap<String, String>,
 ) -> Result<(), DaemonConfigError> {
     let instance = resolve_link_instance(env_map)?;
-    let configured = match instance_config_dir(env_map, &instance) {
+    let config_dir = instance_config_dir(env_map, &instance);
+    if let (Some(instance_name), Some(dir)) = (instance.name(), config_dir.as_deref()) {
+        reject_production_config_dir(dir, env_map, instance_name)?;
+    }
+    let configured = match config_dir.as_deref() {
         Some(dir) => {
             let config_file = dir.join("config.json");
             match Config::load_for_instance(&config_file, &instance) {
@@ -158,20 +169,31 @@ fn enrich_macos_credentials(
         }
         None => None,
     };
-    enrich_macos_credentials_for_instance(env_map, &instance, configured.as_ref())
+    enrich_macos_credentials_for_instance(
+        env_map,
+        &instance,
+        config_dir.as_deref(),
+        configured.as_ref(),
+    )
 }
 
+#[cfg(test)]
 fn enrich_macos_credentials_with_config(
     env_map: &mut HashMap<String, String>,
     configured: Option<&Config>,
 ) -> Result<(), DaemonConfigError> {
     let instance = resolve_link_instance(env_map)?;
-    enrich_macos_credentials_for_instance(env_map, &instance, configured)
+    let config_dir = instance_config_dir(env_map, &instance);
+    if let (Some(instance_name), Some(dir)) = (instance.name(), config_dir.as_deref()) {
+        reject_production_config_dir(dir, env_map, instance_name)?;
+    }
+    enrich_macos_credentials_for_instance(env_map, &instance, config_dir.as_deref(), configured)
 }
 
 fn enrich_macos_credentials_for_instance(
     env_map: &mut HashMap<String, String>,
     instance: &InstanceId,
+    config_dir: Option<&Path>,
     configured: Option<&Config>,
 ) -> Result<(), DaemonConfigError> {
     let runtime_port = configured
@@ -271,7 +293,11 @@ fn enrich_macos_credentials_for_instance(
     }
 
     if optional_trimmed(env_map, "HERDR_LINK_TOKEN").is_none() {
-        let token = load_link_token_from_keychain(env_map)?;
+        let token = if let Some(instance_name) = instance.name() {
+            load_isolated_link_token(env_map, instance_name, config_dir)?
+        } else {
+            load_link_token_from_keychain(env_map)?
+        };
         env_map.insert("HERDR_LINK_TOKEN".to_owned(), token);
     }
 
@@ -345,6 +371,220 @@ fn fence_legacy_dev_edge_prod_credential(
     Err(DaemonConfigError::Message(format!(
         "refusing to load the legacy production link credential ({MACOS_LINK_KEYCHAIN_SERVICE}) for the DEV Edge host {LEGACY_DEV_EDGE_HOST}; use a device-specific HERDR_LINK_KEYCHAIN_SERVICE for DEV and never copy the production secret into HERDR_LINK_TOKEN"
     )))
+}
+
+fn production_config_dirs_from_env(env_map: &HashMap<String, String>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = optional_trimmed(env_map, "HOME")
+        .or_else(|| optional_trimmed(env_map, "USERPROFILE"))
+        .map(PathBuf::from)
+        .or_else(home_dir)
+    {
+        dirs.push(
+            home.join(".config")
+                .join(crate::instance::DEFAULT_CONFIG_LEAF),
+        );
+    }
+    if let Some(xdg) = optional_trimmed(env_map, "XDG_CONFIG_HOME").or_else(|| {
+        env::var("XDG_CONFIG_HOME")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }) {
+        let xdg_prod = PathBuf::from(xdg).join(crate::instance::DEFAULT_CONFIG_LEAF);
+        if !dirs.contains(&xdg_prod) {
+            dirs.push(xdg_prod);
+        }
+    }
+    dirs
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canonicalize_or_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let normalized = normalize_lexical(path);
+    if let Ok(canon) = fs::canonicalize(&normalized) {
+        return Some(canon);
+    }
+    let mut tail = Vec::new();
+    let mut cursor = normalized.as_path();
+    while let Some(name) = cursor.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut resolved = canon_parent;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+        cursor = parent;
+    }
+    None
+}
+
+fn reject_production_config_dir(
+    dir: &Path,
+    env_map: &HashMap<String, String>,
+    instance_name: &str,
+) -> Result<(), DaemonConfigError> {
+    let lexical_dir = normalize_lexical(dir);
+    let canon_dir = canonicalize_or_existing_ancestor(dir);
+    for prod_dir in production_config_dirs_from_env(env_map) {
+        let lexical_prod = normalize_lexical(&prod_dir);
+        if lexical_dir == lexical_prod || lexical_dir.starts_with(&lexical_prod) {
+            return Err(DaemonConfigError::Message(format!(
+                "refusing to use production config directory {} for named instance '{instance_name}'",
+                prod_dir.display()
+            )));
+        }
+        if let Some(ref resolved_dir) = canon_dir {
+            if resolved_dir == &lexical_prod || resolved_dir.starts_with(&lexical_prod) {
+                return Err(DaemonConfigError::Message(format!(
+                    "refusing to use production config directory {} for named instance '{instance_name}'",
+                    prod_dir.display()
+                )));
+            }
+            if let Some(canon_prod) = canonicalize_or_existing_ancestor(&prod_dir)
+                && (resolved_dir == &canon_prod || resolved_dir.starts_with(&canon_prod))
+            {
+                return Err(DaemonConfigError::Message(format!(
+                    "refusing to use production config directory {} for named instance '{instance_name}'",
+                    prod_dir.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_isolated_config_dir_for_link(
+    config_dir: Option<&Path>,
+    env_map: &HashMap<String, String>,
+    instance_name: &str,
+) -> Result<PathBuf, DaemonConfigError> {
+    let Some(dir) = config_dir else {
+        return Err(DaemonConfigError::Message(format!(
+            "refusing to start Link for named instance '{instance_name}': isolated config directory is unavailable; set HERDR_MCP_CONFIG_DIR or HOME"
+        )));
+    };
+    if dir.as_os_str().is_empty() || dir.to_string_lossy().chars().any(char::is_control) {
+        return Err(DaemonConfigError::Message(format!(
+            "refusing to start Link for named instance '{instance_name}': isolated config dir must be a non-empty valid path"
+        )));
+    }
+    let trimmed: PathBuf = dir.components().collect();
+    if trimmed.as_os_str().is_empty() {
+        return Err(DaemonConfigError::Message(format!(
+            "refusing to start Link for named instance '{instance_name}': isolated config dir must be a non-empty valid path"
+        )));
+    }
+    let meta = fs::symlink_metadata(&trimmed).map_err(|error| {
+        DaemonConfigError::Message(format!(
+            "refusing to start Link for named instance '{instance_name}': cannot inspect isolated config dir {}: {error}",
+            trimmed.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(DaemonConfigError::Message(format!(
+            "refusing to start Link for named instance '{instance_name}': isolated config dir {} must be a real non-symlink directory",
+            trimmed.display()
+        )));
+    }
+    let canon = fs::canonicalize(&trimmed).map_err(|error| {
+        DaemonConfigError::Message(format!(
+            "refusing to start Link for named instance '{instance_name}': cannot canonicalize isolated config dir {}: {error}",
+            trimmed.display()
+        ))
+    })?;
+    let canon_meta = fs::symlink_metadata(&canon).map_err(|error| {
+        DaemonConfigError::Message(format!(
+            "refusing to start Link for named instance '{instance_name}': cannot re-inspect isolated config dir {}: {error}",
+            canon.display()
+        ))
+    })?;
+    if canon_meta.file_type().is_symlink() || !canon_meta.is_dir() {
+        return Err(DaemonConfigError::Message(format!(
+            "refusing to start Link for named instance '{instance_name}': isolated config dir {} must be a real non-symlink directory",
+            canon.display()
+        )));
+    }
+    reject_production_config_dir(&canon, env_map, instance_name)?;
+    let config_file = canon.join("config.json");
+    match fs::symlink_metadata(&config_file) {
+        Ok(file_meta) if file_meta.file_type().is_symlink() || !file_meta.is_file() => {
+            return Err(DaemonConfigError::Message(format!(
+                "refusing to start Link for named instance '{instance_name}': isolated config file {} must be a regular non-symlink file",
+                config_file.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(DaemonConfigError::Message(format!(
+                "refusing to start Link for named instance '{instance_name}': cannot inspect isolated config file {}: {error}",
+                config_file.display()
+            )));
+        }
+    }
+    Ok(canon)
+}
+
+/// Load a named instance's device credential strictly from its isolated config
+/// directory via `credential_store::load_in_config_dir` (matching A5f's
+/// `worker connect --isolated-config-dir`). Fails closed on any missing or
+/// unreadable credential and never falls back to production credential items.
+fn load_isolated_link_token(
+    env_map: &HashMap<String, String>,
+    instance_name: &str,
+    config_dir: Option<&Path>,
+) -> Result<String, DaemonConfigError> {
+    let service = resolved_link_keychain_service(env_map)?;
+    if service == MACOS_LINK_KEYCHAIN_SERVICE {
+        return Err(DaemonConfigError::Message(format!(
+            "refusing to load the legacy production link credential ({MACOS_LINK_KEYCHAIN_SERVICE}) for named instance '{instance_name}'"
+        )));
+    }
+    let canon_dir = resolve_isolated_config_dir_for_link(config_dir, env_map, instance_name)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let username = optional_trimmed(env_map, "USER").unwrap_or_else(current_username);
+    #[cfg(target_os = "windows")]
+    let username = optional_trimmed(env_map, "USERNAME").unwrap_or_else(current_username);
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        crate::credential_store::load_in_config_dir(&canon_dir, &service, &username).map_err(
+            |error| {
+                DaemonConfigError::Message(format!(
+                    "refusing to start Link for named instance '{instance_name}': isolated device credential ({service}) in {} is unavailable ({error}); never falling back to the production link credential ({MACOS_LINK_KEYCHAIN_SERVICE})",
+                    canon_dir.display()
+                ))
+            },
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = canon_dir;
+        Err(DaemonConfigError::Message(
+            "HERDR_LINK_TOKEN is required on this platform".to_owned(),
+        ))
+    }
 }
 
 fn load_link_token_from_keychain(
@@ -958,5 +1198,366 @@ mod tests {
         assert!(read_link_daemon_config(&bad_control_env).is_err());
 
         let _ = std::fs::remove_dir_all(&temp_home);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn install_fake_macos_credential_helper(
+        config_dir: &Path,
+        touch_marker: Option<&Path>,
+    ) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let calls_log = config_dir.join("helper-calls.jsonl");
+        let store_file = config_dir.join("fake-keychain.json");
+        let helper = crate::macos_credential_helper::helper_path(config_dir);
+        let metadata = crate::macos_credential_helper::metadata_path(config_dir);
+        let marker_line = match touch_marker {
+            Some(path) => format!("pathlib.Path({:?}).write_text('touched')", path.as_os_str()),
+            None => "pass".to_owned(),
+        };
+        let script = [
+            "#!/usr/bin/python3".to_owned(),
+            "import json, pathlib, sys".to_owned(),
+            marker_line,
+            "req = json.loads(sys.stdin.read())".to_owned(),
+            format!("calls = pathlib.Path({:?})", calls_log.as_os_str()),
+            "with calls.open('a', encoding='utf-8') as f:".to_owned(),
+            "    f.write(json.dumps({'op': req.get('op'), 'service': req.get('service'), 'account': req.get('account')}) + '\\n')".to_owned(),
+            format!("store_path = pathlib.Path({:?})", store_file.as_os_str()),
+            "data = json.loads(store_path.read_text(encoding='utf-8')) if store_path.exists() else {}".to_owned(),
+            "key = f\"{req['service']}\\0{req['account']}\"".to_owned(),
+            "op = req.get('op')".to_owned(),
+            "if op == 'store':".to_owned(),
+            "    data[key] = req['secret']".to_owned(),
+            "    store_path.write_text(json.dumps(data), encoding='utf-8')".to_owned(),
+            "    print(json.dumps({'ok': True}))".to_owned(),
+            "elif op == 'load':".to_owned(),
+            "    if key in data:".to_owned(),
+            "        print(json.dumps({'ok': True, 'secret': data[key]}))".to_owned(),
+            "    else:".to_owned(),
+            "        print(json.dumps({'ok': False, 'code': 'not_found', 'message': 'missing'}))".to_owned(),
+            "elif op == 'delete':".to_owned(),
+            "    data.pop(key, None)".to_owned(),
+            "    store_path.write_text(json.dumps(data), encoding='utf-8')".to_owned(),
+            "    print(json.dumps({'ok': True}))".to_owned(),
+            "else:".to_owned(),
+            "    print(json.dumps({'ok': False, 'code': 'invalid_op'}))".to_owned(),
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(&helper, script).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let meta_json = serde_json::json!({
+            "schema_version": 1,
+            "compat_revision": crate::macos_credential_helper::COMPAT_REVISION,
+        });
+        std::fs::write(&metadata, serde_json::to_vec(&meta_json).unwrap()).unwrap();
+        std::fs::set_permissions(&metadata, std::fs::Permissions::from_mode(0o600)).unwrap();
+        calls_log
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn decode_hex_auth_protocol(proto: &str) -> Option<String> {
+        let hex = proto.strip_prefix(super::super::socket_driver::LINK_AUTH_PROTOCOL_PREFIX)?;
+        if !hex.len().is_multiple_of(2) {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(hex.len() / 2);
+        for pair in hex.as_bytes().chunks_exact(2) {
+            let text = std::str::from_utf8(pair).ok()?;
+            bytes.push(u8::from_str_radix(text, 16).ok()?);
+        }
+        String::from_utf8(bytes).ok()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn named_instance_isolated_config_dir_resolves_credential_and_authenticates_to_fake_edge()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+        use tokio_tungstenite::tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "herdr-mcp-link-iso-main-{}-{unique}",
+            std::process::id()
+        ));
+        let temp_home = root.join("home");
+        let prod_dir = temp_home.join(".config/herdr-mcp");
+        let isolated_dir = root.join("isolated-a5f2");
+        std::fs::create_dir_all(&prod_dir).unwrap();
+        std::fs::create_dir_all(&isolated_dir).unwrap();
+        std::fs::set_permissions(&isolated_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let named = InstanceId::parse("a5f2-iso").unwrap();
+        let device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let expected_service = format!("herdr-edge-link-{device_id}");
+        let account = "a5f2-tester";
+        let isolated_secret = "a5f2-isolated-device-secret-token";
+        let prod_secret = "prod-secret-must-never-be-read";
+
+        let prod_touched = root.join("prod-touched");
+        #[cfg(target_os = "macos")]
+        {
+            install_fake_macos_credential_helper(&prod_dir, Some(&prod_touched));
+            let _ = install_fake_macos_credential_helper(&isolated_dir, None);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            crate::credential_store::store_in_config_dir(
+                &prod_dir,
+                MACOS_LINK_KEYCHAIN_SERVICE,
+                account,
+                prod_secret,
+            )
+            .unwrap();
+        }
+        let _ = prod_secret;
+
+        // Start a local fake Edge WebSocket server to verify the resolved credential
+        // actually reaches Edge in the Link auth protocol handshake.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fake_edge_addr = listener.local_addr().unwrap();
+        let observed: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+        let observed_server = Arc::clone(&observed);
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            #[allow(clippy::result_large_err)]
+            let callback = move |req: &Request, mut resp: Response| {
+                let path = req.uri().path().to_owned();
+                let protos = req
+                    .headers()
+                    .get(SEC_WEBSOCKET_PROTOCOL)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                *observed_server.lock().unwrap() = Some((path, protos));
+                resp.headers_mut().insert(
+                    SEC_WEBSOCKET_PROTOCOL,
+                    HeaderValue::from_static(super::super::socket_driver::LINK_SUBPROTOCOL),
+                );
+                Ok(resp)
+            };
+            let _ws = tokio_tungstenite::accept_hdr_async(stream, callback)
+                .await
+                .unwrap();
+        });
+
+        // Write isolated enrollment fixture matching A5f `worker connect --isolated-config-dir`.
+        let mut isolated_cfg = Config::missing_file_default_for_instance(&named);
+        isolated_cfg
+            .set_edge_public_origin(&format!("https://127.0.0.1:{}", fake_edge_addr.port()))
+            .unwrap();
+        isolated_cfg.set_edge_device_id(device_id).unwrap();
+        isolated_cfg
+            .save(&isolated_dir.join("config.json"))
+            .unwrap();
+        crate::credential_store::store_in_config_dir(
+            &isolated_dir,
+            &expected_service,
+            account,
+            isolated_secret,
+        )
+        .unwrap();
+
+        let env_map = HashMap::from([
+            ("HERDR_MCP_INSTANCE".to_owned(), "a5f2-iso".to_owned()),
+            (
+                "HERDR_MCP_CONFIG_DIR".to_owned(),
+                isolated_dir.to_string_lossy().into_owned(),
+            ),
+            ("HOME".to_owned(), temp_home.to_string_lossy().into_owned()),
+            ("USER".to_owned(), account.to_owned()),
+            (
+                "HERDR_MCP_TOKEN".to_owned(),
+                "a5f2-isolated-runtime-token".to_owned(),
+            ),
+        ]);
+
+        let daemon_cfg =
+            load_link_run_config_from_env(env_map.clone()).expect("isolated link config");
+        assert_eq!(daemon_cfg.workstation_id, device_id);
+        assert_eq!(daemon_cfg.link_token, isolated_secret);
+        assert_eq!(
+            daemon_cfg.edge_url,
+            format!("wss://127.0.0.1:{}/ws", fake_edge_addr.port())
+        );
+        assert!(!prod_touched.exists());
+
+        // Precedence: explicit HERDR_LINK_TOKEN wins over isolated config-dir credential.
+        let mut explicit_env = env_map;
+        explicit_env.insert(
+            "HERDR_LINK_TOKEN".to_owned(),
+            "explicit-link-token-override".to_owned(),
+        );
+        let explicit_cfg =
+            load_link_run_config_from_env(explicit_env).expect("explicit token override");
+        assert_eq!(explicit_cfg.link_token, "explicit-link-token-override");
+
+        // Handshake with the fake Edge using Link's real URL & auth protocol builders.
+        let ws_url = super::super::socket_driver::build_edge_url(
+            &daemon_cfg.edge_url,
+            &daemon_cfg.workstation_id,
+        )
+        .unwrap()
+        .replacen("wss://", "ws://", 1);
+        let mut req = ws_url.into_client_request().unwrap();
+        let protocols = super::super::socket_driver::build_link_protocols(
+            super::super::socket_driver::LINK_SUBPROTOCOL,
+            &daemon_cfg.link_token,
+        );
+        req.headers_mut().insert(
+            SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_str(&protocols.join(", ")).unwrap(),
+        );
+        let tcp = TcpStream::connect(fake_edge_addr).await.unwrap();
+        let (_client_ws, _resp) = tokio_tungstenite::client_async(req, tcp).await.unwrap();
+        server_task.await.unwrap();
+
+        let (seen_path, seen_protos) = observed
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("fake Edge must observe handshake");
+        assert_eq!(seen_path, format!("/ws/{device_id}"));
+        let decoded_token = seen_protos
+            .split(',')
+            .map(str::trim)
+            .find_map(decode_hex_auth_protocol)
+            .expect("fake Edge must observe herdr-auth bearer protocol");
+        assert_eq!(decoded_token, isolated_secret);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn named_instance_missing_isolated_credential_fails_closed_without_prod_lookup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "herdr-mcp-link-iso-missing-{}-{unique}",
+            std::process::id()
+        ));
+        let temp_home = root.join("home");
+        let prod_dir = temp_home.join(".config/herdr-mcp");
+        let isolated_dir = root.join("isolated-missing");
+        std::fs::create_dir_all(&prod_dir).unwrap();
+        std::fs::create_dir_all(&isolated_dir).unwrap();
+        std::fs::set_permissions(&isolated_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let named = InstanceId::parse("a5f2-miss").unwrap();
+        let device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let expected_service = format!("herdr-edge-link-{device_id}");
+        let account = "a5f2-tester";
+        let prod_secret = "prod-secret-must-never-leak";
+
+        let prod_touched = root.join("prod-touched");
+        #[cfg(target_os = "macos")]
+        let isolated_calls_log = {
+            install_fake_macos_credential_helper(&prod_dir, Some(&prod_touched));
+            install_fake_macos_credential_helper(&isolated_dir, None)
+        };
+        #[cfg(target_os = "linux")]
+        {
+            // Seed BOTH the production service and the device service inside the
+            // production config dir to prove neither is ever read by a named instance.
+            crate::credential_store::store_in_config_dir(
+                &prod_dir,
+                MACOS_LINK_KEYCHAIN_SERVICE,
+                account,
+                prod_secret,
+            )
+            .unwrap();
+            crate::credential_store::store_in_config_dir(
+                &prod_dir,
+                &expected_service,
+                account,
+                prod_secret,
+            )
+            .unwrap();
+        }
+
+        let mut isolated_cfg = Config::missing_file_default_for_instance(&named);
+        isolated_cfg
+            .set_edge_public_origin("https://edge.example.test")
+            .unwrap();
+        isolated_cfg.set_edge_device_id(device_id).unwrap();
+        isolated_cfg
+            .save(&isolated_dir.join("config.json"))
+            .unwrap();
+
+        let env_map = HashMap::from([
+            ("HERDR_MCP_INSTANCE".to_owned(), "a5f2-miss".to_owned()),
+            (
+                "HERDR_MCP_CONFIG_DIR".to_owned(),
+                isolated_dir.to_string_lossy().into_owned(),
+            ),
+            ("HOME".to_owned(), temp_home.to_string_lossy().into_owned()),
+            ("USER".to_owned(), account.to_owned()),
+            (
+                "HERDR_MCP_TOKEN".to_owned(),
+                "a5f2-isolated-runtime-token".to_owned(),
+            ),
+        ]);
+
+        let error = load_link_run_config_from_env(env_map)
+            .expect_err("missing isolated credential must fail closed");
+        let text = error.to_string();
+        assert!(text.contains("named instance 'a5f2-miss'"), "got: {text}");
+        assert!(text.contains(&expected_service), "got: {text}");
+        assert!(text.contains(MACOS_LINK_KEYCHAIN_SERVICE), "got: {text}");
+        assert!(!text.contains(prod_secret), "secret leaked into error text");
+        assert!(
+            !prod_touched.exists(),
+            "missing isolated credential must never touch the production credential helper"
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let calls = std::fs::read_to_string(&isolated_calls_log).unwrap_or_default();
+            assert!(calls.contains(&expected_service));
+            assert!(
+                !calls.contains(MACOS_LINK_KEYCHAIN_SERVICE),
+                "named instance must never look up the production credential service"
+            );
+        }
+
+        // Pointing HERDR_MCP_CONFIG_DIR directly at the production config dir
+        // on a named instance must also fail closed before touching credentials.
+        let prod_pointed_env = HashMap::from([
+            ("HERDR_MCP_INSTANCE".to_owned(), "a5f2-miss".to_owned()),
+            (
+                "HERDR_MCP_CONFIG_DIR".to_owned(),
+                prod_dir.to_string_lossy().into_owned(),
+            ),
+            ("HOME".to_owned(), temp_home.to_string_lossy().into_owned()),
+            ("USER".to_owned(), account.to_owned()),
+            (
+                "HERDR_MCP_TOKEN".to_owned(),
+                "a5f2-isolated-runtime-token".to_owned(),
+            ),
+        ]);
+        let prod_err = load_link_run_config_from_env(prod_pointed_env)
+            .expect_err("named instance pointing at production config dir must fail closed");
+        assert!(
+            prod_err
+                .to_string()
+                .contains("refusing to use production config directory")
+        );
+        assert!(!prod_touched.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
