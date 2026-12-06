@@ -2308,9 +2308,12 @@ mod tests {
                 while !shutdown_bg.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            if shutdown_bg.load(Ordering::SeqCst) {
+                                break;
+                            }
                             let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                             serve_fake_attach_conn(stream, &state_bg);
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -2328,6 +2331,14 @@ mod tests {
                 handle: Some(handle),
                 _dir: dir,
                 _socket_guard: socket_guard,
+            }
+        }
+
+        fn wait_and_stop(&mut self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+            let _ = UnixStream::connect(&self.socket_path);
+            if let Some(handle) = self.handle.take() {
+                handle.join().expect("fake attach core server thread");
             }
         }
     }
@@ -2406,6 +2417,13 @@ mod tests {
         }
 
         let attach_channel = 7u32;
+        let mut expected_first_credit = 0usize;
+        let mut expected_live_credit = 0usize;
+        let mut credited_bytes = 0usize;
+        let mut pending_first_tx: Option<std::sync::mpsc::Sender<()>> = None;
+        let mut pending_live_rx: Option<std::sync::mpsc::Receiver<()>> = None;
+        let mut pending_live_output: Vec<u8> = Vec::new();
+        let mut pending_live_tx: Option<std::sync::mpsc::Sender<()>> = None;
         while let Some(frame) = read_fake_frame(&mut stream) {
             if frame.channel == CONTROL_CHANNEL && frame.kind == FRAME_KIND_DATA {
                 let req: Value = match serde_json::from_slice(&frame.payload) {
@@ -2547,21 +2565,80 @@ mod tests {
                         {
                             return;
                         }
-                        if let Some(tx) = first_tx {
-                            let _ = tx.send(());
-                        }
-                        if let Some(rx) = live_rx {
-                            let _ = rx.recv_timeout(Duration::from_secs(2));
-                        }
-                        if !live_output.is_empty()
-                            && !write_fake_frame(
+                        if live_rx.is_some() {
+                            // Wait for the client to return CREDIT for `first_screen` before
+                            // notifying the input driver; by then the client has entered raw
+                            // TTY mode, installed signals, and flushed the initial screen.
+                            expected_first_credit = first_screen.len();
+                            pending_first_tx = first_tx;
+                            pending_live_rx = live_rx;
+                            pending_live_output = live_output;
+                            pending_live_tx = live_tx;
+                        } else {
+                            if let Some(tx) = first_tx {
+                                let _ = tx.send(());
+                            }
+                            if !live_output.is_empty()
+                                && !write_fake_frame(
+                                    &mut stream,
+                                    attach_channel,
+                                    FRAME_KIND_DATA,
+                                    &live_output,
+                                )
+                            {
+                                return;
+                            }
+                            let _ = write_fake_frame(
                                 &mut stream,
                                 attach_channel,
-                                FRAME_KIND_DATA,
-                                &live_output,
-                            )
-                        {
-                            return;
+                                FRAME_KIND_FACTS,
+                                br#"{"screen":"exact"}"#,
+                            );
+                            if let Some(tx) = live_tx {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                    _ => return,
+                }
+            } else if frame.channel == attach_channel {
+                let credit_received = {
+                    let mut guard = state.lock().unwrap();
+                    match frame.kind {
+                        FRAME_KIND_CREDIT => {
+                            if frame.payload.len() == 4 {
+                                let n = u32::from_le_bytes([
+                                    frame.payload[0],
+                                    frame.payload[1],
+                                    frame.payload[2],
+                                    frame.payload[3],
+                                ]);
+                                guard.received_credits.push(n);
+                                Some(n as usize)
+                            } else {
+                                None
+                            }
+                        }
+                        FRAME_KIND_CLOSE => {
+                            guard.received_close = true;
+                            break;
+                        }
+                        other => {
+                            guard
+                                .received_forbidden_client_frames
+                                .push((frame.channel, other));
+                            None
+                        }
+                    }
+                };
+                if let Some(n) = credit_received {
+                    credited_bytes = credited_bytes.saturating_add(n);
+                    if pending_first_tx.is_some() && credited_bytes >= expected_first_credit {
+                        if let Some(tx) = pending_first_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = pending_live_rx.take() {
+                            let _ = rx.recv_timeout(Duration::from_secs(5));
                         }
                         let _ = write_fake_frame(
                             &mut stream,
@@ -2569,34 +2646,29 @@ mod tests {
                             FRAME_KIND_FACTS,
                             br#"{"screen":"exact"}"#,
                         );
-                        if let Some(tx) = live_tx {
+                        if !pending_live_output.is_empty()
+                            && !write_fake_frame(
+                                &mut stream,
+                                attach_channel,
+                                FRAME_KIND_DATA,
+                                &pending_live_output,
+                            )
+                        {
+                            return;
+                        }
+                        expected_live_credit =
+                            expected_first_credit.saturating_add(pending_live_output.len());
+                        if pending_live_output.is_empty()
+                            && let Some(tx) = pending_live_tx.take()
+                        {
                             let _ = tx.send(());
                         }
-                    }
-                    _ => return,
-                }
-            } else if frame.channel == attach_channel {
-                let mut guard = state.lock().unwrap();
-                match frame.kind {
-                    FRAME_KIND_CREDIT => {
-                        if frame.payload.len() == 4 {
-                            let n = u32::from_le_bytes([
-                                frame.payload[0],
-                                frame.payload[1],
-                                frame.payload[2],
-                                frame.payload[3],
-                            ]);
-                            guard.received_credits.push(n);
-                        }
-                    }
-                    FRAME_KIND_CLOSE => {
-                        guard.received_close = true;
-                        break;
-                    }
-                    other => {
-                        guard
-                            .received_forbidden_client_frames
-                            .push((frame.channel, other));
+                    } else if pending_first_tx.is_none()
+                        && pending_live_tx.is_some()
+                        && credited_bytes >= expected_live_credit
+                        && let Some(tx) = pending_live_tx.take()
+                    {
+                        let _ = tx.send(());
                     }
                 }
             }
@@ -2661,7 +2733,7 @@ mod tests {
         fake_state.live_trigger_rx = Some(live_trigger_rx);
         fake_state.live_sent_tx = Some(live_sent_tx);
 
-        let server = FakeAttachCoreServer::start("main", fake_state);
+        let mut server = FakeAttachCoreServer::start("main", fake_state);
         let pty = PtyPair::open();
         let orig_termios = pty.termios();
 
@@ -2669,16 +2741,15 @@ mod tests {
         let master_fd = pty.master;
         let driver = thread::spawn(move || {
             first_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("first paint delivered");
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first paint credited");
             // Send regular keystrokes + Ctrl-C while attached: observer must never forward them.
             let noise = b"hello\x03";
             let _ = unsafe { libc::write(master_fd, noise.as_ptr().cast(), noise.len()) };
             live_trigger_tx.send(()).expect("trigger live output");
             live_sent_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("live output sent");
-            thread::sleep(Duration::from_millis(40));
+                .recv_timeout(Duration::from_secs(5))
+                .expect("live output credited");
             // Detach with ctrl+\ (0x1c).
             let detach = [DETACH_KEY];
             let _ = unsafe { libc::write(master_fd, detach.as_ptr().cast(), 1) };
@@ -2704,6 +2775,7 @@ mod tests {
             },
         );
         driver.join().expect("driver thread");
+        server.wait_and_stop();
 
         // 1. Exit status & structured response (text mode puts notice on stderr, no stdout pollution).
         assert_eq!(resp.exit_code, exit_code::OK, "payload={}", resp.payload);
