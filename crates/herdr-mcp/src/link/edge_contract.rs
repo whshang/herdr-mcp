@@ -171,6 +171,8 @@ fn fetch_health_body(health_url: &str) -> Result<String, EdgeContractError> {
     let output = std::process::Command::new("/usr/bin/curl")
         .args([
             "-fsS",
+            "--connect-timeout",
+            "8",
             "--max-time",
             "8",
             "-H",
