@@ -1,0 +1,136 @@
+name: Dev Build
+
+# Fast single-target Linux dev build for live-test iteration.
+#
+# This is NOT a release path. It never publishes, signs, attests, or releases
+# anything, needs no secrets, and runs no tests (PR CI covers those). It exists
+# because `rust-release.yml` costs a full `verify` gate plus six fat-LTO release
+# targets (~25 min) before a Linux binary is available.
+#
+# The build steps below intentionally mirror the `build` job of
+# `rust-release.yml` (same pinned toolchain resolution, same musl
+# prerequisites, same per-target linker env) so the artifact behaves like a
+# release binary apart from the `release-fast` profile (no LTO).
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Rust target to build
+        type: choice
+        required: true
+        default: x86_64-unknown-linux-musl
+        options:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+      ref:
+        description: Git ref to build (branch, tag, or SHA); empty builds the dispatched ref
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # `ubuntu-24.04-arm` is the native aarch64 runner used by the release
+    # matrix in `.github/rust-release-targets.json`; building natively avoids
+    # cross-toolchain drift with the release artifacts.
+    runs-on: ${{ inputs.target == 'aarch64-unknown-linux-musl' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      # Dev builds only warm themselves from the shared compiler cache that
+      # trusted `main` pushes seed; they never write to it.
+      SCCACHE_GHA_RW_MODE: READ_ONLY
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - name: Install Linux musl build prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils musl-tools
+      - name: Install pinned Rust toolchain
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          # `rust-toolchain.toml` is the single source of truth for the channel.
+          toolchain="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1)"
+          if [ -z "$toolchain" ]; then
+            echo 'rust-toolchain.toml does not declare a channel' >&2
+            exit 1
+          fi
+          rustup toolchain install "$toolchain" --profile minimal --target "$TARGET"
+      - name: Cache Cargo registry and git db
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: dev-build-${{ inputs.target }}
+          cache-targets: "false"
+          save-if: false
+      - name: Configure Rust compiler cache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Build release-fast binary
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          # `inputs.ref` may point away from the dispatched ref, so the build
+          # identity comes from the checked-out tree, never from `github.sha`.
+          export HERDR_MCP_BUILD_COMMIT="$(git rev-parse HEAD)"
+          case "$TARGET" in
+            x86_64-unknown-linux-musl)
+              export CC_x86_64_unknown_linux_musl=musl-gcc
+              export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+              ;;
+            aarch64-unknown-linux-musl)
+              export CC_aarch64_unknown_linux_musl=musl-gcc
+              export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+              ;;
+            *)
+              echo "unsupported target: $TARGET" >&2
+              exit 1
+              ;;
+          esac
+          cargo build --locked --profile release-fast --bin herdr-mcp --target "$TARGET"
+      - name: Stage dev artifact with checksum
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target }}
+          REF: ${{ inputs.ref || github.ref }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          VERSION="$(awk -F'"' '/^version = / { print $2; exit }' crates/herdr-mcp/Cargo.toml)"
+          asset="herdr-mcp-${VERSION}-${TARGET}"
+          mkdir -p dev-assets
+          cp "target/${TARGET}/release-fast/herdr-mcp" "dev-assets/$asset"
+          chmod 755 "dev-assets/$asset"
+          "$PWD/dev-assets/$asset" --version
+          if readelf -l "dev-assets/$asset" | grep -q 'Requesting program interpreter'; then
+            echo "dev artifact unexpectedly requires a dynamic program interpreter" >&2
+            exit 1
+          fi
+          ( cd dev-assets && sha256sum "$asset" > "$asset.sha256" )
+          {
+            echo "### Dev build"
+            echo
+            echo "- target: \`${TARGET}\`"
+            echo "- profile: \`release-fast\` (fat LTO disabled; never ship this binary)"
+            echo "- commit: \`${commit}\`"
+            echo "- ref: \`${REF}\`"
+            echo
+            cat "dev-assets/$asset.sha256"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: herdr-mcp-${{ inputs.target }}
+          path: dev-assets/*
+          retention-days: 3
+          if-no-files-found: error
