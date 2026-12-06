@@ -781,14 +781,25 @@ mod macos {
         } else {
             None
         };
-        let user_cli = if paths.instance.is_default() {
-            preflight_user_cli(&home, &safe_config)?
+        let (user_cli, hm_cli) = if paths.instance.is_default() {
+            (
+                preflight_user_cli_path(crate::user_cli::user_cli_path(&home), &safe_config)?,
+                preflight_user_cli_path(crate::user_cli::hm_cli_path(&home), &safe_config)?,
+            )
         } else {
-            UserCliPlan {
-                path: crate::user_cli::user_cli_path(&home),
-                disposition: UserCliDisposition::Absent,
-            }
+            (
+                UserCliPlan {
+                    path: crate::user_cli::user_cli_path(&home),
+                    disposition: UserCliDisposition::Absent,
+                },
+                UserCliPlan {
+                    path: crate::user_cli::hm_cli_path(&home),
+                    disposition: UserCliDisposition::Absent,
+                },
+            )
         };
+        let user_cli_owned = user_cli.disposition == UserCliDisposition::Owned
+            || hm_cli.disposition == UserCliDisposition::Owned;
         let config_present = path_present(&safe_config);
         let installation_identity_present = if existing_journal.is_none() {
             read_installation_identity(&safe_config, &paths.instance)?.is_some()
@@ -811,9 +822,7 @@ mod macos {
                         .to_owned(),
                 );
             }
-            if phase_done(journal, PHASE_USER_CLI)
-                && user_cli.disposition == UserCliDisposition::Owned
-            {
+            if phase_done(journal, PHASE_USER_CLI) && user_cli_owned {
                 return Err(
                     "the managed user CLI reappeared after its product-uninstall phase completed; refusing to remove a new entrypoint"
                         .to_owned(),
@@ -841,7 +850,7 @@ mod macos {
             if native_host_snapshot.is_some() {
                 ownership_proof.push("owned-native-host".to_owned());
             }
-            if user_cli.disposition == UserCliDisposition::Owned {
+            if user_cli_owned {
                 ownership_proof.push("owned-user-cli".to_owned());
             }
         }
@@ -857,7 +866,7 @@ mod macos {
             || scheduler_present
             || launch_agents.iter().any(|plan| plan.present)
             || native_host_snapshot.is_some()
-            || user_cli.disposition == UserCliDisposition::Owned;
+            || user_cli_owned;
         if !work_needed {
             print_uninstall_result(
                 &paths,
@@ -950,9 +959,10 @@ mod macos {
         };
 
         let user_cli_removed = if !phase_done(&journal, PHASE_USER_CLI) {
-            let removed = remove_user_cli_if_owned(&user_cli)?;
+            let removed_herdr = remove_user_cli_if_owned(&user_cli)?;
+            let removed_hm = remove_user_cli_if_owned(&hm_cli)?;
             mark_phase(&safe_config, &mut journal, PHASE_USER_CLI)?;
-            removed
+            removed_herdr || removed_hm
         } else {
             false
         };
@@ -1437,8 +1447,7 @@ mod macos {
         })
     }
 
-    fn preflight_user_cli(home: &Path, config_dir: &Path) -> Result<UserCliPlan, String> {
-        let path = crate::user_cli::user_cli_path(home);
+    fn preflight_user_cli_path(path: PathBuf, config_dir: &Path) -> Result<UserCliPlan, String> {
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
