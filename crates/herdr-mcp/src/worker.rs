@@ -5365,12 +5365,58 @@ fn validate_pairing_id(value: &str) -> Result<(), String> {
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const INVALID_PAIRING_CODE_ERROR: &str = "pairing code must be exactly six decimal digits";
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn validate_pairing_code(value: &str) -> Result<(), String> {
     if value.len() == 6 && value.chars().all(|ch| ch.is_ascii_digit()) {
         Ok(())
     } else {
-        Err("pairing code must be exactly six decimal digits".to_owned())
+        Err(INVALID_PAIRING_CODE_ERROR.to_owned())
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn normalize_pairing_code_input(raw: &str) -> Result<String, String> {
+    const BRACKETED_PASTE_START: &str = "\x1b[200~";
+    const BRACKETED_PASTE_END: &str = "\x1b[201~";
+
+    let mut normalized = String::with_capacity(6);
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix(BRACKETED_PASTE_START) {
+            rest = after;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix(BRACKETED_PASTE_END) {
+            rest = after;
+            continue;
+        }
+        let mut chars = rest.chars();
+        let Some(ch) = chars.next() else {
+            break;
+        };
+        rest = chars.as_str();
+        if ch.is_ascii_whitespace() || matches!(ch, '\u{00A0}' | '\u{3000}') {
+            continue;
+        }
+        let digit = match ch {
+            '0'..='9' => ch,
+            '\u{FF10}'..='\u{FF19}' => {
+                let offset = (ch as u32 - '\u{FF10}' as u32) as u8;
+                char::from(b'0' + offset)
+            }
+            _ => return Err(INVALID_PAIRING_CODE_ERROR.to_owned()),
+        };
+        if normalized.len() >= 6 {
+            return Err(INVALID_PAIRING_CODE_ERROR.to_owned());
+        }
+        normalized.push(digit);
+    }
+    validate_pairing_code(&normalized)?;
+    Ok(normalized)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
@@ -5418,9 +5464,7 @@ fn read_pairing_code_from<R: BufRead>(reader: &mut R) -> Result<String, String> 
     reader
         .read_line(&mut line)
         .map_err(|error| format!("cannot read pairing code: {error}"))?;
-    let code = line.trim();
-    validate_pairing_code(code)?;
-    Ok(code.to_owned())
+    normalize_pairing_code_input(&line)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -6461,6 +6505,129 @@ mod tests {
 
         let mut short = std::io::Cursor::new(b"123\n".to_vec());
         assert!(read_pairing_code_from(&mut short).is_err());
+    }
+
+    #[test]
+    fn worker_connect_normalizes_pasted_spaced_and_fullwidth_pairing_codes() {
+        let config = Config::default();
+        let paths = RuntimePaths {
+            config_dir: env::temp_dir(),
+            config_file: env::temp_dir().join("herdr-worker-paste-ok.toml"),
+            dev_state_dir: env::temp_dir().join("herdr-worker-paste-ok-dev"),
+            herdr_socket: None,
+            instance: InstanceId::default_instance(),
+        };
+        let cases = [
+            ("bracketed paste with CR", "\x1b[200~192815\x1b[201~\r"),
+            (
+                "bracketed paste with trailing newline before end marker",
+                "\x1b[200~192815\n\x1b[201~",
+            ),
+            ("spaced display format", "192 815\n"),
+            ("nbsp separated", "192\u{00A0}815\n"),
+            ("full-width digits", "１９２８１５\n"),
+            (
+                "full-width digits with ideographic space",
+                "１９２\u{3000}８１５\n",
+            ),
+            ("trailing crlf", "192815\r\n"),
+            (
+                "bracketed paste with tabs spaces and crlf",
+                " \x1b[200~ 192\t815 \x1b[201~\r\n",
+            ),
+        ];
+
+        for (label, raw) in cases {
+            let received = std::cell::RefCell::new(None::<String>);
+            let result = connect_existing_worker_flow(
+                &paths,
+                "https://edge.example/pair#pair_dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                Some("paste-device"),
+                &config,
+                || panic!("fresh connect must not query inventory"),
+                || {
+                    let mut cursor = std::io::Cursor::new(raw.as_bytes().to_vec());
+                    read_pairing_code_from(&mut cursor)
+                },
+                |_, _, _, code, _| {
+                    *received.borrow_mut() = Some(code.to_owned());
+                    Ok(ExitCode::SUCCESS)
+                },
+            );
+            assert_eq!(
+                result,
+                Ok(ExitCode::SUCCESS),
+                "case `{label}` should succeed"
+            );
+            assert_eq!(
+                received.borrow().as_deref(),
+                Some("192815"),
+                "case `{label}` must normalize to 6 ASCII digits"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_connect_rejects_malformed_pairing_code_before_network_without_leaking_input() {
+        let config = Config::default();
+        let paths = RuntimePaths {
+            config_dir: env::temp_dir(),
+            config_file: env::temp_dir().join("herdr-worker-paste-err.toml"),
+            dev_state_dir: env::temp_dir().join("herdr-worker-paste-err-dev"),
+            herdr_socket: None,
+            instance: InstanceId::default_instance(),
+        };
+        let cases = [
+            ("empty", "\n", ""),
+            ("whitespace only", " \t\r\n", ""),
+            ("too short", "19281\n", "19281"),
+            ("too long", "1928159\n", "1928159"),
+            ("hyphenated", "192-815\n", "192"),
+            ("ascii letter", "19281a\n", "19281"),
+            ("full-width letter", "１９２８１ａ\n", "１９２"),
+            ("unknown escape arrow", "\x1b[A192815\n", "192815"),
+            ("unknown paste marker", "\x1b[202~192815\n", "192815"),
+            ("truncated paste marker", "\x1b[200192815\n", "192815"),
+            (
+                "nested spoofed marker",
+                "\x1b[2\x1b[200~00~192815\n",
+                "192815",
+            ),
+            ("control backspace", "192\x08815\n", "192"),
+            ("control del", "192\x7f815\n", "192"),
+        ];
+
+        for (label, raw, secret_fragment) in cases {
+            let network_calls = std::cell::Cell::new(0_usize);
+            let error = connect_existing_worker_flow(
+                &paths,
+                "https://edge.example/pair#pair_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                Some("paste-device"),
+                &config,
+                || panic!("fresh connect must not query inventory"),
+                || {
+                    let mut cursor = std::io::Cursor::new(raw.as_bytes().to_vec());
+                    read_pairing_code_from(&mut cursor)
+                },
+                |_, _, _, _, _| {
+                    network_calls.set(network_calls.get() + 1);
+                    Ok(ExitCode::SUCCESS)
+                },
+            )
+            .expect_err(&format!("case `{label}` must fail locally"));
+
+            assert_eq!(
+                network_calls.get(),
+                0,
+                "case `{label}` must reject locally before any network request"
+            );
+            if !secret_fragment.is_empty() {
+                assert!(
+                    !error.contains(secret_fragment),
+                    "case `{label}` error must not leak code input"
+                );
+            }
+        }
     }
 
     #[test]
