@@ -1,12 +1,15 @@
-//! Tailnet direct observe-only `hm attach` server (`POST /attach/stream`, H1-A3).
+//! Tailnet direct `hm attach` server (`POST /attach/stream`, H1-A3 observer & H1-A4 writer).
 //!
 //! Relays existing Herdr Core attach frames (9-byte header + payload, same codec
 //! as `hm_attach.rs`) over the upgraded TCP stream: no parallel wire format and
 //! no extra checksum layer over TCP. Shares `BoundedTailnetListener` connection
 //! budget while owning independent idle (5m) and max (30m) lifetimes, 30s WhoIs
 //! re-verify, instant revocation wake + pre-send admission fence, generation
-//! fence, credit backpressure with bounded buffers, strict observe filtering
-//! (`CREDIT`/`CLOSE` only), and payload-free audit logging.
+//! fence, credit backpressure with bounded buffers, observe-only filtering
+//! (`CREDIT`/`CLOSE` only), and receipt-gated single-writer mode (`DATA`/`RESIZE`
+//! under global write kill switch, explicit submit/interrupt gates, hard input
+//! frame/rate/burst/queue/total caps, no truncation, no replay) with payload-free
+//! audit logging.
 
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
@@ -18,11 +21,14 @@ use super::tailnet::{
 use crate::core_terminal::CoreEndpointConfig;
 #[cfg(unix)]
 use crate::hm_attach::{
-    AttachError, CoreAttachTarget, FRAME_KIND_AUTOMATIC_INPUT, FRAME_KIND_CLOSE, FRAME_KIND_CREDIT,
-    FRAME_KIND_DATA, FRAME_KIND_FACTS, FRAME_KIND_FOCUS, FRAME_KIND_RESIZE, FrameDecoder,
-    HM_ATTACH_MAX_HISTORY, encode_credit_payload, encode_frame, parse_resize_payload,
+    AttachError, ControlKeyGateViolation, CoreAttachTarget, FRAME_KIND_AUTOMATIC_INPUT,
+    FRAME_KIND_CLOSE, FRAME_KIND_CREDIT, FRAME_KIND_DATA, FRAME_KIND_FACTS, FRAME_KIND_FOCUS,
+    FRAME_KIND_RESIZE, FrameDecoder, HM_ATTACH_MAX_HISTORY, MAX_WRITER_INPUT_FRAME_BYTES,
+    detect_unconfirmed_control_bytes, encode_credit_payload, encode_frame, parse_resize_payload,
     sanitize_for_message,
 };
+#[cfg(unix)]
+use crate::hm_attach::{TailnetCoreOpenOpts, WriterInputRateLimiter, WriterLeaseGuard};
 use crate::tailnet_auth::VerifiedTailnetPeer;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode as SC};
 use base64::Engine as _;
@@ -31,7 +37,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 
@@ -41,6 +47,8 @@ pub(crate) const ATTACH_HEADER_SESSION: &str = "x-herdr-attach-session";
 pub(crate) const TAILNET_ATTACH_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub(crate) const TAILNET_ATTACH_MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
 pub(crate) const ATTACH_DEFAULT_CREDIT_WINDOW: u32 = 128 * 1024;
+#[cfg(unix)]
+const TAILNET_ATTACH_WRITE_KILL_SWITCH_ENV: &str = "HERDR_MCP_TAILNET_ATTACH_WRITE";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -50,29 +58,90 @@ const MAX_FRAME_PAYLOAD: usize = 64 * 1024;
 const MAX_PENDING_BUFFER: usize = 256 * 1024;
 #[cfg(unix)]
 const MAX_CREDIT_WINDOW: u32 = 256 * 1024;
-const MAX_AUDIT_EVENTS: usize = 256;
+#[cfg(unix)]
+const MAX_WRITER_INPUT_QUEUE_DEPTH: usize = 32;
+#[cfg(unix)]
+const MAX_WRITER_INPUT_QUEUE_BYTES: usize = 32 * 1024;
+const MAX_AUDIT_EVENTS: usize = 512;
 
-#[derive(Clone, Default)]
-pub(crate) struct TailnetAttachAuditLog(Arc<Mutex<VecDeque<Value>>>);
+#[derive(Clone)]
+pub(crate) struct TailnetAttachAuditLog {
+    events: Arc<Mutex<VecDeque<Value>>>,
+    write_enabled: Arc<watch::Sender<bool>>,
+}
+impl Default for TailnetAttachAuditLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl TailnetAttachAuditLog {
     pub(crate) fn new() -> Self {
-        Self::default()
+        let (tx, _) = watch::channel(true);
+        Self {
+            events: Arc::new(Mutex::new(VecDeque::new())),
+            write_enabled: Arc::new(tx),
+        }
     }
     pub(crate) fn record(&self, event: Value) {
-        if let Ok(mut g) = self.0.lock() {
+        if let Ok(mut g) = self.events.lock() {
             if g.len() >= MAX_AUDIT_EVENTS {
                 g.pop_front();
             }
             g.push_back(event);
         }
     }
+    pub(crate) fn write_enabled(&self) -> bool {
+        *self.write_enabled.borrow()
+    }
+    pub(crate) fn subscribe_write_enabled(&self) -> watch::Receiver<bool> {
+        self.write_enabled.subscribe()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_write_enabled(&self, enabled: bool) {
+        self.write_enabled.send_replace(enabled);
+    }
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Vec<Value> {
-        self.0
+        self.events
             .lock()
             .map(|g| g.iter().cloned().collect())
             .unwrap_or_default()
     }
+}
+
+/// Global write kill switch for tailnet direct attach writes:
+/// - Refuses when `HERDR_MCP_READONLY=1` (`readonly_mode`).
+/// - Refuses fail-closed when `HERDR_MCP_TAILNET_ATTACH_WRITE` is set to anything
+///   other than `1`/`true`/`on`, or when the runtime kill switch is toggled off.
+#[cfg(unix)]
+fn check_global_write_kill_switch(
+    st: &TailnetAppState,
+) -> Result<(), (SC, &'static str, &'static str)> {
+    if crate::mutation::check_global("herdr_mcp.terminal.attach").is_err() {
+        return Err((
+            SC::FORBIDDEN,
+            "readonly_mode",
+            "HERDR_MCP_READONLY=1 — all mutating operations are disabled",
+        ));
+    }
+    if let Ok(raw) = std::env::var(TAILNET_ATTACH_WRITE_KILL_SWITCH_ENV) {
+        let norm = raw.trim().to_ascii_lowercase();
+        if !matches!(norm.as_str(), "1" | "true" | "on") {
+            return Err((
+                SC::FORBIDDEN,
+                "write_refused",
+                "tailnet attach write is disabled by global write kill switch",
+            ));
+        }
+    }
+    if !st.attach_audit.write_enabled() {
+        return Err((
+            SC::FORBIDDEN,
+            "write_refused",
+            "tailnet attach write is disabled by global write kill switch",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn find_http_head_end(buf: &[u8]) -> Option<(usize, usize)> {
@@ -120,9 +189,16 @@ fn from_attach_err(err: AttachError) -> HttpErr {
     let i = *err.0;
     let st = match i.code.as_str() {
         "not_found" => SC::NOT_FOUND,
-        "finished" | "stale_generation" => SC::CONFLICT,
-        "unavailable" | "herdr_core_unreachable" | "core_timeout" => SC::SERVICE_UNAVAILABLE,
-        "herdr_core_peer_uid_mismatch" => SC::FORBIDDEN,
+        "finished" | "stale_generation" | "attach_writer_busy" => SC::CONFLICT,
+        "unavailable" | "herdr_core_unreachable" | "core_timeout" | "state_store_unavailable" => {
+            SC::SERVICE_UNAVAILABLE
+        }
+        "creation_receipt_missing"
+        | "readonly_mode"
+        | "write_refused"
+        | "submit_key_authorization_required"
+        | "interrupt_key_authorization_required"
+        | "herdr_core_peer_uid_mismatch" => SC::FORBIDDEN,
         "runtime_capability_unsupported" | "needs_framed" | "unsupported_generation" => {
             SC::NOT_IMPLEMENTED
         }
@@ -130,7 +206,12 @@ fn from_attach_err(err: AttachError) -> HttpErr {
     };
     let mut he = herr(st, &i.code, i.message);
     if let Some(o) = he.1.as_object_mut() {
+        o.insert(
+            "delivery_state".into(),
+            Value::String(i.delivery_state.into()),
+        );
         for (k, v) in [
+            ("next_step", i.next_step),
             ("endpoint_identity", i.endpoint_identity),
             ("endpoint_generation", i.endpoint_generation),
             ("object_generation", i.object_generation),
@@ -285,11 +366,43 @@ async fn read_upgrade_req(s: &mut TailnetStream) -> HRes<(HeaderMap, Vec<u8>, Ve
 }
 
 #[cfg(unix)]
+fn resolve_state_db_path(st: &TailnetAppState) -> HRes<PathBuf> {
+    st.app
+        .state_store
+        .lock()
+        .ok()
+        .and_then(|g| g.path().map(std::path::Path::to_path_buf))
+        .ok_or_else(|| {
+            herr(
+                SC::SERVICE_UNAVAILABLE,
+                "state_store_unavailable",
+                "target runtime durable state store path unavailable",
+            )
+        })
+}
+
+#[cfg(unix)]
+fn generate_stream_id() -> HRes<String> {
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw)
+        .map_err(|e| herr(SC::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()))?;
+    Ok(format!(
+        "astrm_{}",
+        raw.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    ))
+}
+
+#[cfg(unix)]
 struct ActiveAttach {
     peer: VerifiedTailnetPeer,
     token: String,
     caller_id: String,
     target_id: String,
+    write_mode: bool,
+    allow_submit: bool,
+    allow_interrupt: bool,
+    receipt_op_id: Option<String>,
+    writer_lease: Option<WriterLeaseGuard>,
     core: tokio::net::UnixStream,
     core_dec: FrameDecoder,
     ch: u32,
@@ -342,13 +455,34 @@ async fn accept_attach_upgrade(
         return rej(SC::FORBIDDEN, "target_device_mismatch", "target mismatch");
     }
     let core_ref = hs["core_ref"].as_str().map(str::to_owned);
-    if hs["observe"].as_bool() != Some(true) {
+    let observe_req = hs["observe"].as_bool();
+    let write_req = hs["write"].as_bool().unwrap_or(false);
+    let allow_submit = hs["allow_submit"].as_bool().unwrap_or(false);
+    let allow_interrupt = hs["allow_interrupt"].as_bool().unwrap_or(false);
+    let write_mode = match (observe_req, write_req) {
+        (Some(true), false) if !allow_submit && !allow_interrupt => false,
+        (Some(false), true) => true,
+        _ => {
+            st.attach_audit.record(json!({
+                "at_ms": epoch_ms(), "event": "write_refused", "caller_device_id": adm.caller_device_id,
+                "target_device_id": target_id, "transport": "tailnet_direct", "mode": "observe",
+                "terminal_ref": core_ref, "reason": "write_refused", "delivery_state": "not_delivered",
+            }));
+            return rej(
+                SC::FORBIDDEN,
+                "write_refused",
+                "specify observe=true (read-only) or observe=false with write=true",
+            );
+        }
+    };
+    let mode_str = if write_mode { "write" } else { "observe" };
+    if write_mode && let Err((sc, code, msg)) = check_global_write_kill_switch(st) {
         st.attach_audit.record(json!({
             "at_ms": epoch_ms(), "event": "write_refused", "caller_device_id": adm.caller_device_id,
-            "target_device_id": target_id, "transport": "tailnet_direct", "mode": "observe",
-            "terminal_ref": core_ref, "reason": "write_refused", "delivery_state": "not_delivered",
+            "target_device_id": target_id, "transport": "tailnet_direct", "mode": mode_str,
+            "terminal_ref": core_ref, "reason": code, "delivery_state": "not_delivered",
         }));
-        return rej(SC::FORBIDDEN, "write_refused", "observe=true only");
+        return rej(sc, code, msg);
     }
     let term = hs["terminal"].as_str().unwrap_or("");
     let hist = hs["history"].as_u64().unwrap_or(0);
@@ -371,7 +505,7 @@ async fn accept_attach_upgrade(
     if bad_p {
         return rej(SC::BAD_REQUEST, "invalid_argument", "params out of bounds");
     }
-    let target = if let Some(raw) = core_ref {
+    let target = if let Some(raw) = core_ref.clone() {
         match crate::core_terminal::parse_core_terminal_ref(&raw) {
             Ok(parsed) if !parsed.address.contains('/') => CoreAttachTarget::Ref { raw, parsed },
             _ => return rej(SC::BAD_REQUEST, "invalid_target", "bad core_ref_v1"),
@@ -383,11 +517,29 @@ async fn accept_attach_upgrade(
         }
     };
     let sock = resolve_core_socket(st)?;
+    let state_db_path = if write_mode {
+        Some(resolve_state_db_path(st)?)
+    } else {
+        None
+    };
+    let sid = generate_stream_id()?;
     let exp_gen = hs["expected_generation"].as_str().map(str::to_owned);
-    let opened = tokio::task::spawn_blocking(move || {
-        crate::hm_attach::open_local_core_observe_for_tailnet(
-            &sock, target, exp_gen, hist, cols, rows,
-        )
+    let open_opts = TailnetCoreOpenOpts {
+        target,
+        expected_generation: exp_gen,
+        write: write_mode,
+        allow_submit,
+        allow_interrupt,
+        history: hist,
+        cols,
+        rows,
+        state_db_path,
+        stream_id: Some(sid.clone()),
+        caller_id: adm.caller_device_id.clone(),
+        target_device_id: target_id.clone(),
+    };
+    let mut opened = tokio::task::spawn_blocking(move || {
+        crate::hm_attach::open_local_core_for_tailnet(&sock, open_opts)
     })
     .await
     .map_err(|_| {
@@ -397,29 +549,51 @@ async fn accept_attach_upgrade(
             "Core open failed",
         )
     })?
-    .map_err(from_attach_err)?;
+    .map_err(|e| {
+        if write_mode {
+            st.attach_audit.record(json!({
+                "at_ms": epoch_ms(), "event": "write_refused", "caller_device_id": adm.caller_device_id,
+                "target_device_id": target_id, "transport": "tailnet_direct", "mode": mode_str,
+                "terminal_ref": core_ref, "stream_id": sid, "reason": e.0.code,
+                "delivery_state": e.0.delivery_state,
+            }));
+        }
+        from_attach_err(e)
+    })?;
 
-    let mut core = tokio::net::UnixStream::from_std(opened.session.stream)
-        .map_err(|e| herr(SC::BAD_GATEWAY, "herdr_core_transport_error", e.to_string()))?;
+    let mut core = match tokio::net::UnixStream::from_std(opened.session.stream) {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(lease) = opened.writer_lease.as_mut() {
+                lease.release();
+            }
+            return Err(herr(
+                SC::BAD_GATEWAY,
+                "herdr_core_transport_error",
+                e.to_string(),
+            ));
+        }
+    };
     let ch = opened.channel;
     if let Err(err) = st.admission.admit_request(&token, &cur) {
+        if let Some(lease) = opened.writer_lease.as_mut() {
+            lease.release();
+        }
         close_core(&mut core, ch).await;
         let (sc, c, m) = err.status_and_code();
         return Err(herr(sc, c, m));
     }
-    let mut raw = [0u8; 16];
-    if let Err(e) = getrandom::fill(&mut raw) {
+    if write_mode && let Err((sc, code, msg)) = check_global_write_kill_switch(st) {
+        if let Some(lease) = opened.writer_lease.as_mut() {
+            lease.release();
+        }
         close_core(&mut core, ch).await;
-        return Err(herr(
-            SC::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            e.to_string(),
-        ));
+        return rej(sc, code, msg);
     }
-    let sid = format!(
-        "astrm_{}",
-        raw.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    );
+    let receipt_op_id = opened
+        .writer_lease
+        .as_ref()
+        .map(|l| l.creation_receipt_op_id().to_owned());
     let (ep_id, ep_gen) = (
         opened.session.endpoint_identity,
         opened.session.endpoint_generation,
@@ -429,6 +603,8 @@ async fn accept_attach_upgrade(
     let tref = format!("core_ref_v1|core|{ep_id}|{ep_gen}|{addr_s}|{cms}");
     let meta = json!({
         "stream_id": sid, "target_device_id": target_id, "caller_device_id": adm.caller_device_id,
+        "mode": mode_str, "write": write_mode, "allow_submit": allow_submit,
+        "allow_interrupt": allow_interrupt, "creation_receipt_op_id": receipt_op_id,
         "address": addr_s, "terminal_ref": tref, "endpoint_identity": ep_id,
         "endpoint_generation": ep_gen, "object_generation": obj_gen, "channel": ch,
         "remote_cols": opened.facts.cols, "remote_rows": opened.facts.rows,
@@ -446,6 +622,9 @@ async fn accept_attach_upgrade(
         "HTTP/1.1 101 Switching Protocols\r\nupgrade: {ATTACH_UPGRADE_PROTOCOL}\r\nconnection: Upgrade\r\n{gh}{ATTACH_HEADER_SESSION}: {b64}\r\n\r\n"
     );
     if write_bounded(s, resp.as_bytes()).await.is_err() {
+        if let Some(lease) = opened.writer_lease.as_mut() {
+            lease.release();
+        }
         close_core(&mut core, ch).await;
         return rej(SC::BAD_GATEWAY, "stream_write_error", "101 write failed");
     }
@@ -457,6 +636,11 @@ async fn accept_attach_upgrade(
         token,
         caller_id,
         target_id,
+        write_mode,
+        allow_submit,
+        allow_interrupt,
+        receipt_op_id,
+        writer_lease: opened.writer_lease,
         core,
         core_dec,
         ch,
@@ -499,12 +683,109 @@ fn fail(c: &str, m: &str, d: &'static str) -> Close {
     Close::Fail(None, c.into(), m.into(), d)
 }
 #[cfg(unix)]
+fn fail_aud_deliv(e: &'static str, c: &str, m: &str, d: &'static str) -> Close {
+    Close::Fail(Some(e), c.into(), m.into(), d)
+}
+#[cfg(unix)]
 fn fail_aud(e: &'static str, c: &str, m: &str) -> Close {
-    Close::Fail(Some(e), c.into(), m.into(), "not_delivered")
+    fail_aud_deliv(e, c, m, "not_delivered")
 }
 #[cfg(unix)]
 fn proto(m: &str) -> Close {
     fail_aud("protocol_violation", "protocol_violation", m)
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct StreamCounters {
+    output_frames: u64,
+    output_bytes: u64,
+    credit_frames: u64,
+    resize_frames: u64,
+    facts_frames: u64,
+    input_frames: u64,
+    input_bytes: u64,
+    client_resize_frames: u64,
+    refused_input_frames: u64,
+}
+
+#[cfg(unix)]
+async fn write_core_bounded(core: &mut tokio::net::UnixStream, bytes: &[u8]) -> Result<(), ()> {
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        core.write_all(bytes).await?;
+        core.flush().await
+    })
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())
+}
+
+#[cfg(unix)]
+fn check_write_gates(
+    a: &ActiveAttach,
+    state: &TailnetAppState,
+    c: &mut StreamCounters,
+) -> Result<(), Close> {
+    let deliv = if c.input_frames > 0 {
+        "unknown"
+    } else {
+        "not_delivered"
+    };
+    if let Err(e) = state.admission.admit_request(&a.token, &a.peer) {
+        let (_, code, msg) = e.status_and_code();
+        return Err(fail_aud_deliv("revoked", code, msg, deliv));
+    }
+    if let Err((_, code, msg)) = check_global_write_kill_switch(state) {
+        c.refused_input_frames += 1;
+        return Err(fail_aud_deliv("input_frame_refused", code, msg, deliv));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn flush_pending_input(
+    a: &mut ActiveAttach,
+    state: &TailnetAppState,
+    pend_in: &mut VecDeque<(u8, Vec<u8>)>,
+    pend_in_bytes: &mut usize,
+    c: &mut StreamCounters,
+    emit: &(dyn Fn(&str, &str, &str, &StreamCounters) + Sync),
+) -> Result<bool, Close> {
+    let mut active = false;
+    while let Some((kind, payload)) = pend_in.pop_front() {
+        if kind == FRAME_KIND_DATA {
+            *pend_in_bytes = pend_in_bytes.saturating_sub(payload.len());
+        }
+        check_write_gates(a, state, c)?;
+        if let Some(lease) = a.writer_lease.as_mut()
+            && let Err(e) = lease.renew_if_needed(Instant::now())
+        {
+            let deliv = if c.input_frames > 0 {
+                "unknown"
+            } else {
+                "not_delivered"
+            };
+            return Err(fail_aud_deliv("lease_lost", &e.0.code, &e.0.message, deliv));
+        }
+        let enc = encode_frame(a.ch, kind, &payload).expect("bounded input frame");
+        if write_core_bounded(&mut a.core, &enc).await.is_err() {
+            return Err(fail(
+                "herdr_core_transport_error",
+                "Core input write failed; no keystrokes replayed",
+                "unknown",
+            ));
+        }
+        if kind == FRAME_KIND_DATA {
+            c.input_frames += 1;
+            c.input_bytes += payload.len() as u64;
+            emit("input_frame_accepted", "ok", "delivered", c);
+        } else if kind == FRAME_KIND_RESIZE {
+            c.client_resize_frames += 1;
+            emit("resize_accepted", "ok", "delivered", c);
+        }
+        active = true;
+    }
+    Ok(active)
 }
 
 #[cfg(unix)]
@@ -560,18 +841,22 @@ async fn reverify_whois(
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 async fn send_f(
     s: &mut TailnetStream,
     st: &TailnetAppState,
-    a: &ActiveAttach,
+    token: &str,
+    peer: &VerifiedTailnetPeer,
+    ch: u32,
     kind: u8,
     payload: &[u8],
+    deliv: &'static str,
 ) -> Result<(), Close> {
-    st.admission.admit_request(&a.token, &a.peer).map_err(|e| {
+    st.admission.admit_request(token, peer).map_err(|e| {
         let (_, c, m) = e.status_and_code();
-        fail_aud("revoked", c, m)
+        fail_aud_deliv("revoked", c, m, deliv)
     })?;
-    let enc = encode_frame(a.ch, kind, payload).expect("bounded frame");
+    let enc = encode_frame(ch, kind, payload).expect("bounded frame");
     write_bounded(s, &enc).await.map_err(Close::WriteErr)
 }
 
@@ -584,30 +869,53 @@ async fn serve_unix_attach(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
     let ch = a.ch;
-    let mut c = [0u64; 5]; // [out_frames, out_bytes, credit_frames, resize_frames, facts_frames]
-    let emit = |ev: &str, reason: &str, deliv: &str, cnt: [u64; 5]| {
-        state.attach_audit.record(json!({
-            "at_ms": epoch_ms(), "event": ev, "caller_device_id": a.caller_id,
-            "target_device_id": a.target_id, "transport": "tailnet_direct", "mode": "observe",
-            "terminal_ref": a.ids[0], "object_generation": a.ids[1], "endpoint_generation": a.ids[2],
-            "stream_id": a.ids[3], "output_frames": cnt[0], "output_bytes": cnt[1],
-            "credit_frames": cnt[2], "resize_frames": cnt[3], "facts_frames": cnt[4],
-            "reason": reason, "delivery_state": deliv,
-        }));
+    let mode_str = if a.write_mode { "write" } else { "observe" };
+    let mut c = StreamCounters::default();
+    let emit = {
+        let (caller_id, target_id, ids, receipt_op_id) = (
+            a.caller_id.clone(),
+            a.target_id.clone(),
+            a.ids.clone(),
+            a.receipt_op_id.clone(),
+        );
+        let (allow_submit, allow_interrupt) = (a.allow_submit, a.allow_interrupt);
+        move |ev: &str, reason: &str, deliv: &str, cnt: &StreamCounters| {
+            state.attach_audit.record(json!({
+                "at_ms": epoch_ms(), "event": ev, "caller_device_id": caller_id,
+                "target_device_id": target_id, "transport": "tailnet_direct", "mode": mode_str,
+                "allow_submit": allow_submit, "allow_interrupt": allow_interrupt,
+                "creation_receipt_op_id": receipt_op_id,
+                "terminal_ref": ids[0], "object_generation": ids[1], "endpoint_generation": ids[2],
+                "stream_id": ids[3], "output_frames": cnt.output_frames,
+                "output_bytes": cnt.output_bytes, "credit_frames": cnt.credit_frames,
+                "resize_frames": cnt.resize_frames, "facts_frames": cnt.facts_frames,
+                "input_frames": cnt.input_frames, "input_bytes": cnt.input_bytes,
+                "client_resize_frames": cnt.client_resize_frames,
+                "refused_input_frames": cnt.refused_input_frames,
+                "reason": reason, "delivery_state": deliv,
+            }));
+        }
     };
-    emit("attach_start", "opened", "delivered", c);
+    emit("attach_start", "opened", "delivered", &c);
+    if a.write_mode {
+        emit("lease_acquired", "acquired", "delivered", &c);
+    }
 
     let mut c_dec = FrameDecoder::default();
     if !a.leftover.is_empty() {
         c_dec.push(&a.leftover);
     }
     let (mut pend_out, mut pend_ctl) = (VecDeque::<u8>::new(), VecDeque::<(u8, Vec<u8>)>::new());
+    let (mut pend_in, mut pend_in_bytes) = (VecDeque::<(u8, Vec<u8>)>::new(), 0usize);
+    let mut rate_limiter =
+        WriterInputRateLimiter::new_at_ms(state.admission.clock().monotonic_ms());
     let (mut core_closed, mut credit) = (false, a.init_credit);
     let mut rev_rx = state.admission.subscribe_revocation_updates();
+    let mut ks_rx = state.attach_audit.subscribe_write_enabled();
     let mut whois_sleep = timer.sleep(Duration::from_millis(TAILNET_WHOIS_REVERIFY_AGE_MS));
     let mut idle_sleep = timer.sleep(TAILNET_ATTACH_IDLE_TIMEOUT);
     let mut max_sleep = timer.sleep(TAILNET_ATTACH_MAX_LIFETIME);
-    let (mut core_buf, mut client_buf) = ([0u8; 16 * 1024], [0u8; 4 * 1024]);
+    let (mut core_buf, mut client_buf) = ([0u8; 16 * 1024], [0u8; 8 * 1024]);
 
     let outcome: Close = 'stream: loop {
         loop {
@@ -640,153 +948,321 @@ async fn serve_unix_attach(
         }
 
         let mut active = false;
+        let out_deliv = if a.write_mode && c.input_frames > 0 {
+            "unknown"
+        } else {
+            "not_delivered"
+        };
         while let Some((kind, payload)) = pend_ctl.pop_front() {
-            if let Err(cl) = send_f(stream, state, &a, kind, &payload).await {
+            if let Err(cl) = send_f(
+                stream, state, &a.token, &a.peer, ch, kind, &payload, out_deliv,
+            )
+            .await
+            {
                 break 'stream cl;
             }
-            c[if kind == FRAME_KIND_RESIZE { 3 } else { 4 }] += 1;
+            if kind == FRAME_KIND_RESIZE {
+                c.resize_frames += 1;
+            } else {
+                c.facts_frames += 1;
+            }
             active = true;
         }
         while !pend_out.is_empty() && credit > 0 {
             let n = pend_out.len().min(credit).min(MAX_FRAME_PAYLOAD);
             let chunk: Vec<u8> = pend_out.drain(..n).collect();
-            if let Err(cl) = send_f(stream, state, &a, FRAME_KIND_DATA, &chunk).await {
+            if let Err(cl) = send_f(
+                stream,
+                state,
+                &a.token,
+                &a.peer,
+                ch,
+                FRAME_KIND_DATA,
+                &chunk,
+                out_deliv,
+            )
+            .await
+            {
                 break 'stream cl;
             }
             credit -= n;
-            c[0] += 1;
-            c[1] += n as u64;
+            c.output_frames += 1;
+            c.output_bytes += n as u64;
             active = true;
             if let Ok(cr) = u32::try_from(n) {
                 let cf = encode_frame(ch, FRAME_KIND_CREDIT, &encode_credit_payload(cr)).unwrap();
-                if a.core.write_all(&cf).await.is_err() || a.core.flush().await.is_err() {
+                if write_core_bounded(&mut a.core, &cf).await.is_err() {
                     break 'stream fail("herdr_core_transport_error", "Core credit err", "unknown");
                 }
             }
-        }
-        if active {
-            idle_sleep = timer.sleep(TAILNET_ATTACH_IDLE_TIMEOUT);
         }
         if core_closed && pend_out.is_empty() {
             break 'stream Close::Remote;
         }
 
-        // Client -> server: ONLY CREDIT and CLOSE accepted; anything else -> audit + close.
-        match c_dec.next_frame() {
-            Ok(Some(f)) if f.channel == ch && f.kind == FRAME_KIND_CREDIT => {
-                let added = (f.payload.len() == 4)
-                    .then(|| u32::from_le_bytes(f.payload.as_slice().try_into().unwrap()) as usize)
-                    .filter(|&n| n > 0 && credit.saturating_add(n) <= MAX_CREDIT_WINDOW as usize);
-                let Some(added) = added else {
-                    break 'stream proto("bad CREDIT");
-                };
-                credit += added;
-                c[2] += 1;
-                idle_sleep = timer.sleep(TAILNET_ATTACH_IDLE_TIMEOUT);
+        // Client -> server: observe accepts ONLY CREDIT/CLOSE; write accepts CREDIT/CLOSE/DATA/RESIZE
+        // under admission, kill switch, explicit submit/interrupt gates, and hard caps.
+        let mut client_close: Option<String> = None;
+        loop {
+            match c_dec.next_frame() {
+                Ok(Some(f)) if f.channel == ch && f.kind == FRAME_KIND_CREDIT => {
+                    let added = (f.payload.len() == 4)
+                        .then(|| {
+                            u32::from_le_bytes(f.payload.as_slice().try_into().unwrap()) as usize
+                        })
+                        .filter(|&n| {
+                            n > 0 && credit.saturating_add(n) <= MAX_CREDIT_WINDOW as usize
+                        });
+                    let Some(added) = added else {
+                        break 'stream proto("bad CREDIT");
+                    };
+                    credit += added;
+                    c.credit_frames += 1;
+                    active = true;
+                }
+                Ok(Some(f)) if f.channel == ch && f.kind == FRAME_KIND_CLOSE => {
+                    let r = serde_json::from_slice::<Value>(&f.payload)
+                        .ok()
+                        .and_then(|val| val["reason"].as_str().map(sanitize_for_message))
+                        .unwrap_or_else(|| "client_close".to_owned());
+                    client_close = Some(r);
+                    break;
+                }
+                Ok(Some(f)) if a.write_mode && f.channel == ch && f.kind == FRAME_KIND_DATA => {
+                    if let Err(cl) = check_write_gates(&a, state, &mut c) {
+                        break 'stream cl;
+                    }
+                    if f.payload.is_empty() {
+                        continue;
+                    }
+                    if f.payload.len() > MAX_WRITER_INPUT_FRAME_BYTES {
+                        c.refused_input_frames += 1;
+                        break 'stream fail_aud(
+                            "input_frame_refused",
+                            "write_refused",
+                            "input frame exceeds maximum single-frame byte limit; closing without truncating",
+                        );
+                    }
+                    if let Some(v) = detect_unconfirmed_control_bytes(
+                        &f.payload,
+                        a.allow_submit,
+                        a.allow_interrupt,
+                    ) {
+                        c.refused_input_frames += 1;
+                        break 'stream match v {
+                            ControlKeyGateViolation::Interrupt => fail_aud(
+                                "input_frame_refused",
+                                "interrupt_key_authorization_required",
+                                "interrupt key requires explicit allow_interrupt; input was not delivered",
+                            ),
+                            ControlKeyGateViolation::Submit => fail_aud(
+                                "input_frame_refused",
+                                "submit_key_authorization_required",
+                                "submit key requires explicit allow_submit; input was not delivered",
+                            ),
+                        };
+                    }
+                    let now_ms = state.admission.clock().monotonic_ms();
+                    if let Err(reason) = rate_limiter.try_consume_at_ms(f.payload.len(), now_ms) {
+                        c.refused_input_frames += 1;
+                        break 'stream fail_aud(
+                            "input_frame_refused",
+                            "write_refused",
+                            &format!("{reason}; closing without truncating"),
+                        );
+                    }
+                    if pend_in.len() >= MAX_WRITER_INPUT_QUEUE_DEPTH
+                        || pend_in_bytes.saturating_add(f.payload.len())
+                            > MAX_WRITER_INPUT_QUEUE_BYTES
+                    {
+                        c.refused_input_frames += 1;
+                        break 'stream fail_aud(
+                            "input_frame_refused",
+                            "write_refused",
+                            "attach writer input queue depth exceeded; closing without truncating",
+                        );
+                    }
+                    pend_in_bytes += f.payload.len();
+                    pend_in.push_back((FRAME_KIND_DATA, f.payload));
+                }
+                Ok(Some(f)) if a.write_mode && f.channel == ch && f.kind == FRAME_KIND_RESIZE => {
+                    if parse_resize_payload(&f.payload).is_none() {
+                        break 'stream proto("bad RESIZE");
+                    }
+                    if let Err(cl) = check_write_gates(&a, state, &mut c) {
+                        break 'stream cl;
+                    }
+                    if let Some((FRAME_KIND_RESIZE, last)) = pend_in.back_mut() {
+                        *last = f.payload;
+                    } else if pend_in.len() >= MAX_WRITER_INPUT_QUEUE_DEPTH {
+                        c.refused_input_frames += 1;
+                        break 'stream fail_aud(
+                            "input_frame_refused",
+                            "write_refused",
+                            "attach writer input queue depth exceeded",
+                        );
+                    } else {
+                        pend_in.push_back((FRAME_KIND_RESIZE, f.payload));
+                    }
+                }
+                Ok(Some(f)) => {
+                    let inp = matches!(
+                        f.kind,
+                        FRAME_KIND_DATA
+                            | FRAME_KIND_RESIZE
+                            | FRAME_KIND_FOCUS
+                            | FRAME_KIND_AUTOMATIC_INPUT
+                    );
+                    if inp {
+                        c.refused_input_frames += 1;
+                        break 'stream fail_aud(
+                            "input_frame_refused",
+                            "write_refused",
+                            if a.write_mode {
+                                "unsupported client control frame"
+                            } else {
+                                "observe only"
+                            },
+                        );
+                    }
+                    break 'stream proto("bad frame");
+                }
+                Ok(None) => break,
+                Err(e) => break 'stream proto(&e.0.message),
+            }
+        }
+        if !pend_in.is_empty() {
+            match flush_pending_input(
+                &mut a,
+                state,
+                &mut pend_in,
+                &mut pend_in_bytes,
+                &mut c,
+                &emit,
+            )
+            .await
+            {
+                Ok(flushed) => active |= flushed,
+                Err(cl) => break 'stream cl,
+            }
+        }
+        if let Some(r) = client_close {
+            break 'stream Close::Client(r);
+        }
+        if active {
+            idle_sleep = timer.sleep(TAILNET_ATTACH_IDLE_TIMEOUT);
+            if !pend_out.is_empty() && credit > 0 {
                 continue 'stream;
             }
-            Ok(Some(f)) if f.channel == ch && f.kind == FRAME_KIND_CLOSE => {
-                let r = serde_json::from_slice::<Value>(&f.payload)
-                    .ok()
-                    .and_then(|val| val["reason"].as_str().map(sanitize_for_message))
-                    .unwrap_or_else(|| "client_close".to_owned());
-                break 'stream Close::Client(r);
-            }
-            Ok(Some(f)) => {
-                let inp = matches!(
-                    f.kind,
-                    FRAME_KIND_DATA
-                        | FRAME_KIND_RESIZE
-                        | FRAME_KIND_FOCUS
-                        | FRAME_KIND_AUTOMATIC_INPUT
-                );
-                break 'stream if inp {
-                    fail_aud("input_frame_refused", "write_refused", "observe only")
-                } else {
-                    proto("bad frame")
-                };
-            }
-            Ok(None) => {}
-            Err(e) => break 'stream proto(&e.0.message),
         }
 
         let allow_core = !core_closed
             && pend_out.len() < MAX_PENDING_BUFFER
             && (credit > 0 || pend_out.is_empty());
+        let w_deliv = if a.write_mode && c.input_frames > 0 {
+            "unknown"
+        } else {
+            "not_delivered"
+        };
         tokio::select! {
             biased;
             chg = shutdown_rx.changed() => if chg.is_err() || *shutdown_rx.borrow() {
-                break 'stream fail("tailnet_listener_shutdown", "listener shut down", "delivered");
+                break 'stream fail("tailnet_listener_shutdown", "listener shut down", w_deliv);
+            },
+            ks = ks_rx.changed(), if a.write_mode => if ks.is_ok() && !*ks_rx.borrow() {
+                break 'stream fail_aud_deliv(
+                    "write_kill_switch_disabled",
+                    "write_refused",
+                    "tailnet attach write disabled by global kill switch",
+                    w_deliv,
+                );
             },
             rev = rev_rx.changed() => if rev.is_ok()
                 && let Err(e) = state.admission.admit_request(&a.token, &a.peer)
             {
                 let (_, code, msg) = e.status_and_code();
-                break 'stream fail_aud("revoked", code, msg);
+                break 'stream fail_aud_deliv("revoked", code, msg, w_deliv);
             },
             _ = &mut whois_sleep => match reverify_whois(state, &a.peer, &a.token).await {
                 Ok(p) => {
                     a.peer = p;
-                    emit("whois_reverified", "ok", "delivered", c);
+                    if a.write_mode && let Err((_, code, msg)) = check_global_write_kill_switch(state) {
+                        break 'stream fail_aud_deliv("write_kill_switch_disabled", code, msg, w_deliv);
+                    }
+                    emit("whois_reverified", "ok", "delivered", &c);
                     whois_sleep = timer.sleep(Duration::from_millis(TAILNET_WHOIS_REVERIFY_AGE_MS));
                 }
-                Err((code, msg)) => break 'stream fail_aud("revoked", code, msg),
+                Err((code, msg)) => break 'stream fail_aud_deliv("revoked", code, msg, w_deliv),
             },
-            _ = &mut max_sleep => break 'stream fail("stream_max_lifetime", "30m max", "delivered"),
-            _ = &mut idle_sleep => break 'stream fail("stream_idle_timeout", "5m idle", "delivered"),
+            _ = &mut max_sleep => break 'stream fail("stream_max_lifetime", "30m max", if a.write_mode && c.input_frames > 0 { "unknown" } else { "delivered" }),
+            _ = &mut idle_sleep => break 'stream fail("stream_idle_timeout", "5m idle", if a.write_mode && c.input_frames > 0 { "unknown" } else { "delivered" }),
             r = stream.read(&mut client_buf) => match r {
                 Ok(0) => break 'stream Close::Client("client_disconnect".into()),
                 Ok(n) => c_dec.push(&client_buf[..n]),
                 Err(_) => break 'stream Close::WriteErr("client_transport_error"),
             },
             r = a.core.read(&mut core_buf), if allow_core => match r {
-                Ok(0) => break 'stream fail("herdr_core_eof", "Core EOF", "unknown"),
+                Ok(0) => break 'stream fail("herdr_core_eof", "Core EOF", if a.write_mode && c.input_frames > 0 { "unknown" } else { "not_delivered" }),
                 Ok(n) => a.core_dec.push(&core_buf[..n]),
-                Err(_) => break 'stream fail("herdr_core_transport_error", "Core read", "unknown"),
+                Err(_) => break 'stream fail("herdr_core_transport_error", "Core read", if a.write_mode && c.input_frames > 0 { "unknown" } else { "not_delivered" }),
             },
         }
     };
 
+    // Never replay queued unforwarded input frames on teardown.
+    drop(pend_in);
     let (reason, deliv, close_p) = match outcome {
         Close::Remote => ("remote_close".to_owned(), "delivered", Some(Vec::new())),
         Close::Client(r) => (r, "delivered", None),
         Close::WriteErr(r) => (r.to_owned(), "unknown", None),
         Close::Fail(ev, code, msg, deliv) => {
             if let Some(e) = ev {
-                emit(e, &code, deliv, c);
+                emit(e, &code, deliv, &c);
             }
-            let p = serde_json::to_vec(&json!({"reason": code, "code": code, "message": msg}))
-                .unwrap_or_default();
+            let p = serde_json::to_vec(&json!({
+                "reason": code, "code": code, "message": msg, "delivery_state": deliv
+            }))
+            .unwrap_or_default();
             (code, deliv, Some(p))
         }
     };
+    // Release the single-writer lease BEFORE sending CLOSE/FIN to the client so
+    // any sequential writer immediately after client exit observes a free lease.
+    if let Some(mut lease) = a.writer_lease.take() {
+        lease.release();
+        emit("lease_released", &reason, deliv, &c);
+    }
+    close_core(&mut a.core, ch).await;
     if let Some(p) = close_p
         && let Ok(enc) = encode_frame(ch, FRAME_KIND_CLOSE, &p)
     {
         let _ = write_bounded(stream, &enc).await;
     }
-    close_core(&mut a.core, ch).await;
     let _ = stream.shutdown().await;
-    emit("attach_close", &reason, deliv, c);
+    emit("attach_close", &reason, deliv, &c);
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::core_terminal::{CoreCreationReceipt, record_creation_receipt};
     use crate::hm::{HmLocalCoreContext, OutputFormat, exit_code};
-    use crate::hm_attach::tests::{FakeAttachCoreServer, FakeAttachCoreState};
+    use crate::hm_attach::tests::{
+        FakeAttachCoreServer, FakeAttachCoreState, PtyPair, termios_equal,
+    };
     use crate::hm_attach::{AttachIo, DETACH_KEY, handle_attach_with_io};
     use crate::mcp_http::tailnet::{self as tn, tests as tnt};
     use crate::mcp_stdio_shim::{
         CrossDeviceClientConfig, CrossDeviceTailnetRouter, TailnetStatusProvider,
     };
+    use crate::state_store::StateStore;
     use crate::tailnet_auth::test_support::{FakeTailnetClock, TestEd25519Keypair};
     use crate::tailnet_auth::{TailnetAdmissionState, TailnetClock};
     use crate::tailnet_localapi::{LocalApiError, TailnetStatus, TailnetWhoIs};
     use std::collections::HashMap;
     use std::io::{Read as _, Write as _};
     use std::net::{IpAddr, Ipv4Addr, TcpStream};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::path::Path;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -838,6 +1314,9 @@ mod tests {
             self.0.advance_ms(ms);
             self.1.send_replace(self.0.monotonic_ms());
         }
+        fn whois_arms(&self) -> usize {
+            *self.2.borrow()
+        }
         async fn wait_whois(&self, n: usize) {
             let mut rx = self.2.subscribe();
             tokio::time::timeout(T5, rx.wait_for(|&c| c >= n))
@@ -887,11 +1366,14 @@ mod tests {
         admission: Arc<TailnetAdmissionState>,
         api: Arc<tnt::FakeLocalApi>,
         audit: TailnetAttachAuditLog,
+        store: Arc<Mutex<StateStore>>,
         port: u16,
         bg: (watch::Sender<bool>, Vec<tokio::task::JoinHandle<()>>),
         cfg: CrossDeviceClientConfig,
         core: FakeAttachCoreServer,
         ch: (mpsc::Receiver<()>, mpsc::Sender<()>, mpsc::Receiver<u32>),
+        data_rx: mpsc::Receiver<Vec<u8>>,
+        resize_rx: mpsc::Receiver<(u16, u16)>,
     }
     impl Drop for Rig {
         fn drop(&mut self) {
@@ -917,12 +1399,15 @@ mod tests {
         ) -> Self {
             let ((ftx, frx), (ltx, lrx), (ctx, crx)) =
                 (mpsc::channel(), mpsc::channel(), mpsc::channel());
+            let ((dtx, drx), (rtx, rrx)) = (mpsc::channel(), mpsc::channel());
             let mut st = FakeAttachCoreState::live("t7");
             (st.first_screen, st.live_output, st.send_resize_before_paint) =
                 (scr.to_vec(), live.to_vec(), rz);
             st.first_paint_sent_tx = Some(ftx);
             st.live_trigger_rx = if live.is_empty() { None } else { Some(lrx) };
             st.credit_received_tx = Some(ctx);
+            st.data_received_tx = Some(dtx);
+            st.client_resize_tx = Some(rtx);
             let core = FakeAttachCoreServer::start(label, st);
             let sub = root.join(label);
             std::fs::create_dir_all(&sub).unwrap();
@@ -946,6 +1431,7 @@ mod tests {
                 tnt::SELF_USER_ID,
             ));
             let app = tnt::build_app_state(&sub, None, json!({"workspaces": []}));
+            let store = app.state_store.clone();
             let (sock, tok_c) = (core.socket_path.clone(), token.clone());
             let (port, eorig, bg, audit) = rt.block_on(async {
                 let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -981,18 +1467,109 @@ mod tests {
                 admission,
                 api,
                 audit,
+                store,
                 port,
                 bg,
                 cfg,
                 core,
                 ch: (frx, ltx, crx),
+                data_rx: drx,
+                resize_rx: rrx,
             }
         }
-        fn attach(&self, root: &Path, args: &[&str], wait_needle: &str) -> Attached {
-            let mut f = [-1i32; 2];
-            assert_eq!(unsafe { libc::pipe(f.as_mut_ptr()) }, 0);
-            let (stdin_r, stdin_w) =
-                unsafe { (OwnedFd::from_raw_fd(f[0]), OwnedFd::from_raw_fd(f[1])) };
+        fn seed_receipt(&self, addr: &str) -> String {
+            let (core_id, created_ms) = {
+                let g = self.core.state.lock().unwrap();
+                (g.core_id.clone(), g.terminal_created_ms)
+            };
+            let op_id = format!("core_run_ha4_{addr}");
+            let receipt = CoreCreationReceipt {
+                schema_version: 1,
+                op_id: op_id.clone(),
+                source: "terminal.run".to_owned(),
+                task_id: None,
+                core_id,
+                address: addr.to_owned(),
+                created_ms,
+                cwd: "/tmp".to_owned(),
+                recorded_at_ms: created_ms,
+            };
+            let mut g = self.store.lock().unwrap();
+            record_creation_receipt(&mut g, &receipt).unwrap();
+            op_id
+        }
+        fn has_active_lease(&self) -> bool {
+            let g = self.store.lock().unwrap();
+            g.operation_ledgers_by_phase("terminal_core_attach_writer_lease", "reserved")
+                .unwrap()
+                .iter()
+                .any(|r| r.state.as_deref() == Some("pending"))
+        }
+        fn client_ctx(&self, root: &Path) -> HmLocalCoreContext {
+            mk_client_ctx(self.cfg.clone(), self.port, root.join("unused.sock"))
+        }
+        fn run_sync(&self, root: &Path, args: &[&str]) -> crate::hm::HmResponse {
+            let argv: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            let ctx = self.client_ctx(root);
+            let mut sink = std::io::sink();
+            let io = AttachIo {
+                stdin_fd: None,
+                tty_fd: None,
+                output: &mut sink,
+                install_signals: false,
+            };
+            handle_attach_with_io(&argv, None, OutputFormat::Json, &ctx, io)
+        }
+        fn raw_writer_upgrade(
+            &self,
+            allow_submit: bool,
+            allow_interrupt: bool,
+        ) -> (TcpStream, Vec<u8>) {
+            let mut conn = TcpStream::connect(format!("127.0.0.1:{}", self.port)).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            conn.set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let body = serde_json::to_vec(&json!({
+                "target_device_id": tnt::TARGET_DEV, "terminal": "t7",
+                "observe": false, "write": true,
+                "allow_submit": allow_submit, "allow_interrupt": allow_interrupt,
+                "cols": 80, "rows": 24,
+            }))
+            .unwrap();
+            write!(
+                conn,
+                "POST {ATTACH_STREAM_PATH} HTTP/1.1\r\nHost: {TARGET_IP}:{}\r\nAuthorization: Bearer {}\r\nConnection: Upgrade\r\nUpgrade: {ATTACH_UPGRADE_PROTOCOL}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                self.port, self.token, body.len()
+            )
+            .unwrap();
+            conn.write_all(&body).unwrap();
+            conn.flush().unwrap();
+            let mut buf = Vec::with_capacity(1024);
+            let mut tmp = [0u8; 512];
+            let (end, sep) = loop {
+                if let Some(pos) = find_http_head_end(&buf) {
+                    break pos;
+                }
+                let n = conn.read(&mut tmp).unwrap();
+                assert!(n > 0, "EOF before 101");
+                buf.extend_from_slice(&tmp[..n]);
+            };
+            assert!(buf.starts_with(b"HTTP/1.1 101 "));
+            (conn, buf[end + sep..].to_vec())
+        }
+        fn spawn_client(
+            &self,
+            root: &Path,
+            args: &[&str],
+            stdin_fd: RawFd,
+            tty_fd: Option<RawFd>,
+            install_signals: bool,
+            owned: Option<OwnedFd>,
+        ) -> (
+            std::thread::JoinHandle<crate::hm::HmResponse>,
+            Arc<StdMutex<Vec<u8>>>,
+            mpsc::Receiver<usize>,
+        ) {
             let (buf, (tx, rx)) = (Arc::new(StdMutex::new(Vec::new())), mpsc::channel());
             let (bc, cfg, port, unused) = (
                 buf.clone(),
@@ -1002,31 +1579,51 @@ mod tests {
             );
             let argv: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
             let h = std::thread::spawn(move || {
-                let rw =
-                    HashMap::from([(format!("{TARGET_IP}:{port}"), format!("127.0.0.1:{port}"))]);
-                let st = TailnetStatus {
-                    backend_state: "Running".into(),
-                    self_node_stable_id: tnt::CALLER_NODE_ID.into(),
-                    self_user_id: tnt::SELF_USER_ID.into(),
-                    tailscale_ipv4s: vec![CALLER_IP],
-                };
-                let rtr = CrossDeviceTailnetRouter::new_for_test(Box::new(StaticStatus(st)), rw);
-                let ctx = HmLocalCoreContext::for_core_socket(unused).with_cross_device(cfg, rtr);
+                let ctx = mk_client_ctx(cfg, port, unused);
                 let mut w = NotifyBuf(bc, tx);
                 let io = AttachIo {
-                    stdin_fd: Some(stdin_r.as_raw_fd()),
-                    tty_fd: None,
+                    stdin_fd: Some(stdin_fd),
+                    tty_fd,
                     output: &mut w,
-                    install_signals: false,
+                    install_signals,
                 };
                 let r = handle_attach_with_io(&argv, None, OutputFormat::Text, &ctx, io);
-                drop(stdin_r);
+                drop(owned);
                 r
             });
+            (h, buf, rx)
+        }
+        fn attach_pipe(&self, root: &Path, args: &[&str], wait_needle: &str) -> Attached {
+            let mut f = [-1i32; 2];
+            assert_eq!(unsafe { libc::pipe(f.as_mut_ptr()) }, 0);
+            let (stdin_r, stdin_w) =
+                unsafe { (OwnedFd::from_raw_fd(f[0]), OwnedFd::from_raw_fd(f[1])) };
+            let rfd = stdin_r.as_raw_fd();
+            let (h, buf, rx) = self.spawn_client(root, args, rfd, None, false, Some(stdin_r));
             wait_out(&buf, &rx, wait_needle);
-            self.ch.0.recv_timeout(T5).expect("first paint ack");
             (h, stdin_w, buf, rx)
         }
+        fn attach(&self, root: &Path, args: &[&str], wait_needle: &str) -> Attached {
+            let res = self.attach_pipe(root, args, wait_needle);
+            self.ch.0.recv_timeout(T5).expect("first paint ack");
+            res
+        }
+    }
+
+    fn mk_client_ctx(
+        cfg: CrossDeviceClientConfig,
+        port: u16,
+        unused: PathBuf,
+    ) -> HmLocalCoreContext {
+        let rw = HashMap::from([(format!("{TARGET_IP}:{port}"), format!("127.0.0.1:{port}"))]);
+        let st = TailnetStatus {
+            backend_state: "Running".into(),
+            self_node_stable_id: tnt::CALLER_NODE_ID.into(),
+            self_user_id: tnt::SELF_USER_ID.into(),
+            tailscale_ipv4s: vec![CALLER_IP],
+        };
+        let rtr = CrossDeviceTailnetRouter::new_for_test(Box::new(StaticStatus(st)), rw);
+        HmLocalCoreContext::for_core_socket(unused).with_cross_device(cfg, rtr)
     }
 
     fn wait_out(buf: &Arc<StdMutex<Vec<u8>>>, rx: &mpsc::Receiver<usize>, needle: &str) {
@@ -1285,6 +1882,331 @@ mod tests {
             assert_no_leak(&audit, &["FORBIDDEN_KEYSTROKES"]);
         }
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_fd(fd: RawFd, data: &[u8]) {
+        assert_eq!(
+            unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) },
+            data.len() as isize
+        );
+    }
+
+    fn read_close_code(conn: &mut TcpStream, initial: &[u8]) -> Option<String> {
+        let mut raw = initial.to_vec();
+        let _ = conn.read_to_end(&mut raw);
+        let mut dec = FrameDecoder::default();
+        dec.push(&raw);
+        while let Ok(Some(f)) = dec.next_frame() {
+            if f.kind == FRAME_KIND_CLOSE
+                && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+                && let Some(c) = v["code"].as_str()
+            {
+                return Some(c.to_owned());
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn tailnet_attach_writer_main_path_receipt_input_resize_and_detach_releases_lease() {
+        let root = unique_dir("wmain");
+        let scr = b"\x1b[2JFIRST_SCREEN_WRITER_HA4\r\n";
+        let mut rig = Rig::start(&root, "ha4m", scr, b"", None, [21u8; 32]);
+        let receipt_op_id = rig.seed_receipt("t7");
+
+        let pty = PtyPair::open();
+        let orig_termios = pty.termios();
+        let (slave_fd, master_fd) = (pty.slave, pty.master);
+        let args = [
+            "peer-box/t7",
+            "--write",
+            "--allow-submit",
+            "--allow-interrupt",
+        ];
+        let (client, out_buf, out_rx) =
+            rig.spawn_client(&root, &args, slave_fd, Some(slave_fd), true, None);
+        wait_out(&out_buf, &out_rx, "FIRST_SCREEN_WRITER_HA4");
+        assert!(rig.ch.2.recv_timeout(T5).expect("writer CREDIT") > 0);
+        assert!(rig.has_active_lease());
+
+        // Second writer refused with `attach_writer_busy`; concurrent observe-only still works.
+        let busy = rig.run_sync(&root, &["peer-box/t7", "--write"]);
+        assert_eq!(busy.exit_code, exit_code::FAILED);
+        assert_eq!(busy.payload["code"], "attach_writer_busy");
+        assert_eq!(busy.payload["delivery_state"], "not_delivered");
+        assert_eq!(busy.payload["fallback_allowed"], false);
+
+        let (obs_h, obs_w, _, _) = rig.attach_pipe(
+            &root,
+            &["peer-box/t7", "--observe"],
+            "FIRST_SCREEN_WRITER_HA4",
+        );
+        assert!(rig.ch.2.recv_timeout(T5).expect("observer CREDIT") > 0);
+        write_fd(obs_w.as_raw_fd(), &[DETACH_KEY]);
+        drop(obs_w);
+        let obs_resp = join_5s(obs_h, "concurrent-observer");
+        assert_eq!(obs_resp.exit_code, exit_code::OK);
+        assert_eq!(obs_resp.payload["data"]["mode"], "observe");
+
+        // Survive 30s WhoIs re-verify and >60s virtual lifetime.
+        let (init_whois, base_arms) = (rig.api.whois_peer_ports().len(), rig.timer.whois_arms());
+        rig.rt.block_on(async {
+            for step in 1..=2 {
+                rig.timer.wait_whois(base_arms + step - 1).await;
+                rig.timer.advance(35_000);
+                rig.api.wait_whois_calls(init_whois + step).await;
+            }
+        });
+
+        // Deliver input (regular + authorized submit + authorized Ctrl-C) and PTY SIGWINCH RESIZE.
+        let input_a = b"echo ha4_ok\r";
+        write_fd(master_fd, input_a);
+        let mut got = Vec::new();
+        while got.len() < input_a.len() {
+            got.extend_from_slice(&rig.data_rx.recv_timeout(T5).expect("DATA a"));
+        }
+        assert_eq!(got, input_a);
+        write_fd(master_fd, b"\x03");
+        assert_eq!(rig.data_rx.recv_timeout(T5).expect("DATA ctrl-c"), b"\x03");
+
+        let ws = libc::winsize {
+            ws_row: 36,
+            ws_col: 132,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(unsafe { libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws) }, 0);
+        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGWINCH) }, 0);
+        assert_eq!(rig.resize_rx.recv_timeout(T5).expect("RESIZE"), (132, 36));
+
+        // Detach via ctrl+\: releases lease, restores TTY, terminal stays alive.
+        write_fd(master_fd, &[DETACH_KEY]);
+        let resp = join_5s(client, "writer-main");
+        assert_eq!(
+            resp.exit_code,
+            exit_code::OK,
+            "p={} e={}",
+            resp.payload,
+            resp.stderr
+        );
+        let d = &resp.payload["data"];
+        for (k, v) in [
+            ("transport", json!("tailnet_direct")),
+            ("mode", json!("write")),
+            ("write", json!(true)),
+            ("observe", json!(false)),
+            ("lease_released", json!(true)),
+            ("input_replayed", json!(false)),
+            ("input_bytes", json!(13)),
+            ("writer_resize_frames", json!(1)),
+            ("creation_receipt_op_id", json!(receipt_op_id)),
+            ("detach_reason", json!("local_detach")),
+            ("terminal_killed", json!(false)),
+            ("output_continuity", json!("not_guaranteed")),
+        ] {
+            assert_eq!(d[k], v, "field {k}");
+        }
+        assert!(termios_equal(&orig_termios, &pty.termios()) && !rig.has_active_lease());
+
+        // Sequential writer #2 succeeds immediately (proves lease released cleanly).
+        let (w2_h, w2_w, _, _) = rig.attach_pipe(
+            &root,
+            &["peer-box/t7", "--write"],
+            "FIRST_SCREEN_WRITER_HA4",
+        );
+        assert!(rig.ch.2.recv_timeout(T5).expect("writer2 CREDIT") > 0);
+        write_fd(w2_w.as_raw_fd(), &[DETACH_KEY]);
+        drop(w2_w);
+        let w2_resp = join_5s(w2_h, "writer-sequential");
+        assert_eq!(w2_resp.exit_code, exit_code::OK);
+        assert_eq!(w2_resp.payload["data"]["lease_released"], true);
+        assert!(!rig.has_active_lease());
+
+        rig.core.wait_and_stop();
+        {
+            let cs = rig.core.state.lock().unwrap();
+            let all: Vec<u8> = cs.received_data_frames.iter().flatten().copied().collect();
+            assert_eq!(all, b"echo ha4_ok\r\x03");
+            assert!(!all.contains(&DETACH_KEY) && cs.received_client_resizes == vec![(132, 36)]);
+            assert!(cs.received_close && !cs.terminal_killed && cs.terminal_state == "live");
+            assert_eq!(cs.received_send_or_keys_rpcs, 0);
+        }
+        let audit = rig.audit.snapshot();
+        for ev in [
+            "attach_start",
+            "lease_acquired",
+            "whois_reverified",
+            "input_frame_accepted",
+            "resize_accepted",
+            "lease_released",
+            "attach_close",
+        ] {
+            assert!(audit.iter().any(|e| e["event"] == ev), "missing audit {ev}");
+        }
+        assert_no_leak(
+            &audit,
+            &["echo ha4_ok", "FIRST_SCREEN_WRITER_HA4", &rig.token],
+        );
+        drop(rig);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tailnet_attach_writer_failure_path_refusals_caps_and_revocation_no_replay() {
+        let root = unique_dir("wfail");
+        let mut rig = Rig::start(&root, "ha4f", b"SCR_WFAIL\r\n", b"", None, [23u8; 32]);
+
+        // 1. Missing receipt -> refused before terminal.attach or any DATA.
+        let no_rcpt = rig.run_sync(&root, &["peer-box/t7", "--write"]);
+        assert_eq!(no_rcpt.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(no_rcpt.payload["code"], "creation_receipt_missing");
+        assert_eq!(no_rcpt.payload["delivery_state"], "not_delivered");
+        {
+            let cs = rig.core.state.lock().unwrap();
+            assert!(cs.attach_requests.is_empty() && cs.received_data_frames.is_empty());
+        }
+        rig.seed_receipt("t7");
+
+        // 2. Kill switch OFF, stale generation, and Core refusal (releases lease).
+        rig.audit.set_write_enabled(false);
+        let ks_off = rig.run_sync(&root, &["peer-box/t7", "--write"]);
+        assert_eq!(ks_off.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(ks_off.payload["code"], "write_refused");
+        assert_eq!(ks_off.payload["delivery_state"], "not_delivered");
+        assert!(rig.core.state.lock().unwrap().attach_requests.is_empty());
+        rig.audit.set_write_enabled(true);
+
+        let stale = rig.run_sync(
+            &root,
+            &["peer-box/t7", "--write", "--expected-generation", "bad"],
+        );
+        assert_eq!(stale.payload["code"], "stale_generation");
+        assert_eq!(stale.payload["delivery_state"], "not_delivered");
+        assert!(rig.core.state.lock().unwrap().attach_requests.is_empty());
+
+        rig.core.state.lock().unwrap().attach_error_kind = Some("unavailable".into());
+        let core_ref = rig.run_sync(&root, &["peer-box/t7", "--write"]);
+        assert_eq!(core_ref.payload["code"], "unavailable");
+        assert_eq!(core_ref.payload["delivery_state"], "not_delivered");
+        assert!(!rig.has_active_lease());
+        rig.core.state.lock().unwrap().attach_error_kind = None;
+
+        // 3. Server-side gates & hard caps (never truncates, releases lease):
+        let mut cap_cases: Vec<(&str, Vec<Vec<u8>>, &str, usize)> = vec![
+            (
+                "unconfirmed_ctrl_c",
+                vec![encode_frame(7, FRAME_KIND_DATA, b"\x03").unwrap()],
+                "interrupt_key_authorization_required",
+                0,
+            ),
+            (
+                "max_frame_bytes",
+                vec![encode_frame(7, FRAME_KIND_DATA, &vec![b'A'; 4097]).unwrap()],
+                "write_refused",
+                0,
+            ),
+            (
+                "burst_cap",
+                (0..5)
+                    .map(|_| encode_frame(7, FRAME_KIND_DATA, &vec![b'B'; 4096]).unwrap())
+                    .collect(),
+                "write_refused",
+                16_384,
+            ),
+            (
+                "queue_depth_cap",
+                (0..33)
+                    .map(|_| encode_frame(7, FRAME_KIND_DATA, b"q").unwrap())
+                    .collect(),
+                "write_refused",
+                32,
+            ),
+        ];
+        for (name, frames, want_code, max_rx) in cap_cases.drain(..) {
+            rig.core.state.lock().unwrap().received_data_frames.clear();
+            let (mut conn, initial) = rig.raw_writer_upgrade(false, false);
+            let combined: Vec<u8> = frames.into_iter().flatten().collect();
+            conn.write_all(&combined).unwrap();
+            conn.flush().unwrap();
+            assert_eq!(
+                read_close_code(&mut conn, &initial).as_deref(),
+                Some(want_code),
+                "{name}"
+            );
+            assert!(!rig.has_active_lease(), "{name} must release lease");
+            let rx: usize = rig
+                .core
+                .state
+                .lock()
+                .unwrap()
+                .received_data_frames
+                .iter()
+                .map(Vec::len)
+                .sum();
+            assert!(rx <= max_rx, "{name}: {rx} > {max_rx}");
+        }
+
+        // 4. Mid-input revocation -> lease released, no replay, delivery_state=unknown.
+        rig.core.state.lock().unwrap().received_data_frames.clear();
+        while rig.data_rx.try_recv().is_ok() {}
+        let (client, stdin_w, _, _) = rig.attach_pipe(
+            &root,
+            &["peer-box/t7", "--write", "--allow-submit"],
+            "SCR_WFAIL",
+        );
+        assert!(rig.ch.2.recv_timeout(T5).expect("writer CREDIT") > 0);
+        let pre = b"SECRET_BEFORE_REVOKE";
+        write_fd(stdin_w.as_raw_fd(), pre);
+        let mut got = Vec::new();
+        while got.len() < pre.len() {
+            got.extend_from_slice(&rig.data_rx.recv_timeout(T5).expect("pre-revoke DATA"));
+        }
+        assert_eq!(got, pre);
+
+        let mut snap = tnt::make_snapshot(tnt::BASE_NOW_MS + 1_000, 2);
+        snap.revoked_caller_device_ids = vec![tnt::CALLER_DEV_A.into()];
+        let ks = rig.key.public_keys_map();
+        let env = rig.key.sign_revocation_snapshot(&snap);
+        rig.admission
+            .ingest_snapshot_envelope(&env, Some(&ks))
+            .unwrap();
+        let post = b"SECRET_AFTER_REVOKE";
+        let _ = unsafe { libc::write(stdin_w.as_raw_fd(), post.as_ptr().cast(), post.len()) };
+
+        let resp = join_5s(client, "revoked-writer");
+        drop(stdin_w);
+        assert_eq!(resp.exit_code, exit_code::DELIVERY_UNKNOWN_OR_TRANSPORT);
+        assert_eq!(resp.payload["ok"], false);
+        assert_eq!(resp.payload["code"], "tailnet_token_revoked");
+        assert_eq!(resp.payload["delivery_state"], "unknown");
+        assert_eq!(resp.payload["data"]["input_replayed"], false);
+        assert_eq!(resp.payload["data"]["lease_released"], true);
+        assert_eq!(resp.payload["data"]["terminal_killed"], false);
+        assert!(!rig.has_active_lease());
+
+        rig.core.wait_and_stop();
+        {
+            let cs = rig.core.state.lock().unwrap();
+            let all: Vec<u8> = cs.received_data_frames.iter().flatten().copied().collect();
+            assert_eq!(all, pre, "post-revoke bytes must not reach Core or replay");
+            assert_eq!(cs.received_send_or_keys_rpcs, 0);
+            assert!(!cs.terminal_killed);
+        }
+        let audit = rig.audit.snapshot();
+        for ev in ["input_frame_refused", "revoked", "lease_released"] {
+            assert!(audit.iter().any(|e| e["event"] == ev), "missing audit {ev}");
+        }
+        assert_no_leak(
+            &audit,
+            &[
+                "SECRET_BEFORE_REVOKE",
+                "SECRET_AFTER_REVOKE",
+                "SCR_WFAIL",
+                &rig.token,
+            ],
+        );
+        drop(rig);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

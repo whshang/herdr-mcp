@@ -84,10 +84,10 @@ pub(crate) const HM_ATTACH_MAX_HISTORY: u64 = HC_TERMINAL_READ_MAX_LINES;
 const ATTACH_WRITER_LEASE_KIND: &str = "terminal_core_attach_writer_lease";
 const ATTACH_WRITER_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const ATTACH_WRITER_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(30);
-const MAX_WRITER_INPUT_FRAME_BYTES: usize = 4096;
-const MAX_WRITER_INPUT_BYTES_PER_SEC: u64 = 65_536;
-const MAX_WRITER_INPUT_BURST_BYTES: u64 = 16_384;
-const MAX_WRITER_TOTAL_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_WRITER_INPUT_FRAME_BYTES: usize = 4096;
+pub(crate) const MAX_WRITER_INPUT_BYTES_PER_SEC: u64 = 65_536;
+pub(crate) const MAX_WRITER_INPUT_BURST_BYTES: u64 = 16_384;
+pub(crate) const MAX_WRITER_TOTAL_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 const ATTACH_USAGE: &str = "Usage: hm attach <target> [--observe | --write] [--history <0..=2000>] [--allow-submit] [--allow-interrupt] [--expected-generation <gen>] [--endpoint core]";
 
 const MAX_HELLO_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -186,9 +186,10 @@ pub(crate) fn detect_unconfirmed_control_bytes(
 
 #[cfg(any(unix, test))]
 #[derive(Debug)]
-struct WriterInputRateLimiter {
+pub(crate) struct WriterInputRateLimiter {
     tokens: u64,
-    last_refill: Instant,
+    origin: Instant,
+    last_refill_ms: u64,
     total_bytes: u64,
 }
 
@@ -197,16 +198,35 @@ impl WriterInputRateLimiter {
     fn new(now: Instant) -> Self {
         Self {
             tokens: MAX_WRITER_INPUT_BURST_BYTES,
-            last_refill: now,
+            origin: now,
+            last_refill_ms: 0,
+            total_bytes: 0,
+        }
+    }
+
+    pub(crate) fn new_at_ms(now_ms: u64) -> Self {
+        Self {
+            tokens: MAX_WRITER_INPUT_BURST_BYTES,
+            origin: Instant::now(),
+            last_refill_ms: now_ms,
             total_bytes: 0,
         }
     }
 
     fn try_consume(&mut self, bytes: usize, now: Instant) -> Result<(), &'static str> {
+        let now_ms = now.saturating_duration_since(self.origin).as_millis() as u64;
+        self.try_consume_at_ms(bytes, now_ms)
+    }
+
+    pub(crate) fn try_consume_at_ms(
+        &mut self,
+        bytes: usize,
+        now_ms: u64,
+    ) -> Result<(), &'static str> {
         if bytes > MAX_WRITER_INPUT_FRAME_BYTES {
             return Err("input frame exceeds maximum single-frame byte limit");
         }
-        let elapsed_ms = now.saturating_duration_since(self.last_refill).as_millis() as u64;
+        let elapsed_ms = now_ms.saturating_sub(self.last_refill_ms);
         if elapsed_ms > 0 {
             let refill = elapsed_ms
                 .saturating_mul(MAX_WRITER_INPUT_BYTES_PER_SEC)
@@ -216,7 +236,7 @@ impl WriterInputRateLimiter {
                     .tokens
                     .saturating_add(refill)
                     .min(MAX_WRITER_INPUT_BURST_BYTES);
-                self.last_refill = now;
+                self.last_refill_ms = now_ms;
             }
         }
         let needed = bytes as u64;
@@ -423,12 +443,12 @@ pub(crate) struct TerminalFacts {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AttachSessionOutcome {
     pub(crate) address: String,
-    write_mode: bool,
-    allow_submit: bool,
-    allow_interrupt: bool,
+    pub(crate) write_mode: bool,
+    pub(crate) allow_submit: bool,
+    pub(crate) allow_interrupt: bool,
     pub(crate) stream_id: Option<String>,
-    creation_receipt_op_id: Option<String>,
-    lease_released: bool,
+    pub(crate) creation_receipt_op_id: Option<String>,
+    pub(crate) lease_released: bool,
     pub(crate) endpoint_identity: String,
     pub(crate) endpoint_generation: String,
     endpoint_generation_changed: bool,
@@ -444,12 +464,12 @@ pub(crate) struct AttachSessionOutcome {
     pub(crate) resize_notifications: bool,
     resize_events: u64,
     local_resize_events: u64,
-    writer_resize_frames: u64,
+    pub(crate) writer_resize_frames: u64,
     facts_events: u64,
     pub(crate) output_frames: u64,
     pub(crate) output_bytes: u64,
-    input_frames: u64,
-    input_bytes: u64,
+    pub(crate) input_frames: u64,
+    pub(crate) input_bytes: u64,
     pub(crate) screen: String,
     detach_reason: String,
     resume: ResumeMetrics,
@@ -644,6 +664,9 @@ pub(crate) fn handle_attach_with_io_and_resume(
         return crate::hm_attach_tailnet::handle_remote_attach(
             device,
             &parsed_args.target,
+            parsed_args.write,
+            parsed_args.allow_submit,
+            parsed_args.allow_interrupt,
             parsed_args.history,
             parsed_args.expected_generation.as_deref(),
             format,
@@ -947,15 +970,6 @@ fn parse_attach_args(rest: &[String], on_device: Option<&str>) -> Result<AttachA
     })?;
 
     let remote_device = parsed.resolved_device();
-    if remote_device.is_some() && seen_write {
-        return Err(AttachError::new(
-            "write_refused",
-            "cross-device '--write' attach is not yet supported (tailnet observer H1-A3 is observe-only); input was not delivered",
-        )
-        .with_next_step(
-            "Omit '--write' (or pass '--observe') for cross-device read-only attach; cross-device writer is H1-A4.",
-        ));
-    }
 
     if let Some(ep) = endpoint_flag.as_deref()
         && ep != CORE_BUILTIN_ALIAS
@@ -1795,6 +1809,36 @@ impl AttachTransport {
     fn send_close_best_effort(&mut self, ch: u32) {
         let _ = self.send_frame_nonblocking(ch, FRAME_KIND_CLOSE, &[]);
     }
+    fn shutdown_write_and_wait_eof(&mut self, timeout: Duration) {
+        if let Self::Tcp { stream, .. } = self {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let dl = Instant::now() + timeout;
+            let mut drain = [0u8; 512];
+            loop {
+                match stream.read(&mut drain) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let mut pfd = libc::pollfd {
+                            fd: stream.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                        if unsafe { libc::poll(&mut pfd, 1, ms) } <= 0 {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -2358,7 +2402,7 @@ fn generate_attach_stream_id() -> Result<String, AttachError> {
 }
 
 #[cfg(unix)]
-fn check_writer_readonly() -> Result<(), AttachError> {
+pub(crate) fn check_writer_readonly() -> Result<(), AttachError> {
     mutation::check_global("herdr_mcp.terminal.attach").map_err(|refusal| {
         let message = refusal
             .get("hint")
@@ -2376,8 +2420,10 @@ fn check_writer_readonly() -> Result<(), AttachError> {
 /// processes and threads with zero queueing and zero takeover (`attach_writer_busy`).
 /// Automatically released on `ctrl+\`, EOF, signal, error, disconnect, and panic unwind.
 #[cfg(unix)]
-struct WriterLeaseGuard {
+pub(crate) struct WriterLeaseGuard {
     store: StateStore,
+    caller: String,
+    device_id: String,
     object_generation: String,
     endpoint_generation: String,
     stream_id: String,
@@ -2391,6 +2437,7 @@ struct WriterLeaseGuard {
 
 #[cfg(unix)]
 impl WriterLeaseGuard {
+    #[allow(clippy::too_many_arguments)]
     fn acquire(
         mut store: StateStore,
         endpoint_identity: &str,
@@ -2399,8 +2446,14 @@ impl WriterLeaseGuard {
         address: &str,
         creation_receipt_op_id: &str,
         idle_timeout: Duration,
+        stream_id_override: Option<String>,
+        caller: &str,
+        device_id: &str,
     ) -> Result<Self, AttachError> {
-        let stream_id = generate_attach_stream_id()?;
+        let stream_id = match stream_id_override {
+            Some(id) => id,
+            None => generate_attach_stream_id()?,
+        };
         let op_id = format!("attach_writer_lease:{stream_id}");
         let now_ms = now_epoch_ms_i64();
         let ttl_ms = i64::try_from(idle_timeout.as_millis()).unwrap_or(300_000);
@@ -2416,6 +2469,8 @@ impl WriterLeaseGuard {
         ) {
             Ok(OperationReservation::Reserved) => {
                 let metadata = Self::metadata_json(
+                    caller,
+                    device_id,
                     &stream_id,
                     object_generation,
                     endpoint_generation,
@@ -2452,6 +2507,8 @@ impl WriterLeaseGuard {
                 }
                 Ok(Self {
                     store,
+                    caller: caller.to_owned(),
+                    device_id: device_id.to_owned(),
                     object_generation: object_generation.to_owned(),
                     endpoint_generation: endpoint_generation.to_owned(),
                     stream_id,
@@ -2489,7 +2546,14 @@ impl WriterLeaseGuard {
         }
     }
 
+    pub(crate) fn creation_receipt_op_id(&self) -> &str {
+        &self.creation_receipt_op_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn metadata_json(
+        caller: &str,
+        device_id: &str,
         stream_id: &str,
         object_generation: &str,
         endpoint_generation: &str,
@@ -2499,8 +2563,8 @@ impl WriterLeaseGuard {
     ) -> String {
         // Non-secret audit/lease metadata only; never store keyboard or screen payloads.
         json!({
-            "caller": "local_hm_cli",
-            "device_id": "local",
+            "caller": caller,
+            "device_id": device_id,
             "stream_id": stream_id,
             "object_generation": object_generation,
             "endpoint_generation": endpoint_generation,
@@ -2512,7 +2576,7 @@ impl WriterLeaseGuard {
         .to_string()
     }
 
-    fn renew_if_needed(&mut self, now: Instant) -> Result<(), AttachError> {
+    pub(crate) fn renew_if_needed(&mut self, now: Instant) -> Result<(), AttachError> {
         if self.released {
             return Err(AttachError::new(
                 "stream_interrupted",
@@ -2544,6 +2608,8 @@ impl WriterLeaseGuard {
         let ttl_ms = i64::try_from(self.idle_timeout.as_millis()).unwrap_or(300_000);
         let idle_deadline_ms = now_ms.saturating_add(ttl_ms);
         let metadata = Self::metadata_json(
+            &self.caller,
+            &self.device_id,
             &self.stream_id,
             &self.object_generation,
             &self.endpoint_generation,
@@ -2573,7 +2639,7 @@ impl WriterLeaseGuard {
         Ok(())
     }
 
-    fn release(&mut self) -> bool {
+    pub(crate) fn release(&mut self) -> bool {
         if self.released {
             return true;
         }
@@ -2662,10 +2728,34 @@ pub(crate) struct AttachedStream {
     pub(crate) channel: u32,
     pub(crate) facts: TerminalFacts,
     pub(crate) resize_notifications: bool,
-    write_mode: bool,
-    writer_lease: Option<WriterLeaseGuard>,
+    pub(crate) write_mode: bool,
+    pub(crate) writer_lease: Option<WriterLeaseGuard>,
     observe_fallback_reason: Option<String>,
     history_used: u64,
+}
+
+#[cfg(unix)]
+pub(crate) struct TailnetCoreOpenOpts {
+    pub(crate) target: CoreAttachTarget,
+    pub(crate) expected_generation: Option<String>,
+    pub(crate) write: bool,
+    pub(crate) allow_submit: bool,
+    pub(crate) allow_interrupt: bool,
+    pub(crate) history: u64,
+    pub(crate) cols: u16,
+    pub(crate) rows: u16,
+    pub(crate) state_db_path: Option<std::path::PathBuf>,
+    pub(crate) stream_id: Option<String>,
+    pub(crate) caller_id: String,
+    pub(crate) target_device_id: String,
+}
+
+#[cfg(unix)]
+struct LeaseOpenOverrides<'a> {
+    state_db_path: Option<&'a Path>,
+    stream_id: Option<String>,
+    caller: &'a str,
+    device_id: &'a str,
 }
 
 #[cfg(unix)]
@@ -2679,6 +2769,7 @@ fn open_attached_stream(
     history: u64,
     (cols, rows): (u16, u16),
     timeout: Duration,
+    lease_overrides: Option<LeaseOpenOverrides<'_>>,
 ) -> Result<AttachedStream, AttachError> {
     let is_resume = pinned.is_some();
     if !is_resume && want_write {
@@ -2786,7 +2877,11 @@ fn open_attached_stream(
                     "Re-fetch the current terminal reference via 'hm ls' or 'hm get' before attaching with '--write'.",
                 ));
             }
-            let store = ctx.open_state_store().map_err(|error| {
+            let store_res = match lease_overrides.as_ref().and_then(|o| o.state_db_path) {
+                Some(path) => StateStore::open(path),
+                None => ctx.open_state_store(),
+            };
+            let store = store_res.map_err(|error| {
                 with_ep(
                     AttachError::new(
                         "state_store_unavailable",
@@ -2834,6 +2929,10 @@ fn open_attached_stream(
                 }
             };
             check_writer_readonly()?;
+            let (sid_ovr, caller, dev_id) = match lease_overrides.as_ref() {
+                Some(o) => (o.stream_id.clone(), o.caller, o.device_id),
+                None => (None, "local_hm_cli", "local"),
+            };
             WriterLeaseGuard::acquire(
                 store,
                 &session.endpoint_identity,
@@ -2842,6 +2941,9 @@ fn open_attached_stream(
                 &facts.address,
                 &receipt.op_id,
                 ATTACH_WRITER_IDLE_TIMEOUT,
+                sid_ovr,
+                caller,
+                dev_id,
             )
         };
         match acquire() {
@@ -2946,34 +3048,37 @@ fn open_attached_stream(
 }
 
 #[cfg(unix)]
-pub(crate) fn open_local_core_observe_for_tailnet(
+pub(crate) fn open_local_core_for_tailnet(
     socket_path: &Path,
-    target: CoreAttachTarget,
-    expected_generation: Option<String>,
-    history: u64,
-    cols: u16,
-    rows: u16,
+    opts: TailnetCoreOpenOpts,
 ) -> Result<AttachedStream, AttachError> {
     let args = AttachArgs {
-        target,
+        target: opts.target,
         remote_device: None,
-        write: false,
-        allow_submit: false,
-        allow_interrupt: false,
-        expected_generation,
-        history,
-        history_explicit: history > 0,
+        write: opts.write,
+        allow_submit: opts.allow_submit,
+        allow_interrupt: opts.allow_interrupt,
+        expected_generation: opts.expected_generation,
+        history: opts.history,
+        history_explicit: opts.history > 0,
     };
     let ctx = HmLocalCoreContext::from_process();
+    let overrides = opts.write.then_some(LeaseOpenOverrides {
+        state_db_path: opts.state_db_path.as_deref(),
+        stream_id: opts.stream_id,
+        caller: &opts.caller_id,
+        device_id: &opts.target_device_id,
+    });
     open_attached_stream(
         socket_path,
         &ctx,
         &args,
         None,
-        false,
-        history,
-        (cols, rows),
+        opts.write,
+        opts.history,
+        (opts.cols, opts.rows),
         ATTACH_HANDSHAKE_TIMEOUT,
+        overrides,
     )
 }
 
@@ -3103,6 +3208,7 @@ fn attempt_resume(
             resume_history,
             (cols, rows),
             timeout,
+            None,
         ) {
             Ok(mut stream) => {
                 // Per §10.4 + §10.1: writer sends current local size after re-attach (`resumed: true`
@@ -3297,14 +3403,38 @@ impl AttachSessionOutcome {
                         && let Ok(val) = serde_json::from_slice::<Value>(&frame.payload)
                     {
                         if let Some(code) = val.get("code").and_then(Value::as_str) {
-                            let msg = val
+                            let mut msg = val
                                 .get("message")
                                 .and_then(Value::as_str)
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| {
                                     format!("attach stream closed: {}", sanitize_for_message(code))
                                 });
-                            return Err(AttachError::new(code, msg));
+                            let srv_unknown = val.get("delivery_state").and_then(Value::as_str)
+                                == Some("unknown");
+                            let deterministic_refusal = matches!(
+                                code,
+                                "write_refused"
+                                    | "submit_key_authorization_required"
+                                    | "interrupt_key_authorization_required"
+                                    | "protocol_violation"
+                            );
+                            let delivery = if srv_unknown
+                                || (writer_sent_input && !deterministic_refusal)
+                            {
+                                if !msg.contains("no keystrokes were replayed") {
+                                    msg.push_str(
+                                        "; in-flight input delivery is unknown; no keystrokes were replayed",
+                                    );
+                                }
+                                "unknown"
+                            } else {
+                                "not_delivered"
+                            };
+                            if self.write_mode {
+                                self.lease_released = true;
+                            }
+                            return Err(AttachError::new(code, msg).with_delivery_state(delivery));
                         }
                         if let Some(reason) = val.get("reason").and_then(Value::as_str) {
                             *detach_reason = Some(sanitize_for_message(reason));
@@ -3382,6 +3512,7 @@ fn run_local_attach(
         args.history,
         (init_cols, init_rows),
         ATTACH_HANDSHAKE_TIMEOUT,
+        None,
     )?;
 
     let pinned_ref = ParsedCoreTerminalRef {
@@ -3470,7 +3601,7 @@ struct LocalResumeCtx<'a, 'b> {
 }
 
 #[cfg(unix)]
-pub(crate) fn run_attached_observe_tcp_stream(
+pub(crate) fn run_attached_tcp_stream(
     stream: std::net::TcpStream,
     decoder: FrameDecoder,
     outcome: &mut AttachSessionOutcome,
@@ -3493,6 +3624,7 @@ fn run_attach_stream_loop(
     io: AttachIo<'_>,
     mut local: Option<&mut LocalResumeCtx<'_, '_>>,
 ) -> Result<(), AttachError> {
+    let is_remote = local.is_none();
     let had_writer_lease = writer_lease.is_some();
     let mut active_session = Some(initial_session);
 
@@ -3538,16 +3670,60 @@ fn run_attach_stream_loop(
                 lease.release();
             }
             writer_lease = None;
-            active_session = None;
             if writer_sent_input {
                 outcome.resume.prior_in_flight_input_unknown = true;
             }
             let Some(l) = local.as_deref_mut() else {
-                return Err(AttachError::new(
-                    "stream_interrupted",
-                    "remote tailnet attach stream closed unexpectedly without a CLOSE frame",
-                ));
+                // If the peer already sent a CLOSE frame before closing TCP, decode it first
+                // so the caller sees the server's exact refusal/revocation code.
+                if let Some(sess) = active_session.as_mut() {
+                    let mut no_notice: Option<&mut dyn Write> = None;
+                    loop {
+                        match sess.read_bytes(&mut core_buf) {
+                            Ok(n) if n > 0 => {
+                                sess.decoder().push(&core_buf[..n]);
+                                let _ = outcome.decode_frames(
+                                    sess,
+                                    io.output,
+                                    &mut no_notice,
+                                    &mut pending_gap_notice,
+                                    raw_tty_active,
+                                    writer_sent_input,
+                                    &mut detach_reason,
+                                )?;
+                                if detach_reason.is_some() {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    if detach_reason.is_some() {
+                        break;
+                    }
+                }
+                drop(active_session);
+                outcome.lease_released = outcome.write_mode;
+                let (delivery, msg) = if writer_sent_input {
+                    (
+                        "unknown",
+                        "remote tailnet attach stream closed unexpectedly without a CLOSE frame; in-flight input delivery is unknown; no keystrokes were replayed",
+                    )
+                } else {
+                    (
+                        "not_delivered",
+                        "remote tailnet attach stream closed unexpectedly without a CLOSE frame; no keystrokes were replayed",
+                    )
+                };
+                return Err(AttachError::new("stream_interrupted", msg)
+                    .with_delivery_state(delivery)
+                    .with_identity(
+                        Some(outcome.endpoint_identity.clone()),
+                        Some(outcome.endpoint_generation.clone()),
+                        Some(outcome.object_generation.clone()),
+                    ));
             };
+            active_session = None;
             let (socket_path, ctx, args, pinned_ref, policy, clock) = (
                 l.socket_path,
                 l.ctx,
@@ -3804,18 +3980,14 @@ fn run_attach_stream_loop(
                 break;
             }
             let bytes = &stdin_buf[..(n as usize)];
-            let Some(args) = local
-                .as_deref()
-                .map(|l| l.args)
-                .filter(|_| outcome.write_mode)
-            else {
+            if !outcome.write_mode {
                 if bytes.contains(&DETACH_KEY) {
                     sess.send_close_best_effort(outcome.channel);
                     detach_reason = Some("local_detach".to_owned());
                     break;
                 }
                 continue;
-            };
+            }
 
             let detach_pos = bytes.iter().position(|&b| b == DETACH_KEY);
             let to_send = match detach_pos {
@@ -3839,10 +4011,14 @@ fn run_attach_stream_loop(
                 };
                 if let Some(violation) = detect_unconfirmed_control_bytes(
                     to_send,
-                    args.allow_submit,
-                    args.allow_interrupt,
+                    outcome.allow_submit,
+                    outcome.allow_interrupt,
                 ) {
                     sess.send_close_best_effort(outcome.channel);
+                    if local.is_none() {
+                        sess.shutdown_write_and_wait_eof(Duration::from_secs(1));
+                        outcome.lease_released = true;
+                    }
                     return Err(match violation {
                         ControlKeyGateViolation::Interrupt => with_id(AttachError::new(
                             "interrupt_key_authorization_required",
@@ -3863,6 +4039,10 @@ fn run_attach_stream_loop(
                 let now = Instant::now();
                 if let Err(limit_reason) = rate_limiter.try_consume(to_send.len(), now) {
                     sess.send_close_best_effort(outcome.channel);
+                    if local.is_none() {
+                        sess.shutdown_write_and_wait_eof(Duration::from_secs(1));
+                        outcome.lease_released = true;
+                    }
                     return Err(with_id(AttachError::new(
                         "write_refused",
                         format!(
@@ -3919,9 +4099,21 @@ fn run_attach_stream_loop(
         guard.restore();
     }
     drop(tty_guard);
-    outcome.lease_released =
-        writer_lease.as_mut().is_some_and(WriterLeaseGuard::release) || had_writer_lease;
-    outcome.detach_reason = detach_reason.unwrap_or_else(|| "local_detach".to_owned());
+    let final_reason = detach_reason.unwrap_or_else(|| "local_detach".to_owned());
+    let tcp_write_released = if is_remote && outcome.write_mode {
+        if final_reason != "remote_close"
+            && let Some(sess) = active_session.as_mut()
+        {
+            sess.shutdown_write_and_wait_eof(Duration::from_secs(1));
+        }
+        true
+    } else {
+        false
+    };
+    outcome.lease_released = writer_lease.as_mut().is_some_and(WriterLeaseGuard::release)
+        || had_writer_lease
+        || tcp_write_released;
+    outcome.detach_reason = final_reason;
     drop(writer_lease);
     drop(active_session);
 
@@ -3941,18 +4133,18 @@ pub(crate) mod tests {
     type OnDropHook = Box<dyn FnOnce(&mut FakeAttachCoreState) + Send>;
 
     pub(crate) struct FakeAttachCoreState {
-        core_id: String,
+        pub(crate) core_id: String,
         framed_reply: bool,
-        terminal_state: String,
+        pub(crate) terminal_state: String,
         terminal_address: String,
-        terminal_created_ms: u64,
+        pub(crate) terminal_created_ms: u64,
         terminal_screen: String,
         terminal_reason: Option<String>,
-        attach_error_kind: Option<String>,
+        pub(crate) attach_error_kind: Option<String>,
         pub(crate) first_screen: Vec<u8>,
         pub(crate) live_output: Vec<u8>,
         pub(crate) send_resize_before_paint: Option<(u16, u16)>,
-        drop_after_first_data: bool,
+        pub(crate) drop_after_first_data: bool,
         drop_after_live_output: bool,
         transient_fail_connects_after_drop: u32,
         dropped_once: bool,
@@ -3961,19 +4153,19 @@ pub(crate) mod tests {
         get_count: usize,
         pub(crate) attach_requests: Vec<Value>,
         received_credits: Vec<u32>,
-        received_data_frames: Vec<Vec<u8>>,
-        received_client_resizes: Vec<(u16, u16)>,
+        pub(crate) received_data_frames: Vec<Vec<u8>>,
+        pub(crate) received_client_resizes: Vec<(u16, u16)>,
         pub(crate) received_close: bool,
         pub(crate) received_forbidden_client_frames: Vec<(u32, u8)>,
-        received_send_or_keys_rpcs: u64,
+        pub(crate) received_send_or_keys_rpcs: u64,
         pub(crate) terminal_killed: bool,
         pub(crate) first_paint_sent_tx: Option<std::sync::mpsc::Sender<()>>,
         pub(crate) live_trigger_rx: Option<std::sync::mpsc::Receiver<()>>,
         live_sent_tx: Option<std::sync::mpsc::Sender<()>>,
         resumed_credited_tx: Option<std::sync::mpsc::Sender<()>>,
         pub(crate) credit_received_tx: Option<std::sync::mpsc::Sender<u32>>,
-        data_received_tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
-        client_resize_tx: Option<std::sync::mpsc::Sender<(u16, u16)>>,
+        pub(crate) data_received_tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+        pub(crate) client_resize_tx: Option<std::sync::mpsc::Sender<(u16, u16)>>,
     }
 
     impl FakeAttachCoreState {
@@ -4556,13 +4748,13 @@ pub(crate) mod tests {
         }
     }
 
-    struct PtyPair {
-        master: RawFd,
-        slave: RawFd,
+    pub(crate) struct PtyPair {
+        pub(crate) master: RawFd,
+        pub(crate) slave: RawFd,
     }
 
     impl PtyPair {
-        fn open() -> Self {
+        pub(crate) fn open() -> Self {
             let mut master: RawFd = -1;
             let mut slave: RawFd = -1;
             // SAFETY: `openpty` writes valid file descriptors on success.
@@ -4579,7 +4771,7 @@ pub(crate) mod tests {
             Self { master, slave }
         }
 
-        fn termios(&self) -> libc::termios {
+        pub(crate) fn termios(&self) -> libc::termios {
             let mut t: libc::termios = unsafe { std::mem::zeroed() };
             assert_eq!(unsafe { libc::tcgetattr(self.slave, &mut t) }, 0);
             t
@@ -4595,7 +4787,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn termios_equal(a: &libc::termios, b: &libc::termios) -> bool {
+    pub(crate) fn termios_equal(a: &libc::termios, b: &libc::termios) -> bool {
         a.c_iflag == b.c_iflag
             && a.c_oflag == b.c_oflag
             && a.c_cflag == b.c_cflag
@@ -5727,6 +5919,9 @@ pub(crate) mod tests {
                                 "t7",
                                 "core_run_ha2_t7",
                                 ATTACH_WRITER_IDLE_TIMEOUT,
+                                None,
+                                "local_hm_cli",
+                                "local",
                             )
                             .expect("competing lease"),
                         );
