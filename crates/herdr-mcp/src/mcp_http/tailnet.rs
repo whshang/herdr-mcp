@@ -66,8 +66,8 @@ pub const TAILNET_CONN_SHUTDOWN_GRACE: Duration = Duration::from_secs(25);
 pub const TAILNET_WHOIS_REVERIFY_AGE_MS: u64 = 30_000;
 pub const TAILNET_WAIT_CLAMP_MS: u64 = 20_000;
 pub const TAILNET_SUPERVISOR_POLL_INTERVAL: Duration = Duration::from_secs(15);
-const MAX_TAILNET_HEADER_BYTES: usize = 32 * 1024;
-const WHOIS_OUTER_TIMEOUT: Duration = Duration::from_millis(1_500);
+pub(super) const MAX_TAILNET_HEADER_BYTES: usize = 32 * 1024;
+pub(super) const WHOIS_OUTER_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// Injectable async sleep used for per-connection soft lifetime and grace
 /// shutdown deadlines so tests can drive exact 60s / 85s boundaries with a
@@ -166,6 +166,18 @@ pub struct TailnetStream {
     prefix: Cursor<Vec<u8>>,
     inner: tokio::net::TcpStream,
     _conn_permit: OwnedSemaphorePermit,
+}
+
+impl TailnetStream {
+    pub(super) fn prefix_slice(&self) -> &[u8] {
+        let pos = usize::try_from(self.prefix.position()).unwrap_or(usize::MAX);
+        let slice = self.prefix.get_ref().as_slice();
+        if pos >= slice.len() {
+            &[]
+        } else {
+            &slice[pos..]
+        }
+    }
 }
 
 impl AsyncRead for TailnetStream {
@@ -428,17 +440,36 @@ impl Drop for BoundedTailnetListener {
 /// Serve accepted tailnet HTTP/1.1 connections with per-connection graceful
 /// lifetime retirement (`TAILNET_MAX_CONN_LIFETIME`) and a bounded hard grace
 /// cutoff (`TAILNET_CONN_SHUTDOWN_GRACE`).
+#[cfg(test)]
 pub(super) async fn serve_tailnet(
     listener: BoundedTailnetListener,
     router: Router,
     shutdown_rx: watch::Receiver<bool>,
 ) {
-    serve_tailnet_with_timer(listener, router, Arc::new(TokioConnTimer), shutdown_rx).await;
+    serve_tailnet_with_attach(
+        listener,
+        router,
+        None,
+        Arc::new(TokioConnTimer),
+        shutdown_rx,
+    )
+    .await;
 }
 
+#[cfg(test)]
 pub(super) async fn serve_tailnet_with_timer(
+    listener: BoundedTailnetListener,
+    router: Router,
+    timer: Arc<dyn TailnetConnTimer>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    serve_tailnet_with_attach(listener, router, None, timer, shutdown_rx).await;
+}
+
+pub(super) async fn serve_tailnet_with_attach(
     mut listener: BoundedTailnetListener,
     router: Router,
+    attach_state: Option<TailnetAppState>,
     timer: Arc<dyn TailnetConnTimer>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -460,9 +491,23 @@ pub(super) async fn serve_tailnet_with_timer(
             break;
         };
         let conn_router = router.clone();
+        let conn_attach = attach_state.clone();
         let conn_timer = timer.clone();
         let conn_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
+            if let Some(state) = conn_attach
+                && super::tailnet_attach::is_tailnet_attach_request_prefix(stream.prefix_slice())
+            {
+                super::tailnet_attach::serve_tailnet_attach_connection(
+                    stream,
+                    peer,
+                    state,
+                    conn_timer,
+                    conn_shutdown,
+                )
+                .await;
+                return;
+            }
             serve_tailnet_connection(stream, peer, conn_router, conn_timer, conn_shutdown).await;
         });
     }
@@ -588,12 +633,15 @@ async fn write_tailnet_preflight_error(
 /// is guaranteed `false`.
 #[derive(Clone)]
 pub(super) struct TailnetAppState {
-    app: AppState,
-    admission: Arc<TailnetAdmissionState>,
-    local_api: Arc<dyn TailscaleLocalApi>,
-    self_user_id: String,
-    expected_host: String,
+    pub(super) app: AppState,
+    pub(super) admission: Arc<TailnetAdmissionState>,
+    pub(super) local_api: Arc<dyn TailscaleLocalApi>,
+    pub(super) self_user_id: String,
+    pub(super) expected_host: String,
     inflight_semaphore: Arc<Semaphore>,
+    pub(super) attach_audit: super::tailnet_attach::TailnetAttachAuditLog,
+    #[cfg(test)]
+    pub(super) core_socket_override: Option<std::path::PathBuf>,
 }
 
 impl TailnetAppState {
@@ -613,6 +661,9 @@ impl TailnetAppState {
             self_user_id,
             expected_host,
             inflight_semaphore: Arc::new(Semaphore::new(MAX_TAILNET_INFLIGHT_REQUESTS)),
+            attach_audit: super::tailnet_attach::TailnetAttachAuditLog::new(),
+            #[cfg(test)]
+            core_socket_override: None,
         }
     }
 }
@@ -664,7 +715,7 @@ fn tailnet_error_response(
 /// - `Origin` must be completely absent (anti-CSRF/browser cross-origin).
 /// - `Authorization` must appear exactly once as `Bearer <token>`, must not be
 ///   empty or malformed, and must NEVER match `HERDR_MCP_TOKEN`.
-fn extract_and_validate_tailnet_bearer<'a>(
+pub(super) fn extract_and_validate_tailnet_bearer<'a>(
     headers: &'a HeaderMap,
     expected_host: &str,
     workstation_bearer: &[u8],
@@ -761,7 +812,7 @@ fn extract_and_validate_tailnet_bearer<'a>(
 }
 
 /// Re-verify WhoIs when a keep-alive connection is older than 30s (§2.3).
-async fn maybe_reverify_peer(
+pub(super) async fn maybe_reverify_peer(
     state: &TailnetAppState,
     peer: &VerifiedTailnetPeer,
 ) -> Result<VerifiedTailnetPeer, (StatusCode, &'static str, &'static str)> {
@@ -1606,10 +1657,18 @@ async fn reconcile_tailnet_listener_once(
         local_status.self_user_id.clone(),
         expected_host,
     );
+    let attach_state = tailnet_state.clone();
     let router = tailnet_router(tailnet_state);
     let (listener_shutdown_tx, listener_shutdown_rx) = watch::channel(false);
     let listener_task = tokio::spawn(async move {
-        serve_tailnet(bounded, router, listener_shutdown_rx).await;
+        serve_tailnet_with_attach(
+            bounded,
+            router,
+            Some(attach_state),
+            Arc::new(TokioConnTimer),
+            listener_shutdown_rx,
+        )
+        .await;
     });
 
     // Cut over: stop old listener (if IP changed) only after the new listener is bound & running.
@@ -1637,7 +1696,7 @@ async fn reconcile_tailnet_listener_once(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::exec_sessions::ExecRegistry;
     use crate::herdr::HerdrClient;
@@ -1664,12 +1723,12 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use tower::ServiceExt as _;
 
-    const TARGET_DEV: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
-    const CALLER_DEV_A: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAW";
-    const BASE_NOW_MS: u64 = 1_796_352_000_000;
-    const SELF_USER_ID: &str = "123456789";
-    const CALLER_NODE_ID: &str = "nCALLER01CNTRL";
-    const TEST_KID: &str = "dtk-2026-12";
+    pub(in crate::mcp_http) const TARGET_DEV: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    pub(in crate::mcp_http) const CALLER_DEV_A: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    pub(in crate::mcp_http) const BASE_NOW_MS: u64 = 1_796_352_000_000;
+    pub(in crate::mcp_http) const SELF_USER_ID: &str = "123456789";
+    pub(in crate::mcp_http) const CALLER_NODE_ID: &str = "nCALLER01CNTRL";
+    pub(in crate::mcp_http) const TEST_KID: &str = "dtk-2026-12";
 
     fn unique_test_dir(label: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1683,14 +1742,20 @@ mod tests {
         dir
     }
 
-    struct FakeLocalApi {
+    pub(in crate::mcp_http) struct FakeLocalApi {
         status_res: RwLock<Result<TailnetStatus, LocalApiError>>,
         whois_res: RwLock<Result<TailnetWhoIs, LocalApiError>>,
         whois_peer_ports: Mutex<Vec<u16>>,
+        whois_tx: watch::Sender<usize>,
     }
 
     impl FakeLocalApi {
-        fn new(peer_ip: Ipv4Addr, peer_node_id: &str, user_id: &str) -> Self {
+        pub(in crate::mcp_http) fn new(
+            peer_ip: Ipv4Addr,
+            peer_node_id: &str,
+            user_id: &str,
+        ) -> Self {
+            let (whois_tx, _) = watch::channel(0usize);
             Self {
                 status_res: RwLock::new(Ok(TailnetStatus {
                     backend_state: "Running".to_owned(),
@@ -1708,15 +1773,24 @@ mod tests {
                     has_sharer: false,
                 })),
                 whois_peer_ports: Mutex::new(Vec::new()),
+                whois_tx,
             }
         }
 
-        fn set_whois(&self, next: Result<TailnetWhoIs, LocalApiError>) {
+        pub(in crate::mcp_http) fn set_whois(&self, next: Result<TailnetWhoIs, LocalApiError>) {
             *self.whois_res.write().unwrap() = next;
         }
 
-        fn whois_peer_ports(&self) -> Vec<u16> {
+        pub(in crate::mcp_http) fn whois_peer_ports(&self) -> Vec<u16> {
             self.whois_peer_ports.lock().unwrap().clone()
+        }
+
+        pub(in crate::mcp_http) async fn wait_whois_calls(&self, min: usize) {
+            let mut rx = self.whois_tx.subscribe();
+            tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&c| c >= min))
+                .await
+                .expect("whois wait timeout")
+                .unwrap();
         }
     }
 
@@ -1727,7 +1801,12 @@ mod tests {
         }
 
         fn whois(&self, peer_addr: SocketAddr) -> LocalApiFuture<'_, TailnetWhoIs> {
-            self.whois_peer_ports.lock().unwrap().push(peer_addr.port());
+            let count = {
+                let mut ports = self.whois_peer_ports.lock().unwrap();
+                ports.push(peer_addr.port());
+                ports.len()
+            };
+            self.whois_tx.send_replace(count);
             let res = self.whois_res.read().unwrap().clone();
             Box::pin(async move { res })
         }
@@ -1792,7 +1871,11 @@ mod tests {
         }
     }
 
-    fn build_app_state(root: &Path, socket: Option<&Path>, snapshot: Value) -> AppState {
+    pub(in crate::mcp_http) fn build_app_state(
+        root: &Path,
+        socket: Option<&Path>,
+        snapshot: Value,
+    ) -> AppState {
         runtime_started_at_ms();
         let client = HerdrClient::new(
             socket
@@ -1829,7 +1912,12 @@ mod tests {
         }
     }
 
-    fn make_claims(iat_ms: u64, min_seq: u64, caller_dev: &str, jti: &str) -> DirectTokenClaims {
+    pub(in crate::mcp_http) fn make_claims(
+        iat_ms: u64,
+        min_seq: u64,
+        caller_dev: &str,
+        jti: &str,
+    ) -> DirectTokenClaims {
         DirectTokenClaims {
             v: 1,
             kid: TEST_KID.to_owned(),
@@ -1845,7 +1933,10 @@ mod tests {
         }
     }
 
-    fn make_snapshot(issued_at_ms: u64, seq: u64) -> DirectRevocationSnapshot {
+    pub(in crate::mcp_http) fn make_snapshot(
+        issued_at_ms: u64,
+        seq: u64,
+    ) -> DirectRevocationSnapshot {
         DirectRevocationSnapshot {
             v: 1,
             kid: TEST_KID.to_owned(),
@@ -3282,6 +3373,7 @@ mod tests {
         for rel in [
             "mcp_http.rs",
             "mcp_http/tailnet.rs",
+            "mcp_http/tailnet_attach.rs",
             "tailnet_auth.rs",
             "tailnet_localapi.rs",
         ] {

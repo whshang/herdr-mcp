@@ -1,5 +1,6 @@
 mod actuation;
 mod tailnet;
+pub(crate) mod tailnet_attach;
 
 use crate::browser_control;
 use crate::exec_sessions::ExecRegistry;

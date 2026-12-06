@@ -234,17 +234,17 @@ impl WriterInputRateLimiter {
 
 #[cfg(any(unix, test))]
 #[derive(Debug, Default)]
-struct FrameDecoder {
+pub(crate) struct FrameDecoder {
     buf: Vec<u8>,
 }
 
 #[cfg(any(unix, test))]
 impl FrameDecoder {
-    fn push(&mut self, bytes: &[u8]) {
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
     }
 
-    fn next_frame(&mut self) -> Result<Option<AttachFrame>, AttachError> {
+    pub(crate) fn next_frame(&mut self) -> Result<Option<AttachFrame>, AttachError> {
         if self.buf.len() < ATTACH_FRAME_HEADER_LEN {
             return Ok(None);
         }
@@ -280,7 +280,7 @@ impl FrameDecoder {
 }
 
 #[derive(Debug, Clone)]
-enum CoreAttachTarget {
+pub(crate) enum CoreAttachTarget {
     Address {
         raw: String,
         address: String,
@@ -292,20 +292,20 @@ enum CoreAttachTarget {
 }
 
 impl CoreAttachTarget {
-    fn raw(&self) -> &str {
+    pub(crate) fn raw(&self) -> &str {
         match self {
             Self::Address { raw, .. } | Self::Ref { raw, .. } => raw,
         }
     }
 
-    fn core_address(&self) -> &str {
+    pub(crate) fn core_address(&self) -> &str {
         match self {
             Self::Address { address, .. } => address,
             Self::Ref { parsed, .. } => &parsed.address,
         }
     }
 
-    fn parsed_ref(&self) -> Option<&ParsedCoreTerminalRef> {
+    pub(crate) fn parsed_ref(&self) -> Option<&ParsedCoreTerminalRef> {
         match self {
             Self::Address { .. } => None,
             Self::Ref { parsed, .. } => Some(parsed),
@@ -316,6 +316,7 @@ impl CoreAttachTarget {
 #[derive(Debug, Clone)]
 struct AttachArgs {
     target: CoreAttachTarget,
+    remote_device: Option<crate::hm::ResolvedDeviceSelector>,
     write: bool,
     allow_submit: bool,
     allow_interrupt: bool,
@@ -325,21 +326,21 @@ struct AttachArgs {
 }
 
 #[derive(Debug, Clone)]
-struct AttachError(Box<AttachErrorInner>);
+pub(crate) struct AttachError(pub(crate) Box<AttachErrorInner>);
 
 #[derive(Debug, Clone)]
-struct AttachErrorInner {
-    code: String,
-    message: String,
-    delivery_state: &'static str,
-    next_step: Option<String>,
-    endpoint_identity: Option<String>,
-    endpoint_generation: Option<String>,
-    object_generation: Option<String>,
+pub(crate) struct AttachErrorInner {
+    pub(crate) code: String,
+    pub(crate) message: String,
+    pub(crate) delivery_state: &'static str,
+    pub(crate) next_step: Option<String>,
+    pub(crate) endpoint_identity: Option<String>,
+    pub(crate) endpoint_generation: Option<String>,
+    pub(crate) object_generation: Option<String>,
 }
 
 impl AttachError {
-    fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self(Box::new(AttachErrorInner {
             code: code.into(),
             message: message.into(),
@@ -351,17 +352,17 @@ impl AttachError {
         }))
     }
 
-    fn with_delivery_state(mut self, delivery_state: &'static str) -> Self {
+    pub(crate) fn with_delivery_state(mut self, delivery_state: &'static str) -> Self {
         self.0.delivery_state = delivery_state;
         self
     }
 
-    fn with_next_step(mut self, step: impl Into<String>) -> Self {
+    pub(crate) fn with_next_step(mut self, step: impl Into<String>) -> Self {
         self.0.next_step = Some(step.into());
         self
     }
 
-    fn with_identity(
+    pub(crate) fn with_identity(
         mut self,
         endpoint_identity: Option<String>,
         endpoint_generation: Option<String>,
@@ -406,47 +407,47 @@ impl AttachError {
 }
 
 #[derive(Debug, Clone)]
-struct TerminalFacts {
-    address: String,
+pub(crate) struct TerminalFacts {
+    pub(crate) address: String,
     state: String,
-    created_ms: u64,
-    cols: u16,
-    rows: u16,
-    screen: String,
+    pub(crate) created_ms: u64,
+    pub(crate) cols: u16,
+    pub(crate) rows: u16,
+    pub(crate) screen: String,
     reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
-struct AttachSessionOutcome {
-    address: String,
+pub(crate) struct AttachSessionOutcome {
+    pub(crate) address: String,
     write_mode: bool,
     allow_submit: bool,
     allow_interrupt: bool,
-    stream_id: Option<String>,
+    pub(crate) stream_id: Option<String>,
     creation_receipt_op_id: Option<String>,
     lease_released: bool,
-    endpoint_identity: String,
-    endpoint_generation: String,
+    pub(crate) endpoint_identity: String,
+    pub(crate) endpoint_generation: String,
     endpoint_generation_changed: bool,
     previous_endpoint_generation: Option<String>,
-    object_generation: String,
-    terminal_ref: String,
-    channel: u32,
-    history_requested: u64,
-    remote_cols: u16,
-    remote_rows: u16,
-    local_cols: u16,
-    local_rows: u16,
-    resize_notifications: bool,
+    pub(crate) object_generation: String,
+    pub(crate) terminal_ref: String,
+    pub(crate) channel: u32,
+    pub(crate) history_requested: u64,
+    pub(crate) remote_cols: u16,
+    pub(crate) remote_rows: u16,
+    pub(crate) local_cols: u16,
+    pub(crate) local_rows: u16,
+    pub(crate) resize_notifications: bool,
     resize_events: u64,
     local_resize_events: u64,
     writer_resize_frames: u64,
     facts_events: u64,
-    output_frames: u64,
-    output_bytes: u64,
+    pub(crate) output_frames: u64,
+    pub(crate) output_bytes: u64,
     input_frames: u64,
     input_bytes: u64,
-    screen: String,
+    pub(crate) screen: String,
     detach_reason: String,
     resume: ResumeMetrics,
 }
@@ -630,6 +631,17 @@ pub(crate) fn handle_attach_with_io_and_resume(
         Ok(args) => args,
         Err(err) => return err.into_response(None, format),
     };
+    if let Some(device) = parsed_args.remote_device.as_ref() {
+        return crate::hm_attach_tailnet::handle_remote_attach(
+            device,
+            &parsed_args.target,
+            parsed_args.history,
+            parsed_args.expected_generation.as_deref(),
+            format,
+            ctx,
+            io,
+        );
+    }
     let target_label = parsed_args.target.raw().to_owned();
 
     let socket_path = match resolve_local_core_socket(ctx) {
@@ -643,7 +655,7 @@ pub(crate) fn handle_attach_with_io_and_resume(
     }
 }
 
-fn sanitize_for_message(raw: &str) -> String {
+pub(crate) fn sanitize_for_message(raw: &str) -> String {
     raw.chars()
         .map(|ch| if ch.is_control() { '?' } else { ch })
         .take(128)
@@ -925,16 +937,14 @@ fn parse_attach_args(rest: &[String], on_device: Option<&str>) -> Result<AttachA
         AttachError::new("invalid_target", err.message).with_next_step(err.next_step)
     })?;
 
-    if let Some(device) = parsed.resolved_device() {
+    let remote_device = parsed.resolved_device();
+    if remote_device.is_some() && seen_write {
         return Err(AttachError::new(
-            "unsupported",
-            format!(
-                "cross-device attach to '{}' is not yet implemented in local attach slice; local fallback is forbidden",
-                sanitize_for_message(&device.normalized_device)
-            ),
+            "write_refused",
+            "cross-device '--write' attach is not yet supported (tailnet observer H1-A3 is observe-only); input was not delivered",
         )
         .with_next_step(
-            "Attach to a local Herdr Core terminal without '--on' or '<device>/'.",
+            "Omit '--write' (or pass '--observe') for cross-device read-only attach; cross-device writer is H1-A4.",
         ));
     }
 
@@ -1007,6 +1017,7 @@ fn parse_attach_args(rest: &[String], on_device: Option<&str>) -> Result<AttachA
 
     Ok(AttachArgs {
         target,
+        remote_device,
         write: seen_write,
         allow_submit,
         allow_interrupt,
@@ -1237,6 +1248,16 @@ fn validate_live_and_ref(
 
 fn build_success_response(outcome: &AttachSessionOutcome, format: OutputFormat) -> HmResponse {
     let canonical = format!("core:{}", outcome.address);
+    build_attach_success_response(outcome, &canonical, "local_core", None, format)
+}
+
+pub(crate) fn build_attach_success_response(
+    outcome: &AttachSessionOutcome,
+    canonical: &str,
+    transport: &str,
+    extra_data: Option<&dyn Fn(&mut Value)>,
+    format: OutputFormat,
+) -> HmResponse {
     let resume_suffix = if outcome.resume.resume_count > 0 {
         format!(
             ", resumed_count={}, dropped_gap_input_bytes={}, fell_back_to_observe={}",
@@ -1249,7 +1270,7 @@ fn build_success_response(outcome: &AttachSessionOutcome, format: OutputFormat) 
     };
     let notice = if outcome.write_mode {
         format!(
-            "[hm attach: detached from {canonical} (writer, transport=local_core, object_generation={}, screen={}, output_continuity=not_guaranteed, lease_released={}, input_replayed=false, reason={}, terminal_killed=false{resume_suffix})]",
+            "[hm attach: detached from {canonical} (writer, transport={transport}, object_generation={}, screen={}, output_continuity=not_guaranteed, lease_released={}, input_replayed=false, reason={}, terminal_killed=false{resume_suffix})]",
             outcome.object_generation,
             outcome.screen,
             outcome.lease_released,
@@ -1257,7 +1278,7 @@ fn build_success_response(outcome: &AttachSessionOutcome, format: OutputFormat) 
         )
     } else {
         format!(
-            "[hm attach: detached from {canonical} (observe-only, transport=local_core, object_generation={}, screen={}, output_continuity=not_guaranteed, reason={}, terminal_killed=false{resume_suffix})]",
+            "[hm attach: detached from {canonical} (observe-only, transport={transport}, object_generation={}, screen={}, output_continuity=not_guaranteed, reason={}, terminal_killed=false{resume_suffix})]",
             outcome.object_generation, outcome.screen, outcome.detach_reason
         )
     };
@@ -1281,7 +1302,7 @@ fn build_success_response(outcome: &AttachSessionOutcome, format: OutputFormat) 
         json!(outcome.creation_receipt_op_id),
     );
     data.insert("lease_released".to_owned(), json!(outcome.lease_released));
-    data.insert("transport".to_owned(), json!("local_core"));
+    data.insert("transport".to_owned(), json!(transport));
     data.insert("channel".to_owned(), json!(outcome.channel));
     data.insert(
         "endpoint_identity".to_owned(),
@@ -1338,6 +1359,10 @@ fn build_success_response(outcome: &AttachSessionOutcome, format: OutputFormat) 
     data.insert("detach_reason".to_owned(), json!(outcome.detach_reason));
     data.insert("terminal_killed".to_owned(), json!(false));
 
+    let mut data_val = Value::Object(data);
+    if let Some(f) = extra_data {
+        f(&mut data_val);
+    }
     let raw = json!({
         "ok": true,
         "runtime": "core",
@@ -1345,9 +1370,9 @@ fn build_success_response(outcome: &AttachSessionOutcome, format: OutputFormat) 
         "endpoint_generation": outcome.endpoint_generation,
         "object_generation": outcome.object_generation,
         "message": notice,
-        "data": Value::Object(data),
+        "data": data_val,
     });
-    let mut response = project_tool_response("attach", Some(&canonical), raw, format);
+    let mut response = project_tool_response("attach", Some(canonical), raw, format);
     if format == OutputFormat::Text {
         // Raw PTY bytes were already streamed directly to stdout; place the
         // detach notice on stderr so piped or interactive stdout stays clean.
@@ -1358,14 +1383,14 @@ fn build_success_response(outcome: &AttachSessionOutcome, format: OutputFormat) 
 }
 
 #[cfg(unix)]
-struct FramedCoreSession {
-    stream: UnixStream,
+pub(crate) struct FramedCoreSession {
+    pub(crate) stream: UnixStream,
     socket_path: std::path::PathBuf,
-    endpoint_identity: String,
-    endpoint_generation: String,
+    pub(crate) endpoint_identity: String,
+    pub(crate) endpoint_generation: String,
     methods: HashSet<String>,
     next_id: u64,
-    decoder: FrameDecoder,
+    pub(crate) decoder: FrameDecoder,
 }
 
 #[cfg(unix)]
@@ -1713,6 +1738,57 @@ impl FramedCoreSession {
 }
 
 #[cfg(unix)]
+enum AttachTransport {
+    Local(FramedCoreSession),
+    Tcp {
+        stream: std::net::TcpStream,
+        decoder: FrameDecoder,
+    },
+}
+
+#[cfg(unix)]
+impl AttachTransport {
+    fn raw_fd(&self) -> RawFd {
+        match self {
+            Self::Local(s) => s.stream.as_raw_fd(),
+            Self::Tcp { stream, .. } => stream.as_raw_fd(),
+        }
+    }
+    fn read_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Local(s) => s.stream.read(buf),
+            Self::Tcp { stream, .. } => stream.read(buf),
+        }
+    }
+    fn decoder(&mut self) -> &mut FrameDecoder {
+        match self {
+            Self::Local(s) => &mut s.decoder,
+            Self::Tcp { decoder, .. } => decoder,
+        }
+    }
+    fn send_frame_nonblocking(
+        &mut self,
+        ch: u32,
+        kind: u8,
+        payload: &[u8],
+    ) -> Result<(), AttachError> {
+        match self {
+            Self::Local(s) => s.send_frame_nonblocking(ch, kind, payload),
+            Self::Tcp { stream, .. } => {
+                let enc = encode_frame(ch, kind, payload)
+                    .map_err(|m| AttachError::new("internal_error", m))?;
+                write_all_nonblocking(stream, &enc, ATTACH_WRITE_TIMEOUT).map_err(|e| {
+                    AttachError::new("stream_interrupted", format!("frame write failed: {e}"))
+                })
+            }
+        }
+    }
+    fn send_close_best_effort(&mut self, ch: u32) {
+        let _ = self.send_frame_nonblocking(ch, FRAME_KIND_CLOSE, &[]);
+    }
+}
+
+#[cfg(unix)]
 fn map_core_rpc_error(
     error: &Value,
     socket_path: &Path,
@@ -1761,8 +1837,8 @@ fn map_core_rpc_error(
 }
 
 #[cfg(unix)]
-fn write_all_nonblocking(
-    stream: &mut UnixStream,
+pub(crate) fn write_all_nonblocking<S: Write + AsRawFd>(
+    stream: &mut S,
     data: &[u8],
     timeout: Duration,
 ) -> std::io::Result<()> {
@@ -1983,7 +2059,7 @@ fn read_unix_peer_pid(stream: &UnixStream) -> Result<i32, AttachError> {
 }
 
 #[cfg(unix)]
-fn query_tty_size(fd: Option<RawFd>) -> (u16, u16) {
+pub(crate) fn query_tty_size(fd: Option<RawFd>) -> (u16, u16) {
     let Some(fd) = fd else {
         return (DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS);
     };
@@ -2572,11 +2648,11 @@ fn drain_gap_input_and_signals(
 }
 
 #[cfg(unix)]
-struct AttachedStream {
-    session: FramedCoreSession,
-    channel: u32,
-    facts: TerminalFacts,
-    resize_notifications: bool,
+pub(crate) struct AttachedStream {
+    pub(crate) session: FramedCoreSession,
+    pub(crate) channel: u32,
+    pub(crate) facts: TerminalFacts,
+    pub(crate) resize_notifications: bool,
     write_mode: bool,
     writer_lease: Option<WriterLeaseGuard>,
     observe_fallback_reason: Option<String>,
@@ -2861,6 +2937,38 @@ fn open_attached_stream(
 }
 
 #[cfg(unix)]
+pub(crate) fn open_local_core_observe_for_tailnet(
+    socket_path: &Path,
+    target: CoreAttachTarget,
+    expected_generation: Option<String>,
+    history: u64,
+    cols: u16,
+    rows: u16,
+) -> Result<AttachedStream, AttachError> {
+    let args = AttachArgs {
+        target,
+        remote_device: None,
+        write: false,
+        allow_submit: false,
+        allow_interrupt: false,
+        expected_generation,
+        history,
+        history_explicit: history > 0,
+    };
+    let ctx = HmLocalCoreContext::from_process();
+    open_attached_stream(
+        socket_path,
+        &ctx,
+        &args,
+        None,
+        false,
+        history,
+        (cols, rows),
+        ATTACH_HANDSHAKE_TIMEOUT,
+    )
+}
+
+#[cfg(unix)]
 fn format_gap_notice(
     address: &str,
     screen: &str,
@@ -3101,7 +3209,7 @@ impl AttachSessionOutcome {
     #[allow(clippy::too_many_arguments)]
     fn decode_frames(
         &mut self,
-        session: &mut FramedCoreSession,
+        session: &mut AttachTransport,
         output: &mut dyn Write,
         notice_output: &mut Option<&mut dyn Write>,
         pending_gap_notice: &mut Option<String>,
@@ -3109,7 +3217,7 @@ impl AttachSessionOutcome {
         writer_sent_input: bool,
         detach_reason: &mut Option<String>,
     ) -> Result<bool, AttachError> {
-        while let Some(frame) = session.decoder.next_frame()? {
+        while let Some(frame) = session.decoder().next_frame()? {
             if frame.channel == CONTROL_CHANNEL || frame.channel != self.channel {
                 continue;
             }
@@ -3176,6 +3284,24 @@ impl AttachSessionOutcome {
                 }
                 FRAME_KIND_CLOSE => {
                     emit_gap_notice(pending_gap_notice, notice_output, raw_tty);
+                    if !frame.payload.is_empty()
+                        && let Ok(val) = serde_json::from_slice::<Value>(&frame.payload)
+                    {
+                        if let Some(code) = val.get("code").and_then(Value::as_str) {
+                            let msg = val
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    format!("attach stream closed: {}", sanitize_for_message(code))
+                                });
+                            return Err(AttachError::new(code, msg));
+                        }
+                        if let Some(reason) = val.get("reason").and_then(Value::as_str) {
+                            *detach_reason = Some(sanitize_for_message(reason));
+                            return Ok(false);
+                        }
+                    }
                     *detach_reason = Some("remote_close".to_owned());
                     return Ok(false);
                 }
@@ -3193,7 +3319,7 @@ impl AttachSessionOutcome {
 
     fn apply_winch(
         &mut self,
-        session: &mut FramedCoreSession,
+        session: &mut AttachTransport,
         tty_fd: Option<RawFd>,
         writer_lease: &mut Option<WriterLeaseGuard>,
         last_activity: &mut Instant,
@@ -3273,8 +3399,7 @@ fn run_local_attach(
             pinned_ref.endpoint_identity, pinned_ref.address, pinned_ref.created_ms
         )
     };
-    let mut writer_lease = initial.writer_lease;
-    let had_writer_lease = writer_lease.is_some();
+    let writer_lease = initial.writer_lease;
     let mut outcome = AttachSessionOutcome {
         address: pinned_ref.address.clone(),
         write_mode: initial.write_mode,
@@ -3303,7 +3428,64 @@ fn run_local_attach(
         screen: initial.facts.screen,
         ..AttachSessionOutcome::default()
     };
-    let mut active_session = Some(initial.session);
+    let mut default_clock = SystemResumeClock(Instant::now());
+    let clock: &mut dyn ResumeClock = resume.clock.as_deref_mut().unwrap_or(&mut default_clock);
+    let mut local = LocalResumeCtx {
+        socket_path,
+        ctx,
+        args,
+        pinned_ref: &pinned_ref,
+        policy: &resume.policy,
+        clock,
+        notice_output: resume.notice_output,
+    };
+    run_attach_stream_loop(
+        AttachTransport::Local(initial.session),
+        &mut outcome,
+        writer_lease,
+        io,
+        Some(&mut local),
+    )?;
+    Ok(outcome)
+}
+
+#[cfg(unix)]
+struct LocalResumeCtx<'a, 'b> {
+    socket_path: &'a Path,
+    ctx: &'a HmLocalCoreContext,
+    args: &'a AttachArgs,
+    pinned_ref: &'a ParsedCoreTerminalRef,
+    policy: &'a ResumePolicy,
+    clock: &'a mut dyn ResumeClock,
+    notice_output: Option<&'b mut dyn Write>,
+}
+
+#[cfg(unix)]
+pub(crate) fn run_attached_observe_tcp_stream(
+    stream: std::net::TcpStream,
+    decoder: FrameDecoder,
+    outcome: &mut AttachSessionOutcome,
+    io: AttachIo<'_>,
+) -> Result<(), AttachError> {
+    run_attach_stream_loop(
+        AttachTransport::Tcp { stream, decoder },
+        outcome,
+        None,
+        io,
+        None,
+    )
+}
+
+#[cfg(unix)]
+fn run_attach_stream_loop(
+    initial_session: AttachTransport,
+    outcome: &mut AttachSessionOutcome,
+    mut writer_lease: Option<WriterLeaseGuard>,
+    io: AttachIo<'_>,
+    mut local: Option<&mut LocalResumeCtx<'_, '_>>,
+) -> Result<(), AttachError> {
+    let had_writer_lease = writer_lease.is_some();
+    let mut active_session = Some(initial_session);
 
     // Enter raw TTY mode ONLY after attach admission (and writer lease, if any) succeeded.
     let mut setup_err = |what: &str, msg: String| {
@@ -3323,8 +3505,6 @@ fn run_local_attach(
         None
     };
 
-    let mut default_clock = SystemResumeClock(Instant::now());
-    let clock: &mut dyn ResumeClock = resume.clock.as_deref_mut().unwrap_or(&mut default_clock);
     let mut last_activity = Instant::now();
     let mut rate_limiter = WriterInputRateLimiter::new(last_activity);
     let mut writer_sent_input = false;
@@ -3337,11 +3517,13 @@ fn run_local_attach(
     while detach_reason.is_none() {
         if stream_dropped {
             stream_dropped = false;
-            emit_gap_notice(
-                &mut pending_gap_notice,
-                &mut resume.notice_output,
-                raw_tty_active,
-            );
+            if let Some(l) = local.as_deref_mut() {
+                emit_gap_notice(
+                    &mut pending_gap_notice,
+                    &mut l.notice_output,
+                    raw_tty_active,
+                );
+            }
             // Release writer lease and dead socket immediately before reconnecting.
             if let Some(lease) = writer_lease.as_mut() {
                 lease.release();
@@ -3351,17 +3533,37 @@ fn run_local_attach(
             if writer_sent_input {
                 outcome.resume.prior_in_flight_input_unknown = true;
             }
+            let Some(l) = local.as_deref_mut() else {
+                return Err(AttachError::new(
+                    "stream_interrupted",
+                    "remote tailnet attach stream closed unexpectedly without a CLOSE frame",
+                ));
+            };
+            let (socket_path, ctx, args, pinned_ref, policy, clock) = (
+                l.socket_path,
+                l.ctx,
+                l.args,
+                l.pinned_ref,
+                l.policy,
+                &mut *l.clock,
+            );
+            let make_ref = |ep_gen: &str| {
+                format!(
+                    "core_ref_v1|core|{}|{ep_gen}|{}|{}",
+                    pinned_ref.endpoint_identity, pinned_ref.address, pinned_ref.created_ms
+                )
+            };
 
             match attempt_resume(
                 socket_path,
                 ctx,
                 args,
-                &resume.policy,
+                policy,
                 clock,
-                &pinned_ref,
+                pinned_ref,
                 &io,
                 signal_guard.as_ref(),
-                &mut outcome,
+                outcome,
             ) {
                 ResumeResult::Resumed(stream, attempts, dropped_in_gap) => {
                     if stream.session.endpoint_generation != outcome.endpoint_generation {
@@ -3404,7 +3606,7 @@ fn run_local_attach(
                     );
                     outcome.resume.gap_notices.push(notice.clone());
                     pending_gap_notice = Some(notice);
-                    active_session = Some(stream.session);
+                    active_session = Some(AttachTransport::Local(stream.session));
                     continue;
                 }
                 ResumeResult::Detached(reason) => {
@@ -3419,10 +3621,14 @@ fn run_local_attach(
             break;
         };
         // Drain any frames already buffered during initial or resumed `terminal.attach` RPC reads.
+        let mut no_notice: Option<&mut dyn Write> = None;
+        let notice_slot = local
+            .as_deref_mut()
+            .map_or(&mut no_notice, |l| &mut l.notice_output);
         if outcome.decode_frames(
             sess,
             io.output,
-            &mut resume.notice_output,
+            notice_slot,
             &mut pending_gap_notice,
             raw_tty_active,
             writer_sent_input,
@@ -3455,7 +3661,7 @@ fn run_local_attach(
             events: libc::POLLIN,
             revents: 0,
         }; 3];
-        poll_fds[0].fd = sess.stream.as_raw_fd();
+        poll_fds[0].fd = sess.raw_fd();
         let mut nfds = 1usize;
         let stdin_idx = io.stdin_fd.map(|fd| {
             let i = nfds;
@@ -3524,17 +3730,21 @@ fn run_local_attach(
         // 2. Drain Core socket before stdin so simultaneously arrived frames are never dropped.
         if (poll_fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
             loop {
-                match sess.stream.read(&mut core_buf) {
+                match sess.read_bytes(&mut core_buf) {
                     Ok(0) => {
                         stream_dropped = true;
                         break;
                     }
                     Ok(n) => {
-                        sess.decoder.push(&core_buf[..n]);
+                        sess.decoder().push(&core_buf[..n]);
+                        let mut no_notice: Option<&mut dyn Write> = None;
+                        let notice_slot = local
+                            .as_deref_mut()
+                            .map_or(&mut no_notice, |l| &mut l.notice_output);
                         if outcome.decode_frames(
                             sess,
                             io.output,
-                            &mut resume.notice_output,
+                            notice_slot,
                             &mut pending_gap_notice,
                             raw_tty_active,
                             writer_sent_input,
@@ -3585,14 +3795,18 @@ fn run_local_attach(
                 break;
             }
             let bytes = &stdin_buf[..(n as usize)];
-            if !outcome.write_mode {
+            let Some(args) = local
+                .as_deref()
+                .map(|l| l.args)
+                .filter(|_| outcome.write_mode)
+            else {
                 if bytes.contains(&DETACH_KEY) {
                     sess.send_close_best_effort(outcome.channel);
                     detach_reason = Some("local_detach".to_owned());
                     break;
                 }
                 continue;
-            }
+            };
 
             let detach_pos = bytes.iter().position(|&b| b == DETACH_KEY);
             let to_send = match detach_pos {
@@ -3682,11 +3896,13 @@ fn run_local_attach(
         }
     }
 
-    emit_gap_notice(
-        &mut pending_gap_notice,
-        &mut resume.notice_output,
-        raw_tty_active,
-    );
+    if let Some(l) = local {
+        emit_gap_notice(
+            &mut pending_gap_notice,
+            &mut l.notice_output,
+            raw_tty_active,
+        );
+    }
 
     // Explicitly restore signal handlers, raw TTY, and release writer lease before returning.
     drop(signal_guard);
@@ -3700,11 +3916,11 @@ fn run_local_attach(
     drop(writer_lease);
     drop(active_session);
 
-    Ok(outcome)
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::hm::exit_code;
     use std::io::{BufRead, BufReader};
@@ -3715,7 +3931,7 @@ mod tests {
 
     type OnDropHook = Box<dyn FnOnce(&mut FakeAttachCoreState) + Send>;
 
-    struct FakeAttachCoreState {
+    pub(crate) struct FakeAttachCoreState {
         core_id: String,
         framed_reply: bool,
         terminal_state: String,
@@ -3724,9 +3940,9 @@ mod tests {
         terminal_screen: String,
         terminal_reason: Option<String>,
         attach_error_kind: Option<String>,
-        first_screen: Vec<u8>,
-        live_output: Vec<u8>,
-        send_resize_before_paint: Option<(u16, u16)>,
+        pub(crate) first_screen: Vec<u8>,
+        pub(crate) live_output: Vec<u8>,
+        pub(crate) send_resize_before_paint: Option<(u16, u16)>,
         drop_after_first_data: bool,
         drop_after_live_output: bool,
         transient_fail_connects_after_drop: u32,
@@ -3734,25 +3950,25 @@ mod tests {
         on_drop: Option<OnDropHook>,
         // Observed protocol state:
         get_count: usize,
-        attach_requests: Vec<Value>,
+        pub(crate) attach_requests: Vec<Value>,
         received_credits: Vec<u32>,
         received_data_frames: Vec<Vec<u8>>,
         received_client_resizes: Vec<(u16, u16)>,
-        received_close: bool,
-        received_forbidden_client_frames: Vec<(u32, u8)>,
+        pub(crate) received_close: bool,
+        pub(crate) received_forbidden_client_frames: Vec<(u32, u8)>,
         received_send_or_keys_rpcs: u64,
-        terminal_killed: bool,
-        first_paint_sent_tx: Option<std::sync::mpsc::Sender<()>>,
-        live_trigger_rx: Option<std::sync::mpsc::Receiver<()>>,
+        pub(crate) terminal_killed: bool,
+        pub(crate) first_paint_sent_tx: Option<std::sync::mpsc::Sender<()>>,
+        pub(crate) live_trigger_rx: Option<std::sync::mpsc::Receiver<()>>,
         live_sent_tx: Option<std::sync::mpsc::Sender<()>>,
         resumed_credited_tx: Option<std::sync::mpsc::Sender<()>>,
-        credit_received_tx: Option<std::sync::mpsc::Sender<u32>>,
+        pub(crate) credit_received_tx: Option<std::sync::mpsc::Sender<u32>>,
         data_received_tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
         client_resize_tx: Option<std::sync::mpsc::Sender<(u16, u16)>>,
     }
 
     impl FakeAttachCoreState {
-        fn live(address: &str) -> Self {
+        pub(crate) fn live(address: &str) -> Self {
             Self {
                 core_id: "fake-core-attach-1".to_owned(),
                 framed_reply: true,
@@ -3799,9 +4015,9 @@ mod tests {
         }
     }
 
-    struct FakeAttachCoreServer {
-        socket_path: PathBuf,
-        state: Arc<StdMutex<FakeAttachCoreState>>,
+    pub(crate) struct FakeAttachCoreServer {
+        pub(crate) socket_path: PathBuf,
+        pub(crate) state: Arc<StdMutex<FakeAttachCoreState>>,
         shutdown: Arc<AtomicBool>,
         handle: Option<thread::JoinHandle<()>>,
         _dir: PathBuf,
@@ -3825,7 +4041,7 @@ mod tests {
     }
 
     impl FakeAttachCoreServer {
-        fn start(label: &str, state: FakeAttachCoreState) -> Self {
+        pub(crate) fn start(label: &str, state: FakeAttachCoreState) -> Self {
             let unique = format!(
                 "ha2-{label}-{}-{}",
                 std::process::id(),
@@ -3882,7 +4098,7 @@ mod tests {
             }
         }
 
-        fn wait_and_stop(&mut self) {
+        pub(crate) fn wait_and_stop(&mut self) {
             self.shutdown.store(true, Ordering::SeqCst);
             let _ = UnixStream::connect(&self.socket_path);
             if let Some(handle) = self.handle.take() {
@@ -4597,7 +4813,7 @@ mod tests {
             &ctx_live,
         );
         assert_eq!(cross.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
-        assert_eq!(cross.payload["code"], json!("unsupported"));
+        assert_eq!(cross.payload["code"], json!("edge_credential_unsupported"));
 
         let non_core = crate::hm::execute_with_context(
             &["attach".to_owned(), "tui:w1:p1".to_owned()],

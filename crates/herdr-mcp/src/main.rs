@@ -42,6 +42,7 @@ mod herdr_native;
 mod herdr_supervisor;
 mod hm;
 mod hm_attach;
+mod hm_attach_tailnet;
 mod host;
 mod inspect;
 mod instance;

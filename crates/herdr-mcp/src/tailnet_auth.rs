@@ -574,6 +574,7 @@ pub struct TailnetAdmissionState {
     floor_path: Option<PathBuf>,
     clock: Arc<dyn TailnetClock>,
     inner: RwLock<AdmissionInner>,
+    snapshot_version_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl TailnetAdmissionState {
@@ -591,6 +592,7 @@ impl TailnetAdmissionState {
             Some(path) => load_revocation_floor(path, &canonical)?,
             None => (0, 0, false, BTreeMap::new()),
         };
+        let (snapshot_version_tx, _) = tokio::sync::watch::channel(0u64);
         Ok(Self {
             local_device_id: canonical,
             floor_path,
@@ -604,6 +606,7 @@ impl TailnetAdmissionState {
                 has_seen_any_snapshot: seen_any,
                 last_refresh_request_mono_ms: None,
             }),
+            snapshot_version_tx,
         })
     }
 
@@ -613,6 +616,10 @@ impl TailnetAdmissionState {
 
     pub fn clock(&self) -> &Arc<dyn TailnetClock> {
         &self.clock
+    }
+
+    pub fn subscribe_revocation_updates(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.snapshot_version_tx.subscribe()
     }
 
     /// Pin/replace the Edge Ed25519 verification keyring (`kid` -> raw 32B base64url).
@@ -737,6 +744,10 @@ impl TailnetAdmissionState {
             received_at_mono_ms: mono_now,
             revoked_token_set,
             revoked_caller_set,
+        });
+        drop(inner);
+        self.snapshot_version_tx.send_modify(|v| {
+            *v = v.saturating_add(1);
         });
         Ok(snapshot)
     }

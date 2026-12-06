@@ -1,0 +1,322 @@
+//! Cross-device observe-only `hm attach` client over tailnet direct (H1-A3).
+//! Acquires direct endpoint/token, upgrades `POST /attach/stream`, and runs
+//! `hm_attach::run_attached_observe_tcp_stream` over the upgraded TCP stream.
+
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
+use crate::hm::{
+    HmLocalCoreContext, HmResponse, OutputFormat, ResolvedDeviceSelector, ResolvedInventoryDevice,
+    attach_remote_audit_metadata, project_tool_response, resolve_enrolled_target_device,
+    route_evidence_json, source_device_json,
+};
+use crate::hm_attach::{
+    AttachError, AttachIo, AttachSessionOutcome, CoreAttachTarget, FrameDecoder,
+    build_attach_success_response,
+};
+use crate::mcp_http::tailnet_attach::{
+    ATTACH_DEFAULT_CREDIT_WINDOW, ATTACH_HEADER_SESSION, ATTACH_STREAM_PATH,
+    ATTACH_UPGRADE_PROTOCOL, find_http_head_end, parse_http_head,
+};
+use crate::mcp_stdio_shim::{
+    self as shim, CrossDeviceClientConfig, CrossDeviceTailnetRouter, DirectAttachEndpoint,
+    RemoteRouteEvidence, RemoteTransportRoute,
+};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+#[cfg(unix)]
+use crate::hm_attach::{query_tty_size, run_attached_observe_tcp_stream};
+
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HDR_BYTES: usize = 32 * 1024;
+const MAX_ERR_BODY: usize = 64 * 1024;
+
+#[cfg(unix)]
+fn inv(m: &str) -> AttachError {
+    AttachError::new("invalid_runtime_response", m)
+}
+#[cfg(unix)]
+fn tr(m: impl Into<String>) -> AttachError {
+    AttachError::new("transport_error", m)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_remote_attach(
+    sel: &ResolvedDeviceSelector,
+    target: &CoreAttachTarget,
+    history: u64,
+    exp_gen: Option<&str>,
+    fmt: OutputFormat,
+    ctx: &HmLocalCoreContext,
+    io: AttachIo<'_>,
+) -> HmResponse {
+    let canon = format!("{}/{}", sel.normalized_device, target.raw());
+    #[cfg(not(unix))]
+    {
+        let _ = (history, exp_gen, ctx, io);
+        return AttachError::new("unsupported_platform", "cross-device attach requires Unix")
+            .into_response(Some(&canon), fmt);
+    }
+    #[cfg(unix)]
+    {
+        let t_raw = Some(target.raw());
+        let (cfg, dev) = match resolve_enrolled_target_device(
+            "attach", sel, t_raw, "core", None, &canon, fmt, ctx,
+        ) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+        let aud = format!("{}/core:{}", dev.device_id, target.core_address());
+        let ep_res = if let Some(sh) = ctx.cross_device_tailnet.as_ref() {
+            shim::acquire_direct_attach_endpoint(cfg, &mut sh.borrow_mut(), &dev.device_id)
+        } else {
+            let mut rtr = CrossDeviceTailnetRouter::new_production();
+            shim::acquire_direct_attach_endpoint(cfg, &mut rtr, &dev.device_id)
+        };
+        let ep = match ep_res {
+            Ok(ep) => ep,
+            Err(e) => {
+                let err = AttachError::new(e.code, e.message)
+                    .with_delivery_state(e.delivery_state)
+                    .with_next_step("Ensure Tailscale is online; Edge attach is H1-A6.");
+                return err_resp(cfg, sel, &dev, &aud, err, None, None, fmt);
+            }
+        };
+        let sz = query_tty_size(io.tty_fd);
+        let mut pgen = None;
+        let opened = open_stream(cfg, &dev, target, history, exp_gen, sz, &ep, &mut pgen);
+        let route = RemoteRouteEvidence {
+            transport: RemoteTransportRoute::TailnetDirect,
+            fallback_from_tailnet: false,
+            peer_instance: None,
+            peer_runtime_generation: pgen,
+        };
+        match opened {
+            Ok((s, dec, mut out)) => match run_attached_observe_tcp_stream(s, dec, &mut out, io) {
+                Ok(()) => {
+                    let m = |v: &mut Value| attach_remote_audit_metadata(v, cfg, sel, &dev, &route);
+                    build_attach_success_response(&out, &aud, "tailnet_direct", Some(&m), fmt)
+                }
+                Err(e) => err_resp(cfg, sel, &dev, &aud, e, Some(&out), Some(&route), fmt),
+            },
+            Err(e) => err_resp(cfg, sel, &dev, &aud, e, None, Some(&route), fmt),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn open_stream(
+    cfg: &CrossDeviceClientConfig,
+    dev: &ResolvedInventoryDevice,
+    target: &CoreAttachTarget,
+    history: u64,
+    exp_gen: Option<&str>,
+    (cols, rows): (u16, u16),
+    ep: &DirectAttachEndpoint,
+    peer_gen: &mut Option<String>,
+) -> Result<(TcpStream, FrameDecoder, AttachSessionOutcome), AttachError> {
+    let hs = json!({
+        "target_device_id": dev.device_id, "terminal": target.core_address(),
+        "core_ref": target.parsed_ref().map(|_| target.raw()), "expected_generation": exp_gen,
+        "observe": true, "history": history, "cols": cols, "rows": rows,
+        "initial_credit_bytes": ATTACH_DEFAULT_CREDIT_WINDOW,
+    });
+    let body =
+        serde_json::to_vec(&hs).map_err(|e| AttachError::new("internal_error", format!("{e}")))?;
+
+    let addr = ep
+        .dial_addr
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut a| a.next());
+    let addr = addr.ok_or_else(|| tr("cannot resolve tailnet attach addr"))?;
+    let mut s = TcpStream::connect_timeout(&addr, IO_TIMEOUT).map_err(|e| tr(format!("{e}")))?;
+    let _ = s.set_nodelay(true);
+    let _ = s.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = s.set_write_timeout(Some(IO_TIMEOUT));
+
+    let gh = dev
+        .runtime_generation
+        .as_deref()
+        .map_or(String::new(), |g| {
+            format!("x-herdr-expected-runtime-generation: {g}\r\n")
+        });
+    let host = &ep.canonical_host;
+    let tok = ep.direct_token();
+    let blen = body.len();
+    let head = format!(
+        "POST {ATTACH_STREAM_PATH} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {tok}\r\nConnection: Upgrade\r\nUpgrade: {ATTACH_UPGRADE_PROTOCOL}\r\nContent-Type: application/json\r\n{gh}Content-Length: {blen}\r\n\r\n"
+    );
+    s.write_all(head.as_bytes())
+        .and_then(|_| s.write_all(&body))
+        .and_then(|_| s.flush())
+        .map_err(|e| tr(format!("upgrade write: {e}")))?;
+
+    let (mut buf, mut tmp) = (Vec::with_capacity(2048), [0u8; 2048]);
+    let (end, sep) = loop {
+        if let Some(pos) = find_http_head_end(&buf) {
+            break pos;
+        }
+        if buf.len() >= MAX_HDR_BYTES {
+            return Err(inv("headers too large"));
+        }
+        match s.read(&mut tmp) {
+            Ok(0) => return Err(tr("closed during upgrade")),
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(tr(format!("upgrade read: {e}"))),
+        }
+    };
+    let (first, h) = parse_http_head(&buf[..end]).map_err(inv)?;
+    let st: u16 = first
+        .split_whitespace()
+        .nth(1)
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(0);
+    if st == 0 {
+        return Err(inv("bad HTTP status line"));
+    }
+    let leftover = buf[end + sep..].to_vec();
+    let hdr = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
+    *peer_gen = hdr("x-herdr-runtime-generation").map(str::to_owned);
+
+    if st != 101 {
+        let mut raw = leftover;
+        let cl = hdr("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(MAX_ERR_BODY);
+        if let Some(rem) = cl
+            .min(MAX_ERR_BODY)
+            .checked_sub(raw.len())
+            .filter(|&n| n > 0)
+        {
+            let _ = Read::by_ref(&mut s).take(rem as u64).read_to_end(&mut raw);
+        }
+        let v = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+        let msg = v["message"]
+            .as_str()
+            .map_or_else(|| format!("refused (HTTP {st})"), str::to_owned);
+        let code = v["code"].as_str().unwrap_or("tailnet_attach_refused");
+        let id = |k: &str| v[k].as_str().map(str::to_owned);
+        return Err(AttachError::new(code, msg).with_identity(
+            id("endpoint_identity"),
+            id("endpoint_generation"),
+            id("object_generation"),
+        ));
+    }
+    if !hdr("upgrade").is_some_and(|v| v.eq_ignore_ascii_case(ATTACH_UPGRADE_PROTOCOL)) {
+        return Err(inv("101 missing Upgrade header"));
+    }
+    let m: Value = hdr(ATTACH_HEADER_SESSION)
+        .and_then(|b| URL_SAFE_NO_PAD.decode(b.as_bytes()).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(|| inv("101 malformed session metadata"))?;
+    let gs = |k: &str| m[k].as_str().unwrap_or("").to_owned();
+    let ch = m["channel"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let sid = gs("stream_id");
+    let bad_id = sid.is_empty()
+        || ch == 0
+        || m["target_device_id"] != dev.device_id
+        || m["caller_device_id"] != cfg.source_device_id;
+    if bad_id {
+        return Err(inv("session metadata identity mismatch"));
+    }
+    let ep_id = gs("endpoint_identity");
+    let ep_gen = gs("endpoint_generation");
+    let obj_gen = gs("object_generation");
+    let addr_s = gs("address");
+    if let Some(r) = target.parsed_ref() {
+        let want = format!("{}:{}:{}", r.endpoint_identity, r.address, r.created_ms);
+        if ep_id != r.endpoint_identity || addr_s != r.address || obj_gen != want {
+            return Err(AttachError::new(
+                "stale_generation",
+                "remote generation mismatch",
+            ));
+        }
+    }
+    s.set_nonblocking(true)
+        .map_err(|e| AttachError::new("stream_interrupted", format!("non-blocking: {e}")))?;
+
+    let mut dec = FrameDecoder::default();
+    if !leftover.is_empty() {
+        dec.push(&leftover);
+    }
+    let mut o = AttachSessionOutcome::default();
+    o.address = addr_s;
+    o.stream_id = Some(sid);
+    o.endpoint_identity = ep_id;
+    o.endpoint_generation = ep_gen;
+    o.object_generation = obj_gen;
+    o.terminal_ref = gs("terminal_ref");
+    o.channel = ch;
+    o.history_requested = history;
+    o.remote_cols = m["remote_cols"].as_u64().unwrap_or(0) as u16;
+    o.remote_rows = m["remote_rows"].as_u64().unwrap_or(0) as u16;
+    o.local_cols = cols;
+    o.local_rows = rows;
+    o.resize_notifications = m["resize_notifications"].as_bool().unwrap_or(false);
+    o.screen = gs("screen");
+    Ok((s, dec, o))
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn err_resp(
+    cfg: &CrossDeviceClientConfig,
+    sel: &ResolvedDeviceSelector,
+    dev: &ResolvedInventoryDevice,
+    aud: &str,
+    err: AttachError,
+    o: Option<&AttachSessionOutcome>,
+    route: Option<&RemoteRouteEvidence>,
+    fmt: OutputFormat,
+) -> HmResponse {
+    let i = *err.0;
+    let mut raw = json!({
+        "ok": false, "code": i.code, "runtime": "core", "delivery_state": i.delivery_state,
+        "retryable": false, "fallback_allowed": false, "message": i.message,
+        "data": {
+            "transport": "tailnet_direct", "mode": "observe", "observe": true,
+            "stream_id": o.and_then(|x| x.stream_id.clone()),
+            "output_frames": o.map_or(0, |x| x.output_frames),
+            "output_bytes": o.map_or(0, |x| x.output_bytes),
+            "terminal_killed": false, "output_continuity": "not_guaranteed",
+        }
+    });
+    if let Some(obj) = raw.as_object_mut() {
+        let p = |a: Option<String>, f: fn(&AttachSessionOutcome) -> &str| {
+            a.or_else(|| o.map(|x| f(x).into()))
+        };
+        let ep_id = p(i.endpoint_identity, |x| &x.endpoint_identity);
+        let ep_g = p(i.endpoint_generation, |x| &x.endpoint_generation);
+        let obj_g = p(i.object_generation, |x| &x.object_generation);
+        for (k, v) in [
+            ("next_step", i.next_step),
+            ("endpoint_identity", ep_id),
+            ("endpoint_generation", ep_g),
+            ("object_generation", obj_g),
+        ] {
+            if let Some(val) = v {
+                obj.insert(k.into(), Value::String(val));
+            }
+        }
+    }
+    if let Some(data) = raw.get_mut("data") {
+        if let Some(r) = route {
+            attach_remote_audit_metadata(data, cfg, sel, dev, r);
+        } else if let Some(d) = data.as_object_mut() {
+            d.insert("source_device".into(), source_device_json(cfg));
+            d.insert("target_device".into(), dev.target_device_json(sel, None));
+            d.insert("route".into(), route_evidence_json(None));
+        }
+    }
+    project_tool_response("attach", Some(aud), raw, fmt)
+}

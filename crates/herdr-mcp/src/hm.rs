@@ -6963,16 +6963,16 @@ fn parse_single_target_maybe_remote(
 }
 
 #[derive(Debug, Clone)]
-struct ResolvedInventoryDevice {
-    device_id: String,
-    name: String,
-    authorization: String,
-    scheduling: String,
-    connection: String,
-    health: String,
-    runtime_version: Option<String>,
-    runtime_generation: Option<String>,
-    last_seen_at_ms: Option<u64>,
+pub(crate) struct ResolvedInventoryDevice {
+    pub(crate) device_id: String,
+    pub(crate) name: String,
+    pub(crate) authorization: String,
+    pub(crate) scheduling: String,
+    pub(crate) connection: String,
+    pub(crate) health: String,
+    pub(crate) runtime_version: Option<String>,
+    pub(crate) runtime_generation: Option<String>,
+    pub(crate) last_seen_at_ms: Option<u64>,
 }
 
 impl ResolvedInventoryDevice {
@@ -7036,7 +7036,7 @@ impl ResolvedInventoryDevice {
             .is_some_and(|aliases| aliases.iter().any(|alias| alias.as_str() == Some(selector)))
     }
 
-    fn target_device_json(
+    pub(crate) fn target_device_json(
         &self,
         selector: &ResolvedDeviceSelector,
         route: Option<&RemoteRouteEvidence>,
@@ -7079,14 +7079,14 @@ fn resolved_selector_json(
     })
 }
 
-fn source_device_json(cfg: &CrossDeviceClientConfig) -> Value {
+pub(crate) fn source_device_json(cfg: &CrossDeviceClientConfig) -> Value {
     json!({
         "device_id": cfg.source_device_id,
         "instance": cfg.source_instance,
     })
 }
 
-fn route_evidence_json(route: Option<&RemoteRouteEvidence>) -> Value {
+pub(crate) fn route_evidence_json(route: Option<&RemoteRouteEvidence>) -> Value {
     match route {
         Some(r) => json!({
             "transport": r.transport.as_str(),
@@ -7145,7 +7145,7 @@ fn cross_device_credential_refusal(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_enrolled_target_device<'a>(
+pub(crate) fn resolve_enrolled_target_device<'a>(
     command: &str,
     selector: &ResolvedDeviceSelector,
     local_target: Option<&str>,
@@ -7453,7 +7453,7 @@ fn resolve_enrolled_target_device<'a>(
     Ok((cfg, target))
 }
 
-fn attach_remote_audit_metadata(
+pub(crate) fn attach_remote_audit_metadata(
     payload: &mut Value,
     cfg: &CrossDeviceClientConfig,
     selector: &ResolvedDeviceSelector,
