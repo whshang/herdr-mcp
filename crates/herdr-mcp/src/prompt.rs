@@ -9621,6 +9621,7 @@ fn spawn_chain(
     let chain_ms = spawn.request.startup_timeout_ms.min(SPAWN_CHAIN_MAX_MS);
     let chain_started = registry.now_ms();
     let deadline = chain_started.saturating_add(chain_ms);
+    let mut step_now = chain_started;
     let resumed = resume.is_some();
     let mut progress = match resume {
         Some(checkpoint) => checkpoint.progress(),
@@ -9642,7 +9643,7 @@ fn spawn_chain(
     // creates a second worktree for the same idempotency key.
     let mut effective_spawn = spawn.clone();
     if effective_spawn.request.worktree.is_some() && progress.worktree.is_none() {
-        let step_at = registry.now_ms();
+        let step_at = step_now;
         let remaining = deadline.saturating_sub(step_at);
         if remaining == 0 {
             return Err(progress.failure(
@@ -9668,13 +9669,15 @@ fn spawn_chain(
         };
         progress.worktree = Some(created.facts);
         progress.worktree_path = Some(created.path.clone());
+        let finished_at = registry.now_ms();
         progress.steps.push(json!({
             "step": "worktree_create",
             "method": "worktree.create",
             "ok": true,
             "path": created.path,
-            "duration_ms": registry.now_ms().saturating_sub(step_at),
+            "duration_ms": finished_at.saturating_sub(step_at),
         }));
+        step_now = finished_at;
     }
     if let Some(path) = progress.worktree_path.clone() {
         effective_spawn.cwd = Some(path);
@@ -9683,7 +9686,7 @@ fn spawn_chain(
 
     // 1. Pane. A resumed chain reuses the persisted pane and never creates one.
     if progress.pane_id.is_none() {
-        let step_at = registry.now_ms();
+        let step_at = step_now;
         let remaining = deadline.saturating_sub(step_at);
         if remaining == 0 {
             return Err(progress.checkpoint(
@@ -11338,19 +11341,17 @@ mod tests {
         listener: UnixListener,
         responses: Vec<Value>,
         prompt_texts: Arc<Mutex<Vec<String>>>,
-    ) -> thread::JoinHandle<()> {
-        thread::spawn(move || {
+    ) -> FakeSocketServer {
+        FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
             for mut response in responses {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) else {
                     break;
                 };
-                let mut line = String::new();
-                match BufReader::new(stream.try_clone().unwrap()).read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(error) if fake_peer_gone(&error) => break,
-                    Err(error) => panic!("fake Herdr socket could not read a request: {error}"),
-                }
+                let Some(line) = read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                else {
+                    break;
+                };
                 let Ok(request) = serde_json::from_str::<Value>(&line) else {
                     break;
                 };
@@ -11496,59 +11497,126 @@ mod tests {
         })
     }
 
-    /// Disables the S5 post-readiness early-exit watch for the lifetime of the
-    /// guard, restoring the previous value on drop. Scripted spawn fakes answer
-    /// a fixed request sequence and must not receive extra watch probes. The
-    /// guard owns the crate-wide env lock for its whole lifetime, so callers
-    /// must never hold `test_env::lock()` across a `spawn_registry*` call: a
-    /// second acquire on the same non-reentrant mutex deadlocks the test.
-    /// The guard is returned alongside the registry so it lives exactly as
-    /// long as the test's registry binding, never leaking into a concurrent
-    /// test.
-    struct SpawnWatchOff {
-        previous: Option<std::ffi::OsString>,
-        // Held for the entire watch-off window; named `_lock` only to keep the
-        // field alive, the drop order restores env before releasing it.
-        _lock: crate::test_env::TestEnvGuard,
-    }
-
-    impl Drop for SpawnWatchOff {
-        fn drop(&mut self) {
-            unsafe {
-                match self.previous.take() {
-                    Some(value) => env::set_var("HERDR_MCP_SPAWN_EARLY_EXIT_MS", value),
-                    None => env::remove_var("HERDR_MCP_SPAWN_EARLY_EXIT_MS"),
-                }
-            }
-        }
-    }
-
+    /// Build a spawn test registry with the S5 post-readiness early-exit watch
+    /// disabled on this instance only (no process-global env mutation and no
+    /// `test_env::lock()` serialization).
     fn spawn_registry_with(
         store: Arc<Mutex<StateStore>>,
         root: &Path,
         pane_columns: u16,
-    ) -> (PromptRegistry, SpawnWatchOff) {
-        // Lock first, then read/write env: a test needing the default watch
-        // window holds the same lock so its window stays uncontaminated.
-        let lock = crate::test_env::lock();
-        let guard = SpawnWatchOff {
-            previous: env::var_os("HERDR_MCP_SPAWN_EARLY_EXIT_MS"),
-            _lock: lock,
-        };
-        unsafe { env::set_var("HERDR_MCP_SPAWN_EARLY_EXIT_MS", "0") };
+    ) -> PromptRegistry {
         let mut registry = PromptRegistry::with_store(store);
+        registry.disable_spawn_early_exit_watch();
         Arc::get_mut(&mut registry.inner).unwrap().cache = Some(Arc::new(
             EventCache::from_snapshot_for_test(spawn_snapshot(root, pane_columns)),
         ));
-        (registry, guard)
+        registry
     }
 
-    fn spawn_registry(root: &Path, pane_columns: u16) -> (PromptRegistry, SpawnWatchOff) {
+    fn spawn_registry(root: &Path, pane_columns: u16) -> PromptRegistry {
         spawn_registry_with(
             Arc::new(Mutex::new(StateStore::open(":memory:").unwrap())),
             root,
             pane_columns,
         )
+    }
+
+    const FAKE_SOCKET_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
+    const FAKE_SOCKET_REPEATING_TIMEOUT: Duration = Duration::from_secs(30);
+    const FAKE_SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
+    const FAKE_SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+    /// RAII handle for a fake Unix socket server thread.
+    ///
+    /// Both `join()` and `Drop` signal the server to stop waiting for new
+    /// connections once the kernel accept queue is empty, so an early client
+    /// return or test panic can never wedge the test binary in `accept()`.
+    struct FakeSocketServer {
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl FakeSocketServer {
+        fn spawn<F>(listener: UnixListener, body: F) -> Self
+        where
+            F: FnOnce(UnixListener, Arc<AtomicBool>) + Send + 'static,
+        {
+            listener
+                .set_nonblocking(true)
+                .expect("fake socket listener must support nonblocking mode");
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let handle = thread::spawn(move || body(listener, stop_bg));
+            Self {
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn join(mut self) -> thread::Result<()> {
+            self.stop.store(true, Ordering::SeqCst);
+            match self.handle.take() {
+                Some(handle) => handle.join(),
+                None => Ok(()),
+            }
+        }
+    }
+
+    impl Drop for FakeSocketServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Accept one connection from a nonblocking fake listener, bounded by both
+    /// `stop` and `deadline`. Trying `accept()` before checking `stop` on
+    /// `WouldBlock` drains any peer already queued in the kernel before exit.
+    fn accept_fake_connection(
+        listener: &UnixListener,
+        stop: &AtomicBool,
+        deadline: std::time::Instant,
+    ) -> Option<std::os::unix::net::UnixStream> {
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    // Accepted streams can inherit the listener's nonblocking mode on macOS.
+                    let _ = stream.set_nonblocking(false);
+                    // A peer that already closed can make timeout calls fail on macOS.
+                    let _ = stream.set_read_timeout(Some(FAKE_SOCKET_IO_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(FAKE_SOCKET_IO_TIMEOUT));
+                    return Some(stream);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stop.load(Ordering::SeqCst) || std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    thread::sleep(FAKE_SOCKET_POLL_INTERVAL);
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Read one newline-delimited request from a fake socket with bounded I/O.
+    fn read_fake_line<R: BufRead>(reader: &mut R) -> Option<String> {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => None,
+            Ok(_) => Some(line),
+            Err(error)
+                if fake_peer_gone(&error)
+                    || matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                None
+            }
+            Err(error) => panic!("fake Herdr socket could not read a request: {error}"),
+        }
     }
 
     /// Whether an error means the client on the other end of a fake socket is
@@ -11574,7 +11642,15 @@ mod tests {
     fn write_fake_reply<W: std::io::Write>(stream: &mut W, payload: &str) -> bool {
         match writeln!(stream, "{payload}") {
             Ok(()) => true,
-            Err(error) if fake_peer_gone(&error) => false,
+            Err(error)
+                if fake_peer_gone(&error)
+                    || matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                false
+            }
             Err(error) => panic!("fake Herdr socket could not write a reply: {error}"),
         }
     }
@@ -11585,19 +11661,17 @@ mod tests {
         listener: UnixListener,
         responses: Vec<Value>,
         requests: Arc<Mutex<Vec<Value>>>,
-    ) -> thread::JoinHandle<()> {
-        thread::spawn(move || {
+    ) -> FakeSocketServer {
+        FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
             for mut response in responses {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) else {
                     break;
                 };
-                let mut line = String::new();
-                match BufReader::new(stream.try_clone().unwrap()).read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(error) if fake_peer_gone(&error) => break,
-                    Err(error) => panic!("fake Herdr socket could not read a request: {error}"),
-                }
+                let Some(line) = read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                else {
+                    break;
+                };
                 let Ok(request) = serde_json::from_str::<Value>(&line) else {
                     break;
                 };
@@ -11618,32 +11692,14 @@ mod tests {
         responses: Vec<(&'static str, Value)>,
         requests: Arc<Mutex<Vec<Value>>>,
     ) -> thread::JoinHandle<()> {
+        listener.set_nonblocking(true).unwrap();
         thread::spawn(move || {
-            listener.set_nonblocking(true).unwrap();
-            while !stop.load(Ordering::SeqCst) {
-                let mut stream = match listener.accept() {
-                    Ok((stream, _)) => stream,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(20));
-                        continue;
-                    }
-                    Err(_) => break,
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_REPEATING_TIMEOUT;
+            while let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) {
+                let Some(line) = read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                else {
+                    continue;
                 };
-                // Accepted streams can inherit the listener's nonblocking mode on macOS.
-                stream.set_nonblocking(false).unwrap();
-                // A peer that already closed can make this fail on macOS.
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                let mut line = String::new();
-                match BufReader::new(stream.try_clone().unwrap()).read_line(&mut line) {
-                    Ok(0) => continue,
-                    Ok(_) => {}
-                    // A bounded client probe can close before the fake reads;
-                    // that is the code under test, not a harness failure.
-                    Err(error) if fake_peer_gone(&error) => continue,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
-                    Err(error) if error.kind() == std::io::ErrorKind::TimedOut => continue,
-                    Err(error) => panic!("fake Herdr socket could not read a request: {error}"),
-                }
                 let Ok(request) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
@@ -11787,7 +11843,7 @@ mod tests {
     fn delivery_uncertain_rows_carry_a_confirm_hint() {
         let root = spawn_project_root("confirm-hint");
         let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
-        let (registry, _watch_off) = spawn_registry_with(store, &root, 80);
+        let registry = spawn_registry_with(store, &root, 80);
         let store = registry.inner.store.clone().unwrap();
         seed_task_row(
             &registry,
@@ -11827,7 +11883,7 @@ mod tests {
     fn inbox_filters_select_by_receipt_status_and_since() {
         let root = spawn_project_root("inbox-filters");
         let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
-        let (registry, _watch_off) = spawn_registry_with(store, &root, 80);
+        let registry = spawn_registry_with(store, &root, 80);
         let store = registry.inner.store.clone().unwrap();
         for (task_id, lifecycle, updated) in [
             ("t-done", PromptTaskLifecycle::Completed, 1_000_u64),
@@ -11898,7 +11954,7 @@ mod tests {
     fn archived_terminal_receipts_leave_default_queries_but_stay_queryable() {
         let root = spawn_project_root("inbox-archive");
         let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
-        let (registry, _watch_off) = spawn_registry_with(store, &root, 80);
+        let registry = spawn_registry_with(store, &root, 80);
         let store = registry.inner.store.clone().unwrap();
         seed_task_row(
             &registry,
@@ -11978,7 +12034,7 @@ mod tests {
     fn inbox_stats_are_read_only_counters() {
         let root = spawn_project_root("inbox-stats");
         let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
-        let (registry, _watch_off) = spawn_registry_with(store, &root, 80);
+        let registry = spawn_registry_with(store, &root, 80);
         let store = registry.inner.store.clone().unwrap();
         for (task_id, lifecycle, expires) in [
             ("t-a", PromptTaskLifecycle::Completed, None),
@@ -12022,7 +12078,7 @@ mod tests {
     fn invalid_repair_dispatch_does_not_spend_the_budget() {
         let root = spawn_project_root("repair-invalid");
         let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
-        let (registry, _watch_off) = spawn_registry_with(store, &root, 80);
+        let registry = spawn_registry_with(store, &root, 80);
         let store = registry.inner.store.clone().unwrap();
         seed_task_row(
             &registry,
@@ -12088,7 +12144,7 @@ mod tests {
     fn concurrent_repairs_cannot_exceed_the_receipt_budget() {
         let root = spawn_project_root("repair-concurrent");
         let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
-        let (registry, _watch_off) = spawn_registry_with(store, &root, 80);
+        let registry = spawn_registry_with(store, &root, 80);
         let registry = Arc::new(registry);
         let store = registry.inner.store.clone().unwrap();
         seed_task_row(
@@ -12138,7 +12194,7 @@ mod tests {
     fn repair_budget_is_per_receipt_and_terminal_on_exhaustion() {
         let root = spawn_project_root("repair-budget");
         let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
-        let (registry, _watch_off) = spawn_registry_with(store, &root, 80);
+        let registry = spawn_registry_with(store, &root, 80);
         let store = registry.inner.store.clone().unwrap();
         seed_task_row(
             &registry,
@@ -12250,7 +12306,7 @@ mod tests {
             ],
             requests.clone(),
         );
-        let (registry, _watch_off) = spawn_registry(&root, 80);
+        let registry = spawn_registry(&root, 80);
         let args = json!({
             "spawn": {
                 "kind": "pi",
@@ -12327,7 +12383,7 @@ mod tests {
             ],
             requests.clone(),
         );
-        let (registry, _watch_off) = spawn_registry(&root, 80);
+        let registry = spawn_registry(&root, 80);
         let args = json!({
             "spawn": {
                 "kind": "pi",
@@ -12411,7 +12467,7 @@ mod tests {
             requests.clone(),
         );
         let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
-        let (registry, watch_off) = spawn_registry_with(store.clone(), &root, 80);
+        let registry = spawn_registry_with(store.clone(), &root, 80);
         let args = json!({
             "spawn": {
                 "kind": "pi",
@@ -12440,8 +12496,7 @@ mod tests {
             spawn_requested_methods(&requests),
             vec!["worktree.create", "tab.create", "agent.start"]
         );
-        drop(watch_off);
-        let (reloaded, _watch_off2) = spawn_registry_with(store, &root, 80);
+        let reloaded = spawn_registry_with(store, &root, 80);
         let replay = run(&client, &reloaded, &args);
         assert_eq!(replay["idempotent_replay"], true, "{replay}");
         assert_eq!(replay["code"], "dispatch_audit_unavailable", "{replay}");
@@ -12477,7 +12532,7 @@ mod tests {
             requests.clone(),
         );
         let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
-        let (registry, watch_off) = spawn_registry_with(store.clone(), &root, 80);
+        let registry = spawn_registry_with(store.clone(), &root, 80);
         let args = json!({
             "spawn": {
                 "kind": "pi",
@@ -12494,10 +12549,7 @@ mod tests {
         let first = run(&client, &registry, &args);
         server.join().unwrap();
         assert_eq!(first["ok"], true, "{first}");
-        // The watch-off guard owns the crate env lock for its lifetime: it must
-        // be dropped before a second registry takes the lock again.
-        drop(watch_off);
-        let (reloaded, _watch_off2) = spawn_registry_with(store, &root, 80);
+        let reloaded = spawn_registry_with(store, &root, 80);
         let replay = run(&client, &reloaded, &args);
         assert_eq!(replay["idempotent_replay"], true, "{replay}");
         assert_eq!(replay["spawn"]["pane_id"], "w1:p9");
@@ -12532,7 +12584,7 @@ mod tests {
             ],
             requests.clone(),
         );
-        let (registry, _watch_off) = spawn_registry(&root, 120);
+        let registry = spawn_registry(&root, 120);
         let result = run(
             &HerdrClient::new(&socket),
             &registry,
@@ -12566,7 +12618,7 @@ mod tests {
         let socket = temp_socket();
         let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
         let listener = refused_spawn_server(&socket);
-        let (registry, _watch_off) = spawn_registry(&root, 20);
+        let registry = spawn_registry(&root, 20);
         let args = json!({
             "spawn": {"kind": "pi", "workspace_id": "w1", "split_from": "w1:p1"},
             "text": "work",
@@ -12614,7 +12666,7 @@ mod tests {
             ],
             requests.clone(),
         );
-        let (registry, _watch_off) = spawn_registry(&root, 80);
+        let registry = spawn_registry(&root, 80);
         let args = json!({
             "spawn": {"kind": "pi", "workspace_id": "w1"},
             "text": "work",
@@ -12668,6 +12720,31 @@ mod tests {
         );
     }
 
+    /// user keeps CI unblocked | Given a scripted fake expecting a request |
+    /// When the client returns early without connecting and the test joins the
+    /// fake | Then join unblocks promptly instead of hanging forever in accept.
+    #[test]
+    fn spawn_scripted_fake_join_is_bounded_when_client_never_connects() {
+        let socket = temp_socket();
+        let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server = scripted_spawn_server(
+            UnixListener::bind(&socket).unwrap(),
+            vec![spawn_tab_created()],
+            requests.clone(),
+        );
+        let started = std::time::Instant::now();
+        server
+            .join()
+            .expect("joining an idle scripted fake must exit cleanly");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "idle scripted fake join must stay bounded, took {:?}",
+            started.elapsed()
+        );
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
     /// user planner | Given a chain budget too small to start an agent | When
     /// the spawn returns | Then it persists a resumable checkpoint (no
     /// in-flight key, no agent.start) and the same key replays into that pane.
@@ -12683,7 +12760,7 @@ mod tests {
             first_requests.clone(),
         );
         let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
-        let (registry, _watch_off) = spawn_registry_with(store.clone(), &root, 80);
+        let registry = spawn_registry_with(store.clone(), &root, 80);
         let client = HerdrClient::new(&socket);
         let mut args = json!({
             "spawn": {"kind": "pi", "workspace_id": "w1", "startup_timeout_ms": 1},
@@ -12777,7 +12854,7 @@ mod tests {
             first_requests.clone(),
         );
         let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
-        let (registry, _watch_off) = spawn_registry_with(store.clone(), &root, 80);
+        let registry = spawn_registry_with(store.clone(), &root, 80);
         let client = HerdrClient::new(&socket);
         // 4.2s: enough to create the pane and start the agent, not enough to
         // finish readiness, so the chain must pause instead of holding the key.
@@ -12909,7 +12986,7 @@ mod tests {
             vec![json!({"agent": {"pane_id": "w1:p2", "agent_status": "working"}})],
             requests.clone(),
         );
-        let (registry, _watch_off) = spawn_registry(&root, 80);
+        let registry = spawn_registry(&root, 80);
         register_running_task(
             &registry,
             "supervisor-task",
@@ -12971,7 +13048,7 @@ mod tests {
             requests.clone(),
         );
         let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
-        let (registry, watch_off) = spawn_registry_with(store.clone(), &root, 80);
+        let registry = spawn_registry_with(store.clone(), &root, 80);
         register_running_task(
             &registry,
             "supervisor-task",
@@ -13012,10 +13089,7 @@ mod tests {
         // registry over the same durable store re-executes the guard and
         // reaches the same refusal; the deterministic dispatch_id still
         // matches the first attempt.
-        // The watch-off guard owns the crate env lock for its lifetime: drop it
-        // before the second registry takes the lock again.
-        drop(watch_off);
-        let (reloaded, _watch_off2) = spawn_registry_with(store, &root, 80);
+        let reloaded = spawn_registry_with(store, &root, 80);
         let replay = run(&client, &reloaded, &args);
         assert_eq!(replay["ok"], false, "{replay}");
         assert_eq!(replay["code"], "delegation_depth_exceeded", "{replay}");
@@ -13055,7 +13129,7 @@ mod tests {
             ],
             requests.clone(),
         );
-        let (registry, _watch_off) = spawn_registry(&root, 80);
+        let registry = spawn_registry(&root, 80);
         let result = run(
             &HerdrClient::new(&socket),
             &registry,
@@ -13092,7 +13166,7 @@ mod tests {
         let socket = temp_socket();
         let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
         let listener = refused_spawn_server(&socket);
-        let (registry, _watch_off) = spawn_registry(&root, 80);
+        let registry = spawn_registry(&root, 80);
         let client = HerdrClient::new(&socket);
         for (args, expected) in [
             (
@@ -13701,18 +13775,16 @@ mod tests {
         let socket = temp_socket();
         let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
         let listener = UnixListener::bind(&socket).unwrap();
-        let server = thread::spawn(move || {
+        let server = FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
             for (index, expected) in ["agent.get", "agent.prompt"].into_iter().enumerate() {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) else {
                     break;
                 };
-                let mut line = String::new();
-                match BufReader::new(stream.try_clone().unwrap()).read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(error) if fake_peer_gone(&error) => break,
-                    Err(error) => panic!("fake Herdr socket could not read a request: {error}"),
-                }
+                let Some(line) = read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                else {
+                    break;
+                };
                 let Ok(request) = serde_json::from_str::<Value>(&line) else {
                     break;
                 };
@@ -13767,18 +13839,16 @@ mod tests {
         let socket = temp_socket();
         let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
         let listener = UnixListener::bind(&socket).unwrap();
-        let server = thread::spawn(move || {
+        let server = FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
             for (index, expected) in ["agent.get", "agent.prompt"].into_iter().enumerate() {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) else {
                     break;
                 };
-                let mut line = String::new();
-                match BufReader::new(stream.try_clone().unwrap()).read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(error) if fake_peer_gone(&error) => break,
-                    Err(error) => panic!("fake Herdr socket could not read a request: {error}"),
-                }
+                let Some(line) = read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                else {
+                    break;
+                };
                 let Ok(request) = serde_json::from_str::<Value>(&line) else {
                     break;
                 };
@@ -16085,17 +16155,15 @@ mod tests {
         state_probes: Arc<AtomicU64>,
         stop: Arc<std::sync::atomic::AtomicBool>,
     ) -> thread::JoinHandle<()> {
+        listener.set_nonblocking(true).unwrap();
         thread::spawn(move || {
             use std::sync::atomic::Ordering;
-            while !stop.load(Ordering::SeqCst) {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                let mut line = String::new();
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_REPEATING_TIMEOUT;
+            while let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
-                if reader.read_line(&mut line).is_err() {
+                let Some(line) = read_fake_line(&mut reader) else {
                     continue;
-                }
+                };
                 let Ok(request) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
@@ -16214,19 +16282,17 @@ mod tests {
         listener: UnixListener,
         responses: Vec<Value>,
         requests: Arc<Mutex<Vec<(String, Value)>>>,
-    ) -> thread::JoinHandle<()> {
-        thread::spawn(move || {
+    ) -> FakeSocketServer {
+        FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
             for mut response in responses {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) else {
                     break;
                 };
-                let mut line = String::new();
-                match BufReader::new(stream.try_clone().unwrap()).read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(error) if fake_peer_gone(&error) => break,
-                    Err(error) => panic!("fake Herdr socket could not read a request: {error}"),
-                }
+                let Some(line) = read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                else {
+                    break;
+                };
                 let Ok(request) = serde_json::from_str::<Value>(&line) else {
                     break;
                 };
@@ -17464,22 +17530,20 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
         let wake_texts = Arc::new(Mutex::new(Vec::<String>::new()));
         let wake_capture = Arc::clone(&wake_texts);
-        let server = thread::spawn(move || {
+        let server = FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
             let responses = vec![
                 json!({"result": {"agent": {"pane_id": "w9:p9", "agent_status": "idle", "state_change_seq": 9}}}),
                 json!({"result": {"ok": true}}),
             ];
             for mut response in responses {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) else {
                     break;
                 };
-                let mut line = String::new();
-                match BufReader::new(stream.try_clone().unwrap()).read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(error) if fake_peer_gone(&error) => break,
-                    Err(error) => panic!("fake Herdr socket could not read a request: {error}"),
-                }
+                let Some(line) = read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                else {
+                    break;
+                };
                 let Ok(request) = serde_json::from_str::<Value>(&line) else {
                     break;
                 };
@@ -18828,10 +18892,14 @@ mod tests {
         prev_pi: Option<std::ffi::OsString>,
         prev_pi_bin: Option<std::ffi::OsString>,
         dirs: Vec<PathBuf>,
+        // Held across the env mutation; Drop::drop runs before field drops so
+        // env is restored before releasing the crate-wide lock.
+        _lock: crate::test_env::TestEnvGuard,
     }
 
     impl S5Env {
         fn set(tag: &str) -> Self {
+            let lock = crate::test_env::lock();
             let prev_pi = env::var_os("PI_CODING_AGENT_DIR");
             let prev_pi_bin = env::var_os("HERDR_PI_BIN");
             let registry_dir = s5_pi_registry(tag);
@@ -18843,6 +18911,7 @@ mod tests {
                 prev_pi,
                 prev_pi_bin,
                 dirs: vec![registry_dir],
+                _lock: lock,
             }
         }
     }
@@ -18874,9 +18943,7 @@ mod tests {
         let socket = temp_socket();
         let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
         let listener = refused_spawn_server(&socket);
-        // The watch-off guard owns the crate env lock for its lifetime; all
-        // other env mutations in this test run after it is taken.
-        let (registry, _watch_off) = spawn_registry(&root, 80);
+        let registry = spawn_registry(&root, 80);
         let _env = S5Env::set("unknown-alias");
         let args = json!({
             "spawn": {"kind": "pi", "workspace_id": "w1", "model": "openai/gpt-99"},
@@ -18922,8 +18989,7 @@ mod tests {
         let socket = temp_socket();
         let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
         let listener = refused_spawn_server(&socket);
-        // The watch-off guard owns the crate env lock for its lifetime.
-        let (registry, _watch_off) = spawn_registry(&root, 80);
+        let registry = spawn_registry(&root, 80);
         let _env = S5Env::set("no-list");
         let result = run(
             &HerdrClient::new(&socket),
@@ -18969,8 +19035,7 @@ mod tests {
             ],
             requests.clone(),
         );
-        // The watch-off guard owns the crate env lock for its lifetime.
-        let (registry, _watch_off) = spawn_registry(&root, 80);
+        let registry = spawn_registry(&root, 80);
         let _env = S5Env::set("model-flag");
         let result = crate::schema::with_test_schema_document(s5_schema_with_args(), || {
             run(
@@ -19039,9 +19104,7 @@ mod tests {
         // The refusal now happens in parse_spawn, before any socket contact:
         // no pane is ever created for a schema that cannot carry a model.
         let listener = refused_spawn_server(&socket);
-        // The watch-off guard owns the crate env lock for its lifetime; the
-        // HERDR_BIN / catalog overrides below run after it is taken.
-        let (registry, _watch_off) = spawn_registry(&root, 80);
+        let registry = spawn_registry(&root, 80);
         // Force the schema unavailable **on this thread** instead of relying
         // on a failing HERDR_BIN plus the process-level schema cache: the cache
         // is shared (TTL 60s), so an earlier test's fake herdr could answer for
@@ -19098,7 +19161,7 @@ mod tests {
             ],
             requests.clone(),
         );
-        let (registry, _watch_off) = spawn_registry(&root, 80);
+        let registry = spawn_registry(&root, 80);
         let result = run(
             &HerdrClient::new(&socket),
             &registry,
@@ -19137,10 +19200,6 @@ mod tests {
     /// and no prompt is submitted.
     #[test]
     fn spawn_early_exit_after_ready_reports_agent_start_failed() {
-        // Hold the shared test-env lock for the whole dispatch: spawn_registry
-        // helpers briefly set HERDR_MCP_SPAWN_EARLY_EXIT_MS=0, and this test
-        // needs the default watch window to stay in effect throughout.
-        let _guard = crate::test_env::lock();
         let root = spawn_project_root("s5-earlyexit");
         let socket = temp_socket();
         let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
@@ -19153,32 +19212,19 @@ mod tests {
         // (capped to chain/4) fits with the prompt reserve.
         let get_calls = Arc::new(AtomicU64::new(0));
         let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let server = {
             let requests = requests.clone();
             let stop = stop.clone();
             let get_calls = get_calls.clone();
             thread::spawn(move || {
-                listener.set_nonblocking(true).unwrap();
-                while !stop.load(Ordering::SeqCst) {
-                    let mut stream = match listener.accept() {
-                        Ok((stream, _)) => stream,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(20));
-                            continue;
-                        }
-                        Err(_) => break,
+                let deadline = std::time::Instant::now() + FAKE_SOCKET_REPEATING_TIMEOUT;
+                while let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) {
+                    let Some(line) =
+                        read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                    else {
+                        continue;
                     };
-                    stream.set_nonblocking(false).unwrap();
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                    let mut line = String::new();
-                    match BufReader::new(stream.try_clone().unwrap()).read_line(&mut line) {
-                        Ok(0) => continue,
-                        Ok(_) => {}
-                        Err(error) if fake_peer_gone(&error) => continue,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
-                        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => continue,
-                        Err(error) => panic!("fake read failed: {error}"),
-                    }
                     let Ok(request) = serde_json::from_str::<Value>(&line) else {
                         continue;
                     };
@@ -19775,26 +19821,22 @@ mod tests {
         socket_path: &std::path::Path,
         max_conns: usize,
         drop_after_send: bool,
-    ) -> (RecordedCoreSends, std::thread::JoinHandle<()>) {
-        use std::io::{BufRead, BufReader, Write};
+    ) -> (RecordedCoreSends, FakeSocketServer) {
+        use std::io::{BufReader, Write};
         use std::os::unix::net::UnixListener;
 
         let _ = fs::remove_file(socket_path);
         let listener = UnixListener::bind(socket_path).unwrap();
         let recorded = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
         let recorded_bg = Arc::clone(&recorded);
-        let handle = std::thread::spawn(move || {
+        let handle = FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
             for _ in 0..max_conns {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) else {
                     break;
                 };
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
-                loop {
-                    let mut line = String::new();
-                    match reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {}
-                    }
+                while let Some(line) = read_fake_line(&mut reader) {
                     let req: Value = serde_json::from_str(line.trim()).unwrap();
                     let id = req.get("id").cloned().unwrap_or(json!(1));
                     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
@@ -19880,9 +19922,10 @@ mod tests {
     fn portable_tmp_socket(label: &str) -> PathBuf {
         let base = fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
         base.join(format!(
-            "hc-p1108-{label}-{}-{}.sock",
+            "hc-p1108-{label}-{}-{}-{}.sock",
             std::process::id(),
-            now_ms()
+            now_ms(),
+            NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed)
         ))
     }
 
@@ -20032,18 +20075,19 @@ mod tests {
         let tui_listener = std::os::unix::net::UnixListener::bind(&tui_sock).unwrap();
         let tui_calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
         let tui_calls_bg = Arc::clone(&tui_calls);
-        let tui_server = std::thread::spawn(move || {
-            use std::io::{BufRead, BufReader, Write};
+        let tui_server = FakeSocketServer::spawn(tui_listener, move |tui_listener, stop| {
+            use std::io::{BufReader, Write};
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
             // Handle up to 4 TUI requests (agent.get before, agent.prompt, agent.get after, optional process_info)
             for _ in 0..3 {
-                let Ok((mut stream, _)) = tui_listener.accept() else {
+                let Some(mut stream) = accept_fake_connection(&tui_listener, &stop, deadline)
+                else {
                     break;
                 };
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                let Some(line) = read_fake_line(&mut reader) else {
                     continue;
-                }
+                };
                 let req: Value = serde_json::from_str(line.trim()).unwrap();
                 let id = req.get("id").cloned().unwrap_or(json!(1));
                 let method = req
@@ -20383,26 +20427,22 @@ mod tests {
         socket_path: &std::path::Path,
         max_conns: usize,
         behavior: MockCoreSpawnBehavior,
-    ) -> (RecordedCoreCalls, std::thread::JoinHandle<()>) {
-        use std::io::{BufRead, BufReader, Write};
+    ) -> (RecordedCoreCalls, FakeSocketServer) {
+        use std::io::{BufReader, Write};
         use std::os::unix::net::UnixListener;
 
         let _ = fs::remove_file(socket_path);
         let listener = UnixListener::bind(socket_path).unwrap();
         let recorded = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
         let recorded_bg = Arc::clone(&recorded);
-        let handle = std::thread::spawn(move || {
+        let handle = FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
             for _ in 0..max_conns {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) else {
                     break;
                 };
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
-                loop {
-                    let mut line = String::new();
-                    match reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {}
-                    }
+                while let Some(line) = read_fake_line(&mut reader) {
                     let req: Value = serde_json::from_str(line.trim()).unwrap();
                     let id = req.get("id").cloned().unwrap_or(json!(1));
                     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
@@ -20871,7 +20911,7 @@ mod tests {
             discover_run_params: Option<Value>,
             templates: Value,
         ) -> Self {
-            use std::io::{BufRead, BufReader, Write};
+            use std::io::{BufReader, Write};
             use std::os::unix::net::UnixListener;
 
             let sock_path = portable_tmp_socket(label);
@@ -20888,24 +20928,10 @@ mod tests {
             let calls_bg = Arc::clone(&calls);
             let stop_bg = Arc::clone(&stop);
             let handle = std::thread::spawn(move || {
-                while !stop_bg.load(Ordering::Acquire) {
-                    let stream = match listener.accept() {
-                        Ok((s, _)) => s,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(5));
-                            continue;
-                        }
-                        Err(_) => break,
-                    };
-                    stream.set_nonblocking(false).unwrap();
-                    let mut stream = stream;
+                let deadline = std::time::Instant::now() + FAKE_SOCKET_REPEATING_TIMEOUT;
+                while let Some(mut stream) = accept_fake_connection(&listener, &stop_bg, deadline) {
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    loop {
-                        let mut line = String::new();
-                        match reader.read_line(&mut line) {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {}
-                        }
+                    while let Some(line) = read_fake_line(&mut reader) {
                         let req: Value = serde_json::from_str(line.trim()).unwrap();
                         let id = req.get("id").cloned().unwrap_or(json!(1));
                         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
@@ -22488,15 +22514,15 @@ exit 2
                                term_state: &'static str,
                                turn: u64| {
             let listener = UnixListener::bind(sock).unwrap();
-            std::thread::spawn(move || {
+            FakeSocketServer::spawn(listener, move |listener, stop| {
+                let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
                 for _ in 0..max_conns {
-                    let (mut stream, _) = listener.accept().unwrap();
+                    let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline)
+                    else {
+                        break;
+                    };
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).unwrap() == 0 {
-                            break;
-                        }
+                    while let Some(line) = read_fake_line(&mut reader) {
                         let req: Value = serde_json::from_str(line.trim()).unwrap();
                         let id = req["id"].clone();
                         let method = req["method"].as_str().unwrap_or("");
@@ -22750,14 +22776,14 @@ exit 2
                 let listener = UnixListener::bind(&sock).unwrap();
                 let methods = Arc::new(Mutex::new(Vec::<String>::new()));
                 let methods_bg = Arc::clone(&methods);
-                let srv = std::thread::spawn(move || {
-                    let (mut stream, _) = listener.accept().unwrap();
+                let srv = FakeSocketServer::spawn(listener, move |listener, stop| {
+                    let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
+                    let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline)
+                    else {
+                        return;
+                    };
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).unwrap() == 0 {
-                            break;
-                        }
+                    while let Some(line) = read_fake_line(&mut reader) {
                         let req: Value = serde_json::from_str(line.trim()).unwrap();
                         let id = req["id"].clone();
                         let method = req["method"].as_str().unwrap_or("");
