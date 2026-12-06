@@ -5,7 +5,9 @@ use super::*;
 use crate::durable_request_ledger;
 use crate::herdr;
 use crate::local_agent_cli;
-use crate::macos_permissions::{self, PermissionReport, PermissionState};
+#[cfg(any(target_os = "macos", test))]
+use crate::macos_permissions::PermissionState;
+use crate::macos_permissions::{self, PermissionReport};
 use crate::mcp;
 use crate::prompt;
 use crate::request_ledger;
@@ -1016,18 +1018,22 @@ fn handle_permissions_sub(
             let verified = macos_permissions::report_doctor_pass(&r);
             let payload = if verify && !verified {
                 let (code, msg) = match r.state {
+                    #[cfg(any(target_os = "macos", test))]
                     PermissionState::Denied => (
                         "tcc_denied",
                         "macOS TCC permission check was denied; protected folders are not ready",
                     ),
+                    #[cfg(any(target_os = "macos", test))]
                     PermissionState::NeedsSetup => (
                         "macos_tcc_authorization_required",
                         "macOS TCC authorization setup is required before protected folders are ready",
                     ),
+                    #[cfg(any(target_os = "macos", test))]
                     PermissionState::Timeout => (
                         "tcc_unverified",
                         "macOS TCC permission probe timed out; unknown permission state is not ready",
                     ),
+                    #[cfg(any(target_os = "macos", test))]
                     PermissionState::Unknown => (
                         "tcc_unverified",
                         "macOS TCC permission state is unknown; unknown permission state is never ready",
