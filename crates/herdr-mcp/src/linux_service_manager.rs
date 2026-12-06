@@ -927,7 +927,7 @@ fn service_unit_contents(paths: &LinuxPaths, generation_id: &str) -> Result<Stri
     // skill network when neither variable is set (`skill.rs`), so writing a
     // manufacturer default into every unit only froze a stale epoch.
     Ok(format!(
-        "[Unit]\nDescription=Herdr MCP Runtime\nAfter=network.target\n\n[Service]\nType=simple\nExecStart={current} candidate --port {}\nEnvironmentFile={env_file}\nEnvironment=\"HOME={}\"\nEnvironment=\"HERDR_MCP_HOST=127.0.0.1\"\nEnvironment=\"HERDR_MCP_PORT={}\"\nEnvironment=\"HERDR_MCP_STATE_DIR={}\"\nEnvironment=\"HERDR_MCP_CONFIG_DIR={}\"\nEnvironment=\"HERDR_SOCKET_PATH={}\"\nEnvironment=\"HERDR_EXTENSION_IPC_SOCKET={extension_socket}\"\nEnvironment=\"HERDR_MCP_RUNTIME_GENERATION={}\"\nEnvironment=\"HERDR_MCP_SERVICE_IMPL=rust-systemd-user\"\nEnvironment=\"PATH={}/.local/bin:/usr/local/bin:/usr/bin:/bin\"\nRestart=always\nRestartSec=3\nUMask=0077\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Herdr MCP Runtime\nAfter=network.target\n\n[Service]\nType=simple\nExecStart={current} candidate --port {}\nEnvironmentFile={env_file}\nEnvironment=\"HOME={}\"\nEnvironment=\"XDG_RUNTIME_DIR=%t\"\nEnvironment=\"HERDR_MCP_HOST=127.0.0.1\"\nEnvironment=\"HERDR_MCP_PORT={}\"\nEnvironment=\"HERDR_MCP_STATE_DIR={}\"\nEnvironment=\"HERDR_MCP_CONFIG_DIR={}\"\nEnvironment=\"HERDR_SOCKET_PATH={}\"\nEnvironment=\"HERDR_EXTENSION_IPC_SOCKET={extension_socket}\"\nEnvironment=\"HERDR_MCP_RUNTIME_GENERATION={}\"\nEnvironment=\"HERDR_MCP_SERVICE_IMPL=rust-systemd-user\"\nEnvironment=\"PATH={}/.local/bin:/usr/local/bin:/usr/bin:/bin\"\nRestart=always\nRestartSec=3\nUMask=0077\n\n[Install]\nWantedBy=default.target\n",
         paths.port,
         systemd_env_value(&paths.home)?,
         paths.port,
@@ -1806,6 +1806,7 @@ mod tests {
         let server = service_unit_contents(&paths, "rust-deadbeef").unwrap();
         let link = link_unit_contents(&paths, "rust-deadbeef").unwrap();
         assert!(server.contains("EnvironmentFile=/home/tester/.config/herdr-mcp/runtime.env"));
+        assert!(server.contains("Environment=\"XDG_RUNTIME_DIR=%t\""));
         assert!(server.contains(
             "Environment=\"HERDR_EXTENSION_IPC_SOCKET=/home/tester/.config/herdr-mcp/extension.sock\""
         ));
