@@ -30,7 +30,7 @@
 //!   (exit 4, no retry/replay).
 //! - Local `exec` reuses `mutation::check_global`, `utility_exec::core_protected_root_refusal`,
 //!   `core_topology::exec_snapshot_with_store` (`HerdrCoreClient::list_terminals_and_workspace_layout`
-//!   and `core_terminal::list_runtime_core_ownership`), `ExecRegistry::new_with_client`, and
+//!   and `prompt::runtime_core_terminal_ownership_from_store`), `ExecRegistry::new_with_client`, and
 //!   `utility_exec::run_durable_for_core`; macOS TCC-protected roots remain refused pre-launch.
 //! - `--on <device>` and `<device>/<target>` selectors are parsed, validated, and
 //!   resolved (preserving target namespaces without rewriting `tui:`/`core:`);
@@ -4089,1795 +4089,6 @@ fn handle_status(
     project_tool_response("status", Some(CORE_BUILTIN_ALIAS), raw, format)
 }
 
-// ---------------------------------------------------------------------------
-// H1-3: Local Core write verbs (`run`, `send`, `keys`) and `exec` (no protected roots)
-// ---------------------------------------------------------------------------
-
-const HM_EXEC_MAX_TIMEOUT_MS: u64 = 60_000;
-
-fn parse_u64_flag(
-    command: &str,
-    flag: &str,
-    raw_value: &str,
-    min: u64,
-    max: u64,
-    format: OutputFormat,
-) -> Result<u64, HmResponse> {
-    match raw_value.parse::<u64>() {
-        Ok(value) if (min..=max).contains(&value) => Ok(value),
-        _ => Err(usage_error_response(
-            command,
-            None,
-            format!(
-                "invalid value '{}' for '{flag}': expected an integer in {min}..={max}",
-                sanitize_for_message(raw_value)
-            ),
-            format!("Pass an integer in {min}..={max} to '{flag}'."),
-            format,
-        )),
-    }
-}
-
-fn check_readonly_for_hm(
-    command: &str,
-    target: Option<&str>,
-    action: &str,
-    runtime: &str,
-    format: OutputFormat,
-) -> Result<(), HmResponse> {
-    if let Err(refusal) = mutation::check_global(action) {
-        let message = refusal
-            .get("hint")
-            .and_then(Value::as_str)
-            .unwrap_or("HERDR_MCP_READONLY=1 — all mutating operations are disabled");
-        let raw = json!({
-            "ok": false,
-            "code": "readonly_mode",
-            "runtime": runtime,
-            "delivery_state": "not_delivered",
-            "retryable": false,
-            "fallback_allowed": false,
-            "message": message,
-        });
-        return Err(project_tool_response(command, target, raw, format));
-    }
-    Ok(())
-}
-
-fn local_write_unsupported_response(
-    command: &str,
-    target: Option<&str>,
-    namespace: &str,
-    format: OutputFormat,
-) -> HmResponse {
-    let raw = json!({
-        "ok": false,
-        "code": "unsupported",
-        "runtime": "hm",
-        "delivery_state": "not_delivered",
-        "retryable": false,
-        "fallback_allowed": false,
-        "message": format!(
-            "'hm {command}' currently supports local Core terminals only; backend/namespace '{}' is unsupported (no fallback attempted)",
-            sanitize_for_message(namespace)
-        ),
-        "next_step": "Target a local Core terminal (e.g. 'core:t7', 't7', or a 'core_ref_v1|...' reference from 'hm ls core').",
-    });
-    project_tool_response(command, target, raw, format)
-}
-
-fn state_store_unavailable_response(
-    command: &str,
-    target: Option<&str>,
-    runtime: &str,
-    error: &str,
-    format: OutputFormat,
-) -> HmResponse {
-    let raw = json!({
-        "ok": false,
-        "code": "state_store_unavailable",
-        "runtime": runtime,
-        "delivery_state": "not_delivered",
-        "retryable": false,
-        "fallback_allowed": false,
-        "message": format!("cannot open local runtime state store: {error}"),
-        "next_step": "Run 'herdr-mcp doctor' to inspect state directory permissions and active runtime health.",
-    });
-    project_tool_response(command, target, raw, format)
-}
-
-fn is_core_local_target(target: &LocalSingleTarget) -> bool {
-    match target {
-        LocalSingleTarget::Target { canonical, .. } => canonical.starts_with("core:"),
-        LocalSingleTarget::Ref { raw } => raw.starts_with(CORE_REF_PREFIX),
-    }
-}
-
-fn local_target_namespace(target: &LocalSingleTarget) -> &'static str {
-    match target {
-        LocalSingleTarget::Target { canonical, .. } => classify_target_namespace(canonical),
-        LocalSingleTarget::Ref { raw } => classify_target_namespace(raw),
-    }
-}
-
-/// `hm run [--cwd <path>] [--endpoint <alias>] [--name <name>] [--label k=v]... [--expected-generation <gen>] -- <cmd...>`
-/// / `hm terminal run ...`
-///
-/// Reuses `mutation::check_global`, `core_terminal::open_default_state_store`,
-/// and `core_terminal::handle_run` (including pre-launch `CoreSpawnGapRecord`,
-/// durable `CoreCreationReceipt`, peer UID/PID + gen-1 `hello` capability
-/// admission, and fail-closed `unknown` delivery on lost response).
-fn handle_run(
-    rest: &[String],
-    on_device: Option<&str>,
-    format: OutputFormat,
-    ctx: &HmLocalCoreContext,
-) -> HmResponse {
-    let mut cwd_flag: Option<String> = None;
-    let mut endpoint_flag: Option<String> = None;
-    let mut name_flag: Option<String> = None;
-    let mut labels: Vec<(String, String)> = Vec::new();
-    let mut expected_generation: Option<String> = None;
-    let mut pre_dash_positionals: Vec<String> = Vec::new();
-    let mut argv: Vec<String> = Vec::new();
-    let mut saw_double_dash = false;
-    let mut index = 0usize;
-
-    while index < rest.len() {
-        let arg = rest[index].as_str();
-        if !saw_double_dash && arg == "--" {
-            saw_double_dash = true;
-            argv.extend(rest[index + 1..].iter().cloned());
-            break;
-        }
-        match arg {
-            "--cwd" => {
-                if cwd_flag.is_some() {
-                    return usage_error_response(
-                        "run",
-                        on_device,
-                        "duplicate '--cwd' flag",
-                        "Pass '--cwd' at most once.",
-                        format,
-                    );
-                }
-                let Some(val) = rest.get(index + 1) else {
-                    return usage_error_response(
-                        "run",
-                        on_device,
-                        "'--cwd' requires an absolute directory path",
-                        "Usage: hm run [--cwd <path>] -- <cmd...>",
-                        format,
-                    );
-                };
-                cwd_flag = Some(val.clone());
-                index += 2;
-            }
-            value if value.starts_with("--cwd=") => {
-                if cwd_flag.is_some() {
-                    return usage_error_response(
-                        "run",
-                        on_device,
-                        "duplicate '--cwd' flag",
-                        "Pass '--cwd' at most once.",
-                        format,
-                    );
-                }
-                cwd_flag = Some(value["--cwd=".len()..].to_owned());
-                index += 1;
-            }
-            "--endpoint" => {
-                if endpoint_flag.is_some() {
-                    return usage_error_response(
-                        "run",
-                        on_device,
-                        "duplicate '--endpoint' flag",
-                        "Pass '--endpoint' at most once.",
-                        format,
-                    );
-                }
-                let Some(val) = rest.get(index + 1) else {
-                    return usage_error_response(
-                        "run",
-                        on_device,
-                        "'--endpoint' requires an endpoint alias",
-                        "Usage: hm run [--endpoint core] [--cwd <path>] -- <cmd...>",
-                        format,
-                    );
-                };
-                match parse_endpoint_flag("run", val, format) {
-                    Ok(parsed) => endpoint_flag = Some(parsed),
-                    Err(resp) => return resp,
-                }
-                index += 2;
-            }
-            value if value.starts_with("--endpoint=") => {
-                if endpoint_flag.is_some() {
-                    return usage_error_response(
-                        "run",
-                        on_device,
-                        "duplicate '--endpoint' flag",
-                        "Pass '--endpoint' at most once.",
-                        format,
-                    );
-                }
-                match parse_endpoint_flag("run", &value["--endpoint=".len()..], format) {
-                    Ok(parsed) => endpoint_flag = Some(parsed),
-                    Err(resp) => return resp,
-                }
-                index += 1;
-            }
-            "--name" => {
-                if name_flag.is_some() {
-                    return usage_error_response(
-                        "run",
-                        on_device,
-                        "duplicate '--name' flag",
-                        "Pass '--name' at most once.",
-                        format,
-                    );
-                }
-                let Some(val) = rest.get(index + 1) else {
-                    return usage_error_response(
-                        "run",
-                        on_device,
-                        "'--name' requires a terminal name",
-                        "Usage: hm run [--cwd <path>] [--name <name>] -- <cmd...>",
-                        format,
-                    );
-                };
-                name_flag = Some(val.clone());
-                index += 2;
-            }
-            value if value.starts_with("--name=") => {
-                if name_flag.is_some() {
-                    return usage_error_response(
-                        "run",
-                        on_device,
-                        "duplicate '--name' flag",
-                        "Pass '--name' at most once.",
-                        format,
-                    );
-                }
-                name_flag = Some(value["--name=".len()..].to_owned());
-                index += 1;
-            }
-            "--label" => {
-                let Some(val) = rest.get(index + 1) else {
-                    return usage_error_response(
-                        "run",
-                        on_device,
-                        "'--label' requires a 'key=value' entry",
-                        "Usage: hm run [--label k=v] -- <cmd...>",
-                        format,
-                    );
-                };
-                let Some((k, v)) = val.split_once('=') else {
-                    return usage_error_response(
-                        "run",
-                        on_device,
-                        format!(
-                            "invalid '--label' entry '{}': expected 'key=value'",
-                            sanitize_for_message(val)
-                        ),
-                        "Pass '--label key=value' (labels are metadata only and never grant ownership).",
-                        format,
-                    );
-                };
-                labels.push((k.to_owned(), v.to_owned()));
-                index += 2;
-            }
-            value if value.starts_with("--label=") => {
-                let entry = &value["--label=".len()..];
-                let Some((k, v)) = entry.split_once('=') else {
-                    return usage_error_response(
-                        "run",
-                        on_device,
-                        format!(
-                            "invalid '--label' entry '{}': expected 'key=value'",
-                            sanitize_for_message(entry)
-                        ),
-                        "Pass '--label key=value' (labels are metadata only and never grant ownership).",
-                        format,
-                    );
-                };
-                labels.push((k.to_owned(), v.to_owned()));
-                index += 1;
-            }
-            "--expected-generation" => {
-                if expected_generation.is_some() {
-                    return usage_error_response(
-                        "run",
-                        on_device,
-                        "duplicate '--expected-generation' flag",
-                        "Pass '--expected-generation' at most once.",
-                        format,
-                    );
-                }
-                let Some(val) = rest.get(index + 1) else {
-                    return usage_error_response(
-                        "run",
-                        on_device,
-                        "'--expected-generation' requires a value",
-                        "Usage: hm run [--cwd <path>] [--expected-generation <gen>] -- <cmd...>",
-                        format,
-                    );
-                };
-                match parse_expected_generation_flag("run", val, format) {
-                    Ok(parsed) => expected_generation = Some(parsed),
-                    Err(resp) => return resp,
-                }
-                index += 2;
-            }
-            value if value.starts_with("--expected-generation=") => {
-                if expected_generation.is_some() {
-                    return usage_error_response(
-                        "run",
-                        on_device,
-                        "duplicate '--expected-generation' flag",
-                        "Pass '--expected-generation' at most once.",
-                        format,
-                    );
-                }
-                match parse_expected_generation_flag(
-                    "run",
-                    &value["--expected-generation=".len()..],
-                    format,
-                ) {
-                    Ok(parsed) => expected_generation = Some(parsed),
-                    Err(resp) => return resp,
-                }
-                index += 1;
-            }
-            "--wait" => {
-                return usage_error_response(
-                    "run",
-                    on_device,
-                    "'--wait' is unsupported on 'hm run'; start asynchronously and observe with 'hm read'",
-                    "Remove '--wait' and inspect output via 'hm read <target>'.",
-                    format,
-                );
-            }
-            "--keep" => {
-                return usage_error_response(
-                    "run",
-                    on_device,
-                    "'--keep' is unsupported on 'hm run'; runtime-created terminals disable keep recovery",
-                    "Remove '--keep' from 'hm run'.",
-                    format,
-                );
-            }
-            "--env" | "-e" => {
-                return usage_error_response(
-                    "run",
-                    on_device,
-                    "'--env' is unsupported on local Core 'hm run'",
-                    "Core 'terminal.run' accepts explicit argv and canonical cwd only.",
-                    format,
-                );
-            }
-            value if value.starts_with("--env=") => {
-                return usage_error_response(
-                    "run",
-                    on_device,
-                    "'--env' is unsupported on local Core 'hm run'",
-                    "Core 'terminal.run' accepts explicit argv and canonical cwd only.",
-                    format,
-                );
-            }
-            other if other.starts_with('-') => {
-                return usage_error_response(
-                    "run",
-                    on_device,
-                    format!(
-                        "unknown option '{}' for 'hm run'",
-                        sanitize_for_message(other)
-                    ),
-                    "Usage: hm run [--cwd <path>] [--name <name>] [--label k=v] -- <cmd...>",
-                    format,
-                );
-            }
-            _ => {
-                pre_dash_positionals.push(arg.to_owned());
-                index += 1;
-            }
-        }
-    }
-
-    if saw_double_dash {
-        if let Some(first_pre) = pre_dash_positionals.first() {
-            if pre_dash_positionals.len() > 1 {
-                return usage_error_response(
-                    "run",
-                    on_device,
-                    "unexpected positional arguments before '--' in 'hm run'",
-                    "Usage: hm run [--cwd <path>] -- <cmd...>",
-                    format,
-                );
-            }
-            // Allow `hm run <device>/<target> -- <cmd...>` to surface the
-            // structured cross-device `unsupported` (or `invalid_target`) error.
-            let parsed = match ParsedTarget::parse(first_pre, on_device) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    return invalid_target_response(
-                        "run",
-                        Some(&err.raw),
-                        err.message,
-                        err.next_step,
-                        format,
-                    );
-                }
-            };
-            let ns = classify_target_namespace(&parsed.local);
-            if let Some(resolved_dev) = parsed.resolved_device() {
-                return cross_device_unsupported_response(
-                    "run",
-                    &resolved_dev,
-                    Some(&parsed.local),
-                    ns,
-                    endpoint_flag.as_deref(),
-                    &parsed.canonical,
-                    format,
-                );
-            }
-            return usage_error_response(
-                "run",
-                Some(first_pre),
-                format!(
-                    "unexpected target '{}' before '--' in local 'hm run'",
-                    sanitize_for_message(first_pre)
-                ),
-                "Local 'hm run' creates a new Core terminal; omit the target or use '--endpoint core -- <cmd...>'.",
-                format,
-            );
-        }
-    } else {
-        argv = pre_dash_positionals;
-    }
-
-    if let Some(dev) = on_device {
-        let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
-        return cross_device_unsupported_response(
-            "run",
-            &resolved,
-            None,
-            "core",
-            endpoint_flag.as_deref(),
-            &resolved.normalized_device,
-            format,
-        );
-    }
-
-    if let Some(ep) = endpoint_flag.as_deref()
-        && ep != CORE_BUILTIN_ALIAS
-    {
-        return local_write_unsupported_response("run", Some(ep), ep, format);
-    }
-
-    if argv.is_empty() {
-        return usage_error_response(
-            "run",
-            Some(CORE_BUILTIN_ALIAS),
-            "'hm run' requires a command after '--'",
-            "Usage: hm run [--cwd <path>] -- <cmd...>",
-            format,
-        );
-    }
-
-    if let Err(resp) = check_readonly_for_hm(
-        "run",
-        Some(CORE_BUILTIN_ALIAS),
-        TERMINAL_RUN_METHOD,
-        "core",
-        format,
-    ) {
-        return resp;
-    }
-
-    if let Err(resp) = core_socket_from_context("run", Some(CORE_BUILTIN_ALIAS), ctx, format) {
-        return resp;
-    }
-
-    let cwd = match cwd_flag {
-        Some(raw) => raw,
-        None => match std::env::current_dir() {
-            Ok(dir) => dir.to_string_lossy().into_owned(),
-            Err(error) => {
-                return usage_error_response(
-                    "run",
-                    Some(CORE_BUILTIN_ALIAS),
-                    format!("cannot determine current working directory: {error}"),
-                    "Pass an explicit absolute directory via '--cwd <path>'.",
-                    format,
-                );
-            }
-        },
-    };
-
-    let mut store = match ctx.open_state_store() {
-        Ok(store) => store,
-        Err(error) => {
-            return state_store_unavailable_response(
-                "run",
-                Some(CORE_BUILTIN_ALIAS),
-                "core",
-                &error,
-                format,
-            );
-        }
-    };
-
-    let mut params = Map::new();
-    params.insert("backend_instance".to_owned(), json!(CORE_BUILTIN_ALIAS));
-    params.insert("argv".to_owned(), json!(argv));
-    params.insert("cwd".to_owned(), json!(cwd));
-    params.insert("wait".to_owned(), json!(false));
-    params.insert("keep".to_owned(), json!(false));
-    if let Some(name) = name_flag {
-        params.insert("name".to_owned(), json!(name));
-    }
-    if !labels.is_empty() {
-        let mut label_map = Map::new();
-        for (k, v) in labels {
-            label_map.insert(k, Value::String(v));
-        }
-        params.insert("labels".to_owned(), Value::Object(label_map));
-    }
-    if let Some(expected) = expected_generation {
-        params.insert("expected_generation".to_owned(), json!(expected));
-    }
-
-    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
-    let raw = core_terminal::handle_run(&ctx.core_config, &mut store, &params, deadline);
-    let sanitized = sanitize_context_sockets(raw, ctx);
-    let fallback_target = if sanitized.get("target").is_some() {
-        None
-    } else {
-        Some(CORE_BUILTIN_ALIAS)
-    };
-    project_tool_response("run", fallback_target, sanitized, format)
-}
-
-/// `hm send <target> <text> [--if idle|working] [--endpoint <alias>] [--expected-generation <gen>]`
-/// / `hm terminal send ...`
-///
-/// Reuses `mutation::check_global`, `core_terminal::open_default_state_store`,
-/// and `core_terminal::handle_send` (strict generation + creation-receipt
-/// verification, OSC 7501 check, `send_core_terminal_rpc` with `force=false`,
-/// `wait=false`, and fail-closed `unknown` delivery on lost response).
-fn handle_send(
-    rest: &[String],
-    on_device: Option<&str>,
-    format: OutputFormat,
-    ctx: &HmLocalCoreContext,
-) -> HmResponse {
-    let mut positionals: Vec<String> = Vec::new();
-    let mut if_state: Option<String> = None;
-    let mut endpoint_flag: Option<String> = None;
-    let mut expected_generation: Option<String> = None;
-    let mut index = 0usize;
-    let mut after_double_dash = false;
-
-    while index < rest.len() {
-        let arg = rest[index].as_str();
-        if !after_double_dash && arg == "--" {
-            after_double_dash = true;
-            index += 1;
-            continue;
-        }
-        if !after_double_dash {
-            match arg {
-                "--if" => {
-                    if if_state.is_some() {
-                        return usage_error_response(
-                            "send",
-                            on_device,
-                            "duplicate '--if' flag",
-                            "Pass '--if idle' or '--if working' at most once.",
-                            format,
-                        );
-                    }
-                    let Some(val) = rest.get(index + 1) else {
-                        return usage_error_response(
-                            "send",
-                            on_device,
-                            "'--if' requires 'idle' or 'working'",
-                            "Usage: hm send <target> <text> [--if idle|working]",
-                            format,
-                        );
-                    };
-                    if !matches!(val.as_str(), "idle" | "working") {
-                        return usage_error_response(
-                            "send",
-                            on_device,
-                            format!(
-                                "invalid '--if' value '{}': expected 'idle' or 'working'",
-                                sanitize_for_message(val)
-                            ),
-                            "Pass '--if idle' or '--if working'.",
-                            format,
-                        );
-                    }
-                    if_state = Some(val.clone());
-                    index += 2;
-                    continue;
-                }
-                value if value.starts_with("--if=") => {
-                    if if_state.is_some() {
-                        return usage_error_response(
-                            "send",
-                            on_device,
-                            "duplicate '--if' flag",
-                            "Pass '--if idle' or '--if working' at most once.",
-                            format,
-                        );
-                    }
-                    let val = &value["--if=".len()..];
-                    if !matches!(val, "idle" | "working") {
-                        return usage_error_response(
-                            "send",
-                            on_device,
-                            format!(
-                                "invalid '--if' value '{}': expected 'idle' or 'working'",
-                                sanitize_for_message(val)
-                            ),
-                            "Pass '--if idle' or '--if working'.",
-                            format,
-                        );
-                    }
-                    if_state = Some(val.to_owned());
-                    index += 1;
-                    continue;
-                }
-                "--endpoint" => {
-                    if endpoint_flag.is_some() {
-                        return usage_error_response(
-                            "send",
-                            on_device,
-                            "duplicate '--endpoint' flag",
-                            "Pass '--endpoint' at most once.",
-                            format,
-                        );
-                    }
-                    let Some(val) = rest.get(index + 1) else {
-                        return usage_error_response(
-                            "send",
-                            on_device,
-                            "'--endpoint' requires an endpoint alias",
-                            "Usage: hm send <target> <text> [--if idle|working] [--endpoint core]",
-                            format,
-                        );
-                    };
-                    match parse_endpoint_flag("send", val, format) {
-                        Ok(parsed) => endpoint_flag = Some(parsed),
-                        Err(resp) => return resp,
-                    }
-                    index += 2;
-                    continue;
-                }
-                value if value.starts_with("--endpoint=") => {
-                    if endpoint_flag.is_some() {
-                        return usage_error_response(
-                            "send",
-                            on_device,
-                            "duplicate '--endpoint' flag",
-                            "Pass '--endpoint' at most once.",
-                            format,
-                        );
-                    }
-                    match parse_endpoint_flag("send", &value["--endpoint=".len()..], format) {
-                        Ok(parsed) => endpoint_flag = Some(parsed),
-                        Err(resp) => return resp,
-                    }
-                    index += 1;
-                    continue;
-                }
-                "--expected-generation" => {
-                    if expected_generation.is_some() {
-                        return usage_error_response(
-                            "send",
-                            on_device,
-                            "duplicate '--expected-generation' flag",
-                            "Pass '--expected-generation' at most once.",
-                            format,
-                        );
-                    }
-                    let Some(val) = rest.get(index + 1) else {
-                        return usage_error_response(
-                            "send",
-                            on_device,
-                            "'--expected-generation' requires a value",
-                            "Usage: hm send <target> <text> [--if idle|working] [--expected-generation <gen>]",
-                            format,
-                        );
-                    };
-                    match parse_expected_generation_flag("send", val, format) {
-                        Ok(parsed) => expected_generation = Some(parsed),
-                        Err(resp) => return resp,
-                    }
-                    index += 2;
-                    continue;
-                }
-                value if value.starts_with("--expected-generation=") => {
-                    if expected_generation.is_some() {
-                        return usage_error_response(
-                            "send",
-                            on_device,
-                            "duplicate '--expected-generation' flag",
-                            "Pass '--expected-generation' at most once.",
-                            format,
-                        );
-                    }
-                    match parse_expected_generation_flag(
-                        "send",
-                        &value["--expected-generation=".len()..],
-                        format,
-                    ) {
-                        Ok(parsed) => expected_generation = Some(parsed),
-                        Err(resp) => return resp,
-                    }
-                    index += 1;
-                    continue;
-                }
-                "--force" => {
-                    return usage_error_response(
-                        "send",
-                        on_device,
-                        "'--force' is prohibited on 'hm send' (human boundary)",
-                        "Remove '--force' and send only when the terminal is ready.",
-                        format,
-                    );
-                }
-                "--wait" => {
-                    return usage_error_response(
-                        "send",
-                        on_device,
-                        "'--wait' is unsupported on 'hm send'; send asynchronously and observe with 'hm read'",
-                        "Remove '--wait' and inspect output via 'hm read <target>'.",
-                        format,
-                    );
-                }
-                other if other.starts_with('-') => {
-                    return usage_error_response(
-                        "send",
-                        on_device,
-                        format!(
-                            "unknown option '{}' for 'hm send'",
-                            sanitize_for_message(other)
-                        ),
-                        "Usage: hm send <target> <text> [--if idle|working]",
-                        format,
-                    );
-                }
-                _ => {}
-            }
-        }
-        positionals.push(arg.to_owned());
-        index += 1;
-    }
-
-    let (raw_target, text) = match positionals.as_slice() {
-        [] => {
-            if let Some(dev) = on_device {
-                let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
-                return cross_device_unsupported_response(
-                    "send",
-                    &resolved,
-                    None,
-                    "none",
-                    endpoint_flag.as_deref(),
-                    &resolved.normalized_device,
-                    format,
-                );
-            }
-            return usage_error_response(
-                "send",
-                None,
-                "'hm send' requires a terminal target and text",
-                "Usage: hm send <target> <text> [--if idle|working]",
-                format,
-            );
-        }
-        [only_target] => {
-            // Still validate target / cross-device routing so invalid or `--on`
-            // targets report their exact contract error before missing-text.
-            let target = match parse_single_target_for_verb(
-                "send",
-                only_target,
-                on_device,
-                endpoint_flag.as_deref(),
-                ctx,
-                format,
-            ) {
-                Ok(target) => target,
-                Err(resp) => return resp,
-            };
-            if !is_core_local_target(&target) {
-                return local_write_unsupported_response(
-                    "send",
-                    Some(target.raw()),
-                    local_target_namespace(&target),
-                    format,
-                );
-            }
-            return usage_error_response(
-                "send",
-                Some(target.raw()),
-                "'hm send' requires text to send",
-                "Usage: hm send <target> <text> [--if idle|working]",
-                format,
-            );
-        }
-        [target, text] => (target.as_str(), text.as_str()),
-        _ => {
-            return usage_error_response(
-                "send",
-                on_device,
-                "too many positional arguments for 'hm send'",
-                "Usage: hm send <target> <text> [--if idle|working]",
-                format,
-            );
-        }
-    };
-
-    let target = match parse_single_target_for_verb(
-        "send",
-        raw_target,
-        on_device,
-        endpoint_flag.as_deref(),
-        ctx,
-        format,
-    ) {
-        Ok(target) => target,
-        Err(resp) => return resp,
-    };
-
-    if !is_core_local_target(&target) {
-        return local_write_unsupported_response(
-            "send",
-            Some(target.raw()),
-            local_target_namespace(&target),
-            format,
-        );
-    }
-
-    if let Err(resp) = check_readonly_for_hm(
-        "send",
-        Some(target.raw()),
-        TERMINAL_SEND_METHOD,
-        "core",
-        format,
-    ) {
-        return resp;
-    }
-
-    if let Err(resp) = core_socket_from_context("send", Some(target.raw()), ctx, format) {
-        return resp;
-    }
-
-    let store = match ctx.open_state_store() {
-        Ok(store) => store,
-        Err(error) => {
-            return state_store_unavailable_response(
-                "send",
-                Some(target.raw()),
-                "core",
-                &error,
-                format,
-            );
-        }
-    };
-
-    let mut params = Map::new();
-    target.insert_into_params(&mut params);
-    params.insert("backend_instance".to_owned(), json!(CORE_BUILTIN_ALIAS));
-    params.insert("text".to_owned(), json!(text));
-    params.insert(
-        "if".to_owned(),
-        json!(if_state.as_deref().unwrap_or("idle")),
-    );
-    params.insert("force".to_owned(), json!(false));
-    params.insert("wait".to_owned(), json!(false));
-    if let Some(expected) = expected_generation {
-        params.insert("expected_generation".to_owned(), json!(expected));
-    }
-
-    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
-    let raw = core_terminal::handle_send(&ctx.core_config, &store, &params, deadline);
-    let sanitized = sanitize_context_sockets(raw, ctx);
-    project_tool_response("send", Some(target.raw()), sanitized, format)
-}
-
-/// `hm keys <target> <keys...> [--allow-submit] [--allow-interrupt] [--endpoint <alias>] [--expected-generation <gen>]`
-/// / `hm terminal keys ...`
-///
-/// Reuses `mutation::check_global`, `core_terminal::open_default_state_store`,
-/// and `core_terminal::handle_keys` (explicit submit/interrupt gates, strict
-/// generation + creation-receipt verification, and fail-closed `unknown`
-/// delivery on lost response).
-fn handle_keys(
-    rest: &[String],
-    on_device: Option<&str>,
-    format: OutputFormat,
-    ctx: &HmLocalCoreContext,
-) -> HmResponse {
-    let mut positionals: Vec<String> = Vec::new();
-    let mut allow_submit = false;
-    let mut allow_interrupt = false;
-    let mut endpoint_flag: Option<String> = None;
-    let mut expected_generation: Option<String> = None;
-    let mut index = 0usize;
-    let mut after_double_dash = false;
-
-    while index < rest.len() {
-        let arg = rest[index].as_str();
-        if !after_double_dash && arg == "--" {
-            after_double_dash = true;
-            index += 1;
-            continue;
-        }
-        if !after_double_dash {
-            match arg {
-                "--allow-submit" => {
-                    if allow_submit {
-                        return usage_error_response(
-                            "keys",
-                            on_device,
-                            "duplicate '--allow-submit' flag",
-                            "Pass '--allow-submit' at most once.",
-                            format,
-                        );
-                    }
-                    allow_submit = true;
-                    index += 1;
-                    continue;
-                }
-                "--allow-interrupt" => {
-                    if allow_interrupt {
-                        return usage_error_response(
-                            "keys",
-                            on_device,
-                            "duplicate '--allow-interrupt' flag",
-                            "Pass '--allow-interrupt' at most once.",
-                            format,
-                        );
-                    }
-                    allow_interrupt = true;
-                    index += 1;
-                    continue;
-                }
-                "--endpoint" => {
-                    if endpoint_flag.is_some() {
-                        return usage_error_response(
-                            "keys",
-                            on_device,
-                            "duplicate '--endpoint' flag",
-                            "Pass '--endpoint' at most once.",
-                            format,
-                        );
-                    }
-                    let Some(val) = rest.get(index + 1) else {
-                        return usage_error_response(
-                            "keys",
-                            on_device,
-                            "'--endpoint' requires an endpoint alias",
-                            "Usage: hm keys <target> <keys...> [--allow-submit] [--allow-interrupt]",
-                            format,
-                        );
-                    };
-                    match parse_endpoint_flag("keys", val, format) {
-                        Ok(parsed) => endpoint_flag = Some(parsed),
-                        Err(resp) => return resp,
-                    }
-                    index += 2;
-                    continue;
-                }
-                value if value.starts_with("--endpoint=") => {
-                    if endpoint_flag.is_some() {
-                        return usage_error_response(
-                            "keys",
-                            on_device,
-                            "duplicate '--endpoint' flag",
-                            "Pass '--endpoint' at most once.",
-                            format,
-                        );
-                    }
-                    match parse_endpoint_flag("keys", &value["--endpoint=".len()..], format) {
-                        Ok(parsed) => endpoint_flag = Some(parsed),
-                        Err(resp) => return resp,
-                    }
-                    index += 1;
-                    continue;
-                }
-                "--expected-generation" => {
-                    if expected_generation.is_some() {
-                        return usage_error_response(
-                            "keys",
-                            on_device,
-                            "duplicate '--expected-generation' flag",
-                            "Pass '--expected-generation' at most once.",
-                            format,
-                        );
-                    }
-                    let Some(val) = rest.get(index + 1) else {
-                        return usage_error_response(
-                            "keys",
-                            on_device,
-                            "'--expected-generation' requires a value",
-                            "Usage: hm keys <target> <keys...> [--expected-generation <gen>]",
-                            format,
-                        );
-                    };
-                    match parse_expected_generation_flag("keys", val, format) {
-                        Ok(parsed) => expected_generation = Some(parsed),
-                        Err(resp) => return resp,
-                    }
-                    index += 2;
-                    continue;
-                }
-                value if value.starts_with("--expected-generation=") => {
-                    if expected_generation.is_some() {
-                        return usage_error_response(
-                            "keys",
-                            on_device,
-                            "duplicate '--expected-generation' flag",
-                            "Pass '--expected-generation' at most once.",
-                            format,
-                        );
-                    }
-                    match parse_expected_generation_flag(
-                        "keys",
-                        &value["--expected-generation=".len()..],
-                        format,
-                    ) {
-                        Ok(parsed) => expected_generation = Some(parsed),
-                        Err(resp) => return resp,
-                    }
-                    index += 1;
-                    continue;
-                }
-                other if other.starts_with('-') => {
-                    return usage_error_response(
-                        "keys",
-                        on_device,
-                        format!(
-                            "unknown option '{}' for 'hm keys'",
-                            sanitize_for_message(other)
-                        ),
-                        "Usage: hm keys <target> <keys...> [--allow-submit] [--allow-interrupt]",
-                        format,
-                    );
-                }
-                _ => {}
-            }
-        }
-        positionals.push(arg.to_owned());
-        index += 1;
-    }
-
-    let Some(raw_target) = positionals.first().map(String::as_str) else {
-        if let Some(dev) = on_device {
-            let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
-            return cross_device_unsupported_response(
-                "keys",
-                &resolved,
-                None,
-                "none",
-                endpoint_flag.as_deref(),
-                &resolved.normalized_device,
-                format,
-            );
-        }
-        return usage_error_response(
-            "keys",
-            None,
-            "'hm keys' requires a terminal target and at least one key token",
-            "Usage: hm keys <target> <keys...> [--allow-submit] [--allow-interrupt]",
-            format,
-        );
-    };
-
-    let target = match parse_single_target_for_verb(
-        "keys",
-        raw_target,
-        on_device,
-        endpoint_flag.as_deref(),
-        ctx,
-        format,
-    ) {
-        Ok(target) => target,
-        Err(resp) => return resp,
-    };
-
-    if !is_core_local_target(&target) {
-        return local_write_unsupported_response(
-            "keys",
-            Some(target.raw()),
-            local_target_namespace(&target),
-            format,
-        );
-    }
-
-    let keys = &positionals[1..];
-    if keys.is_empty() {
-        return usage_error_response(
-            "keys",
-            Some(target.raw()),
-            "'hm keys' requires at least one key token",
-            "Usage: hm keys <target> <keys...> [--allow-submit] [--allow-interrupt]",
-            format,
-        );
-    }
-
-    if let Err(resp) = check_readonly_for_hm(
-        "keys",
-        Some(target.raw()),
-        TERMINAL_KEYS_METHOD,
-        "core",
-        format,
-    ) {
-        return resp;
-    }
-
-    if let Err(resp) = core_socket_from_context("keys", Some(target.raw()), ctx, format) {
-        return resp;
-    }
-
-    let store = match ctx.open_state_store() {
-        Ok(store) => store,
-        Err(error) => {
-            return state_store_unavailable_response(
-                "keys",
-                Some(target.raw()),
-                "core",
-                &error,
-                format,
-            );
-        }
-    };
-
-    let mut params = Map::new();
-    target.insert_into_params(&mut params);
-    params.insert("backend_instance".to_owned(), json!(CORE_BUILTIN_ALIAS));
-    params.insert("keys".to_owned(), json!(keys));
-    params.insert("allow_submit".to_owned(), json!(allow_submit));
-    params.insert("allow_interrupt".to_owned(), json!(allow_interrupt));
-    if let Some(expected) = expected_generation {
-        params.insert("expected_generation".to_owned(), json!(expected));
-    }
-
-    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
-    let raw = core_terminal::handle_keys(&ctx.core_config, &store, &params, deadline);
-    let sanitized = sanitize_context_sockets(raw, ctx);
-    project_tool_response("keys", Some(target.raw()), sanitized, format)
-}
-
-/// Resolve the layout-proven workspace id for `hm exec` when `--workspace` was
-/// omitted. Never consults terminal labels or falls back to machine-wide roots.
-fn resolve_exec_workspace(
-    snapshot: &Value,
-    explicit_workspace: Option<&str>,
-    cwd_filter: Option<&str>,
-    format: OutputFormat,
-) -> Result<String, HmResponse> {
-    if let Some(ws) = explicit_workspace {
-        return Ok(ws.to_owned());
-    }
-    let workspace_ids: Vec<String> = snapshot
-        .get("workspaces")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    item.get("workspace_id")
-                        .or_else(|| item.get("id"))
-                        .and_then(Value::as_str)
-                        .filter(|id| !id.is_empty())
-                        .map(str::to_owned)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if workspace_ids.len() == 1 {
-        return Ok(workspace_ids[0].clone());
-    }
-    if workspace_ids.is_empty() {
-        let raw = json!({
-            "ok": false,
-            "code": "workspace_not_found",
-            "runtime": "herdr-core",
-            "delivery_state": "not_delivered",
-            "retryable": false,
-            "fallback_allowed": false,
-            "message": "no layout-proven local workspace found on herdr-core",
-            "next_step": "Open a local Herdr App space with a live terminal in an unprotected directory, or pass '--workspace <id>'.",
-        });
-        return Err(project_tool_response("exec", cwd_filter, raw, format));
-    }
-
-    // If `--cwd` was specified, see whether it uniquely matches one workspace's
-    // proven project roots (never consulting labels).
-    if let Some(cwd) = cwd_filter {
-        let topology = projects::derive_routing(snapshot);
-        let cwd_canonical = std::fs::canonicalize(Path::new(cwd)).ok();
-        let matching: Vec<String> = workspace_ids
-            .iter()
-            .filter(|ws_id| {
-                projects::projects_for_workspace(&topology, ws_id)
-                    .iter()
-                    .any(|proj| {
-                        proj.root == Path::new(cwd)
-                            || cwd_canonical.as_deref() == Some(proj.root.as_path())
-                            || std::fs::canonicalize(&proj.root).ok().as_deref()
-                                == cwd_canonical.as_deref()
-                    })
-            })
-            .cloned()
-            .collect();
-        if matching.len() == 1 {
-            return Ok(matching[0].clone());
-        }
-    }
-
-    Err(usage_error_response(
-        "exec",
-        cwd_filter,
-        format!(
-            "multiple local workspaces exist ({}); specify one explicitly with '--workspace <id>'",
-            workspace_ids.join(", ")
-        ),
-        "Pass '--workspace <id>' to select one layout-proven workspace.",
-        format,
-    ))
-}
-
-/// `hm exec [--workspace <id>] [--cwd <path>] [--timeout-ms <ms>] [--confirm-busy] [--intent <intent>] [--idempotency-key <key>] -- <cmd...>`
-///
-/// Wires `hm exec` directly into the existing Core `herdr_exec` execution path:
-/// - `mutation::check_global("herdr_exec")` (`HERDR_MCP_READONLY` pre-RPC refusal)
-/// - `utility_exec::core_protected_root_refusal` (macOS TCC protected roots stay refused pre-RPC)
-/// - `core_topology::exec_snapshot_with_store` (`HerdrCoreClient::list_terminals_and_workspace_layout`
-///   + `core_terminal::list_runtime_core_ownership`)
-/// - `ExecRegistry::new_with_client` + `utility_exec::run_durable_for_core`
-fn handle_exec(
-    rest: &[String],
-    on_device: Option<&str>,
-    format: OutputFormat,
-    ctx: &HmLocalCoreContext,
-) -> HmResponse {
-    let mut workspace_flag: Option<String> = None;
-    let mut cwd_flag: Option<String> = None;
-    let mut timeout_ms: Option<u64> = None;
-    let mut confirm_busy = false;
-    let mut intent_flag: Option<String> = None;
-    let mut idempotency_key: Option<String> = None;
-    let mut argv: Vec<String> = Vec::new();
-    let mut index = 0usize;
-
-    while index < rest.len() {
-        let arg = rest[index].as_str();
-        if arg == "--" {
-            argv.extend(rest[index + 1..].iter().cloned());
-            break;
-        }
-        match arg {
-            "--workspace" => {
-                if workspace_flag.is_some() {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "duplicate '--workspace' flag",
-                        "Pass '--workspace' at most once.",
-                        format,
-                    );
-                }
-                let Some(val) = rest.get(index + 1) else {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "'--workspace' requires a workspace id",
-                        "Usage: hm exec [--workspace <id>] [--cwd <path>] -- <cmd...>",
-                        format,
-                    );
-                };
-                if val.trim().is_empty() {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "'--workspace' must not be empty",
-                        "Pass a valid Herdr App space id to '--workspace'.",
-                        format,
-                    );
-                }
-                workspace_flag = Some(val.clone());
-                index += 2;
-            }
-            value if value.starts_with("--workspace=") => {
-                if workspace_flag.is_some() {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "duplicate '--workspace' flag",
-                        "Pass '--workspace' at most once.",
-                        format,
-                    );
-                }
-                let val = &value["--workspace=".len()..];
-                if val.trim().is_empty() {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "'--workspace' must not be empty",
-                        "Pass a valid Herdr App space id to '--workspace'.",
-                        format,
-                    );
-                }
-                workspace_flag = Some(val.to_owned());
-                index += 1;
-            }
-            "--cwd" | "--project-root" => {
-                if cwd_flag.is_some() {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "duplicate '--cwd'/'--project-root' flag",
-                        "Pass '--cwd <path>' at most once.",
-                        format,
-                    );
-                }
-                let Some(val) = rest.get(index + 1) else {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        format!("'{arg}' requires a directory path"),
-                        "Usage: hm exec [--workspace <id>] [--cwd <path>] -- <cmd...>",
-                        format,
-                    );
-                };
-                if val.trim().is_empty() {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        format!("'{arg}' must not be empty"),
-                        "Pass a directory path to '--cwd'.",
-                        format,
-                    );
-                }
-                cwd_flag = Some(val.clone());
-                index += 2;
-            }
-            value if value.starts_with("--cwd=") || value.starts_with("--project-root=") => {
-                if cwd_flag.is_some() {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "duplicate '--cwd'/'--project-root' flag",
-                        "Pass '--cwd <path>' at most once.",
-                        format,
-                    );
-                }
-                let val = value
-                    .strip_prefix("--cwd=")
-                    .or_else(|| value.strip_prefix("--project-root="))
-                    .unwrap_or_default();
-                if val.trim().is_empty() {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "'--cwd' must not be empty",
-                        "Pass a directory path to '--cwd'.",
-                        format,
-                    );
-                }
-                cwd_flag = Some(val.to_owned());
-                index += 1;
-            }
-            "--timeout-ms" => {
-                if timeout_ms.is_some() {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "duplicate '--timeout-ms' flag",
-                        "Pass '--timeout-ms' at most once.",
-                        format,
-                    );
-                }
-                let Some(val) = rest.get(index + 1) else {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "'--timeout-ms' requires an integer value",
-                        "Usage: hm exec [--timeout-ms <1..=60000>] -- <cmd...>",
-                        format,
-                    );
-                };
-                match parse_u64_flag(
-                    "exec",
-                    "--timeout-ms",
-                    val,
-                    1,
-                    HM_EXEC_MAX_TIMEOUT_MS,
-                    format,
-                ) {
-                    Ok(parsed) => timeout_ms = Some(parsed),
-                    Err(resp) => return resp,
-                }
-                index += 2;
-            }
-            value if value.starts_with("--timeout-ms=") => {
-                if timeout_ms.is_some() {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "duplicate '--timeout-ms' flag",
-                        "Pass '--timeout-ms' at most once.",
-                        format,
-                    );
-                }
-                match parse_u64_flag(
-                    "exec",
-                    "--timeout-ms",
-                    &value["--timeout-ms=".len()..],
-                    1,
-                    HM_EXEC_MAX_TIMEOUT_MS,
-                    format,
-                ) {
-                    Ok(parsed) => timeout_ms = Some(parsed),
-                    Err(resp) => return resp,
-                }
-                index += 1;
-            }
-            "--confirm-busy" => {
-                if confirm_busy {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "duplicate '--confirm-busy' flag",
-                        "Pass '--confirm-busy' at most once.",
-                        format,
-                    );
-                }
-                confirm_busy = true;
-                index += 1;
-            }
-            "--intent" => {
-                if intent_flag.is_some() {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "duplicate '--intent' flag",
-                        "Pass '--intent' at most once.",
-                        format,
-                    );
-                }
-                let Some(val) = rest.get(index + 1) else {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "'--intent' requires read_only, idempotent_write, or non_idempotent_write",
-                        "Usage: hm exec [--intent <intent>] [--idempotency-key <key>] -- <cmd...>",
-                        format,
-                    );
-                };
-                if !matches!(
-                    val.as_str(),
-                    "read_only" | "idempotent_write" | "non_idempotent_write"
-                ) {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        format!(
-                            "invalid '--intent' value '{}': expected read_only, idempotent_write, or non_idempotent_write",
-                            sanitize_for_message(val)
-                        ),
-                        "Pass '--intent read_only|idempotent_write|non_idempotent_write'.",
-                        format,
-                    );
-                }
-                intent_flag = Some(val.clone());
-                index += 2;
-            }
-            value if value.starts_with("--intent=") => {
-                if intent_flag.is_some() {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "duplicate '--intent' flag",
-                        "Pass '--intent' at most once.",
-                        format,
-                    );
-                }
-                let val = &value["--intent=".len()..];
-                if !matches!(
-                    val,
-                    "read_only" | "idempotent_write" | "non_idempotent_write"
-                ) {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        format!(
-                            "invalid '--intent' value '{}': expected read_only, idempotent_write, or non_idempotent_write",
-                            sanitize_for_message(val)
-                        ),
-                        "Pass '--intent read_only|idempotent_write|non_idempotent_write'.",
-                        format,
-                    );
-                }
-                intent_flag = Some(val.to_owned());
-                index += 1;
-            }
-            "--idempotency-key" => {
-                if idempotency_key.is_some() {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "duplicate '--idempotency-key' flag",
-                        "Pass '--idempotency-key' at most once.",
-                        format,
-                    );
-                }
-                let Some(val) = rest.get(index + 1) else {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "'--idempotency-key' requires a non-empty key",
-                        "Usage: hm exec --intent <intent> --idempotency-key <key> -- <cmd...>",
-                        format,
-                    );
-                };
-                if val.is_empty() || val.chars().count() > 256 {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "'--idempotency-key' must be 1..=256 characters",
-                        "Pass a bounded idempotency key.",
-                        format,
-                    );
-                }
-                idempotency_key = Some(val.clone());
-                index += 2;
-            }
-            value if value.starts_with("--idempotency-key=") => {
-                if idempotency_key.is_some() {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "duplicate '--idempotency-key' flag",
-                        "Pass '--idempotency-key' at most once.",
-                        format,
-                    );
-                }
-                let val = &value["--idempotency-key=".len()..];
-                if val.is_empty() || val.chars().count() > 256 {
-                    return usage_error_response(
-                        "exec",
-                        on_device,
-                        "'--idempotency-key' must be 1..=256 characters",
-                        "Pass a bounded idempotency key.",
-                        format,
-                    );
-                }
-                idempotency_key = Some(val.to_owned());
-                index += 1;
-            }
-            other if other.starts_with('-') => {
-                return usage_error_response(
-                    "exec",
-                    on_device,
-                    format!(
-                        "unknown option '{}' for 'hm exec'",
-                        sanitize_for_message(other)
-                    ),
-                    "Usage: hm exec [--workspace <id>] [--cwd <path>] [--timeout-ms <ms>] [--confirm-busy] -- <cmd...>",
-                    format,
-                );
-            }
-            _ => {
-                argv.push(arg.to_owned());
-                index += 1;
-            }
-        }
-    }
-
-    if let Some(dev) = on_device {
-        let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
-        return cross_device_unsupported_response(
-            "exec",
-            &resolved,
-            None,
-            "exec",
-            None,
-            &resolved.normalized_device,
-            format,
-        );
-    }
-
-    if argv.is_empty() {
-        return usage_error_response(
-            "exec",
-            workspace_flag.as_deref().or(cwd_flag.as_deref()),
-            "'hm exec' requires a command after '--'",
-            "Usage: hm exec [--workspace <id>] [--cwd <path>] -- <cmd...>",
-            format,
-        );
-    }
-
-    if argv[0].is_empty() || argv.iter().any(|part| part.contains('\0')) {
-        return usage_error_response(
-            "exec",
-            workspace_flag.as_deref().or(cwd_flag.as_deref()),
-            "command executable must be non-empty and arguments must not contain NUL bytes",
-            "Usage: hm exec [--workspace <id>] [--cwd <path>] -- <cmd...>",
-            format,
-        );
-    }
-
-    if idempotency_key.is_some() && intent_flag.is_none() {
-        return usage_error_response(
-            "exec",
-            workspace_flag.as_deref().or(cwd_flag.as_deref()),
-            "'--idempotency-key' requires an explicit '--intent' (read_only, idempotent_write, or non_idempotent_write)",
-            "Pass '--intent <intent>' alongside '--idempotency-key'.",
-            format,
-        );
-    }
-    if matches!(
-        intent_flag.as_deref(),
-        Some("idempotent_write" | "non_idempotent_write")
-    ) && idempotency_key.is_none()
-    {
-        return usage_error_response(
-            "exec",
-            workspace_flag.as_deref().or(cwd_flag.as_deref()),
-            "a write '--intent' requires '--idempotency-key' for durable replay",
-            "Pass '--idempotency-key <key>' with write intents.",
-            format,
-        );
-    }
-
-    let target_hint = workspace_flag.as_deref().or(cwd_flag.as_deref());
-
-    // Readonly gate runs before any Core RPC or subprocess launch.
-    if let Err(resp) =
-        check_readonly_for_hm("exec", target_hint, "herdr_exec", "herdr-core", format)
-    {
-        return resp;
-    }
-
-    // Protected-root pre-launch refusal runs before contacting Core topology.
-    let rendered_cmd = argv.join(" ");
-    let mut precheck_args = Map::new();
-    if let Some(ws) = workspace_flag.as_deref() {
-        precheck_args.insert("workspace".to_owned(), json!(ws));
-    }
-    if let Some(cwd) = cwd_flag.as_deref() {
-        precheck_args.insert("project_root".to_owned(), json!(cwd));
-    }
-    precheck_args.insert("command".to_owned(), json!(rendered_cmd));
-    if let Some(refusal) = utility_exec::core_protected_root_refusal(&Value::Object(precheck_args))
-    {
-        let sanitized = sanitize_context_sockets(refusal, ctx);
-        return project_tool_response("exec", target_hint, sanitized, format);
-    }
-
-    let socket_path = match core_socket_from_context("exec", target_hint, ctx, format) {
-        Ok(path) => path,
-        Err(resp) => return resp,
-    };
-
-    let state_dir = match ctx.resolve_state_dir() {
-        Ok(dir) => dir,
-        Err(error) => {
-            return state_store_unavailable_response(
-                "exec",
-                target_hint,
-                "herdr-core",
-                &error,
-                format,
-            );
-        }
-    };
-    let store = match ctx.open_state_store() {
-        Ok(store) => store,
-        Err(error) => {
-            return state_store_unavailable_response(
-                "exec",
-                target_hint,
-                "herdr-core",
-                &error,
-                format,
-            );
-        }
-    };
-
-    let client = HerdrCoreClient::new(socket_path);
-    let core_snapshot = match core_topology::exec_snapshot_with_store(&client, &store) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            let sanitized = sanitize_context_sockets(error, ctx);
-            return project_tool_response("exec", target_hint, sanitized, format);
-        }
-    };
-
-    let effective_workspace = match resolve_exec_workspace(
-        &core_snapshot,
-        workspace_flag.as_deref(),
-        cwd_flag.as_deref(),
-        format,
-    ) {
-        Ok(ws) => ws,
-        Err(resp) => return resp,
-    };
-
-    let registry = match ExecRegistry::new_with_client(state_dir, None) {
-        Ok(registry) => registry,
-        Err(error) => {
-            return state_store_unavailable_response(
-                "exec",
-                Some(&effective_workspace),
-                "herdr-core",
-                &error,
-                format,
-            );
-        }
-    };
-    let store_arc = Arc::new(Mutex::new(store));
-
-    let mut exec_args = Map::new();
-    exec_args.insert("workspace".to_owned(), json!(effective_workspace));
-    exec_args.insert(
-        "steps".to_owned(),
-        json!([
-            {
-                "program": argv[0],
-                "args": &argv[1..],
-            }
-        ]),
-    );
-    if let Some(cwd) = cwd_flag {
-        exec_args.insert("project_root".to_owned(), json!(cwd));
-    }
-    if let Some(ms) = timeout_ms {
-        exec_args.insert("timeout_ms".to_owned(), json!(ms));
-    }
-    if confirm_busy {
-        exec_args.insert("confirm_busy".to_owned(), json!(true));
-    }
-    if let Some(intent) = intent_flag {
-        exec_args.insert("intent".to_owned(), json!(intent));
-    }
-    if let Some(key) = idempotency_key {
-        exec_args.insert("idempotency_key".to_owned(), json!(key));
-    }
-
-    let mut raw = utility_exec::run_durable_for_core(
-        &core_snapshot,
-        &registry,
-        &store_arc,
-        &Value::Object(exec_args),
-    );
-    if let Some(obj) = raw.as_object_mut() {
-        obj.entry("runtime".to_owned())
-            .or_insert_with(|| json!("herdr-core"));
-        obj.entry("fallback_allowed".to_owned())
-            .or_insert_with(|| json!(false));
-        if !obj.contains_key("delivery_state") {
-            let phase = obj.get("phase").and_then(Value::as_str);
-            let code = obj.get("code").and_then(Value::as_str);
-            if phase == Some("completed") {
-                obj.insert("delivery_state".to_owned(), json!("delivered"));
-            } else if code == Some("exec_timeout") {
-                obj.insert("delivery_state".to_owned(), json!("unknown"));
-            }
-        }
-    }
-    let sanitized = sanitize_context_sockets(raw, ctx);
-    project_tool_response("exec", Some(&effective_workspace), sanitized, format)
-}
-
 /// Project any `herdr-mcp` tool JSON response into the uniform `hm` output
 /// contract, compute its deterministic exit code, and render text or JSON.
 ///
@@ -6316,16 +4527,23 @@ fn render_payload(payload: &Value, format: OutputFormat) -> (String, String) {
             if payload.get("ok").and_then(Value::as_bool) == Some(true) {
                 let text = match payload.get("command").and_then(Value::as_str) {
                     Some("help") => render_help_text(payload),
-                    Some("run") => render_run_text(payload),
                     Some("ls") => render_ls_text(payload),
                     Some("get") => render_get_text(payload),
                     Some("read") => render_read_text(payload),
                     Some("search") => render_search_text(payload),
-                    Some("send") => render_send_text(payload),
-                    Some("keys") => render_keys_text(payload),
-                    Some("exec") => render_exec_text(payload),
                     Some("schema") => render_schema_text(payload),
                     Some("status") => render_status_text(payload),
+                    Some(cmd @ ("run" | "send" | "keys")) => {
+                        let mut out = render_write_status_header(payload);
+                        match cmd {
+                            "run" => render_run_text(payload, &mut out),
+                            "send" => render_send_text(payload, &mut out),
+                            "keys" => render_keys_text(payload, &mut out),
+                            _ => {}
+                        }
+                        out
+                    }
+                    Some("exec") => render_exec_text(payload),
                     _ => {
                         let mut out = String::new();
                         if let Some(msg) = payload.get("message").and_then(Value::as_str) {
@@ -6990,126 +5208,1481 @@ fn render_status_text(payload: &Value) -> String {
     out
 }
 
-fn render_run_text(payload: &Value) -> String {
+// ---------------------------------------------------------------------------
+// H1-3: Local Core write verbs (`run`, `send`, `keys`), `exec`, and text renderers
+// ---------------------------------------------------------------------------
+
+const HM_EXEC_MAX_TIMEOUT_MS: u64 = 60_000;
+
+/// Parse a `--flag <value>` or `--flag=<value>` option, advancing `index`.
+/// Returns `Ok(None)` if `rest[*index]` does not match any flag in `names`.
+#[allow(clippy::too_many_arguments)]
+fn match_value_flag<'a>(
+    rest: &'a [String],
+    index: &mut usize,
+    names: &[&str],
+    already_set: bool,
+    command: &str,
+    on_device: Option<&str>,
+    missing_msg: &str,
+    usage: &str,
+    format: OutputFormat,
+) -> Result<Option<&'a str>, HmResponse> {
+    let arg = rest[*index].as_str();
+    let Some((matched, inline)) = names.iter().find_map(|&name| {
+        if arg == name {
+            Some((name, None))
+        } else {
+            arg.strip_prefix(name)
+                .and_then(|tail| tail.strip_prefix('='))
+                .map(|val| (name, Some(val)))
+        }
+    }) else {
+        return Ok(None);
+    };
+    if already_set {
+        return Err(usage_error_response(
+            command,
+            on_device,
+            format!("duplicate '{matched}' flag"),
+            format!("Pass '{matched}' at most once."),
+            format,
+        ));
+    }
+    match inline {
+        Some(val) => {
+            *index += 1;
+            Ok(Some(val))
+        }
+        None => {
+            let Some(val) = rest.get(*index + 1) else {
+                return Err(usage_error_response(
+                    command,
+                    on_device,
+                    missing_msg,
+                    usage,
+                    format,
+                ));
+            };
+            *index += 2;
+            Ok(Some(val.as_str()))
+        }
+    }
+}
+
+fn parse_u64_flag(
+    command: &str,
+    flag: &str,
+    raw_value: &str,
+    min: u64,
+    max: u64,
+    format: OutputFormat,
+) -> Result<u64, HmResponse> {
+    match raw_value.parse::<u64>() {
+        Ok(value) if (min..=max).contains(&value) => Ok(value),
+        _ => Err(usage_error_response(
+            command,
+            None,
+            format!(
+                "invalid value '{}' for '{flag}': expected an integer in {min}..={max}",
+                sanitize_for_message(raw_value)
+            ),
+            format!("Pass an integer in {min}..={max} to '{flag}'."),
+            format,
+        )),
+    }
+}
+
+fn check_readonly_for_hm(
+    command: &str,
+    target: Option<&str>,
+    action: &str,
+    runtime: &str,
+    format: OutputFormat,
+) -> Result<(), HmResponse> {
+    if let Err(refusal) = mutation::check_global(action) {
+        let message = refusal
+            .get("hint")
+            .and_then(Value::as_str)
+            .unwrap_or("HERDR_MCP_READONLY=1 — all mutating operations are disabled");
+        let raw = json!({
+            "ok": false,
+            "code": "readonly_mode",
+            "runtime": runtime,
+            "delivery_state": "not_delivered",
+            "retryable": false,
+            "fallback_allowed": false,
+            "message": message,
+        });
+        return Err(project_tool_response(command, target, raw, format));
+    }
+    Ok(())
+}
+
+fn local_write_unsupported_response(
+    command: &str,
+    target: Option<&str>,
+    namespace: &str,
+    format: OutputFormat,
+) -> HmResponse {
+    let raw = json!({
+        "ok": false,
+        "code": "unsupported",
+        "runtime": "hm",
+        "delivery_state": "not_delivered",
+        "retryable": false,
+        "fallback_allowed": false,
+        "message": format!(
+            "'hm {command}' currently supports local Core terminals only; backend/namespace '{}' is unsupported (no fallback attempted)",
+            sanitize_for_message(namespace)
+        ),
+        "next_step": "Target a local Core terminal (e.g. 'core:t7', 't7', or a 'core_ref_v1|...' reference from 'hm ls core').",
+    });
+    project_tool_response(command, target, raw, format)
+}
+
+fn state_store_unavailable_response(
+    command: &str,
+    target: Option<&str>,
+    runtime: &str,
+    error: &str,
+    format: OutputFormat,
+) -> HmResponse {
+    let raw = json!({
+        "ok": false,
+        "code": "state_store_unavailable",
+        "runtime": runtime,
+        "delivery_state": "not_delivered",
+        "retryable": false,
+        "fallback_allowed": false,
+        "message": format!("cannot open local runtime state store: {error}"),
+        "next_step": "Run 'herdr-mcp doctor' to inspect state directory permissions and active runtime health.",
+    });
+    project_tool_response(command, target, raw, format)
+}
+
+fn is_core_local_target(target: &LocalSingleTarget) -> bool {
+    match target {
+        LocalSingleTarget::Target { canonical, .. } => canonical.starts_with("core:"),
+        LocalSingleTarget::Ref { raw } => raw.starts_with(CORE_REF_PREFIX),
+    }
+}
+
+fn local_target_namespace(target: &LocalSingleTarget) -> &'static str {
+    match target {
+        LocalSingleTarget::Target { canonical, .. } => classify_target_namespace(canonical),
+        LocalSingleTarget::Ref { raw } => classify_target_namespace(raw),
+    }
+}
+
+/// `hm run [--cwd <path>] [--endpoint <alias>] [--name <name>] [--label k=v]... [--expected-generation <gen>] -- <cmd...>`
+/// / `hm terminal run ...`
+fn handle_run(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    const USAGE: &str = "Usage: hm run [--cwd <path>] [--name <name>] [--label k=v] -- <cmd...>";
+    let mut cwd_flag: Option<String> = None;
+    let mut endpoint_flag: Option<String> = None;
+    let mut name_flag: Option<String> = None;
+    let mut labels: Vec<(String, String)> = Vec::new();
+    let mut expected_generation: Option<String> = None;
+    let mut pre_dash_positionals: Vec<String> = Vec::new();
+    let mut argv: Vec<String> = Vec::new();
+    let mut saw_double_dash = false;
+    let mut index = 0usize;
+
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        if arg == "--" {
+            saw_double_dash = true;
+            argv.extend(rest[index + 1..].iter().cloned());
+            break;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--cwd"],
+            cwd_flag.is_some(),
+            "run",
+            on_device,
+            "'--cwd' requires an absolute directory path",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            cwd_flag = Some(val.to_owned());
+            continue;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--endpoint"],
+            endpoint_flag.is_some(),
+            "run",
+            on_device,
+            "'--endpoint' requires an endpoint alias",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            match parse_endpoint_flag("run", val, format) {
+                Ok(parsed) => endpoint_flag = Some(parsed),
+                Err(resp) => return resp,
+            }
+            continue;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--name"],
+            name_flag.is_some(),
+            "run",
+            on_device,
+            "'--name' requires a terminal name",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            name_flag = Some(val.to_owned());
+            continue;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--label"],
+            false,
+            "run",
+            on_device,
+            "'--label' requires a 'key=value' entry",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            let Some((k, v)) = val.split_once('=') else {
+                return usage_error_response(
+                    "run",
+                    on_device,
+                    format!(
+                        "invalid '--label' entry '{}': expected 'key=value'",
+                        sanitize_for_message(val)
+                    ),
+                    "Pass '--label key=value' (labels are metadata only and never grant ownership).",
+                    format,
+                );
+            };
+            labels.push((k.to_owned(), v.to_owned()));
+            continue;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--expected-generation"],
+            expected_generation.is_some(),
+            "run",
+            on_device,
+            "'--expected-generation' requires a value",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            match parse_expected_generation_flag("run", val, format) {
+                Ok(parsed) => expected_generation = Some(parsed),
+                Err(resp) => return resp,
+            }
+            continue;
+        }
+        match arg {
+            "--wait" => {
+                return usage_error_response(
+                    "run",
+                    on_device,
+                    "'--wait' is unsupported on 'hm run'; start asynchronously and observe with 'hm read'",
+                    "Remove '--wait' and inspect output via 'hm read <target>'.",
+                    format,
+                );
+            }
+            "--keep" => {
+                return usage_error_response(
+                    "run",
+                    on_device,
+                    "'--keep' is unsupported on 'hm run'; runtime-created terminals disable keep recovery",
+                    "Remove '--keep' from 'hm run'.",
+                    format,
+                );
+            }
+            "--env" | "-e" => {
+                return usage_error_response(
+                    "run",
+                    on_device,
+                    "'--env' is unsupported on local Core 'hm run'",
+                    "Core 'terminal.run' accepts explicit argv and canonical cwd only.",
+                    format,
+                );
+            }
+            value if value.starts_with("--env=") => {
+                return usage_error_response(
+                    "run",
+                    on_device,
+                    "'--env' is unsupported on local Core 'hm run'",
+                    "Core 'terminal.run' accepts explicit argv and canonical cwd only.",
+                    format,
+                );
+            }
+            other if other.starts_with('-') => {
+                return usage_error_response(
+                    "run",
+                    on_device,
+                    format!(
+                        "unknown option '{}' for 'hm run'",
+                        sanitize_for_message(other)
+                    ),
+                    USAGE,
+                    format,
+                );
+            }
+            _ => {
+                pre_dash_positionals.push(arg.to_owned());
+                index += 1;
+            }
+        }
+    }
+
+    if saw_double_dash {
+        if let Some(first_pre) = pre_dash_positionals.first() {
+            if pre_dash_positionals.len() > 1 {
+                return usage_error_response(
+                    "run",
+                    on_device,
+                    "unexpected positional arguments before '--' in 'hm run'",
+                    USAGE,
+                    format,
+                );
+            }
+            let parsed = match ParsedTarget::parse(first_pre, on_device) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    return invalid_target_response(
+                        "run",
+                        Some(&err.raw),
+                        err.message,
+                        err.next_step,
+                        format,
+                    );
+                }
+            };
+            let ns = classify_target_namespace(&parsed.local);
+            if let Some(resolved_dev) = parsed.resolved_device() {
+                return cross_device_unsupported_response(
+                    "run",
+                    &resolved_dev,
+                    Some(&parsed.local),
+                    ns,
+                    endpoint_flag.as_deref(),
+                    &parsed.canonical,
+                    format,
+                );
+            }
+            return usage_error_response(
+                "run",
+                Some(first_pre),
+                format!(
+                    "unexpected target '{}' before '--' in local 'hm run'",
+                    sanitize_for_message(first_pre)
+                ),
+                "Local 'hm run' creates a new Core terminal; omit the target or use '--endpoint core -- <cmd...>'.",
+                format,
+            );
+        }
+    } else {
+        argv = pre_dash_positionals;
+    }
+
+    if let Some(dev) = on_device {
+        let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+        return cross_device_unsupported_response(
+            "run",
+            &resolved,
+            None,
+            "core",
+            endpoint_flag.as_deref(),
+            &resolved.normalized_device,
+            format,
+        );
+    }
+    if let Some(ep) = endpoint_flag.as_deref()
+        && ep != CORE_BUILTIN_ALIAS
+    {
+        return local_write_unsupported_response("run", Some(ep), ep, format);
+    }
+    if argv.is_empty() {
+        return usage_error_response(
+            "run",
+            Some(CORE_BUILTIN_ALIAS),
+            "'hm run' requires a command after '--'",
+            USAGE,
+            format,
+        );
+    }
+    if let Err(resp) = check_readonly_for_hm(
+        "run",
+        Some(CORE_BUILTIN_ALIAS),
+        TERMINAL_RUN_METHOD,
+        "core",
+        format,
+    ) {
+        return resp;
+    }
+    if let Err(resp) = core_socket_from_context("run", Some(CORE_BUILTIN_ALIAS), ctx, format) {
+        return resp;
+    }
+
+    let cwd = match cwd_flag {
+        Some(raw) => raw,
+        None => match std::env::current_dir() {
+            Ok(dir) => dir.to_string_lossy().into_owned(),
+            Err(error) => {
+                return usage_error_response(
+                    "run",
+                    Some(CORE_BUILTIN_ALIAS),
+                    format!("cannot determine current working directory: {error}"),
+                    "Pass an explicit absolute directory via '--cwd <path>'.",
+                    format,
+                );
+            }
+        },
+    };
+    let mut store = match ctx.open_state_store() {
+        Ok(store) => store,
+        Err(error) => {
+            return state_store_unavailable_response(
+                "run",
+                Some(CORE_BUILTIN_ALIAS),
+                "core",
+                &error,
+                format,
+            );
+        }
+    };
+
+    let mut params = Map::new();
+    params.insert("backend_instance".to_owned(), json!(CORE_BUILTIN_ALIAS));
+    params.insert("argv".to_owned(), json!(argv));
+    params.insert("cwd".to_owned(), json!(cwd));
+    params.insert("wait".to_owned(), json!(false));
+    params.insert("keep".to_owned(), json!(false));
+    if let Some(name) = name_flag {
+        params.insert("name".to_owned(), json!(name));
+    }
+    if !labels.is_empty() {
+        let label_map: Map<String, Value> = labels
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect();
+        params.insert("labels".to_owned(), Value::Object(label_map));
+    }
+    if let Some(expected) = expected_generation {
+        params.insert("expected_generation".to_owned(), json!(expected));
+    }
+
+    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+    let raw = core_terminal::handle_run(&ctx.core_config, &mut store, &params, deadline);
+    let sanitized = sanitize_context_sockets(raw, ctx);
+    let fallback_target = if sanitized.get("target").is_some() {
+        None
+    } else {
+        Some(CORE_BUILTIN_ALIAS)
+    };
+    project_tool_response("run", fallback_target, sanitized, format)
+}
+
+/// `hm send <target> <text> [--if idle|working] [--endpoint <alias>] [--expected-generation <gen>]`
+/// / `hm terminal send ...`
+fn handle_send(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    const USAGE: &str = "Usage: hm send <target> <text> [--if idle|working]";
+    let mut positionals: Vec<String> = Vec::new();
+    let mut if_state: Option<String> = None;
+    let mut endpoint_flag: Option<String> = None;
+    let mut expected_generation: Option<String> = None;
+    let mut index = 0usize;
+    let mut after_double_dash = false;
+
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash {
+            if let Some(val) = match match_value_flag(
+                rest,
+                &mut index,
+                &["--if"],
+                if_state.is_some(),
+                "send",
+                on_device,
+                "'--if' requires 'idle' or 'working'",
+                USAGE,
+                format,
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            } {
+                if !matches!(val, "idle" | "working") {
+                    return usage_error_response(
+                        "send",
+                        on_device,
+                        format!(
+                            "invalid '--if' value '{}': expected 'idle' or 'working'",
+                            sanitize_for_message(val)
+                        ),
+                        "Pass '--if idle' or '--if working'.",
+                        format,
+                    );
+                }
+                if_state = Some(val.to_owned());
+                continue;
+            }
+            if let Some(val) = match match_value_flag(
+                rest,
+                &mut index,
+                &["--endpoint"],
+                endpoint_flag.is_some(),
+                "send",
+                on_device,
+                "'--endpoint' requires an endpoint alias",
+                USAGE,
+                format,
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            } {
+                match parse_endpoint_flag("send", val, format) {
+                    Ok(parsed) => endpoint_flag = Some(parsed),
+                    Err(resp) => return resp,
+                }
+                continue;
+            }
+            if let Some(val) = match match_value_flag(
+                rest,
+                &mut index,
+                &["--expected-generation"],
+                expected_generation.is_some(),
+                "send",
+                on_device,
+                "'--expected-generation' requires a value",
+                USAGE,
+                format,
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            } {
+                match parse_expected_generation_flag("send", val, format) {
+                    Ok(parsed) => expected_generation = Some(parsed),
+                    Err(resp) => return resp,
+                }
+                continue;
+            }
+            match arg {
+                "--force" => {
+                    return usage_error_response(
+                        "send",
+                        on_device,
+                        "'--force' is prohibited on 'hm send' (human boundary)",
+                        "Remove '--force' and send only when the terminal is ready.",
+                        format,
+                    );
+                }
+                "--wait" => {
+                    return usage_error_response(
+                        "send",
+                        on_device,
+                        "'--wait' is unsupported on 'hm send'; send asynchronously and observe with 'hm read'",
+                        "Remove '--wait' and inspect output via 'hm read <target>'.",
+                        format,
+                    );
+                }
+                other if other.starts_with('-') => {
+                    return usage_error_response(
+                        "send",
+                        on_device,
+                        format!(
+                            "unknown option '{}' for 'hm send'",
+                            sanitize_for_message(other)
+                        ),
+                        USAGE,
+                        format,
+                    );
+                }
+                _ => {}
+            }
+        }
+        positionals.push(arg.to_owned());
+        index += 1;
+    }
+
+    let (raw_target, text) = match positionals.as_slice() {
+        [] => {
+            if let Some(dev) = on_device {
+                let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+                return cross_device_unsupported_response(
+                    "send",
+                    &resolved,
+                    None,
+                    "none",
+                    endpoint_flag.as_deref(),
+                    &resolved.normalized_device,
+                    format,
+                );
+            }
+            return usage_error_response(
+                "send",
+                None,
+                "'hm send' requires a terminal target and text",
+                USAGE,
+                format,
+            );
+        }
+        [only_target] => {
+            let target = match parse_single_target_for_verb(
+                "send",
+                only_target,
+                on_device,
+                endpoint_flag.as_deref(),
+                ctx,
+                format,
+            ) {
+                Ok(target) => target,
+                Err(resp) => return resp,
+            };
+            if !is_core_local_target(&target) {
+                return local_write_unsupported_response(
+                    "send",
+                    Some(target.raw()),
+                    local_target_namespace(&target),
+                    format,
+                );
+            }
+            return usage_error_response(
+                "send",
+                Some(target.raw()),
+                "'hm send' requires text to send",
+                USAGE,
+                format,
+            );
+        }
+        [target, text] => (target.as_str(), text.as_str()),
+        _ => {
+            return usage_error_response(
+                "send",
+                on_device,
+                "too many positional arguments for 'hm send'",
+                USAGE,
+                format,
+            );
+        }
+    };
+
+    let target = match parse_single_target_for_verb(
+        "send",
+        raw_target,
+        on_device,
+        endpoint_flag.as_deref(),
+        ctx,
+        format,
+    ) {
+        Ok(target) => target,
+        Err(resp) => return resp,
+    };
+    if !is_core_local_target(&target) {
+        return local_write_unsupported_response(
+            "send",
+            Some(target.raw()),
+            local_target_namespace(&target),
+            format,
+        );
+    }
+    if let Err(resp) = check_readonly_for_hm(
+        "send",
+        Some(target.raw()),
+        TERMINAL_SEND_METHOD,
+        "core",
+        format,
+    ) {
+        return resp;
+    }
+    if let Err(resp) = core_socket_from_context("send", Some(target.raw()), ctx, format) {
+        return resp;
+    }
+    let store = match ctx.open_state_store() {
+        Ok(store) => store,
+        Err(error) => {
+            return state_store_unavailable_response(
+                "send",
+                Some(target.raw()),
+                "core",
+                &error,
+                format,
+            );
+        }
+    };
+
+    let mut params = Map::new();
+    target.insert_into_params(&mut params);
+    params.insert("backend_instance".to_owned(), json!(CORE_BUILTIN_ALIAS));
+    params.insert("text".to_owned(), json!(text));
+    params.insert(
+        "if".to_owned(),
+        json!(if_state.as_deref().unwrap_or("idle")),
+    );
+    params.insert("force".to_owned(), json!(false));
+    params.insert("wait".to_owned(), json!(false));
+    if let Some(expected) = expected_generation {
+        params.insert("expected_generation".to_owned(), json!(expected));
+    }
+
+    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+    let raw = core_terminal::handle_send(&ctx.core_config, &store, &params, deadline);
+    let sanitized = sanitize_context_sockets(raw, ctx);
+    project_tool_response("send", Some(target.raw()), sanitized, format)
+}
+
+/// `hm keys <target> <keys...> [--allow-submit] [--allow-interrupt] [--endpoint <alias>] [--expected-generation <gen>]`
+/// / `hm terminal keys ...`
+fn handle_keys(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    const USAGE: &str = "Usage: hm keys <target> <keys...> [--allow-submit] [--allow-interrupt]";
+    let mut positionals: Vec<String> = Vec::new();
+    let mut allow_submit = false;
+    let mut allow_interrupt = false;
+    let mut endpoint_flag: Option<String> = None;
+    let mut expected_generation: Option<String> = None;
+    let mut index = 0usize;
+    let mut after_double_dash = false;
+
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash {
+            if let Some(val) = match match_value_flag(
+                rest,
+                &mut index,
+                &["--endpoint"],
+                endpoint_flag.is_some(),
+                "keys",
+                on_device,
+                "'--endpoint' requires an endpoint alias",
+                USAGE,
+                format,
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            } {
+                match parse_endpoint_flag("keys", val, format) {
+                    Ok(parsed) => endpoint_flag = Some(parsed),
+                    Err(resp) => return resp,
+                }
+                continue;
+            }
+            if let Some(val) = match match_value_flag(
+                rest,
+                &mut index,
+                &["--expected-generation"],
+                expected_generation.is_some(),
+                "keys",
+                on_device,
+                "'--expected-generation' requires a value",
+                USAGE,
+                format,
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            } {
+                match parse_expected_generation_flag("keys", val, format) {
+                    Ok(parsed) => expected_generation = Some(parsed),
+                    Err(resp) => return resp,
+                }
+                continue;
+            }
+            match arg {
+                "--allow-submit" => {
+                    if allow_submit {
+                        return usage_error_response(
+                            "keys",
+                            on_device,
+                            "duplicate '--allow-submit' flag",
+                            "Pass '--allow-submit' at most once.",
+                            format,
+                        );
+                    }
+                    allow_submit = true;
+                    index += 1;
+                    continue;
+                }
+                "--allow-interrupt" => {
+                    if allow_interrupt {
+                        return usage_error_response(
+                            "keys",
+                            on_device,
+                            "duplicate '--allow-interrupt' flag",
+                            "Pass '--allow-interrupt' at most once.",
+                            format,
+                        );
+                    }
+                    allow_interrupt = true;
+                    index += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return usage_error_response(
+                        "keys",
+                        on_device,
+                        format!(
+                            "unknown option '{}' for 'hm keys'",
+                            sanitize_for_message(other)
+                        ),
+                        USAGE,
+                        format,
+                    );
+                }
+                _ => {}
+            }
+        }
+        positionals.push(arg.to_owned());
+        index += 1;
+    }
+
+    let Some(raw_target) = positionals.first().map(String::as_str) else {
+        if let Some(dev) = on_device {
+            let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+            return cross_device_unsupported_response(
+                "keys",
+                &resolved,
+                None,
+                "none",
+                endpoint_flag.as_deref(),
+                &resolved.normalized_device,
+                format,
+            );
+        }
+        return usage_error_response(
+            "keys",
+            None,
+            "'hm keys' requires a terminal target and at least one key token",
+            USAGE,
+            format,
+        );
+    };
+
+    let target = match parse_single_target_for_verb(
+        "keys",
+        raw_target,
+        on_device,
+        endpoint_flag.as_deref(),
+        ctx,
+        format,
+    ) {
+        Ok(target) => target,
+        Err(resp) => return resp,
+    };
+    if !is_core_local_target(&target) {
+        return local_write_unsupported_response(
+            "keys",
+            Some(target.raw()),
+            local_target_namespace(&target),
+            format,
+        );
+    }
+    let keys = &positionals[1..];
+    if keys.is_empty() {
+        return usage_error_response(
+            "keys",
+            Some(target.raw()),
+            "'hm keys' requires at least one key token",
+            USAGE,
+            format,
+        );
+    }
+    if let Err(resp) = check_readonly_for_hm(
+        "keys",
+        Some(target.raw()),
+        TERMINAL_KEYS_METHOD,
+        "core",
+        format,
+    ) {
+        return resp;
+    }
+    if let Err(resp) = core_socket_from_context("keys", Some(target.raw()), ctx, format) {
+        return resp;
+    }
+    let store = match ctx.open_state_store() {
+        Ok(store) => store,
+        Err(error) => {
+            return state_store_unavailable_response(
+                "keys",
+                Some(target.raw()),
+                "core",
+                &error,
+                format,
+            );
+        }
+    };
+
+    let mut params = Map::new();
+    target.insert_into_params(&mut params);
+    params.insert("backend_instance".to_owned(), json!(CORE_BUILTIN_ALIAS));
+    params.insert("keys".to_owned(), json!(keys));
+    params.insert("allow_submit".to_owned(), json!(allow_submit));
+    params.insert("allow_interrupt".to_owned(), json!(allow_interrupt));
+    if let Some(expected) = expected_generation {
+        params.insert("expected_generation".to_owned(), json!(expected));
+    }
+
+    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+    let raw = core_terminal::handle_keys(&ctx.core_config, &store, &params, deadline);
+    let sanitized = sanitize_context_sockets(raw, ctx);
+    project_tool_response("keys", Some(target.raw()), sanitized, format)
+}
+
+/// Resolve the layout-proven workspace id for `hm exec` when `--workspace` was
+/// omitted. Never consults terminal labels or falls back to machine-wide roots.
+fn resolve_exec_workspace(
+    snapshot: &Value,
+    explicit_workspace: Option<&str>,
+    cwd_filter: Option<&str>,
+    format: OutputFormat,
+) -> Result<String, HmResponse> {
+    if let Some(ws) = explicit_workspace {
+        return Ok(ws.to_owned());
+    }
+    let workspace_ids: Vec<String> = snapshot
+        .get("workspaces")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    item.get("workspace_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if workspace_ids.len() == 1 {
+        return Ok(workspace_ids[0].clone());
+    }
+    if workspace_ids.is_empty() {
+        let raw = json!({
+            "ok": false,
+            "code": "workspace_not_found",
+            "runtime": "herdr-core",
+            "delivery_state": "not_delivered",
+            "retryable": false,
+            "fallback_allowed": false,
+            "message": "no layout-proven local workspace found on herdr-core",
+            "next_step": "Open a local Herdr App space with a live terminal in an unprotected directory, or pass '--workspace <id>'.",
+        });
+        return Err(project_tool_response("exec", cwd_filter, raw, format));
+    }
+
+    if let Some(cwd) = cwd_filter {
+        let topology = projects::derive_routing(snapshot);
+        let cwd_canonical = std::fs::canonicalize(Path::new(cwd)).ok();
+        let matching: Vec<String> = workspace_ids
+            .iter()
+            .filter(|ws_id| {
+                projects::projects_for_workspace(&topology, ws_id)
+                    .iter()
+                    .any(|proj| {
+                        proj.root == Path::new(cwd)
+                            || cwd_canonical.as_deref() == Some(proj.root.as_path())
+                            || std::fs::canonicalize(&proj.root).ok().as_deref()
+                                == cwd_canonical.as_deref()
+                    })
+            })
+            .cloned()
+            .collect();
+        if matching.len() == 1 {
+            return Ok(matching[0].clone());
+        }
+    }
+
+    Err(usage_error_response(
+        "exec",
+        cwd_filter,
+        format!(
+            "multiple local workspaces exist ({}); specify one explicitly with '--workspace <id>'",
+            workspace_ids.join(", ")
+        ),
+        "Pass '--workspace <id>' to select one layout-proven workspace.",
+        format,
+    ))
+}
+
+/// `hm exec [--workspace <id>] [--cwd <path>] [--timeout-ms <ms>] [--confirm-busy] [--intent <intent>] [--idempotency-key <key>] -- <cmd...>`
+fn handle_exec(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    const USAGE: &str = "Usage: hm exec [--workspace <id>] [--cwd <path>] [--timeout-ms <ms>] [--confirm-busy] -- <cmd...>";
+    let mut workspace_flag: Option<String> = None;
+    let mut cwd_flag: Option<String> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut confirm_busy = false;
+    let mut intent_flag: Option<String> = None;
+    let mut idempotency_key: Option<String> = None;
+    let mut argv: Vec<String> = Vec::new();
+    let mut index = 0usize;
+
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        if arg == "--" {
+            argv.extend(rest[index + 1..].iter().cloned());
+            break;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--workspace"],
+            workspace_flag.is_some(),
+            "exec",
+            on_device,
+            "'--workspace' requires a workspace id",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            if val.trim().is_empty() {
+                return usage_error_response(
+                    "exec",
+                    on_device,
+                    "'--workspace' must not be empty",
+                    "Pass a valid Herdr App space id to '--workspace'.",
+                    format,
+                );
+            }
+            workspace_flag = Some(val.to_owned());
+            continue;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--cwd", "--project-root"],
+            cwd_flag.is_some(),
+            "exec",
+            on_device,
+            "'--cwd' requires a directory path",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            if val.trim().is_empty() {
+                return usage_error_response(
+                    "exec",
+                    on_device,
+                    "'--cwd' must not be empty",
+                    "Pass a directory path to '--cwd'.",
+                    format,
+                );
+            }
+            cwd_flag = Some(val.to_owned());
+            continue;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--timeout-ms"],
+            timeout_ms.is_some(),
+            "exec",
+            on_device,
+            "'--timeout-ms' requires an integer value",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            match parse_u64_flag(
+                "exec",
+                "--timeout-ms",
+                val,
+                1,
+                HM_EXEC_MAX_TIMEOUT_MS,
+                format,
+            ) {
+                Ok(parsed) => timeout_ms = Some(parsed),
+                Err(resp) => return resp,
+            }
+            continue;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--intent"],
+            intent_flag.is_some(),
+            "exec",
+            on_device,
+            "'--intent' requires read_only, idempotent_write, or non_idempotent_write",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            if !matches!(
+                val,
+                "read_only" | "idempotent_write" | "non_idempotent_write"
+            ) {
+                return usage_error_response(
+                    "exec",
+                    on_device,
+                    format!(
+                        "invalid '--intent' value '{}': expected read_only, idempotent_write, or non_idempotent_write",
+                        sanitize_for_message(val)
+                    ),
+                    "Pass '--intent read_only|idempotent_write|non_idempotent_write'.",
+                    format,
+                );
+            }
+            intent_flag = Some(val.to_owned());
+            continue;
+        }
+        if let Some(val) = match match_value_flag(
+            rest,
+            &mut index,
+            &["--idempotency-key"],
+            idempotency_key.is_some(),
+            "exec",
+            on_device,
+            "'--idempotency-key' requires a non-empty key",
+            USAGE,
+            format,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        } {
+            if val.is_empty() || val.chars().count() > 256 {
+                return usage_error_response(
+                    "exec",
+                    on_device,
+                    "'--idempotency-key' must be 1..=256 characters",
+                    "Pass a bounded idempotency key.",
+                    format,
+                );
+            }
+            idempotency_key = Some(val.to_owned());
+            continue;
+        }
+        match arg {
+            "--confirm-busy" => {
+                if confirm_busy {
+                    return usage_error_response(
+                        "exec",
+                        on_device,
+                        "duplicate '--confirm-busy' flag",
+                        "Pass '--confirm-busy' at most once.",
+                        format,
+                    );
+                }
+                confirm_busy = true;
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return usage_error_response(
+                    "exec",
+                    on_device,
+                    format!(
+                        "unknown option '{}' for 'hm exec'",
+                        sanitize_for_message(other)
+                    ),
+                    USAGE,
+                    format,
+                );
+            }
+            _ => {
+                argv.push(arg.to_owned());
+                index += 1;
+            }
+        }
+    }
+
+    if let Some(dev) = on_device {
+        let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+        return cross_device_unsupported_response(
+            "exec",
+            &resolved,
+            None,
+            "exec",
+            None,
+            &resolved.normalized_device,
+            format,
+        );
+    }
+
+    let target_hint = workspace_flag.as_deref().or(cwd_flag.as_deref());
+    if argv.is_empty() {
+        return usage_error_response(
+            "exec",
+            target_hint,
+            "'hm exec' requires a command after '--'",
+            USAGE,
+            format,
+        );
+    }
+    if argv[0].is_empty() || argv.iter().any(|part| part.contains('\0')) {
+        return usage_error_response(
+            "exec",
+            target_hint,
+            "command executable must be non-empty and arguments must not contain NUL bytes",
+            USAGE,
+            format,
+        );
+    }
+    if idempotency_key.is_some() && intent_flag.is_none() {
+        return usage_error_response(
+            "exec",
+            target_hint,
+            "'--idempotency-key' requires an explicit '--intent' (read_only, idempotent_write, or non_idempotent_write)",
+            "Pass '--intent <intent>' alongside '--idempotency-key'.",
+            format,
+        );
+    }
+    if matches!(
+        intent_flag.as_deref(),
+        Some("idempotent_write" | "non_idempotent_write")
+    ) && idempotency_key.is_none()
+    {
+        return usage_error_response(
+            "exec",
+            target_hint,
+            "a write '--intent' requires '--idempotency-key' for durable replay",
+            "Pass '--idempotency-key <key>' with write intents.",
+            format,
+        );
+    }
+
+    // Readonly and protected-root refusals run before any Core RPC or subprocess launch.
+    if let Err(resp) =
+        check_readonly_for_hm("exec", target_hint, "herdr_exec", "herdr-core", format)
+    {
+        return resp;
+    }
+    let mut precheck_args = Map::new();
+    if let Some(ws) = workspace_flag.as_deref() {
+        precheck_args.insert("workspace".to_owned(), json!(ws));
+    }
+    if let Some(cwd) = cwd_flag.as_deref() {
+        precheck_args.insert("project_root".to_owned(), json!(cwd));
+    }
+    precheck_args.insert("command".to_owned(), json!(argv.join(" ")));
+    if let Some(refusal) = utility_exec::core_protected_root_refusal(&Value::Object(precheck_args))
+    {
+        let sanitized = sanitize_context_sockets(refusal, ctx);
+        return project_tool_response("exec", target_hint, sanitized, format);
+    }
+
+    let socket_path = match core_socket_from_context("exec", target_hint, ctx, format) {
+        Ok(path) => path,
+        Err(resp) => return resp,
+    };
+    let state_dir = match ctx.resolve_state_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            return state_store_unavailable_response(
+                "exec",
+                target_hint,
+                "herdr-core",
+                &error,
+                format,
+            );
+        }
+    };
+    let store = match ctx.open_state_store() {
+        Ok(store) => store,
+        Err(error) => {
+            return state_store_unavailable_response(
+                "exec",
+                target_hint,
+                "herdr-core",
+                &error,
+                format,
+            );
+        }
+    };
+
+    let client = HerdrCoreClient::new(socket_path);
+    let core_snapshot = match core_topology::exec_snapshot_with_store(&client, &store) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let sanitized = sanitize_context_sockets(error, ctx);
+            return project_tool_response("exec", target_hint, sanitized, format);
+        }
+    };
+    let effective_workspace = match resolve_exec_workspace(
+        &core_snapshot,
+        workspace_flag.as_deref(),
+        cwd_flag.as_deref(),
+        format,
+    ) {
+        Ok(ws) => ws,
+        Err(resp) => return resp,
+    };
+    let registry = match ExecRegistry::new_with_client(state_dir, None) {
+        Ok(registry) => registry,
+        Err(error) => {
+            return state_store_unavailable_response(
+                "exec",
+                Some(&effective_workspace),
+                "herdr-core",
+                &error,
+                format,
+            );
+        }
+    };
+    let store_arc = Arc::new(Mutex::new(store));
+
+    let mut exec_args = Map::new();
+    exec_args.insert("workspace".to_owned(), json!(effective_workspace));
+    exec_args.insert(
+        "steps".to_owned(),
+        json!([{ "program": argv[0], "args": &argv[1..] }]),
+    );
+    if let Some(cwd) = cwd_flag {
+        exec_args.insert("project_root".to_owned(), json!(cwd));
+    }
+    if let Some(ms) = timeout_ms {
+        exec_args.insert("timeout_ms".to_owned(), json!(ms));
+    }
+    if confirm_busy {
+        exec_args.insert("confirm_busy".to_owned(), json!(true));
+    }
+    if let Some(intent) = intent_flag {
+        exec_args.insert("intent".to_owned(), json!(intent));
+    }
+    if let Some(key) = idempotency_key {
+        exec_args.insert("idempotency_key".to_owned(), json!(key));
+    }
+
+    let mut raw = utility_exec::run_durable_for_core(
+        &core_snapshot,
+        &registry,
+        &store_arc,
+        &Value::Object(exec_args),
+    );
+    if let Some(obj) = raw.as_object_mut() {
+        obj.entry("runtime".to_owned())
+            .or_insert_with(|| json!("herdr-core"));
+        obj.entry("fallback_allowed".to_owned())
+            .or_insert_with(|| json!(false));
+        if !obj.contains_key("delivery_state") {
+            match (
+                obj.get("phase").and_then(Value::as_str),
+                obj.get("code").and_then(Value::as_str),
+            ) {
+                (Some("completed"), _) => {
+                    obj.insert("delivery_state".to_owned(), json!("delivered"));
+                }
+                (_, Some("exec_timeout")) => {
+                    obj.insert("delivery_state".to_owned(), json!("unknown"));
+                }
+                _ => {}
+            }
+        }
+    }
+    let sanitized = sanitize_context_sockets(raw, ctx);
+    project_tool_response("exec", Some(&effective_workspace), sanitized, format)
+}
+
+/// Shared status header rendered by `render_payload` for successful Core write verbs.
+fn render_write_status_header(payload: &Value) -> String {
+    let field =
+        |k: &str, default: &'static str| payload.get(k).and_then(Value::as_str).unwrap_or(default);
+    format!(
+        "target: {}\nruntime: {}\nendpoint_identity: {}\nobject_generation: {}\ndelivery_state: {}\n",
+        field("target", "-"),
+        field("runtime", "core"),
+        field("endpoint_identity", "-"),
+        field("object_generation", "-"),
+        field("delivery_state", "delivered"),
+    )
+}
+
+fn render_run_text(payload: &Value, out: &mut String) {
     let data = payload.get("data").and_then(Value::as_object);
-    let target = payload.get("target").and_then(Value::as_str).unwrap_or("-");
-    let runtime = payload
-        .get("runtime")
-        .and_then(Value::as_str)
-        .unwrap_or("core");
-    let endpoint_id = payload
-        .get("endpoint_identity")
-        .and_then(Value::as_str)
-        .unwrap_or("-");
-    let endpoint_gen = data
-        .and_then(|d| d.get("endpoint_generation"))
-        .and_then(Value::as_str)
-        .unwrap_or("-");
-    let object_gen = payload
-        .get("object_generation")
-        .and_then(Value::as_str)
-        .unwrap_or("-");
-    let delivery = payload
-        .get("delivery_state")
-        .and_then(Value::as_str)
-        .unwrap_or("delivered");
-    let terminal_ref = data
-        .and_then(|d| d.get("terminal_ref"))
-        .and_then(Value::as_str)
-        .unwrap_or("-");
-    let op_id = data
-        .and_then(|d| d.get("op_id"))
-        .and_then(Value::as_str)
-        .unwrap_or("-");
+    let str_field = |k: &str| {
+        data.and_then(|d| d.get(k))
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+    };
     let receipt_recorded = data
         .and_then(|d| d.get("receipt_recorded"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let cwd = data
-        .and_then(|d| d.get("cwd"))
-        .and_then(Value::as_str)
-        .unwrap_or("-");
-    let state = data
-        .and_then(|d| d.get("state"))
-        .and_then(Value::as_str)
-        .unwrap_or("-");
-
-    let mut out = String::new();
-    out.push_str(&format!("target: {target}\n"));
-    out.push_str(&format!("runtime: {runtime}\n"));
-    out.push_str(&format!("endpoint_identity: {endpoint_id}\n"));
-    out.push_str(&format!("endpoint_generation: {endpoint_gen}\n"));
-    out.push_str(&format!("object_generation: {object_gen}\n"));
-    out.push_str(&format!("terminal_ref: {terminal_ref}\n"));
-    out.push_str(&format!("delivery_state: {delivery}\n"));
-    out.push_str(&format!("op_id: {op_id}\n"));
-    out.push_str(&format!("receipt_recorded: {receipt_recorded}\n"));
-    out.push_str(&format!("cwd: {cwd}\n"));
-    out.push_str(&format!("state: {state}\n"));
-    out
+    out.push_str(&format!(
+        "endpoint_generation: {}\nterminal_ref: {}\nop_id: {}\nreceipt_recorded: {receipt_recorded}\ncwd: {}\nstate: {}\n",
+        str_field("endpoint_generation"),
+        str_field("terminal_ref"),
+        str_field("op_id"),
+        str_field("cwd"),
+        str_field("state"),
+    ));
 }
 
-fn render_send_text(payload: &Value) -> String {
+fn render_send_text(payload: &Value, out: &mut String) {
     let data = payload.get("data").and_then(Value::as_object);
-    let target = payload.get("target").and_then(Value::as_str).unwrap_or("-");
-    let runtime = payload
-        .get("runtime")
-        .and_then(Value::as_str)
-        .unwrap_or("core");
-    let endpoint_id = payload
-        .get("endpoint_identity")
-        .and_then(Value::as_str)
-        .unwrap_or("-");
-    let object_gen = payload
-        .get("object_generation")
-        .and_then(Value::as_str)
-        .unwrap_or("-");
-    let delivery = payload
-        .get("delivery_state")
-        .and_then(Value::as_str)
-        .unwrap_or("delivered");
-    let if_state = data
-        .and_then(|d| d.get("if"))
-        .and_then(Value::as_str)
-        .unwrap_or("-");
-    let receipt_op = data
-        .and_then(|d| d.get("creation_receipt_op_id"))
-        .and_then(Value::as_str)
-        .unwrap_or("-");
-
-    let mut out = String::new();
-    out.push_str(&format!("target: {target}\n"));
-    out.push_str(&format!("runtime: {runtime}\n"));
-    out.push_str(&format!("endpoint_identity: {endpoint_id}\n"));
-    out.push_str(&format!("object_generation: {object_gen}\n"));
-    out.push_str(&format!("delivery_state: {delivery}\n"));
-    out.push_str(&format!("if: {if_state}\n"));
-    out.push_str(&format!("creation_receipt_op_id: {receipt_op}\n"));
+    let str_field = |k: &str| {
+        data.and_then(|d| d.get(k))
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+    };
+    out.push_str(&format!(
+        "if: {}\ncreation_receipt_op_id: {}\n",
+        str_field("if"),
+        str_field("creation_receipt_op_id"),
+    ));
     if let Some(turn) = data.and_then(|d| d.get("turn")).and_then(Value::as_u64) {
         out.push_str(&format!("turn: {turn}\n"));
     }
-    out
 }
 
-fn render_keys_text(payload: &Value) -> String {
+fn render_keys_text(payload: &Value, out: &mut String) {
     let data = payload.get("data").and_then(Value::as_object);
-    let target = payload.get("target").and_then(Value::as_str).unwrap_or("-");
-    let runtime = payload
-        .get("runtime")
-        .and_then(Value::as_str)
-        .unwrap_or("core");
-    let endpoint_id = payload
-        .get("endpoint_identity")
-        .and_then(Value::as_str)
-        .unwrap_or("-");
-    let object_gen = payload
-        .get("object_generation")
-        .and_then(Value::as_str)
-        .unwrap_or("-");
-    let delivery = payload
-        .get("delivery_state")
-        .and_then(Value::as_str)
-        .unwrap_or("delivered");
     let keys_sent = data
         .and_then(|d| d.get("keys_sent"))
         .and_then(Value::as_u64)
@@ -7118,16 +6691,9 @@ fn render_keys_text(payload: &Value) -> String {
         .and_then(|d| d.get("creation_receipt_op_id"))
         .and_then(Value::as_str)
         .unwrap_or("-");
-
-    let mut out = String::new();
-    out.push_str(&format!("target: {target}\n"));
-    out.push_str(&format!("runtime: {runtime}\n"));
-    out.push_str(&format!("endpoint_identity: {endpoint_id}\n"));
-    out.push_str(&format!("object_generation: {object_gen}\n"));
-    out.push_str(&format!("delivery_state: {delivery}\n"));
-    out.push_str(&format!("keys_sent: {keys_sent}\n"));
-    out.push_str(&format!("creation_receipt_op_id: {receipt_op}\n"));
-    out
+    out.push_str(&format!(
+        "keys_sent: {keys_sent}\ncreation_receipt_op_id: {receipt_op}\n"
+    ));
 }
 
 fn render_exec_text(payload: &Value) -> String {
@@ -7145,10 +6711,6 @@ fn render_exec_text(payload: &Value) -> String {
         .and_then(|d| d.get("backend"))
         .and_then(Value::as_str)
         .unwrap_or("native");
-    let delivery = payload
-        .get("delivery_state")
-        .and_then(Value::as_str)
-        .unwrap_or("delivered");
     let session_id = data
         .and_then(|d| d.get("session_id"))
         .and_then(Value::as_str)
@@ -7162,11 +6724,9 @@ fn render_exec_text(payload: &Value) -> String {
         .and_then(|d| d.get("output"))
         .and_then(Value::as_str)
         .unwrap_or("");
-
     let mut out = format!(
-        "# workspace={workspace} cwd={cwd} backend={backend} exit_code={exit_code_str} delivery_state={delivery} session_id={session_id}\n"
+        "# workspace={workspace} cwd={cwd} backend={backend} exit_code={exit_code_str} session_id={session_id}\n{output}"
     );
-    out.push_str(output);
     if !output.is_empty() && !output.ends_with('\n') {
         out.push('\n');
     }
@@ -7361,6 +6921,7 @@ mod tests {
     #[cfg(unix)]
     mod fake_core {
         use super::*;
+        use std::ffi::OsString;
         use std::io::{BufRead, BufReader, ErrorKind, Write};
         use std::os::unix::net::UnixListener;
         use std::path::PathBuf;
@@ -7368,6 +6929,38 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use std::thread::{self, JoinHandle};
         use std::time::Duration;
+
+        pub struct EnvVarGuard {
+            key: &'static str,
+            prev: Option<OsString>,
+        }
+
+        impl EnvVarGuard {
+            pub fn set(key: &'static str, value: &str) -> Self {
+                let prev = std::env::var_os(key);
+                unsafe {
+                    std::env::set_var(key, value);
+                }
+                Self { key, prev }
+            }
+
+            pub fn remove(key: &'static str) -> Self {
+                let prev = std::env::var_os(key);
+                unsafe {
+                    std::env::remove_var(key);
+                }
+                Self { key, prev }
+            }
+        }
+
+        impl Drop for EnvVarGuard {
+            fn drop(&mut self) {
+                match self.prev.as_ref() {
+                    Some(prev) => unsafe { std::env::set_var(self.key, prev) },
+                    None => unsafe { std::env::remove_var(self.key) },
+                }
+            }
+        }
 
         #[derive(Debug, Clone)]
         pub struct FakeCoreState {
@@ -7378,17 +6971,38 @@ mod tests {
             pub screen_by_addr: Vec<(String, String)>,
         }
 
+        #[derive(Debug, Clone, Default)]
+        pub struct FakeCoreWriteExt {
+            pub layout_doc: Value,
+            pub next_seq: u64,
+            pub drop_on_method: Option<String>,
+            pub recorded_sends: Vec<Value>,
+            pub recorded_keys: Vec<Value>,
+        }
+
         pub struct FakeCoreServer {
             pub state: Arc<Mutex<FakeCoreState>>,
+            pub write: Arc<Mutex<FakeCoreWriteExt>>,
             pub business_rpcs: Arc<AtomicUsize>,
+            pub run_rpcs: Arc<AtomicUsize>,
+            pub send_rpcs: Arc<AtomicUsize>,
+            pub keys_rpcs: Arc<AtomicUsize>,
             shutdown: Arc<AtomicBool>,
             handle: Option<JoinHandle<()>>,
         }
 
         impl FakeCoreServer {
             pub fn start(socket_path: &Path, state: FakeCoreState) -> Self {
+                Self::start_with_write(socket_path, state, FakeCoreWriteExt::default())
+            }
+
+            pub fn start_with_write(
+                socket_path: &Path,
+                state: FakeCoreState,
+                write: FakeCoreWriteExt,
+            ) -> Self {
                 let listener = UnixListener::bind(socket_path).expect("bind fake core socket");
-                Self::from_listener(listener, state)
+                Self::from_listener(listener, state, write)
             }
 
             /// Atomically replace an existing socket at `socket_path` by binding
@@ -7403,19 +7017,31 @@ mod tests {
                 let listener = UnixListener::bind(staging_path).expect("bind staging core socket");
                 std::fs::rename(staging_path, socket_path)
                     .expect("rename staging core socket over original path");
-                Self::from_listener(listener, state)
+                Self::from_listener(listener, state, FakeCoreWriteExt::default())
             }
 
-            fn from_listener(listener: UnixListener, state: FakeCoreState) -> Self {
+            fn from_listener(
+                listener: UnixListener,
+                state: FakeCoreState,
+                write: FakeCoreWriteExt,
+            ) -> Self {
                 listener
                     .set_nonblocking(true)
                     .expect("set fake core listener nonblocking");
                 let state = Arc::new(Mutex::new(state));
+                let write = Arc::new(Mutex::new(write));
                 let business_rpcs = Arc::new(AtomicUsize::new(0));
+                let run_rpcs = Arc::new(AtomicUsize::new(0));
+                let send_rpcs = Arc::new(AtomicUsize::new(0));
+                let keys_rpcs = Arc::new(AtomicUsize::new(0));
                 let shutdown = Arc::new(AtomicBool::new(false));
 
                 let state_bg = Arc::clone(&state);
+                let write_bg = Arc::clone(&write);
                 let business_bg = Arc::clone(&business_rpcs);
+                let run_bg = Arc::clone(&run_rpcs);
+                let send_bg = Arc::clone(&send_rpcs);
+                let keys_bg = Arc::clone(&keys_rpcs);
                 let shutdown_bg = Arc::clone(&shutdown);
 
                 let handle = thread::spawn(move || {
@@ -7472,6 +7098,25 @@ mod tests {
                                 })
                             } else {
                                 business_bg.fetch_add(1, Ordering::SeqCst);
+                                match method {
+                                    "terminal.run" => {
+                                        run_bg.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    "terminal.send" => {
+                                        send_bg.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    "terminal.keys" => {
+                                        keys_bg.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    _ => {}
+                                }
+                                if write_bg.lock().unwrap().drop_on_method.as_deref()
+                                    == Some(method)
+                                {
+                                    // Simulate a lost response after the server received the request.
+                                    drop(stream);
+                                    break;
+                                }
                                 match method {
                                     "server.status" => json!({
                                         "jsonrpc": "2.0",
@@ -7569,6 +7214,81 @@ mod tests {
                                             })
                                         }
                                     }
+                                    "doc.get" => {
+                                        let layout_doc =
+                                            write_bg.lock().unwrap().layout_doc.clone();
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": layout_doc,
+                                        })
+                                    }
+                                    "terminal.run" => {
+                                        let seq = {
+                                            let mut wg = write_bg.lock().unwrap();
+                                            wg.next_seq += 1;
+                                            wg.next_seq
+                                        };
+                                        let cwd = params
+                                            .get("cwd")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("/tmp")
+                                            .to_owned();
+                                        let title = params
+                                            .get("name")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("run")
+                                            .to_owned();
+                                        let term = json!({
+                                            "address": format!("t{seq}"),
+                                            "state": "live",
+                                            "cwd": cwd,
+                                            "title": title,
+                                            "created_ms": 1_796_600_000_000u64 + seq,
+                                            "reported": true,
+                                            "keep": false,
+                                            "turn": 1,
+                                            "status": { "state": "idle" },
+                                            "foreground": {
+                                                "pid": std::process::id(),
+                                                "name": "sh",
+                                                "cwd": cwd,
+                                            },
+                                        });
+                                        state_bg.lock().unwrap().terminals.push(term.clone());
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": term,
+                                        })
+                                    }
+                                    "terminal.send" => {
+                                        write_bg
+                                            .lock()
+                                            .unwrap()
+                                            .recorded_sends
+                                            .push(params.clone());
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "turn": 2,
+                                                "started": true,
+                                                "status": "working",
+                                            }
+                                        })
+                                    }
+                                    "terminal.keys" => {
+                                        write_bg.lock().unwrap().recorded_keys.push(params.clone());
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "turn": 3,
+                                                "status": "idle",
+                                            }
+                                        })
+                                    }
                                     other => json!({
                                         "jsonrpc": "2.0",
                                         "id": id,
@@ -7588,7 +7308,11 @@ mod tests {
 
                 Self {
                     state,
+                    write,
                     business_rpcs,
+                    run_rpcs,
+                    send_rpcs,
+                    keys_rpcs,
                     shutdown,
                     handle: Some(handle),
                 }
@@ -7596,6 +7320,18 @@ mod tests {
 
             pub fn business_rpc_count(&self) -> usize {
                 self.business_rpcs.load(Ordering::SeqCst)
+            }
+
+            pub fn run_rpc_count(&self) -> usize {
+                self.run_rpcs.load(Ordering::SeqCst)
+            }
+
+            pub fn send_rpc_count(&self) -> usize {
+                self.send_rpcs.load(Ordering::SeqCst)
+            }
+
+            pub fn keys_rpc_count(&self) -> usize {
+                self.keys_rpcs.load(Ordering::SeqCst)
             }
         }
 
@@ -7656,6 +7392,48 @@ mod tests {
                 "body": "SECRET_SCREEN_BODY_SHOULD_NOT_APPEAR_IN_LS",
                 "preview": "SECRET_PREVIEW_SHOULD_NOT_APPEAR_IN_LS",
                 "argv": ["sh", "-c", "echo secret"],
+            })
+        }
+        pub fn full_write_and_exec_methods() -> Vec<String> {
+            vec![
+                "terminal.list".to_owned(),
+                "terminal.get".to_owned(),
+                "terminal.read".to_owned(),
+                "terminal.run".to_owned(),
+                "terminal.send".to_owned(),
+                "terminal.keys".to_owned(),
+                "doc.get".to_owned(),
+                "server.status".to_owned(),
+            ]
+        }
+
+        pub fn sample_layout_doc(space_id: &str, terminal_addrs: &[&str]) -> Value {
+            let children: Vec<Value> = terminal_addrs
+                .iter()
+                .map(|addr| {
+                    json!({
+                        "type": "block",
+                        "content": { "terminal": addr },
+                    })
+                })
+                .collect();
+            json!({
+                "version": 1,
+                "value": {
+                    "spaces": [
+                        {
+                            "id": space_id,
+                            "tabs": [
+                                {
+                                    "root": {
+                                        "type": "split",
+                                        "children": children,
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                }
             })
         }
     }
@@ -9124,384 +8902,11 @@ for cmd in cmds:
     }
 
     #[cfg(unix)]
-    mod fake_core_write {
-        use super::*;
-        use std::ffi::OsString;
-        use std::io::{BufRead, BufReader, ErrorKind, Write};
-        use std::os::unix::net::UnixListener;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::{Arc, Mutex};
-        use std::thread::{self, JoinHandle};
-        use std::time::Duration;
-
-        pub struct EnvVarGuard {
-            key: &'static str,
-            prev: Option<OsString>,
-        }
-
-        impl EnvVarGuard {
-            pub fn set(key: &'static str, value: &str) -> Self {
-                let prev = std::env::var_os(key);
-                unsafe {
-                    std::env::set_var(key, value);
-                }
-                Self { key, prev }
-            }
-
-            pub fn remove(key: &'static str) -> Self {
-                let prev = std::env::var_os(key);
-                unsafe {
-                    std::env::remove_var(key);
-                }
-                Self { key, prev }
-            }
-        }
-
-        impl Drop for EnvVarGuard {
-            fn drop(&mut self) {
-                match self.prev.as_ref() {
-                    Some(prev) => unsafe { std::env::set_var(self.key, prev) },
-                    None => unsafe { std::env::remove_var(self.key) },
-                }
-            }
-        }
-
-        #[derive(Debug, Clone)]
-        pub struct FakeCoreWriteState {
-            pub core_id: String,
-            pub methods: Vec<String>,
-            pub terminals: Vec<Value>,
-            pub layout_doc: Value,
-            pub next_seq: u64,
-            pub drop_on_method: Option<String>,
-            pub recorded_sends: Vec<Value>,
-            pub recorded_keys: Vec<Value>,
-        }
-
-        pub struct FakeCoreWriteServer {
-            pub state: Arc<Mutex<FakeCoreWriteState>>,
-            pub business_rpcs: Arc<AtomicUsize>,
-            pub run_rpcs: Arc<AtomicUsize>,
-            pub send_rpcs: Arc<AtomicUsize>,
-            pub keys_rpcs: Arc<AtomicUsize>,
-            shutdown: Arc<AtomicBool>,
-            handle: Option<JoinHandle<()>>,
-        }
-
-        impl FakeCoreWriteServer {
-            pub fn start(socket_path: &Path, state: FakeCoreWriteState) -> Self {
-                let listener =
-                    UnixListener::bind(socket_path).expect("bind fake core write socket");
-                listener
-                    .set_nonblocking(true)
-                    .expect("set fake core write listener nonblocking");
-                let state = Arc::new(Mutex::new(state));
-                let business_rpcs = Arc::new(AtomicUsize::new(0));
-                let run_rpcs = Arc::new(AtomicUsize::new(0));
-                let send_rpcs = Arc::new(AtomicUsize::new(0));
-                let keys_rpcs = Arc::new(AtomicUsize::new(0));
-                let shutdown = Arc::new(AtomicBool::new(false));
-
-                let state_bg = Arc::clone(&state);
-                let business_bg = Arc::clone(&business_rpcs);
-                let run_bg = Arc::clone(&run_rpcs);
-                let send_bg = Arc::clone(&send_rpcs);
-                let keys_bg = Arc::clone(&keys_rpcs);
-                let shutdown_bg = Arc::clone(&shutdown);
-
-                let handle = thread::spawn(move || {
-                    while !shutdown_bg.load(Ordering::SeqCst) {
-                        let mut stream = match listener.accept() {
-                            Ok((stream, _)) => stream,
-                            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(5));
-                                continue;
-                            }
-                            Err(_) => break,
-                        };
-                        let _ = stream.set_nonblocking(false);
-                        let Ok(cloned) = stream.try_clone() else {
-                            continue;
-                        };
-                        let mut reader = BufReader::new(cloned);
-                        loop {
-                            let mut line = String::new();
-                            match reader.read_line(&mut line) {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) => {}
-                            }
-                            let trimmed = line.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
-                                break;
-                            };
-                            let id = req.get("id").cloned().unwrap_or(json!(1));
-                            let method = req
-                                .get("method")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-
-                            if method == "hello" {
-                                let (core_id, methods) = {
-                                    let guard = state_bg.lock().unwrap();
-                                    (guard.core_id.clone(), guard.methods.clone())
-                                };
-                                let reply = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": {
-                                        "generation": crate::runtime_adapter::HERDR_CORE_PROTOCOL_GENERATION,
-                                        "version": "0.1.25",
-                                        "framed": false,
-                                        "core": {
-                                            "id": core_id,
-                                            "name": "fake-core-write",
-                                        },
-                                        "methods": methods,
-                                        "features": ["osc7501"],
-                                    }
-                                });
-                                if writeln!(stream, "{reply}").is_err() || stream.flush().is_err() {
-                                    break;
-                                }
-                                continue;
-                            }
-
-                            business_bg.fetch_add(1, Ordering::SeqCst);
-                            match method {
-                                "terminal.run" => {
-                                    run_bg.fetch_add(1, Ordering::SeqCst);
-                                }
-                                "terminal.send" => {
-                                    send_bg.fetch_add(1, Ordering::SeqCst);
-                                }
-                                "terminal.keys" => {
-                                    keys_bg.fetch_add(1, Ordering::SeqCst);
-                                }
-                                _ => {}
-                            }
-
-                            let should_drop = {
-                                let guard = state_bg.lock().unwrap();
-                                guard.drop_on_method.as_deref() == Some(method)
-                            };
-                            if should_drop {
-                                // Simulate a lost response after the server
-                                // received the request (transport EOF).
-                                drop(stream);
-                                break;
-                            }
-
-                            let reply = {
-                                let mut guard = state_bg.lock().unwrap();
-                                match method {
-                                    "terminal.list" => json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "result": {
-                                            "terminals": guard.terminals,
-                                            "hidden_finished": 0,
-                                            "machines": [],
-                                        }
-                                    }),
-                                    "doc.get" => json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "result": guard.layout_doc,
-                                    }),
-                                    "terminal.get" => {
-                                        let target = params
-                                            .get("terminal")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or_default();
-                                        if let Some(found) = guard.terminals.iter().find(|t| {
-                                            t.get("address").and_then(Value::as_str) == Some(target)
-                                        }) {
-                                            json!({
-                                                "jsonrpc": "2.0",
-                                                "id": id,
-                                                "result": found,
-                                            })
-                                        } else {
-                                            json!({
-                                                "jsonrpc": "2.0",
-                                                "id": id,
-                                                "error": {
-                                                    "code": -32004,
-                                                    "message": format!("terminal '{target}' not found"),
-                                                    "data": { "kind": "not_found" },
-                                                }
-                                            })
-                                        }
-                                    }
-                                    "terminal.run" => {
-                                        guard.next_seq += 1;
-                                        let addr = format!("t{}", guard.next_seq);
-                                        let created_ms = 1_796_600_000_000u64 + guard.next_seq;
-                                        let cwd = params
-                                            .get("cwd")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("/tmp")
-                                            .to_owned();
-                                        let title = params
-                                            .get("name")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("run")
-                                            .to_owned();
-                                        let term = json!({
-                                            "address": addr,
-                                            "state": "live",
-                                            "cwd": cwd,
-                                            "title": title,
-                                            "created_ms": created_ms,
-                                            "reported": true,
-                                            "keep": false,
-                                            "turn": 1,
-                                            "status": { "state": "idle" },
-                                            "foreground": {
-                                                "pid": std::process::id(),
-                                                "name": "sh",
-                                                "cwd": cwd,
-                                            },
-                                        });
-                                        guard.terminals.push(term.clone());
-                                        json!({
-                                            "jsonrpc": "2.0",
-                                            "id": id,
-                                            "result": term,
-                                        })
-                                    }
-                                    "terminal.send" => {
-                                        guard.recorded_sends.push(params.clone());
-                                        json!({
-                                            "jsonrpc": "2.0",
-                                            "id": id,
-                                            "result": {
-                                                "turn": 2,
-                                                "started": true,
-                                                "status": "working",
-                                            }
-                                        })
-                                    }
-                                    "terminal.keys" => {
-                                        guard.recorded_keys.push(params.clone());
-                                        json!({
-                                            "jsonrpc": "2.0",
-                                            "id": id,
-                                            "result": {
-                                                "turn": 3,
-                                                "status": "idle",
-                                            }
-                                        })
-                                    }
-                                    other => json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "error": {
-                                            "code": -32601,
-                                            "message": format!("method '{other}' not found"),
-                                        }
-                                    }),
-                                }
-                            };
-                            if writeln!(stream, "{reply}").is_err() || stream.flush().is_err() {
-                                break;
-                            }
-                        }
-                    }
-                });
-
-                Self {
-                    state,
-                    business_rpcs,
-                    run_rpcs,
-                    send_rpcs,
-                    keys_rpcs,
-                    shutdown,
-                    handle: Some(handle),
-                }
-            }
-
-            pub fn business_rpc_count(&self) -> usize {
-                self.business_rpcs.load(Ordering::SeqCst)
-            }
-
-            pub fn run_rpc_count(&self) -> usize {
-                self.run_rpcs.load(Ordering::SeqCst)
-            }
-
-            pub fn send_rpc_count(&self) -> usize {
-                self.send_rpcs.load(Ordering::SeqCst)
-            }
-
-            pub fn keys_rpc_count(&self) -> usize {
-                self.keys_rpcs.load(Ordering::SeqCst)
-            }
-        }
-
-        impl Drop for FakeCoreWriteServer {
-            fn drop(&mut self) {
-                self.shutdown.store(true, Ordering::SeqCst);
-                if let Some(handle) = self.handle.take() {
-                    let _ = handle.join();
-                }
-            }
-        }
-
-        pub fn full_write_and_exec_methods() -> Vec<String> {
-            vec![
-                "terminal.list".to_owned(),
-                "terminal.get".to_owned(),
-                "terminal.read".to_owned(),
-                "terminal.run".to_owned(),
-                "terminal.send".to_owned(),
-                "terminal.keys".to_owned(),
-                "doc.get".to_owned(),
-                "server.status".to_owned(),
-            ]
-        }
-
-        pub fn sample_layout_doc(space_id: &str, terminal_addrs: &[&str]) -> Value {
-            let children: Vec<Value> = terminal_addrs
-                .iter()
-                .map(|addr| {
-                    json!({
-                        "type": "block",
-                        "content": { "terminal": addr },
-                    })
-                })
-                .collect();
-            json!({
-                "version": 1,
-                "value": {
-                    "spaces": [
-                        {
-                            "id": space_id,
-                            "tabs": [
-                                {
-                                    "root": {
-                                        "type": "split",
-                                        "children": children,
-                                    }
-                                }
-                            ]
-                        }
-                    ]
-                }
-            })
-        }
-    }
-
-    #[cfg(unix)]
     #[test]
     fn hm_core_write_and_exec_main_path_with_fake_core_socket() {
-        use fake_core::temp_socket_dir;
-        use fake_core_write::{
-            EnvVarGuard, FakeCoreWriteServer, FakeCoreWriteState, full_write_and_exec_methods,
-            sample_layout_doc,
+        use fake_core::{
+            EnvVarGuard, FakeCoreServer, FakeCoreState, FakeCoreWriteExt,
+            full_write_and_exec_methods, sample_layout_doc, temp_socket_dir,
         };
 
         let _env_guard = crate::test_env::lock();
@@ -9538,17 +8943,19 @@ for cmd in cmds:
                 "cwd": work_dir_canon.to_string_lossy(),
             },
         });
-        let server = FakeCoreWriteServer::start(
+        let server = FakeCoreServer::start_with_write(
             &sock_path,
-            FakeCoreWriteState {
+            FakeCoreState {
                 core_id: "core-h13-main".to_owned(),
                 methods: full_write_and_exec_methods(),
                 terminals: vec![user_term],
+                hidden_finished: 0,
+                screen_by_addr: Vec::new(),
+            },
+            FakeCoreWriteExt {
                 layout_doc: sample_layout_doc("space-main", &["t1"]),
                 next_seq: 1,
-                drop_on_method: None,
-                recorded_sends: Vec::new(),
-                recorded_keys: Vec::new(),
+                ..FakeCoreWriteExt::default()
             },
         );
         let ctx = HmLocalCoreContext::for_core_socket_with_state_dir(
@@ -9635,7 +9042,7 @@ for cmd in cmds:
             json!(created_op_id)
         );
         {
-            let st = server.state.lock().unwrap();
+            let st = server.write.lock().unwrap();
             assert_eq!(st.recorded_sends.len(), 1);
             assert_eq!(st.recorded_sends[0]["terminal"], json!("t2"));
             assert_eq!(st.recorded_sends[0]["text"], json!("hello from hm"));
@@ -9760,10 +9167,9 @@ for cmd in cmds:
     #[cfg(unix)]
     #[test]
     fn hm_core_write_and_exec_refusals_and_unknown_delivery_with_fake_core_socket() {
-        use fake_core::temp_socket_dir;
-        use fake_core_write::{
-            EnvVarGuard, FakeCoreWriteServer, FakeCoreWriteState, full_write_and_exec_methods,
-            sample_layout_doc,
+        use fake_core::{
+            EnvVarGuard, FakeCoreServer, FakeCoreState, FakeCoreWriteExt,
+            full_write_and_exec_methods, sample_layout_doc, temp_socket_dir,
         };
 
         let _env_guard = crate::test_env::lock();
@@ -9798,17 +9204,19 @@ for cmd in cmds:
                 "cwd": work_dir_canon.to_string_lossy(),
             },
         });
-        let server = FakeCoreWriteServer::start(
+        let server = FakeCoreServer::start_with_write(
             &sock_path,
-            FakeCoreWriteState {
+            FakeCoreState {
                 core_id: "core-h13-refuse".to_owned(),
                 methods: full_write_and_exec_methods(),
                 terminals: vec![unowned_term],
+                hidden_finished: 0,
+                screen_by_addr: Vec::new(),
+            },
+            FakeCoreWriteExt {
                 layout_doc: sample_layout_doc("space-main", &["t1"]),
                 next_seq: 1,
-                drop_on_method: None,
-                recorded_sends: Vec::new(),
-                recorded_keys: Vec::new(),
+                ..FakeCoreWriteExt::default()
             },
         );
         let ctx = HmLocalCoreContext::for_core_socket_with_state_dir(
@@ -9872,7 +9280,7 @@ for cmd in cmds:
         );
 
         // 3. Lost response on `hm run` stays `unknown` (exit 4, no retry, spawn gap stays pending).
-        server.state.lock().unwrap().drop_on_method = Some("terminal.run".to_owned());
+        server.write.lock().unwrap().drop_on_method = Some("terminal.run".to_owned());
         let runs_before_lost = server.run_rpc_count();
         let lost_run = execute_with_context(
             &args(&[
@@ -9909,7 +9317,7 @@ for cmd in cmds:
         }
 
         // Create one owned terminal normally, then simulate a lost `terminal.send` response.
-        server.state.lock().unwrap().drop_on_method = None;
+        server.write.lock().unwrap().drop_on_method = None;
         let created = execute_with_context(
             &args(&[
                 "run",
@@ -9929,7 +9337,7 @@ for cmd in cmds:
             .expect("owned target")
             .to_owned();
 
-        server.state.lock().unwrap().drop_on_method = Some("terminal.send".to_owned());
+        server.write.lock().unwrap().drop_on_method = Some("terminal.send".to_owned());
         let sends_before_lost = server.send_rpc_count();
         let lost_send = execute_with_context(
             &args(&["send", &owned_target, "uncertain", "--if", "idle"]),
@@ -9952,7 +9360,7 @@ for cmd in cmds:
             sends_before_lost + 1,
             "lost terminal.send response must never retry or replay"
         );
-        server.state.lock().unwrap().drop_on_method = None;
+        server.write.lock().unwrap().drop_on_method = None;
 
         // 4. Protected root refusal on `hm exec` happens pre-launch with zero business RPCs.
         #[cfg(target_os = "macos")]

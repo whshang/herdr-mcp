@@ -3956,34 +3956,13 @@ impl PromptRegistry {
         ),
         String,
     > {
-        let mut addresses = std::collections::BTreeSet::new();
-        let mut gaps = Vec::new();
-        for task in self
-            .list_active_tasks()?
-            .into_iter()
-            .chain(self.list_terminal_tasks()?)
-        {
-            if let Some(address) = task.managed_core_terminal {
-                addresses.insert(address);
-            } else if let (Some(cwd), Some(since_ms)) =
-                (task.core_spawn_gap_cwd, task.core_spawn_gap_since_ms)
-            {
-                gaps.push(crate::core_topology::SpawnGap {
-                    cwd: PathBuf::from(cwd),
-                    since_ms,
-                });
-            }
-        }
-        if let Some(store_arc) = self.inner.store.as_ref() {
-            let store = store_arc
-                .lock()
-                .map_err(|_| "agent task store lock unavailable".to_owned())?;
-            let (receipt_addresses, receipt_gaps) =
-                crate::core_terminal::list_runtime_core_ownership(&store)?;
-            addresses.extend(receipt_addresses);
-            gaps.extend(receipt_gaps);
-        }
-        Ok((addresses, gaps))
+        let Some(store_arc) = self.inner.store.as_ref() else {
+            return Ok((std::collections::BTreeSet::new(), Vec::new()));
+        };
+        let store = store_arc
+            .lock()
+            .map_err(|_| "agent task store lock unavailable".to_owned())?;
+        runtime_core_terminal_ownership_from_store(&store)
     }
 
     fn save_task(&self, task: &PromptTaskRecord, request_hash: Option<&str>) -> Result<(), String> {
@@ -4024,6 +4003,44 @@ impl PromptRegistry {
             expires_at: Some(i64::try_from(expires_at).unwrap_or(i64::MAX)),
         })
     }
+}
+
+/// Single store-backed ownership projection for Core terminals created by this
+/// runtime: combines `herdr_prompt_task` receipts/spawn gaps with
+/// `core_terminal` creation receipts/spawn gaps. Shared by `PromptRegistry`
+/// and short-lived CLI callers (`core_topology::exec_snapshot_with_store`).
+pub(crate) fn runtime_core_terminal_ownership_from_store(
+    store: &StateStore,
+) -> Result<
+    (
+        std::collections::BTreeSet<String>,
+        Vec<crate::core_topology::SpawnGap>,
+    ),
+    String,
+> {
+    let mut addresses = std::collections::BTreeSet::new();
+    let mut gaps = Vec::new();
+    for phase in ["active", "terminal"] {
+        for record in store.operation_ledgers_by_phase(PROMPT_TASK_OPERATION_KIND, phase)? {
+            let task = decode_task_record(&record)?;
+            if let Some(address) = task.managed_core_terminal.filter(|s| !s.is_empty()) {
+                addresses.insert(address);
+            } else if let (Some(cwd), Some(since_ms)) = (
+                task.core_spawn_gap_cwd.filter(|s| !s.is_empty()),
+                task.core_spawn_gap_since_ms,
+            ) {
+                gaps.push(crate::core_topology::SpawnGap {
+                    cwd: PathBuf::from(cwd),
+                    since_ms,
+                });
+            }
+        }
+    }
+    let (receipt_addresses, receipt_gaps) =
+        crate::core_terminal::list_runtime_core_ownership(store)?;
+    addresses.extend(receipt_addresses);
+    gaps.extend(receipt_gaps);
+    Ok((addresses, gaps))
 }
 
 /// One encoded `herdr_prompt_task` ledger row, ready for an atomic batch.
