@@ -2691,6 +2691,115 @@ async fn op_read_with_scope(
     result
 }
 
+/// Read-only single-block metadata resolution for `hm get` on a registered Rex
+/// endpoint. Reuses `open_read_session`, `resolve_rex_target`, and
+/// `validate_expected_generation` without reading block output bodies.
+#[cfg(unix)]
+pub(crate) async fn get_single_block(
+    endpoint: &RexEndpoint,
+    params: &Value,
+    overall: Duration,
+) -> Result<Value, RexError> {
+    check_local_only(params.get("machine").and_then(Value::as_str))?;
+    let object = params.as_object().cloned().unwrap_or_default();
+    let expected_generation = params
+        .get("expected_generation")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+
+    let fut = async {
+        let mut session = open_read_session(endpoint).await?;
+        let result = async {
+            let target = resolve_rex_target(endpoint, &mut session, &object, true).await?;
+            let block_id = target.block_id.clone().ok_or_else(|| {
+                RexError::new(
+                    "invalid_target",
+                    "get requires a block component: rex:session:<uuid>/block:<uuid>",
+                )
+            })?;
+            validate_expected_generation(
+                &session,
+                expected_generation,
+                Some(&target.session_id),
+                Some(&block_id),
+            )?;
+            let sessions = session.list_sessions().await?;
+            let session_label = sessions
+                .iter()
+                .find(|entry| {
+                    entry.get("session_id").and_then(Value::as_str)
+                        == Some(target.session_id.as_str())
+                })
+                .and_then(|entry| entry.get("label"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let blocks = session.list_blocks(&target.session_id).await?;
+            let block = blocks
+                .iter()
+                .find(|entry| entry.get("block_id").and_then(Value::as_str) == Some(block_id.as_str()))
+                .ok_or_else(|| {
+                    RexError::new(
+                        "stale_target",
+                        format!("block {block_id} is no longer in session {}", target.session_id),
+                    )
+                })?;
+            let canonical = canonical_address(&target.session_id, &block_id);
+            let endpoint_gen_str = endpoint_generation_string(&session.generation);
+            let object_gen_str =
+                object_generation_string(&session.generation, &target.session_id, &block_id);
+            let is_terminal =
+                block.get("creator_name").and_then(Value::as_str) == Some(TERMINAL_CREATOR);
+            Ok(json!({
+                "ok": true,
+                "runtime": "rex",
+                "backend_kind": "rex",
+                "backend_instance": endpoint.alias,
+                "fallback_allowed": false,
+                "endpoint_identity": endpoint.hashed_endpoint_identity(),
+                "endpoint_generation": endpoint_gen_str,
+                "endpoint_generation_detail": generation_json(&session.generation),
+                "endpoint_generation_changed": false,
+                "previous_endpoint_generation": Value::Null,
+                "session_id": target.session_id,
+                "session_label": session_label,
+                "pane_id": block_id,
+                "block_label": block.get("label").cloned().unwrap_or(Value::Null),
+                "canonical": canonical,
+                "target": canonical,
+                "terminal_ref": terminal_ref_for(endpoint, &session.generation, &target.session_id, &block_id),
+                "object_generation": object_gen_str,
+                "identity": {
+                    "backend_kind": "rex",
+                    "backend_instance": endpoint.alias,
+                    "endpoint_identity": endpoint.hashed_endpoint_identity(),
+                    "endpoint_generation": endpoint_gen_str,
+                    "object_id": block_id,
+                    "object_generation": object_gen_str,
+                },
+                "is_terminal": is_terminal,
+                "creator_name": block.get("creator_name").cloned().unwrap_or(Value::Null),
+                "revision": target.revision,
+                "nesting": nesting_relation_json(),
+                "capabilities": capabilities_json(),
+            }))
+        }
+        .await;
+        session.close().await;
+        result
+    };
+    match tokio::time::timeout(overall, fut).await {
+        Ok(inner) => inner,
+        Err(_) => Err(RexError::new(
+            "deadline_exceeded",
+            format!(
+                "rex get did not complete within {}s overall deadline",
+                overall.as_secs()
+            ),
+        )
+        .retryable()),
+    }
+}
+
 struct SessionSearchOutcome {
     blocks: Vec<Value>,
     searched_panes: usize,
@@ -3028,6 +3137,10 @@ async fn op_search_with_scope(
         let panes_truncated = outcome.panes_truncated;
         let searched_panes = outcome.searched_panes;
         let incomplete = matches_truncated || panes_truncated || truncated_panes > 0;
+        let object_generation = target
+            .block_id
+            .as_deref()
+            .map(|bid| object_generation_string(&session.generation, &target.session_id, bid));
         Ok(json!({
             "ok": true,
             "runtime": "rex",
@@ -3036,6 +3149,7 @@ async fn op_search_with_scope(
             "endpoint_identity": endpoint.hashed_endpoint_identity(),
             "endpoint_generation": generation_json(&session.generation),
             "endpoint_generation_string": endpoint_generation_string(&session.generation),
+            "object_generation": object_generation,
             "query": query,
             "case_sensitive": case_sensitive,
             "matches": matches_out,

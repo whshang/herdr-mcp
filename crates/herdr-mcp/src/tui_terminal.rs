@@ -1173,6 +1173,8 @@ pub(crate) fn handle_search_single(
     let mut matches: Vec<Value> = Vec::new();
     let mut truncated_panes = 0usize;
     let mut matches_truncated = false;
+    let mut endpoint_generation = resolved.info.endpoint_generation.clone();
+    let mut object_generation = resolved.record.object_generation(&resolved.info);
     let mut endpoint_generation_changed = resolved.endpoint_generation_changed;
     let mut previous_endpoint_generation = resolved.previous_endpoint_generation.clone();
     let searched_panes;
@@ -1197,6 +1199,8 @@ pub(crate) fn handle_search_single(
     ) {
         Ok(snapshot) => {
             searched_panes = 1usize;
+            endpoint_generation = snapshot.info.endpoint_generation.clone();
+            object_generation = resolved.record.object_generation(&snapshot.info);
             endpoint_generation_changed = snapshot.endpoint_generation_changed;
             previous_endpoint_generation = snapshot.previous_endpoint_generation.clone();
             if !snapshot.complete {
@@ -1248,6 +1252,9 @@ pub(crate) fn handle_search_single(
         "ok": true,
         "runtime": "tui",
         "fallback_allowed": false,
+        "endpoint_identity": resolved.info.endpoint_identity,
+        "endpoint_generation": endpoint_generation,
+        "object_generation": object_generation,
         "endpoint_generation_changed": endpoint_generation_changed,
         "previous_endpoint_generation": previous_endpoint_generation,
         "query": query,
@@ -1406,6 +1413,8 @@ pub(crate) fn handle_search_endpoint(
         "ok": true,
         "runtime": "tui",
         "fallback_allowed": false,
+        "endpoint_identity": listed.info.endpoint_identity,
+        "endpoint_generation": listed.info.endpoint_generation,
         "query": query,
         "case_sensitive": case_sensitive,
         "requested_source": source.as_str(),

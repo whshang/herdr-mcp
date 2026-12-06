@@ -1,5 +1,6 @@
 //! `hm` everyday terminal and workstation CLI entrypoint, output contract (H1-0),
-//! and local Core read-only verbs (H1-1: `ls`, `get`, `read`, `search`, `schema`, `status`).
+//! local Core read-only verbs (H1-1), and unified TUI/tmux/Rex read-only
+//! projection + `--on` / `<device>/<target>` selector resolution (H1-2).
 //!
 //! `hm` is not a second runtime binary. It is a symlink alias
 //! (`~/.local/bin/hm -> ~/.config/herdr-mcp/runtime/current/herdr-mcp`) that
@@ -11,29 +12,45 @@
 //!   JSON is the default when stdout is not a TTY, text otherwise.
 //! - `--help` / `-h` prints human-readable grouped help by default unless
 //!   `--json` is explicitly specified; `hm help` follows the TTY/piped rule.
-//! - Local Core read-only verbs reuse `core_terminal` (`list_endpoint_with_all`,
-//!   `resolve_single_terminal`, `handle_read`, `handle_search_single`,
-//!   `handle_search_endpoint`, `capabilities_json`) and `runtime_adapter`
-//!   (`resolve_herdr_core_socket_path`, `HerdrCoreClient`, `herdr_core_methods`,
-//!   `herdr_core_explicit_readonly_call`, `RuntimeCapabilities`,
-//!   `herdr_core_local_method_refusal`) with zero silent TUI fallback.
+//! - Local read-only verbs (`ls`, `get`, `read`, `search`) unify built-in
+//!   Herdr Core, built-in Herdr TUI, and registered `config.terminals.{tmux,rex}`
+//!   endpoints by reusing `terminal_router` (`resolve_builtin_core_config`,
+//!   `resolve_builtin_tui_config`, `terminal_readonly_{list,get,read,search}_for_cli`),
+//!   `core_terminal`, `tui_terminal`, `tmux_terminal`, and `rex_terminal`.
+//!   `ls` without a selector returns metadata only (no screen body/preview/argv/socket path);
+//!   bare `search <query>` searches only registered tmux/Rex endpoints (never Core/TUI);
+//!   mixed endpoints fail closed before touching any socket or subprocess.
+//! - `--on <device>` and `<device>/<target>` selectors are parsed, validated, and
+//!   resolved (preserving target namespaces without rewriting `tui:`/`core:`);
+//!   conflicting `--on` + `<device>/<target>` fails with `invalid_target` (exit 2),
+//!   and cross-device execution returns stable `unsupported` (exit 3) with zero
+//!   local fallback until H1-5.
+//! - Local `schema` and `status` reuse `runtime_adapter`
+//!   (`HerdrCoreClient`, `herdr_core_methods`, `herdr_core_explicit_readonly_call`,
+//!   `RuntimeCapabilities`, `herdr_core_local_method_refusal`).
 //! - All errors reuse the existing `herdr-mcp` tool JSON response shape
 //!   (`ok`, `code`, `message`, `delivery_state`, `retryable`,
 //!   `fallback_allowed`, plus `next_step`) and map deterministically to exit
 //!   codes `0..=5`. `delivery_state == "unknown"` never exits `0`.
 //! - Outputs redact secret-like keys and raw socket paths before printing.
 
-use crate::config::Config;
+use crate::config::{
+    Config, TerminalsConfig, normalize_device_id, validate_terminal_endpoint_alias,
+};
 use crate::core_terminal::{self, CORE_BUILTIN_ALIAS, CORE_REF_PREFIX, CoreEndpointConfig};
 use crate::paths::RuntimePaths;
-use crate::progressive_skills::{CORE_STATUS_METHOD, TERMINAL_LIST_METHOD, TERMINAL_SEARCH_METHOD};
+use crate::progressive_skills::{CORE_STATUS_METHOD, TERMINAL_SEARCH_METHOD};
+use crate::rex_terminal;
 use crate::runtime_adapter::{
     self, EnvOverrides, HC_TERMINAL_READ_DEFAULT_LINES, HC_TERMINAL_READ_DEFAULT_MAX_BYTES,
     HC_TERMINAL_READ_MAX_BYTES, HC_TERMINAL_READ_MAX_LINES, HerdrCoreClient, RuntimeBackend,
     RuntimeBackendSelection, RuntimeCapabilities,
 };
-use crate::terminal_router::TERMINAL_OVERALL_DEADLINE;
-use crate::tmux_terminal::ReadSource;
+use crate::terminal_router::{
+    self, TERMINAL_OVERALL_DEADLINE, resolve_builtin_core_config, resolve_builtin_tui_config,
+};
+use crate::tmux_terminal::{self, ReadSource};
+use crate::tui_terminal::{self, TUI_BUILTIN_ALIAS, TUI_REF_PREFIX, TuiEndpointConfig};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -41,6 +58,8 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
+const HM_LIST_DEFAULT_LIMIT: usize = 100;
+const HM_LIST_MAX_LIMIT: usize = 200;
 const HM_SEARCH_MAX_QUERY_BYTES: usize = 512;
 const HM_SEARCH_DEFAULT_MAX_MATCHES: usize = 50;
 const HM_SEARCH_MAX_MATCHES: usize = 200;
@@ -485,9 +504,67 @@ const HERDR_MCP_ONLY_COMMANDS: &[&str] = &[
     "profile",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceSelectorSource {
+    FlagOn,
+    InlinePrefix,
+}
+
+impl DeviceSelectorSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FlagOn => "flag_on",
+            Self::InlinePrefix => "inline_prefix",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceSelectorKind {
+    DeviceId,
+    DeviceName,
+}
+
+impl DeviceSelectorKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeviceId => "device_id",
+            Self::DeviceName => "device_name",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDeviceSelector {
+    pub raw_device: String,
+    pub normalized_device: String,
+    pub kind: DeviceSelectorKind,
+    pub source: DeviceSelectorSource,
+}
+
+impl ResolvedDeviceSelector {
+    pub fn resolve(raw_device: &str, source: DeviceSelectorSource) -> Self {
+        match normalize_device_id(raw_device) {
+            Ok(normalized) => Self {
+                raw_device: raw_device.to_owned(),
+                normalized_device: normalized,
+                kind: DeviceSelectorKind::DeviceId,
+                source,
+            },
+            Err(_) => Self {
+                raw_device: raw_device.to_owned(),
+                normalized_device: raw_device.to_owned(),
+                kind: DeviceSelectorKind::DeviceName,
+                source,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedTarget {
     pub device: Option<String>,
+    pub device_source: Option<DeviceSelectorSource>,
     pub local: String,
     pub canonical: String,
 }
@@ -505,15 +582,16 @@ impl ParsedTarget {
     ///
     /// Rules (H1-design §2 & §6):
     /// - Local short address: `t7`, `t1b`
-    /// - Canonical typed targets: `core:<addr>`, `tui:<w:p>`, `tmux:<pane>`,
-    ///   `rex:<session>/<block>`
+    /// - Canonical typed targets: `core:<addr>`, `tui:<w:p>`, `tmux:%<pane>` /
+    ///   `tmux:<session>:<window>.<pane>`, `rex:session:<uuid>[/block:<uuid>]` /
+    ///   `rex:<alias>/<session>[/<block>]`
     /// - Opaque generation-bound refs: `core_ref_v1|*`, `tui_ref_v1|*`,
     ///   `tmux_ref_v1|*`, `rex_ref_v1|*`, `herdr_ref_*`
     /// - Cross-device: `<device>/<target>` or `--on <device> <target>`
     /// - Providing BOTH `--on <device>` and `<device>/<target>` is rejected.
     /// - Bare `w1:p1` is rejected (`tui:w1:p1` is required).
     pub fn parse(raw: &str, on_device: Option<&str>) -> Result<Self, TargetError> {
-        let default_next = "Use a local target like 't7', 'core:t7', 'tui:w1:p1', or a cross-device target '<device>/<target>' (or '--on <device> <target>').".to_owned();
+        let default_next = "Use a local target like 't7', 'core:t7', 'tui:w1:p1', 'tmux:%0', 'rex:session:<uuid>/block:<uuid>', or a cross-device target '<device>/<target>' (or '--on <device> <target>').".to_owned();
 
         if raw.is_empty() || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
             return Err(TargetError {
@@ -580,24 +658,45 @@ impl ParsedTarget {
             next_step: custom_next.unwrap_or(default_next),
         })?;
 
-        let device = inline_device
-            .map(str::to_owned)
-            .or_else(|| on_device.map(str::to_owned));
+        let (device, device_source) = if let Some(dev) = inline_device {
+            (
+                Some(dev.to_owned()),
+                Some(DeviceSelectorSource::InlinePrefix),
+            )
+        } else if let Some(dev) = on_device {
+            (Some(dev.to_owned()), Some(DeviceSelectorSource::FlagOn))
+        } else {
+            (None, None)
+        };
         let canonical = match &device {
             Some(dev) => format!("{dev}/{local_part}"),
             None => local_part.to_owned(),
         };
         Ok(Self {
             device,
+            device_source,
             local: local_part.to_owned(),
             canonical,
         })
     }
+
+    pub fn resolved_device(&self) -> Option<ResolvedDeviceSelector> {
+        let dev = self.device.as_deref()?;
+        let source = self.device_source.unwrap_or(DeviceSelectorSource::FlagOn);
+        Some(ResolvedDeviceSelector::resolve(dev, source))
+    }
 }
 
 fn split_inline_device(raw: &str) -> (Option<&str>, &str) {
-    // Opaque refs and `rex:<session>/<block>` own their own `/` if any.
-    if is_opaque_ref_prefix(raw) || raw.starts_with("rex:") {
+    // Opaque refs and canonical scheme-prefixed local targets own any internal
+    // `/` (e.g. `rex:<session>/<block>` or invalid `tui:mac/w1:p1`), so never
+    // mistake a scheme prefix for a `<device>/` selector.
+    if is_opaque_ref_prefix(raw)
+        || raw.starts_with("core:")
+        || raw.starts_with("tui:")
+        || raw.starts_with("tmux:")
+        || raw.starts_with("rex:")
+    {
         return (None, raw);
     }
     match raw.split_once('/') {
@@ -607,11 +706,27 @@ fn split_inline_device(raw: &str) -> (Option<&str>, &str) {
 }
 
 fn is_opaque_ref_prefix(value: &str) -> bool {
-    value.starts_with("core_ref_v1|")
-        || value.starts_with("tui_ref_v1|")
+    value.starts_with(CORE_REF_PREFIX)
+        || value.starts_with(TUI_REF_PREFIX)
         || value.starts_with("tmux_ref_v1|")
         || value.starts_with("rex_ref_v1|")
         || value.starts_with("herdr_ref_")
+}
+
+fn classify_target_namespace(local: &str) -> &'static str {
+    if local.starts_with("core:") || local.starts_with(CORE_REF_PREFIX) {
+        "core"
+    } else if local.starts_with("tui:") || local.starts_with(TUI_REF_PREFIX) {
+        "tui"
+    } else if local.starts_with("tmux:") || local.starts_with("tmux_ref_v1|") {
+        "tmux"
+    } else if local.starts_with("rex:") || local.starts_with("rex_ref_v1|") {
+        "rex"
+    } else if local.starts_with("herdr_ref_") {
+        "device_ref"
+    } else {
+        "short"
+    }
 }
 
 pub fn validate_device_selector(device: &str) -> Result<(), &'static str> {
@@ -645,93 +760,102 @@ pub fn validate_device_selector(device: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate_local_target(local: &str) -> Result<(), (&'static str, Option<String>)> {
+fn validate_local_target(local: &str) -> Result<(), (String, Option<String>)> {
     if local.is_empty() {
-        return Err(("terminal address must not be empty", None));
+        return Err(("terminal address must not be empty".to_owned(), None));
     }
     if local.len() > 512 {
-        return Err(("terminal address is too long", None));
+        return Err(("terminal address is too long".to_owned(), None));
     }
     if local
         .chars()
         .any(|ch| ch.is_whitespace() || ch.is_control())
     {
         return Err((
-            "terminal address must not contain whitespace or control characters",
+            "terminal address must not contain whitespace or control characters".to_owned(),
             None,
         ));
     }
-    if is_opaque_ref_prefix(local) {
-        let rest = if let Some(after) = local.strip_prefix("herdr_ref_") {
-            after
-        } else {
-            local.split_once('|').map(|(_, r)| r).unwrap_or("")
-        };
-        if rest.is_empty() {
-            return Err(("opaque reference payload must not be empty", None));
-        }
-        return Ok(());
+    if local.starts_with(CORE_REF_PREFIX) {
+        return core_terminal::parse_core_terminal_ref(local)
+            .map(|_| ())
+            .map_err(|err| {
+                (
+                    err.message,
+                    Some("Pass a valid 6-segment core_ref_v1|core|<core_id>|<endpoint_generation>|<address>|<created_ms> returned by 'hm ls' or 'hm get'.".to_owned()),
+                )
+            });
     }
-    if let Some(addr) = local.strip_prefix("core:") {
-        if addr.is_empty() || addr.contains('/') || addr.contains(':') || !is_short_id(addr) {
+    if local.starts_with(TUI_REF_PREFIX) {
+        return tui_terminal::parse_tui_terminal_ref(local)
+            .map(|_| ())
+            .map_err(|err| {
+                (
+                    err.message,
+                    Some("Pass a valid 6-segment tui_ref_v1|tui|<endpoint_identity>|<endpoint_generation>|<pane_id>|<terminal_id> returned by 'hm ls' or 'hm get'.".to_owned()),
+                )
+            });
+    }
+    if local.starts_with("tmux_ref_v1|") {
+        return tmux_terminal::parse_terminal_ref(local)
+            .map(|_| ())
+            .map_err(|err| {
+                (
+                    err.message,
+                    Some("Pass a valid tmux_ref_v1 returned by 'hm ls' or 'hm get'.".to_owned()),
+                )
+            });
+    }
+    if local.starts_with("rex_ref_v1|") {
+        return rex_terminal::parse_terminal_ref(local)
+            .map(|_| ())
+            .map_err(|err| {
+                (
+                    err.message,
+                    Some("Pass a valid rex_ref_v1 returned by 'hm ls' or 'hm get'.".to_owned()),
+                )
+            });
+    }
+    if let Some(after) = local.strip_prefix("herdr_ref_") {
+        if after.is_empty() {
             return Err((
-                "core target must be 'core:<address>' with an alphanumeric address like 'core:t7'",
+                "opaque reference payload must not be empty".to_owned(),
                 None,
             ));
         }
         return Ok(());
     }
-    if let Some(pane) = local.strip_prefix("tui:") {
-        if pane.is_empty() || pane.contains('/') {
-            return Err(("tui target must be 'tui:<workspace>:<pane>'", None));
-        }
-        let Some((ws, pn)) = pane.split_once(':') else {
-            return Err((
-                "tui target must include '<workspace>:<pane>', e.g. 'tui:w1:p1'",
-                None,
-            ));
-        };
-        if ws.is_empty()
-            || pn.is_empty()
-            || pn.contains(':')
-            || !is_short_id(ws)
-            || !is_short_id(pn)
-        {
-            return Err((
-                "tui target must be 'tui:<workspace>:<pane>', e.g. 'tui:w1:p1'",
-                None,
-            ));
-        }
-        return Ok(());
+    if local.starts_with("core:") {
+        return core_terminal::parse_core_target(local)
+            .map(|_| ())
+            .map_err(|err| (err.message, None));
     }
-    if let Some(pane) = local.strip_prefix("tmux:") {
-        if pane.is_empty() || pane.contains('/') {
-            return Err((
-                "tmux target must be 'tmux:%<pane>' or 'tmux:<session>:<window>.<pane>'",
-                None,
-            ));
-        }
-        return Ok(());
+    if local.starts_with("tui:") {
+        return tui_terminal::parse_tui_target(local)
+            .map(|_| ())
+            .map_err(|err| (err.message, None));
     }
-    if let Some(rest) = local.strip_prefix("rex:") {
-        let Some((session, block)) = rest.split_once('/') else {
-            return Err(("rex target must be 'rex:<session>/<block>'", None));
-        };
-        if session.is_empty() || block.is_empty() || block.contains('/') {
-            return Err(("rex target must be 'rex:<session>/<block>'", None));
-        }
-        return Ok(());
+    if local.starts_with("tmux:") {
+        return tmux_terminal::parse_tmux_target(local)
+            .map(|_| ())
+            .map_err(|err| (err.message, None));
+    }
+    if local.starts_with("rex:") {
+        return rex_terminal::parse_rex_target_selector(local)
+            .map(|_| ())
+            .map_err(|err| (err.message, None));
     }
     if local.contains('/') {
         return Err((
-            "unexpected '/' in terminal address (use '<device>/<target>' or 'rex:<session>/<block>')",
+            "unexpected '/' in terminal address (use '<device>/<target>' or 'rex:<session>/<block>')".to_owned(),
             None,
         ));
     }
     if let Some((prefix, suffix)) = local.split_once(':') {
         if prefix.starts_with('w') && suffix.starts_with('p') {
             return Err((
-                "bare '<workspace>:<pane>' target is not allowed; specify the 'tui:' namespace",
+                "bare '<workspace>:<pane>' target is not allowed; specify the 'tui:' namespace"
+                    .to_owned(),
                 Some(format!(
                     "Use 'tui:{}' for a TUI pane or 'core:<terminal>' for a Core terminal.",
                     sanitize_for_message(local)
@@ -739,13 +863,14 @@ fn validate_local_target(local: &str) -> Result<(), (&'static str, Option<String
             ));
         }
         return Err((
-            "unknown target namespace (supported namespaces: 'core:', 'tui:', 'tmux:', 'rex:')",
+            "unknown target namespace (supported namespaces: 'core:', 'tui:', 'tmux:', 'rex:')"
+                .to_owned(),
             None,
         ));
     }
     if !is_short_id(local) {
         return Err((
-            "short terminal address must start with an ASCII letter or digit and contain only ASCII letters, digits, '_', '-', or '.'",
+            "short terminal address must start with an ASCII letter or digit and contain only ASCII letters, digits, '_', '-', or '.'".to_owned(),
             None,
         ));
     }
@@ -780,16 +905,19 @@ pub struct HmResponse {
     pub stderr: String,
 }
 
-/// Injectable local Core endpoint context for `hm` read-only verbs (H1-1).
+/// Injectable local endpoint context for `hm` read-only verbs (H1-1 + H1-2).
 ///
-/// Reuses the same socket resolution path as `terminal_router::resolve_builtin_core_config`
-/// (`config.runtime.herdr_core_socket` -> `HC_SOCKET` -> `<XDG_STATE_HOME|~/.local/state>/herdr-core/<HC_SESSION|default>/<session>.sock`)
-/// without mutating config, service state, or falling back to TUI.
+/// Reuses `terminal_router::resolve_builtin_core_config`,
+/// `terminal_router::resolve_builtin_tui_config`, and `Config::terminals`
+/// (`tmux`/`rex` registries) without mutating config or service state.
 #[derive(Debug, Clone)]
 pub(crate) struct HmLocalCoreContext {
+    pub(crate) terminals: TerminalsConfig,
     pub(crate) core_config: CoreEndpointConfig,
+    pub(crate) tui_config: TuiEndpointConfig,
     pub(crate) backend_selection: Option<RuntimeBackendSelection>,
     pub(crate) config_error: Option<String>,
+    pub(crate) tmux_bin_override: Option<std::path::PathBuf>,
 }
 
 impl HmLocalCoreContext {
@@ -798,9 +926,12 @@ impl HmLocalCoreContext {
             Ok(paths) => paths,
             Err(error) => {
                 return Self {
+                    terminals: TerminalsConfig::default(),
                     core_config: CoreEndpointConfig::Unconfigured(error.clone()),
+                    tui_config: TuiEndpointConfig::Unconfigured(error.clone()),
                     backend_selection: None,
                     config_error: Some(error),
+                    tmux_bin_override: None,
                 };
             }
         };
@@ -808,9 +939,12 @@ impl HmLocalCoreContext {
             Ok((cfg, _)) => cfg,
             Err(error) => {
                 return Self {
+                    terminals: TerminalsConfig::default(),
                     core_config: CoreEndpointConfig::Unconfigured(error.clone()),
+                    tui_config: TuiEndpointConfig::Unconfigured(error.clone()),
                     backend_selection: None,
                     config_error: Some(error),
+                    tmux_bin_override: None,
                 };
             }
         };
@@ -818,9 +952,12 @@ impl HmLocalCoreContext {
             Ok(env) => env,
             Err(error) => {
                 return Self {
+                    terminals: TerminalsConfig::default(),
                     core_config: CoreEndpointConfig::Unconfigured(error.clone()),
+                    tui_config: TuiEndpointConfig::Unconfigured(error.clone()),
                     backend_selection: None,
                     config_error: Some(error),
+                    tmux_bin_override: None,
                 };
             }
         };
@@ -828,32 +965,61 @@ impl HmLocalCoreContext {
             || config.runtime_herdr_core_socket.is_some();
         let backend_selection =
             runtime_adapter::resolve_backend_selection_with_env(Some(&config), explicit, &env).ok();
-        let resolved_socket = if config.runtime_herdr_core_socket.is_some() {
-            runtime_adapter::resolve_herdr_core_socket_path(Some(&config), &EnvOverrides::default())
-        } else {
-            runtime_adapter::resolve_herdr_core_socket_path(Some(&config), &env)
-        };
-        let core_config = match resolved_socket {
-            Ok(socket) => CoreEndpointConfig::Configured(socket),
-            Err(reason) => CoreEndpointConfig::Unconfigured(reason),
-        };
+        let core_config = resolve_builtin_core_config(&config);
+        let tui_config = resolve_builtin_tui_config();
         Self {
+            terminals: config.terminals,
             core_config,
+            tui_config,
             backend_selection,
             config_error: None,
+            tmux_bin_override: None,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn for_core_socket(socket_path: std::path::PathBuf) -> Self {
         Self {
+            terminals: TerminalsConfig::default(),
             core_config: CoreEndpointConfig::Configured(socket_path.clone()),
+            tui_config: TuiEndpointConfig::Disabled,
             backend_selection: Some(RuntimeBackendSelection {
                 backend: RuntimeBackend::HerdrCore,
                 source: "hm_test",
                 herdr_core_socket: Some(socket_path),
             }),
             config_error: None,
+            tmux_bin_override: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_unified(
+        terminals: TerminalsConfig,
+        core_config: CoreEndpointConfig,
+        tui_config: TuiEndpointConfig,
+        tmux_bin_override: Option<std::path::PathBuf>,
+    ) -> Self {
+        let herdr_core_socket = match &core_config {
+            CoreEndpointConfig::Configured(path) => Some(path.clone()),
+            _ => None,
+        };
+        let backend_selection = Some(RuntimeBackendSelection {
+            backend: if core_config.is_enabled() {
+                RuntimeBackend::HerdrCore
+            } else {
+                RuntimeBackend::Tui
+            },
+            source: "hm_test_unified",
+            herdr_core_socket,
+        });
+        Self {
+            terminals,
+            core_config,
+            tui_config,
+            backend_selection,
+            config_error: None,
+            tmux_bin_override,
         }
     }
 }
@@ -1509,20 +1675,20 @@ fn unknown_command_response(name: &str, format: OutputFormat) -> HmResponse {
 }
 
 // ---------------------------------------------------------------------------
-// H1-1: Local Core read-only verbs (`ls`, `get`, `read`, `search`, `schema`, `status`)
+// H1-1 + H1-2: Unified local read-only verbs (`ls`, `get`, `read`, `search`, `schema`, `status`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum LocalCoreTarget {
-    /// Local short address (`t7`) or explicit Core target (`core:t7`),
-    /// normalized to canonical `core:<address>` while retaining original raw text.
+enum LocalSingleTarget {
+    /// Canonical target (`core:<addr>`, `tui:<w:p>`, `tmux:...`, `rex:...`),
+    /// preserving the caller's raw input (`t7` -> canonical `core:t7`).
     Target { raw: String, canonical: String },
-    /// Generation-bound opaque `core_ref_v1|...` reference validated by
-    /// `core_terminal::parse_core_terminal_ref`.
+    /// Opaque generation-bound reference (`core_ref_v1|`, `tui_ref_v1|`,
+    /// `tmux_ref_v1|`, `rex_ref_v1|`).
     Ref { raw: String },
 }
 
-impl LocalCoreTarget {
+impl LocalSingleTarget {
     fn raw(&self) -> &str {
         match self {
             Self::Target { raw, .. } | Self::Ref { raw } => raw,
@@ -1561,29 +1727,36 @@ fn usage_error_response(
     project_tool_response(command, target, raw, format)
 }
 
-fn cross_device_unsupported_response(
+fn invalid_target_response(
     command: &str,
     target: Option<&str>,
+    message: impl Into<String>,
+    next_step: impl Into<String>,
     format: OutputFormat,
 ) -> HmResponse {
     let raw = json!({
         "ok": false,
-        "code": "cross_machine_unsupported",
+        "code": "invalid_target",
         "runtime": "hm",
         "delivery_state": "not_delivered",
         "retryable": false,
         "fallback_allowed": false,
-        "message": format!(
-            "cross-device routing is not yet implemented for 'hm {command}'; local fallback is forbidden"
-        ),
-        "next_step": "Run against the local Core endpoint without '--on' or '<device>/' (cross-device read arrives in H1-5).",
+        "message": message.into(),
+        "next_step": next_step.into(),
     });
     project_tool_response(command, target, raw, format)
 }
 
-fn non_core_backend_unsupported_response(
+/// Stable `unsupported` refusal (exit 3) for parsed/resolved `--on <device>`
+/// and `<device>/<target>` selectors until H1-5 implements cross-device read
+/// transport. Preserves target namespace and never falls back to local.
+fn cross_device_unsupported_response(
     command: &str,
-    target: &str,
+    device: &ResolvedDeviceSelector,
+    local_target: Option<&str>,
+    target_namespace: &'static str,
+    endpoint_hint: Option<&str>,
+    canonical_target: &str,
     format: OutputFormat,
 ) -> HmResponse {
     let raw = json!({
@@ -1594,12 +1767,47 @@ fn non_core_backend_unsupported_response(
         "retryable": false,
         "fallback_allowed": false,
         "message": format!(
-            "non-Core target '{}' is not implemented in this local Core read-only slice; no TUI fallback was attempted",
-            sanitize_for_message(target)
+            "cross-device routing to '{}' is not yet implemented for 'hm {command}'; local fallback is forbidden",
+            sanitize_for_message(&device.normalized_device)
         ),
-        "next_step": "Target a local Core terminal ('t7', 'core:t7', or 'core_ref_v1|...'); TUI/tmux/Rex routing arrives in H1-2.",
+        "next_step": "Run against a local endpoint without '--on' or '<device>/' (cross-device read arrives in H1-5).",
+        "data": {
+            "reason": "cross_device_routing_unimplemented",
+            "resolved_selector": {
+                "device": device.normalized_device,
+                "raw_device": device.raw_device,
+                "device_selector_kind": device.kind.as_str(),
+                "selector_source": device.source.as_str(),
+                "local_target": local_target,
+                "target_namespace": target_namespace,
+                "endpoint": endpoint_hint,
+                "canonical_target": canonical_target,
+            }
+        }
     });
-    project_tool_response(command, Some(target), raw, format)
+    project_tool_response(command, Some(canonical_target), raw, format)
+}
+
+fn ensure_local_config_loaded(
+    command: &str,
+    target: Option<&str>,
+    ctx: &HmLocalCoreContext,
+    format: OutputFormat,
+) -> Result<(), HmResponse> {
+    if let Some(error) = ctx.config_error.as_deref() {
+        let raw = json!({
+            "ok": false,
+            "code": "config_invalid",
+            "runtime": "terminal",
+            "delivery_state": "not_delivered",
+            "retryable": false,
+            "fallback_allowed": false,
+            "message": format!("cannot load local runtime configuration: {error}"),
+            "next_step": "Run 'herdr-mcp doctor' to inspect local configuration and active runtime ownership.",
+        });
+        return Err(project_tool_response(command, target, raw, format));
+    }
+    Ok(())
 }
 
 fn core_socket_from_context<'a>(
@@ -1651,96 +1859,142 @@ fn core_socket_from_context<'a>(
     }
 }
 
-fn is_non_core_local_target(local: &str) -> bool {
-    local.starts_with("tui:")
-        || local.starts_with("tmux:")
-        || local.starts_with("rex:")
-        || local.starts_with("tui_ref_v1|")
-        || local.starts_with("tmux_ref_v1|")
-        || local.starts_with("rex_ref_v1|")
-        || local.starts_with("herdr_ref_")
+fn parse_endpoint_flag(
+    command: &str,
+    raw_value: &str,
+    format: OutputFormat,
+) -> Result<String, HmResponse> {
+    validate_terminal_endpoint_alias(raw_value, "endpoint").map_err(|reason| {
+        invalid_target_response(
+            command,
+            Some(raw_value),
+            format!("invalid '--endpoint': {reason}"),
+            "Pass 'core', 'tui', or a registered tmux/rex endpoint alias to '--endpoint'.",
+            format,
+        )
+    })?;
+    Ok(raw_value.to_owned())
 }
 
-fn parse_local_core_target(
+fn validate_endpoint_namespace_compat(
+    command: &str,
+    raw_target: &str,
+    target_namespace: &str,
+    endpoint_flag: Option<&str>,
+    ctx: &HmLocalCoreContext,
+    format: OutputFormat,
+) -> Result<(), HmResponse> {
+    let Some(ep) = endpoint_flag else {
+        return Ok(());
+    };
+    let conflict = match target_namespace {
+        "short" | "core" => ep != CORE_BUILTIN_ALIAS,
+        "tui" => ep != TUI_BUILTIN_ALIAS,
+        "tmux" => {
+            ep == CORE_BUILTIN_ALIAS
+                || ep == TUI_BUILTIN_ALIAS
+                || (!ctx.terminals.tmux.contains_key(ep) && ctx.terminals.rex.contains_key(ep))
+        }
+        "rex" => {
+            ep == CORE_BUILTIN_ALIAS
+                || ep == TUI_BUILTIN_ALIAS
+                || (!ctx.terminals.rex.contains_key(ep) && ctx.terminals.tmux.contains_key(ep))
+        }
+        _ => false,
+    };
+    if conflict {
+        return Err(invalid_target_response(
+            command,
+            Some(raw_target),
+            format!(
+                "conflicting target hints: '--endpoint {}' does not match target '{}'",
+                sanitize_for_message(ep),
+                sanitize_for_message(raw_target)
+            ),
+            "Omit '--endpoint' or pass the endpoint alias that matches the target namespace.",
+            format,
+        ));
+    }
+    Ok(())
+}
+
+fn parse_single_target_for_verb(
     command: &str,
     raw: &str,
     on_device: Option<&str>,
+    endpoint_flag: Option<&str>,
+    ctx: &HmLocalCoreContext,
     format: OutputFormat,
-) -> Result<LocalCoreTarget, HmResponse> {
+) -> Result<LocalSingleTarget, HmResponse> {
     let parsed = match ParsedTarget::parse(raw, on_device) {
         Ok(parsed) => parsed,
         Err(err) => {
-            let raw_err = json!({
-                "ok": false,
-                "code": "invalid_target",
-                "runtime": "hm",
-                "delivery_state": "not_delivered",
-                "retryable": false,
-                "fallback_allowed": false,
-                "message": err.message,
-                "next_step": err.next_step,
-            });
-            return Err(project_tool_response(
+            return Err(invalid_target_response(
                 command,
                 Some(&err.raw),
-                raw_err,
+                err.message,
+                err.next_step,
                 format,
             ));
         }
     };
-    if parsed.device.is_some() {
+    let namespace = classify_target_namespace(&parsed.local);
+    validate_endpoint_namespace_compat(command, raw, namespace, endpoint_flag, ctx, format)?;
+
+    if let Some(resolved_dev) = parsed.resolved_device() {
         return Err(cross_device_unsupported_response(
             command,
-            Some(&parsed.canonical),
+            &resolved_dev,
+            Some(&parsed.local),
+            namespace,
+            endpoint_flag,
+            &parsed.canonical,
             format,
         ));
     }
-    if parsed.local.starts_with(CORE_REF_PREFIX) {
-        if let Err(err) = core_terminal::parse_core_terminal_ref(&parsed.local) {
-            let raw_err = json!({
-                "ok": false,
-                "code": "invalid_target",
-                "runtime": "core",
-                "delivery_state": "not_delivered",
-                "retryable": false,
-                "fallback_allowed": false,
-                "message": err.message,
-                "next_step": "Pass a valid 6-segment core_ref_v1|core|<core_id>|<endpoint_generation>|<address>|<created_ms> returned by 'hm ls' or 'hm get'.",
-            });
-            return Err(project_tool_response(
-                command,
-                Some(&parsed.local),
-                raw_err,
-                format,
-            ));
-        }
-        return Ok(LocalCoreTarget::Ref { raw: parsed.local });
-    }
-    if is_non_core_local_target(&parsed.local) {
-        return Err(non_core_backend_unsupported_response(
+
+    if parsed.local.starts_with("herdr_ref_") {
+        return Err(invalid_target_response(
             command,
-            &parsed.local,
+            Some(&parsed.local),
+            "device-bound 'herdr_ref_*' is not a local terminal_ref",
+            "Pass a local target ('t7', 'core:t7', 'tui:w1:p1', 'tmux:%0', 'rex:...') or terminal_ref ('core_ref_v1|...', 'tui_ref_v1|...', 'tmux_ref_v1|...', 'rex_ref_v1|...').",
             format,
         ));
     }
-    let canonical = if parsed.local.starts_with("core:") {
-        parsed.local.clone()
-    } else {
-        format!("core:{}", parsed.local)
-    };
-    if let Err(err) = core_terminal::parse_core_target(&canonical) {
-        let raw_err = json!({
-            "ok": false,
-            "code": "invalid_target",
-            "runtime": "core",
-            "delivery_state": "not_delivered",
-            "retryable": false,
-            "fallback_allowed": false,
-            "message": err.message,
-        });
-        return Err(project_tool_response(command, Some(raw), raw_err, format));
+
+    if parsed.local.starts_with(CORE_REF_PREFIX)
+        || parsed.local.starts_with(TUI_REF_PREFIX)
+        || parsed.local.starts_with("tmux_ref_v1|")
+        || parsed.local.starts_with("rex_ref_v1|")
+    {
+        return Ok(LocalSingleTarget::Ref { raw: parsed.local });
     }
-    Ok(LocalCoreTarget::Target {
+
+    if parsed.local.starts_with("core:")
+        || parsed.local.starts_with("tui:")
+        || parsed.local.starts_with("tmux:")
+        || parsed.local.starts_with("rex:")
+    {
+        return Ok(LocalSingleTarget::Target {
+            raw: parsed.local.clone(),
+            canonical: parsed.local,
+        });
+    }
+
+    // Bare short address (`t7`) resolves to local Core (`core:t7`), never
+    // silently rewritten to TUI/tmux/Rex.
+    let canonical = format!("core:{}", parsed.local);
+    if let Err(err) = core_terminal::parse_core_target(&canonical) {
+        return Err(invalid_target_response(
+            command,
+            Some(raw),
+            err.message,
+            "Use 't7', 'core:t7', 'tui:w1:p1', 'tmux:%0', or 'rex:session:<uuid>/block:<uuid>'.",
+            format,
+        ));
+    }
+    Ok(LocalSingleTarget::Target {
         raw: parsed.local,
         canonical,
     })
@@ -1797,34 +2051,73 @@ fn sanitize_socket_in_value(value: Value, socket_path: &Path) -> Value {
     if raw_socket.is_empty() {
         return value;
     }
-    sanitize_socket_in_value_str(value, raw_socket.as_ref())
+    sanitize_socket_in_value_str(value, raw_socket.as_ref(), "<core-socket>")
 }
 
-fn sanitize_socket_in_value_str(value: Value, raw_socket: &str) -> Value {
+fn sanitize_context_sockets(mut value: Value, ctx: &HmLocalCoreContext) -> Value {
+    if let CoreEndpointConfig::Configured(path) = &ctx.core_config {
+        let raw = path.to_string_lossy();
+        if !raw.is_empty() {
+            value = sanitize_socket_in_value_str(value, raw.as_ref(), "<core-socket>");
+        }
+    }
+    if let TuiEndpointConfig::Configured(path) = &ctx.tui_config {
+        let raw = path.to_string_lossy();
+        if !raw.is_empty() {
+            value = sanitize_socket_in_value_str(value, raw.as_ref(), "<tui-socket>");
+        }
+    }
+    for socket in ctx.terminals.tmux.values() {
+        if !socket.is_empty() {
+            value = sanitize_socket_in_value_str(value, socket.as_str(), "<tmux-socket>");
+        }
+    }
+    for socket in ctx.terminals.rex.values() {
+        if !socket.is_empty() {
+            value = sanitize_socket_in_value_str(value, socket.as_str(), "<rex-socket>");
+        }
+    }
+    value
+}
+
+fn sanitize_socket_in_value_str(value: Value, raw_socket: &str, placeholder: &str) -> Value {
     match value {
         Value::String(text) if text.contains(raw_socket) => {
-            Value::String(text.replace(raw_socket, "<core-socket>"))
+            Value::String(text.replace(raw_socket, placeholder))
         }
         Value::Object(map) => Value::Object(
             map.into_iter()
-                .map(|(k, v)| (k, sanitize_socket_in_value_str(v, raw_socket)))
+                .map(|(k, v)| (k, sanitize_socket_in_value_str(v, raw_socket, placeholder)))
                 .collect(),
         ),
         Value::Array(items) => Value::Array(
             items
                 .into_iter()
-                .map(|item| sanitize_socket_in_value_str(item, raw_socket))
+                .map(|item| sanitize_socket_in_value_str(item, raw_socket, placeholder))
                 .collect(),
         ),
         other => other,
     }
 }
 
-/// `hm ls [--all] [selector]` / `hm terminal ls [--all] [selector]`
+fn is_registered_endpoint_alias(ctx: &HmLocalCoreContext, alias: &str) -> bool {
+    ctx.terminals.tmux.contains_key(alias) || ctx.terminals.rex.contains_key(alias)
+}
+
+fn is_explicit_terminal_selector(raw: &str) -> bool {
+    raw.starts_with("core:")
+        || raw.starts_with("tui:")
+        || raw.starts_with("tmux:")
+        || raw.starts_with("rex:")
+        || is_opaque_ref_prefix(raw)
+}
+
+/// `hm ls [--all] [--limit <n>] [selector]` / `hm terminal ls ...`
 ///
-/// Reuses `core_terminal::list_endpoint_with_all` (wrapping
-/// `runtime_adapter::herdr_core_explicit_readonly_call` for `CORE_TERMINALS_LIST_METHOD`)
-/// and `CoreTerminalRecord::to_list_json` to return metadata only (no screen body/preview).
+/// Reuses `terminal_router::terminal_readonly_list_for_cli` (fanning out across
+/// built-in Core/TUI plus registered `config.terminals.{tmux,rex}` endpoints).
+/// Without a selector, returns metadata ONLY (no screen body, preview, raw argv,
+/// or socket path).
 fn handle_ls(
     rest: &[String],
     on_device: Option<&str>,
@@ -1832,6 +2125,7 @@ fn handle_ls(
     ctx: &HmLocalCoreContext,
 ) -> HmResponse {
     let mut show_all = false;
+    let mut limit: Option<usize> = None;
     let mut selector: Option<String> = None;
     let mut index = 0usize;
     let mut after_double_dash = false;
@@ -1856,12 +2150,55 @@ fn handle_ls(
             index += 1;
             continue;
         }
+        if !after_double_dash && arg == "--limit" {
+            if limit.is_some() {
+                return usage_error_response(
+                    "ls",
+                    on_device,
+                    "duplicate '--limit' flag",
+                    "Pass '--limit' at most once.",
+                    format,
+                );
+            }
+            let Some(val) = rest.get(index + 1) else {
+                return usage_error_response(
+                    "ls",
+                    on_device,
+                    "'--limit' requires an integer value",
+                    "Usage: hm ls [--all] [--limit <n>] [selector]",
+                    format,
+                );
+            };
+            match parse_usize_flag("ls", "--limit", val, 1, HM_LIST_MAX_LIMIT, format) {
+                Ok(parsed) => limit = Some(parsed),
+                Err(resp) => return resp,
+            }
+            index += 2;
+            continue;
+        }
+        if !after_double_dash && let Some(val) = arg.strip_prefix("--limit=") {
+            if limit.is_some() {
+                return usage_error_response(
+                    "ls",
+                    on_device,
+                    "duplicate '--limit' flag",
+                    "Pass '--limit' at most once.",
+                    format,
+                );
+            }
+            match parse_usize_flag("ls", "--limit", val, 1, HM_LIST_MAX_LIMIT, format) {
+                Ok(parsed) => limit = Some(parsed),
+                Err(resp) => return resp,
+            }
+            index += 1;
+            continue;
+        }
         if !after_double_dash && arg.starts_with('-') {
             return usage_error_response(
                 "ls",
                 on_device,
                 format!("unknown option '{}' for 'hm ls'", sanitize_for_message(arg)),
-                "Usage: hm ls [--all] [selector]",
+                "Usage: hm ls [--all] [--limit <n>] [selector]",
                 format,
             );
         }
@@ -1870,7 +2207,7 @@ fn handle_ls(
                 "ls",
                 on_device,
                 "too many positional arguments for 'hm ls'",
-                "Usage: hm ls [--all] [selector]",
+                "Usage: hm ls [--all] [--limit <n>] [selector]",
                 format,
             );
         }
@@ -1878,105 +2215,273 @@ fn handle_ls(
         index += 1;
     }
 
-    let target_display = match selector.as_deref() {
+    let (backend_instance, target_display): (Option<String>, Option<String>) = match selector
+        .as_deref()
+    {
         None => {
             if let Some(dev) = on_device {
-                return cross_device_unsupported_response("ls", Some(dev), format);
+                let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+                return cross_device_unsupported_response(
+                    "ls",
+                    &resolved,
+                    None,
+                    "all",
+                    None,
+                    &resolved.normalized_device,
+                    format,
+                );
             }
-            CORE_BUILTIN_ALIAS.to_owned()
+            (None, None)
         }
         Some(raw_sel) => {
-            let parsed = match ParsedTarget::parse(raw_sel, on_device) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    let raw_err = json!({
-                        "ok": false,
-                        "code": "invalid_target",
-                        "runtime": "hm",
-                        "delivery_state": "not_delivered",
-                        "retryable": false,
-                        "fallback_allowed": false,
-                        "message": err.message,
-                        "next_step": err.next_step,
-                    });
-                    return project_tool_response("ls", Some(&err.raw), raw_err, format);
-                }
-            };
-            if parsed.device.is_some() {
-                return cross_device_unsupported_response("ls", Some(&parsed.canonical), format);
-            }
-            if parsed.local == CORE_BUILTIN_ALIAS {
-                CORE_BUILTIN_ALIAS.to_owned()
-            } else if matches!(parsed.local.as_str(), "tui" | "tmux" | "rex")
-                || is_non_core_local_target(&parsed.local)
+            if raw_sel.is_empty()
+                || raw_sel
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control())
             {
-                return non_core_backend_unsupported_response("ls", &parsed.local, format);
-            } else {
-                let raw_err = json!({
-                    "ok": false,
-                    "code": "endpoint_not_registered",
-                    "runtime": "hm",
-                    "delivery_state": "not_delivered",
-                    "retryable": false,
-                    "fallback_allowed": false,
-                    "message": format!(
-                        "unknown endpoint selector '{}': only local '{}' is available in this slice (no TUI fallback)",
-                        sanitize_for_message(&parsed.local),
-                        CORE_BUILTIN_ALIAS
-                    ),
-                    "next_step": "Run 'hm ls' or 'hm ls core' to list local Core terminals.",
-                });
-                return project_tool_response("ls", Some(&parsed.local), raw_err, format);
+                return invalid_target_response(
+                    "ls",
+                    Some(raw_sel),
+                    "endpoint selector must be non-empty without whitespace or control characters",
+                    "Run 'hm ls', 'hm ls core', 'hm ls tui', or 'hm ls <registered-alias>'.",
+                    format,
+                );
             }
+            let (inline_dev, local_sel) = split_inline_device(raw_sel);
+            if let Some(dev) = inline_dev {
+                if on_device.is_some() {
+                    return invalid_target_response(
+                        "ls",
+                        Some(raw_sel),
+                        format!(
+                            "conflicting target routing: cannot combine '--on' with explicit device selector '{}'",
+                            sanitize_for_message(raw_sel)
+                        ),
+                        "Specify either '--on <device> [selector]' or '<device>/[selector]', not both.",
+                        format,
+                    );
+                }
+                if let Err(reason) = validate_device_selector(dev) {
+                    return invalid_target_response(
+                        "ls",
+                        Some(raw_sel),
+                        format!(
+                            "invalid selector '{}': invalid device prefix '{}': {reason}",
+                            sanitize_for_message(raw_sel),
+                            sanitize_for_message(dev)
+                        ),
+                        "Use '<device>/' or '<device>/<endpoint>' with a valid device id or name.",
+                        format,
+                    );
+                }
+                let resolved =
+                    ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::InlinePrefix);
+                if local_sel.is_empty() {
+                    let canonical = format!("{}/", resolved.normalized_device);
+                    return cross_device_unsupported_response(
+                        "ls", &resolved, None, "all", None, &canonical, format,
+                    );
+                }
+                if let Err(reason) = validate_terminal_endpoint_alias(local_sel, "endpoint") {
+                    return invalid_target_response(
+                        "ls",
+                        Some(raw_sel),
+                        format!(
+                            "invalid endpoint selector '{}': {reason}",
+                            sanitize_for_message(local_sel)
+                        ),
+                        "Use '<device>/', '<device>/core', '<device>/tui', or '<device>/<alias>'.",
+                        format,
+                    );
+                }
+                let canonical = format!("{}/{local_sel}", resolved.normalized_device);
+                return cross_device_unsupported_response(
+                    "ls",
+                    &resolved,
+                    Some(local_sel),
+                    "endpoint",
+                    Some(local_sel),
+                    &canonical,
+                    format,
+                );
+            }
+
+            if let Some(dev) = on_device {
+                if let Err(reason) = validate_terminal_endpoint_alias(local_sel, "endpoint") {
+                    return invalid_target_response(
+                        "ls",
+                        Some(raw_sel),
+                        format!(
+                            "invalid endpoint selector '{}': {reason}",
+                            sanitize_for_message(local_sel)
+                        ),
+                        "Pass an endpoint alias ('core', 'tui', or a registered tmux/rex alias) to 'hm --on <device> ls [selector]'.",
+                        format,
+                    );
+                }
+                let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+                let canonical = format!("{}/{local_sel}", resolved.normalized_device);
+                return cross_device_unsupported_response(
+                    "ls",
+                    &resolved,
+                    Some(local_sel),
+                    "endpoint",
+                    Some(local_sel),
+                    &canonical,
+                    format,
+                );
+            }
+
+            if is_explicit_terminal_selector(local_sel)
+                || local_sel.contains(':')
+                || local_sel.contains('|')
+                || local_sel.contains('/')
+            {
+                return invalid_target_response(
+                    "ls",
+                    Some(local_sel),
+                    format!(
+                        "'hm ls' expects an endpoint selector, not a single terminal target '{}'",
+                        sanitize_for_message(local_sel)
+                    ),
+                    "Use 'hm get <target>' to inspect a single terminal, or pass 'core', 'tui', or a registered tmux/rex alias to 'hm ls'.",
+                    format,
+                );
+            }
+
+            if let Err(reason) = validate_terminal_endpoint_alias(local_sel, "endpoint") {
+                return invalid_target_response(
+                    "ls",
+                    Some(local_sel),
+                    format!(
+                        "invalid endpoint selector '{}': {reason}",
+                        sanitize_for_message(local_sel)
+                    ),
+                    "Run 'hm ls', 'hm ls core', 'hm ls tui', or 'hm ls <registered-alias>'.",
+                    format,
+                );
+            }
+
+            (Some(local_sel.to_owned()), Some(local_sel.to_owned()))
         }
     };
 
-    let socket_path = match core_socket_from_context("ls", Some(&target_display), ctx, format) {
-        Ok(path) => path,
-        Err(resp) => return resp,
-    };
+    if let Err(resp) = ensure_local_config_loaded("ls", target_display.as_deref(), ctx, format) {
+        return resp;
+    }
+
+    let mut params = Map::new();
+    if let Some(alias) = backend_instance.as_deref() {
+        params.insert("backend_instance".to_owned(), json!(alias));
+    }
+    params.insert(
+        "limit".to_owned(),
+        json!(limit.unwrap_or(HM_LIST_DEFAULT_LIMIT)),
+    );
 
     let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
-    let all_param = show_all.then_some(true);
-    let listed = match core_terminal::list_endpoint_with_all(socket_path, all_param, deadline) {
-        Ok(listed) => listed,
-        Err(err) => {
-            let raw = sanitize_socket_in_value(err.into_json(TERMINAL_LIST_METHOD), socket_path);
-            return project_tool_response("ls", Some(&target_display), raw, format);
-        }
-    };
+    let raw = terminal_router::terminal_readonly_list_for_cli(
+        &ctx.terminals,
+        &ctx.core_config,
+        &ctx.tui_config,
+        &Value::Object(params),
+        show_all.then_some(true),
+        deadline,
+        ctx.tmux_bin_override.as_deref(),
+    );
+    let mut sanitized = sanitize_context_sockets(raw, ctx);
 
-    let terminals: Vec<Value> = listed
-        .terminals
-        .iter()
-        .map(|record| record.to_list_json(&listed.info))
-        .collect();
-    let count = terminals.len();
-    let raw = json!({
-        "ok": true,
-        "runtime": "core",
-        "fallback_allowed": false,
-        "endpoint_identity": listed.info.endpoint_identity,
-        "endpoint_generation": listed.info.endpoint_generation,
-        "core_name": listed.info.core_name,
-        "core_version": listed.info.version,
-        "protocol_generation": listed.info.protocol_generation,
-        "all": show_all,
-        "terminals": terminals,
-        "count": count,
-        "total_count": listed.total_count,
-        "truncated": listed.truncated,
-        "hidden_finished": listed.hidden_finished,
-        "metadata_only": true,
-        "capabilities": core_terminal::capabilities_json(),
+    // When a single endpoint is selected or is the sole configured local
+    // endpoint and it fails, fail closed at the top level rather than returning
+    // an empty ok:true list.
+    if sanitized.get("ok").and_then(Value::as_bool) == Some(true)
+        && let Some(endpoints) = sanitized.get("endpoints").and_then(Value::as_array)
+        && endpoints.len() == 1
+        && endpoints[0].get("ok").and_then(Value::as_bool) == Some(false)
+    {
+        let first = endpoints[0].clone();
+        let failed_runtime = first
+            .get("backend_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("terminal");
+        let delivery_state = first
+            .get("delivery_state")
+            .and_then(Value::as_str)
+            .unwrap_or("not_delivered");
+        let failed_target = target_display
+            .as_deref()
+            .or_else(|| first.get("backend_instance").and_then(Value::as_str));
+        let failed = json!({
+            "ok": false,
+            "code": first.get("code").cloned().unwrap_or_else(|| json!("command_failed")),
+            "runtime": failed_runtime,
+            "endpoint_identity": first.get("endpoint_identity").cloned().unwrap_or(Value::Null),
+            "delivery_state": delivery_state,
+            "retryable": first.get("retryable").and_then(Value::as_bool).unwrap_or(false),
+            "fallback_allowed": false,
+            "message": first.get("message").cloned().unwrap_or_else(|| json!("terminal endpoint list failed")),
+            "endpoints": endpoints,
+        });
+        return project_tool_response("ls", failed_target, failed, format);
+    }
+
+    if sanitized.get("ok").and_then(Value::as_bool) == Some(true)
+        && let Some(obj) = sanitized.as_object_mut()
+    {
+        let count = obj
+            .get("terminals")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        obj.insert("count".to_owned(), json!(count));
+        obj.insert("all".to_owned(), json!(show_all));
+        obj.insert("metadata_only".to_owned(), json!(true));
+
+        let single_endpoint = obj
+            .get("endpoints")
+            .and_then(Value::as_array)
+            .filter(|eps| eps.len() == 1 && eps[0].get("ok").and_then(Value::as_bool) == Some(true))
+            .map(|eps| eps[0].clone());
+        if let Some(ep) = single_endpoint {
+            if let Some(id) = ep.get("endpoint_identity") {
+                obj.entry("endpoint_identity".to_owned())
+                    .or_insert_with(|| id.clone());
+            }
+            if let Some(ep_gen) = ep.get("endpoint_generation") {
+                obj.entry("endpoint_generation".to_owned())
+                    .or_insert_with(|| ep_gen.clone());
+            }
+            for key in [
+                "core_name",
+                "core_version",
+                "protocol_generation",
+                "hidden_finished",
+                "capabilities",
+            ] {
+                if let Some(val) = ep.get(key) {
+                    obj.entry(key.to_owned()).or_insert_with(|| val.clone());
+                }
+            }
+        }
+    }
+
+    let resolved_target_label = target_display.or_else(|| {
+        sanitized
+            .get("endpoints")
+            .and_then(Value::as_array)
+            .filter(|eps| eps.len() == 1)
+            .and_then(|eps| eps[0].get("backend_instance"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
     });
-    project_tool_response("ls", Some(&target_display), raw, format)
+    project_tool_response("ls", resolved_target_label.as_deref(), sanitized, format)
 }
 
-/// `hm get <target> [--expected-generation <gen>]` / `hm terminal get <target>`
+/// `hm get <target> [--endpoint <alias>] [--expected-generation <gen>]` / `hm terminal get ...`
 ///
-/// Reuses `core_terminal::resolve_single_terminal` (enforcing `core_ref_v1`
-/// generation checks, stale ref refusal, and Core restart re-resolution).
+/// Reuses `terminal_router::terminal_readonly_get_for_cli` across Core, TUI,
+/// registered tmux, and registered Rex endpoints with fail-closed mixed-endpoint
+/// discrimination and generation/stale-ref checks.
 fn handle_get(
     rest: &[String],
     on_device: Option<&str>,
@@ -1984,6 +2489,7 @@ fn handle_get(
     ctx: &HmLocalCoreContext,
 ) -> HmResponse {
     let mut raw_target: Option<String> = None;
+    let mut endpoint_flag: Option<String> = None;
     let mut expected_generation: Option<String> = None;
     let mut index = 0usize;
     let mut after_double_dash = false;
@@ -1991,6 +2497,49 @@ fn handle_get(
         let arg = rest[index].as_str();
         if !after_double_dash && arg == "--" {
             after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && arg == "--endpoint" {
+            if endpoint_flag.is_some() {
+                return usage_error_response(
+                    "get",
+                    on_device,
+                    "duplicate '--endpoint' flag",
+                    "Pass '--endpoint' at most once.",
+                    format,
+                );
+            }
+            let Some(val) = rest.get(index + 1) else {
+                return usage_error_response(
+                    "get",
+                    on_device,
+                    "'--endpoint' requires an endpoint alias",
+                    "Usage: hm get <target> [--endpoint <alias>] [--expected-generation <gen>]",
+                    format,
+                );
+            };
+            match parse_endpoint_flag("get", val, format) {
+                Ok(parsed) => endpoint_flag = Some(parsed),
+                Err(resp) => return resp,
+            }
+            index += 2;
+            continue;
+        }
+        if !after_double_dash && let Some(val) = arg.strip_prefix("--endpoint=") {
+            if endpoint_flag.is_some() {
+                return usage_error_response(
+                    "get",
+                    on_device,
+                    "duplicate '--endpoint' flag",
+                    "Pass '--endpoint' at most once.",
+                    format,
+                );
+            }
+            match parse_endpoint_flag("get", val, format) {
+                Ok(parsed) => endpoint_flag = Some(parsed),
+                Err(resp) => return resp,
+            }
             index += 1;
             continue;
         }
@@ -2009,7 +2558,7 @@ fn handle_get(
                     "get",
                     on_device,
                     "'--expected-generation' requires a value",
-                    "Usage: hm get <target> [--expected-generation <generation>]",
+                    "Usage: hm get <target> [--endpoint <alias>] [--expected-generation <generation>]",
                     format,
                 );
             };
@@ -2045,7 +2594,7 @@ fn handle_get(
                     "unknown option '{}' for 'hm get'",
                     sanitize_for_message(arg)
                 ),
-                "Usage: hm get <target> [--expected-generation <generation>]",
+                "Usage: hm get <target> [--endpoint <alias>] [--expected-generation <generation>]",
                 format,
             );
         }
@@ -2054,7 +2603,7 @@ fn handle_get(
                 "get",
                 on_device,
                 "too many positional arguments for 'hm get'",
-                "Usage: hm get <target> [--expected-generation <generation>]",
+                "Usage: hm get <target> [--endpoint <alias>] [--expected-generation <generation>]",
                 format,
             );
         }
@@ -2064,73 +2613,69 @@ fn handle_get(
 
     let Some(raw_target) = raw_target else {
         if let Some(dev) = on_device {
-            return cross_device_unsupported_response("get", Some(dev), format);
+            let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+            return cross_device_unsupported_response(
+                "get",
+                &resolved,
+                None,
+                "none",
+                endpoint_flag.as_deref(),
+                &resolved.normalized_device,
+                format,
+            );
         }
         return usage_error_response(
             "get",
             None,
             "'hm get' requires a terminal target",
-            "Usage: hm get <target> (e.g. 'hm get t7', 'hm get core:t7', or 'hm get <terminal_ref>')",
+            "Usage: hm get <target> (e.g. 'hm get t7', 'hm get tui:w1:p1', 'hm get tmux:%0', 'hm get rex:session:<uuid>/block:<uuid>')",
             format,
         );
     };
 
-    let target = match parse_local_core_target("get", &raw_target, on_device, format) {
+    let target = match parse_single_target_for_verb(
+        "get",
+        &raw_target,
+        on_device,
+        endpoint_flag.as_deref(),
+        ctx,
+        format,
+    ) {
         Ok(target) => target,
         Err(resp) => return resp,
     };
 
-    let socket_path = match core_socket_from_context("get", Some(target.raw()), ctx, format) {
-        Ok(path) => path,
-        Err(resp) => return resp,
-    };
+    if let Err(resp) = ensure_local_config_loaded("get", Some(target.raw()), ctx, format) {
+        return resp;
+    }
 
     let mut params = Map::new();
     target.insert_into_params(&mut params);
+    if let Some(ep) = endpoint_flag {
+        params.insert("backend_instance".to_owned(), json!(ep));
+    }
     if let Some(expected) = expected_generation {
         params.insert("expected_generation".to_owned(), json!(expected));
     }
 
     let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
-    let resolved = match core_terminal::resolve_single_terminal(socket_path, &params, deadline) {
-        Ok(resolved) => resolved,
-        Err(err) => {
-            let raw = sanitize_socket_in_value(
-                err.into_json(crate::progressive_skills::CORE_TERMINALS_GET_METHOD),
-                socket_path,
-            );
-            return project_tool_response("get", Some(target.raw()), raw, format);
-        }
-    };
-
-    let mut projected = resolved.record.to_list_json(&resolved.info);
-    if let Some(obj) = projected.as_object_mut() {
-        obj.insert("ok".to_owned(), json!(true));
-        obj.insert("fallback_allowed".to_owned(), json!(false));
-        obj.insert(
-            "object_generation".to_owned(),
-            json!(
-                resolved
-                    .record
-                    .object_generation(&resolved.info.endpoint_identity)
-            ),
-        );
-        obj.insert(
-            "endpoint_generation_changed".to_owned(),
-            json!(resolved.endpoint_generation_changed),
-        );
-        obj.insert(
-            "previous_endpoint_generation".to_owned(),
-            json!(resolved.previous_endpoint_generation),
-        );
-    }
-    project_tool_response("get", Some(target.raw()), projected, format)
+    let raw = terminal_router::terminal_readonly_get_for_cli(
+        &ctx.terminals,
+        &ctx.core_config,
+        &ctx.tui_config,
+        &Value::Object(params),
+        deadline,
+        ctx.tmux_bin_override.as_deref(),
+    );
+    let sanitized = sanitize_context_sockets(raw, ctx);
+    project_tool_response("get", Some(target.raw()), sanitized, format)
 }
 
-/// `hm read <target> [--history] [--lines <n>] [--max-bytes <n>] [--expected-generation <gen>]`
+/// `hm read <target> [--endpoint <alias>] [--history] [--lines <n>] [--max-bytes <n>] [--expected-generation <gen>]`
 /// / `hm terminal read ...`
 ///
-/// Reuses `core_terminal::handle_read` directly.
+/// Reuses `terminal_router::terminal_readonly_read_for_cli` across Core, TUI,
+/// registered tmux, and registered Rex endpoints.
 fn handle_read(
     rest: &[String],
     on_device: Option<&str>,
@@ -2138,6 +2683,7 @@ fn handle_read(
     ctx: &HmLocalCoreContext,
 ) -> HmResponse {
     let mut raw_target: Option<String> = None;
+    let mut endpoint_flag: Option<String> = None;
     let mut history = false;
     let mut lines: Option<usize> = None;
     let mut max_bytes: Option<usize> = None;
@@ -2154,6 +2700,49 @@ fn handle_read(
         }
         if !after_double_dash {
             match arg {
+                "--endpoint" => {
+                    if endpoint_flag.is_some() {
+                        return usage_error_response(
+                            "read",
+                            on_device,
+                            "duplicate '--endpoint' flag",
+                            "Pass '--endpoint' at most once.",
+                            format,
+                        );
+                    }
+                    let Some(val) = rest.get(index + 1) else {
+                        return usage_error_response(
+                            "read",
+                            on_device,
+                            "'--endpoint' requires an endpoint alias",
+                            "Usage: hm read <target> [--endpoint <alias>] [--history]",
+                            format,
+                        );
+                    };
+                    match parse_endpoint_flag("read", val, format) {
+                        Ok(parsed) => endpoint_flag = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 2;
+                    continue;
+                }
+                value if value.starts_with("--endpoint=") => {
+                    if endpoint_flag.is_some() {
+                        return usage_error_response(
+                            "read",
+                            on_device,
+                            "duplicate '--endpoint' flag",
+                            "Pass '--endpoint' at most once.",
+                            format,
+                        );
+                    }
+                    match parse_endpoint_flag("read", &value["--endpoint=".len()..], format) {
+                        Ok(parsed) => endpoint_flag = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 1;
+                    continue;
+                }
                 "--history" => {
                     if history {
                         return usage_error_response(
@@ -2337,7 +2926,7 @@ fn handle_read(
                             "unknown option '{}' for 'hm read'",
                             sanitize_for_message(other)
                         ),
-                        "Usage: hm read <target> [--history] [--lines <n>] [--max-bytes <n>] [--expected-generation <gen>]",
+                        "Usage: hm read <target> [--endpoint <alias>] [--history] [--lines <n>] [--max-bytes <n>] [--expected-generation <gen>]",
                         format,
                     );
                 }
@@ -2349,7 +2938,7 @@ fn handle_read(
                 "read",
                 on_device,
                 "too many positional arguments for 'hm read'",
-                "Usage: hm read <target> [--history]",
+                "Usage: hm read <target> [--endpoint <alias>] [--history]",
                 format,
             );
         }
@@ -2359,32 +2948,42 @@ fn handle_read(
 
     let Some(raw_target) = raw_target else {
         if let Some(dev) = on_device {
-            return cross_device_unsupported_response("read", Some(dev), format);
+            let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+            return cross_device_unsupported_response(
+                "read",
+                &resolved,
+                None,
+                "none",
+                endpoint_flag.as_deref(),
+                &resolved.normalized_device,
+                format,
+            );
         }
         return usage_error_response(
             "read",
             None,
             "'hm read' requires a terminal target",
-            "Usage: hm read <target> [--history] (e.g. 'hm read t7' or 'hm read core:t7')",
+            "Usage: hm read <target> [--history] (e.g. 'hm read t7', 'hm read tui:w1:p1', 'hm read tmux:%0')",
             format,
         );
     };
 
-    let target = match parse_local_core_target("read", &raw_target, on_device, format) {
+    let target = match parse_single_target_for_verb(
+        "read",
+        &raw_target,
+        on_device,
+        endpoint_flag.as_deref(),
+        ctx,
+        format,
+    ) {
         Ok(target) => target,
         Err(resp) => return resp,
     };
 
-    let socket_path = match core_socket_from_context("read", Some(target.raw()), ctx, format) {
-        Ok(path) => path,
-        Err(resp) => return resp,
-    };
-
-    let mut params = Map::new();
-    target.insert_into_params(&mut params);
-    if let Some(expected) = expected_generation {
-        params.insert("expected_generation".to_owned(), json!(expected));
+    if let Err(resp) = ensure_local_config_loaded("read", Some(target.raw()), ctx, format) {
+        return resp;
     }
+
     let source = if history {
         ReadSource::History
     } else {
@@ -2392,26 +2991,74 @@ fn handle_read(
     };
     let lines = lines.unwrap_or(HC_TERMINAL_READ_DEFAULT_LINES as usize);
     let max_bytes = max_bytes.unwrap_or(HC_TERMINAL_READ_DEFAULT_MAX_BYTES);
-    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
 
-    let raw = core_terminal::handle_read(
+    let mut params = Map::new();
+    target.insert_into_params(&mut params);
+    if let Some(ep) = endpoint_flag {
+        params.insert("backend_instance".to_owned(), json!(ep));
+    }
+    if let Some(expected) = expected_generation {
+        params.insert("expected_generation".to_owned(), json!(expected));
+    }
+    params.insert("source".to_owned(), json!(source.as_str()));
+    params.insert("lines".to_owned(), json!(lines));
+    params.insert("max_bytes".to_owned(), json!(max_bytes));
+
+    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+    let mut raw = terminal_router::terminal_readonly_read_for_cli(
+        &ctx.terminals,
         &ctx.core_config,
-        &params,
-        source,
-        lines,
-        max_bytes,
+        &ctx.tui_config,
+        &Value::Object(params),
         deadline,
+        ctx.tmux_bin_override.as_deref(),
     );
-    let sanitized = sanitize_socket_in_value(raw, socket_path);
+
+    // Align Rex read fields with Core/TUI/tmux so `hm read` consumers always
+    // see `text`, `requested_source`, `lines_returned`, and string `endpoint_generation`.
+    if raw.get("ok").and_then(Value::as_bool) == Some(true)
+        && raw.get("runtime").and_then(Value::as_str) == Some("rex")
+        && let Some(obj) = raw.as_object_mut()
+    {
+        if !obj.contains_key("text")
+            && let Some(content) = obj
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        {
+            let lines_returned = if content.is_empty() {
+                0
+            } else {
+                content.lines().count()
+            };
+            obj.insert("text".to_owned(), json!(content));
+            obj.entry("lines_returned".to_owned())
+                .or_insert_with(|| json!(lines_returned));
+        }
+        obj.entry("requested_source".to_owned())
+            .or_insert_with(|| json!(source.as_str()));
+        if let Some(gen_str) = obj
+            .get("endpoint_generation_string")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            && obj.get("endpoint_generation").is_some_and(Value::is_object)
+            && let Some(detail) = obj.insert("endpoint_generation".to_owned(), json!(gen_str))
+        {
+            obj.insert("endpoint_generation_detail".to_owned(), detail);
+        }
+    }
+
+    let sanitized = sanitize_context_sockets(raw, ctx);
     project_tool_response("read", Some(target.raw()), sanitized, format)
 }
 
-/// `hm search [selector] <query> [--history] [--case-sensitive] [--lines <n>] [--max-bytes <n>] [--max-matches <n>] [--max-panes <n>] [--expected-generation <gen>]`
+/// `hm search [selector] <query> [--endpoint <alias>] [--history] [--case-sensitive] [--lines <n>] [--max-bytes <n>] [--max-matches <n>] [--max-panes <n>] [--expected-generation <gen>]`
 /// / `hm terminal search ...`
 ///
-/// Enforces B1 G6 / H1-design §2: bare `hm search <query>` never implicitly
-/// searches Core or TUI; explicit `core`, `t7`, `core:t7`, or `core_ref_v1|...`
-/// routes through `core_terminal::handle_search_endpoint` / `handle_search_single`.
+/// Enforces B1 G6 / H1-design §2: bare `hm search <query>` searches ONLY
+/// registered tmux/Rex endpoints (never Core or TUI); explicit `core`, `tui`,
+/// registered alias, or single-target selectors route through
+/// `terminal_router::terminal_readonly_search_for_cli`.
 fn handle_search(
     rest: &[String],
     on_device: Option<&str>,
@@ -2419,6 +3066,7 @@ fn handle_search(
     ctx: &HmLocalCoreContext,
 ) -> HmResponse {
     let mut positionals: Vec<String> = Vec::new();
+    let mut endpoint_flag: Option<String> = None;
     let mut history = false;
     let mut case_sensitive = false;
     let mut lines: Option<usize> = None;
@@ -2438,6 +3086,49 @@ fn handle_search(
         }
         if !after_double_dash {
             match arg {
+                "--endpoint" => {
+                    if endpoint_flag.is_some() {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "duplicate '--endpoint' flag",
+                            "Pass '--endpoint' at most once.",
+                            format,
+                        );
+                    }
+                    let Some(val) = rest.get(index + 1) else {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "'--endpoint' requires an endpoint alias",
+                            "Usage: hm search [selector] <query> [--endpoint <alias>]",
+                            format,
+                        );
+                    };
+                    match parse_endpoint_flag("search", val, format) {
+                        Ok(parsed) => endpoint_flag = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 2;
+                    continue;
+                }
+                value if value.starts_with("--endpoint=") => {
+                    if endpoint_flag.is_some() {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "duplicate '--endpoint' flag",
+                            "Pass '--endpoint' at most once.",
+                            format,
+                        );
+                    }
+                    match parse_endpoint_flag("search", &value["--endpoint=".len()..], format) {
+                        Ok(parsed) => endpoint_flag = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 1;
+                    continue;
+                }
                 "--history" => {
                     if history {
                         return usage_error_response(
@@ -2481,7 +3172,7 @@ fn handle_search(
                             "search",
                             on_device,
                             "'--lines' requires an integer value",
-                            "Usage: hm search <selector> <query> [--history] [--lines <n>]",
+                            "Usage: hm search [selector] <query> [--history] [--lines <n>]",
                             format,
                         );
                     };
@@ -2538,7 +3229,7 @@ fn handle_search(
                             "search",
                             on_device,
                             "'--max-bytes' requires an integer value",
-                            "Usage: hm search <selector> <query> [--max-bytes <n>]",
+                            "Usage: hm search [selector] <query> [--max-bytes <n>]",
                             format,
                         );
                     };
@@ -2595,7 +3286,7 @@ fn handle_search(
                             "search",
                             on_device,
                             "'--max-matches' requires an integer value",
-                            "Usage: hm search <selector> <query> [--max-matches <n>]",
+                            "Usage: hm search [selector] <query> [--max-matches <n>]",
                             format,
                         );
                     };
@@ -2652,7 +3343,7 @@ fn handle_search(
                             "search",
                             on_device,
                             "'--max-panes' requires an integer value",
-                            "Usage: hm search <selector> <query> [--max-panes <n>]",
+                            "Usage: hm search [selector] <query> [--max-panes <n>]",
                             format,
                         );
                     };
@@ -2749,7 +3440,7 @@ fn handle_search(
                             "unknown option '{}' for 'hm search'",
                             sanitize_for_message(other)
                         ),
-                        "Usage: hm search [selector] <query> [--history] [--case-sensitive]",
+                        "Usage: hm search [selector] <query> [--endpoint <alias>] [--history] [--case-sensitive]",
                         format,
                     );
                 }
@@ -2758,68 +3449,6 @@ fn handle_search(
         }
         positionals.push(arg.to_owned());
         index += 1;
-    }
-
-    let (selector_raw, query) = match positionals.as_slice() {
-        [] => {
-            if let Some(dev) = on_device {
-                return cross_device_unsupported_response("search", Some(dev), format);
-            }
-            return usage_error_response(
-                "search",
-                None,
-                "'hm search' requires a selector and query",
-                "Usage: hm search <core|t7|core:t7|terminal_ref> <query>",
-                format,
-            );
-        }
-        [bare_query] => {
-            if let Some(dev) = on_device {
-                return cross_device_unsupported_response("search", Some(dev), format);
-            }
-            if bare_query.is_empty() || bare_query.len() > HM_SEARCH_MAX_QUERY_BYTES {
-                return usage_error_response(
-                    "search",
-                    None,
-                    format!("search query must be 1..={HM_SEARCH_MAX_QUERY_BYTES} bytes"),
-                    "Usage: hm search <core|t7|core:t7> <query>",
-                    format,
-                );
-            }
-            // Per B1 G6 & H1-design §2: bare `search` only searches registered
-            // tmux/Rex endpoints (H1-2) and NEVER implicitly searches Core or TUI.
-            let raw = json!({
-                "ok": false,
-                "code": "unsupported",
-                "runtime": "hm",
-                "delivery_state": "not_delivered",
-                "retryable": false,
-                "fallback_allowed": false,
-                "message": "bare 'hm search <query>' only searches registered tmux/Rex endpoints (planned for H1-2) and never implicitly searches Core or TUI",
-                "next_step": "Pass an explicit Core selector, e.g. 'hm search core <query>' or 'hm search core:t7 <query>'.",
-            });
-            return project_tool_response("search", None, raw, format);
-        }
-        [selector, query] => (selector.as_str(), query.as_str()),
-        _ => {
-            return usage_error_response(
-                "search",
-                on_device,
-                "too many positional arguments for 'hm search'",
-                "Usage: hm search <selector> <query>",
-                format,
-            );
-        }
-    };
-
-    if query.is_empty() || query.len() > HM_SEARCH_MAX_QUERY_BYTES || query.contains('\0') {
-        return usage_error_response(
-            "search",
-            Some(selector_raw),
-            format!("search query must be 1..={HM_SEARCH_MAX_QUERY_BYTES} bytes without NUL bytes"),
-            "Pass a non-empty literal search query.",
-            format,
-        );
     }
 
     let source = if history {
@@ -2833,80 +3462,238 @@ fn handle_search(
     let max_panes = max_panes.unwrap_or(HM_SEARCH_DEFAULT_MAX_PANES);
     let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
 
-    if selector_raw == CORE_BUILTIN_ALIAS {
-        if let Some(dev) = on_device {
-            return cross_device_unsupported_response("search", Some(dev), format);
-        }
-        if expected_generation.is_some() {
+    let (selector_raw, query) = match positionals.as_slice() {
+        [] => {
+            if let Some(dev) = on_device {
+                let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+                return cross_device_unsupported_response(
+                    "search",
+                    &resolved,
+                    None,
+                    "none",
+                    endpoint_flag.as_deref(),
+                    &resolved.normalized_device,
+                    format,
+                );
+            }
             return usage_error_response(
                 "search",
-                Some(CORE_BUILTIN_ALIAS),
-                "'--expected-generation' is only supported for single-terminal search targets, not endpoint-wide 'core'",
-                "Pass a specific target like 'hm search core:t7 <query> --expected-generation <gen>'.",
+                None,
+                "'hm search' requires a query (and an explicit selector for Core/TUI)",
+                "Usage: hm search [core|tui|<alias>|<target>] <query>",
                 format,
             );
         }
-        let socket_path =
-            match core_socket_from_context("search", Some(CORE_BUILTIN_ALIAS), ctx, format) {
-                Ok(path) => path,
-                Err(resp) => return resp,
-            };
-        let raw = core_terminal::handle_search_endpoint(
-            &ctx.core_config,
-            query,
-            case_sensitive,
-            source,
-            lines,
-            max_bytes,
-            max_matches,
-            max_panes,
-            deadline,
-            None,
-        );
-        let raw = promote_search_capability_refusal(raw);
-        let sanitized = sanitize_socket_in_value(raw, socket_path);
-        return project_tool_response("search", Some(CORE_BUILTIN_ALIAS), sanitized, format);
-    }
-
-    if matches!(selector_raw, "tui" | "tmux" | "rex") {
-        if let Some(dev) = on_device {
-            return cross_device_unsupported_response(
+        [bare_query] => (None, bare_query.as_str()),
+        [selector, query] => (Some(selector.as_str()), query.as_str()),
+        _ => {
+            return usage_error_response(
                 "search",
-                Some(&format!("{dev}/{selector_raw}")),
+                on_device,
+                "too many positional arguments for 'hm search'",
+                "Usage: hm search [selector] <query>",
                 format,
             );
         }
-        return non_core_backend_unsupported_response("search", selector_raw, format);
-    }
+    };
 
-    let target = match parse_local_core_target("search", selector_raw, on_device, format) {
-        Ok(target) => target,
-        Err(resp) => return resp,
-    };
-    let socket_path = match core_socket_from_context("search", Some(target.raw()), ctx, format) {
-        Ok(path) => path,
-        Err(resp) => return resp,
-    };
+    if query.is_empty() || query.len() > HM_SEARCH_MAX_QUERY_BYTES || query.contains('\0') {
+        return usage_error_response(
+            "search",
+            selector_raw,
+            format!("search query must be 1..={HM_SEARCH_MAX_QUERY_BYTES} bytes without NUL bytes"),
+            "Pass a non-empty literal search query.",
+            format,
+        );
+    }
 
     let mut params = Map::new();
-    target.insert_into_params(&mut params);
-    if let Some(expected) = expected_generation {
-        params.insert("expected_generation".to_owned(), json!(expected));
+    params.insert("query".to_owned(), json!(query));
+    params.insert("case_sensitive".to_owned(), json!(case_sensitive));
+    params.insert("source".to_owned(), json!(source.as_str()));
+    params.insert("lines".to_owned(), json!(lines));
+    params.insert("max_bytes".to_owned(), json!(max_bytes));
+    params.insert("max_matches".to_owned(), json!(max_matches));
+    params.insert("max_panes".to_owned(), json!(max_panes));
+
+    let target_display: Option<String>;
+    match selector_raw {
+        None => {
+            if let Some(dev) = on_device {
+                let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+                let (local_t, ns, canonical) = match endpoint_flag.as_deref() {
+                    Some(ep) => (
+                        Some(ep),
+                        "endpoint",
+                        format!("{}/{ep}", resolved.normalized_device),
+                    ),
+                    None => (
+                        None,
+                        "registered_default",
+                        resolved.normalized_device.clone(),
+                    ),
+                };
+                return cross_device_unsupported_response(
+                    "search",
+                    &resolved,
+                    local_t,
+                    ns,
+                    endpoint_flag.as_deref(),
+                    &canonical,
+                    format,
+                );
+            }
+            if expected_generation.is_some() {
+                return usage_error_response(
+                    "search",
+                    endpoint_flag.as_deref(),
+                    "'--expected-generation' requires a single terminal target, not an endpoint-wide or bare search",
+                    "Pass a single target like 'hm search core:t7 <query> --expected-generation <gen>'.",
+                    format,
+                );
+            }
+            if let Some(ep) = endpoint_flag.as_deref() {
+                params.insert("backend_instance".to_owned(), json!(ep));
+                target_display = Some(ep.to_owned());
+            } else {
+                // B1 G6: bare search has no backend_instance -> searches ONLY
+                // registered tmux/Rex endpoints (never Core or TUI).
+                target_display = None;
+            }
+        }
+        Some(raw_sel) => {
+            // Endpoint-wide selector vs single-terminal target vs cross-device selector.
+            let is_builtin_or_registered_endpoint = raw_sel == CORE_BUILTIN_ALIAS
+                || raw_sel == TUI_BUILTIN_ALIAS
+                || is_registered_endpoint_alias(ctx, raw_sel);
+
+            if is_builtin_or_registered_endpoint {
+                if let Some(ep) = endpoint_flag.as_deref()
+                    && ep != raw_sel
+                {
+                    return invalid_target_response(
+                        "search",
+                        Some(raw_sel),
+                        format!(
+                            "conflicting endpoint selectors: '--endpoint {}' conflicts with selector '{}'",
+                            sanitize_for_message(ep),
+                            sanitize_for_message(raw_sel)
+                        ),
+                        "Specify only one endpoint selector.",
+                        format,
+                    );
+                }
+                if let Some(dev) = on_device {
+                    let resolved =
+                        ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+                    let canonical = format!("{}/{raw_sel}", resolved.normalized_device);
+                    return cross_device_unsupported_response(
+                        "search",
+                        &resolved,
+                        Some(raw_sel),
+                        "endpoint",
+                        Some(raw_sel),
+                        &canonical,
+                        format,
+                    );
+                }
+                if expected_generation.is_some() {
+                    return usage_error_response(
+                        "search",
+                        Some(raw_sel),
+                        format!(
+                            "'--expected-generation' is only supported for single-terminal search targets, not endpoint-wide '{raw_sel}'"
+                        ),
+                        "Pass a specific target like 'hm search core:t7 <query> --expected-generation <gen>'.",
+                        format,
+                    );
+                }
+                params.insert("backend_instance".to_owned(), json!(raw_sel));
+                target_display = Some(raw_sel.to_owned());
+            } else {
+                // Handle `<device>/` (empty local part) or `<device>/<selector>` or local target.
+                let (inline_dev, local_part) = split_inline_device(raw_sel);
+                if let Some(dev) = inline_dev
+                    && local_part.is_empty()
+                {
+                    if on_device.is_some() {
+                        return invalid_target_response(
+                            "search",
+                            Some(raw_sel),
+                            format!(
+                                "conflicting target routing: cannot combine '--on' with explicit device selector '{}'",
+                                sanitize_for_message(raw_sel)
+                            ),
+                            "Specify either '--on <device> [selector]' or '<device>/<selector>', not both.",
+                            format,
+                        );
+                    }
+                    if let Err(reason) = validate_device_selector(dev) {
+                        return invalid_target_response(
+                            "search",
+                            Some(raw_sel),
+                            format!(
+                                "invalid selector '{}': invalid device prefix '{}': {reason}",
+                                sanitize_for_message(raw_sel),
+                                sanitize_for_message(dev)
+                            ),
+                            "Use '<device>/<selector>' or '--on <device> [selector]'.",
+                            format,
+                        );
+                    }
+                    let resolved =
+                        ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::InlinePrefix);
+                    let canonical = format!("{}/", resolved.normalized_device);
+                    return cross_device_unsupported_response(
+                        "search",
+                        &resolved,
+                        None,
+                        "registered_default",
+                        endpoint_flag.as_deref(),
+                        &canonical,
+                        format,
+                    );
+                }
+
+                let target = match parse_single_target_for_verb(
+                    "search",
+                    raw_sel,
+                    on_device,
+                    endpoint_flag.as_deref(),
+                    ctx,
+                    format,
+                ) {
+                    Ok(target) => target,
+                    Err(resp) => return resp,
+                };
+                target.insert_into_params(&mut params);
+                if let Some(ep) = endpoint_flag.as_deref() {
+                    params.insert("backend_instance".to_owned(), json!(ep));
+                }
+                if let Some(expected) = expected_generation {
+                    params.insert("expected_generation".to_owned(), json!(expected));
+                }
+                target_display = Some(target.raw().to_owned());
+            }
+        }
     }
-    let raw = core_terminal::handle_search_single(
+
+    if let Err(resp) = ensure_local_config_loaded("search", target_display.as_deref(), ctx, format)
+    {
+        return resp;
+    }
+
+    let raw = terminal_router::terminal_readonly_search_for_cli(
+        &ctx.terminals,
         &ctx.core_config,
-        &params,
-        query,
-        case_sensitive,
-        source,
-        lines,
-        max_bytes,
-        max_matches,
+        &ctx.tui_config,
+        &Value::Object(params),
         deadline,
+        ctx.tmux_bin_override.as_deref(),
     );
     let raw = promote_search_capability_refusal(raw);
-    let sanitized = sanitize_socket_in_value(raw, socket_path);
-    project_tool_response("search", Some(target.raw()), sanitized, format)
+    let sanitized = sanitize_context_sockets(raw, ctx);
+    project_tool_response("search", target_display.as_deref(), sanitized, format)
 }
 
 /// When a Core search read zero panes solely because the Core endpoint refused
@@ -2964,7 +3751,16 @@ fn handle_schema(
     ctx: &HmLocalCoreContext,
 ) -> HmResponse {
     if let Some(dev) = on_device {
-        return cross_device_unsupported_response("schema", Some(dev), format);
+        let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+        return cross_device_unsupported_response(
+            "schema",
+            &resolved,
+            None,
+            "none",
+            None,
+            &resolved.normalized_device,
+            format,
+        );
     }
 
     let mut query: Option<String> = None;
@@ -3137,7 +3933,16 @@ fn handle_status(
     ctx: &HmLocalCoreContext,
 ) -> HmResponse {
     if let Some(dev) = on_device {
-        return cross_device_unsupported_response("status", Some(dev), format);
+        let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+        return cross_device_unsupported_response(
+            "status",
+            &resolved,
+            None,
+            "none",
+            None,
+            &resolved.normalized_device,
+            format,
+        );
     }
     if let Some(unexpected) = rest.first() {
         return usage_error_response(
@@ -3467,6 +4272,10 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "capability_unsupported"
         | "herdr_core_method_prohibited"
         | "herdr_core_peer_uid_mismatch"
+        | "tui_peer_uid_mismatch"
+        | "tmux_unsupported_platform"
+        | "rex_unsupported_platform"
+        | "write_refused"
         | "confirmation_required"
         | "permission_denied"
         | "readonly"
@@ -3488,6 +4297,7 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "uncertain_delivery"
         | "deadline_exceeded"
         | "core_timeout"
+        | "tui_timeout"
         | "timeout"
         | "transport_interrupted"
         | "transport_error"
@@ -3502,10 +4312,14 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "runtime_unavailable"
         | "config_unavailable"
         | "config_invalid"
+        | "config_load_failed"
         | "active_runtime_unavailable"
         | "herdr_core_unreachable"
         | "herdr_core_socket_unconfigured"
         | "herdr_core_windows_ipc_unverified"
+        | "herdr_tui_unreachable"
+        | "herdr_tui_socket_unconfigured"
+        | "tmux_not_installed"
         | "service_unavailable" => exit_code::RUNTIME_UNAVAILABLE,
 
         // 1: confirmed business failure or target refusal (no target write occurred)
@@ -3551,6 +4365,12 @@ fn default_next_step(code: &str, delivery_state: Option<&str>) -> String {
         }
         "herdr_core_unreachable" | "herdr_core_socket_unconfigured" => {
             "Start a local herdr-core session or verify HC_SOCKET / runtime.herdr_core_socket, then retry (no TUI fallback).".to_owned()
+        }
+        "herdr_tui_unreachable" | "herdr_tui_socket_unconfigured" => {
+            "Start a local Herdr TUI server or verify HERDR_SOCKET_PATH, then retry (no Core fallback).".to_owned()
+        }
+        "ambiguous_endpoint" => {
+            "Disambiguate the endpoint with '--endpoint <alias>' or pass an opaque terminal_ref from 'hm ls'.".to_owned()
         }
         "invalid_target" => {
             "Use a local target like 't7', 'core:t7', 'tui:w1:p1', or '<device>/<target>' (or '--on <device> <target>').".to_owned()
@@ -3809,7 +4629,7 @@ fn render_ls_text(payload: &Value) -> String {
     let runtime = payload
         .get("runtime")
         .and_then(Value::as_str)
-        .unwrap_or("core");
+        .unwrap_or("terminal");
     let endpoint_id = payload
         .get("endpoint_identity")
         .and_then(Value::as_str)
@@ -3818,6 +4638,11 @@ fn render_ls_text(payload: &Value) -> String {
         .and_then(|d| d.get("endpoint_generation"))
         .and_then(Value::as_str)
         .unwrap_or("-");
+    let endpoints = data
+        .and_then(|d| d.get("endpoints"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let terminals = data
         .and_then(|d| d.get("terminals"))
         .and_then(Value::as_array)
@@ -3836,30 +4661,92 @@ fn render_ls_text(payload: &Value) -> String {
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let mut out = format!(
-        "runtime={runtime} endpoint_identity={endpoint_id} endpoint_generation={endpoint_gen} terminals={}/{}\n",
-        terminals.len(),
-        total_count
-    );
+    let mut out = if endpoints.len() > 1 {
+        let partial_failures = data
+            .and_then(|d| d.get("partial_failures"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        format!(
+            "runtime={runtime} endpoints={} partial_failures={partial_failures} terminals={}/{}\n",
+            endpoints.len(),
+            terminals.len(),
+            total_count
+        )
+    } else {
+        format!(
+            "runtime={runtime} endpoint_identity={endpoint_id} endpoint_generation={endpoint_gen} terminals={}/{}\n",
+            terminals.len(),
+            total_count
+        )
+    };
+    if endpoints.len() > 1 {
+        for ep in endpoints {
+            let kind = ep
+                .get("backend_kind")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let alias = ep
+                .get("backend_instance")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let ep_id = ep
+                .get("endpoint_identity")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            if ep.get("ok").and_then(Value::as_bool) == Some(true) {
+                let ep_gen = ep
+                    .get("endpoint_generation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                out.push_str(&format!(
+                    "endpoint {kind}:{alias}  ok=true  endpoint_identity={ep_id}  endpoint_generation={ep_gen}\n"
+                ));
+            } else {
+                let code = ep.get("code").and_then(Value::as_str).unwrap_or("failed");
+                out.push_str(&format!(
+                    "endpoint {kind}:{alias}  ok=false  code={code}  endpoint_identity={ep_id}\n"
+                ));
+            }
+        }
+    }
     if terminals.is_empty() {
         out.push_str("(no terminals)\n");
     } else {
         for item in terminals {
             let target = item.get("target").and_then(Value::as_str).unwrap_or("-");
-            let state = item.get("state").and_then(Value::as_str).unwrap_or("-");
-            let cwd = item.get("cwd").and_then(Value::as_str).unwrap_or("-");
+            let backend = item
+                .get("backend_instance")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("runtime").and_then(Value::as_str))
+                .unwrap_or("-");
+            let state = item
+                .get("state")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("agent_status").and_then(Value::as_str))
+                .unwrap_or("-");
+            let cwd = item
+                .get("cwd")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("pane_current_path").and_then(Value::as_str))
+                .unwrap_or("-");
             let title = item
                 .get("title")
                 .and_then(Value::as_str)
+                .or_else(|| item.get("pane_title").and_then(Value::as_str))
+                .or_else(|| item.get("block_label").and_then(Value::as_str))
                 .filter(|s| !s.is_empty())
                 .unwrap_or("-");
             let obj_gen = item
-                .get("identity")
-                .and_then(|id| id.get("object_generation"))
+                .get("object_generation")
                 .and_then(Value::as_str)
+                .or_else(|| {
+                    item.get("identity")
+                        .and_then(|id| id.get("object_generation"))
+                        .and_then(Value::as_str)
+                })
                 .unwrap_or("-");
             out.push_str(&format!(
-                "  {target}  state={state}  cwd={cwd}  title={title}  object_generation={obj_gen}\n"
+                "  {target}  endpoint={backend}  state={state}  cwd={cwd}  title={title}  object_generation={obj_gen}\n"
             ));
         }
     }
@@ -3884,7 +4771,10 @@ fn render_get_text(payload: &Value) -> String {
     let runtime = payload
         .get("runtime")
         .and_then(Value::as_str)
-        .unwrap_or("core");
+        .unwrap_or("terminal");
+    let backend_instance = data
+        .and_then(|d| d.get("backend_instance"))
+        .and_then(Value::as_str);
     let endpoint_id = payload
         .get("endpoint_identity")
         .and_then(Value::as_str)
@@ -3892,6 +4782,10 @@ fn render_get_text(payload: &Value) -> String {
     let endpoint_gen = data
         .and_then(|d| d.get("endpoint_generation"))
         .and_then(Value::as_str)
+        .or_else(|| {
+            data.and_then(|d| d.get("endpoint_generation_string"))
+                .and_then(Value::as_str)
+        })
         .unwrap_or("-");
     let object_gen = payload
         .get("object_generation")
@@ -3904,14 +4798,30 @@ fn render_get_text(payload: &Value) -> String {
     let state = data
         .and_then(|d| d.get("state"))
         .and_then(Value::as_str)
+        .or_else(|| {
+            data.and_then(|d| d.get("agent_status"))
+                .and_then(Value::as_str)
+        })
         .unwrap_or("-");
     let cwd = data
         .and_then(|d| d.get("cwd"))
         .and_then(Value::as_str)
+        .or_else(|| {
+            data.and_then(|d| d.get("pane_current_path"))
+                .and_then(Value::as_str)
+        })
         .unwrap_or("-");
     let title = data
         .and_then(|d| d.get("title"))
         .and_then(Value::as_str)
+        .or_else(|| {
+            data.and_then(|d| d.get("pane_title"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            data.and_then(|d| d.get("block_label"))
+                .and_then(Value::as_str)
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or("-");
     let created_ms = data
@@ -3926,6 +4836,9 @@ fn render_get_text(payload: &Value) -> String {
         out.push_str(&format!("requested_target: {requested}\n"));
     }
     out.push_str(&format!("runtime: {runtime}\n"));
+    if let Some(alias) = backend_instance {
+        out.push_str(&format!("backend_instance: {alias}\n"));
+    }
     out.push_str(&format!("endpoint_identity: {endpoint_id}\n"));
     out.push_str(&format!("endpoint_generation: {endpoint_gen}\n"));
     if data
@@ -3960,7 +4873,7 @@ fn render_read_text(payload: &Value) -> String {
     let runtime = payload
         .get("runtime")
         .and_then(Value::as_str)
-        .unwrap_or("core");
+        .unwrap_or("terminal");
     let endpoint_id = payload
         .get("endpoint_identity")
         .and_then(Value::as_str)
@@ -3982,7 +4895,7 @@ fn render_read_text(payload: &Value) -> String {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let text = data
-        .and_then(|d| d.get("text"))
+        .and_then(|d| d.get("text").or_else(|| d.get("content")))
         .and_then(Value::as_str)
         .unwrap_or("");
 
@@ -4018,7 +4931,7 @@ fn render_search_text(payload: &Value) -> String {
     let runtime = payload
         .get("runtime")
         .and_then(Value::as_str)
-        .unwrap_or("core");
+        .unwrap_or("terminal");
     let endpoint_id = payload
         .get("endpoint_identity")
         .and_then(Value::as_str)
@@ -4064,9 +4977,12 @@ fn render_search_text(payload: &Value) -> String {
         for hit in matches {
             let target = hit.get("target").and_then(Value::as_str).unwrap_or("-");
             let line_no = hit.get("line_number").and_then(Value::as_u64).unwrap_or(0);
-            let col = hit.get("column").and_then(Value::as_u64).unwrap_or(0);
             let line = hit.get("line").and_then(Value::as_str).unwrap_or("");
-            out.push_str(&format!("  {target}:{line_no}:{col}: {line}\n"));
+            if let Some(col) = hit.get("column").and_then(Value::as_u64) {
+                out.push_str(&format!("  {target}:{line_no}:{col}: {line}\n"));
+            } else {
+                out.push_str(&format!("  {target}:{line_no}: {line}\n"));
+            }
         }
     }
     out
@@ -5087,24 +6003,30 @@ mod tests {
             json!("runtime_capability_unsupported")
         );
 
-        // 5. No TUI fallback, bare search refusal, and cross-device refusal (zero RPCs).
+        // 5. Disabled TUI/tmux endpoints fail closed without touching Core; bare
+        //    search excludes Core/TUI (zero Core RPCs); cross-device returns stable `unsupported`.
         let rpcs_before_refusals = server.business_rpc_count();
-        for non_core_args in [
+        for disabled_ep_args in [
             &["get", "tui:w1:p1"][..],
             &["read", "tmux:%1"][..],
             &["ls", "tui"][..],
-            &["search", "bare-query-no-selector"][..],
             &["search", "tui:w1:p1", "needle"][..],
         ] {
-            let resp = execute_with_context(&args(non_core_args), false, &ctx);
+            let resp = execute_with_context(&args(disabled_ep_args), false, &ctx);
             assert_eq!(
                 resp.exit_code,
-                exit_code::PERMISSION_OR_UNSUPPORTED,
-                "expected exit 3 for {non_core_args:?}"
+                exit_code::FAILED,
+                "expected exit 1 (endpoint_not_registered) for {disabled_ep_args:?}, got {}",
+                resp.payload
             );
-            assert_eq!(resp.payload["code"], json!("unsupported"));
+            assert_eq!(resp.payload["code"], json!("endpoint_not_registered"));
             assert_eq!(resp.payload["fallback_allowed"], json!(false));
         }
+        let bare_search =
+            execute_with_context(&args(&["search", "bare-query-no-selector"]), false, &ctx);
+        assert_eq!(bare_search.exit_code, exit_code::OK);
+        assert_eq!(bare_search.payload["data"]["searched_panes"], json!(0));
+        assert_eq!(bare_search.payload["data"]["matches"], json!([]));
         for cross_args in [
             &["--on", "dev_other", "ls"][..],
             &["get", "dev_other/t7"][..],
@@ -5117,13 +6039,13 @@ mod tests {
                 exit_code::PERMISSION_OR_UNSUPPORTED,
                 "expected exit 3 for {cross_args:?}"
             );
-            assert_eq!(resp.payload["code"], json!("cross_machine_unsupported"));
+            assert_eq!(resp.payload["code"], json!("unsupported"));
             assert_eq!(resp.payload["fallback_allowed"], json!(false));
         }
         assert_eq!(
             server.business_rpc_count(),
             rpcs_before_refusals,
-            "non-Core and cross-device refusals must not contact the local Core socket"
+            "disabled-endpoint, bare-search, and cross-device calls must not contact the local Core socket"
         );
 
         // 6. Unreachable Core socket -> exit 5, no TUI fallback, raw socket path redacted.
@@ -5141,6 +6063,991 @@ mod tests {
         let unreachable_text = execute_with_context(&args(&["ls"]), true, &ctx);
         assert_eq!(unreachable_text.exit_code, exit_code::RUNTIME_UNAVAILABLE);
         assert!(!unreachable_text.stderr.contains(&sock_str));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    mod fake_endpoints {
+        use super::*;
+        use std::io::{BufRead, BufReader, ErrorKind, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::thread::{self, JoinHandle};
+        use std::time::Duration;
+
+        #[derive(Debug, Clone)]
+        pub struct FakeTuiState {
+            pub panes: Vec<Value>,
+            pub read_text_by_pane: Vec<(String, String)>,
+        }
+
+        pub struct FakeTuiServer {
+            pub state: Arc<Mutex<FakeTuiState>>,
+            pub rpc_count: Arc<AtomicUsize>,
+            pub read_rpc_count: Arc<AtomicUsize>,
+            shutdown: Arc<AtomicBool>,
+            handle: Option<JoinHandle<()>>,
+        }
+
+        impl FakeTuiServer {
+            pub fn start(socket_path: &Path, state: FakeTuiState) -> Self {
+                let listener = UnixListener::bind(socket_path).expect("bind fake tui socket");
+                Self::from_listener(listener, state)
+            }
+
+            pub fn start_replacing(
+                socket_path: &Path,
+                staging_path: &Path,
+                state: FakeTuiState,
+            ) -> Self {
+                let _ = std::fs::remove_file(staging_path);
+                let listener = UnixListener::bind(staging_path).expect("bind staging tui socket");
+                std::fs::rename(staging_path, socket_path)
+                    .expect("rename staging tui socket over original path");
+                Self::from_listener(listener, state)
+            }
+
+            fn from_listener(listener: UnixListener, state: FakeTuiState) -> Self {
+                listener
+                    .set_nonblocking(true)
+                    .expect("set fake tui listener nonblocking");
+                let state = Arc::new(Mutex::new(state));
+                let rpc_count = Arc::new(AtomicUsize::new(0));
+                let read_rpc_count = Arc::new(AtomicUsize::new(0));
+                let shutdown = Arc::new(AtomicBool::new(false));
+
+                let state_bg = Arc::clone(&state);
+                let rpc_bg = Arc::clone(&rpc_count);
+                let read_bg = Arc::clone(&read_rpc_count);
+                let shutdown_bg = Arc::clone(&shutdown);
+
+                let handle = thread::spawn(move || {
+                    while !shutdown_bg.load(Ordering::SeqCst) {
+                        let mut stream = match listener.accept() {
+                            Ok((stream, _)) => stream,
+                            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(5));
+                                continue;
+                            }
+                            Err(_) => break,
+                        };
+                        let _ = stream.set_nonblocking(false);
+                        let Ok(cloned) = stream.try_clone() else {
+                            continue;
+                        };
+                        let mut reader = BufReader::new(cloned);
+                        let mut line = String::new();
+                        if !matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+                            continue;
+                        }
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            continue;
+                        };
+                        let id = req.get("id").cloned().unwrap_or_else(|| json!("1"));
+                        let method = req
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                        rpc_bg.fetch_add(1, Ordering::SeqCst);
+
+                        let snapshot = state_bg.lock().unwrap().clone();
+                        let reply = match method {
+                            "ping" => json!({
+                                "id": id,
+                                "result": {
+                                    "ok": true,
+                                    "version": "0.9.1-fake",
+                                    "protocol": 2,
+                                }
+                            }),
+                            "pane.list" => json!({
+                                "id": id,
+                                "result": {
+                                    "panes": snapshot.panes,
+                                }
+                            }),
+                            "pane.get" => {
+                                let pane_id = params
+                                    .get("pane_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                if let Some(found) = snapshot.panes.iter().find(|p| {
+                                    p.get("pane_id").and_then(Value::as_str) == Some(pane_id)
+                                }) {
+                                    json!({
+                                        "id": id,
+                                        "result": { "pane": found }
+                                    })
+                                } else {
+                                    json!({
+                                        "id": id,
+                                        "error": {
+                                            "code": "pane_not_found",
+                                            "message": format!("pane '{pane_id}' not found")
+                                        }
+                                    })
+                                }
+                            }
+                            "pane.read" => {
+                                read_bg.fetch_add(1, Ordering::SeqCst);
+                                let pane_id = params
+                                    .get("pane_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let req_src = params
+                                    .get("source")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("visible");
+                                if let Some((_, text)) = snapshot
+                                    .read_text_by_pane
+                                    .iter()
+                                    .find(|(id, _)| id == pane_id)
+                                {
+                                    json!({
+                                        "id": id,
+                                        "result": {
+                                            "read": {
+                                                "text": text,
+                                                "source": req_src,
+                                                "truncated": false,
+                                                "unavailable": false,
+                                                "revision": 7,
+                                            }
+                                        }
+                                    })
+                                } else {
+                                    json!({
+                                        "id": id,
+                                        "error": {
+                                            "code": "pane_not_found",
+                                            "message": format!("pane '{pane_id}' not found")
+                                        }
+                                    })
+                                }
+                            }
+                            other => json!({
+                                "id": id,
+                                "error": {
+                                    "code": "unknown_method",
+                                    "message": format!("unknown method '{other}'")
+                                }
+                            }),
+                        };
+                        let _ = writeln!(stream, "{reply}");
+                        let _ = stream.flush();
+                    }
+                });
+
+                Self {
+                    state,
+                    rpc_count,
+                    read_rpc_count,
+                    shutdown,
+                    handle: Some(handle),
+                }
+            }
+
+            pub fn rpc_count(&self) -> usize {
+                self.rpc_count.load(Ordering::SeqCst)
+            }
+
+            pub fn read_rpc_count(&self) -> usize {
+                self.read_rpc_count.load(Ordering::SeqCst)
+            }
+        }
+
+        impl Drop for FakeTuiServer {
+            fn drop(&mut self) {
+                self.shutdown.store(true, Ordering::SeqCst);
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        pub fn sample_tui_pane(terminal_id: &str) -> Value {
+            json!({
+                "pane_id": "w1:p1",
+                "terminal_id": terminal_id,
+                "workspace_id": "w1",
+                "tab_id": "tab1",
+                "focused": true,
+                "cwd": "/tmp/tui-workspace",
+                "foreground_cwd": "/tmp/tui-workspace",
+                "title": "tui-shell",
+                "agent_status": "idle",
+                "scroll": { "viewport_rows": 40 },
+                "revision": 7,
+                // Deliberately include body/preview fields that `ls` must strip:
+                "body": "SECRET_TUI_BODY_MUST_NOT_LEAK_IN_LS",
+                "preview": "SECRET_TUI_PREVIEW_MUST_NOT_LEAK_IN_LS",
+            })
+        }
+
+        /// Writes an isolated fake `tmux` executable speaking the exact
+        /// read-only commands used by `tmux_terminal.rs` (`show-hooks`,
+        /// `display-message`, `list-sessions`, `list-panes`, `capture-pane`).
+        pub fn write_fake_tmux_script(dir: &Path, screen_body: &str) -> PathBuf {
+            let script_path = dir.join("fake-tmux");
+            let body_escaped = screen_body
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n");
+            let script = format!(
+                r##"#!/usr/bin/env python3
+import sys
+
+VALUES = {{
+    "pid": "5151",
+    "start_time": "1700000100",
+    "version": "3.4",
+    "session_id": "$1",
+    "session_name": "dev",
+    "window_id": "@1",
+    "window_index": "0",
+    "window_name": "main",
+    "window_linked": "0",
+    "pane_id": "%1",
+    "pane_index": "0",
+    "pane_pid": "6161",
+    "pane_dead": "0",
+    "pane_dead_status": "",
+    "pane_width": "120",
+    "pane_height": "40",
+    "pane_current_command": "zsh",
+    "pane_current_path": "/tmp/tmux-repo",
+    "pane_title": "tmux-worker",
+    "alternate_on": "0",
+    "history_size": "5",
+    "history_limit": "2000",
+}}
+
+BODY = "{body_escaped}"
+
+def expand(fmt):
+    out = fmt
+    for k, v in VALUES.items():
+        out = out.replace("#{{" + k + "}}", v)
+    return out
+
+args = sys.argv[1:]
+# Strip leading `-N` and `-S <socket>` / `-L <name>`
+i = 0
+while i < len(args):
+    if args[i] == "-N":
+        i += 1
+    elif args[i] in ("-S", "-L"):
+        i += 2
+    else:
+        break
+args = args[i:]
+
+# Split chained `;` commands
+cmds = []
+cur = []
+for tok in args:
+    if tok == ";":
+        if cur:
+            cmds.append(cur)
+            cur = []
+    else:
+        cur.append(tok)
+if cur:
+    cmds.append(cur)
+
+for cmd in cmds:
+    op = cmd[0]
+    if op == "show-hooks":
+        pass
+    elif op == "list-sessions":
+        fmt = cmd[cmd.index("-F") + 1]
+        print(expand(fmt))
+    elif op == "list-panes":
+        fmt = cmd[cmd.index("-F") + 1]
+        print(expand(fmt))
+    elif op == "display-message":
+        fmt = cmd[-1]
+        print(expand(fmt))
+    elif op == "capture-pane":
+        sys.stdout.write(BODY)
+        if BODY and not BODY.endswith("\n"):
+            sys.stdout.write("\n")
+    else:
+        sys.stderr.write("unsupported fake tmux cmd: " + op + "\n")
+        sys.exit(1)
+"##
+            );
+            std::fs::write(&script_path, script).expect("write fake tmux script");
+            let mut perms = std::fs::metadata(&script_path)
+                .expect("stat fake tmux script")
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script_path, perms).expect("chmod fake tmux script");
+            script_path
+        }
+
+        /// Owns a background Tokio runtime hosting `rex_terminal::mock::MockServer`
+        /// so synchronous `hm` tests can talk to a real Unix WebSocket Rex fake.
+        pub struct RunningRexMock {
+            pub socket_path: PathBuf,
+            _runtime: tokio::runtime::Runtime,
+            _server: crate::rex_terminal::mock::MockServer,
+        }
+
+        impl RunningRexMock {
+            pub fn start(content: &'static str) -> Self {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("build rex mock tokio runtime");
+                let server = runtime.block_on(crate::rex_terminal::mock::MockServer::start(
+                    crate::rex_terminal::mock::full_behavior(content),
+                ));
+                let socket_path = server.socket_path.clone();
+                Self {
+                    socket_path,
+                    _runtime: runtime,
+                    _server: server,
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_unified_tui_tmux_rex_readonly_and_selector_resolution_with_fakes() {
+        use fake_core::{
+            FakeCoreServer, FakeCoreState, full_readonly_methods, sample_t7_terminal,
+            temp_socket_dir,
+        };
+        use fake_endpoints::{
+            FakeTuiServer, FakeTuiState, RunningRexMock, sample_tui_pane, write_fake_tmux_script,
+        };
+        use std::collections::BTreeMap;
+        use std::os::unix::net::UnixListener;
+
+        let root = temp_socket_dir("h12-ok");
+        let core_sock = root.join("core.sock");
+        let tui_sock = root.join("tui.sock");
+        let tmux_sock = root.join("tmux.sock");
+        let _core_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let _tmux_guard = crate::test_env::TempUnixSocketGuard::file(&tmux_sock);
+
+        let core_server = FakeCoreServer::start(
+            &core_sock,
+            FakeCoreState {
+                core_id: "core_h12_unified_01".to_owned(),
+                methods: full_readonly_methods(),
+                terminals: vec![sample_t7_terminal(1_796_354_951_470)],
+                hidden_finished: 0,
+                screen_by_addr: vec![(
+                    "t7".to_owned(),
+                    "CORE_ONLY_LINE\nSHARED_LOCAL_NEEDLE in core\n".to_owned(),
+                )],
+            },
+        );
+        let tui_server = FakeTuiServer::start(
+            &tui_sock,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_tui_1")],
+                read_text_by_pane: vec![(
+                    "w1:p1".to_owned(),
+                    "TUI_ONLY_LINE\nSHARED_LOCAL_NEEDLE in tui\n".to_owned(),
+                )],
+            },
+        );
+        // Bind a real Unix socket for fake tmux so OS socket stat succeeds.
+        let _tmux_listener = UnixListener::bind(&tmux_sock).expect("bind fake tmux socket");
+        let fake_tmux_bin =
+            write_fake_tmux_script(&root, "TMUX_ONLY_LINE\nSHARED_LOCAL_NEEDLE in tmux\n");
+        let rex_mock = RunningRexMock::start("REX_ONLY_LINE\nSHARED_LOCAL_NEEDLE in rex\n");
+
+        let mut tmux_map = BTreeMap::new();
+        tmux_map.insert(
+            "work_tmux".to_owned(),
+            tmux_sock.to_string_lossy().into_owned(),
+        );
+        let mut rex_map = BTreeMap::new();
+        rex_map.insert(
+            "work_rex".to_owned(),
+            rex_mock.socket_path.to_string_lossy().into_owned(),
+        );
+        let terminals_cfg = TerminalsConfig {
+            tmux: tmux_map,
+            rex: rex_map,
+            remote_read_allowlist: BTreeMap::new(),
+        };
+        let ctx = HmLocalCoreContext::for_unified(
+            terminals_cfg,
+            CoreEndpointConfig::Configured(core_sock.clone()),
+            TuiEndpointConfig::Configured(tui_sock.clone()),
+            Some(fake_tmux_bin),
+        );
+
+        let all_socket_strings = [
+            core_sock.to_string_lossy().into_owned(),
+            tui_sock.to_string_lossy().into_owned(),
+            tmux_sock.to_string_lossy().into_owned(),
+            rex_mock.socket_path.to_string_lossy().into_owned(),
+        ];
+
+        // 1. Bare `hm ls` discovers all 4 endpoints (Core, TUI, registered tmux, registered Rex),
+        //    metadata only — zero body/preview/argv/raw socket paths.
+        let bare_ls = execute_with_context(&args(&["ls"]), false, &ctx);
+        assert_eq!(bare_ls.exit_code, exit_code::OK, "{}", bare_ls.payload);
+        assert_eq!(bare_ls.payload["runtime"], json!("terminal"));
+        assert_eq!(bare_ls.payload["data"]["metadata_only"], json!(true));
+        assert_eq!(
+            bare_ls.payload["data"]["partial_failures"],
+            json!(0),
+            "{}",
+            bare_ls.payload
+        );
+        assert_eq!(bare_ls.payload["data"]["count"], json!(4));
+        let listed = bare_ls.payload["data"]["terminals"].as_array().unwrap();
+        let kinds: BTreeSet<&str> = listed
+            .iter()
+            .filter_map(|t| t.get("backend_kind").and_then(Value::as_str))
+            .collect();
+        assert_eq!(kinds, BTreeSet::from(["core", "tui", "tmux", "rex"]));
+        for item in listed {
+            assert!(item.get("body").is_none());
+            assert!(item.get("preview").is_none());
+            assert!(item.get("text").is_none());
+            assert!(item.get("content").is_none());
+            assert!(item.get("argv").is_none());
+        }
+        assert!(!bare_ls.stdout.contains("SECRET_SCREEN_BODY"));
+        assert!(!bare_ls.stdout.contains("SECRET_TUI_BODY"));
+        assert!(!bare_ls.stdout.contains("TMUX_ONLY_LINE"));
+        assert!(!bare_ls.stdout.contains("REX_ONLY_LINE"));
+        for sock in &all_socket_strings {
+            assert!(!bare_ls.stdout.contains(sock), "leaked socket {sock}");
+        }
+
+        let bare_ls_text = execute_with_context(&args(&["ls"]), true, &ctx);
+        assert_eq!(bare_ls_text.exit_code, exit_code::OK);
+        assert!(bare_ls_text.stdout.contains("core:t7"));
+        assert!(bare_ls_text.stdout.contains("tui:w1:p1"));
+        assert!(bare_ls_text.stdout.contains("tmux:%1"));
+        assert!(bare_ls_text.stdout.contains("rex:session:"));
+
+        // 2. Unified `hm get` + `hm read` for TUI, tmux, and Rex (preserving endpoint_identity,
+        //    object_generation, and terminal_ref across every backend).
+        let get_tui = execute_with_context(&args(&["get", "tui:w1:p1"]), false, &ctx);
+        assert_eq!(get_tui.exit_code, exit_code::OK, "{}", get_tui.payload);
+        assert_eq!(get_tui.payload["runtime"], json!("tui"));
+        assert_eq!(get_tui.payload["target"], json!("tui:w1:p1"));
+        assert!(
+            get_tui.payload["endpoint_identity"]
+                .as_str()
+                .unwrap()
+                .starts_with("tui_ep_")
+        );
+        assert!(
+            get_tui.payload["object_generation"]
+                .as_str()
+                .unwrap()
+                .contains(":w1:p1:term_tui_1")
+        );
+        let old_tui_ref = get_tui.payload["data"]["terminal_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let old_tui_ep_gen = get_tui.payload["data"]["endpoint_generation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let read_tui =
+            execute_with_context(&args(&["read", &old_tui_ref, "--history"]), true, &ctx);
+        assert_eq!(read_tui.exit_code, exit_code::OK, "{}", read_tui.payload);
+        assert_eq!(read_tui.payload["runtime"], json!("tui"));
+        assert_eq!(
+            read_tui.payload["data"]["requested_source"],
+            json!("history")
+        );
+        assert_eq!(read_tui.payload["data"]["captured_source"], json!("recent"));
+        assert!(read_tui.stdout.contains("TUI_ONLY_LINE"));
+
+        let get_tmux = execute_with_context(&args(&["get", "tmux:%1"]), false, &ctx);
+        assert_eq!(get_tmux.exit_code, exit_code::OK, "{}", get_tmux.payload);
+        assert_eq!(get_tmux.payload["runtime"], json!("tmux"));
+        assert!(
+            get_tmux.payload["endpoint_identity"]
+                .as_str()
+                .unwrap()
+                .starts_with("tmux_ep_")
+        );
+        let tmux_ref = get_tmux.payload["data"]["terminal_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let read_tmux = execute_with_context(&args(&["read", &tmux_ref]), false, &ctx);
+        assert_eq!(read_tmux.exit_code, exit_code::OK, "{}", read_tmux.payload);
+        assert_eq!(read_tmux.payload["runtime"], json!("tmux"));
+        assert!(
+            read_tmux.payload["data"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("TMUX_ONLY_LINE")
+        );
+
+        let rex_canonical = format!(
+            "rex:{}/{}",
+            crate::rex_terminal::mock::SESSION_ID,
+            crate::rex_terminal::mock::BLOCK_ID
+        );
+        let get_rex = execute_with_context(&args(&["get", &rex_canonical]), false, &ctx);
+        assert_eq!(get_rex.exit_code, exit_code::OK, "{}", get_rex.payload);
+        assert_eq!(get_rex.payload["runtime"], json!("rex"));
+        assert!(
+            get_rex.payload["endpoint_identity"]
+                .as_str()
+                .unwrap()
+                .starts_with("rex_ep_")
+        );
+        assert!(
+            get_rex.payload["object_generation"]
+                .as_str()
+                .unwrap()
+                .starts_with("rexgen_")
+        );
+        let rex_ref = get_rex.payload["data"]["terminal_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let read_rex = execute_with_context(&args(&["read", &rex_ref]), true, &ctx);
+        assert_eq!(read_rex.exit_code, exit_code::OK, "{}", read_rex.payload);
+        assert_eq!(read_rex.payload["runtime"], json!("rex"));
+        assert!(
+            read_rex.payload["data"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("REX_ONLY_LINE")
+        );
+        assert!(read_rex.stdout.contains("REX_ONLY_LINE"));
+
+        // 3. Bare `hm search <query>` searches ONLY registered tmux/Rex endpoints —
+        //    ZERO Core or TUI body reads!
+        let core_rpcs_before = core_server.business_rpc_count();
+        let tui_reads_before = tui_server.read_rpc_count();
+        let bare_search =
+            execute_with_context(&args(&["search", "SHARED_LOCAL_NEEDLE"]), false, &ctx);
+        assert_eq!(
+            bare_search.exit_code,
+            exit_code::OK,
+            "{}",
+            bare_search.payload
+        );
+        assert_eq!(bare_search.payload["data"]["match_count"], json!(2));
+        let hit_targets: BTreeSet<&str> = bare_search.payload["data"]["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m.get("target").and_then(Value::as_str))
+            .collect();
+        assert!(hit_targets.contains("tmux:%1"));
+        assert!(hit_targets.contains(rex_canonical.as_str()));
+        assert_eq!(
+            core_server.business_rpc_count(),
+            core_rpcs_before,
+            "bare search must never read Core"
+        );
+        assert_eq!(
+            tui_server.read_rpc_count(),
+            tui_reads_before,
+            "bare search must never read TUI"
+        );
+
+        // Explicit selectors search TUI / tmux / Rex / Core as requested.
+        let search_tui =
+            execute_with_context(&args(&["search", "tui", "TUI_ONLY_LINE"]), false, &ctx);
+        assert_eq!(
+            search_tui.exit_code,
+            exit_code::OK,
+            "{}",
+            search_tui.payload
+        );
+        assert_eq!(search_tui.payload["runtime"], json!("tui"));
+        assert_eq!(search_tui.payload["data"]["match_count"], json!(1));
+        assert!(
+            search_tui.payload["endpoint_identity"]
+                .as_str()
+                .unwrap()
+                .starts_with("tui_ep_")
+        );
+
+        let search_tmux = execute_with_context(
+            &args(&["search", "work_tmux", "TMUX_ONLY_LINE"]),
+            false,
+            &ctx,
+        );
+        assert_eq!(
+            search_tmux.exit_code,
+            exit_code::OK,
+            "{}",
+            search_tmux.payload
+        );
+        assert_eq!(search_tmux.payload["data"]["match_count"], json!(1));
+
+        let search_rex =
+            execute_with_context(&args(&["search", "work_rex", "REX_ONLY_LINE"]), false, &ctx);
+        assert_eq!(
+            search_rex.exit_code,
+            exit_code::OK,
+            "{}",
+            search_rex.payload
+        );
+        assert_eq!(search_rex.payload["data"]["match_count"], json!(1));
+
+        // 4. TUI server restart (new socket inode -> new endpoint_generation):
+        //    `hm get <old_tui_ref>` and `hm read <old_tui_ref>` re-resolve with
+        //    `endpoint_generation_changed: true` and `previous_endpoint_generation`.
+        let restarted_tui_state = tui_server.state.lock().unwrap().clone();
+        let tui_staging = root.join("tui-restarted.sock");
+        let _restarted_tui =
+            FakeTuiServer::start_replacing(&tui_sock, &tui_staging, restarted_tui_state);
+        drop(tui_server);
+
+        let get_tui_after = execute_with_context(&args(&["get", &old_tui_ref]), false, &ctx);
+        assert_eq!(
+            get_tui_after.exit_code,
+            exit_code::OK,
+            "{}",
+            get_tui_after.payload
+        );
+        assert_eq!(
+            get_tui_after.payload["data"]["endpoint_generation_changed"],
+            json!(true)
+        );
+        assert_eq!(
+            get_tui_after.payload["data"]["previous_endpoint_generation"],
+            json!(old_tui_ep_gen)
+        );
+
+        // 5. `--on <device>` and `<device>/<target>` selector parsing & resolution:
+        //    returns stable `unsupported` (exit 3), preserves target namespace,
+        //    normalizes canonical `dev_<ULID>`, and performs ZERO local calls.
+        let core_rpcs_before_cross = core_server.business_rpc_count();
+        let tui_rpcs_before_cross = _restarted_tui.rpc_count();
+
+        let on_ulid_ls = execute_with_context(
+            &args(&["--on", "dev_01j9z000000000000000000001", "ls"]),
+            false,
+            &ctx,
+        );
+        assert_eq!(on_ulid_ls.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(on_ulid_ls.payload["code"], json!("unsupported"));
+        assert_eq!(on_ulid_ls.payload["fallback_allowed"], json!(false));
+        assert_eq!(
+            on_ulid_ls.payload["data"]["resolved_selector"]["device"],
+            json!("dev_01J9Z000000000000000000001")
+        );
+        assert_eq!(
+            on_ulid_ls.payload["data"]["resolved_selector"]["device_selector_kind"],
+            json!("device_id")
+        );
+        assert_eq!(
+            on_ulid_ls.payload["data"]["resolved_selector"]["selector_source"],
+            json!("flag_on")
+        );
+
+        let inline_short = execute_with_context(&args(&["get", "peer-box/t7"]), false, &ctx);
+        assert_eq!(inline_short.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(inline_short.payload["code"], json!("unsupported"));
+        assert_eq!(
+            inline_short.payload["data"]["resolved_selector"]["device"],
+            json!("peer-box")
+        );
+        assert_eq!(
+            inline_short.payload["data"]["resolved_selector"]["device_selector_kind"],
+            json!("device_name")
+        );
+        assert_eq!(
+            inline_short.payload["data"]["resolved_selector"]["selector_source"],
+            json!("inline_prefix")
+        );
+        assert_eq!(
+            inline_short.payload["data"]["resolved_selector"]["local_target"],
+            json!("t7")
+        );
+        assert_eq!(
+            inline_short.payload["data"]["resolved_selector"]["target_namespace"],
+            json!("short")
+        );
+
+        // `--on` must NOT rewrite `tui:w1:p1` into `core:*`.
+        let on_tui_read = execute_with_context(
+            &args(&["--on", "peer-box", "read", "tui:w1:p1"]),
+            false,
+            &ctx,
+        );
+        assert_eq!(on_tui_read.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(on_tui_read.payload["code"], json!("unsupported"));
+        assert_eq!(
+            on_tui_read.payload["data"]["resolved_selector"]["local_target"],
+            json!("tui:w1:p1")
+        );
+        assert_eq!(
+            on_tui_read.payload["data"]["resolved_selector"]["target_namespace"],
+            json!("tui")
+        );
+
+        let ls_device_slash = execute_with_context(&args(&["ls", "peer-box/"]), false, &ctx);
+        assert_eq!(
+            ls_device_slash.exit_code,
+            exit_code::PERMISSION_OR_UNSUPPORTED
+        );
+        assert_eq!(ls_device_slash.payload["code"], json!("unsupported"));
+        assert_eq!(
+            ls_device_slash.payload["data"]["resolved_selector"]["target_namespace"],
+            json!("all")
+        );
+
+        let search_inline = execute_with_context(
+            &args(&["search", "peer-box/core:t7", "needle"]),
+            false,
+            &ctx,
+        );
+        assert_eq!(
+            search_inline.exit_code,
+            exit_code::PERMISSION_OR_UNSUPPORTED
+        );
+        assert_eq!(search_inline.payload["code"], json!("unsupported"));
+        assert_eq!(
+            search_inline.payload["data"]["resolved_selector"]["target_namespace"],
+            json!("core")
+        );
+
+        assert_eq!(
+            core_server.business_rpc_count(),
+            core_rpcs_before_cross,
+            "cross-device calls must never touch local Core"
+        );
+        assert_eq!(
+            _restarted_tui.rpc_count(),
+            tui_rpcs_before_cross,
+            "cross-device calls must never touch local TUI"
+        );
+
+        drop(rex_mock);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_unified_mixed_endpoints_and_selector_failures_fail_closed() {
+        use fake_core::{
+            FakeCoreServer, FakeCoreState, full_readonly_methods, sample_t7_terminal,
+            temp_socket_dir,
+        };
+        use fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+        use std::collections::BTreeMap;
+
+        let root = temp_socket_dir("h12-fail");
+        let core_sock = root.join("core.sock");
+        let tui_sock = root.join("tui.sock");
+        let tui_str = tui_sock.to_string_lossy().into_owned();
+        let _core_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+
+        let core_server = FakeCoreServer::start(
+            &core_sock,
+            FakeCoreState {
+                core_id: "core_h12_fail_01".to_owned(),
+                methods: full_readonly_methods(),
+                terminals: vec![sample_t7_terminal(1_796_354_951_470)],
+                hidden_finished: 0,
+                screen_by_addr: vec![("t7".to_owned(), "hello\n".to_owned())],
+            },
+        );
+        let tui_server = FakeTuiServer::start(
+            &tui_sock,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_tui_1")],
+                read_text_by_pane: vec![("w1:p1".to_owned(), "tui text\n".to_owned())],
+            },
+        );
+
+        let mut tmux_map = BTreeMap::new();
+        tmux_map.insert(
+            "tmux_a".to_owned(),
+            root.join("tmux-a.sock").to_string_lossy().into_owned(),
+        );
+        tmux_map.insert(
+            "tmux_b".to_owned(),
+            root.join("tmux-b.sock").to_string_lossy().into_owned(),
+        );
+        tmux_map.insert(
+            "shared".to_owned(),
+            root.join("shared-tmux.sock").to_string_lossy().into_owned(),
+        );
+        let mut rex_map = BTreeMap::new();
+        rex_map.insert(
+            "rex_a".to_owned(),
+            root.join("rex-a.sock").to_string_lossy().into_owned(),
+        );
+        rex_map.insert(
+            "rex_b".to_owned(),
+            root.join("rex-b.sock").to_string_lossy().into_owned(),
+        );
+        rex_map.insert(
+            "shared".to_owned(),
+            root.join("shared-rex.sock").to_string_lossy().into_owned(),
+        );
+
+        let ctx = HmLocalCoreContext::for_unified(
+            TerminalsConfig {
+                tmux: tmux_map,
+                rex: rex_map,
+                remote_read_allowlist: BTreeMap::new(),
+            },
+            CoreEndpointConfig::Configured(core_sock.clone()),
+            TuiEndpointConfig::Configured(tui_sock.clone()),
+            None,
+        );
+
+        // Fetch one valid TUI ref first for stale/mixed-ref tests.
+        let baseline_tui = execute_with_context(&args(&["get", "tui:w1:p1"]), false, &ctx);
+        assert_eq!(baseline_tui.exit_code, exit_code::OK);
+        let valid_tui_ref = baseline_tui.payload["data"]["terminal_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let core_rpcs_before = core_server.business_rpc_count();
+        let tui_rpcs_before = tui_server.rpc_count();
+
+        // 1. Mixed endpoints and conflicting hints -> `invalid_target` (exit 2), ZERO backend calls.
+        let rex_sample = format!(
+            "rex:{}/{}",
+            crate::rex_terminal::mock::SESSION_ID,
+            crate::rex_terminal::mock::BLOCK_ID
+        );
+        for mixed_args in [
+            vec!["get", "--endpoint", "tui", "core:t7"],
+            vec!["read", "--endpoint", "core", "tui:w1:p1"],
+            vec!["read", "--endpoint", "tui", "t7"],
+            vec!["read", "--endpoint", "tmux_a", rex_sample.as_str()],
+            vec!["get", "--endpoint", "core", valid_tui_ref.as_str()],
+            vec!["read", "core:t7", "--expected-generation", "tuigen_1_2_3"],
+            vec![
+                "read",
+                "tui:w1:p1",
+                "--expected-generation",
+                "unix:1:2:3:core1",
+            ],
+            vec!["read", "tmux:%1", "--expected-generation", "rexgen_1_2_3"],
+            vec!["search", "--endpoint", "tui", "core:t7", "needle"],
+            vec!["search", "--endpoint", "core", "tui", "needle"],
+            vec!["ls", "tui:w1:p1"],
+            vec!["--on", "peer-box", "read", "peer-box/t7"],
+            vec!["--on", "dev_a", "get", "dev_b/tui:w1:p1"],
+            vec!["--on", "dev_a", "ls", "dev_b/"],
+            vec!["--on", "dev_a", "read", "w1:p1"],
+        ] {
+            let resp = execute_with_context(&args(&mixed_args), false, &ctx);
+            assert_eq!(
+                resp.exit_code,
+                exit_code::USAGE,
+                "expected exit 2 for mixed/invalid {mixed_args:?}, got {}",
+                resp.payload
+            );
+            assert_eq!(resp.payload["ok"], json!(false));
+            assert_eq!(resp.payload["code"], json!("invalid_target"));
+            assert_eq!(resp.payload["fallback_allowed"], json!(false));
+        }
+
+        // 2. Ambiguous endpoints (alias collision across tmux/rex, or multiple registered
+        //    tmux/rex endpoints without `--endpoint` or `terminal_ref`) -> `ambiguous_endpoint` (exit 1).
+        for ambig_args in [
+            vec!["ls", "shared"],
+            vec!["get", "tmux:%1"],
+            vec!["read", rex_sample.as_str()],
+        ] {
+            let resp = execute_with_context(&args(&ambig_args), false, &ctx);
+            assert_eq!(
+                resp.exit_code,
+                exit_code::FAILED,
+                "expected exit 1 (ambiguous_endpoint) for {ambig_args:?}, got {}",
+                resp.payload
+            );
+            assert_eq!(resp.payload["code"], json!("ambiguous_endpoint"));
+            assert_eq!(resp.payload["fallback_allowed"], json!(false));
+        }
+
+        // 3. Unregistered endpoint fails closed without touching Core or TUI.
+        let unreg_ls = execute_with_context(&args(&["ls", "nonexistent_ep"]), false, &ctx);
+        assert_eq!(unreg_ls.exit_code, exit_code::FAILED);
+        assert_eq!(unreg_ls.payload["code"], json!("endpoint_not_registered"));
+        assert_eq!(unreg_ls.payload["fallback_allowed"], json!(false));
+
+        // 4. Write verbs remain refused (`unsupported`, exit 3) on TUI/tmux/cross-device.
+        for write_args in [
+            vec!["send", "tui:w1:p1", "hi"],
+            vec!["keys", "tmux:%1", "Enter"],
+            vec!["--on", "peer-box", "send", "core:t7", "hi"],
+        ] {
+            let resp = execute_with_context(&args(&write_args), false, &ctx);
+            assert_eq!(resp.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+            assert_eq!(resp.payload["code"], json!("unsupported"));
+            assert_eq!(resp.payload["fallback_allowed"], json!(false));
+        }
+
+        assert_eq!(
+            core_server.business_rpc_count(),
+            core_rpcs_before,
+            "mixed/ambiguous/refused calls must never touch Core"
+        );
+        assert_eq!(
+            tui_server.rpc_count(),
+            tui_rpcs_before,
+            "mixed/ambiguous/refused calls must never touch TUI"
+        );
+
+        // 5. Stale TUI terminal_ref (wrong endpoint_identity and same-gen replaced terminal_id)
+        //    and strict `--expected-generation` mismatch fail closed.
+        let wrong_ep_tui_ref = valid_tui_ref.replace("tui_ep_", "tui_ep_0000000000000000");
+        let wrong_ep_tui_ref = {
+            let parts: Vec<&str> = valid_tui_ref.split('|').collect();
+            let _ = wrong_ep_tui_ref;
+            format!(
+                "{}|{}|tui_ep_0000000000000000|{}|{}|{}",
+                parts[0], parts[1], parts[3], parts[4], parts[5]
+            )
+        };
+        let stale_ep = execute_with_context(&args(&["get", &wrong_ep_tui_ref]), false, &ctx);
+        assert_eq!(stale_ep.exit_code, exit_code::FAILED);
+        assert_eq!(stale_ep.payload["code"], json!("stale_generation"));
+
+        let replaced_tid_ref = valid_tui_ref.replace("|term_tui_1", "|term_tui_old");
+        let stale_tid = execute_with_context(&args(&["read", &replaced_tid_ref]), false, &ctx);
+        assert_eq!(stale_tid.exit_code, exit_code::FAILED);
+        assert_eq!(stale_tid.payload["code"], json!("stale_target"));
+
+        // 6. Unreachable TUI socket fails closed (`herdr_tui_unreachable`, exit 5),
+        //    redacts raw socket path, and NEVER falls back to Core.
+        drop(tui_server);
+        let _ = std::fs::remove_file(&tui_sock);
+        let core_rpcs_before_tui_down = core_server.business_rpc_count();
+        let tui_down = execute_with_context(&args(&["ls", "tui"]), false, &ctx);
+        assert_eq!(tui_down.exit_code, exit_code::RUNTIME_UNAVAILABLE);
+        assert_eq!(tui_down.payload["code"], json!("herdr_tui_unreachable"));
+        assert_eq!(tui_down.payload["fallback_allowed"], json!(false));
+        assert!(!tui_down.stdout.contains(&tui_str));
+        assert_eq!(
+            core_server.business_rpc_count(),
+            core_rpcs_before_tui_down,
+            "unreachable TUI must never fall back to Core"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
