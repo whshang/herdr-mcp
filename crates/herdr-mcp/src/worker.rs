@@ -1795,14 +1795,199 @@ fn cancel_pairing_session(client: &Client, pairing: &CreatedPairing) -> Result<(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn remote_binary_argv0(remote_binary: Option<&str>) -> &str {
-    remote_binary.unwrap_or("herdr-mcp")
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedRemoteBinary {
+    argv0: String,
+    show_path_in_errors: bool,
+    cached_version: Option<String>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn build_remote_capability_probe_argv(remote_binary: Option<&str>) -> Vec<String> {
+fn parse_remote_home(stdout: &str) -> Option<String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.contains(['\r', '\n']) {
+        return None;
+    }
+    if trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let is_unix_abs = bytes.first() == Some(&b'/');
+    let is_windows_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    if !is_unix_abs && !is_windows_abs {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Canonical install locations matching `user_cli::user_cli_path` and
+/// `RuntimePaths` (`runtime/current/herdr-mcp`), falling back to `PATH`.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn default_remote_binary_candidates(remote_home: Option<&str>) -> Vec<String> {
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(home) = remote_home {
+        let bytes = home.as_bytes();
+        let is_unix_abs = bytes.first() == Some(&b'/');
+        let is_windows_abs = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/');
+        if is_unix_abs {
+            let base = home.trim_end_matches('/');
+            for rel in [
+                ".local/bin/herdr-mcp",
+                ".config/herdr-mcp/runtime/current/herdr-mcp",
+            ] {
+                let candidate = format!("{base}/{rel}");
+                if validate_remote_binary_path(&candidate).is_ok() {
+                    candidates.push(candidate);
+                }
+            }
+        } else if is_windows_abs {
+            let base = home.trim_end_matches(['\\', '/']);
+            for rel in [
+                r".config\herdr-mcp\runtime\current\herdr-mcp.exe",
+                r".local\bin\herdr-mcp.cmd",
+            ] {
+                let candidate = format!(r"{base}\{rel}");
+                if validate_remote_binary_path(&candidate).is_ok() {
+                    candidates.push(candidate);
+                }
+            }
+        }
+    }
+    candidates.push("herdr-mcp".to_owned());
+    candidates
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn remote_exec_error_detail(response: &RemoteExecResponse) -> &str {
+    if !response.stderr.trim().is_empty() {
+        response.stderr.trim()
+    } else if !response.stdout.trim().is_empty() {
+        response.stdout.trim()
+    } else {
+        "no diagnostic output"
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn is_missing_remote_binary_response(response: &RemoteExecResponse) -> bool {
+    let combined = format!("{}\n{}", response.stderr, response.stdout).to_ascii_lowercase();
+    if combined.contains("permission denied")
+        || combined.contains("os error 13")
+        || combined.contains("eacces")
+        || combined.contains("exec format error")
+        || combined.contains("os error 8")
+        || combined.contains("enoexec")
+        || combined.contains("is a directory")
+        || combined.contains("os error 21")
+    {
+        return false;
+    }
+    response.exit_code == Some(127)
+        || combined.contains("no such file or directory")
+        || combined.contains("os error 2")
+        || combined.contains("enoent")
+        || combined.contains("cannot find the file")
+        || combined.contains("cannot find the path")
+        || combined.contains("not found")
+        || combined.contains("spawn_failed")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn resolve_default_remote_binary(
+    channel: &dyn RemoteEnrollChannel,
+    machine: &str,
+) -> Result<ResolvedRemoteBinary, String> {
+    let home_request = RemoteExecRequest {
+        machine: machine.to_owned(),
+        argv: vec!["printenv".to_owned(), "HOME".to_owned()],
+        stdin: Vec::new(),
+        timeout_secs: HC_REMOTE_PROBE_TIMEOUT_SECS,
+    };
+    let home_response = channel.exec_remote(&home_request).map_err(|error| {
+        format!("cannot resolve remote HOME on '{machine}': {error} (no pairing was created)")
+    })?;
+    if home_response.timed_out {
+        return Err(format!(
+            "timed out resolving remote HOME on '{machine}' after {HC_REMOTE_PROBE_TIMEOUT_SECS}s (no pairing was created)"
+        ));
+    }
+    let remote_home = if home_response.exit_code == Some(0) {
+        parse_remote_home(&home_response.stdout)
+    } else {
+        None
+    };
+
+    let candidates = default_remote_binary_candidates(remote_home.as_deref());
+    let mut first_exec_error: Option<(String, String)> = None;
+    for candidate in &candidates {
+        let request = RemoteExecRequest {
+            machine: machine.to_owned(),
+            argv: build_remote_version_probe_argv(candidate),
+            stdin: Vec::new(),
+            timeout_secs: HC_REMOTE_PROBE_TIMEOUT_SECS,
+        };
+        let response = channel.exec_remote(&request).map_err(|error| {
+            format!(
+                "cannot probe remote '{candidate}' on '{machine}': {error} (no pairing was created)"
+            )
+        })?;
+        if response.timed_out {
+            return Err(format!(
+                "timed out probing remote '{candidate}' on '{machine}' after {HC_REMOTE_PROBE_TIMEOUT_SECS}s (no pairing was created)"
+            ));
+        }
+        if response.exit_code == Some(0) {
+            return Ok(ResolvedRemoteBinary {
+                argv0: candidate.clone(),
+                show_path_in_errors: candidate != "herdr-mcp",
+                cached_version: parse_remote_version(&response.stdout),
+            });
+        }
+        if !is_missing_remote_binary_response(&response) && first_exec_error.is_none() {
+            let detail = remote_exec_error_detail(&response);
+            let code = response
+                .exit_code
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "signal".to_owned());
+            first_exec_error = Some((
+                candidate.clone(),
+                format!("exited with code {code}: {detail}"),
+            ));
+        }
+    }
+
+    if let Some((candidate, detail)) = first_exec_error {
+        return Err(format!(
+            "cannot execute remote '{candidate}' on '{machine}' ({detail}) (no pairing was created)"
+        ));
+    }
+
+    let checked = candidates
+        .iter()
+        .map(|candidate| {
+            if candidate == "herdr-mcp" {
+                "PATH (`herdr-mcp`)".to_owned()
+            } else {
+                candidate.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "herdr-mcp not installed on '{machine}' (checked {checked}; install herdr-mcp on '{machine}' or pass --remote-binary <ABS_PATH>) (no pairing was created)"
+    ))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn build_remote_capability_probe_argv(remote_binary: &str) -> Vec<String> {
     vec![
-        remote_binary_argv0(remote_binary).to_owned(),
+        remote_binary.to_owned(),
         "--lang".to_owned(),
         "en".to_owned(),
         "worker".to_owned(),
@@ -1811,11 +1996,8 @@ fn build_remote_capability_probe_argv(remote_binary: Option<&str>) -> Vec<String
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn build_remote_version_probe_argv(remote_binary: Option<&str>) -> Vec<String> {
-    vec![
-        remote_binary_argv0(remote_binary).to_owned(),
-        "--version".to_owned(),
-    ]
+fn build_remote_version_probe_argv(remote_binary: &str) -> Vec<String> {
+    vec![remote_binary.to_owned(), "--version".to_owned()]
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -1857,7 +2039,7 @@ fn format_unsupported_remote_error(
 fn probe_remote_version(
     channel: &dyn RemoteEnrollChannel,
     machine: &str,
-    remote_binary: Option<&str>,
+    remote_binary: &str,
 ) -> Option<String> {
     let request = RemoteExecRequest {
         machine: machine.to_owned(),
@@ -1876,12 +2058,15 @@ fn probe_remote_version(
 fn probe_remote_connect_capability(
     channel: &dyn RemoteEnrollChannel,
     machine: &str,
-    remote_binary: Option<&str>,
+    resolved: &ResolvedRemoteBinary,
 ) -> Result<(), String> {
-    let binary_label = remote_binary_argv0(remote_binary);
+    let binary_label = resolved.argv0.as_str();
+    let binary_for_error = resolved
+        .show_path_in_errors
+        .then_some(resolved.argv0.as_str());
     let request = RemoteExecRequest {
         machine: machine.to_owned(),
-        argv: build_remote_capability_probe_argv(remote_binary),
+        argv: build_remote_capability_probe_argv(binary_label),
         stdin: Vec::new(),
         timeout_secs: HC_REMOTE_PROBE_TIMEOUT_SECS,
     };
@@ -1899,28 +2084,29 @@ fn probe_remote_connect_capability(
         if remote_help_supports_pairing_stdin(&response.stdout) {
             return Ok(());
         }
-        let version = probe_remote_version(channel, machine, remote_binary)
+        let version = resolved
+            .cached_version
+            .clone()
+            .or_else(|| probe_remote_version(channel, machine, binary_label))
             .unwrap_or_else(|| "unknown".to_owned());
         return Err(format_unsupported_remote_error(
             machine,
-            remote_binary,
+            binary_for_error,
             &version,
         ));
     }
-    if let Some(version) = probe_remote_version(channel, machine, remote_binary) {
+    if let Some(version) = resolved
+        .cached_version
+        .clone()
+        .or_else(|| probe_remote_version(channel, machine, binary_label))
+    {
         return Err(format_unsupported_remote_error(
             machine,
-            remote_binary,
+            binary_for_error,
             &version,
         ));
     }
-    let detail = if !response.stderr.trim().is_empty() {
-        response.stderr.trim()
-    } else if !response.stdout.trim().is_empty() {
-        response.stdout.trim()
-    } else {
-        "no diagnostic output"
-    };
+    let detail = remote_exec_error_detail(&response);
     Err(format!(
         "remote capability probe for '{binary_label}' on '{machine}' exited with code {}: {detail} (no pairing was created)",
         response
@@ -1932,13 +2118,13 @@ fn probe_remote_connect_capability(
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn build_remote_connect_argv(
-    remote_binary: Option<&str>,
+    remote_binary: &str,
     name: Option<&str>,
     pairing_via_relay: bool,
     isolated_config_dir: Option<&Path>,
 ) -> Vec<String> {
     let mut argv = vec![
-        remote_binary_argv0(remote_binary).to_owned(),
+        remote_binary.to_owned(),
         "worker".to_owned(),
         "connect".to_owned(),
         "--pairing-stdin".to_owned(),
@@ -2012,17 +2198,29 @@ where
         })
         .transpose()?;
 
-    // Check owner enrollment + serial lock + target machine health + remote capability BEFORE creating any pairing.
+    // Check owner enrollment + serial lock + target machine health + remote binary + capability BEFORE creating any pairing.
     let owner = resolve_owner(paths)?;
     let client = make_client(&owner.edge_origin)?;
     let _serial_lock = EnrollSerialLock::acquire(&paths.config_dir.join(ENROLL_LOCK_FILE))?;
     let machines = channel.list_machines()?;
     let target = resolve_online_hc_machine(&machines, machine)?;
-    probe_remote_connect_capability(channel, &target.name, remote_binary)?;
+    let resolved_binary = match remote_binary {
+        Some(explicit) => ResolvedRemoteBinary {
+            argv0: explicit.to_owned(),
+            show_path_in_errors: true,
+            cached_version: None,
+        },
+        None => resolve_default_remote_binary(channel, &target.name)?,
+    };
+    probe_remote_connect_capability(channel, &target.name, &resolved_binary)?;
 
     let pairing = request_pairing_creation(&owner, &client, ttl_seconds, name, recover_device_id)?;
-    let argv =
-        build_remote_connect_argv(remote_binary, name, pairing_via_relay, isolated_config_dir);
+    let argv = build_remote_connect_argv(
+        &resolved_binary.argv0,
+        name,
+        pairing_via_relay,
+        isolated_config_dir,
+    );
     let mut request = RemoteExecRequest {
         machine: target.name.clone(),
         argv,
@@ -12276,6 +12474,22 @@ mod pairing_via_relay_tests {
             .to_string(),
             recorded: recorded.clone(),
             handler: move |req: &RemoteExecRequest| {
+                if req.argv == ["printenv", "HOME"] {
+                    return Ok(RemoteExecResponse {
+                        exit_code: Some(1),
+                        timed_out: false,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
+                if req.argv.get(1..).map(|rest| rest == ["--version"]) == Some(true) {
+                    return Ok(RemoteExecResponse {
+                        exit_code: Some(0),
+                        timed_out: false,
+                        stdout: "herdr-mcp 1.4.2\ncontract epoch 6 / 72 tools\n".to_owned(),
+                        stderr: String::new(),
+                    });
+                }
                 if req
                     .argv
                     .get(1..)
@@ -12359,16 +12573,21 @@ mod pairing_via_relay_tests {
         assert!(!serialized_output.contains(TEST_DEVICE_SECRET));
 
         let calls = recorded.lock().unwrap();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 4);
         assert_eq!(calls[0].machine, "remote-box");
+        assert_eq!(calls[0].argv, vec!["printenv", "HOME"]);
+        assert!(calls[0].stdin.is_empty());
+        assert_eq!(calls[1].argv, vec!["herdr-mcp", "--version"]);
+        assert!(calls[1].stdin.is_empty());
+        assert_eq!(calls[2].machine, "remote-box");
         assert_eq!(
-            calls[0].argv,
+            calls[2].argv,
             vec!["herdr-mcp", "--lang", "en", "worker", "--help"]
         );
-        assert!(calls[0].stdin.is_empty());
-        assert_eq!(calls[1].machine, "remote-box");
+        assert!(calls[2].stdin.is_empty());
+        assert_eq!(calls[3].machine, "remote-box");
         assert_eq!(
-            calls[1].argv,
+            calls[3].argv,
             vec![
                 "herdr-mcp",
                 "worker",
@@ -12381,7 +12600,7 @@ mod pairing_via_relay_tests {
                 &remote_iso_dir.display().to_string(),
             ]
         );
-        let argv_joined = calls[1].argv.join(" ");
+        let argv_joined = calls[3].argv.join(" ");
         assert!(
             !argv_joined.contains(TEST_CODE)
                 && !argv_joined.contains(TEST_PAIRING_ID)
@@ -12389,7 +12608,7 @@ mod pairing_via_relay_tests {
             "pairing secrets must never appear in remote argv: {argv_joined}"
         );
         assert_eq!(
-            String::from_utf8(calls[1].stdin.clone()).unwrap(),
+            String::from_utf8(calls[3].stdin.clone()).unwrap(),
             format!("{expected_address}\n{TEST_CODE}\n")
         );
         assert_eq!(edge_state.pairings_created.load(Ordering::SeqCst), 1);
@@ -12460,6 +12679,22 @@ mod pairing_via_relay_tests {
             machines_json,
             recorded: recorded.clone(),
             handler: move |req: &RemoteExecRequest| {
+                if req.argv == ["printenv", "HOME"] {
+                    return Ok(RemoteExecResponse {
+                        exit_code: Some(1),
+                        timed_out: false,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
+                if req.argv.get(1..).map(|rest| rest == ["--version"]) == Some(true) {
+                    return Ok(RemoteExecResponse {
+                        exit_code: Some(0),
+                        timed_out: false,
+                        stdout: "herdr-mcp 1.4.2\ncontract epoch 6 / 72 tools\n".to_owned(),
+                        stderr: String::new(),
+                    });
+                }
                 if req
                     .argv
                     .get(1..)
@@ -12815,6 +13050,14 @@ mod pairing_via_relay_tests {
             .to_string(),
             recorded: recorded.clone(),
             handler: move |req: &RemoteExecRequest| {
+                if req.argv == ["printenv", "HOME"] {
+                    return Ok(RemoteExecResponse {
+                        exit_code: Some(1),
+                        timed_out: false,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
                 match req.argv.get(1..) {
                 Some([a, b, c, d])
                     if a == "--lang" && b == "en" && c == "worker" && d == "--help" =>
@@ -12897,13 +13140,16 @@ mod pairing_via_relay_tests {
         assert_eq!(edge_state.pairings_created.load(Ordering::SeqCst), 0);
         {
             let calls = recorded.lock().unwrap();
-            assert_eq!(calls.len(), 2);
+            assert_eq!(calls.len(), 3);
+            assert_eq!(calls[0].argv, vec!["printenv", "HOME"]);
+            assert_eq!(calls[1].argv, vec!["herdr-mcp", "--version"]);
             assert_eq!(
-                calls[0].argv,
+                calls[2].argv,
                 vec!["herdr-mcp", "--lang", "en", "worker", "--help"]
             );
-            assert_eq!(calls[1].argv, vec!["herdr-mcp", "--version"]);
-            assert!(calls[0].stdin.is_empty() && calls[1].stdin.is_empty());
+            assert!(
+                calls[0].stdin.is_empty() && calls[1].stdin.is_empty() && calls[2].stdin.is_empty()
+            );
         }
 
         // 3) Unsupported remote via --remote-binary probes that exact path and still creates 0 pairings.
@@ -12937,5 +13183,511 @@ mod pairing_via_relay_tests {
             vec![custom_old_bin, "--lang", "en", "worker", "--help"]
         );
         assert_eq!(calls[1].argv, vec![custom_old_bin, "--version"]);
+    }
+
+    /// user operator | Given a remote hc exec PATH lacking ~/.local/bin while herdr-mcp is installed under remote $HOME | When `worker enroll --on <machine>` runs without `--remote-binary` | Then it resolves the absolute installed binary path via argv-only probes and uses that exact path for capability probe and `worker connect --pairing-stdin`
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn user_operator_given_remote_path_lacking_local_bin_when_worker_enroll_runs_then_resolves_installed_absolute_binary_for_probe_and_connect()
+     {
+        let _env_lock = crate::test_env::lock();
+        let temp_root = env::temp_dir().join(format!(
+            "herdr-pa1-resolve-abs-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let owner_cfg_dir = temp_root.join("owner-config");
+        fs::create_dir_all(&owner_cfg_dir).unwrap();
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(temp_root.clone());
+
+        let _scoped_env = ScopedEnvGuard::set(&[
+            ("HOME", Some(temp_root.to_str().unwrap())),
+            ("HERDR_MCP_INSTANCE", None),
+            ("HERDR_MCP_CONFIG_DIR", None),
+            ("XDG_CONFIG_HOME", None),
+        ]);
+
+        let pki = TestPki::new("pa1-resolve-abs");
+        let edge_state = EnrollFakeEdgeState::new();
+        let edge_server =
+            start_enroll_fake_edge(pki.server_config("edge.test"), edge_state.clone());
+        let edge_origin = format!("https://edge.test:{}", edge_server.port);
+        let opts = test_client_options(&pki.ca_pem);
+
+        let owner_paths = RuntimePaths {
+            instance: InstanceId::default_instance(),
+            config_file: owner_cfg_dir.join("config.json"),
+            dev_state_dir: temp_root.join("owner-dev-state"),
+            herdr_socket: None,
+            config_dir: owner_cfg_dir.clone(),
+        };
+        let remote_home = "/Users/remote-user";
+        let local_bin = format!("{remote_home}/.local/bin/herdr-mcp");
+        let runtime_current_bin =
+            format!("{remote_home}/.config/herdr-mcp/runtime/current/herdr-mcp");
+
+        let make_owner = || {
+            let origin = edge_origin.clone();
+            move |_: &RuntimePaths| {
+                Ok(FleetLinkIdentity {
+                    edge_origin: origin,
+                    workstation_id: "dev_01OWNER0000000000000000000".to_owned(),
+                    credential: TEST_DEVICE_SECRET.to_owned(),
+                })
+            }
+        };
+        let make_client = || {
+            let opts_c = opts.clone();
+            move |_: &str| crate::worker_bootstrap::build_pairing_http_client(&opts_c)
+        };
+
+        // 1) PATH lookup fails, $HOME/.local/bin/herdr-mcp exists -> resolved absolute path used for probe and connect.
+        let recorded = Arc::new(Mutex::new(Vec::<RecordedExecCall>::new()));
+        let expected_local_bin = local_bin.clone();
+        let channel = FakeEnrollChannel {
+            machines_json: json!({
+                "machines": [
+                    { "id": "m-mac", "name": "macbook-remote", "state": "connected" }
+                ]
+            })
+            .to_string(),
+            recorded: recorded.clone(),
+            handler: move |req: &RemoteExecRequest| {
+                if req.argv == ["printenv", "HOME"] {
+                    return Ok(RemoteExecResponse {
+                        exit_code: Some(0),
+                        timed_out: false,
+                        stdout: format!("{remote_home}\n"),
+                        stderr: String::new(),
+                    });
+                }
+                let argv0 = req.argv.first().map(String::as_str).unwrap_or("");
+                if argv0 != expected_local_bin {
+                    return Ok(RemoteExecResponse {
+                        exit_code: Some(1),
+                        timed_out: false,
+                        stdout: String::new(),
+                        stderr: format!(
+                            "spawn_failed: cannot start {argv0}: No such file or directory (os error 2)"
+                        ),
+                    });
+                }
+                match req.argv.get(1..) {
+                    Some([flag]) if flag == "--version" => Ok(RemoteExecResponse {
+                        exit_code: Some(0),
+                        timed_out: false,
+                        stdout: "herdr-mcp 1.4.2\ncontract epoch 6 / 72 tools\n".to_owned(),
+                        stderr: String::new(),
+                    }),
+                    Some([a, b, c, d])
+                        if a == "--lang" && b == "en" && c == "worker" && d == "--help" =>
+                    {
+                        Ok(RemoteExecResponse {
+                            exit_code: Some(0),
+                            timed_out: false,
+                            stdout: crate::cli::worker_help().to_owned(),
+                            stderr: String::new(),
+                        })
+                    }
+                    Some(rest)
+                        if rest.starts_with(&["worker".to_owned(), "connect".to_owned()]) =>
+                    {
+                        Ok(RemoteExecResponse {
+                            exit_code: Some(0),
+                            timed_out: false,
+                            stdout: json!({
+                                "ok": true,
+                                "action": "worker_connect",
+                                "device_id": TEST_DEVICE_ID,
+                                "workstation_id": TEST_DEVICE_ID,
+                                "mode": "isolated",
+                                "pairing_consumed": true,
+                                "reused_existing_enrollment": false,
+                            })
+                            .to_string(),
+                            stderr: String::new(),
+                        })
+                    }
+                    other => panic!("unexpected remote argv: {other:?}"),
+                }
+            },
+        };
+
+        let result = enroll_worker_on_machine_with(
+            &owner_paths,
+            "macbook-remote",
+            300,
+            Some("macbook-remote"),
+            None,
+            false,
+            Some(Path::new("/tmp/remote-iso")),
+            None,
+            make_owner(),
+            make_client(),
+            &channel,
+        )
+        .expect("worker enroll must resolve $HOME/.local/bin/herdr-mcp when PATH lacks it");
+
+        assert_eq!(result["ok"], json!(true));
+        assert_eq!(edge_state.pairings_created.load(Ordering::SeqCst), 1);
+        {
+            let calls = recorded.lock().unwrap();
+            assert_eq!(calls.len(), 4);
+            assert_eq!(calls[0].argv, vec!["printenv", "HOME"]);
+            assert_eq!(calls[1].argv, vec![local_bin.as_str(), "--version"]);
+            assert_eq!(
+                calls[2].argv,
+                vec![local_bin.as_str(), "--lang", "en", "worker", "--help"]
+            );
+            assert_eq!(
+                calls[3].argv,
+                vec![
+                    local_bin.as_str(),
+                    "worker",
+                    "connect",
+                    "--pairing-stdin",
+                    "--name",
+                    "macbook-remote",
+                    "--isolated-config-dir",
+                    "/tmp/remote-iso",
+                ]
+            );
+            assert!(
+                calls[0].stdin.is_empty() && calls[1].stdin.is_empty() && calls[2].stdin.is_empty()
+            );
+            assert!(!calls[3].stdin.is_empty());
+        }
+
+        // 2) $HOME/.local/bin/herdr-mcp missing too -> falls through to runtime/current/herdr-mcp.
+        let recorded_rt = Arc::new(Mutex::new(Vec::<RecordedExecCall>::new()));
+        let expected_rt_bin = runtime_current_bin.clone();
+        let channel_rt = FakeEnrollChannel {
+            machines_json: json!({
+                "machines": [
+                    { "id": "m-mac", "name": "macbook-remote", "state": "connected" }
+                ]
+            })
+            .to_string(),
+            recorded: recorded_rt.clone(),
+            handler: move |req: &RemoteExecRequest| {
+                if req.argv == ["printenv", "HOME"] {
+                    return Ok(RemoteExecResponse {
+                        exit_code: Some(0),
+                        timed_out: false,
+                        stdout: format!("{remote_home}\n"),
+                        stderr: String::new(),
+                    });
+                }
+                let argv0 = req.argv.first().map(String::as_str).unwrap_or("");
+                if argv0 != expected_rt_bin {
+                    return Ok(RemoteExecResponse {
+                        exit_code: Some(1),
+                        timed_out: false,
+                        stdout: String::new(),
+                        stderr: format!(
+                            "spawn_failed: cannot start {argv0}: No such file or directory (os error 2)"
+                        ),
+                    });
+                }
+                match req.argv.get(1..) {
+                    Some([flag]) if flag == "--version" => Ok(RemoteExecResponse {
+                        exit_code: Some(0),
+                        timed_out: false,
+                        stdout: "herdr-mcp 1.4.2\ncontract epoch 6 / 72 tools\n".to_owned(),
+                        stderr: String::new(),
+                    }),
+                    Some([a, b, c, d])
+                        if a == "--lang" && b == "en" && c == "worker" && d == "--help" =>
+                    {
+                        Ok(RemoteExecResponse {
+                            exit_code: Some(0),
+                            timed_out: false,
+                            stdout: crate::cli::worker_help().to_owned(),
+                            stderr: String::new(),
+                        })
+                    }
+                    Some(rest)
+                        if rest.starts_with(&["worker".to_owned(), "connect".to_owned()]) =>
+                    {
+                        Ok(RemoteExecResponse {
+                            exit_code: Some(0),
+                            timed_out: false,
+                            stdout: json!({
+                                "ok": true,
+                                "action": "worker_connect",
+                                "device_id": TEST_DEVICE_ID,
+                                "workstation_id": TEST_DEVICE_ID,
+                                "mode": "isolated",
+                                "pairing_consumed": true,
+                                "reused_existing_enrollment": false,
+                            })
+                            .to_string(),
+                            stderr: String::new(),
+                        })
+                    }
+                    other => panic!("unexpected remote argv: {other:?}"),
+                }
+            },
+        };
+
+        let result_rt = enroll_worker_on_machine_with(
+            &owner_paths,
+            "macbook-remote",
+            300,
+            Some("macbook-remote"),
+            None,
+            false,
+            Some(Path::new("/tmp/remote-iso")),
+            None,
+            make_owner(),
+            make_client(),
+            &channel_rt,
+        )
+        .expect(
+            "worker enroll must fall back to $HOME/.config/herdr-mcp/runtime/current/herdr-mcp",
+        );
+
+        assert_eq!(result_rt["ok"], json!(true));
+        let calls_rt = recorded_rt.lock().unwrap();
+        assert_eq!(calls_rt.len(), 5);
+        assert_eq!(calls_rt[0].argv, vec!["printenv", "HOME"]);
+        assert_eq!(calls_rt[1].argv, vec![local_bin.as_str(), "--version"]);
+        assert_eq!(
+            calls_rt[2].argv,
+            vec![runtime_current_bin.as_str(), "--version"]
+        );
+        assert_eq!(
+            calls_rt[3].argv,
+            vec![
+                runtime_current_bin.as_str(),
+                "--lang",
+                "en",
+                "worker",
+                "--help"
+            ]
+        );
+        assert_eq!(calls_rt[4].argv[0], runtime_current_bin);
+    }
+
+    /// user operator | Given a remote machine where herdr-mcp is not installed anywhere or where only an outdated 1.4.1 exists under $HOME/.local/bin | When `worker enroll --on <machine>` runs without `--remote-binary` | Then missing returns a clear `herdr-mcp not installed` error and outdated reports the version/update hint, both with zero pairings created
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn user_operator_given_missing_or_outdated_remote_when_path_lacks_local_bin_then_fails_before_creating_pairing()
+     {
+        let _env_lock = crate::test_env::lock();
+        let temp_root = env::temp_dir().join(format!(
+            "herdr-pa1-not-installed-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let owner_cfg_dir = temp_root.join("owner-config");
+        fs::create_dir_all(&owner_cfg_dir).unwrap();
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(temp_root.clone());
+
+        let _scoped_env = ScopedEnvGuard::set(&[
+            ("HOME", Some(temp_root.to_str().unwrap())),
+            ("HERDR_MCP_INSTANCE", None),
+            ("HERDR_MCP_CONFIG_DIR", None),
+            ("XDG_CONFIG_HOME", None),
+        ]);
+
+        let pki = TestPki::new("pa1-not-installed");
+        let edge_state = EnrollFakeEdgeState::new();
+        let edge_server =
+            start_enroll_fake_edge(pki.server_config("edge.test"), edge_state.clone());
+        let edge_origin = format!("https://edge.test:{}", edge_server.port);
+        let opts = test_client_options(&pki.ca_pem);
+
+        let owner_paths = RuntimePaths {
+            instance: InstanceId::default_instance(),
+            config_file: owner_cfg_dir.join("config.json"),
+            dev_state_dir: temp_root.join("owner-dev-state"),
+            herdr_socket: None,
+            config_dir: owner_cfg_dir.clone(),
+        };
+        let remote_home = "/Users/fresh-host";
+        let local_bin = format!("{remote_home}/.local/bin/herdr-mcp");
+        let runtime_current_bin =
+            format!("{remote_home}/.config/herdr-mcp/runtime/current/herdr-mcp");
+
+        let make_owner = || {
+            let origin = edge_origin.clone();
+            move |_: &RuntimePaths| {
+                Ok(FleetLinkIdentity {
+                    edge_origin: origin,
+                    workstation_id: "dev_01OWNER0000000000000000000".to_owned(),
+                    credential: TEST_DEVICE_SECRET.to_owned(),
+                })
+            }
+        };
+        let make_client = || {
+            let opts_c = opts.clone();
+            move |_: &str| crate::worker_bootstrap::build_pairing_http_client(&opts_c)
+        };
+
+        // 1) None of the candidate locations exist -> clear "herdr-mcp not installed" error, 0 pairings.
+        let recorded = Arc::new(Mutex::new(Vec::<RecordedExecCall>::new()));
+        let channel_missing = FakeEnrollChannel {
+            machines_json: json!({
+                "machines": [
+                    { "id": "m-fresh", "name": "fresh-box", "state": "connected" }
+                ]
+            })
+            .to_string(),
+            recorded: recorded.clone(),
+            handler: move |req: &RemoteExecRequest| {
+                if req.argv == ["printenv", "HOME"] {
+                    return Ok(RemoteExecResponse {
+                        exit_code: Some(0),
+                        timed_out: false,
+                        stdout: format!("{remote_home}\n"),
+                        stderr: String::new(),
+                    });
+                }
+                let argv0 = req.argv.first().map(String::as_str).unwrap_or("");
+                Ok(RemoteExecResponse {
+                    exit_code: Some(1),
+                    timed_out: false,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "spawn_failed: cannot start {argv0}: No such file or directory (os error 2)"
+                    ),
+                })
+            },
+        };
+
+        let missing_err = enroll_worker_on_machine_with(
+            &owner_paths,
+            "fresh-box",
+            300,
+            None,
+            None,
+            false,
+            None,
+            None,
+            make_owner(),
+            make_client(),
+            &channel_missing,
+        )
+        .expect_err("missing remote herdr-mcp must fail before creating a pairing");
+        assert!(
+            missing_err.contains("herdr-mcp not installed on 'fresh-box'")
+                && missing_err.contains("no pairing was created"),
+            "expected clear not-installed error, got: {missing_err}"
+        );
+        assert_eq!(edge_state.pairings_created.load(Ordering::SeqCst), 0);
+        {
+            let calls = recorded.lock().unwrap();
+            assert_eq!(calls.len(), 4);
+            assert_eq!(calls[0].argv, vec!["printenv", "HOME"]);
+            assert_eq!(calls[1].argv, vec![local_bin.as_str(), "--version"]);
+            assert_eq!(
+                calls[2].argv,
+                vec![runtime_current_bin.as_str(), "--version"]
+            );
+            assert_eq!(calls[3].argv, vec!["herdr-mcp", "--version"]);
+            assert!(calls.iter().all(|call| call.stdin.is_empty()));
+        }
+
+        // 2) PATH lookup fails, but $HOME/.local/bin/herdr-mcp is outdated 1.4.1 -> reports version + update hint, 0 pairings.
+        let recorded_old = Arc::new(Mutex::new(Vec::<RecordedExecCall>::new()));
+        let expected_local_bin = local_bin.clone();
+        let channel_old = FakeEnrollChannel {
+            machines_json: json!({
+                "machines": [
+                    { "id": "m-old", "name": "macbookair-old", "state": "connected" }
+                ]
+            })
+            .to_string(),
+            recorded: recorded_old.clone(),
+            handler: move |req: &RemoteExecRequest| {
+                if req.argv == ["printenv", "HOME"] {
+                    return Ok(RemoteExecResponse {
+                        exit_code: Some(0),
+                        timed_out: false,
+                        stdout: format!("{remote_home}\n"),
+                        stderr: String::new(),
+                    });
+                }
+                let argv0 = req.argv.first().map(String::as_str).unwrap_or("");
+                if argv0 != expected_local_bin {
+                    return Ok(RemoteExecResponse {
+                        exit_code: Some(1),
+                        timed_out: false,
+                        stdout: String::new(),
+                        stderr: format!(
+                            "spawn_failed: cannot start {argv0}: No such file or directory (os error 2)"
+                        ),
+                    });
+                }
+                match req.argv.get(1..) {
+                    Some([flag]) if flag == "--version" => Ok(RemoteExecResponse {
+                        exit_code: Some(0),
+                        timed_out: false,
+                        stdout: "herdr-mcp 1.4.1\ncontract epoch 5 / 72 tools\n".to_owned(),
+                        stderr: String::new(),
+                    }),
+                    Some([a, b, c, d])
+                        if a == "--lang" && b == "en" && c == "worker" && d == "--help" =>
+                    {
+                        Ok(RemoteExecResponse {
+                            exit_code: Some(0),
+                            timed_out: false,
+                            stdout: "Herdr MCP device / worker management\n  herdr-mcp worker connect <pairing-address> [--name NAME]\n".to_owned(),
+                            stderr: String::new(),
+                        })
+                    }
+                    other => {
+                        panic!("unexpected remote exec after outdated capability probe: {other:?}")
+                    }
+                }
+            },
+        };
+
+        let outdated_err = enroll_worker_on_machine_with(
+            &owner_paths,
+            "macbookair-old",
+            300,
+            None,
+            None,
+            false,
+            None,
+            None,
+            make_owner(),
+            make_client(),
+            &channel_old,
+        )
+        .expect_err("outdated 1.4.1 installed under $HOME/.local/bin must fail with update hint");
+        assert!(
+            outdated_err.contains(&local_bin)
+                && outdated_err.contains("1.4.1")
+                && outdated_err.contains("--pairing-stdin")
+                && outdated_err.contains("herdr-mcp update apply")
+                && !outdated_err.contains("spawn_failed"),
+            "expected resolved absolute path + version + update hint, got: {outdated_err}"
+        );
+        assert_eq!(edge_state.pairings_created.load(Ordering::SeqCst), 0);
+        let calls_old = recorded_old.lock().unwrap();
+        assert_eq!(calls_old.len(), 3);
+        assert_eq!(calls_old[0].argv, vec!["printenv", "HOME"]);
+        assert_eq!(calls_old[1].argv, vec![local_bin.as_str(), "--version"]);
+        assert_eq!(
+            calls_old[2].argv,
+            vec![local_bin.as_str(), "--lang", "en", "worker", "--help"]
+        );
     }
 }
