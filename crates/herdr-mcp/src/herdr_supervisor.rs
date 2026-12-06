@@ -164,6 +164,58 @@ pub(crate) fn doctor_line() -> String {
     }
 }
 
+/// Read-only snapshot of on-disk Herdr supervisor artifacts (LaunchAgent plist
+/// and persisted `herdr-supervisor-state.json`). Never mutates launchd or state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SupervisorArtifactSnapshot {
+    pub(crate) label: &'static str,
+    pub(crate) plist_present: bool,
+    pub(crate) plist_owned: Option<bool>,
+    pub(crate) plist_error: Option<String>,
+    pub(crate) health_state: Option<String>,
+    pub(crate) desired_running: Option<bool>,
+    pub(crate) last_reason: Option<String>,
+    pub(crate) state_error: Option<String>,
+}
+
+pub(crate) fn live_loaded() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        platform::live_loaded()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+pub(crate) fn inspect_artifacts(
+    home: &std::path::Path,
+    config_dir: &std::path::Path,
+) -> SupervisorArtifactSnapshot {
+    #[cfg(target_os = "macos")]
+    {
+        platform::inspect_artifacts(home, config_dir)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (home, config_dir);
+        SupervisorArtifactSnapshot {
+            label: LABEL,
+            plist_present: false,
+            plist_owned: None,
+            plist_error: Some(format!(
+                "supervisor_not_applicable_on_{}",
+                std::env::consts::OS
+            )),
+            health_state: None,
+            desired_running: None,
+            last_reason: None,
+            state_error: None,
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn connector_ready() -> Result<bool, String> {
     platform::connector_ready()
@@ -459,6 +511,81 @@ mod platform {
                 child: None,
                 state: state.clone(),
             }
+        }
+    }
+
+    pub(super) fn live_loaded() -> Option<bool> {
+        is_loaded().ok()
+    }
+
+    pub(super) fn inspect_artifacts(home: &Path, config_dir: &Path) -> SupervisorArtifactSnapshot {
+        let plist_path = home
+            .join("Library/LaunchAgents")
+            .join(format!("{LABEL}.plist"));
+        let (plist_present, plist_owned, plist_error) = match fs::symlink_metadata(&plist_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (false, Some(false), None)
+            }
+            Err(error) => (
+                false,
+                None,
+                Some(format!(
+                    "cannot inspect supervisor plist {}: {error}",
+                    plist_path.display()
+                )),
+            ),
+            Ok(_) => match PlistValue::from_file(&plist_path) {
+                Ok(value) if value.as_dictionary().is_none() => (
+                    true,
+                    None,
+                    Some("supervisor plist root is not a dictionary".to_owned()),
+                ),
+                Ok(value) => {
+                    let owned = owned_config_root_from_plist(&value)
+                        .is_some_and(|owner_config| owner_config == config_dir);
+                    (true, Some(owned), None)
+                }
+                Err(error) => (
+                    true,
+                    None,
+                    Some(format!("cannot parse existing supervisor plist: {error}")),
+                ),
+            },
+        };
+        let state_path = config_dir.join("herdr-supervisor-state.json");
+        let (health_state, desired_running, last_reason, state_error) = match fs::read(&state_path)
+        {
+            Ok(bytes) => match serde_json::from_slice::<SupervisorState>(&bytes) {
+                Ok(state) => (
+                    Some(state.health_state),
+                    Some(state.desired_running),
+                    state.last_reason,
+                    None,
+                ),
+                Err(error) => (
+                    None,
+                    None,
+                    None,
+                    Some(format!("cannot parse Herdr supervisor state: {error}")),
+                ),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None, None, None),
+            Err(error) => (
+                None,
+                None,
+                None,
+                Some(format!("cannot read Herdr supervisor state: {error}")),
+            ),
+        };
+        SupervisorArtifactSnapshot {
+            label: LABEL,
+            plist_present,
+            plist_owned,
+            plist_error,
+            health_state,
+            desired_running,
+            last_reason,
+            state_error,
         }
     }
 

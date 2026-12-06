@@ -2032,6 +2032,60 @@ pub(super) fn doctor_status() -> Result<Value, String> {
     status(&paths)
 }
 
+pub(super) fn inspect_service_artifacts(
+    home: &Path,
+    config_dir: &Path,
+    instance: &InstanceId,
+) -> ServiceArtifactSnapshot {
+    let placeholder_bin = config_dir.join("runtime/current/herdr-mcp");
+    let placeholder_socket = config_dir.join("herdr.sock");
+    let paths = ServicePaths::for_values(
+        instance.clone(),
+        home.to_path_buf(),
+        config_dir.to_path_buf(),
+        placeholder_bin.clone(),
+        placeholder_bin,
+        placeholder_socket,
+    );
+    let (current_generation, current_target_present, current_target_error) =
+        match current_target(&paths) {
+            Ok(Some(target)) => (
+                generation_id_from_target(&target).map(str::to_owned),
+                true,
+                None,
+            ),
+            Ok(None) => (None, false, None),
+            Err(error) => (None, true, Some(error)),
+        };
+    match read_optional_bounded(&paths.plist, 256 * 1024)
+        .and_then(|bytes| describe_service(bytes.as_deref(), &paths))
+    {
+        Ok(descriptor) => ServiceArtifactSnapshot {
+            label: paths.service_label,
+            implementation: service_kind_name(&descriptor.kind),
+            host_owner_marker: descriptor
+                .env
+                .get(crate::single_host::SINGLE_HOST_OWNER_ENV_KEY)
+                .cloned(),
+            plist_generation: descriptor.env.get("HERDR_MCP_RUNTIME_GENERATION").cloned(),
+            current_generation,
+            current_target_present,
+            current_target_error,
+            plist_error: None,
+        },
+        Err(error) => ServiceArtifactSnapshot {
+            label: paths.service_label,
+            implementation: "unknown",
+            host_owner_marker: None,
+            plist_generation: None,
+            current_generation,
+            current_target_present,
+            current_target_error,
+            plist_error: Some(error),
+        },
+    }
+}
+
 pub(super) fn doctor_runtime_token() -> Result<Option<String>, String> {
     let paths = ServicePaths::discover()?;
     let bytes = read_optional_bounded(&paths.plist, 256 * 1024)?;
