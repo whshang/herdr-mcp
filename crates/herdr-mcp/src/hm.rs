@@ -1,4 +1,5 @@
-//! `hm` everyday terminal and workstation CLI entrypoint and output contract (H1-0).
+//! `hm` everyday terminal and workstation CLI entrypoint, output contract (H1-0),
+//! and local Core read-only verbs (H1-1: `ls`, `get`, `read`, `search`, `schema`, `status`).
 //!
 //! `hm` is not a second runtime binary. It is a symlink alias
 //! (`~/.local/bin/hm -> ~/.config/herdr-mcp/runtime/current/herdr-mcp`) that
@@ -10,16 +11,41 @@
 //!   JSON is the default when stdout is not a TTY, text otherwise.
 //! - `--help` / `-h` prints human-readable grouped help by default unless
 //!   `--json` is explicitly specified; `hm help` follows the TTY/piped rule.
+//! - Local Core read-only verbs reuse `core_terminal` (`list_endpoint_with_all`,
+//!   `resolve_single_terminal`, `handle_read`, `handle_search_single`,
+//!   `handle_search_endpoint`, `capabilities_json`) and `runtime_adapter`
+//!   (`resolve_herdr_core_socket_path`, `HerdrCoreClient`, `herdr_core_methods`,
+//!   `herdr_core_explicit_readonly_call`, `RuntimeCapabilities`,
+//!   `herdr_core_local_method_refusal`) with zero silent TUI fallback.
 //! - All errors reuse the existing `herdr-mcp` tool JSON response shape
 //!   (`ok`, `code`, `message`, `delivery_state`, `retryable`,
 //!   `fallback_allowed`, plus `next_step`) and map deterministically to exit
 //!   codes `0..=5`. `delivery_state == "unknown"` never exits `0`.
 //! - Outputs redact secret-like keys and raw socket paths before printing.
 
+use crate::config::Config;
+use crate::core_terminal::{self, CORE_BUILTIN_ALIAS, CORE_REF_PREFIX, CoreEndpointConfig};
+use crate::paths::RuntimePaths;
+use crate::progressive_skills::{CORE_STATUS_METHOD, TERMINAL_LIST_METHOD, TERMINAL_SEARCH_METHOD};
+use crate::runtime_adapter::{
+    self, EnvOverrides, HC_TERMINAL_READ_DEFAULT_LINES, HC_TERMINAL_READ_DEFAULT_MAX_BYTES,
+    HC_TERMINAL_READ_MAX_BYTES, HC_TERMINAL_READ_MAX_LINES, HerdrCoreClient, RuntimeBackend,
+    RuntimeBackendSelection, RuntimeCapabilities,
+};
+use crate::terminal_router::TERMINAL_OVERALL_DEADLINE;
+use crate::tmux_terminal::ReadSource;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Instant;
+
+const HM_SEARCH_MAX_QUERY_BYTES: usize = 512;
+const HM_SEARCH_DEFAULT_MAX_MATCHES: usize = 50;
+const HM_SEARCH_MAX_MATCHES: usize = 200;
+const HM_SEARCH_DEFAULT_MAX_PANES: usize = 25;
+const HM_SEARCH_MAX_PANES: usize = 50;
 
 pub mod exit_code {
     /// Success; valid empty queries and wait checkpoints also exit 0.
@@ -147,7 +173,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         alias: Some("terminal ls"),
         usage: "ls [--all] [selector]",
         summary: "list terminals (metadata only; no screen body)",
-        status: CommandStatus::Planned,
+        status: CommandStatus::Implemented,
         mutating: false,
         allows_on_device: true,
     },
@@ -157,7 +183,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         alias: Some("terminal get"),
         usage: "get <target>",
         summary: "show one terminal and its generation",
-        status: CommandStatus::Planned,
+        status: CommandStatus::Implemented,
         mutating: false,
         allows_on_device: true,
     },
@@ -177,7 +203,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         alias: Some("terminal read"),
         usage: "read <target> [--history]",
         summary: "print terminal screen or bounded scrollback",
-        status: CommandStatus::Planned,
+        status: CommandStatus::Implemented,
         mutating: false,
         allows_on_device: true,
     },
@@ -187,7 +213,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         alias: Some("terminal search"),
         usage: "search [selector] <query>",
         summary: "search terminal output (explicit selector for Core/TUI)",
-        status: CommandStatus::Planned,
+        status: CommandStatus::Implemented,
         mutating: false,
         allows_on_device: true,
     },
@@ -338,9 +364,9 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         group: CommandGroupId::More,
         name: "schema",
         alias: None,
-        usage: "schema",
+        usage: "schema [query]",
         summary: "print admitted backend method schema",
-        status: CommandStatus::Planned,
+        status: CommandStatus::Implemented,
         mutating: false,
         allows_on_device: true,
     },
@@ -370,7 +396,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         alias: None,
         usage: "status",
         summary: "show active runtime, backend, generation, and device health",
-        status: CommandStatus::Planned,
+        status: CommandStatus::Implemented,
         mutating: false,
         allows_on_device: true,
     },
@@ -754,6 +780,84 @@ pub struct HmResponse {
     pub stderr: String,
 }
 
+/// Injectable local Core endpoint context for `hm` read-only verbs (H1-1).
+///
+/// Reuses the same socket resolution path as `terminal_router::resolve_builtin_core_config`
+/// (`config.runtime.herdr_core_socket` -> `HC_SOCKET` -> `<XDG_STATE_HOME|~/.local/state>/herdr-core/<HC_SESSION|default>/<session>.sock`)
+/// without mutating config, service state, or falling back to TUI.
+#[derive(Debug, Clone)]
+pub(crate) struct HmLocalCoreContext {
+    pub(crate) core_config: CoreEndpointConfig,
+    pub(crate) backend_selection: Option<RuntimeBackendSelection>,
+    pub(crate) config_error: Option<String>,
+}
+
+impl HmLocalCoreContext {
+    pub(crate) fn from_process() -> Self {
+        let paths = match RuntimePaths::discover() {
+            Ok(paths) => paths,
+            Err(error) => {
+                return Self {
+                    core_config: CoreEndpointConfig::Unconfigured(error.clone()),
+                    backend_selection: None,
+                    config_error: Some(error),
+                };
+            }
+        };
+        let config = match Config::read_only_for_instance(&paths.config_file, &paths.instance) {
+            Ok((cfg, _)) => cfg,
+            Err(error) => {
+                return Self {
+                    core_config: CoreEndpointConfig::Unconfigured(error.clone()),
+                    backend_selection: None,
+                    config_error: Some(error),
+                };
+            }
+        };
+        let env = match EnvOverrides::from_process() {
+            Ok(env) => env,
+            Err(error) => {
+                return Self {
+                    core_config: CoreEndpointConfig::Unconfigured(error.clone()),
+                    backend_selection: None,
+                    config_error: Some(error),
+                };
+            }
+        };
+        let explicit = config.runtime_backend != RuntimeBackend::Tui
+            || config.runtime_herdr_core_socket.is_some();
+        let backend_selection =
+            runtime_adapter::resolve_backend_selection_with_env(Some(&config), explicit, &env).ok();
+        let resolved_socket = if config.runtime_herdr_core_socket.is_some() {
+            runtime_adapter::resolve_herdr_core_socket_path(Some(&config), &EnvOverrides::default())
+        } else {
+            runtime_adapter::resolve_herdr_core_socket_path(Some(&config), &env)
+        };
+        let core_config = match resolved_socket {
+            Ok(socket) => CoreEndpointConfig::Configured(socket),
+            Err(reason) => CoreEndpointConfig::Unconfigured(reason),
+        };
+        Self {
+            core_config,
+            backend_selection,
+            config_error: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_core_socket(socket_path: std::path::PathBuf) -> Self {
+        Self {
+            core_config: CoreEndpointConfig::Configured(socket_path.clone()),
+            backend_selection: Some(RuntimeBackendSelection {
+                backend: RuntimeBackend::HerdrCore,
+                source: "hm_test",
+                herdr_core_socket: Some(socket_path),
+            }),
+            config_error: None,
+        }
+    }
+}
+
 /// Top-level process entrypoint for `hm`.
 pub fn run(args: &[String], stdout_is_tty: bool) -> ExitCode {
     let response = execute(args, stdout_is_tty);
@@ -768,6 +872,23 @@ pub fn run(args: &[String], stdout_is_tty: bool) -> ExitCode {
 
 /// Pure, testable execution entrypoint for `hm`.
 pub fn execute(args: &[String], stdout_is_tty: bool) -> HmResponse {
+    execute_inner(args, stdout_is_tty, None)
+}
+
+#[cfg(test)]
+pub(crate) fn execute_with_context(
+    args: &[String],
+    stdout_is_tty: bool,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    execute_inner(args, stdout_is_tty, Some(ctx))
+}
+
+fn execute_inner(
+    args: &[String],
+    stdout_is_tty: bool,
+    injected_ctx: Option<&HmLocalCoreContext>,
+) -> HmResponse {
     let extracted = match extract_global_flags(args) {
         Ok(flags) => flags,
         Err(err) => {
@@ -827,6 +948,7 @@ pub fn execute(args: &[String], stdout_is_tty: bool) -> HmResponse {
         &extracted.positionals[1..],
         extracted.on_device.as_deref(),
         standard_format,
+        injected_ctx,
     )
 }
 
@@ -1044,6 +1166,7 @@ fn dispatch_verb(
     rest: &[String],
     on_device: Option<&str>,
     format: OutputFormat,
+    injected_ctx: Option<&HmLocalCoreContext>,
 ) -> HmResponse {
     if verb == "terminal" {
         let Some(subverb) = rest.first().map(String::as_str) else {
@@ -1062,21 +1185,22 @@ fn dispatch_verb(
         let Some(spec) = find_terminal_subverb_spec(subverb) else {
             return unknown_command_response(&format!("terminal {subverb}"), format);
         };
-        return dispatch_planned_spec(spec, &rest[1..], on_device, format);
+        return dispatch_spec(spec, &rest[1..], on_device, format, injected_ctx);
     }
 
     if let Some(spec) = find_spec(verb) {
-        return dispatch_planned_spec(spec, rest, on_device, format);
+        return dispatch_spec(spec, rest, on_device, format, injected_ctx);
     }
 
     unknown_command_response(verb, format)
 }
 
-fn dispatch_planned_spec(
+fn dispatch_spec(
     spec: &'static CommandSpec,
     rest: &[String],
     on_device: Option<&str>,
     format: OutputFormat,
+    injected_ctx: Option<&HmLocalCoreContext>,
 ) -> HmResponse {
     if on_device.is_some() && !spec.allows_on_device {
         let raw = json!({
@@ -1092,6 +1216,35 @@ fn dispatch_planned_spec(
         return project_tool_response(spec.name, on_device, raw, format);
     }
 
+    if spec.status == CommandStatus::Implemented {
+        let owned_ctx;
+        let ctx = match injected_ctx {
+            Some(ctx) => ctx,
+            None => {
+                owned_ctx = HmLocalCoreContext::from_process();
+                &owned_ctx
+            }
+        };
+        return match spec.name {
+            "ls" => handle_ls(rest, on_device, format, ctx),
+            "get" => handle_get(rest, on_device, format, ctx),
+            "read" => handle_read(rest, on_device, format, ctx),
+            "search" => handle_search(rest, on_device, format, ctx),
+            "schema" => handle_schema(rest, on_device, format, ctx),
+            "status" => handle_status(rest, on_device, format, ctx),
+            _ => planned_unsupported_response(spec, spec.name, on_device, format),
+        };
+    }
+
+    dispatch_planned_spec(spec, rest, on_device, format)
+}
+
+fn dispatch_planned_spec(
+    spec: &'static CommandSpec,
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+) -> HmResponse {
     // Validate subcommand groups first so typos produce exit 2 (`unknown_command` / `invalid_argument`).
     match spec.name {
         "file" => {
@@ -1355,6 +1508,1723 @@ fn unknown_command_response(name: &str, format: OutputFormat) -> HmResponse {
     project_tool_response(&sanitized, None, raw, format)
 }
 
+// ---------------------------------------------------------------------------
+// H1-1: Local Core read-only verbs (`ls`, `get`, `read`, `search`, `schema`, `status`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocalCoreTarget {
+    /// Local short address (`t7`) or explicit Core target (`core:t7`),
+    /// normalized to canonical `core:<address>` while retaining original raw text.
+    Target { raw: String, canonical: String },
+    /// Generation-bound opaque `core_ref_v1|...` reference validated by
+    /// `core_terminal::parse_core_terminal_ref`.
+    Ref { raw: String },
+}
+
+impl LocalCoreTarget {
+    fn raw(&self) -> &str {
+        match self {
+            Self::Target { raw, .. } | Self::Ref { raw } => raw,
+        }
+    }
+
+    fn insert_into_params(&self, params: &mut Map<String, Value>) {
+        match self {
+            Self::Target { canonical, .. } => {
+                params.insert("target".to_owned(), json!(canonical));
+            }
+            Self::Ref { raw } => {
+                params.insert("terminal_ref".to_owned(), json!(raw));
+            }
+        }
+    }
+}
+
+fn usage_error_response(
+    command: &str,
+    target: Option<&str>,
+    message: impl Into<String>,
+    next_step: impl Into<String>,
+    format: OutputFormat,
+) -> HmResponse {
+    let raw = json!({
+        "ok": false,
+        "code": "invalid_argument",
+        "runtime": "hm",
+        "delivery_state": "not_delivered",
+        "retryable": false,
+        "fallback_allowed": false,
+        "message": message.into(),
+        "next_step": next_step.into(),
+    });
+    project_tool_response(command, target, raw, format)
+}
+
+fn cross_device_unsupported_response(
+    command: &str,
+    target: Option<&str>,
+    format: OutputFormat,
+) -> HmResponse {
+    let raw = json!({
+        "ok": false,
+        "code": "cross_machine_unsupported",
+        "runtime": "hm",
+        "delivery_state": "not_delivered",
+        "retryable": false,
+        "fallback_allowed": false,
+        "message": format!(
+            "cross-device routing is not yet implemented for 'hm {command}'; local fallback is forbidden"
+        ),
+        "next_step": "Run against the local Core endpoint without '--on' or '<device>/' (cross-device read arrives in H1-5).",
+    });
+    project_tool_response(command, target, raw, format)
+}
+
+fn non_core_backend_unsupported_response(
+    command: &str,
+    target: &str,
+    format: OutputFormat,
+) -> HmResponse {
+    let raw = json!({
+        "ok": false,
+        "code": "unsupported",
+        "runtime": "hm",
+        "delivery_state": "not_delivered",
+        "retryable": false,
+        "fallback_allowed": false,
+        "message": format!(
+            "non-Core target '{}' is not implemented in this local Core read-only slice; no TUI fallback was attempted",
+            sanitize_for_message(target)
+        ),
+        "next_step": "Target a local Core terminal ('t7', 'core:t7', or 'core_ref_v1|...'); TUI/tmux/Rex routing arrives in H1-2.",
+    });
+    project_tool_response(command, Some(target), raw, format)
+}
+
+fn core_socket_from_context<'a>(
+    command: &str,
+    target: Option<&str>,
+    ctx: &'a HmLocalCoreContext,
+    format: OutputFormat,
+) -> Result<&'a Path, HmResponse> {
+    if let Some(error) = ctx.config_error.as_deref() {
+        let raw = json!({
+            "ok": false,
+            "code": "config_invalid",
+            "runtime": "core",
+            "delivery_state": "not_delivered",
+            "retryable": false,
+            "fallback_allowed": false,
+            "message": format!("cannot load local runtime configuration: {error}"),
+            "next_step": "Run 'herdr-mcp doctor' to inspect local configuration and active runtime ownership.",
+        });
+        return Err(project_tool_response(command, target, raw, format));
+    }
+    match &ctx.core_config {
+        CoreEndpointConfig::Configured(path) => Ok(path.as_path()),
+        CoreEndpointConfig::Unconfigured(reason) => {
+            let raw = json!({
+                "ok": false,
+                "code": "herdr_core_socket_unconfigured",
+                "runtime": "core",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "fallback_allowed": false,
+                "message": reason,
+                "next_step": "Configure runtime.herdr_core_socket, set HC_SOCKET, or start a local herdr-core session.",
+            });
+            Err(project_tool_response(command, target, raw, format))
+        }
+        CoreEndpointConfig::Disabled => {
+            let raw = json!({
+                "ok": false,
+                "code": "endpoint_not_registered",
+                "runtime": "core",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "fallback_allowed": false,
+                "message": "local Core endpoint is disabled in this context; no TUI fallback was attempted",
+            });
+            Err(project_tool_response(command, target, raw, format))
+        }
+    }
+}
+
+fn is_non_core_local_target(local: &str) -> bool {
+    local.starts_with("tui:")
+        || local.starts_with("tmux:")
+        || local.starts_with("rex:")
+        || local.starts_with("tui_ref_v1|")
+        || local.starts_with("tmux_ref_v1|")
+        || local.starts_with("rex_ref_v1|")
+        || local.starts_with("herdr_ref_")
+}
+
+fn parse_local_core_target(
+    command: &str,
+    raw: &str,
+    on_device: Option<&str>,
+    format: OutputFormat,
+) -> Result<LocalCoreTarget, HmResponse> {
+    let parsed = match ParsedTarget::parse(raw, on_device) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let raw_err = json!({
+                "ok": false,
+                "code": "invalid_target",
+                "runtime": "hm",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "fallback_allowed": false,
+                "message": err.message,
+                "next_step": err.next_step,
+            });
+            return Err(project_tool_response(
+                command,
+                Some(&err.raw),
+                raw_err,
+                format,
+            ));
+        }
+    };
+    if parsed.device.is_some() {
+        return Err(cross_device_unsupported_response(
+            command,
+            Some(&parsed.canonical),
+            format,
+        ));
+    }
+    if parsed.local.starts_with(CORE_REF_PREFIX) {
+        if let Err(err) = core_terminal::parse_core_terminal_ref(&parsed.local) {
+            let raw_err = json!({
+                "ok": false,
+                "code": "invalid_target",
+                "runtime": "core",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "fallback_allowed": false,
+                "message": err.message,
+                "next_step": "Pass a valid 6-segment core_ref_v1|core|<core_id>|<endpoint_generation>|<address>|<created_ms> returned by 'hm ls' or 'hm get'.",
+            });
+            return Err(project_tool_response(
+                command,
+                Some(&parsed.local),
+                raw_err,
+                format,
+            ));
+        }
+        return Ok(LocalCoreTarget::Ref { raw: parsed.local });
+    }
+    if is_non_core_local_target(&parsed.local) {
+        return Err(non_core_backend_unsupported_response(
+            command,
+            &parsed.local,
+            format,
+        ));
+    }
+    let canonical = if parsed.local.starts_with("core:") {
+        parsed.local.clone()
+    } else {
+        format!("core:{}", parsed.local)
+    };
+    if let Err(err) = core_terminal::parse_core_target(&canonical) {
+        let raw_err = json!({
+            "ok": false,
+            "code": "invalid_target",
+            "runtime": "core",
+            "delivery_state": "not_delivered",
+            "retryable": false,
+            "fallback_allowed": false,
+            "message": err.message,
+        });
+        return Err(project_tool_response(command, Some(raw), raw_err, format));
+    }
+    Ok(LocalCoreTarget::Target {
+        raw: parsed.local,
+        canonical,
+    })
+}
+
+fn parse_usize_flag(
+    command: &str,
+    flag: &str,
+    raw_value: &str,
+    min: usize,
+    max: usize,
+    format: OutputFormat,
+) -> Result<usize, HmResponse> {
+    match raw_value.parse::<usize>() {
+        Ok(value) if (min..=max).contains(&value) => Ok(value),
+        _ => Err(usage_error_response(
+            command,
+            None,
+            format!(
+                "invalid value '{}' for '{flag}': expected an integer in {min}..={max}",
+                sanitize_for_message(raw_value)
+            ),
+            format!("Pass an integer in {min}..={max} to '{flag}'."),
+            format,
+        )),
+    }
+}
+
+fn parse_expected_generation_flag(
+    command: &str,
+    raw_value: &str,
+    format: OutputFormat,
+) -> Result<String, HmResponse> {
+    let trimmed = raw_value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(usage_error_response(
+            command,
+            None,
+            "invalid '--expected-generation': must be 1..=256 non-whitespace, control-free characters",
+            "Pass an endpoint_generation or object_generation returned by 'hm ls' or 'hm get'.",
+            format,
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn sanitize_socket_in_value(value: Value, socket_path: &Path) -> Value {
+    let raw_socket = socket_path.to_string_lossy();
+    if raw_socket.is_empty() {
+        return value;
+    }
+    sanitize_socket_in_value_str(value, raw_socket.as_ref())
+}
+
+fn sanitize_socket_in_value_str(value: Value, raw_socket: &str) -> Value {
+    match value {
+        Value::String(text) if text.contains(raw_socket) => {
+            Value::String(text.replace(raw_socket, "<core-socket>"))
+        }
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, sanitize_socket_in_value_str(v, raw_socket)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| sanitize_socket_in_value_str(item, raw_socket))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// `hm ls [--all] [selector]` / `hm terminal ls [--all] [selector]`
+///
+/// Reuses `core_terminal::list_endpoint_with_all` (wrapping
+/// `runtime_adapter::herdr_core_explicit_readonly_call` for `CORE_TERMINALS_LIST_METHOD`)
+/// and `CoreTerminalRecord::to_list_json` to return metadata only (no screen body/preview).
+fn handle_ls(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    let mut show_all = false;
+    let mut selector: Option<String> = None;
+    let mut index = 0usize;
+    let mut after_double_dash = false;
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && arg == "--all" {
+            if show_all {
+                return usage_error_response(
+                    "ls",
+                    on_device,
+                    "duplicate '--all' flag",
+                    "Pass '--all' at most once.",
+                    format,
+                );
+            }
+            show_all = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') {
+            return usage_error_response(
+                "ls",
+                on_device,
+                format!("unknown option '{}' for 'hm ls'", sanitize_for_message(arg)),
+                "Usage: hm ls [--all] [selector]",
+                format,
+            );
+        }
+        if selector.is_some() {
+            return usage_error_response(
+                "ls",
+                on_device,
+                "too many positional arguments for 'hm ls'",
+                "Usage: hm ls [--all] [selector]",
+                format,
+            );
+        }
+        selector = Some(arg.to_owned());
+        index += 1;
+    }
+
+    let target_display = match selector.as_deref() {
+        None => {
+            if let Some(dev) = on_device {
+                return cross_device_unsupported_response("ls", Some(dev), format);
+            }
+            CORE_BUILTIN_ALIAS.to_owned()
+        }
+        Some(raw_sel) => {
+            let parsed = match ParsedTarget::parse(raw_sel, on_device) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    let raw_err = json!({
+                        "ok": false,
+                        "code": "invalid_target",
+                        "runtime": "hm",
+                        "delivery_state": "not_delivered",
+                        "retryable": false,
+                        "fallback_allowed": false,
+                        "message": err.message,
+                        "next_step": err.next_step,
+                    });
+                    return project_tool_response("ls", Some(&err.raw), raw_err, format);
+                }
+            };
+            if parsed.device.is_some() {
+                return cross_device_unsupported_response("ls", Some(&parsed.canonical), format);
+            }
+            if parsed.local == CORE_BUILTIN_ALIAS {
+                CORE_BUILTIN_ALIAS.to_owned()
+            } else if matches!(parsed.local.as_str(), "tui" | "tmux" | "rex")
+                || is_non_core_local_target(&parsed.local)
+            {
+                return non_core_backend_unsupported_response("ls", &parsed.local, format);
+            } else {
+                let raw_err = json!({
+                    "ok": false,
+                    "code": "endpoint_not_registered",
+                    "runtime": "hm",
+                    "delivery_state": "not_delivered",
+                    "retryable": false,
+                    "fallback_allowed": false,
+                    "message": format!(
+                        "unknown endpoint selector '{}': only local '{}' is available in this slice (no TUI fallback)",
+                        sanitize_for_message(&parsed.local),
+                        CORE_BUILTIN_ALIAS
+                    ),
+                    "next_step": "Run 'hm ls' or 'hm ls core' to list local Core terminals.",
+                });
+                return project_tool_response("ls", Some(&parsed.local), raw_err, format);
+            }
+        }
+    };
+
+    let socket_path = match core_socket_from_context("ls", Some(&target_display), ctx, format) {
+        Ok(path) => path,
+        Err(resp) => return resp,
+    };
+
+    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+    let all_param = show_all.then_some(true);
+    let listed = match core_terminal::list_endpoint_with_all(socket_path, all_param, deadline) {
+        Ok(listed) => listed,
+        Err(err) => {
+            let raw = sanitize_socket_in_value(err.into_json(TERMINAL_LIST_METHOD), socket_path);
+            return project_tool_response("ls", Some(&target_display), raw, format);
+        }
+    };
+
+    let terminals: Vec<Value> = listed
+        .terminals
+        .iter()
+        .map(|record| record.to_list_json(&listed.info))
+        .collect();
+    let count = terminals.len();
+    let raw = json!({
+        "ok": true,
+        "runtime": "core",
+        "fallback_allowed": false,
+        "endpoint_identity": listed.info.endpoint_identity,
+        "endpoint_generation": listed.info.endpoint_generation,
+        "core_name": listed.info.core_name,
+        "core_version": listed.info.version,
+        "protocol_generation": listed.info.protocol_generation,
+        "all": show_all,
+        "terminals": terminals,
+        "count": count,
+        "total_count": listed.total_count,
+        "truncated": listed.truncated,
+        "hidden_finished": listed.hidden_finished,
+        "metadata_only": true,
+        "capabilities": core_terminal::capabilities_json(),
+    });
+    project_tool_response("ls", Some(&target_display), raw, format)
+}
+
+/// `hm get <target> [--expected-generation <gen>]` / `hm terminal get <target>`
+///
+/// Reuses `core_terminal::resolve_single_terminal` (enforcing `core_ref_v1`
+/// generation checks, stale ref refusal, and Core restart re-resolution).
+fn handle_get(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    let mut raw_target: Option<String> = None;
+    let mut expected_generation: Option<String> = None;
+    let mut index = 0usize;
+    let mut after_double_dash = false;
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && arg == "--expected-generation" {
+            if expected_generation.is_some() {
+                return usage_error_response(
+                    "get",
+                    on_device,
+                    "duplicate '--expected-generation' flag",
+                    "Pass '--expected-generation' at most once.",
+                    format,
+                );
+            }
+            let Some(val) = rest.get(index + 1) else {
+                return usage_error_response(
+                    "get",
+                    on_device,
+                    "'--expected-generation' requires a value",
+                    "Usage: hm get <target> [--expected-generation <generation>]",
+                    format,
+                );
+            };
+            match parse_expected_generation_flag("get", val, format) {
+                Ok(parsed) => expected_generation = Some(parsed),
+                Err(resp) => return resp,
+            }
+            index += 2;
+            continue;
+        }
+        if !after_double_dash && let Some(val) = arg.strip_prefix("--expected-generation=") {
+            if expected_generation.is_some() {
+                return usage_error_response(
+                    "get",
+                    on_device,
+                    "duplicate '--expected-generation' flag",
+                    "Pass '--expected-generation' at most once.",
+                    format,
+                );
+            }
+            match parse_expected_generation_flag("get", val, format) {
+                Ok(parsed) => expected_generation = Some(parsed),
+                Err(resp) => return resp,
+            }
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') {
+            return usage_error_response(
+                "get",
+                on_device,
+                format!(
+                    "unknown option '{}' for 'hm get'",
+                    sanitize_for_message(arg)
+                ),
+                "Usage: hm get <target> [--expected-generation <generation>]",
+                format,
+            );
+        }
+        if raw_target.is_some() {
+            return usage_error_response(
+                "get",
+                on_device,
+                "too many positional arguments for 'hm get'",
+                "Usage: hm get <target> [--expected-generation <generation>]",
+                format,
+            );
+        }
+        raw_target = Some(arg.to_owned());
+        index += 1;
+    }
+
+    let Some(raw_target) = raw_target else {
+        if let Some(dev) = on_device {
+            return cross_device_unsupported_response("get", Some(dev), format);
+        }
+        return usage_error_response(
+            "get",
+            None,
+            "'hm get' requires a terminal target",
+            "Usage: hm get <target> (e.g. 'hm get t7', 'hm get core:t7', or 'hm get <terminal_ref>')",
+            format,
+        );
+    };
+
+    let target = match parse_local_core_target("get", &raw_target, on_device, format) {
+        Ok(target) => target,
+        Err(resp) => return resp,
+    };
+
+    let socket_path = match core_socket_from_context("get", Some(target.raw()), ctx, format) {
+        Ok(path) => path,
+        Err(resp) => return resp,
+    };
+
+    let mut params = Map::new();
+    target.insert_into_params(&mut params);
+    if let Some(expected) = expected_generation {
+        params.insert("expected_generation".to_owned(), json!(expected));
+    }
+
+    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+    let resolved = match core_terminal::resolve_single_terminal(socket_path, &params, deadline) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            let raw = sanitize_socket_in_value(
+                err.into_json(crate::progressive_skills::CORE_TERMINALS_GET_METHOD),
+                socket_path,
+            );
+            return project_tool_response("get", Some(target.raw()), raw, format);
+        }
+    };
+
+    let mut projected = resolved.record.to_list_json(&resolved.info);
+    if let Some(obj) = projected.as_object_mut() {
+        obj.insert("ok".to_owned(), json!(true));
+        obj.insert("fallback_allowed".to_owned(), json!(false));
+        obj.insert(
+            "object_generation".to_owned(),
+            json!(
+                resolved
+                    .record
+                    .object_generation(&resolved.info.endpoint_identity)
+            ),
+        );
+        obj.insert(
+            "endpoint_generation_changed".to_owned(),
+            json!(resolved.endpoint_generation_changed),
+        );
+        obj.insert(
+            "previous_endpoint_generation".to_owned(),
+            json!(resolved.previous_endpoint_generation),
+        );
+    }
+    project_tool_response("get", Some(target.raw()), projected, format)
+}
+
+/// `hm read <target> [--history] [--lines <n>] [--max-bytes <n>] [--expected-generation <gen>]`
+/// / `hm terminal read ...`
+///
+/// Reuses `core_terminal::handle_read` directly.
+fn handle_read(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    let mut raw_target: Option<String> = None;
+    let mut history = false;
+    let mut lines: Option<usize> = None;
+    let mut max_bytes: Option<usize> = None;
+    let mut expected_generation: Option<String> = None;
+    let mut index = 0usize;
+    let mut after_double_dash = false;
+
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash {
+            match arg {
+                "--history" => {
+                    if history {
+                        return usage_error_response(
+                            "read",
+                            on_device,
+                            "duplicate '--history' flag",
+                            "Pass '--history' at most once.",
+                            format,
+                        );
+                    }
+                    history = true;
+                    index += 1;
+                    continue;
+                }
+                "--lines" => {
+                    if lines.is_some() {
+                        return usage_error_response(
+                            "read",
+                            on_device,
+                            "duplicate '--lines' flag",
+                            "Pass '--lines' at most once.",
+                            format,
+                        );
+                    }
+                    let Some(val) = rest.get(index + 1) else {
+                        return usage_error_response(
+                            "read",
+                            on_device,
+                            "'--lines' requires an integer value",
+                            "Usage: hm read <target> [--history] [--lines <n>] [--max-bytes <n>]",
+                            format,
+                        );
+                    };
+                    match parse_usize_flag(
+                        "read",
+                        "--lines",
+                        val,
+                        1,
+                        HC_TERMINAL_READ_MAX_LINES as usize,
+                        format,
+                    ) {
+                        Ok(parsed) => lines = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 2;
+                    continue;
+                }
+                value if value.starts_with("--lines=") => {
+                    if lines.is_some() {
+                        return usage_error_response(
+                            "read",
+                            on_device,
+                            "duplicate '--lines' flag",
+                            "Pass '--lines' at most once.",
+                            format,
+                        );
+                    }
+                    match parse_usize_flag(
+                        "read",
+                        "--lines",
+                        &value["--lines=".len()..],
+                        1,
+                        HC_TERMINAL_READ_MAX_LINES as usize,
+                        format,
+                    ) {
+                        Ok(parsed) => lines = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 1;
+                    continue;
+                }
+                "--max-bytes" => {
+                    if max_bytes.is_some() {
+                        return usage_error_response(
+                            "read",
+                            on_device,
+                            "duplicate '--max-bytes' flag",
+                            "Pass '--max-bytes' at most once.",
+                            format,
+                        );
+                    }
+                    let Some(val) = rest.get(index + 1) else {
+                        return usage_error_response(
+                            "read",
+                            on_device,
+                            "'--max-bytes' requires an integer value",
+                            "Usage: hm read <target> [--history] [--lines <n>] [--max-bytes <n>]",
+                            format,
+                        );
+                    };
+                    match parse_usize_flag(
+                        "read",
+                        "--max-bytes",
+                        val,
+                        1,
+                        HC_TERMINAL_READ_MAX_BYTES,
+                        format,
+                    ) {
+                        Ok(parsed) => max_bytes = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 2;
+                    continue;
+                }
+                value if value.starts_with("--max-bytes=") => {
+                    if max_bytes.is_some() {
+                        return usage_error_response(
+                            "read",
+                            on_device,
+                            "duplicate '--max-bytes' flag",
+                            "Pass '--max-bytes' at most once.",
+                            format,
+                        );
+                    }
+                    match parse_usize_flag(
+                        "read",
+                        "--max-bytes",
+                        &value["--max-bytes=".len()..],
+                        1,
+                        HC_TERMINAL_READ_MAX_BYTES,
+                        format,
+                    ) {
+                        Ok(parsed) => max_bytes = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 1;
+                    continue;
+                }
+                "--expected-generation" => {
+                    if expected_generation.is_some() {
+                        return usage_error_response(
+                            "read",
+                            on_device,
+                            "duplicate '--expected-generation' flag",
+                            "Pass '--expected-generation' at most once.",
+                            format,
+                        );
+                    }
+                    let Some(val) = rest.get(index + 1) else {
+                        return usage_error_response(
+                            "read",
+                            on_device,
+                            "'--expected-generation' requires a value",
+                            "Usage: hm read <target> [--history] [--expected-generation <gen>]",
+                            format,
+                        );
+                    };
+                    match parse_expected_generation_flag("read", val, format) {
+                        Ok(parsed) => expected_generation = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 2;
+                    continue;
+                }
+                value if value.starts_with("--expected-generation=") => {
+                    if expected_generation.is_some() {
+                        return usage_error_response(
+                            "read",
+                            on_device,
+                            "duplicate '--expected-generation' flag",
+                            "Pass '--expected-generation' at most once.",
+                            format,
+                        );
+                    }
+                    match parse_expected_generation_flag(
+                        "read",
+                        &value["--expected-generation=".len()..],
+                        format,
+                    ) {
+                        Ok(parsed) => expected_generation = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return usage_error_response(
+                        "read",
+                        on_device,
+                        format!(
+                            "unknown option '{}' for 'hm read'",
+                            sanitize_for_message(other)
+                        ),
+                        "Usage: hm read <target> [--history] [--lines <n>] [--max-bytes <n>] [--expected-generation <gen>]",
+                        format,
+                    );
+                }
+                _ => {}
+            }
+        }
+        if raw_target.is_some() {
+            return usage_error_response(
+                "read",
+                on_device,
+                "too many positional arguments for 'hm read'",
+                "Usage: hm read <target> [--history]",
+                format,
+            );
+        }
+        raw_target = Some(arg.to_owned());
+        index += 1;
+    }
+
+    let Some(raw_target) = raw_target else {
+        if let Some(dev) = on_device {
+            return cross_device_unsupported_response("read", Some(dev), format);
+        }
+        return usage_error_response(
+            "read",
+            None,
+            "'hm read' requires a terminal target",
+            "Usage: hm read <target> [--history] (e.g. 'hm read t7' or 'hm read core:t7')",
+            format,
+        );
+    };
+
+    let target = match parse_local_core_target("read", &raw_target, on_device, format) {
+        Ok(target) => target,
+        Err(resp) => return resp,
+    };
+
+    let socket_path = match core_socket_from_context("read", Some(target.raw()), ctx, format) {
+        Ok(path) => path,
+        Err(resp) => return resp,
+    };
+
+    let mut params = Map::new();
+    target.insert_into_params(&mut params);
+    if let Some(expected) = expected_generation {
+        params.insert("expected_generation".to_owned(), json!(expected));
+    }
+    let source = if history {
+        ReadSource::History
+    } else {
+        ReadSource::Visible
+    };
+    let lines = lines.unwrap_or(HC_TERMINAL_READ_DEFAULT_LINES as usize);
+    let max_bytes = max_bytes.unwrap_or(HC_TERMINAL_READ_DEFAULT_MAX_BYTES);
+    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+
+    let raw = core_terminal::handle_read(
+        &ctx.core_config,
+        &params,
+        source,
+        lines,
+        max_bytes,
+        deadline,
+    );
+    let sanitized = sanitize_socket_in_value(raw, socket_path);
+    project_tool_response("read", Some(target.raw()), sanitized, format)
+}
+
+/// `hm search [selector] <query> [--history] [--case-sensitive] [--lines <n>] [--max-bytes <n>] [--max-matches <n>] [--max-panes <n>] [--expected-generation <gen>]`
+/// / `hm terminal search ...`
+///
+/// Enforces B1 G6 / H1-design §2: bare `hm search <query>` never implicitly
+/// searches Core or TUI; explicit `core`, `t7`, `core:t7`, or `core_ref_v1|...`
+/// routes through `core_terminal::handle_search_endpoint` / `handle_search_single`.
+fn handle_search(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    let mut positionals: Vec<String> = Vec::new();
+    let mut history = false;
+    let mut case_sensitive = false;
+    let mut lines: Option<usize> = None;
+    let mut max_bytes: Option<usize> = None;
+    let mut max_matches: Option<usize> = None;
+    let mut max_panes: Option<usize> = None;
+    let mut expected_generation: Option<String> = None;
+    let mut index = 0usize;
+    let mut after_double_dash = false;
+
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash {
+            match arg {
+                "--history" => {
+                    if history {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "duplicate '--history' flag",
+                            "Pass '--history' at most once.",
+                            format,
+                        );
+                    }
+                    history = true;
+                    index += 1;
+                    continue;
+                }
+                "--case-sensitive" => {
+                    if case_sensitive {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "duplicate '--case-sensitive' flag",
+                            "Pass '--case-sensitive' at most once.",
+                            format,
+                        );
+                    }
+                    case_sensitive = true;
+                    index += 1;
+                    continue;
+                }
+                "--lines" => {
+                    if lines.is_some() {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "duplicate '--lines' flag",
+                            "Pass '--lines' at most once.",
+                            format,
+                        );
+                    }
+                    let Some(val) = rest.get(index + 1) else {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "'--lines' requires an integer value",
+                            "Usage: hm search <selector> <query> [--history] [--lines <n>]",
+                            format,
+                        );
+                    };
+                    match parse_usize_flag(
+                        "search",
+                        "--lines",
+                        val,
+                        1,
+                        HC_TERMINAL_READ_MAX_LINES as usize,
+                        format,
+                    ) {
+                        Ok(parsed) => lines = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 2;
+                    continue;
+                }
+                value if value.starts_with("--lines=") => {
+                    if lines.is_some() {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "duplicate '--lines' flag",
+                            "Pass '--lines' at most once.",
+                            format,
+                        );
+                    }
+                    match parse_usize_flag(
+                        "search",
+                        "--lines",
+                        &value["--lines=".len()..],
+                        1,
+                        HC_TERMINAL_READ_MAX_LINES as usize,
+                        format,
+                    ) {
+                        Ok(parsed) => lines = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 1;
+                    continue;
+                }
+                "--max-bytes" => {
+                    if max_bytes.is_some() {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "duplicate '--max-bytes' flag",
+                            "Pass '--max-bytes' at most once.",
+                            format,
+                        );
+                    }
+                    let Some(val) = rest.get(index + 1) else {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "'--max-bytes' requires an integer value",
+                            "Usage: hm search <selector> <query> [--max-bytes <n>]",
+                            format,
+                        );
+                    };
+                    match parse_usize_flag(
+                        "search",
+                        "--max-bytes",
+                        val,
+                        1,
+                        HC_TERMINAL_READ_MAX_BYTES,
+                        format,
+                    ) {
+                        Ok(parsed) => max_bytes = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 2;
+                    continue;
+                }
+                value if value.starts_with("--max-bytes=") => {
+                    if max_bytes.is_some() {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "duplicate '--max-bytes' flag",
+                            "Pass '--max-bytes' at most once.",
+                            format,
+                        );
+                    }
+                    match parse_usize_flag(
+                        "search",
+                        "--max-bytes",
+                        &value["--max-bytes=".len()..],
+                        1,
+                        HC_TERMINAL_READ_MAX_BYTES,
+                        format,
+                    ) {
+                        Ok(parsed) => max_bytes = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 1;
+                    continue;
+                }
+                "--max-matches" => {
+                    if max_matches.is_some() {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "duplicate '--max-matches' flag",
+                            "Pass '--max-matches' at most once.",
+                            format,
+                        );
+                    }
+                    let Some(val) = rest.get(index + 1) else {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "'--max-matches' requires an integer value",
+                            "Usage: hm search <selector> <query> [--max-matches <n>]",
+                            format,
+                        );
+                    };
+                    match parse_usize_flag(
+                        "search",
+                        "--max-matches",
+                        val,
+                        1,
+                        HM_SEARCH_MAX_MATCHES,
+                        format,
+                    ) {
+                        Ok(parsed) => max_matches = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 2;
+                    continue;
+                }
+                value if value.starts_with("--max-matches=") => {
+                    if max_matches.is_some() {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "duplicate '--max-matches' flag",
+                            "Pass '--max-matches' at most once.",
+                            format,
+                        );
+                    }
+                    match parse_usize_flag(
+                        "search",
+                        "--max-matches",
+                        &value["--max-matches=".len()..],
+                        1,
+                        HM_SEARCH_MAX_MATCHES,
+                        format,
+                    ) {
+                        Ok(parsed) => max_matches = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 1;
+                    continue;
+                }
+                "--max-panes" => {
+                    if max_panes.is_some() {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "duplicate '--max-panes' flag",
+                            "Pass '--max-panes' at most once.",
+                            format,
+                        );
+                    }
+                    let Some(val) = rest.get(index + 1) else {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "'--max-panes' requires an integer value",
+                            "Usage: hm search <selector> <query> [--max-panes <n>]",
+                            format,
+                        );
+                    };
+                    match parse_usize_flag(
+                        "search",
+                        "--max-panes",
+                        val,
+                        1,
+                        HM_SEARCH_MAX_PANES,
+                        format,
+                    ) {
+                        Ok(parsed) => max_panes = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 2;
+                    continue;
+                }
+                value if value.starts_with("--max-panes=") => {
+                    if max_panes.is_some() {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "duplicate '--max-panes' flag",
+                            "Pass '--max-panes' at most once.",
+                            format,
+                        );
+                    }
+                    match parse_usize_flag(
+                        "search",
+                        "--max-panes",
+                        &value["--max-panes=".len()..],
+                        1,
+                        HM_SEARCH_MAX_PANES,
+                        format,
+                    ) {
+                        Ok(parsed) => max_panes = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 1;
+                    continue;
+                }
+                "--expected-generation" => {
+                    if expected_generation.is_some() {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "duplicate '--expected-generation' flag",
+                            "Pass '--expected-generation' at most once.",
+                            format,
+                        );
+                    }
+                    let Some(val) = rest.get(index + 1) else {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "'--expected-generation' requires a value",
+                            "Usage: hm search <target> <query> [--expected-generation <gen>]",
+                            format,
+                        );
+                    };
+                    match parse_expected_generation_flag("search", val, format) {
+                        Ok(parsed) => expected_generation = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 2;
+                    continue;
+                }
+                value if value.starts_with("--expected-generation=") => {
+                    if expected_generation.is_some() {
+                        return usage_error_response(
+                            "search",
+                            on_device,
+                            "duplicate '--expected-generation' flag",
+                            "Pass '--expected-generation' at most once.",
+                            format,
+                        );
+                    }
+                    match parse_expected_generation_flag(
+                        "search",
+                        &value["--expected-generation=".len()..],
+                        format,
+                    ) {
+                        Ok(parsed) => expected_generation = Some(parsed),
+                        Err(resp) => return resp,
+                    }
+                    index += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return usage_error_response(
+                        "search",
+                        on_device,
+                        format!(
+                            "unknown option '{}' for 'hm search'",
+                            sanitize_for_message(other)
+                        ),
+                        "Usage: hm search [selector] <query> [--history] [--case-sensitive]",
+                        format,
+                    );
+                }
+                _ => {}
+            }
+        }
+        positionals.push(arg.to_owned());
+        index += 1;
+    }
+
+    let (selector_raw, query) = match positionals.as_slice() {
+        [] => {
+            if let Some(dev) = on_device {
+                return cross_device_unsupported_response("search", Some(dev), format);
+            }
+            return usage_error_response(
+                "search",
+                None,
+                "'hm search' requires a selector and query",
+                "Usage: hm search <core|t7|core:t7|terminal_ref> <query>",
+                format,
+            );
+        }
+        [bare_query] => {
+            if let Some(dev) = on_device {
+                return cross_device_unsupported_response("search", Some(dev), format);
+            }
+            if bare_query.is_empty() || bare_query.len() > HM_SEARCH_MAX_QUERY_BYTES {
+                return usage_error_response(
+                    "search",
+                    None,
+                    format!("search query must be 1..={HM_SEARCH_MAX_QUERY_BYTES} bytes"),
+                    "Usage: hm search <core|t7|core:t7> <query>",
+                    format,
+                );
+            }
+            // Per B1 G6 & H1-design §2: bare `search` only searches registered
+            // tmux/Rex endpoints (H1-2) and NEVER implicitly searches Core or TUI.
+            let raw = json!({
+                "ok": false,
+                "code": "unsupported",
+                "runtime": "hm",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "fallback_allowed": false,
+                "message": "bare 'hm search <query>' only searches registered tmux/Rex endpoints (planned for H1-2) and never implicitly searches Core or TUI",
+                "next_step": "Pass an explicit Core selector, e.g. 'hm search core <query>' or 'hm search core:t7 <query>'.",
+            });
+            return project_tool_response("search", None, raw, format);
+        }
+        [selector, query] => (selector.as_str(), query.as_str()),
+        _ => {
+            return usage_error_response(
+                "search",
+                on_device,
+                "too many positional arguments for 'hm search'",
+                "Usage: hm search <selector> <query>",
+                format,
+            );
+        }
+    };
+
+    if query.is_empty() || query.len() > HM_SEARCH_MAX_QUERY_BYTES || query.contains('\0') {
+        return usage_error_response(
+            "search",
+            Some(selector_raw),
+            format!("search query must be 1..={HM_SEARCH_MAX_QUERY_BYTES} bytes without NUL bytes"),
+            "Pass a non-empty literal search query.",
+            format,
+        );
+    }
+
+    let source = if history {
+        ReadSource::History
+    } else {
+        ReadSource::Visible
+    };
+    let lines = lines.unwrap_or(HC_TERMINAL_READ_DEFAULT_LINES as usize);
+    let max_bytes = max_bytes.unwrap_or(HC_TERMINAL_READ_DEFAULT_MAX_BYTES);
+    let max_matches = max_matches.unwrap_or(HM_SEARCH_DEFAULT_MAX_MATCHES);
+    let max_panes = max_panes.unwrap_or(HM_SEARCH_DEFAULT_MAX_PANES);
+    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+
+    if selector_raw == CORE_BUILTIN_ALIAS {
+        if let Some(dev) = on_device {
+            return cross_device_unsupported_response("search", Some(dev), format);
+        }
+        if expected_generation.is_some() {
+            return usage_error_response(
+                "search",
+                Some(CORE_BUILTIN_ALIAS),
+                "'--expected-generation' is only supported for single-terminal search targets, not endpoint-wide 'core'",
+                "Pass a specific target like 'hm search core:t7 <query> --expected-generation <gen>'.",
+                format,
+            );
+        }
+        let socket_path =
+            match core_socket_from_context("search", Some(CORE_BUILTIN_ALIAS), ctx, format) {
+                Ok(path) => path,
+                Err(resp) => return resp,
+            };
+        let raw = core_terminal::handle_search_endpoint(
+            &ctx.core_config,
+            query,
+            case_sensitive,
+            source,
+            lines,
+            max_bytes,
+            max_matches,
+            max_panes,
+            deadline,
+            None,
+        );
+        let raw = promote_search_capability_refusal(raw);
+        let sanitized = sanitize_socket_in_value(raw, socket_path);
+        return project_tool_response("search", Some(CORE_BUILTIN_ALIAS), sanitized, format);
+    }
+
+    if matches!(selector_raw, "tui" | "tmux" | "rex") {
+        if let Some(dev) = on_device {
+            return cross_device_unsupported_response(
+                "search",
+                Some(&format!("{dev}/{selector_raw}")),
+                format,
+            );
+        }
+        return non_core_backend_unsupported_response("search", selector_raw, format);
+    }
+
+    let target = match parse_local_core_target("search", selector_raw, on_device, format) {
+        Ok(target) => target,
+        Err(resp) => return resp,
+    };
+    let socket_path = match core_socket_from_context("search", Some(target.raw()), ctx, format) {
+        Ok(path) => path,
+        Err(resp) => return resp,
+    };
+
+    let mut params = Map::new();
+    target.insert_into_params(&mut params);
+    if let Some(expected) = expected_generation {
+        params.insert("expected_generation".to_owned(), json!(expected));
+    }
+    let raw = core_terminal::handle_search_single(
+        &ctx.core_config,
+        &params,
+        query,
+        case_sensitive,
+        source,
+        lines,
+        max_bytes,
+        max_matches,
+        deadline,
+    );
+    let raw = promote_search_capability_refusal(raw);
+    let sanitized = sanitize_socket_in_value(raw, socket_path);
+    project_tool_response("search", Some(target.raw()), sanitized, format)
+}
+
+/// When a Core search read zero panes solely because the Core endpoint refused
+/// `terminal.read` with `runtime_capability_unsupported`, surface that refusal
+/// directly as a fail-closed capability error (exit 3) instead of an empty ok.
+fn promote_search_capability_refusal(raw: Value) -> Value {
+    let all_cap_unsupported = raw.get("ok").and_then(Value::as_bool) == Some(true)
+        && raw.get("searched_panes").and_then(Value::as_u64) == Some(0)
+        && raw
+            .get("errors")
+            .and_then(Value::as_array)
+            .is_some_and(|errors| {
+                !errors.is_empty()
+                    && errors.iter().all(|entry| {
+                        entry.get("code").and_then(Value::as_str)
+                            == Some("runtime_capability_unsupported")
+                    })
+            });
+    if !all_cap_unsupported {
+        return raw;
+    }
+    let message = raw
+        .get("errors")
+        .and_then(Value::as_array)
+        .and_then(|errors| errors.first())
+        .and_then(|entry| entry.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("herdr-core hello.methods did not advertise 'terminal.read'")
+        .to_owned();
+    let endpoint_identity = raw.get("endpoint_identity").cloned().unwrap_or(Value::Null);
+    let object_generation = raw.get("object_generation").cloned().unwrap_or(Value::Null);
+    json!({
+        "ok": false,
+        "code": "runtime_capability_unsupported",
+        "method": TERMINAL_SEARCH_METHOD,
+        "runtime": "core",
+        "endpoint_identity": endpoint_identity,
+        "object_generation": object_generation,
+        "delivery_state": "not_delivered",
+        "retryable": false,
+        "fallback_allowed": false,
+        "message": message,
+    })
+}
+
+/// `hm schema [query]`
+///
+/// Reuses `runtime_adapter::herdr_core_methods`, `RuntimeCapabilities::from_herdr_core_methods`,
+/// `runtime_adapter::herdr_core_local_method_refusal`, and `core_terminal::capabilities_json`
+/// to return an admitted backend projection (never blindly mirroring `hello.methods`).
+fn handle_schema(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    if let Some(dev) = on_device {
+        return cross_device_unsupported_response("schema", Some(dev), format);
+    }
+
+    let mut query: Option<String> = None;
+    let mut index = 0usize;
+    let mut after_double_dash = false;
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && arg == "--query" {
+            if query.is_some() {
+                return usage_error_response(
+                    "schema",
+                    None,
+                    "duplicate query argument for 'hm schema'",
+                    "Usage: hm schema [query]",
+                    format,
+                );
+            }
+            let Some(val) = rest.get(index + 1) else {
+                return usage_error_response(
+                    "schema",
+                    None,
+                    "'--query' requires a filter string",
+                    "Usage: hm schema [--query <filter>]",
+                    format,
+                );
+            };
+            query = Some(val.clone());
+            index += 2;
+            continue;
+        }
+        if !after_double_dash && let Some(val) = arg.strip_prefix("--query=") {
+            if query.is_some() {
+                return usage_error_response(
+                    "schema",
+                    None,
+                    "duplicate query argument for 'hm schema'",
+                    "Usage: hm schema [query]",
+                    format,
+                );
+            }
+            query = Some(val.to_owned());
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') {
+            return usage_error_response(
+                "schema",
+                None,
+                format!(
+                    "unknown option '{}' for 'hm schema'",
+                    sanitize_for_message(arg)
+                ),
+                "Usage: hm schema [query]",
+                format,
+            );
+        }
+        if query.is_some() {
+            return usage_error_response(
+                "schema",
+                None,
+                "too many positional arguments for 'hm schema'",
+                "Usage: hm schema [query]",
+                format,
+            );
+        }
+        query = Some(arg.to_owned());
+        index += 1;
+    }
+
+    let socket_path =
+        match core_socket_from_context("schema", Some(CORE_BUILTIN_ALIAS), ctx, format) {
+            Ok(path) => path,
+            Err(resp) => return resp,
+        };
+
+    let query_str = query.as_deref().unwrap_or("");
+    let client = HerdrCoreClient::new(socket_path);
+    let mut raw = runtime_adapter::herdr_core_methods(&client, query_str);
+    raw = sanitize_socket_in_value(raw, socket_path);
+
+    if raw.get("ok").and_then(Value::as_bool) != Some(true) {
+        return project_tool_response("schema", Some(CORE_BUILTIN_ALIAS), raw, format);
+    }
+
+    // Reconstruct the negotiated Core hello method set (when unfiltered) or
+    // compute admitted local refusal reasons and terminal capability projection.
+    let mut hello_methods = BTreeSet::new();
+    if let Some(methods) = raw.get_mut("methods").and_then(Value::as_array_mut) {
+        for entry in methods.iter_mut() {
+            let source = entry
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let method_name = entry
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if source == "herdr_core_hello" {
+                hello_methods.insert(method_name.clone());
+                if entry.get("forwardable").and_then(Value::as_bool) == Some(false)
+                    && let Some(obj) = entry.as_object_mut()
+                {
+                    obj.insert(
+                        "refusal_reason".to_owned(),
+                        json!("not on herdr_call read-only forwarding allowlist"),
+                    );
+                }
+            } else if let Some((capability, reason)) =
+                runtime_adapter::herdr_core_local_method_refusal(&method_name)
+                && let Some(obj) = entry.as_object_mut()
+            {
+                obj.insert("status".to_owned(), json!("unsupported"));
+                obj.insert("required_capability".to_owned(), json!(capability));
+                obj.insert("refusal_reason".to_owned(), json!(reason));
+            }
+        }
+    }
+
+    let endpoint_identity = raw
+        .get("herdr_core")
+        .and_then(|v| v.get("core_id"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let endpoint_generation = raw
+        .get("herdr_core")
+        .and_then(|v| v.get("target_ref"))
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    let capabilities = if query_str.is_empty() {
+        Some(RuntimeCapabilities::from_herdr_core_methods(&hello_methods).as_json())
+    } else {
+        None
+    };
+
+    if let Some(obj) = raw.as_object_mut() {
+        obj.insert("runtime".to_owned(), json!("herdr-core"));
+        obj.insert("fallback_allowed".to_owned(), json!(false));
+        obj.insert("endpoint_identity".to_owned(), endpoint_identity);
+        obj.insert("endpoint_generation".to_owned(), endpoint_generation);
+        obj.insert("query".to_owned(), json!(query_str));
+        obj.insert(
+            "terminal_capabilities".to_owned(),
+            core_terminal::capabilities_json(),
+        );
+        if let Some(caps) = capabilities {
+            obj.insert("runtime_capabilities".to_owned(), caps);
+        }
+    }
+
+    project_tool_response("schema", Some(CORE_BUILTIN_ALIAS), raw, format)
+}
+
+/// `hm status`
+///
+/// Reuses `runtime_adapter::herdr_core_explicit_readonly_call(..., CORE_STATUS_METHOD, ...)`
+/// (enforcing peer UID/PID, gen-1 `hello`, and `server.status` capability admission).
+/// Never reports unknown subsystems (e.g. Link health) as `ready`.
+fn handle_status(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    if let Some(dev) = on_device {
+        return cross_device_unsupported_response("status", Some(dev), format);
+    }
+    if let Some(unexpected) = rest.first() {
+        return usage_error_response(
+            "status",
+            None,
+            format!(
+                "unexpected argument '{}' for 'hm status'",
+                sanitize_for_message(unexpected)
+            ),
+            "Usage: hm status [--json]",
+            format,
+        );
+    }
+
+    let socket_path =
+        match core_socket_from_context("status", Some(CORE_BUILTIN_ALIAS), ctx, format) {
+            Ok(path) => path,
+            Err(resp) => return resp,
+        };
+
+    let selection = RuntimeBackendSelection {
+        backend: RuntimeBackend::HerdrCore,
+        source: ctx
+            .backend_selection
+            .as_ref()
+            .map(|sel| sel.source)
+            .unwrap_or("hm_local_core"),
+        herdr_core_socket: Some(socket_path.to_path_buf()),
+    };
+    let mut raw = runtime_adapter::herdr_core_explicit_readonly_call(
+        &selection,
+        None,
+        CORE_STATUS_METHOD,
+        &json!({}),
+    );
+    raw = sanitize_socket_in_value(raw, socket_path);
+
+    if raw.get("ok").and_then(Value::as_bool) != Some(true) {
+        return project_tool_response("status", Some(CORE_BUILTIN_ALIAS), raw, format);
+    }
+
+    // Strip raw socket path from `core` metadata so neither JSON nor text leaks it.
+    if let Some(core_obj) = raw.get_mut("core").and_then(Value::as_object_mut) {
+        core_obj.remove("socket_path");
+    }
+
+    let endpoint_identity = raw
+        .get("core")
+        .and_then(|v| v.get("core_id"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let endpoint_generation = raw
+        .get("core")
+        .and_then(|v| v.get("target_ref"))
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    let configured_backend = match ctx.backend_selection.as_ref() {
+        Some(sel) => json!({
+            "selected": sel.backend.as_str(),
+            "source": sel.source,
+            "fallback_allowed": false,
+        }),
+        None => json!({
+            "selected": "unknown",
+            "source": "unobserved",
+            "fallback_allowed": false,
+        }),
+    };
+
+    if let Some(obj) = raw.as_object_mut() {
+        obj.insert("endpoint_identity".to_owned(), endpoint_identity);
+        obj.insert("endpoint_generation".to_owned(), endpoint_generation);
+        obj.insert("core_status".to_owned(), json!("reachable"));
+        obj.insert("configured_backend".to_owned(), configured_backend);
+        // Never report unprobed subsystems as ready (H1-design §4).
+        obj.insert("link_health".to_owned(), json!("unknown"));
+        obj.insert("ready".to_owned(), json!(false));
+        obj.insert(
+            "readiness_note".to_owned(),
+            json!("local Core endpoint responded; Link/device/permission state is unknown in this local Core status check"),
+        );
+    }
+
+    project_tool_response("status", Some(CORE_BUILTIN_ALIAS), raw, format)
+}
+
 /// Project any `herdr-mcp` tool JSON response into the uniform `hm` output
 /// contract, compute its deterministic exit code, and render text or JSON.
 ///
@@ -1458,8 +3328,25 @@ fn normalize_payload(command: &str, target: Option<&str>, raw: Value) -> Value {
         .or_else(|| source.remove("target"))
         .unwrap_or(Value::Null);
 
-    let endpoint_identity = source.remove("endpoint_identity").unwrap_or(Value::Null);
-    let object_generation = source.remove("object_generation").unwrap_or(Value::Null);
+    let endpoint_identity = source
+        .remove("endpoint_identity")
+        .or_else(|| source.get("core").and_then(|v| v.get("core_id")).cloned())
+        .or_else(|| {
+            source
+                .get("herdr_core")
+                .and_then(|v| v.get("core_id"))
+                .cloned()
+        })
+        .unwrap_or(Value::Null);
+    let object_generation = source
+        .remove("object_generation")
+        .or_else(|| {
+            source
+                .get("identity")
+                .and_then(|v| v.get("object_generation"))
+                .cloned()
+        })
+        .unwrap_or(Value::Null);
 
     let retryable = if unknown_delivery {
         false
@@ -1578,6 +3465,8 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         "unsupported"
         | "runtime_capability_unsupported"
         | "capability_unsupported"
+        | "herdr_core_method_prohibited"
+        | "herdr_core_peer_uid_mismatch"
         | "confirmation_required"
         | "permission_denied"
         | "readonly"
@@ -1598,9 +3487,11 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         "delivery_unknown"
         | "uncertain_delivery"
         | "deadline_exceeded"
+        | "core_timeout"
         | "timeout"
         | "transport_interrupted"
         | "transport_error"
+        | "herdr_core_socket_error"
         | "connection_lost"
         | "response_lost"
         | "stream_interrupted"
@@ -1612,6 +3503,7 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "config_unavailable"
         | "config_invalid"
         | "active_runtime_unavailable"
+        | "herdr_core_unreachable"
         | "herdr_core_socket_unconfigured"
         | "herdr_core_windows_ipc_unverified"
         | "service_unavailable" => exit_code::RUNTIME_UNAVAILABLE,
@@ -1654,8 +3546,11 @@ fn default_next_step(code: &str, delivery_state: Option<&str>) -> String {
         "confirmation_required" => {
             "Re-run with '--confirm' only after verifying the target identity and generation.".to_owned()
         }
-        "stale_target" => {
-            "Re-fetch the current target identity and generation before retrying.".to_owned()
+        "stale_target" | "stale_generation" => {
+            "Re-fetch the current target identity and generation via 'hm ls' or 'hm get' before retrying.".to_owned()
+        }
+        "herdr_core_unreachable" | "herdr_core_socket_unconfigured" => {
+            "Start a local herdr-core session or verify HC_SOCKET / runtime.herdr_core_socket, then retry (no TUI fallback).".to_owned()
         }
         "invalid_target" => {
             "Use a local target like 't7', 'core:t7', 'tui:w1:p1', or '<device>/<target>' (or '--on <device> <target>').".to_owned()
@@ -1715,15 +3610,24 @@ fn render_payload(payload: &Value, format: OutputFormat) -> (String, String) {
         }
         OutputFormat::Text => {
             if payload.get("ok").and_then(Value::as_bool) == Some(true) {
-                if payload.get("command").and_then(Value::as_str) == Some("help") {
-                    return (render_help_text(payload), String::new());
-                }
-                let mut out = String::new();
-                if let Some(msg) = payload.get("message").and_then(Value::as_str) {
-                    out.push_str(msg);
-                    out.push('\n');
-                }
-                (out, String::new())
+                let text = match payload.get("command").and_then(Value::as_str) {
+                    Some("help") => render_help_text(payload),
+                    Some("ls") => render_ls_text(payload),
+                    Some("get") => render_get_text(payload),
+                    Some("read") => render_read_text(payload),
+                    Some("search") => render_search_text(payload),
+                    Some("schema") => render_schema_text(payload),
+                    Some("status") => render_status_text(payload),
+                    _ => {
+                        let mut out = String::new();
+                        if let Some(msg) = payload.get("message").and_then(Value::as_str) {
+                            out.push_str(msg);
+                            out.push('\n');
+                        }
+                        out
+                    }
+                };
+                (text, String::new())
             } else {
                 (String::new(), render_error_text(payload))
             }
@@ -1900,6 +3804,388 @@ fn render_help_text(payload: &Value) -> String {
     out
 }
 
+fn render_ls_text(payload: &Value) -> String {
+    let data = payload.get("data").and_then(Value::as_object);
+    let runtime = payload
+        .get("runtime")
+        .and_then(Value::as_str)
+        .unwrap_or("core");
+    let endpoint_id = payload
+        .get("endpoint_identity")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let endpoint_gen = data
+        .and_then(|d| d.get("endpoint_generation"))
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let terminals = data
+        .and_then(|d| d.get("terminals"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let total_count = data
+        .and_then(|d| d.get("total_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(terminals.len() as u64);
+    let hidden_finished = data
+        .and_then(|d| d.get("hidden_finished"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let truncated = data
+        .and_then(|d| d.get("truncated"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut out = format!(
+        "runtime={runtime} endpoint_identity={endpoint_id} endpoint_generation={endpoint_gen} terminals={}/{}\n",
+        terminals.len(),
+        total_count
+    );
+    if terminals.is_empty() {
+        out.push_str("(no terminals)\n");
+    } else {
+        for item in terminals {
+            let target = item.get("target").and_then(Value::as_str).unwrap_or("-");
+            let state = item.get("state").and_then(Value::as_str).unwrap_or("-");
+            let cwd = item.get("cwd").and_then(Value::as_str).unwrap_or("-");
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-");
+            let obj_gen = item
+                .get("identity")
+                .and_then(|id| id.get("object_generation"))
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            out.push_str(&format!(
+                "  {target}  state={state}  cwd={cwd}  title={title}  object_generation={obj_gen}\n"
+            ));
+        }
+    }
+    if hidden_finished > 0 {
+        out.push_str(&format!(
+            "note: {hidden_finished} finished terminal(s) hidden (pass '--all' to include)\n"
+        ));
+    }
+    if truncated {
+        out.push_str("note: list truncated at limit\n");
+    }
+    out
+}
+
+fn render_get_text(payload: &Value) -> String {
+    let data = payload.get("data").and_then(Value::as_object);
+    let requested = payload.get("target").and_then(Value::as_str).unwrap_or("-");
+    let canonical = data
+        .and_then(|d| d.get("target"))
+        .and_then(Value::as_str)
+        .unwrap_or(requested);
+    let runtime = payload
+        .get("runtime")
+        .and_then(Value::as_str)
+        .unwrap_or("core");
+    let endpoint_id = payload
+        .get("endpoint_identity")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let endpoint_gen = data
+        .and_then(|d| d.get("endpoint_generation"))
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let object_gen = payload
+        .get("object_generation")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let terminal_ref = data
+        .and_then(|d| d.get("terminal_ref"))
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let state = data
+        .and_then(|d| d.get("state"))
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let cwd = data
+        .and_then(|d| d.get("cwd"))
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let title = data
+        .and_then(|d| d.get("title"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("-");
+    let created_ms = data
+        .and_then(|d| d.get("created_ms"))
+        .and_then(Value::as_u64)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "-".to_owned());
+
+    let mut out = String::new();
+    out.push_str(&format!("target: {canonical}\n"));
+    if requested != canonical {
+        out.push_str(&format!("requested_target: {requested}\n"));
+    }
+    out.push_str(&format!("runtime: {runtime}\n"));
+    out.push_str(&format!("endpoint_identity: {endpoint_id}\n"));
+    out.push_str(&format!("endpoint_generation: {endpoint_gen}\n"));
+    if data
+        .and_then(|d| d.get("endpoint_generation_changed"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        let prev = data
+            .and_then(|d| d.get("previous_endpoint_generation"))
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        out.push_str(&format!(
+            "endpoint_generation_changed: true (previous: {prev})\n"
+        ));
+    }
+    out.push_str(&format!("object_generation: {object_gen}\n"));
+    out.push_str(&format!("terminal_ref: {terminal_ref}\n"));
+    out.push_str(&format!("state: {state}\n"));
+    out.push_str(&format!("cwd: {cwd}\n"));
+    out.push_str(&format!("title: {title}\n"));
+    out.push_str(&format!("created_ms: {created_ms}\n"));
+    out
+}
+
+fn render_read_text(payload: &Value) -> String {
+    let data = payload.get("data").and_then(Value::as_object);
+    let requested = payload.get("target").and_then(Value::as_str).unwrap_or("-");
+    let canonical = data
+        .and_then(|d| d.get("target"))
+        .and_then(Value::as_str)
+        .unwrap_or(requested);
+    let runtime = payload
+        .get("runtime")
+        .and_then(Value::as_str)
+        .unwrap_or("core");
+    let endpoint_id = payload
+        .get("endpoint_identity")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let object_gen = payload
+        .get("object_generation")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let status = data
+        .and_then(|d| d.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let lines = data
+        .and_then(|d| d.get("lines_returned"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let bytes = data
+        .and_then(|d| d.get("bytes_returned"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let text = data
+        .and_then(|d| d.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let mut out = format!(
+        "# target={canonical} requested={requested} runtime={runtime} endpoint_identity={endpoint_id} object_generation={object_gen} status={status} lines={lines} bytes={bytes}\n"
+    );
+    if data
+        .and_then(|d| d.get("endpoint_generation_changed"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        let prev = data
+            .and_then(|d| d.get("previous_endpoint_generation"))
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let curr = data
+            .and_then(|d| d.get("endpoint_generation"))
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        out.push_str(&format!(
+            "# note: endpoint_generation_changed=true previous={prev} current={curr}\n"
+        ));
+    }
+    out.push_str(text);
+    if !text.ends_with('\n') && !text.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+fn render_search_text(payload: &Value) -> String {
+    let data = payload.get("data").and_then(Value::as_object);
+    let runtime = payload
+        .get("runtime")
+        .and_then(Value::as_str)
+        .unwrap_or("core");
+    let endpoint_id = payload
+        .get("endpoint_identity")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let query = data
+        .and_then(|d| d.get("query"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let searched = data
+        .and_then(|d| d.get("searched_panes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let incomplete = data
+        .and_then(|d| d.get("incomplete"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let matches = data
+        .and_then(|d| d.get("matches"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut out = format!(
+        "runtime={runtime} endpoint_identity={endpoint_id} query=\"{query}\" matches={} searched_panes={searched} incomplete={incomplete}\n",
+        matches.len()
+    );
+    if data
+        .and_then(|d| d.get("endpoint_generation_changed"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        let prev = data
+            .and_then(|d| d.get("previous_endpoint_generation"))
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        out.push_str(&format!(
+            "note: endpoint_generation_changed=true (previous: {prev})\n"
+        ));
+    }
+    if matches.is_empty() {
+        out.push_str("(no matches)\n");
+    } else {
+        for hit in matches {
+            let target = hit.get("target").and_then(Value::as_str).unwrap_or("-");
+            let line_no = hit.get("line_number").and_then(Value::as_u64).unwrap_or(0);
+            let col = hit.get("column").and_then(Value::as_u64).unwrap_or(0);
+            let line = hit.get("line").and_then(Value::as_str).unwrap_or("");
+            out.push_str(&format!("  {target}:{line_no}:{col}: {line}\n"));
+        }
+    }
+    out
+}
+
+fn render_schema_text(payload: &Value) -> String {
+    let data = payload.get("data").and_then(Value::as_object);
+    let runtime = payload
+        .get("runtime")
+        .and_then(Value::as_str)
+        .unwrap_or("herdr-core");
+    let endpoint_id = payload
+        .get("endpoint_identity")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let endpoint_gen = data
+        .and_then(|d| d.get("endpoint_generation"))
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let methods = data
+        .and_then(|d| d.get("methods"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut out = format!(
+        "runtime={runtime} endpoint_identity={endpoint_id} endpoint_generation={endpoint_gen} methods={}\n",
+        methods.len()
+    );
+    if let Some(projection) = data
+        .and_then(|d| d.get("capability_projection"))
+        .and_then(Value::as_str)
+    {
+        out.push_str(&format!("projection: {projection}\n"));
+    }
+    for entry in methods {
+        let name = entry.get("method").and_then(Value::as_str).unwrap_or("-");
+        let route = entry.get("route").and_then(Value::as_str).unwrap_or("-");
+        let blocked = entry
+            .get("blocked_on_backend")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if blocked {
+            let reason = entry
+                .get("refusal_reason")
+                .and_then(Value::as_str)
+                .unwrap_or("blocked on backend");
+            out.push_str(&format!("  {name}  [{route}]  unsupported ({reason})\n"));
+        } else if entry.get("declared_only").and_then(Value::as_bool) == Some(true) {
+            let fwd = entry
+                .get("forwardable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let tag = if fwd { "forwardable" } else { "declared_only" };
+            out.push_str(&format!("  {name}  [{route}]  {tag}\n"));
+        } else {
+            out.push_str(&format!("  {name}  [{route}]  servable\n"));
+        }
+    }
+    out
+}
+
+fn render_status_text(payload: &Value) -> String {
+    let data = payload.get("data").and_then(Value::as_object);
+    let runtime = payload
+        .get("runtime")
+        .and_then(Value::as_str)
+        .unwrap_or("herdr-core");
+    let endpoint_id = payload
+        .get("endpoint_identity")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let endpoint_gen = data
+        .and_then(|d| d.get("endpoint_generation"))
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let version = data
+        .and_then(|d| d.get("core"))
+        .and_then(|c| c.get("version"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let proto_gen = data
+        .and_then(|d| d.get("core"))
+        .and_then(|c| c.get("protocol_generation"))
+        .and_then(Value::as_u64)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "-".to_owned());
+    let live = data
+        .and_then(|d| d.get("live_terminals"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let finished = data
+        .and_then(|d| d.get("finished_terminals"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let link_health = data
+        .and_then(|d| d.get("link_health"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let ready = data
+        .and_then(|d| d.get("ready"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut out = String::new();
+    out.push_str(&format!("runtime: {runtime}\n"));
+    out.push_str(&format!("endpoint_identity: {endpoint_id}\n"));
+    out.push_str(&format!("endpoint_generation: {endpoint_gen}\n"));
+    out.push_str(&format!(
+        "core_version: {version} (protocol_generation={proto_gen})\n"
+    ));
+    out.push_str(&format!(
+        "terminals: live={live} finished={finished} (global, not visibility-filtered)\n"
+    ));
+    out.push_str(&format!("link_health: {link_health}\n"));
+    out.push_str(&format!("ready: {ready}\n"));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1984,7 +4270,7 @@ mod tests {
         assert!(unknown.payload["next_step"].as_str().is_some());
 
         // 2. Not-yet-implemented planned verb -> code `unsupported`, exit 3 (piped JSON vs TTY text).
-        let planned_piped = execute(&args(&["read", "core:t7"]), false);
+        let planned_piped = execute(&args(&["send", "core:t7", "hi"]), false);
         assert_eq!(
             planned_piped.exit_code,
             exit_code::PERMISSION_OR_UNSUPPORTED
@@ -1999,7 +4285,7 @@ mod tests {
         );
         assert!(planned_piped.stderr.is_empty());
 
-        let planned_tty = execute(&args(&["ls"]), true);
+        let planned_tty = execute(&args(&["doctor"]), true);
         assert_eq!(planned_tty.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
         assert_eq!(planned_tty.format, OutputFormat::Text);
         assert!(planned_tty.stdout.is_empty());
@@ -2083,5 +4369,779 @@ mod tests {
         );
         assert!(projected_unknown.stderr.contains("delivery_state: unknown"));
         assert!(!projected_unknown.stderr.contains("secret-do-not-leak"));
+    }
+
+    #[cfg(unix)]
+    mod fake_core {
+        use super::*;
+        use std::io::{BufRead, BufReader, ErrorKind, Write};
+        use std::os::unix::net::UnixListener;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::thread::{self, JoinHandle};
+        use std::time::Duration;
+
+        #[derive(Debug, Clone)]
+        pub struct FakeCoreState {
+            pub core_id: String,
+            pub methods: Vec<String>,
+            pub terminals: Vec<Value>,
+            pub hidden_finished: u64,
+            pub screen_by_addr: Vec<(String, String)>,
+        }
+
+        pub struct FakeCoreServer {
+            pub state: Arc<Mutex<FakeCoreState>>,
+            pub business_rpcs: Arc<AtomicUsize>,
+            shutdown: Arc<AtomicBool>,
+            handle: Option<JoinHandle<()>>,
+        }
+
+        impl FakeCoreServer {
+            pub fn start(socket_path: &Path, state: FakeCoreState) -> Self {
+                let listener = UnixListener::bind(socket_path).expect("bind fake core socket");
+                Self::from_listener(listener, state)
+            }
+
+            /// Atomically replace an existing socket at `socket_path` by binding
+            /// a sibling path first (guaranteeing a distinct inode) and renaming
+            /// it over `socket_path`, simulating a real Core daemon restart.
+            pub fn start_replacing(
+                socket_path: &Path,
+                staging_path: &Path,
+                state: FakeCoreState,
+            ) -> Self {
+                let _ = std::fs::remove_file(staging_path);
+                let listener = UnixListener::bind(staging_path).expect("bind staging core socket");
+                std::fs::rename(staging_path, socket_path)
+                    .expect("rename staging core socket over original path");
+                Self::from_listener(listener, state)
+            }
+
+            fn from_listener(listener: UnixListener, state: FakeCoreState) -> Self {
+                listener
+                    .set_nonblocking(true)
+                    .expect("set fake core listener nonblocking");
+                let state = Arc::new(Mutex::new(state));
+                let business_rpcs = Arc::new(AtomicUsize::new(0));
+                let shutdown = Arc::new(AtomicBool::new(false));
+
+                let state_bg = Arc::clone(&state);
+                let business_bg = Arc::clone(&business_rpcs);
+                let shutdown_bg = Arc::clone(&shutdown);
+
+                let handle = thread::spawn(move || {
+                    while !shutdown_bg.load(Ordering::SeqCst) {
+                        let mut stream = match listener.accept() {
+                            Ok((stream, _)) => stream,
+                            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(5));
+                                continue;
+                            }
+                            Err(_) => break,
+                        };
+                        let _ = stream.set_nonblocking(false);
+                        let Ok(cloned) = stream.try_clone() else {
+                            continue;
+                        };
+                        let mut reader = BufReader::new(cloned);
+                        loop {
+                            let mut line = String::new();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+                                break;
+                            };
+                            let id = req.get("id").cloned().unwrap_or(json!(1));
+                            let method = req
+                                .get("method")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+                            let snapshot = state_bg.lock().unwrap().clone();
+                            let reply = if method == "hello" {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "generation": crate::runtime_adapter::HERDR_CORE_PROTOCOL_GENERATION,
+                                        "version": "0.1.25",
+                                        "framed": false,
+                                        "core": {
+                                            "id": snapshot.core_id,
+                                            "name": "fake-core",
+                                        },
+                                        "methods": snapshot.methods,
+                                        "features": ["osc7501"],
+                                    }
+                                })
+                            } else {
+                                business_bg.fetch_add(1, Ordering::SeqCst);
+                                match method {
+                                    "server.status" => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "pid": std::process::id(),
+                                            "uptime_ms": 42_000,
+                                            "live": snapshot.terminals.len(),
+                                            "finished": snapshot.hidden_finished,
+                                        }
+                                    }),
+                                    "terminal.list" => {
+                                        let include_all = params
+                                            .get("all")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        let terminals: Vec<Value> = snapshot
+                                            .terminals
+                                            .iter()
+                                            .filter(|t| {
+                                                include_all
+                                                    || t.get("state").and_then(Value::as_str)
+                                                        != Some("finished")
+                                            })
+                                            .cloned()
+                                            .collect();
+                                        let hidden = if include_all {
+                                            0
+                                        } else {
+                                            snapshot.hidden_finished
+                                        };
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "terminals": terminals,
+                                                "hidden_finished": hidden,
+                                                "machines": [],
+                                            }
+                                        })
+                                    }
+                                    "terminal.get" => {
+                                        let target = params
+                                            .get("terminal")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        if let Some(found) = snapshot.terminals.iter().find(|t| {
+                                            t.get("address").and_then(Value::as_str) == Some(target)
+                                        }) {
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": found,
+                                            })
+                                        } else {
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": {
+                                                    "code": -32004,
+                                                    "message": format!("terminal '{target}' not found"),
+                                                    "data": { "kind": "not_found" },
+                                                }
+                                            })
+                                        }
+                                    }
+                                    "terminal.read" => {
+                                        let target = params
+                                            .get("terminal")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        if let Some((_, body)) = snapshot
+                                            .screen_by_addr
+                                            .iter()
+                                            .find(|(addr, _)| addr == target)
+                                        {
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": {
+                                                    "text": body,
+                                                    "complete": true,
+                                                    "how": "screen",
+                                                }
+                                            })
+                                        } else {
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": {
+                                                    "code": -32004,
+                                                    "message": format!("terminal '{target}' not found"),
+                                                    "data": { "kind": "not_found" },
+                                                }
+                                            })
+                                        }
+                                    }
+                                    other => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": -32601,
+                                            "message": format!("method '{other}' not found"),
+                                        }
+                                    }),
+                                }
+                            };
+                            if writeln!(stream, "{reply}").is_err() || stream.flush().is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                Self {
+                    state,
+                    business_rpcs,
+                    shutdown,
+                    handle: Some(handle),
+                }
+            }
+
+            pub fn business_rpc_count(&self) -> usize {
+                self.business_rpcs.load(Ordering::SeqCst)
+            }
+        }
+
+        impl Drop for FakeCoreServer {
+            fn drop(&mut self) {
+                self.shutdown.store(true, Ordering::SeqCst);
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        pub fn temp_socket_dir(tag: &str) -> PathBuf {
+            let base = if Path::new("/private/tmp").is_dir() {
+                PathBuf::from("/private/tmp")
+            } else {
+                std::env::temp_dir()
+            };
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                % 1_000_000_000;
+            let dir = base.join(format!("hm-{tag}-{}-{nonce}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create fake core temp dir");
+            dir
+        }
+
+        pub fn full_readonly_methods() -> Vec<String> {
+            vec![
+                "server.status".to_owned(),
+                "terminal.list".to_owned(),
+                "terminal.get".to_owned(),
+                "terminal.read".to_owned(),
+                "templates.list".to_owned(),
+            ]
+        }
+
+        pub fn sample_t7_terminal(created_ms: u64) -> Value {
+            json!({
+                "address": "t7",
+                "created_ms": created_ms,
+                "name": "worker-7",
+                "title": "cargo test",
+                "state": "live",
+                "cwd": "/tmp/sample-repo",
+                "pid": 4242,
+                "rows": 40,
+                "cols": 120,
+                "turn": 3,
+                "status": "idle",
+                "reported": true,
+                "keep": false,
+                "template": "codex",
+                "parent": "t1",
+                // Deliberately include fields that `ls` metadata projection must never leak:
+                "body": "SECRET_SCREEN_BODY_SHOULD_NOT_APPEAR_IN_LS",
+                "preview": "SECRET_PREVIEW_SHOULD_NOT_APPEAR_IN_LS",
+                "argv": ["sh", "-c", "echo secret"],
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_core_readonly_main_path_with_fake_core_socket() {
+        use fake_core::{
+            FakeCoreServer, FakeCoreState, full_readonly_methods, sample_t7_terminal,
+            temp_socket_dir,
+        };
+
+        let root = temp_socket_dir("h11-ok");
+        let sock_path = root.join("core.sock");
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+
+        let initial_state = FakeCoreState {
+            core_id: "core_h11_main_01".to_owned(),
+            methods: full_readonly_methods(),
+            terminals: vec![],
+            hidden_finished: 0,
+            screen_by_addr: vec![],
+        };
+        let server = FakeCoreServer::start(&sock_path, initial_state);
+        let ctx = HmLocalCoreContext::for_core_socket(sock_path.clone());
+
+        // 1. Empty list (`hm ls` JSON + text) and empty `hm search core needle` -> exit 0.
+        let empty_ls_json = execute_with_context(&args(&["ls", "--json"]), true, &ctx);
+        assert_eq!(empty_ls_json.exit_code, exit_code::OK);
+        assert_eq!(empty_ls_json.payload["ok"], json!(true));
+        assert_eq!(empty_ls_json.payload["runtime"], json!("core"));
+        assert_eq!(
+            empty_ls_json.payload["endpoint_identity"],
+            json!("core_h11_main_01")
+        );
+        assert_eq!(empty_ls_json.payload["data"]["count"], json!(0));
+        assert_eq!(empty_ls_json.payload["data"]["terminals"], json!([]));
+        assert!(!empty_ls_json.stdout.contains(&sock_str));
+
+        let empty_ls_text = execute_with_context(&args(&["ls"]), true, &ctx);
+        assert_eq!(empty_ls_text.exit_code, exit_code::OK);
+        assert!(empty_ls_text.stdout.contains("(no terminals)"));
+        assert!(!empty_ls_text.stdout.contains(&sock_str));
+
+        let empty_search = execute_with_context(&args(&["search", "core", "needle"]), false, &ctx);
+        assert_eq!(empty_search.exit_code, exit_code::OK);
+        assert_eq!(empty_search.payload["data"]["match_count"], json!(0));
+        assert_eq!(empty_search.payload["data"]["searched_panes"], json!(0));
+
+        // 2. Populate t7 (live) + t8 (finished) and verify `ls` is strictly metadata-only.
+        {
+            let mut st = server.state.lock().unwrap();
+            st.terminals = vec![
+                sample_t7_terminal(1_796_354_951_470),
+                json!({
+                    "address": "t8",
+                    "created_ms": 1_796_354_951_999u64,
+                    "title": "done",
+                    "state": "finished",
+                    "cwd": "/tmp/sample-repo",
+                }),
+            ];
+            st.hidden_finished = 1;
+            st.screen_by_addr = vec![(
+                "t7".to_owned(),
+                "\x1b[32mbuild ok\x1b[0m\nline two: needle-hit here\n".to_owned(),
+            )];
+        }
+
+        let ls_json = execute_with_context(&args(&["ls"]), false, &ctx);
+        assert_eq!(ls_json.exit_code, exit_code::OK);
+        assert_eq!(ls_json.payload["data"]["count"], json!(1));
+        assert_eq!(ls_json.payload["data"]["hidden_finished"], json!(1));
+        assert_eq!(ls_json.payload["data"]["metadata_only"], json!(true));
+        let t7_item = &ls_json.payload["data"]["terminals"][0];
+        assert_eq!(t7_item["target"], json!("core:t7"));
+        assert!(t7_item.get("body").is_none());
+        assert!(t7_item.get("preview").is_none());
+        assert!(t7_item.get("text").is_none());
+        assert!(t7_item.get("argv").is_none());
+        assert!(!ls_json.stdout.contains("SECRET_SCREEN_BODY"));
+        assert!(!ls_json.stdout.contains("SECRET_PREVIEW"));
+        assert!(!ls_json.stdout.contains(&sock_str));
+
+        let ls_all = execute_with_context(&args(&["terminal", "ls", "--all"]), false, &ctx);
+        assert_eq!(ls_all.exit_code, exit_code::OK);
+        assert_eq!(ls_all.payload["data"]["count"], json!(2));
+
+        let ls_text = execute_with_context(&args(&["ls"]), true, &ctx);
+        assert_eq!(ls_text.exit_code, exit_code::OK);
+        assert!(ls_text.stdout.contains("core:t7"));
+        assert!(
+            ls_text
+                .stdout
+                .contains("object_generation=core_h11_main_01:t7:1796354951470")
+        );
+        assert!(!ls_text.stdout.contains("SECRET_SCREEN_BODY"));
+
+        // 3. `hm get t7` (short address) and `hm get core:t7` (explicit namespace), JSON + text.
+        let get_short = execute_with_context(&args(&["get", "t7"]), false, &ctx);
+        assert_eq!(get_short.exit_code, exit_code::OK);
+        assert_eq!(get_short.payload["target"], json!("t7"));
+        assert_eq!(get_short.payload["runtime"], json!("core"));
+        assert_eq!(
+            get_short.payload["endpoint_identity"],
+            json!("core_h11_main_01")
+        );
+        assert_eq!(
+            get_short.payload["object_generation"],
+            json!("core_h11_main_01:t7:1796354951470")
+        );
+        assert_eq!(get_short.payload["data"]["target"], json!("core:t7"));
+        assert_eq!(
+            get_short.payload["data"]["endpoint_generation_changed"],
+            json!(false)
+        );
+        let original_ref = get_short.payload["data"]["terminal_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let original_ep_gen = get_short.payload["data"]["endpoint_generation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let get_explicit_text = execute_with_context(&args(&["get", "core:t7"]), true, &ctx);
+        assert_eq!(get_explicit_text.exit_code, exit_code::OK);
+        assert!(get_explicit_text.stdout.contains("target: core:t7"));
+        assert!(
+            get_explicit_text
+                .stdout
+                .contains("object_generation: core_h11_main_01:t7:1796354951470")
+        );
+
+        // 4. `hm read t7` and `hm read core:t7 --history`, JSON + text.
+        let read_short = execute_with_context(&args(&["read", "t7"]), false, &ctx);
+        assert_eq!(read_short.exit_code, exit_code::OK);
+        assert_eq!(read_short.payload["target"], json!("t7"));
+        assert_eq!(
+            read_short.payload["object_generation"],
+            json!("core_h11_main_01:t7:1796354951470")
+        );
+        assert_eq!(
+            read_short.payload["data"]["text"],
+            json!("build ok\nline two: needle-hit here\n")
+        );
+        assert_eq!(
+            read_short.payload["data"]["requested_source"],
+            json!("visible")
+        );
+
+        let read_hist_text = execute_with_context(
+            &args(&["terminal", "read", "core:t7", "--history"]),
+            true,
+            &ctx,
+        );
+        assert_eq!(read_hist_text.exit_code, exit_code::OK);
+        assert_eq!(
+            read_hist_text.payload["data"]["requested_source"],
+            json!("history")
+        );
+        assert!(read_hist_text.stdout.contains("build ok"));
+        assert!(read_hist_text.stdout.contains("needle-hit here"));
+
+        // 5. `hm search core:t7 needle-hit` and `hm search core needle-hit`, JSON + text.
+        let search_single =
+            execute_with_context(&args(&["search", "core:t7", "needle-hit"]), false, &ctx);
+        assert_eq!(search_single.exit_code, exit_code::OK);
+        assert_eq!(search_single.payload["data"]["match_count"], json!(1));
+        assert_eq!(
+            search_single.payload["data"]["matches"][0]["line_number"],
+            json!(2)
+        );
+        assert_eq!(
+            search_single.payload["object_generation"],
+            json!("core_h11_main_01:t7:1796354951470")
+        );
+
+        let search_ep_text =
+            execute_with_context(&args(&["search", "core", "needle-hit"]), true, &ctx);
+        assert_eq!(search_ep_text.exit_code, exit_code::OK);
+        assert!(search_ep_text.stdout.contains("core:t7:2:"));
+        assert!(search_ep_text.stdout.contains("needle-hit here"));
+
+        // 6. `hm schema` (JSON + text): admitted projection with blocked local methods + refusal reasons.
+        let schema_json = execute_with_context(&args(&["schema"]), false, &ctx);
+        assert_eq!(schema_json.exit_code, exit_code::OK);
+        assert_eq!(schema_json.payload["runtime"], json!("herdr-core"));
+        assert_eq!(
+            schema_json.payload["endpoint_identity"],
+            json!("core_h11_main_01")
+        );
+        assert_eq!(
+            schema_json.payload["data"]["endpoint_generation"],
+            json!(original_ep_gen)
+        );
+        let schema_methods = schema_json.payload["data"]["methods"].as_array().unwrap();
+        assert!(schema_methods.iter().any(|m| {
+            m["source"] == json!("herdr_core_hello")
+                && m["method"] == json!("terminal.list")
+                && m["declared_only"] == json!(true)
+        }));
+        assert!(schema_methods.iter().any(|m| {
+            m["route"] == json!("workstation_local")
+                && m["blocked_on_backend"] == json!(true)
+                && m["refusal_reason"].as_str().is_some()
+        }));
+        assert!(!schema_json.stdout.contains(&sock_str));
+
+        let schema_text = execute_with_context(&args(&["schema", "terminal"]), true, &ctx);
+        assert_eq!(schema_text.exit_code, exit_code::OK);
+        assert!(schema_text.stdout.contains("terminal.list"));
+
+        // 7. `hm status` (JSON + text): reachable Core, unknown Link never claimed ready, no socket path.
+        let status_json = execute_with_context(&args(&["status"]), false, &ctx);
+        assert_eq!(status_json.exit_code, exit_code::OK);
+        assert_eq!(status_json.payload["runtime"], json!("herdr-core"));
+        assert_eq!(
+            status_json.payload["endpoint_identity"],
+            json!("core_h11_main_01")
+        );
+        assert_eq!(
+            status_json.payload["data"]["endpoint_generation"],
+            json!(original_ep_gen)
+        );
+        assert_eq!(status_json.payload["data"]["live_terminals"], json!(2));
+        assert_eq!(status_json.payload["data"]["link_health"], json!("unknown"));
+        assert_eq!(status_json.payload["data"]["ready"], json!(false));
+        assert!(!status_json.stdout.contains(&sock_str));
+
+        let status_text = execute_with_context(&args(&["status"]), true, &ctx);
+        assert_eq!(status_text.exit_code, exit_code::OK);
+        assert!(
+            status_text
+                .stdout
+                .contains("endpoint_identity: core_h11_main_01")
+        );
+        assert!(status_text.stdout.contains("link_health: unknown"));
+        assert!(status_text.stdout.contains("ready: false"));
+        assert!(!status_text.stdout.contains(&sock_str));
+
+        // 8. Core restart (same core.id + address + created_ms, new socket inode -> new endpoint_generation):
+        //    `hm get <old_ref>` and `hm read <old_ref>` re-resolve and flag `endpoint_generation_changed: true`.
+        let restarted_state = server.state.lock().unwrap().clone();
+        let staging_path = root.join("core-restarted.sock");
+        let _restarted_server =
+            FakeCoreServer::start_replacing(&sock_path, &staging_path, restarted_state);
+        drop(server);
+
+        let get_after_restart = execute_with_context(&args(&["get", &original_ref]), false, &ctx);
+        assert_eq!(get_after_restart.exit_code, exit_code::OK);
+        assert_eq!(
+            get_after_restart.payload["data"]["endpoint_generation_changed"],
+            json!(true)
+        );
+        assert_eq!(
+            get_after_restart.payload["data"]["previous_endpoint_generation"],
+            json!(original_ep_gen)
+        );
+        let new_ep_gen = get_after_restart.payload["data"]["endpoint_generation"]
+            .as_str()
+            .unwrap();
+        assert_ne!(new_ep_gen, original_ep_gen);
+
+        let read_after_restart_text =
+            execute_with_context(&args(&["read", &original_ref]), true, &ctx);
+        assert_eq!(read_after_restart_text.exit_code, exit_code::OK);
+        assert_eq!(
+            read_after_restart_text.payload["data"]["endpoint_generation_changed"],
+            json!(true)
+        );
+        assert!(
+            read_after_restart_text
+                .stdout
+                .contains("endpoint_generation_changed=true")
+        );
+        assert!(read_after_restart_text.stdout.contains("build ok"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_core_readonly_failure_and_refusal_paths_with_fake_core_socket() {
+        use fake_core::{
+            FakeCoreServer, FakeCoreState, full_readonly_methods, sample_t7_terminal,
+            temp_socket_dir,
+        };
+
+        let root = temp_socket_dir("h11-fail");
+        let sock_path = root.join("core.sock");
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+
+        let server = FakeCoreServer::start(
+            &sock_path,
+            FakeCoreState {
+                core_id: "core_h11_fail_01".to_owned(),
+                methods: full_readonly_methods(),
+                terminals: vec![sample_t7_terminal(1_796_354_951_470)],
+                hidden_finished: 0,
+                screen_by_addr: vec![("t7".to_owned(), "hello world\n".to_owned())],
+            },
+        );
+        let ctx = HmLocalCoreContext::for_core_socket(sock_path.clone());
+
+        // Obtain a valid baseline terminal_ref and endpoint_generation first.
+        let baseline = execute_with_context(&args(&["get", "core:t7"]), false, &ctx);
+        assert_eq!(baseline.exit_code, exit_code::OK);
+        let valid_ref = baseline.payload["data"]["terminal_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let valid_ep_gen = baseline.payload["data"]["endpoint_generation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // 1. Stale terminal_ref: created_ms mismatch (replaced terminal) -> `stale_target`, exit 1.
+        let stale_created_ref = valid_ref.replace("1796354951470", "1796354951000");
+        let stale_created = execute_with_context(&args(&["get", &stale_created_ref]), false, &ctx);
+        assert_eq!(stale_created.exit_code, exit_code::FAILED);
+        assert_eq!(stale_created.payload["ok"], json!(false));
+        assert_eq!(stale_created.payload["code"], json!("stale_target"));
+        assert_eq!(stale_created.payload["fallback_allowed"], json!(false));
+
+        // 2. Stale terminal_ref: terminal removed (not_found) -> `stale_target`, exit 1.
+        let missing_ref = valid_ref.replace("|t7|", "|t99|");
+        let stale_missing = execute_with_context(&args(&["read", &missing_ref]), false, &ctx);
+        assert_eq!(stale_missing.exit_code, exit_code::FAILED);
+        assert_eq!(stale_missing.payload["code"], json!("stale_target"));
+        assert_eq!(stale_missing.payload["fallback_allowed"], json!(false));
+
+        // 3. Stale terminal_ref: core.id changed -> `stale_generation`, exit 1.
+        {
+            let mut st = server.state.lock().unwrap();
+            st.core_id = "core_h11_wiped_02".to_owned();
+        }
+        let stale_core_id = execute_with_context(&args(&["get", &valid_ref]), false, &ctx);
+        assert_eq!(stale_core_id.exit_code, exit_code::FAILED);
+        assert_eq!(stale_core_id.payload["code"], json!("stale_generation"));
+        assert_eq!(stale_core_id.payload["fallback_allowed"], json!(false));
+
+        // Restore core_id and verify strict `--expected-generation` fails on mismatch.
+        {
+            let mut st = server.state.lock().unwrap();
+            st.core_id = "core_h11_fail_01".to_owned();
+        }
+        let wrong_expected = execute_with_context(
+            &args(&[
+                "read",
+                "t7",
+                "--expected-generation",
+                &valid_ep_gen.replace("core_h11_fail_01", "other_core"),
+            ]),
+            false,
+            &ctx,
+        );
+        assert_eq!(wrong_expected.exit_code, exit_code::FAILED);
+        assert_eq!(wrong_expected.payload["code"], json!("stale_generation"));
+
+        // 4. Capability refusal: hello.methods omits required methods -> exit 3, ZERO business RPCs!
+        {
+            let mut st = server.state.lock().unwrap();
+            st.methods = vec!["templates.list".to_owned()];
+        }
+        let rpcs_before_cap = server.business_rpc_count();
+
+        for (cmd_args, is_tty) in [
+            (vec!["ls"], false),
+            (vec!["get", "t7"], false),
+            (vec!["read", "core:t7"], true),
+            (vec!["search", "core", "hello"], false),
+            (vec!["search", "core:t7", "hello"], false),
+            (vec!["status"], false),
+            (vec!["status"], true),
+        ] {
+            let resp = execute_with_context(&args(&cmd_args), is_tty, &ctx);
+            assert_eq!(
+                resp.exit_code,
+                exit_code::PERMISSION_OR_UNSUPPORTED,
+                "expected exit 3 for capability refusal on {cmd_args:?}, got payload={}",
+                resp.payload
+            );
+            assert_eq!(resp.payload["ok"], json!(false));
+            assert_eq!(
+                resp.payload["code"],
+                json!("runtime_capability_unsupported")
+            );
+            assert_eq!(resp.payload["delivery_state"], json!("not_delivered"));
+            assert_eq!(resp.payload["fallback_allowed"], json!(false));
+            if is_tty {
+                assert!(resp.stderr.contains("runtime_capability_unsupported"));
+            }
+        }
+        assert_eq!(
+            server.business_rpc_count(),
+            rpcs_before_cap,
+            "capability refusal must happen before any business RPC"
+        );
+
+        // Also test `hm search core:t7` when `terminal.get` is present but `terminal.read` is absent.
+        {
+            let mut st = server.state.lock().unwrap();
+            st.methods = vec!["terminal.get".to_owned(), "terminal.list".to_owned()];
+        }
+        let search_no_read =
+            execute_with_context(&args(&["search", "core:t7", "hello"]), false, &ctx);
+        assert_eq!(
+            search_no_read.exit_code,
+            exit_code::PERMISSION_OR_UNSUPPORTED
+        );
+        assert_eq!(
+            search_no_read.payload["code"],
+            json!("runtime_capability_unsupported")
+        );
+
+        // 5. No TUI fallback, bare search refusal, and cross-device refusal (zero RPCs).
+        let rpcs_before_refusals = server.business_rpc_count();
+        for non_core_args in [
+            &["get", "tui:w1:p1"][..],
+            &["read", "tmux:%1"][..],
+            &["ls", "tui"][..],
+            &["search", "bare-query-no-selector"][..],
+            &["search", "tui:w1:p1", "needle"][..],
+        ] {
+            let resp = execute_with_context(&args(non_core_args), false, &ctx);
+            assert_eq!(
+                resp.exit_code,
+                exit_code::PERMISSION_OR_UNSUPPORTED,
+                "expected exit 3 for {non_core_args:?}"
+            );
+            assert_eq!(resp.payload["code"], json!("unsupported"));
+            assert_eq!(resp.payload["fallback_allowed"], json!(false));
+        }
+        for cross_args in [
+            &["--on", "dev_other", "ls"][..],
+            &["get", "dev_other/t7"][..],
+            &["--on", "dev_other", "status"][..],
+            &["--on", "dev_other", "schema"][..],
+        ] {
+            let resp = execute_with_context(&args(cross_args), false, &ctx);
+            assert_eq!(
+                resp.exit_code,
+                exit_code::PERMISSION_OR_UNSUPPORTED,
+                "expected exit 3 for {cross_args:?}"
+            );
+            assert_eq!(resp.payload["code"], json!("cross_machine_unsupported"));
+            assert_eq!(resp.payload["fallback_allowed"], json!(false));
+        }
+        assert_eq!(
+            server.business_rpc_count(),
+            rpcs_before_refusals,
+            "non-Core and cross-device refusals must not contact the local Core socket"
+        );
+
+        // 6. Unreachable Core socket -> exit 5, no TUI fallback, raw socket path redacted.
+        drop(server);
+        let _ = std::fs::remove_file(&sock_path);
+        let unreachable_json = execute_with_context(&args(&["status"]), false, &ctx);
+        assert_eq!(unreachable_json.exit_code, exit_code::RUNTIME_UNAVAILABLE);
+        assert_eq!(
+            unreachable_json.payload["code"],
+            json!("herdr_core_unreachable")
+        );
+        assert_eq!(unreachable_json.payload["fallback_allowed"], json!(false));
+        assert!(!unreachable_json.stdout.contains(&sock_str));
+
+        let unreachable_text = execute_with_context(&args(&["ls"]), true, &ctx);
+        assert_eq!(unreachable_text.exit_code, exit_code::RUNTIME_UNAVAILABLE);
+        assert!(!unreachable_text.stderr.contains(&sock_str));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
