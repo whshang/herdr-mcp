@@ -1087,16 +1087,17 @@ fn system_rng_sample() -> f64 {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use serde_json::{Map, Number, json};
     use tokio::sync::{Notify, Semaphore, mpsc, watch};
+    use tokio::task::JoinHandle;
 
     use super::{
-        LINK_DEFAULT_OFFLINE_RECYCLE_MS, LinkIoConfig, LinkIoError, LinkIoLoop,
-        LoopSocketConnector, LoopSocketHandle, SocketConnectRequest, TransportLadder,
+        DEFAULT_MAX_FAILURES_PER_ROUTE, LINK_DEFAULT_OFFLINE_RECYCLE_MS, LinkIoConfig, LinkIoError,
+        LinkIoLoop, LoopSocketConnector, LoopSocketHandle, SocketConnectRequest, TransportLadder,
         TransportRoute, TransportRouteKind,
     };
     use crate::link::backoff::{BackoffOptions, ExponentialBackoff};
@@ -1105,8 +1106,8 @@ mod tests {
     use crate::link::request_core::RuntimeRequest;
     use crate::link::runner::{LinkRunnerCore, RunnerConfig};
     use crate::link::socket_driver::{
-        ABNORMAL_CLOSE_CODE, LINK_SUBPROTOCOL, SocketDriverError, WebSocketCommand, WebSocketEvent,
-        command_for_action,
+        ABNORMAL_CLOSE_CODE, DEFAULT_CONNECT_TIMEOUT_MS, LINK_SUBPROTOCOL, SocketDriverConfig,
+        SocketDriverError, WebSocketCommand, WebSocketEvent, command_for_action,
     };
     use crate::link::transport::{
         LINK_DEFAULT_TRANSPORT_PING_MS, LinkTransportCore, SocketAttemptId, TransportAction,
@@ -2600,5 +2601,202 @@ mod tests {
         ));
         send_closed(&third, WS_CLOSE_NORMAL, "done");
         assert_eq!(task.await.unwrap().unwrap(), LinkExitKind::Stopped);
+    }
+
+    async fn spawn_silent_tcp_listener() -> (std::net::SocketAddr, Arc<AtomicUsize>, JoinHandle<()>)
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent tcp listener");
+        let addr = listener.local_addr().expect("silent listener addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                hits_task.fetch_add(1, Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        (addr, hits, task)
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn spawn_working_ws_edge(
+        workstation_id: &'static str,
+    ) -> (std::net::SocketAddr, Arc<AtomicUsize>, JoinHandle<()>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        use tokio_tungstenite::tungstenite::protocol::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind working ws listener");
+        let addr = listener.local_addr().expect("working ws addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+        let task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            hits_task.fetch_add(1, Ordering::SeqCst);
+            let callback = |_req: &Request, response: Response| {
+                let (parts, body) = response.into_parts();
+                let mut response = Response::from_parts(parts, body);
+                response.headers_mut().insert(
+                    "Sec-WebSocket-Protocol",
+                    LINK_SUBPROTOCOL.parse().expect("header value"),
+                );
+                Ok(response)
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await else {
+                return;
+            };
+            while let Some(frame) = ws.next().await {
+                if matches!(frame, Ok(Message::Text(_))) {
+                    break;
+                }
+            }
+            let ack = encode_relay_message(
+                &RelayMessage::HelloAck(HelloAckMessage {
+                    envelope: RelayEnvelope::new(workstation_id),
+                    outcome: HelloAckOutcome::Success {
+                        server_version: Some("edge-test".to_owned()),
+                        edge_deployment_id: None,
+                        capabilities: None,
+                        reconnect: None,
+                        resume: None,
+                        completed: None,
+                    },
+                }),
+                None,
+            )
+            .expect("hello_ack encodes");
+            let _ = ws.send(Message::Text(ack.into())).await;
+            while let Some(Ok(frame)) = ws.next().await {
+                if matches!(frame, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+        (addr, hits, task)
+    }
+
+    #[tokio::test]
+    async fn silent_drop_route_times_out_and_fails_over_to_next_route() {
+        let (silent_addr, silent_hits, silent_task) = spawn_silent_tcp_listener().await;
+        let (working_addr, working_hits, working_task) = spawn_working_ws_edge("ws1").await;
+
+        let routes = vec![
+            TransportRoute {
+                kind: TransportRouteKind::DirectCustomDomain,
+                endpoint_url: format!("ws://{silent_addr}/ws/ws1"),
+                proxy: None,
+                relay_id: None,
+            },
+            TransportRoute {
+                kind: TransportRouteKind::SharedRelay,
+                endpoint_url: format!("ws://{working_addr}/ws/ws1"),
+                proxy: None,
+                relay_id: Some("relay-1".to_owned()),
+            },
+        ];
+
+        let runtime = Arc::new(MockRuntime::immediate(RuntimeToolResult::Success {
+            result: None,
+        }));
+        let online = Arc::new(Notify::new());
+        let online_observer = Arc::clone(&online);
+
+        let mut cfg = io_config(100);
+        assert_eq!(
+            SocketDriverConfig::default().connect_timeout_ms,
+            DEFAULT_CONNECT_TIMEOUT_MS
+        );
+        cfg.socket.connect_timeout_ms = 80;
+        cfg.edge_url = format!("ws://{silent_addr}/ws/ws1");
+        cfg.ladder = Some(TransportLadder::new(routes, DEFAULT_MAX_FAILURES_PER_ROUTE).unwrap());
+        cfg.on_transport_state = Some(Arc::new(move |state| {
+            if state == "online" {
+                online_observer.notify_waiters();
+            }
+        }));
+
+        let io = LinkIoLoop::production(
+            cfg,
+            make_core(1_000, 1_000, 3_000, 262_144, None),
+            make_runner(runtime),
+        );
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let loop_task = tokio::spawn(io.run(stop_rx));
+
+        tokio::time::timeout(Duration::from_secs(3), online.notified())
+            .await
+            .expect("silent-drop route 0 must time out and fail over to route 1");
+
+        assert_eq!(silent_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(working_hits.load(Ordering::SeqCst), 1);
+
+        stop_tx.send(true).unwrap();
+        let exit = tokio::time::timeout(Duration::from_secs(2), loop_task)
+            .await
+            .expect("stop completes promptly")
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit, LinkExitKind::Stopped);
+        silent_task.abort();
+        working_task.abort();
+    }
+
+    #[tokio::test]
+    async fn all_silent_routes_time_out_and_exhaust_in_bounded_time() {
+        let (route0_addr, route0_hits, route0_task) = spawn_silent_tcp_listener().await;
+        let (route1_addr, route1_hits, route1_task) = spawn_silent_tcp_listener().await;
+
+        let routes = vec![
+            TransportRoute {
+                kind: TransportRouteKind::DirectCustomDomain,
+                endpoint_url: format!("ws://{route0_addr}/ws/ws1"),
+                proxy: None,
+                relay_id: None,
+            },
+            TransportRoute {
+                kind: TransportRouteKind::SharedRelay,
+                endpoint_url: format!("ws://{route1_addr}/ws/ws1"),
+                proxy: None,
+                relay_id: Some("relay-1".to_owned()),
+            },
+        ];
+
+        let runtime = Arc::new(MockRuntime::immediate(RuntimeToolResult::Success {
+            result: None,
+        }));
+        let mut cfg = io_config(100);
+        cfg.socket.connect_timeout_ms = 50;
+        cfg.edge_url = format!("ws://{route0_addr}/ws/ws1");
+        cfg.ladder = Some(TransportLadder::new(routes, DEFAULT_MAX_FAILURES_PER_ROUTE).unwrap());
+
+        let io = LinkIoLoop::production(
+            cfg,
+            make_core(1_000, 1_000, 3_000, 262_144, Some(3)),
+            make_runner(runtime),
+        );
+        let (_stop_tx, stop_rx) = watch::channel(false);
+
+        let started = Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(3), io.run(stop_rx))
+            .await
+            .expect("all silent routes must time out within bounded time");
+        let elapsed = started.elapsed();
+
+        assert_eq!(result, Ok(LinkExitKind::MaxReconnect));
+        assert_eq!(route0_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(route1_hits.load(Ordering::SeqCst), 2);
+        assert!(
+            elapsed >= Duration::from_millis(180) && elapsed < Duration::from_secs(3),
+            "expected bounded total duration across 4x50ms silent attempts, got {elapsed:?}"
+        );
+        route0_task.abort();
+        route1_task.abort();
     }
 }

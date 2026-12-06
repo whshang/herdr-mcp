@@ -31,8 +31,8 @@ use super::proxy::{
     LinkProxyResolution, ResolvedProxy, connect_via_proxy, resolve_link_proxy_detailed, wss_target,
 };
 use super::transport::{
-    LINK_DEFAULT_MAX_FRAME_BYTES, LinkTransportCore, SocketAttemptId, TransportAction,
-    TransportError,
+    LINK_DEFAULT_HANDSHAKE_TIMEOUT_MS, LINK_DEFAULT_MAX_FRAME_BYTES, LinkTransportCore,
+    SocketAttemptId, TransportAction, TransportError,
 };
 use crate::relay::protocol::HelloMessage;
 
@@ -44,6 +44,11 @@ pub const DEFAULT_WS_WRITE_BUFFER_BYTES: usize = 16 * 1024;
 pub const DEFAULT_WS_MAX_WRITE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_SOCKET_COMMAND_CAPACITY: usize = 64;
 pub const DEFAULT_SOCKET_EVENT_CAPACITY: usize = 64;
+/// Per-route TCP + proxy tunnel + TLS + WebSocket upgrade deadline.
+/// Reuses the 10 s Link handshake budget (`LINK_DEFAULT_HANDSHAKE_TIMEOUT_MS`,
+/// matching `proxy::CONNECT_TIMEOUT` and `TAILNET_EDGE_HTTP_TIMEOUT`) so a
+/// silently dropped route fails over instead of stalling in OS SYN-SENT.
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = LINK_DEFAULT_HANDSHAKE_TIMEOUT_MS as u64;
 pub const DEFAULT_FORCE_CLOSE_MS: u64 = 2_000;
 pub const DEFAULT_MAX_CLOSE_REASON_BYTES: usize = 120;
 pub const ABNORMAL_CLOSE_CODE: u16 = 1006;
@@ -56,6 +61,7 @@ pub struct SocketDriverConfig {
     pub max_write_buffer_bytes: usize,
     pub command_capacity: usize,
     pub event_capacity: usize,
+    pub connect_timeout_ms: u64,
     pub force_close_ms: u64,
 }
 
@@ -68,6 +74,7 @@ impl Default for SocketDriverConfig {
             max_write_buffer_bytes: DEFAULT_WS_MAX_WRITE_BUFFER_BYTES,
             command_capacity: DEFAULT_SOCKET_COMMAND_CAPACITY,
             event_capacity: DEFAULT_SOCKET_EVENT_CAPACITY,
+            connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
             force_close_ms: DEFAULT_FORCE_CLOSE_MS,
         }
     }
@@ -97,6 +104,7 @@ impl SocketDriverConfig {
             max_write_buffer_bytes,
             command_capacity: self.command_capacity.max(1),
             event_capacity: self.event_capacity.max(1),
+            connect_timeout_ms: self.connect_timeout_ms.max(1),
             force_close_ms: self.force_close_ms.max(1),
         }
     }
@@ -496,26 +504,30 @@ pub async fn connect_socket_attempt_with_proxy(
     ensure_rustls_crypto_provider();
     let config = config.normalized();
     let request = client_request(edge_url, application_protocol, link_token, device_name)?;
-    let proxied_tcp = if let Some(proxy) = proxy {
+    let proxy_target = if let Some(proxy) = proxy {
         let (target_host, target_port) =
             wss_target(edge_url).ok_or(SocketDriverError::InvalidUrl)?;
-        Some(
-            connect_via_proxy(&proxy.url, &target_host, target_port)
-                .await
-                .map_err(|_| SocketDriverError::ConnectFailed)?,
-        )
+        Some((proxy, target_host, target_port))
     } else {
         None
     };
-    let (socket, response) = if let Some(tcp) = proxied_tcp {
-        client_async_tls_with_config(request, tcp, Some(config.websocket_config()), None)
-            .await
-            .map_err(|_| SocketDriverError::ConnectFailed)?
-    } else {
-        connect_async_tls_with_config(request, Some(config.websocket_config()), true, None)
-            .await
-            .map_err(|_| SocketDriverError::ConnectFailed)?
-    };
+    let connect_timeout = Duration::from_millis(config.connect_timeout_ms);
+    let (socket, response) = tokio::time::timeout(connect_timeout, async {
+        if let Some((proxy, target_host, target_port)) = proxy_target {
+            let tcp = connect_via_proxy(&proxy.url, &target_host, target_port)
+                .await
+                .map_err(|_| SocketDriverError::ConnectFailed)?;
+            client_async_tls_with_config(request, tcp, Some(config.websocket_config()), None)
+                .await
+                .map_err(|_| SocketDriverError::ConnectFailed)
+        } else {
+            connect_async_tls_with_config(request, Some(config.websocket_config()), true, None)
+                .await
+                .map_err(|_| SocketDriverError::ConnectFailed)
+        }
+    })
+    .await
+    .map_err(|_| SocketDriverError::ConnectFailed)??;
 
     let selected_protocol = verify_selected_protocol(
         response.headers().get(SEC_WEBSOCKET_PROTOCOL),
@@ -874,6 +886,7 @@ mod tests {
             max_write_buffer_bytes: 0,
             command_capacity: 0,
             event_capacity: 0,
+            connect_timeout_ms: 0,
             force_close_ms: 0,
         }
         .normalized();
@@ -881,6 +894,7 @@ mod tests {
         assert!(config.hard_max_frame_bytes > LINK_DEFAULT_MAX_FRAME_BYTES);
         assert_eq!(config.command_capacity, 1);
         assert_eq!(config.event_capacity, 1);
+        assert_eq!(config.connect_timeout_ms, 1);
         assert_eq!(config.force_close_ms, 1);
         assert!(config.max_write_buffer_bytes > config.write_buffer_bytes);
     }

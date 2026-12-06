@@ -284,6 +284,7 @@ impl EdgeTailnetClient {
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(timeout)
             .timeout(timeout)
             .build()
             .map_err(|_| TailnetSyncError::Config("cannot build Edge HTTP client".to_owned()))?;
@@ -421,6 +422,7 @@ impl RuntimeTailnetPrivateClient {
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(timeout)
             .timeout(timeout)
             .build()
             .map_err(|_| TailnetSyncError::Config("cannot build runtime HTTP client".to_owned()))?;
