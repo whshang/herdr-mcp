@@ -15,10 +15,46 @@ opt-level = 1
 debug = false
 
 [profile.release]
-opt-level = "z"
-lto = "thin"
+# Keep workspace crates at `s` (rather than `z`) so generic monomorphizations
+# like `serde_json::{to_vec,from_slice}` stay at parity with `opt-level = 3`,
+# while cold dependencies stay at `z` and CPU-hot crypto/hash/regex/JSON crates
+# are pinned to `opt-level = 3`.
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+[profile.release.package."*"]
+opt-level = "z"
+
+# Hot paths kept at `opt-level = 3`:
+# - updater SHA-256 verification (`sha2`, `cpufeatures`)
+# - Sigstore & TLS crypto (`aws-lc-sys` disables `OPENSSL_SMALL` at `3`, plus
+#   `aws-lc-rs`, `rustls-webpki`, `sigstore-crypto`, `sigstore-verify`)
+# - `fs_grep` regex engine (`regex-automata`, `aho-corasick`, `memchr`)
+# - MCP JSON codec (`serde_json`)
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.cpufeatures]
+opt-level = 3
+[profile.release.package.aws-lc-sys]
+opt-level = 3
+[profile.release.package.aws-lc-rs]
+opt-level = 3
+[profile.release.package.rustls-webpki]
+opt-level = 3
+[profile.release.package.sigstore-crypto]
+opt-level = 3
+[profile.release.package.sigstore-verify]
+opt-level = 3
+[profile.release.package.regex-automata]
+opt-level = 3
+[profile.release.package.aho-corasick]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
 
 # Local release-like builds only. Official releases stay on `release`.
 [profile.release-fast]
