@@ -12,7 +12,9 @@ use crate::link::ownership::{
     self as link_ownership, LINK_LABEL, LINK_PROD_LABEL, LinkImplementation,
 };
 use crate::link::telemetry as link_telemetry;
-use crate::macos_permissions::{self, PermissionReport, PermissionState};
+#[cfg(any(target_os = "macos", test))]
+use crate::macos_permissions::authorization_required;
+use crate::macos_permissions::{PermissionReport, PermissionState};
 use crate::macos_privacy::DocumentsPermission;
 use crate::paths::RuntimePaths;
 use crate::service_manager;
@@ -28,6 +30,10 @@ pub const SINGLE_HOST_STATE_SCHEMA_VERSION: u32 = 1;
 /// Schema version for [`MigrationJournal`].
 pub const MIGRATION_JOURNAL_SCHEMA_VERSION: u32 = 1;
 /// LaunchAgent environment key reserved for the P1 single-host owner marker.
+///
+/// Only the macOS launchd plist reader consults it; Linux/Windows ownership is
+/// classified through their own managed-service artifacts.
+#[cfg(target_os = "macos")]
 pub const SINGLE_HOST_OWNER_ENV_KEY: &str = "HERDR_MCP_HOST_OWNER";
 /// Environment marker value identifying a single-host managed service plist.
 pub const SINGLE_HOST_OWNER_MARKER: &str = "single_host";
@@ -1159,9 +1165,13 @@ fn classify_tcc_authorization(
             Some(format!("tcc_not_applicable_on_{}", std::env::consts::OS)),
         );
     }
+    // TCC authorization markers are macOS-only; nothing below reads `config_dir`
+    // in a non-macOS non-test build.
+    #[cfg(not(any(target_os = "macos", test)))]
+    let _ = config_dir;
 
     #[cfg(any(target_os = "macos", test))]
-    match macos_permissions::authorization_required(config_dir) {
+    match authorization_required(config_dir) {
         Ok(true) => {
             return (
                 TccAuthorizationState::Required,
@@ -1362,12 +1372,21 @@ fn classify_owner_marker(
 
 #[cfg(test)]
 mod tests {
+    // Every test below builds a macOS launchd layout, so the glob import and the
+    // helpers it feeds are macOS-only too.
+    #[cfg(target_os = "macos")]
     use super::*;
+
+    #[cfg(target_os = "macos")]
     use plist::{Dictionary, Value as PlistValue};
+    #[cfg(target_os = "macos")]
     use std::fs;
+    #[cfg(target_os = "macos")]
     use std::os::unix::fs::symlink;
+    #[cfg(target_os = "macos")]
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[cfg(target_os = "macos")]
     fn unique_temp_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "{prefix}-{}-{}",
@@ -1382,6 +1401,7 @@ mod tests {
         dir
     }
 
+    #[cfg(target_os = "macos")]
     fn write_plist(path: &Path, dict: Dictionary) {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
