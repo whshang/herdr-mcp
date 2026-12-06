@@ -285,6 +285,73 @@ mod windows {
     }
 }
 
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn shell_quote_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn linux_preflight_in(config_dir: &Path) -> Result<(), String> {
+    use rustix::fs::Access;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = config_dir.join("credentials");
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "Linux credential directory {} must be a real directory",
+                    dir.display()
+                ));
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if mode != 0o700 {
+                return Err(format!(
+                    "Linux credential directory {} must have mode 0700 (found {:04o}); fix it with: chmod 700 {}",
+                    dir.display(),
+                    mode,
+                    shell_quote_path(&dir)
+                ));
+            }
+            rustix::fs::access(&dir, Access::WRITE_OK | Access::EXEC_OK).map_err(|errno| {
+                let error = std::io::Error::from(errno);
+                format!(
+                    "Linux credential directory {} is not writable: {error}",
+                    dir.display()
+                )
+            })?;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match fs::metadata(config_dir) {
+                Ok(meta) if !meta.is_dir() => Err(format!(
+                    "Linux credential parent directory {} is not a directory",
+                    config_dir.display()
+                )),
+                Ok(_) => rustix::fs::access(config_dir, Access::WRITE_OK | Access::EXEC_OK)
+                    .map_err(|errno| {
+                        let error = std::io::Error::from(errno);
+                        format!(
+                            "Linux credential parent directory {} is not writable: {error}",
+                            config_dir.display()
+                        )
+                    }),
+                Err(parent_err) if parent_err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(parent_err) => Err(format!(
+                    "cannot inspect Linux credential parent directory {}: {parent_err}",
+                    config_dir.display()
+                )),
+            }
+        }
+        Err(error) => Err(format!(
+            "cannot inspect Linux credential directory {}: {error}",
+            dir.display()
+        )),
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{key_id, validate_secret};
@@ -348,54 +415,7 @@ mod linux {
     }
 
     pub(super) fn preflight_in(config_dir: &Path) -> Result<(), String> {
-        let dir = config_dir.join("credentials");
-        match fs::symlink_metadata(&dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(format!(
-                        "Linux credential directory {} must be a real directory",
-                        dir.display()
-                    ));
-                }
-                let mode = meta.permissions().mode() & 0o777;
-                if mode != 0o700 {
-                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(
-                        |error| {
-                            format!(
-                                "cannot secure Linux credential directory {}: {error}",
-                                dir.display()
-                            )
-                        },
-                    )?;
-                }
-                static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let probe = dir.join(format!(
-                    ".preflight-{}-{}-{seq}.tmp",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|duration| duration.as_nanos())
-                        .unwrap_or_default()
-                ));
-                let mut options = OpenOptions::new();
-                options.write(true).create_new(true).mode(0o600);
-                let file = options.open(&probe).map_err(|error| {
-                    format!(
-                        "Linux credential directory {} is not writable: {error}",
-                        dir.display()
-                    )
-                })?;
-                drop(file);
-                let _ = fs::remove_file(&probe);
-                Ok(())
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(format!(
-                "cannot inspect Linux credential directory {}: {error}",
-                dir.display()
-            )),
-        }
+        super::linux_preflight_in(config_dir)
     }
 
     pub(super) fn load(service: &str, account: &str) -> Result<String, String> {
@@ -590,5 +610,102 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_preflight_accepts_private_dir_without_creating_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "herdr-cred-preflight-ok-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        linux_preflight_in(&root).expect("writable config_dir without credentials dir passes");
+        let creds_dir = root.join("credentials");
+        assert!(
+            !creds_dir.exists(),
+            "preflight must not create missing credentials directory"
+        );
+
+        std::fs::create_dir(&creds_dir).unwrap();
+        std::fs::set_permissions(&creds_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        linux_preflight_in(&root).expect("0700 writable credentials directory passes");
+        let mode = std::fs::symlink_metadata(&creds_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(
+            std::fs::read_dir(&creds_dir).unwrap().next().is_none(),
+            "preflight must not leave or create files in credentials directory"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_preflight_rejects_wrong_mode_and_unwritable_parent_without_side_effects() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "herdr-cred-preflight-fail-{}-{unique}",
+            std::process::id()
+        ));
+        let bad_mode_config = root.join("bad-mode");
+        let bad_creds_dir = bad_mode_config.join("credentials");
+        std::fs::create_dir_all(&bad_creds_dir).unwrap();
+        std::fs::set_permissions(&bad_creds_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = linux_preflight_in(&bad_mode_config)
+            .expect_err("non-0700 credentials directory must fail preflight");
+        assert!(err.contains("0700"), "got: {err}");
+        assert!(err.contains("0755"), "got: {err}");
+        assert!(err.contains("chmod 700"), "got: {err}");
+        let mode_after = std::fs::symlink_metadata(&bad_creds_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode_after, 0o755,
+            "preflight must not mutate existing credentials directory permissions"
+        );
+        assert!(
+            std::fs::read_dir(&bad_creds_dir).unwrap().next().is_none(),
+            "preflight must not create probe files in credentials directory"
+        );
+
+        let ro_config = root.join("ro-parent");
+        std::fs::create_dir_all(&ro_config).unwrap();
+        std::fs::set_permissions(&ro_config, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            let err = linux_preflight_in(&ro_config)
+                .expect_err("unwritable parent config directory must fail preflight");
+            assert!(err.contains("not writable"), "got: {err}");
+            assert!(
+                !ro_config.join("credentials").exists(),
+                "preflight must not create credentials directory"
+            );
+            assert!(
+                std::fs::read_dir(&ro_config).unwrap().next().is_none(),
+                "preflight must not create probe files in parent config directory"
+            );
+        }
+        let _ = std::fs::set_permissions(&ro_config, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
