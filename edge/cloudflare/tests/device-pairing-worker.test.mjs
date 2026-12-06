@@ -2956,3 +2956,63 @@ test("user is refused first-fleet pairing while a live device exists | Given the
     assert.equal(pairingRows.length, 0, "no pairing session was created");
   }
 });
+
+test("user learns the Worker workers.dev upstream origin during pairing consume | Given a custom-domain Edge with authoritative LINK_UPSTREAM_ORIGIN or legacy workers.dev identity | When POST /devices/pairings/consume succeeds | Then the response includes canonical link_upstream_origin and ignores any caller-supplied value", async () => {
+  // 1) Explicit LINK_UPSTREAM_ORIGIN on a custom-domain Worker (caller body/header ignored).
+  const explicit = makeEnv({
+    OAUTH_ISSUER: "https://custom.edge.example",
+    LINK_UPSTREAM_ORIGIN: "https://Herdr-Edge-Test.acct.workers.dev/",
+  });
+  const create1 = await worker.fetch(post("/devices/pairings", { ttl_seconds: 60, name: "relay-box" }, "owner-secret"), explicit.env);
+  assert.equal(create1.status, 200);
+  const s1 = await create1.json();
+  const consume1 = await worker.fetch(
+    new Request("https://custom.edge.example/devices/pairings/consume", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://spoofed.workers.dev",
+      },
+      body: JSON.stringify({
+        pairing_id: s1.pairing_id,
+        code: s1.code,
+        link_upstream_origin: "https://caller-spoofed.workers.dev",
+      }),
+    }),
+    explicit.env,
+  );
+  assert.equal(consume1.status, 200);
+  const body1 = await consume1.json();
+  assert.equal(body1.link_upstream_origin, "https://herdr-edge-test.acct.workers.dev");
+
+  // 2) Migrated custom-domain Worker without LINK_UPSTREAM_ORIGIN falls back to proven OAUTH_LEGACY_ISSUER.
+  const legacy = makeEnv({
+    OAUTH_ISSUER: "https://custom.edge.example",
+    OAUTH_LEGACY_ISSUER: "https://legacy-worker.acct.workers.dev",
+  });
+  const body2 = await pair(legacy.env, "legacy-migrated");
+  assert.equal(body2.link_upstream_origin, "https://legacy-worker.acct.workers.dev");
+});
+
+test("user receives no invalid link_upstream_origin from pairing consume | Given a custom-domain Edge with an invalid or non-workers.dev LINK_UPSTREAM_ORIGIN or none configured | When POST /devices/pairings/consume succeeds | Then link_upstream_origin is omitted from the response", async () => {
+  for (const bad of [
+    undefined,
+    "https://custom.edge.example",
+    "http://insecure.acct.workers.dev",
+    "https://workers.dev",
+    "https://bad-port.acct.workers.dev:8443",
+    "https://bad-path.acct.workers.dev/ws",
+  ]) {
+    const h = makeEnv({
+      OAUTH_ISSUER: "https://custom.edge.example",
+      ...(bad !== undefined ? { LINK_UPSTREAM_ORIGIN: bad } : {}),
+    });
+    const body = await pair(h.env, "no-valid-upstream");
+    assert.equal(body.ok, true);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(body, "link_upstream_origin"),
+      false,
+      `invalid/absent LINK_UPSTREAM_ORIGIN (${String(bad)}) must not be emitted`,
+    );
+  }
+});

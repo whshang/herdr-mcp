@@ -3337,6 +3337,29 @@ fn worker_update_metadata(
                     "text": text,
                 }));
             }
+            ("plain_text", "LINK_UPSTREAM_ORIGIN") => {
+                let text = binding
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .and_then(|value| {
+                        crate::worker::validate_workers_dev_link_upstream_origin(value).ok()
+                    })
+                    .ok_or_else(|| {
+                        "Worker LINK_UPSTREAM_ORIGIN is invalid; refusing an update that could preserve a non-workers.dev upstream"
+                            .to_owned()
+                    })?;
+                if !inherited_names.insert(name.to_owned()) {
+                    return Err(
+                        "Worker has more than one LINK_UPSTREAM_ORIGIN; refusing in-place update"
+                            .to_owned(),
+                    );
+                }
+                desired.push(json!({
+                    "type": "plain_text",
+                    "name": "LINK_UPSTREAM_ORIGIN",
+                    "text": text,
+                }));
+            }
             // Cloudflare's upload API can inherit an existing binding by name.
             // Use the strict inheritance query on the update call so a missing
             // prior secret is a hard failure rather than a silently dropped
@@ -3735,6 +3758,7 @@ fn create_and_consume_first_pairing(
         recovered_existing: false,
         credential_persisted: false,
         pairing_transport: None,
+        link_upstream_origin: crate::worker::parse_optional_link_upstream_origin(&payload)?,
     })
 }
 
@@ -5783,6 +5807,7 @@ mod tests {
             recovered_existing: false,
             credential_persisted: false,
             pairing_transport: None,
+            link_upstream_origin: None,
         };
         let activations = Cell::new(0);
         let load = || Ok(credential());

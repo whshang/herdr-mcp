@@ -64,3 +64,6 @@ crons = ["*/10 * * * *"]
 # If you switch to a Custom Domain, OAUTH_ISSUER should use that same stable origin
 # BEFORE you register/connect a new ChatGPT connector. Existing OAuth identities
 # should not be casually changed after clients are attached.
+# Also set LINK_UPSTREAM_ORIGIN in [vars] to the Worker's workers.dev origin so
+# newly paired devices automatically learn it for Link SharedRelay fallback:
+# LINK_UPSTREAM_ORIGIN = "https://herdr-edge.YOUR_ACCOUNT_SUBDOMAIN.workers.dev"

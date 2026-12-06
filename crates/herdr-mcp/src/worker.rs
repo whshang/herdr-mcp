@@ -89,6 +89,9 @@ pub(crate) struct EnrolledCredential {
     /// opted into the relay-capable pairing flow. `None` preserves the legacy
     /// direct `worker connect` output without adding `pairing_transport`.
     pub(crate) pairing_transport: Option<PairingTransport>,
+    /// Validated `https://<worker>.<subdomain>.workers.dev` upstream origin
+    /// returned authoritatively by the Edge Worker on pairing consume, if any.
+    pub(crate) link_upstream_origin: Option<String>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
@@ -3192,6 +3195,7 @@ pub(crate) fn stored_bootstrap_credential(
         recovered_existing: false,
         credential_persisted: true,
         pairing_transport: None,
+        link_upstream_origin: None,
     })
 }
 
@@ -5061,6 +5065,24 @@ where
         }
         return Err(error);
     }
+    let validated_link_upstream_origin = match enrolled.link_upstream_origin.as_deref() {
+        Some(raw) => match validate_workers_dev_link_upstream_origin(raw) {
+            Ok(origin) => Some(origin),
+            Err(error) => {
+                if !recovered_existing && !via_relay {
+                    let _ = revoke_fn(edge_origin, &device_id, &enrolled.device_secret);
+                }
+                if via_relay {
+                    return Err(format!(
+                        "{error}; {}",
+                        relay_local_failure_guidance(edge_origin, &device_id)
+                    ));
+                }
+                return Err(error);
+            }
+        },
+        None => None,
+    };
 
     let keychain_service = format!("herdr-edge-link-{device_id}");
     // Bootstrap enrollment must never destroy its own recovery state: the
@@ -5152,6 +5174,43 @@ where
             ));
         }
         return Err(post_store_failure("config set device failed", &error));
+    }
+    let normalized_edge_origin = normalize_edge_origin(edge_origin).ok();
+    let same_public_origin = previous_config
+        .edge_public_origin
+        .as_deref()
+        .and_then(|existing| normalize_edge_origin(existing).ok())
+        .is_some_and(|existing| normalized_edge_origin.as_deref() == Some(existing.as_str()));
+    if let Some(upstream) = validated_link_upstream_origin.as_deref() {
+        if let Err(error) = config.set_edge_link_upstream_origin(upstream) {
+            if recovered_existing {
+                let suffix = if via_relay {
+                    "; delivery_state=remote_registered_local_not_ready"
+                } else {
+                    ""
+                };
+                return Err(format!(
+                    "config link_upstream_origin update failed after credential recovery for existing device {device_id}; the device was not revoked and the recovered credential was preserved{suffix}: {error}"
+                ));
+            }
+            if preserve_bootstrap_binding {
+                return Err(bootstrap_preservation_error(
+                    "config set link_upstream_origin failed",
+                    &error,
+                    &device_id,
+                ));
+            }
+            return Err(post_store_failure(
+                "config set link_upstream_origin failed",
+                &error,
+            ));
+        }
+    } else if !same_public_origin {
+        // Switching to a different Worker whose consume response does not
+        // advertise a workers.dev upstream must never inherit the prior Worker's
+        // link_upstream_origin. Re-connecting to the same Worker against an old
+        // Edge keeps any existing value unchanged.
+        config.edge_link_upstream_origin = None;
     }
     if let Err(error) = write_config(paths, &config) {
         if recovered_existing {
@@ -5252,6 +5311,7 @@ where
         &device_id,
         &enrolled.workstation_id,
         edge_origin,
+        validated_link_upstream_origin.as_deref(),
         &keychain_service,
         recovered_existing,
         enrolled.pairing_transport.as_ref(),
@@ -5260,10 +5320,12 @@ where
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[allow(clippy::too_many_arguments)]
 fn worker_connect_success_json_for_mode(
     device_id: &str,
     workstation_id: &str,
     edge_origin: &str,
+    link_upstream_origin: Option<&str>,
     keychain_service: &str,
     recovered_existing: bool,
     pairing_transport: Option<&PairingTransport>,
@@ -5277,6 +5339,14 @@ fn worker_connect_success_json_for_mode(
         recovered_existing,
         pairing_transport,
     );
+    if let Some(upstream) = link_upstream_origin
+        && let Some(object) = output.as_object_mut()
+    {
+        object.insert(
+            "link_upstream_origin".to_owned(),
+            Value::String(upstream.to_owned()),
+        );
+    }
     if let ConnectMode::Isolated { config_dir } = mode
         && let Some(object) = output.as_object_mut()
     {
@@ -5481,6 +5551,56 @@ fn probe_relay_health(
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+pub(crate) fn validate_workers_dev_link_upstream_origin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Worker link_upstream_origin must not be empty".to_owned());
+    }
+    let url = Url::parse(trimmed)
+        .map_err(|error| format!("Worker link_upstream_origin is invalid: {error}"))?;
+    if url.scheme() != "https" {
+        return Err("Worker link_upstream_origin must use https://".to_owned());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Worker link_upstream_origin must not include credentials".to_owned());
+    }
+    if url.port().is_some() {
+        return Err("Worker link_upstream_origin must not include a port".to_owned());
+    }
+    let authority = trimmed
+        .get("https://".len()..)
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or_default();
+    if authority.contains(':') {
+        return Err("Worker link_upstream_origin must not include a port".to_owned());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("Worker link_upstream_origin must not include query or fragment".to_owned());
+    }
+    if !url.path().is_empty() && url.path() != "/" {
+        return Err("Worker link_upstream_origin must not include a path".to_owned());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "Worker link_upstream_origin must include a host".to_owned())?;
+    let valid_host = crate::link::ladder::validate_workers_dev_host(host).map_err(|_| {
+        "Worker link_upstream_origin must use a valid *.workers.dev host".to_owned()
+    })?;
+    Ok(format!("https://{valid_host}"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+pub(crate) fn parse_optional_link_upstream_origin(
+    payload: &Value,
+) -> Result<Option<String>, String> {
+    match payload.get("link_upstream_origin") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => validate_workers_dev_link_upstream_origin(raw).map(Some),
+        Some(_) => Err("Worker link_upstream_origin must be a string".to_owned()),
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn parse_enrolled_credential_from_payload(
     payload: &Value,
@@ -5496,6 +5616,7 @@ fn parse_enrolled_credential_from_payload(
             .unwrap_or(false),
         credential_persisted: false,
         pairing_transport,
+        link_upstream_origin: parse_optional_link_upstream_origin(payload)?,
     })
 }
 
@@ -8251,6 +8372,7 @@ mod tests {
                     recovered_existing: false,
                     credential_persisted: false,
                     pairing_transport: None,
+                    link_upstream_origin: None,
                 })
             },
             true,
@@ -8298,6 +8420,7 @@ mod tests {
             recovered_existing: false,
             credential_persisted: true,
             pairing_transport: None,
+            link_upstream_origin: None,
         };
         let store_attempts = Cell::new(0);
         let written = RefCell::new(None::<Config>);
@@ -8392,6 +8515,7 @@ mod tests {
                     recovered_existing: false,
                     credential_persisted: false,
                     pairing_transport: None,
+                    link_upstream_origin: None,
                 })
             },
             true,
@@ -8445,6 +8569,7 @@ mod tests {
                         recovered_existing: false,
                         credential_persisted: false,
                         pairing_transport: None,
+                        link_upstream_origin: None,
                     })
                 },
                 true,
@@ -8570,6 +8695,7 @@ mod tests {
                 recovered_existing: false,
                 credential_persisted: false,
                 pairing_transport: None,
+                link_upstream_origin: None,
             })
         };
 
@@ -8678,6 +8804,7 @@ mod tests {
                 recovered_existing: true,
                 credential_persisted: false,
                 pairing_transport: None,
+                link_upstream_origin: None,
             })
         };
 
@@ -8782,6 +8909,7 @@ mod tests {
                 recovered_existing: false,
                 credential_persisted: false,
                 pairing_transport: None,
+                link_upstream_origin: None,
             })
         };
 
@@ -8877,6 +9005,7 @@ mod tests {
                 recovered_existing: false,
                 credential_persisted: false,
                 pairing_transport: None,
+                link_upstream_origin: None,
             })
         };
 
@@ -9376,6 +9505,7 @@ mod pairing_via_relay_tests {
         consume_hits: AtomicUsize,
         committed_devices: Mutex<Vec<String>>,
         recovered_existing: AtomicBool,
+        link_upstream_origin: Mutex<Option<Value>>,
     }
 
     impl FakeEdgeState {
@@ -9386,6 +9516,7 @@ mod pairing_via_relay_tests {
                 consume_hits: AtomicUsize::new(0),
                 committed_devices: Mutex::new(Vec::new()),
                 recovered_existing: AtomicBool::new(false),
+                link_upstream_origin: Mutex::new(None),
             })
         }
 
@@ -9395,6 +9526,7 @@ mod pairing_via_relay_tests {
             self.consume_hits.store(0, Ordering::SeqCst);
             self.committed_devices.lock().unwrap().clear();
             self.recovered_existing.store(false, Ordering::SeqCst);
+            *self.link_upstream_origin.lock().unwrap() = None;
         }
     }
 
@@ -9500,14 +9632,17 @@ mod pairing_via_relay_tests {
                     if matches!(mode, FakeEdgeMode::CommitThenDrop) {
                         return HttpAction::DropConnection;
                     }
-                    let body = serde_json::to_vec(&json!({
+                    let mut payload = json!({
                         "ok": true,
                         "device_id": TEST_DEVICE_ID,
                         "workstation_id": TEST_DEVICE_ID,
                         "device_secret": TEST_DEVICE_SECRET,
                         "recovered_existing": state.recovered_existing.load(Ordering::SeqCst),
-                    }))
-                    .unwrap();
+                    });
+                    if let Some(upstream) = state.link_upstream_origin.lock().unwrap().clone() {
+                        payload["link_upstream_origin"] = upstream;
+                    }
+                    let body = serde_json::to_vec(&payload).unwrap();
                     HttpAction::Respond {
                         status: 200,
                         reason: "OK",
@@ -10965,6 +11100,7 @@ mod pairing_via_relay_tests {
                     recovered_existing: false,
                     credential_persisted: false,
                     pairing_transport: None,
+                    link_upstream_origin: None,
                 })
             },
             false,
@@ -13689,5 +13825,389 @@ mod pairing_via_relay_tests {
             calls_old[2].argv,
             vec![local_bin.as_str(), "--lang", "en", "worker", "--help"]
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn relay_pairing_with_custom_domain_persists_workers_dev_upstream_and_enables_relay_ladder() {
+        let pki = TestPki::new("e1e1-relay-upstream");
+        let edge_state = FakeEdgeState::new(FakeEdgeMode::Healthy);
+        let upstream_workers_dev = "https://herdr-edge-test.acct.workers.dev";
+        *edge_state.link_upstream_origin.lock().unwrap() =
+            Some(json!("https://Herdr-Edge-Test.acct.workers.dev/"));
+        let edge_server = start_fake_edge(pki.server_config("edge.test"), edge_state.clone());
+
+        let closed_port = closed_loopback_port();
+        let blocked_origin = format!("https://edge.test:{closed_port}");
+        let direct_origin = format!("https://edge.test:{}", edge_server.port);
+        let relay_state = FakeRelayState::new("edge.test", direct_origin.clone());
+        let relay_server = start_fake_relay(
+            pki.server_config("relay.test"),
+            pki.ca_pem.clone(),
+            relay_state.clone(),
+        );
+
+        let relays = vec![crate::link::ladder::RelayEndpoint {
+            id: "test-relay".to_owned(),
+            url: format!("wss://relay.test:{}/v1", relay_server.port),
+            priority: 200,
+            weight: 100,
+            failure_domain: "test".to_owned(),
+            enabled: true,
+        }];
+        let opts = test_client_options(&pki.ca_pem);
+
+        let temp_root = env::temp_dir().join(format!(
+            "herdr-e1e1-relay-upstream-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let relay_dir = temp_root.join("relay-std");
+        let direct_dir = temp_root.join("direct-std");
+        let isolated_dir = temp_root.join("isolated-cfg");
+        let old_edge_dir = temp_root.join("old-edge");
+        let cred_dir = temp_root.join("creds");
+        for dir in [
+            &relay_dir,
+            &direct_dir,
+            &isolated_dir,
+            &old_edge_dir,
+            &cred_dir,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&isolated_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let make_paths = |dir: PathBuf| RuntimePaths {
+            config_file: dir.join("config.json"),
+            dev_state_dir: dir.join("dev-state"),
+            config_dir: dir,
+            herdr_socket: None,
+            instance: InstanceId::default_instance(),
+        };
+
+        // 1) Relay pairing against custom-domain Edge persists edge.link_upstream_origin
+        //    and produces a SharedRelay route on E1d's transport ladder.
+        let relay_paths = make_paths(relay_dir);
+        let initial_cfg =
+            Config::load_for_instance(&relay_paths.config_file, &relay_paths.instance).unwrap();
+        let cred_store = cred_dir.clone();
+        let cred_del = cred_dir.clone();
+        let opts_relay = opts.clone();
+        let relays_relay = relays.clone();
+        let relay_addr = format!("{blocked_origin}/pair#{TEST_PAIRING_ID}");
+        let res = connect_existing_worker_flow(
+            &relay_paths,
+            &relay_addr,
+            Some("relay-box"),
+            &initial_cfg,
+            || panic!("fresh relay connect must not query inventory"),
+            || Ok(TEST_CODE.to_owned()),
+            move |paths, edge_origin, pairing_id, code, name| {
+                connect_macos_inner(
+                    paths,
+                    edge_origin,
+                    pairing_id,
+                    code,
+                    name,
+                    move |service, account, secret| {
+                        fs::write(
+                            cred_store.join(format!("{service}__{account}.cred")),
+                            secret,
+                        )
+                        .map_err(|e| e.to_string())
+                    },
+                    Config::load_for_instance,
+                    write_config_atomic,
+                    |_, _, _| panic!("revoke_self must not run on successful pairing"),
+                    move |service, account| {
+                        let _ =
+                            fs::remove_file(cred_del.join(format!("{service}__{account}.cred")));
+                        Ok(())
+                    },
+                    |_, _, _, _| Ok(()),
+                    |_| Ok(()),
+                    move |o, pid, c, n| {
+                        consume_pairing_with_options(o, pid, c, n, true, &opts_relay, &relays_relay)
+                    },
+                    false,
+                )
+            },
+        );
+        assert_eq!(res.unwrap(), ExitCode::SUCCESS);
+        assert_eq!(relay_state.consume_hits.load(Ordering::SeqCst), 1);
+
+        let persisted =
+            Config::load_for_instance(&relay_paths.config_file, &relay_paths.instance).unwrap();
+        assert_eq!(
+            persisted.edge_public_origin.as_deref(),
+            Some(blocked_origin.as_str())
+        );
+        assert_eq!(
+            persisted.edge_link_upstream_origin.as_deref(),
+            Some(upstream_workers_dev),
+            "relay pairing must persist validated workers.dev link_upstream_origin"
+        );
+
+        let embedded = crate::link::ladder::default_embedded_relays();
+        let edge_ws_url = persisted.edge_ws_url().unwrap().unwrap();
+        let ladder = crate::link::ladder::TransportLadder::from_config(
+            &edge_ws_url,
+            persisted.edge_public_origin.as_deref(),
+            persisted.edge_link_upstream_origin.as_deref(),
+            persisted.edge_device_id.as_deref().unwrap(),
+            None,
+            &embedded,
+            crate::link::ladder::DEFAULT_MAX_FAILURES_PER_ROUTE,
+        )
+        .unwrap();
+        assert!(
+            ladder.routes().iter().any(|route| {
+                route.kind == crate::link::ladder::TransportRouteKind::SharedRelay
+                    && route.endpoint_url.ends_with(&format!(
+                        "/v1/herdr-edge-test.acct.workers.dev/ws/{TEST_DEVICE_ID}"
+                    ))
+            }),
+            "persisted config must yield a SharedRelay route targeting the workers.dev upstream, got: {:?}",
+            ladder.routes()
+        );
+
+        // 2) Direct (non-relay) pairing also persists edge.link_upstream_origin.
+        edge_state.reset(FakeEdgeMode::Healthy);
+        *edge_state.link_upstream_origin.lock().unwrap() = Some(json!(upstream_workers_dev));
+        let direct_paths = make_paths(direct_dir);
+        let direct_addr = format!("{direct_origin}/pair#{TEST_PAIRING_ID}");
+        let opts_direct = opts.clone();
+        let cred_store2 = cred_dir.clone();
+        let direct_res = connect_existing_worker_flow(
+            &direct_paths,
+            &direct_addr,
+            Some("direct-box"),
+            &Config::default(),
+            || panic!("fresh direct connect must not query inventory"),
+            || Ok(TEST_CODE.to_owned()),
+            move |paths, edge_origin, pairing_id, code, name| {
+                connect_macos_inner(
+                    paths,
+                    edge_origin,
+                    pairing_id,
+                    code,
+                    name,
+                    move |service, account, secret| {
+                        fs::write(
+                            cred_store2.join(format!("{service}__{account}.cred")),
+                            secret,
+                        )
+                        .map_err(|e| e.to_string())
+                    },
+                    Config::load_for_instance,
+                    write_config_atomic,
+                    |_, _, _| panic!("revoke_self must not run"),
+                    |_, _| Ok(()),
+                    |_, _, _, _| Ok(()),
+                    |_| Ok(()),
+                    move |o, pid, c, n| {
+                        consume_pairing_with_options(o, pid, c, n, false, &opts_direct, &[])
+                    },
+                    false,
+                )
+            },
+        );
+        assert_eq!(direct_res.unwrap(), ExitCode::SUCCESS);
+        let direct_persisted =
+            Config::load_for_instance(&direct_paths.config_file, &direct_paths.instance).unwrap();
+        assert_eq!(
+            direct_persisted.edge_link_upstream_origin.as_deref(),
+            Some(upstream_workers_dev)
+        );
+
+        // 3) Isolated relay pairing also persists edge.link_upstream_origin into isolated config.
+        edge_state.reset(FakeEdgeMode::Healthy);
+        *edge_state.link_upstream_origin.lock().unwrap() = Some(json!(upstream_workers_dev));
+        let prod_dirs = vec![temp_root.join("fake-prod-dir")];
+        let iso_parent = make_paths(temp_root.join("unused-parent"));
+        let opts_iso = opts.clone();
+        let relays_iso = relays.clone();
+        let iso_output = connect_isolated_worker_with(
+            &iso_parent,
+            &isolated_dir,
+            &prod_dirs,
+            &relay_addr,
+            Some("iso-box"),
+            |_, _, _| panic!("fresh isolated connect must not query inventory"),
+            || Ok(TEST_CODE.to_owned()),
+            |_, _, _| Ok(()),
+            |_, _, _| panic!("revoke_self must not run"),
+            |_, _| Ok(()),
+            |_, _, _, _| Ok(()),
+            |_| Ok(()),
+            move |o, pid, c, n| {
+                consume_pairing_with_options(o, pid, c, n, true, &opts_iso, &relays_iso)
+            },
+        )
+        .unwrap();
+        assert_eq!(iso_output.get("ok").and_then(Value::as_bool), Some(true));
+        let iso_persisted =
+            Config::load_for_instance(&isolated_dir.join("config.json"), &iso_parent.instance)
+                .unwrap();
+        assert_eq!(
+            iso_persisted.edge_link_upstream_origin.as_deref(),
+            Some(upstream_workers_dev)
+        );
+
+        // 4) Backward compatibility: old Edge omitting link_upstream_origin leaves field unset.
+        edge_state.reset(FakeEdgeMode::Healthy);
+        let old_paths = make_paths(old_edge_dir);
+        let opts_old = opts.clone();
+        let old_res = connect_existing_worker_flow(
+            &old_paths,
+            &direct_addr,
+            Some("old-edge-box"),
+            &Config::default(),
+            || panic!("fresh connect must not query inventory"),
+            || Ok(TEST_CODE.to_owned()),
+            move |paths, edge_origin, pairing_id, code, name| {
+                connect_macos_inner(
+                    paths,
+                    edge_origin,
+                    pairing_id,
+                    code,
+                    name,
+                    |_, _, _| Ok(()),
+                    Config::load_for_instance,
+                    write_config_atomic,
+                    |_, _, _| panic!("revoke_self must not run"),
+                    |_, _| Ok(()),
+                    |_, _, _, _| Ok(()),
+                    |_| Ok(()),
+                    move |o, pid, c, n| {
+                        consume_pairing_with_options(o, pid, c, n, false, &opts_old, &[])
+                    },
+                    false,
+                )
+            },
+        );
+        assert_eq!(old_res.unwrap(), ExitCode::SUCCESS);
+        let old_persisted =
+            Config::load_for_instance(&old_paths.config_file, &old_paths.instance).unwrap();
+        assert_eq!(old_persisted.edge_link_upstream_origin, None);
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn pairing_rejects_invalid_or_non_workers_dev_link_upstream_origin_without_persisting() {
+        let pki = TestPki::new("e1e1-invalid-upstream");
+        let edge_state = FakeEdgeState::new(FakeEdgeMode::Healthy);
+        let edge_server = start_fake_edge(pki.server_config("edge.test"), edge_state.clone());
+
+        let closed_port = closed_loopback_port();
+        let blocked_origin = format!("https://edge.test:{closed_port}");
+        let direct_origin = format!("https://edge.test:{}", edge_server.port);
+        let relay_state = FakeRelayState::new("edge.test", direct_origin.clone());
+        let relay_server = start_fake_relay(
+            pki.server_config("relay.test"),
+            pki.ca_pem.clone(),
+            relay_state.clone(),
+        );
+
+        let relays = vec![crate::link::ladder::RelayEndpoint {
+            id: "test-relay".to_owned(),
+            url: format!("wss://relay.test:{}/v1", relay_server.port),
+            priority: 200,
+            weight: 100,
+            failure_domain: "test".to_owned(),
+            enabled: true,
+        }];
+        let opts = test_client_options(&pki.ca_pem);
+
+        let temp_root = env::temp_dir().join(format!(
+            "herdr-e1e1-invalid-upstream-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let invalid_cases = vec![
+            json!("https://evil.example"),
+            json!("http://herdr-edge.acct.workers.dev"),
+            json!("https://workers.dev"),
+            json!("https://herdr-edge.acct.workers.dev:8443"),
+            json!("https://herdr-edge.acct.workers.dev/ws"),
+            json!("https://user@herdr-edge.acct.workers.dev"),
+            json!(""),
+            json!(12345),
+        ];
+
+        for (idx, bad_value) in invalid_cases.into_iter().enumerate() {
+            edge_state.reset(FakeEdgeMode::Healthy);
+            *edge_state.link_upstream_origin.lock().unwrap() = Some(bad_value.clone());
+
+            let case_dir = temp_root.join(format!("case-{idx}"));
+            fs::create_dir_all(&case_dir).unwrap();
+            let paths = RuntimePaths {
+                config_file: case_dir.join("config.json"),
+                dev_state_dir: case_dir.join("dev-state"),
+                config_dir: case_dir.clone(),
+                herdr_socket: None,
+                instance: InstanceId::default_instance(),
+            };
+            let opts_case = opts.clone();
+            let relays_case = relays.clone();
+            let relay_addr = format!("{blocked_origin}/pair#{TEST_PAIRING_ID}");
+            let err = connect_existing_worker_flow(
+                &paths,
+                &relay_addr,
+                Some("bad-upstream"),
+                &Config::default(),
+                || panic!("fresh connect must not query inventory"),
+                || Ok(TEST_CODE.to_owned()),
+                move |paths, edge_origin, pairing_id, code, name| {
+                    connect_macos_inner(
+                        paths,
+                        edge_origin,
+                        pairing_id,
+                        code,
+                        name,
+                        |_, _, _| {
+                            panic!("must not persist credential when upstream origin is invalid")
+                        },
+                        Config::load_for_instance,
+                        write_config_atomic,
+                        |_, _, _| Ok(false),
+                        |_, _| Ok(()),
+                        |_, _, _, _| panic!("must not activate on invalid upstream origin"),
+                        |_| Ok(()),
+                        move |o, pid, c, n| {
+                            consume_pairing_with_options(
+                                o,
+                                pid,
+                                c,
+                                n,
+                                true,
+                                &opts_case,
+                                &relays_case,
+                            )
+                        },
+                        false,
+                    )
+                },
+            )
+            .expect_err(&format!(
+                "invalid link_upstream_origin {bad_value} must be rejected"
+            ));
+            assert!(
+                err.contains("link_upstream_origin") || err.contains("workers.dev"),
+                "error should mention link_upstream_origin/workers.dev for {bad_value}, got: {err}"
+            );
+            assert!(
+                !paths.config_file.exists(),
+                "rejected link_upstream_origin {bad_value} must not persist config.json"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }

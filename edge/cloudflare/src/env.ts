@@ -33,6 +33,14 @@ export interface Env {
    * already-issued Connector credentials migrate without re-add.
    */
   OAUTH_LEGACY_ISSUER?: string;
+  /**
+   * Authoritative `https://<worker>.<subdomain>.workers.dev` origin for this
+   * Worker when served behind a Custom Domain. Returned on
+   * `POST /devices/pairings/consume` so newly paired devices can record
+   * `edge.link_upstream_origin` for Link SharedRelay fallback without trusting
+   * caller-supplied values.
+   */
+  LINK_UPSTREAM_ORIGIN?: string;
   /** Existing production OAuth RS256 public key, supplied as a Worker secret. */
   OAUTH_JWT_PUBLIC_PEM?: string;
   /** Temporary one-time admin bearer used only while importing OAuth state. */
