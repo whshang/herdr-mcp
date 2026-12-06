@@ -26,7 +26,7 @@ test('user iterates locally on release-like code | Given the workspace Cargo pro
   // The official release profile is the shipped artifact contract.
   const release = manifest.match(/\[profile\.release\]([\s\S]*?)(?:\n\[|$)/);
   assert.ok(release, 'release profile must exist');
-  assert.match(release[1], /lto\s*=\s*"thin"/);
+  assert.match(release[1], /lto\s*=\s*"fat"/);
   assert.match(release[1], /codegen-units\s*=\s*1/);
   assert.match(release[1], /strip\s*=\s*"symbols"/);
 
