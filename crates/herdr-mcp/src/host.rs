@@ -16,6 +16,7 @@
 use crate::config::Config;
 use crate::herdr_supervisor::{self, SupervisorTickSnapshot};
 use crate::link::daemon::run_link_daemon_with_shutdown;
+use crate::link::ownership::{LinkOwnerLock, LinkOwnerLockStatus};
 use crate::link::policy::LinkExitKind;
 use crate::link::run::{load_link_config_for_host, probe_edge_contract_for_host};
 use crate::link::telemetry as link_telemetry;
@@ -27,6 +28,7 @@ use crate::tcc_broker::{self, InProcessTccGuard};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::future::Future;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -43,8 +45,16 @@ pub(crate) const DEFAULT_TASK_RESTART_WINDOW: Duration = Duration::from_secs(300
 pub(crate) const DEFAULT_TASK_BACKOFF_BASE: Duration = Duration::from_secs(1);
 pub(crate) const DEFAULT_TASK_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
+/// Non-zero exit code returned when a supervised subsystem exhausts its
+/// crash-loop restart budget or triggers a host-level fatal condition so the
+/// external service manager (launchd/systemd) applies process-level backoff.
+pub(crate) const HOST_EXIT_CRASH_LOOP: u8 = 75;
+
 const LINK_SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 const SUPERVISOR_SHUTDOWN_DRAIN: Duration = Duration::from_secs(3);
+const LINK_OWNER_LOCK_POLL: Duration = Duration::from_millis(150);
+const LINK_OFFLINE_PROBE_RETRY_BASE: Duration = Duration::from_secs(1);
+const LINK_OFFLINE_PROBE_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// Bounded sliding-window restart budget for an in-process supervised task.
 #[derive(Debug, Clone)]
@@ -126,8 +136,35 @@ pub(crate) enum TaskAttemptOutcome {
     Stopped,
     /// Non-retryable terminal exit (e.g. Link auth/contract rejected).
     Terminal { reason: String },
-    /// Transient failure eligible for bounded task-level restart.
+    /// Transient failure or task panic eligible for bounded task-level restart.
     Transient { reason: String },
+    /// Host-level safety/state corruption requiring orderly host exit so the
+    /// external service manager restarts the process.
+    #[allow(dead_code)]
+    FatalHost { reason: String },
+}
+
+/// Host-level escalation signaled when in-process task supervision gives up
+/// to the external service manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HostEscalation {
+    CrashLoop {
+        subsystem: &'static str,
+        restarts: u32,
+        reason: String,
+    },
+    Fatal {
+        subsystem: &'static str,
+        reason: String,
+    },
+}
+
+/// Host-level supervision summary projected into `/health`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HostSupervisionStatus {
+    pub(crate) crash_loop: bool,
+    pub(crate) escalated_to_external_manager: bool,
+    pub(crate) exit_reason: Option<String>,
 }
 
 /// Live status of the MCP HTTP subsystem inside the single-host process.
@@ -149,6 +186,7 @@ pub(crate) struct LinkTaskStatus {
     pub(crate) restarts: u32,
     pub(crate) restart_budget: u32,
     pub(crate) budget_exhausted: bool,
+    pub(crate) crash_loop: bool,
     pub(crate) reason: Option<String>,
 }
 
@@ -162,6 +200,7 @@ pub(crate) struct SupervisorTaskStatus {
     pub(crate) restarts: u32,
     pub(crate) restart_budget: u32,
     pub(crate) budget_exhausted: bool,
+    pub(crate) crash_loop: bool,
     pub(crate) reason: Option<String>,
 }
 
@@ -169,6 +208,7 @@ pub(crate) struct SupervisorTaskStatus {
 #[derive(Debug, Clone)]
 pub(crate) struct HostRuntimeStatus {
     pub(crate) pid: u32,
+    pub(crate) supervision: HostSupervisionStatus,
     pub(crate) mcp: McpTaskStatus,
     pub(crate) link: LinkTaskStatus,
     pub(crate) supervisor: SupervisorTaskStatus,
@@ -178,6 +218,7 @@ impl HostRuntimeStatus {
     pub(crate) fn new(pid: u32) -> Self {
         Self {
             pid,
+            supervision: HostSupervisionStatus::default(),
             mcp: McpTaskStatus {
                 state: SubsystemHealthState::Unknown,
                 running: false,
@@ -192,6 +233,7 @@ impl HostRuntimeStatus {
                 restarts: 0,
                 restart_budget: DEFAULT_TASK_RESTART_MAX,
                 budget_exhausted: false,
+                crash_loop: false,
                 reason: Some("edge_not_configured".to_owned()),
             },
             supervisor: SupervisorTaskStatus {
@@ -202,6 +244,7 @@ impl HostRuntimeStatus {
                 restarts: 0,
                 restart_budget: DEFAULT_TASK_RESTART_MAX,
                 budget_exhausted: false,
+                crash_loop: false,
                 reason: Some("supervisor_starting".to_owned()),
             },
         }
@@ -213,6 +256,11 @@ impl HostRuntimeStatus {
         json!({
             "pid": self.pid,
             "mode": "single_host_candidate",
+            "supervision": {
+                "crash_loop": self.supervision.crash_loop,
+                "escalated_to_external_manager": self.supervision.escalated_to_external_manager,
+                "exit_reason": self.supervision.exit_reason,
+            },
             "subsystems": {
                 "mcp": {
                     "state": self.mcp.state,
@@ -228,6 +276,7 @@ impl HostRuntimeStatus {
                     "restarts": self.link.restarts,
                     "restart_budget": self.link.restart_budget,
                     "budget_exhausted": self.link.budget_exhausted,
+                    "crash_loop": self.link.crash_loop,
                     "reason": self.link.reason,
                 },
                 "supervisor": {
@@ -238,6 +287,7 @@ impl HostRuntimeStatus {
                     "restarts": self.supervisor.restarts,
                     "restart_budget": self.supervisor.restart_budget,
                     "budget_exhausted": self.supervisor.budget_exhausted,
+                    "crash_loop": self.supervisor.crash_loop,
                     "reason": self.supervisor.reason,
                 },
                 "tcc": {
@@ -274,10 +324,47 @@ pub fn run_host(port: u16, runtime_backend: RuntimeBackendSelection) -> Result<E
     ))
 }
 
+#[cfg(test)]
+type LinkAttemptFactory = Box<
+    dyn FnMut(
+            watch::Receiver<bool>,
+            Arc<RwLock<HostRuntimeStatus>>,
+            Arc<dyn Fn(&'static str) + Send + Sync>,
+        ) -> tokio::task::JoinHandle<Result<LinkExitKind, String>>
+        + Send,
+>;
+
+#[cfg(test)]
+struct HostTestHooks {
+    bound_port_tx: Option<tokio::sync::oneshot::Sender<u16>>,
+    status_tx: Option<tokio::sync::oneshot::Sender<Arc<RwLock<HostRuntimeStatus>>>>,
+    link_budget: Option<RestartBudget>,
+    link_attempt_factory: Option<LinkAttemptFactory>,
+}
+
 async fn run_host_async<F>(
     port: u16,
     runtime_backend: RuntimeBackendSelection,
     shutdown: F,
+) -> Result<ExitCode, String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    #[cfg(test)]
+    {
+        run_host_async_inner(port, runtime_backend, shutdown, None).await
+    }
+    #[cfg(not(test))]
+    {
+        run_host_async_inner(port, runtime_backend, shutdown).await
+    }
+}
+
+async fn run_host_async_inner<F>(
+    port: u16,
+    runtime_backend: RuntimeBackendSelection,
+    shutdown: F,
+    #[cfg(test)] mut test_hooks: Option<HostTestHooks>,
 ) -> Result<ExitCode, String>
 where
     F: Future<Output = ()> + Send + 'static,
@@ -304,15 +391,33 @@ where
         status.mcp.reason = None;
     });
 
+    #[cfg(test)]
+    if let Some(hooks) = test_hooks.as_mut() {
+        if let Some(tx) = hooks.bound_port_tx.take() {
+            let _ = tx.send(bound_port);
+        }
+        if let Some(tx) = hooks.status_tx.take() {
+            let _ = tx.send(host_status.clone());
+        }
+    }
+
+    let (escalation_tx, mut escalation_rx) = watch::channel::<Option<HostEscalation>>(None);
+
     let (supervisor_stop_tx, supervisor_stop_rx) = watch::channel(false);
     let supervisor_task = tokio::spawn(supervise_supervisor_task(
         paths.clone(),
         allow_spawn_herdr,
         host_status.clone(),
         supervisor_stop_rx,
+        escalation_tx.clone(),
     ));
 
     let (link_stop_tx, link_stop_rx) = watch::channel(false);
+    #[cfg(test)]
+    let (link_budget_override, link_factory_override) = match test_hooks.as_mut() {
+        Some(hooks) => (hooks.link_budget.take(), hooks.link_attempt_factory.take()),
+        None => (None, None),
+    };
     let link_task = start_lazy_link_task(
         &paths,
         &config,
@@ -320,6 +425,11 @@ where
         &runtime_token,
         host_status.clone(),
         link_stop_rx,
+        escalation_tx.clone(),
+        #[cfg(test)]
+        link_budget_override,
+        #[cfg(test)]
+        link_factory_override,
     );
 
     println!(
@@ -328,10 +438,17 @@ where
         std::process::id()
     );
 
-    let mcp_result = serve_mcp_and_track(prepared, host_status.clone(), shutdown).await;
+    let combined_shutdown = async move {
+        tokio::select! {
+            _ = shutdown => {}
+            _ = wait_for_escalation(&mut escalation_rx) => {}
+        }
+    };
 
-    // Ordered shutdown (P1-design §1): stop Link first, drop in-process TCC
-    // guard, then stop Supervisor and wait bounded drain windows.
+    let mcp_result = serve_mcp_and_track(prepared, host_status.clone(), combined_shutdown).await;
+
+    // Ordered shutdown (P1-design §1): stop Link first (releasing LinkOwnerLock),
+    // drop in-process TCC guard, then stop Supervisor and wait bounded drain windows.
     let _ = link_stop_tx.send(true);
     if let Some(task) = link_task {
         await_bounded_task("link", task, LINK_SHUTDOWN_DRAIN).await;
@@ -343,6 +460,25 @@ where
     await_bounded_task("supervisor", supervisor_task, SUPERVISOR_SHUTDOWN_DRAIN).await;
 
     mcp_result?;
+    if let Some(escalation) = escalation_tx.borrow().clone() {
+        match escalation {
+            HostEscalation::CrashLoop {
+                subsystem,
+                restarts,
+                reason,
+            } => {
+                eprintln!(
+                    "[herdr-host] error subsystem={subsystem} crash-loop budget exhausted ({restarts}); exiting with code {HOST_EXIT_CRASH_LOOP} for external service manager backoff: {reason}"
+                );
+            }
+            HostEscalation::Fatal { subsystem, reason } => {
+                eprintln!(
+                    "[herdr-host] error subsystem={subsystem} fatal host condition; exiting with code {HOST_EXIT_CRASH_LOOP} for external service manager restart: {reason}"
+                );
+            }
+        }
+        return Ok(ExitCode::from(HOST_EXIT_CRASH_LOOP));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -381,6 +517,7 @@ fn should_allow_supervisor_spawn_herdr(paths: &RuntimePaths, backend: RuntimeBac
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_lazy_link_task(
     paths: &RuntimePaths,
     config: &Config,
@@ -388,6 +525,9 @@ fn start_lazy_link_task(
     runtime_token: &str,
     host_status: Arc<RwLock<HostRuntimeStatus>>,
     stop_rx: watch::Receiver<bool>,
+    escalation_tx: watch::Sender<Option<HostEscalation>>,
+    #[cfg(test)] budget_override: Option<RestartBudget>,
+    #[cfg(test)] attempt_factory_override: Option<LinkAttemptFactory>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     match load_link_config_for_host(paths, config, bound_port, runtime_token) {
         Ok(None) => {
@@ -412,97 +552,245 @@ fn start_lazy_link_task(
             None
         }
         Ok(Some(link_config)) => {
+            #[cfg(test)]
+            let budget = budget_override.unwrap_or_else(RestartBudget::default_budget);
+            #[cfg(not(test))]
+            let budget = RestartBudget::default_budget();
             update_status(&host_status, |status| {
                 status.link.configured = true;
                 status.link.state = SubsystemHealthState::Degraded;
                 status.link.running = true;
+                status.link.restart_budget = budget.max_restarts();
                 status.link.transport_state = Some(link_telemetry::STATE_CONNECTING.to_owned());
                 status.link.reason = Some("link_starting".to_owned());
             });
             Some(tokio::spawn(supervise_link_task(
                 link_config,
+                bound_port,
+                budget,
                 host_status,
                 stop_rx,
+                escalation_tx,
+                #[cfg(test)]
+                attempt_factory_override,
             )))
         }
     }
 }
 
+fn make_link_transport_state_callback(
+    host_status: Arc<RwLock<HostRuntimeStatus>>,
+) -> Arc<dyn Fn(&'static str) + Send + Sync> {
+    Arc::new(move |transport_state| {
+        update_status(&host_status, |host| {
+            host.link.transport_state = Some(transport_state.to_owned());
+            match transport_state {
+                link_telemetry::STATE_ONLINE => {
+                    host.link.state = SubsystemHealthState::Ready;
+                    host.link.running = true;
+                    host.link.reason = None;
+                }
+                link_telemetry::STATE_CONNECTING => {
+                    host.link.state = SubsystemHealthState::Degraded;
+                    host.link.running = true;
+                    host.link.reason = Some("link_transport_connecting".to_owned());
+                }
+                link_telemetry::STATE_RECONNECTING => {
+                    host.link.state = SubsystemHealthState::Degraded;
+                    host.link.running = true;
+                    host.link.reason = Some("link_transport_reconnecting".to_owned());
+                }
+                _ => {
+                    host.link.state = SubsystemHealthState::Degraded;
+                    host.link.running = false;
+                    host.link.reason = Some("link_transport_offline".to_owned());
+                }
+            }
+        });
+    })
+}
+
+/// Acquire the per-instance `link-owner.lock` before opening any Edge
+/// connection. While another live host/Link owns the lock (e.g. during update
+/// handoff), wait cooperatively without opening a duplicate Link or consuming
+/// the crash-loop restart budget.
+async fn acquire_link_owner_lock_or_wait(
+    lock_dir: &Path,
+    workstation_id: &str,
+    bound_port: u16,
+    host_status: &Arc<RwLock<HostRuntimeStatus>>,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> Result<Option<LinkOwnerLock>, String> {
+    loop {
+        if *stop_rx.borrow() {
+            return Ok(None);
+        }
+        match LinkOwnerLock::try_acquire(lock_dir, "single_host", workstation_id, Some(bound_port))?
+        {
+            LinkOwnerLockStatus::Acquired(lock) => return Ok(Some(lock)),
+            LinkOwnerLockStatus::HeldBy(holder) => {
+                let reason = match holder {
+                    Some(info) => format!("link_owner_held_by_pid:{}", info.pid),
+                    None => "link_owner_lock_held".to_owned(),
+                };
+                update_status(host_status, |host| {
+                    host.link.state = SubsystemHealthState::Degraded;
+                    host.link.running = false;
+                    host.link.transport_state = Some(link_telemetry::STATE_OFFLINE.to_owned());
+                    host.link.reason = Some(reason);
+                });
+                tokio::select! {
+                    _ = tokio::time::sleep(LINK_OWNER_LOCK_POLL) => {}
+                    _ = wait_until_stopped(stop_rx) => return Ok(None),
+                }
+            }
+        }
+    }
+}
+
+/// Wait for the Edge `/health` contract preflight to succeed when Edge is
+/// transiently unreachable (e.g. offline laptop), without falsely triggering
+/// host crash-loop escalation. Incompatible contracts still fail closed
+/// immediately as `Terminal`.
+async fn probe_edge_contract_until_reachable(
+    cfg: &crate::link::daemon::LinkDaemonConfig,
+    host_status: &Arc<RwLock<HostRuntimeStatus>>,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> Option<TaskAttemptOutcome> {
+    let mut streak = 0_u32;
+    loop {
+        if *stop_rx.borrow() {
+            return Some(TaskAttemptOutcome::Stopped);
+        }
+        let probe_cfg = cfg.clone();
+        let probe_result =
+            tokio::task::spawn_blocking(move || probe_edge_contract_for_host(&probe_cfg)).await;
+        match probe_result {
+            Ok(Ok(())) => return None,
+            Ok(Err(error)) if error.is_transport_unavailable() => {
+                let shift = streak.min(16);
+                streak = streak.saturating_add(1);
+                let multiplier = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
+                let delay = LINK_OFFLINE_PROBE_RETRY_BASE
+                    .checked_mul(multiplier)
+                    .unwrap_or(LINK_OFFLINE_PROBE_RETRY_MAX)
+                    .min(LINK_OFFLINE_PROBE_RETRY_MAX);
+                let reason = format!("edge_health_unreachable: {error}");
+                update_status(host_status, |host| {
+                    host.link.state = SubsystemHealthState::Degraded;
+                    host.link.running = false;
+                    host.link.transport_state = Some(link_telemetry::STATE_RECONNECTING.to_owned());
+                    host.link.reason = Some(reason);
+                });
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = wait_until_stopped(stop_rx) => return Some(TaskAttemptOutcome::Stopped),
+                }
+            }
+            Ok(Err(error)) => {
+                return Some(TaskAttemptOutcome::Terminal {
+                    reason: format!("edge_contract_rejected: {error}"),
+                });
+            }
+            Err(join_error) => {
+                return Some(TaskAttemptOutcome::Transient {
+                    reason: format!("edge_health_probe_panicked: {join_error}"),
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn supervise_link_task(
     link_config: crate::link::daemon::LinkDaemonConfig,
+    bound_port: u16,
+    budget: RestartBudget,
     host_status: Arc<RwLock<HostRuntimeStatus>>,
     stop_rx: watch::Receiver<bool>,
+    escalation_tx: watch::Sender<Option<HostEscalation>>,
+    #[cfg(test)] mut attempt_factory_override: Option<LinkAttemptFactory>,
 ) {
-    let budget = RestartBudget::default_budget();
     let status_for_events = host_status.clone();
+    let lock_dir = link_config
+        .runtime_control_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+
+    #[cfg(test)]
+    let factory_cell = Arc::new(tokio::sync::Mutex::new(attempt_factory_override.take()));
+
     run_supervised_task(
         "link",
         budget,
         stop_rx,
-        move |attempt_stop_rx| {
+        move |mut attempt_stop_rx| {
             let cfg = link_config.clone();
             let status = host_status.clone();
+            let lock_dir = lock_dir.clone();
+            #[cfg(test)]
+            let factory_cell = factory_cell.clone();
             async move {
-                let probe_cfg = cfg.clone();
-                let probe_result =
-                    tokio::task::spawn_blocking(move || probe_edge_contract_for_host(&probe_cfg))
-                        .await;
-                match probe_result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) if error.is_transport_unavailable() => {
-                        return TaskAttemptOutcome::Transient {
-                            reason: format!("edge_health_unreachable: {error}"),
-                        };
-                    }
-                    Ok(Err(error)) => {
-                        return TaskAttemptOutcome::Terminal {
-                            reason: format!("edge_contract_rejected: {error}"),
-                        };
-                    }
-                    Err(join_error) => {
-                        return TaskAttemptOutcome::Transient {
-                            reason: format!("edge_health_probe_panicked: {join_error}"),
-                        };
-                    }
-                }
+                let owner_lock = match acquire_link_owner_lock_or_wait(
+                    &lock_dir,
+                    &cfg.workstation_id,
+                    bound_port,
+                    &status,
+                    &mut attempt_stop_rx,
+                )
+                .await
+                {
+                    Ok(Some(lock)) => lock,
+                    Ok(None) => return TaskAttemptOutcome::Stopped,
+                    Err(error) => return TaskAttemptOutcome::Transient { reason: error },
+                };
 
-                let state_status = status.clone();
-                let on_state: Arc<dyn Fn(&'static str) + Send + Sync> =
-                    Arc::new(move |transport_state| {
-                        update_status(&state_status, |host| {
-                            host.link.transport_state = Some(transport_state.to_owned());
-                            match transport_state {
-                                link_telemetry::STATE_ONLINE => {
-                                    host.link.state = SubsystemHealthState::Ready;
-                                    host.link.running = true;
-                                    host.link.reason = None;
-                                }
-                                link_telemetry::STATE_CONNECTING => {
-                                    host.link.state = SubsystemHealthState::Degraded;
-                                    host.link.running = true;
-                                    host.link.reason = Some("link_transport_connecting".to_owned());
-                                }
-                                link_telemetry::STATE_RECONNECTING => {
-                                    host.link.state = SubsystemHealthState::Degraded;
-                                    host.link.running = true;
-                                    host.link.reason =
-                                        Some("link_transport_reconnecting".to_owned());
-                                }
-                                _ => {
-                                    host.link.state = SubsystemHealthState::Degraded;
-                                    host.link.running = false;
-                                    host.link.reason = Some("link_transport_offline".to_owned());
-                                }
-                            }
-                        });
-                    });
+                let on_state = make_link_transport_state_callback(status.clone());
 
-                let inner = tokio::spawn(run_link_daemon_with_shutdown(
-                    cfg,
-                    attempt_stop_rx,
-                    Some(on_state),
-                ));
-                match inner.await {
+                #[cfg(test)]
+                let custom_handle = {
+                    let mut guard = factory_cell.lock().await;
+                    guard.as_mut().map(|factory| {
+                        factory(attempt_stop_rx.clone(), status.clone(), on_state.clone())
+                    })
+                };
+
+                #[cfg(test)]
+                let inner = if let Some(handle) = custom_handle {
+                    handle
+                } else {
+                    if let Some(early) =
+                        probe_edge_contract_until_reachable(&cfg, &status, &mut attempt_stop_rx)
+                            .await
+                    {
+                        drop(owner_lock);
+                        return early;
+                    }
+                    tokio::spawn(run_link_daemon_with_shutdown(
+                        cfg,
+                        attempt_stop_rx,
+                        Some(on_state),
+                    ))
+                };
+
+                #[cfg(not(test))]
+                let inner = {
+                    if let Some(early) =
+                        probe_edge_contract_until_reachable(&cfg, &status, &mut attempt_stop_rx)
+                            .await
+                    {
+                        drop(owner_lock);
+                        return early;
+                    }
+                    tokio::spawn(run_link_daemon_with_shutdown(
+                        cfg,
+                        attempt_stop_rx,
+                        Some(on_state),
+                    ))
+                };
+
+                let outcome = match inner.await {
                     Ok(Ok(LinkExitKind::Stopped)) => TaskAttemptOutcome::Stopped,
                     Ok(Ok(
                         kind @ (LinkExitKind::AuthRejected
@@ -518,10 +806,13 @@ async fn supervise_link_task(
                     Err(join_error) => TaskAttemptOutcome::Transient {
                         reason: format!("link_task_panicked: {join_error}"),
                     },
-                }
+                };
+                drop(owner_lock);
+                outcome
             }
         },
         move |event| {
+            let mut escalation = None;
             update_status(&status_for_events, |host| match &event {
                 SupervisionEvent::RestartScheduled {
                     restarts, reason, ..
@@ -535,10 +826,31 @@ async fn supervise_link_task(
                 SupervisionEvent::BudgetExhausted { restarts, reason } => {
                     host.link.restarts = *restarts;
                     host.link.budget_exhausted = true;
+                    host.link.crash_loop = true;
                     host.link.state = SubsystemHealthState::Stopped;
                     host.link.running = false;
                     host.link.transport_state = Some(link_telemetry::STATE_OFFLINE.to_owned());
-                    host.link.reason = Some(format!("restart_budget_exhausted: {reason}"));
+                    host.link.reason = Some(format!("crash_loop_budget_exhausted: {reason}"));
+                    host.supervision.crash_loop = true;
+                    host.supervision.escalated_to_external_manager = true;
+                    host.supervision.exit_reason = Some(format!("link_crash_loop: {reason}"));
+                    escalation = Some(HostEscalation::CrashLoop {
+                        subsystem: "link",
+                        restarts: *restarts,
+                        reason: reason.clone(),
+                    });
+                }
+                SupervisionEvent::FatalHost { reason } => {
+                    host.link.state = SubsystemHealthState::Stopped;
+                    host.link.running = false;
+                    host.link.transport_state = Some(link_telemetry::STATE_OFFLINE.to_owned());
+                    host.link.reason = Some(reason.clone());
+                    host.supervision.escalated_to_external_manager = true;
+                    host.supervision.exit_reason = Some(format!("link_fatal: {reason}"));
+                    escalation = Some(HostEscalation::Fatal {
+                        subsystem: "link",
+                        reason: reason.clone(),
+                    });
                 }
                 SupervisionEvent::Terminal { reason } => {
                     host.link.state = SubsystemHealthState::Degraded;
@@ -553,6 +865,9 @@ async fn supervise_link_task(
                     host.link.reason = Some("host_stopped".to_owned());
                 }
             });
+            if let Some(esc) = escalation {
+                let _ = escalation_tx.send(Some(esc));
+            }
         },
     )
     .await;
@@ -563,6 +878,7 @@ async fn supervise_supervisor_task(
     allow_spawn_herdr: bool,
     host_status: Arc<RwLock<HostRuntimeStatus>>,
     stop_rx: watch::Receiver<bool>,
+    escalation_tx: watch::Sender<Option<HostEscalation>>,
 ) {
     let budget = RestartBudget::default_budget();
     let status_for_events = host_status.clone();
@@ -648,6 +964,7 @@ async fn supervise_supervisor_task(
             }
         },
         move |event| {
+            let mut escalation = None;
             update_status(&status_for_events, |host| match &event {
                 SupervisionEvent::RestartScheduled {
                     restarts, reason, ..
@@ -660,9 +977,29 @@ async fn supervise_supervisor_task(
                 SupervisionEvent::BudgetExhausted { restarts, reason } => {
                     host.supervisor.restarts = *restarts;
                     host.supervisor.budget_exhausted = true;
+                    host.supervisor.crash_loop = true;
                     host.supervisor.state = SubsystemHealthState::Stopped;
                     host.supervisor.running = false;
-                    host.supervisor.reason = Some(format!("restart_budget_exhausted: {reason}"));
+                    host.supervisor.reason = Some(format!("crash_loop_budget_exhausted: {reason}"));
+                    host.supervision.crash_loop = true;
+                    host.supervision.escalated_to_external_manager = true;
+                    host.supervision.exit_reason = Some(format!("supervisor_crash_loop: {reason}"));
+                    escalation = Some(HostEscalation::CrashLoop {
+                        subsystem: "supervisor",
+                        restarts: *restarts,
+                        reason: reason.clone(),
+                    });
+                }
+                SupervisionEvent::FatalHost { reason } => {
+                    host.supervisor.state = SubsystemHealthState::Stopped;
+                    host.supervisor.running = false;
+                    host.supervisor.reason = Some(reason.clone());
+                    host.supervision.escalated_to_external_manager = true;
+                    host.supervision.exit_reason = Some(format!("supervisor_fatal: {reason}"));
+                    escalation = Some(HostEscalation::Fatal {
+                        subsystem: "supervisor",
+                        reason: reason.clone(),
+                    });
                 }
                 SupervisionEvent::Terminal { reason } => {
                     host.supervisor.state = SubsystemHealthState::Degraded;
@@ -675,6 +1012,9 @@ async fn supervise_supervisor_task(
                     host.supervisor.reason = Some("host_stopped".to_owned());
                 }
             });
+            if let Some(esc) = escalation {
+                let _ = escalation_tx.send(Some(esc));
+            }
         },
     )
     .await;
@@ -691,6 +1031,9 @@ pub(crate) enum SupervisionEvent {
         restarts: u32,
         reason: String,
     },
+    FatalHost {
+        reason: String,
+    },
     Terminal {
         reason: String,
     },
@@ -699,7 +1042,10 @@ pub(crate) enum SupervisionEvent {
 
 /// Generic bounded-restart task supervisor loop.
 ///
-/// Never propagates transient subsystem failures to sibling tasks or MCP.
+/// Transient failures within budget never propagate to sibling tasks or MCP.
+/// Once the restart budget is exhausted (crash loop) or a host-level fatal
+/// outcome occurs, supervision stops retrying and emits an event so the host
+/// can yield to the external service manager.
 pub(crate) async fn run_supervised_task<F, Fut, E>(
     name: &'static str,
     mut budget: RestartBudget,
@@ -724,6 +1070,11 @@ pub(crate) async fn run_supervised_task<F, Fut, E>(
             TaskAttemptOutcome::Terminal { reason } => {
                 eprintln!("[herdr-host] warn subsystem={name} terminal exit: {reason}");
                 on_event(SupervisionEvent::Terminal { reason });
+                return;
+            }
+            TaskAttemptOutcome::FatalHost { reason } => {
+                eprintln!("[herdr-host] error subsystem={name} fatal host condition: {reason}");
+                on_event(SupervisionEvent::FatalHost { reason });
                 return;
             }
             TaskAttemptOutcome::Transient { reason } => {
@@ -773,6 +1124,17 @@ async fn wait_until_stopped(stop_rx: &mut watch::Receiver<bool>) {
     }
     while stop_rx.changed().await.is_ok() {
         if *stop_rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn wait_for_escalation(escalation_rx: &mut watch::Receiver<Option<HostEscalation>>) {
+    if escalation_rx.borrow().is_some() {
+        return;
+    }
+    while escalation_rx.changed().await.is_ok() {
+        if escalation_rx.borrow().is_some() {
             return;
         }
     }
@@ -1126,5 +1488,369 @@ mod tests {
                 }]
             );
         });
+    }
+
+    struct ScopedEnv {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl ScopedEnv {
+        fn apply(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let mut saved = Vec::with_capacity(vars.len());
+            for &(key, value) in vars {
+                saved.push((key, std::env::var_os(key)));
+                unsafe {
+                    match value {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            for (key, prev) in self.saved.drain(..).rev() {
+                unsafe {
+                    match prev {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn loopback_http_json(
+        port: u16,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, Value) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect to single-host loopback HTTP");
+        let payload = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\n"
+        );
+        if let Some(token) = bearer {
+            req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        if body.is_some() {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                payload.len()
+            ));
+        }
+        req.push_str("\r\n");
+        req.push_str(payload);
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        let (head, body_raw) = text
+            .split_once("\r\n\r\n")
+            .expect("HTTP response must include header/body separator");
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .expect("valid HTTP status code");
+        let parsed = serde_json::from_str::<Value>(body_raw.trim()).unwrap_or(Value::Null);
+        (status, parsed)
+    }
+
+    fn setup_isolated_host_env(
+        root: &Path,
+        instance: &str,
+        device_id: &str,
+        runtime_token: &str,
+    ) -> (PathBuf, ScopedEnv) {
+        let home = root.join("home");
+        let cfg = root.join("config");
+        let state = root.join("state");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            cfg.join("config.json"),
+            serde_json::to_string_pretty(&json!({
+                "runtime": { "port": 19901, "backend": "tui" },
+                "edge": { "device_id": device_id },
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let fake_sock = root.join("herdr-unused.sock");
+        let home_s = home.to_string_lossy().into_owned();
+        let cfg_s = cfg.to_string_lossy().into_owned();
+        let state_s = state.to_string_lossy().into_owned();
+        let sock_s = fake_sock.to_string_lossy().into_owned();
+        let env = ScopedEnv::apply(&[
+            ("HOME", Some(&home_s)),
+            ("HERDR_MCP_INSTANCE", Some(instance)),
+            ("HERDR_MCP_CONFIG_DIR", Some(&cfg_s)),
+            ("HERDR_MCP_STATE_DIR", Some(&state_s)),
+            ("HERDR_SOCKET_PATH", Some(&sock_s)),
+            ("HERDR_MCP_TOKEN", Some(runtime_token)),
+            ("HERDR_EDGE_URL", Some("ws://127.0.0.1:19999/ws")),
+            ("HERDR_WORKSTATION_ID", Some(device_id)),
+            ("HERDR_LINK_TOKEN", Some("p12-test-link-token")),
+            ("HERDR_BIN", None),
+            ("HERDR_EXTENSION_IPC_SOCKET", None),
+            ("HERDR_MCP_RUNTIME_BACKEND", Some("tui")),
+        ]);
+        (cfg, env)
+    }
+
+    #[test]
+    fn single_host_link_panic_keeps_mcp_serving_and_restarts_link_with_bounded_backoff() {
+        let _env_guard = crate::test_env::lock();
+        let root = unique_temp_dir("herdr-p12-link-panic");
+        let device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let runtime_token = "p12-runtime-token-main";
+        let (cfg_dir, _scoped_env) =
+            setup_isolated_host_env(&root, "p12panic", device_id, runtime_token);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let (bound_port_tx, bound_port_rx) = tokio::sync::oneshot::channel();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            let (panicked_tx, panicked_rx) = tokio::sync::oneshot::channel::<()>();
+            let panicked_tx = Arc::new(std::sync::Mutex::new(Some(panicked_tx)));
+            let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let attempts_for_factory = attempts.clone();
+
+            let factory: LinkAttemptFactory = Box::new(move |mut stop_rx, _status, on_state| {
+                let attempt =
+                    attempts_for_factory.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let panicked_tx = panicked_tx.clone();
+                tokio::spawn(async move {
+                    if attempt == 1 {
+                        if let Some(tx) = panicked_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        panic!("simulated link task panic");
+                    }
+                    on_state(link_telemetry::STATE_ONLINE);
+                    wait_until_stopped(&mut stop_rx).await;
+                    Ok(LinkExitKind::Stopped)
+                })
+            });
+
+            let hooks = HostTestHooks {
+                bound_port_tx: Some(bound_port_tx),
+                status_tx: None,
+                link_budget: Some(RestartBudget::new(
+                    3,
+                    Duration::from_secs(60),
+                    Duration::from_millis(80),
+                    Duration::from_millis(160),
+                )),
+                link_attempt_factory: Some(factory),
+            };
+
+            let host_handle = tokio::spawn(run_host_async_inner(
+                0,
+                crate::test_env::tui_backend_selection(),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                Some(hooks),
+            ));
+
+            let port = bound_port_rx.await.expect("host must bind ephemeral port");
+            panicked_rx.await.expect("attempt 1 must execute and panic");
+
+            // MCP must keep serving on the SAME PID immediately after Link panics.
+            let (health_status, health_during_panic) =
+                loopback_http_json(port, "GET", "/health", None, None).await;
+            assert_eq!(health_status, 200);
+            assert_eq!(
+                health_during_panic["single_host"]["pid"],
+                json!(std::process::id())
+            );
+            assert_eq!(
+                health_during_panic["single_host"]["subsystems"]["mcp"]["state"],
+                json!("ready")
+            );
+            assert_eq!(
+                health_during_panic["single_host"]["supervision"]["crash_loop"],
+                json!(false)
+            );
+
+            let init_body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "p12-panic-test", "version": "1.0" }
+                }
+            })
+            .to_string();
+            let (mcp_status, mcp_body) =
+                loopback_http_json(port, "POST", "/mcp", Some(runtime_token), Some(&init_body))
+                    .await;
+            assert_eq!(mcp_status, 200, "MCP must still serve during Link panic");
+            assert!(mcp_body.get("result").is_some());
+
+            // Wait for Link to restart with bounded backoff and reach Ready.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let recovered_health = loop {
+                let (st, body) = loopback_http_json(port, "GET", "/health", None, None).await;
+                if st == 200
+                    && body["single_host"]["subsystems"]["link"]["state"] == json!("ready")
+                    && body["single_host"]["subsystems"]["link"]["restarts"] == json!(1)
+                {
+                    break body;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for Link recovery; last health={body}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+            assert_eq!(
+                recovered_health["single_host"]["pid"],
+                json!(std::process::id())
+            );
+            assert_eq!(
+                recovered_health["single_host"]["subsystems"]["link"]["transport_state"],
+                json!("online")
+            );
+            assert_eq!(
+                recovered_health["single_host"]["subsystems"]["link"]["budget_exhausted"],
+                json!(false)
+            );
+
+            // While Link is active, a second contender cannot acquire LinkOwnerLock (no duplicate Link).
+            let contended =
+                LinkOwnerLock::try_acquire(&cfg_dir, "single_host", device_id, Some(port + 1))
+                    .expect("lock probe must not error");
+            match contended {
+                LinkOwnerLockStatus::HeldBy(Some(holder)) => {
+                    assert_eq!(holder.pid, std::process::id());
+                    assert_eq!(holder.owner, "single_host");
+                }
+                other => panic!("expected LinkOwnerLock HeldBy current host, got {other:?}"),
+            }
+
+            let _ = shutdown_tx.send(());
+            let exit = host_handle.await.unwrap().expect("clean host shutdown");
+            assert_eq!(exit, ExitCode::SUCCESS);
+            assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+            // After shutdown, LinkOwnerLock is released for the next host.
+            let after_stop =
+                LinkOwnerLock::try_acquire(&cfg_dir, "single_host", device_id, Some(port))
+                    .expect("lock after shutdown must succeed");
+            assert!(
+                matches!(after_stop, LinkOwnerLockStatus::Acquired(_)),
+                "expected lock to be released on host shutdown"
+            );
+        });
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_host_crash_loop_is_bounded_and_gives_up_to_external_manager() {
+        let _env_guard = crate::test_env::lock();
+        let root = unique_temp_dir("herdr-p12-crash-loop");
+        let device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let runtime_token = "p12-runtime-token-loop";
+        let (cfg_dir, _scoped_env) =
+            setup_isolated_host_env(&root, "p12loop", device_id, runtime_token);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let (status_tx, status_rx) = tokio::sync::oneshot::channel();
+            let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let attempts_for_factory = attempts.clone();
+
+            let factory: LinkAttemptFactory = Box::new(move |_stop_rx, _status, _on_state| {
+                attempts_for_factory.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    panic!("simulated persistent link crash loop");
+                })
+            });
+
+            let hooks = HostTestHooks {
+                bound_port_tx: None,
+                status_tx: Some(status_tx),
+                link_budget: Some(RestartBudget::new(
+                    2,
+                    Duration::from_secs(60),
+                    Duration::from_millis(15),
+                    Duration::from_millis(30),
+                )),
+                link_attempt_factory: Some(factory),
+            };
+
+            // Shutdown future never fires: the host MUST exit on its own once
+            // the bounded restart budget is exhausted.
+            let host_future = run_host_async_inner(
+                0,
+                crate::test_env::tui_backend_selection(),
+                std::future::pending::<()>(),
+                Some(hooks),
+            );
+            let exit = tokio::time::timeout(Duration::from_secs(10), host_future)
+                .await
+                .expect("crash-loop host must exit within bounded timeout")
+                .expect("crash-loop host must perform orderly exit");
+
+            assert_eq!(
+                exit,
+                ExitCode::from(HOST_EXIT_CRASH_LOOP),
+                "crash-loop must return non-zero exit code for external service manager backoff"
+            );
+            assert_eq!(
+                attempts.load(std::sync::atomic::Ordering::SeqCst),
+                3,
+                "attempts must be strictly bounded to initial attempt + max_restarts (1 + 2)"
+            );
+
+            let host_status = status_rx.await.expect("status handle captured");
+            let snapshot = host_status.read().unwrap().health_json();
+            assert_eq!(snapshot["subsystems"]["link"]["restarts"], json!(2));
+            assert_eq!(
+                snapshot["subsystems"]["link"]["budget_exhausted"],
+                json!(true)
+            );
+            assert_eq!(snapshot["subsystems"]["link"]["crash_loop"], json!(true));
+            assert_eq!(snapshot["supervision"]["crash_loop"], json!(true));
+            assert_eq!(
+                snapshot["supervision"]["escalated_to_external_manager"],
+                json!(true)
+            );
+
+            // Lock must be released when host gives up so external manager restart gets clean ownership.
+            let after_exit =
+                LinkOwnerLock::try_acquire(&cfg_dir, "single_host", device_id, Some(19902))
+                    .expect("lock after crash-loop exit must succeed");
+            assert!(matches!(after_exit, LinkOwnerLockStatus::Acquired(_)));
+        });
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

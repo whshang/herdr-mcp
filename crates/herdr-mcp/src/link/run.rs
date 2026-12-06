@@ -41,6 +41,33 @@ const SERVER_PLIST_REL: &str = "Library/LaunchAgents/dev.herdr-mcp.server.plist"
 /// CLI entry: load config and run the staged daemon in the foreground.
 pub fn run() -> Result<ExitCode, String> {
     let config = load_link_run_config().map_err(|error| error.to_string())?;
+    let lock_dir = config
+        .runtime_control_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    let _owner_lock = match super::ownership::LinkOwnerLock::try_acquire(
+        lock_dir,
+        "link_run",
+        &config.workstation_id,
+        None,
+    )? {
+        super::ownership::LinkOwnerLockStatus::Acquired(lock) => lock,
+        super::ownership::LinkOwnerLockStatus::HeldBy(Some(holder)) => {
+            return Err(format!(
+                "herdr-mcp link run: refusing duplicate Link connection; {} pid={} already owns Link for {} in {}",
+                holder.owner,
+                holder.pid,
+                holder.workstation_id,
+                lock_dir.display()
+            ));
+        }
+        super::ownership::LinkOwnerLockStatus::HeldBy(None) => {
+            return Err(format!(
+                "herdr-mcp link run: refusing duplicate Link connection; another process already holds Link owner lock in {}",
+                lock_dir.display()
+            ));
+        }
+    };
     // Reachable incompatible Edges always fail closed. The only deferable case
     // is direct transport unavailability when a qualified Relay route is
     // actually available. Qualified means either the compiled mainland-UAT
