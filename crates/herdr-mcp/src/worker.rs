@@ -33,7 +33,7 @@ use std::path::Path;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 use std::path::PathBuf;
 use std::process::ExitCode;
-#[cfg(test)]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 use std::time::{SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -1355,6 +1355,8 @@ fn connect_existing_worker(
     language: Locale,
 ) -> Result<ExitCode, String> {
     let (edge_origin, pairing_id) = parse_pairing_address(pairing_address)?;
+    let _ = Config::load_for_instance(&paths.config_file, &paths.instance)?;
+    let _ = preflight_local_connect(paths, &edge_origin, &ConnectMode::Standard)?;
     let code = read_pairing_code_tty(language)?;
     connect_macos_inner(
         paths,
@@ -1851,6 +1853,7 @@ where
             &mode,
         ));
     }
+    let _ = preflight_local_connect(&isolated_paths, &edge_origin, &mode)?;
     let code = read_code()?;
     connect_macos_inner_with_mode(
         &isolated_paths,
@@ -2009,6 +2012,7 @@ where
         return Ok(ExitCode::SUCCESS);
     }
 
+    let _ = preflight_local_connect(paths, &edge_origin, &ConnectMode::Standard)?;
     let code = read_code()?;
     connect_new(paths, &edge_origin, &pairing_id, &code, name)
 }
@@ -3874,19 +3878,20 @@ where
     L: Fn(&RuntimePaths) -> Result<(), String>,
     M: Fn(&str, &str, &str, Option<&str>) -> Result<EnrolledCredential, String>,
 {
-    // Snapshot the local binding before consuming the one-time pairing. The
-    // server marker is authoritative, while the same-device local binding is
-    // a mixed-version safety fence: an existing device must never be revoked
-    // merely because an older Edge omitted recovered_existing.
-    let previous_config_result = load_config(&paths.config_file, &paths.instance);
+    // Finish every cheap, deterministic local precondition before consuming the
+    // one-time pairing remotely: readable/valid config, valid edge origin,
+    // resolved account identity, writable config dir, and usable credential store.
+    // Retaining `previous_config` also provides the mixed-version same-device
+    // safety fence and rollback snapshot.
+    let previous_config = load_config(&paths.config_file, &paths.instance)?;
+    let mut config = previous_config.clone();
+    config.set_edge_public_origin(edge_origin)?;
+    let account = preflight_local_connect(paths, edge_origin, mode)?;
+
     let enrolled = consume(edge_origin, pairing_id, code, name)?;
     let device_id = crate::config::normalize_device_id(&enrolled.device_id)?;
     let recovered_existing = enrolled.recovered_existing
-        || previous_config_result
-            .as_ref()
-            .ok()
-            .and_then(|config| config.edge_device_id.as_deref())
-            == Some(device_id.as_str());
+        || previous_config.edge_device_id.as_deref() == Some(device_id.as_str());
     let via_relay = matches!(enrolled.pairing_transport, Some(PairingTransport::Relay(_)));
     if enrolled.workstation_id != device_id {
         if !recovered_existing && !via_relay {
@@ -3919,21 +3924,6 @@ where
         return Err(error);
     }
 
-    let account = match current_account() {
-        Ok(a) => a,
-        Err(error) => {
-            if !recovered_existing && !via_relay {
-                let _ = revoke_fn(edge_origin, &device_id, &enrolled.device_secret);
-            }
-            if via_relay {
-                return Err(format!(
-                    "{error}; {}",
-                    relay_local_failure_guidance(edge_origin, &device_id)
-                ));
-            }
-            return Err(error);
-        }
-    };
     let keychain_service = format!("herdr-edge-link-{device_id}");
     // Bootstrap enrollment must never destroy its own recovery state: the
     // credential and journal are what the resume path completes from. Only the
@@ -4005,50 +3995,6 @@ where
     // printed in the error.
     // Retain the previous local binding so a post-write failure can roll the
     // transaction back instead of leaving config/plist bound to a revoked device.
-    let previous_config = match previous_config_result {
-        Ok(c) => c,
-        Err(error) => {
-            if recovered_existing {
-                let suffix = if via_relay {
-                    "; delivery_state=remote_registered_local_not_ready"
-                } else {
-                    ""
-                };
-                return Err(format!(
-                    "local config unavailable after credential recovery for existing device {device_id}; the device was not revoked and the recovered credential was preserved{suffix}: {error}"
-                ));
-            }
-            if preserve_bootstrap_binding {
-                return Err(bootstrap_preservation_error(
-                    "config load failed",
-                    &error,
-                    &device_id,
-                ));
-            }
-            return Err(post_store_failure("config load failed", &error));
-        }
-    };
-    let mut config = previous_config.clone();
-    if let Err(error) = config.set_edge_public_origin(edge_origin) {
-        if recovered_existing {
-            let suffix = if via_relay {
-                "; delivery_state=remote_registered_local_not_ready"
-            } else {
-                ""
-            };
-            return Err(format!(
-                "config origin update failed after credential recovery for existing device {device_id}; the device was not revoked and the recovered credential was preserved{suffix}: {error}"
-            ));
-        }
-        if preserve_bootstrap_binding {
-            return Err(bootstrap_preservation_error(
-                "config set origin failed",
-                &error,
-                &device_id,
-            ));
-        }
-        return Err(post_store_failure("config set origin failed", &error));
-    }
     if let Err(error) = config.set_edge_device_id(&device_id) {
         if recovered_existing {
             let suffix = if via_relay {
@@ -5503,15 +5449,260 @@ fn validate_device_secret(value: &str) -> Result<(), String> {
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn valid_account_name(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if !trimmed.is_empty() && trimmed.len() <= 255 && !trimmed.chars().any(char::is_control) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn resolve_account_name(env_user: Option<&str>, passwd_user: Option<&str>) -> String {
+    env_user
+        .and_then(valid_account_name)
+        .or_else(|| passwd_user.and_then(valid_account_name))
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+#[cfg(unix)]
+fn unix_passwd_username() -> Option<String> {
+    use std::ffi::CStr;
+
+    let uid = unsafe { libc::geteuid() };
+    let initial = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    let mut buf_len = if initial > 0 {
+        (initial as usize).clamp(1024, 16 * 1024)
+    } else {
+        1024
+    };
+    loop {
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+        let mut buf = vec![0u8; buf_len];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf_len < 64 * 1024 {
+            buf_len *= 2;
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        let pwd = unsafe { pwd.assume_init() };
+        if pwd.pw_name.is_null() {
+            return None;
+        }
+        let raw = unsafe { CStr::from_ptr(pwd.pw_name) }.to_str().ok()?;
+        return valid_account_name(raw);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn current_account() -> Result<String, String> {
     let variable = if cfg!(windows) { "USERNAME" } else { "USER" };
-    env::var(variable)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| {
-            !value.is_empty() && value.len() <= 255 && !value.chars().any(char::is_control)
-        })
-        .ok_or_else(|| format!("{variable} is required for enrolled-device credentials"))
+    let env_user = env::var(variable).ok();
+    #[cfg(unix)]
+    let passwd_user = if env_user.as_deref().and_then(valid_account_name).is_some() {
+        None
+    } else {
+        unix_passwd_username()
+    };
+    #[cfg(not(unix))]
+    let passwd_user: Option<String> = None;
+    Ok(resolve_account_name(
+        env_user.as_deref(),
+        passwd_user.as_deref(),
+    ))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn probe_dir_writable(dir: &Path, label: &str) -> Result<(), String> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let probe = dir.join(format!(
+        ".herdr-preflight-{}-{nanos}-{seq}.tmp",
+        std::process::id()
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options
+        .open(&probe)
+        .map_err(|error| format!("{label} {} is not writable: {error}", dir.display()))?;
+    drop(file);
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn preflight_config_dir_writable(paths: &RuntimePaths, mode: &ConnectMode) -> Result<(), String> {
+    match mode {
+        ConnectMode::Isolated { .. } => {
+            let dir_meta = fs::symlink_metadata(&paths.config_dir).map_err(|error| {
+                format!(
+                    "cannot inspect isolated config directory {}: {error}",
+                    paths.config_dir.display()
+                )
+            })?;
+            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+                return Err(format!(
+                    "isolated config directory {} must be a real non-symlink directory",
+                    paths.config_dir.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                let perm = dir_meta.permissions().mode() & 0o777;
+                if perm != 0o700 {
+                    return Err(format!(
+                        "isolated config directory {} must have mode 0700 (found {:04o})",
+                        paths.config_dir.display(),
+                        perm
+                    ));
+                }
+            }
+            match fs::symlink_metadata(&paths.config_file) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                    return Err(format!(
+                        "refusing to replace non-regular isolated config {}",
+                        paths.config_file.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "cannot inspect isolated config {}: {error}",
+                        paths.config_file.display()
+                    ));
+                }
+            }
+            probe_dir_writable(&paths.config_dir, "isolated config directory")
+        }
+        ConnectMode::Standard => match fs::symlink_metadata(&paths.config_dir) {
+            Ok(sym_meta) => {
+                let meta = if sym_meta.file_type().is_symlink() {
+                    fs::metadata(&paths.config_dir).map_err(|error| {
+                        format!(
+                            "cannot resolve config directory symlink {}: {error}",
+                            paths.config_dir.display()
+                        )
+                    })?
+                } else {
+                    sym_meta
+                };
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "config directory {} is not a directory",
+                        paths.config_dir.display()
+                    ));
+                }
+                match fs::symlink_metadata(&paths.config_file) {
+                    Ok(file_meta) if file_meta.is_dir() => {
+                        return Err(format!(
+                            "config path {} is a directory, not a file",
+                            paths.config_file.display()
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(format!(
+                            "cannot inspect config {}: {error}",
+                            paths.config_file.display()
+                        ));
+                    }
+                }
+                probe_dir_writable(&paths.config_dir, "config directory")
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let mut cursor = paths.config_dir.parent();
+                while let Some(ancestor) = cursor {
+                    let check_path = if ancestor.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        ancestor
+                    };
+                    match fs::metadata(check_path) {
+                        Ok(meta) if meta.is_dir() => {
+                            return probe_dir_writable(check_path, "parent of config directory");
+                        }
+                        Ok(_) => {
+                            return Err(format!(
+                                "cannot create config directory {}: ancestor {} is not a directory",
+                                paths.config_dir.display(),
+                                check_path.display()
+                            ));
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            cursor = ancestor.parent();
+                        }
+                        Err(err) => {
+                            return Err(format!(
+                                "cannot inspect parent of config directory {}: {err}",
+                                check_path.display()
+                            ));
+                        }
+                    }
+                }
+                Err(format!(
+                    "cannot determine writable ancestor for config directory {}",
+                    paths.config_dir.display()
+                ))
+            }
+            Err(error) => Err(format!(
+                "cannot inspect config directory {}: {error}",
+                paths.config_dir.display()
+            )),
+        },
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn preflight_local_connect(
+    paths: &RuntimePaths,
+    edge_origin: &str,
+    mode: &ConnectMode,
+) -> Result<String, String> {
+    let _ = normalize_edge_origin(edge_origin)?;
+    let account = current_account()?;
+    if matches!(mode, ConnectMode::Standard) {
+        #[cfg(target_os = "macos")]
+        if env::var_os("HOME").filter(|v| !v.is_empty()).is_none() {
+            return Err("HOME is required to activate the connected runtime".to_owned());
+        }
+        #[cfg(target_os = "windows")]
+        if env::var("USERNAME")
+            .ok()
+            .as_deref()
+            .and_then(valid_account_name)
+            .is_none()
+        {
+            return Err("USERNAME is required for Windows service management".to_owned());
+        }
+    }
+    preflight_config_dir_writable(paths, mode)?;
+    crate::credential_store::preflight_in_config_dir(&paths.config_dir, &account)?;
+    Ok(account)
 }
 
 #[cfg(test)]
@@ -10477,5 +10668,391 @@ mod pairing_via_relay_tests {
         assert_eq!(relay_state.consume_hits.load(Ordering::SeqCst), 0);
 
         let _ = fs::remove_dir_all(&temp_home);
+    }
+
+    /// user operator | Given USER is unset in a headless shell | When worker connect runs | Then account resolution falls back safely to passwd or unknown and connect succeeds without failing after consume
+    #[test]
+    fn user_operator_given_unset_user_env_when_connecting_worker_then_falls_back_safely_and_never_fails_after_consume()
+     {
+        let _env_lock = crate::test_env::lock();
+
+        // Pure fallback precedence: valid env -> passwd -> "unknown".
+        assert_eq!(resolve_account_name(Some("alice"), Some("bob")), "alice");
+        assert_eq!(resolve_account_name(Some("  "), Some("kincli")), "kincli");
+        assert_eq!(resolve_account_name(None, Some("kincli")), "kincli");
+        assert_eq!(resolve_account_name(Some("bad\nuser"), None), "unknown");
+        assert_eq!(resolve_account_name(None, None), "unknown");
+
+        let temp_home = env::temp_dir().join(format!(
+            "herdr-pa0-unset-user-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let isolated_dir = temp_home.join("isolated-pa0");
+        let std_dir = temp_home.join(".config").join("herdr-mcp");
+        fs::create_dir_all(&isolated_dir).unwrap();
+        fs::create_dir_all(&std_dir).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&isolated_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let _scoped_env = ScopedEnvGuard::set(&[
+            ("HOME", Some(temp_home.to_str().unwrap())),
+            ("USER", None),
+            ("USERNAME", None),
+            ("HERDR_MCP_INSTANCE", None),
+            ("HERDR_MCP_CONFIG_DIR", None),
+            ("XDG_CONFIG_HOME", None),
+        ]);
+
+        let resolved_account = current_account().expect("unset USER must fall back safely");
+        assert!(!resolved_account.is_empty());
+        #[cfg(unix)]
+        assert_eq!(
+            resolved_account,
+            unix_passwd_username().unwrap_or_else(|| "unknown".to_owned())
+        );
+
+        let pki = TestPki::new("pa0-unset-user");
+        let edge_state = FakeEdgeState::new(FakeEdgeMode::Healthy);
+        let edge_server = start_fake_edge(pki.server_config("edge.test"), edge_state.clone());
+        let edge_origin = format!("https://edge.test:{}", edge_server.port);
+        let pairing_address = format!("{edge_origin}/pair#{TEST_PAIRING_ID}");
+        let opts = test_client_options(&pki.ca_pem);
+
+        let paths = RuntimePaths {
+            instance: InstanceId::default_instance(),
+            config_dir: std_dir.clone(),
+            config_file: std_dir.join("config.json"),
+            dev_state_dir: temp_home.join("dev-state"),
+            herdr_socket: None,
+        };
+        let prod_dirs = production_config_dirs().unwrap();
+
+        // 1) Isolated connect succeeds with USER unset and persists credential under fallback account.
+        let stored_account = Arc::new(std::sync::Mutex::new(None::<String>));
+        let stored_account_hook = stored_account.clone();
+        let opts_iso = opts.clone();
+        let iso_output = connect_isolated_worker_with(
+            &paths,
+            &isolated_dir,
+            &prod_dirs,
+            &pairing_address,
+            Some("pa0-container"),
+            |_, _, _| panic!("fresh isolated connect must not query inventory"),
+            || Ok(TEST_CODE.to_owned()),
+            move |service, account, secret| {
+                assert_eq!(service, format!("herdr-edge-link-{TEST_DEVICE_ID}"));
+                assert_eq!(secret, TEST_DEVICE_SECRET);
+                *stored_account_hook.lock().unwrap() = Some(account.to_owned());
+                Ok(())
+            },
+            |_, _, _| panic!("revoke must not run when connect succeeds"),
+            |_, _| panic!("delete must not run when connect succeeds"),
+            |_, _, _, _| panic!("activate must not run in isolated mode"),
+            |_| panic!("reconcile must not run in isolated mode"),
+            move |origin, id, code, name| {
+                consume_pairing_with_options(origin, id, code, name, false, &opts_iso, &[])
+            },
+        )
+        .expect("isolated worker connect must succeed when USER is unset");
+        assert_eq!(iso_output["ok"], json!(true));
+        assert_eq!(iso_output["mode"], json!("isolated"));
+        assert_eq!(iso_output["pairing_consumed"], json!(true));
+        assert_eq!(
+            stored_account.lock().unwrap().as_deref(),
+            Some(resolved_account.as_str())
+        );
+        assert_eq!(edge_state.consume_hits.load(Ordering::SeqCst), 1);
+        let iso_cfg =
+            Config::load_for_instance(&isolated_dir.join("config.json"), &paths.instance).unwrap();
+        assert_eq!(iso_cfg.edge_device_id.as_deref(), Some(TEST_DEVICE_ID));
+
+        // 2) Standard connect flow succeeds on Unix (fallback to passwd/"unknown") and on Windows
+        // fails in preflight before consume when USERNAME is unset — never failing after consume.
+        edge_state.reset(FakeEdgeMode::Healthy);
+        let std_cfg = Config::default();
+        let opts_std = opts.clone();
+        let std_result = connect_existing_worker_flow(
+            &paths,
+            &pairing_address,
+            Some("pa0-std"),
+            &std_cfg,
+            || panic!("fresh standard connect must not query inventory"),
+            || Ok(TEST_CODE.to_owned()),
+            move |p, origin, pid, code, name| {
+                connect_macos_inner(
+                    p,
+                    origin,
+                    pid,
+                    code,
+                    name,
+                    |_, _, _| Ok(()),
+                    Config::load_for_instance,
+                    write_config_atomic,
+                    |_, _, _| panic!("revoke must not run on success"),
+                    |_, _| panic!("delete must not run on success"),
+                    |_, _, _, _| Ok(()),
+                    |_| Ok(()),
+                    move |o, id, c, n| {
+                        consume_pairing_with_options(o, id, c, n, false, &opts_std, &[])
+                    },
+                    false,
+                )
+            },
+        );
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(std_result, Ok(ExitCode::SUCCESS));
+            assert_eq!(edge_state.consume_hits.load(Ordering::SeqCst), 1);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let err = std_result
+                .expect_err("Windows standard connect must fail preflight without USERNAME");
+            assert!(err.contains("USERNAME"), "got: {err}");
+            assert_eq!(edge_state.consume_hits.load(Ordering::SeqCst), 0);
+        }
+
+        let _ = fs::remove_dir_all(&temp_home);
+    }
+
+    /// user operator | Given an unwritable config dir or unusable local credential target | When worker connect starts | Then local preflight fails before reading stdin code and makes zero network consume calls
+    #[test]
+    fn user_operator_given_unwritable_config_dir_when_connecting_worker_then_fails_preflight_before_stdin_or_network_consume()
+     {
+        let _env_lock = crate::test_env::lock();
+
+        struct RestorePermGuard {
+            #[cfg(unix)]
+            dirs: Vec<PathBuf>,
+            root: PathBuf,
+        }
+        impl Drop for RestorePermGuard {
+            fn drop(&mut self) {
+                #[cfg(unix)]
+                for dir in &self.dirs {
+                    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+                }
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let temp_root = env::temp_dir().join(format!(
+            "herdr-pa0-unwritable-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let readonly_config_dir = temp_root.join("readonly-config");
+        let readonly_parent = temp_root.join("readonly-parent");
+        let blocking_file_dir = temp_root.join("blocking-file");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let iso_bad_helper_dir = temp_root.join("iso-bad-helper");
+        fs::create_dir_all(&readonly_config_dir).unwrap();
+        fs::create_dir_all(&readonly_parent).unwrap();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        fs::create_dir_all(&iso_bad_helper_dir).unwrap();
+        fs::write(&blocking_file_dir, b"not-a-directory").unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&readonly_config_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            fs::set_permissions(&readonly_parent, fs::Permissions::from_mode(0o500)).unwrap();
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            fs::set_permissions(&iso_bad_helper_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let _guard = RestorePermGuard {
+            #[cfg(unix)]
+            dirs: vec![
+                readonly_config_dir.clone(),
+                readonly_parent.clone(),
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                iso_bad_helper_dir.clone(),
+            ],
+            root: temp_root.clone(),
+        };
+
+        let _scoped_env = ScopedEnvGuard::set(&[
+            ("HOME", Some(temp_root.to_str().unwrap())),
+            ("HERDR_MCP_INSTANCE", None),
+            ("HERDR_MCP_CONFIG_DIR", None),
+            ("XDG_CONFIG_HOME", None),
+        ]);
+
+        let pki = TestPki::new("pa0-unwritable");
+        let edge_state = FakeEdgeState::new(FakeEdgeMode::Healthy);
+        let edge_server = start_fake_edge(pki.server_config("edge.test"), edge_state.clone());
+        let edge_origin = format!("https://edge.test:{}", edge_server.port);
+        let pairing_address = format!("{edge_origin}/pair#{TEST_PAIRING_ID}");
+        let opts = test_client_options(&pki.ca_pem);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let prod_dirs = production_config_dirs().unwrap();
+
+        let make_paths = |dir: PathBuf| RuntimePaths {
+            instance: InstanceId::default_instance(),
+            config_file: dir.join("config.json"),
+            dev_state_dir: temp_root.join("dev-state"),
+            herdr_socket: None,
+            config_dir: dir,
+        };
+
+        // Check whether OS enforces 0o500 (non-root Unix); if running as root, fall back to
+        // a file blocking config_dir for the unwritable assertion, and always test blocking_file_dir too.
+        #[cfg(unix)]
+        let enforces_readonly_dir = unsafe { libc::geteuid() != 0 };
+        #[cfg(not(unix))]
+        let enforces_readonly_dir = false;
+
+        // (a) Standard flow with unwritable config_dir fails before read_code and before any network call.
+        let cfg = Config::default();
+        if enforces_readonly_dir {
+            let ro_paths = make_paths(readonly_config_dir.clone());
+            let read_code_calls = Arc::new(AtomicUsize::new(0));
+            let read_code_hook = read_code_calls.clone();
+            let opts_a = opts.clone();
+            let err = connect_existing_worker_flow(
+                &ro_paths,
+                &pairing_address,
+                None,
+                &cfg,
+                || panic!("fresh connect must not query inventory"),
+                move || {
+                    read_code_hook.fetch_add(1, Ordering::SeqCst);
+                    Ok(TEST_CODE.to_owned())
+                },
+                move |p, origin, pid, code, name| {
+                    connect_macos_inner(
+                        p,
+                        origin,
+                        pid,
+                        code,
+                        name,
+                        |_, _, _| Ok(()),
+                        Config::load_for_instance,
+                        write_config_atomic,
+                        |_, _, _| Ok(false),
+                        |_, _| Ok(()),
+                        |_, _, _, _| Ok(()),
+                        |_| Ok(()),
+                        move |o, id, c, n| {
+                            consume_pairing_with_options(o, id, c, n, false, &opts_a, &[])
+                        },
+                        false,
+                    )
+                },
+            )
+            .expect_err("unwritable config_dir must fail in preflight");
+            assert!(err.contains("not writable"), "got: {err}");
+            assert_eq!(
+                read_code_calls.load(Ordering::SeqCst),
+                0,
+                "must fail before reading pairing code from stdin"
+            );
+            assert_eq!(edge_state.health_hits.load(Ordering::SeqCst), 0);
+            assert_eq!(edge_state.consume_hits.load(Ordering::SeqCst), 0);
+
+            // (b) Nonexistent config_dir under an unwritable parent also fails before stdin/network.
+            let nested_paths = make_paths(readonly_parent.join("herdr-mcp"));
+            let err_nested = connect_existing_worker_flow(
+                &nested_paths,
+                &pairing_address,
+                None,
+                &cfg,
+                || panic!("fresh connect must not query inventory"),
+                || panic!("must not read pairing code when parent config dir is unwritable"),
+                |_, _, _, _, _| panic!("must not invoke connect_new"),
+            )
+            .expect_err("unwritable config_dir parent must fail in preflight");
+            assert!(err_nested.contains("not writable"), "got: {err_nested}");
+            assert_eq!(edge_state.health_hits.load(Ordering::SeqCst), 0);
+            assert_eq!(edge_state.consume_hits.load(Ordering::SeqCst), 0);
+
+            // (c) Direct connect_macos_inner defense-in-depth also blocks before consume.
+            let opts_c = opts.clone();
+            let err_inner = connect_macos_inner(
+                &ro_paths,
+                &edge_origin,
+                TEST_PAIRING_ID,
+                TEST_CODE,
+                None,
+                |_, _, _| panic!("must not store secret when preflight fails"),
+                Config::load_for_instance,
+                write_config_atomic,
+                |_, _, _| panic!("must not revoke when consume never ran"),
+                |_, _| panic!("must not delete when store never ran"),
+                |_, _, _, _| panic!("must not activate when preflight fails"),
+                |_| panic!("must not reconcile when preflight fails"),
+                move |o, id, c, n| consume_pairing_with_options(o, id, c, n, false, &opts_c, &[]),
+                false,
+            )
+            .expect_err("connect_macos_inner must fail before consume on unwritable config_dir");
+            assert!(err_inner.contains("not writable"), "got: {err_inner}");
+            assert_eq!(edge_state.health_hits.load(Ordering::SeqCst), 0);
+            assert_eq!(edge_state.consume_hits.load(Ordering::SeqCst), 0);
+        }
+
+        // (d) Non-directory path blocking config_dir fails before stdin/network on every OS/UID.
+        let blocked_paths = make_paths(blocking_file_dir.clone());
+        let err_blocked = connect_existing_worker_flow(
+            &blocked_paths,
+            &pairing_address,
+            None,
+            &cfg,
+            || panic!("fresh connect must not query inventory"),
+            || panic!("must not read pairing code when config_dir is not a directory"),
+            |_, _, _, _, _| panic!("must not call connect_new"),
+        )
+        .expect_err("file blocking config_dir must fail in preflight");
+        assert!(
+            err_blocked.contains("not a directory"),
+            "got: {err_blocked}"
+        );
+        assert_eq!(edge_state.health_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(edge_state.consume_hits.load(Ordering::SeqCst), 0);
+
+        // (e) Isolated mode with an unusable credential store target (symlinked helper on macOS
+        // or symlinked credentials dir on Linux) fails before stdin read and before consume.
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::symlink;
+            let bogus = temp_root.join("bogus-helper");
+            fs::write(&bogus, b"x").unwrap();
+            symlink(
+                &bogus,
+                crate::macos_credential_helper::helper_path(&iso_bad_helper_dir),
+            )
+            .unwrap();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::symlink;
+            let bogus = temp_root.join("bogus-creds");
+            fs::create_dir_all(&bogus).unwrap();
+            symlink(&bogus, iso_bad_helper_dir.join("credentials")).unwrap();
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let iso_paths = make_paths(temp_root.join("unused-std"));
+            let err_iso = connect_isolated_worker_with(
+                &iso_paths,
+                &iso_bad_helper_dir,
+                &prod_dirs,
+                &pairing_address,
+                None,
+                |_, _, _| panic!("fresh isolated connect must not query inventory"),
+                || panic!("must not read pairing code when credential store preflight fails"),
+                |_, _, _| panic!("must not store secret"),
+                |_, _, _| panic!("must not revoke"),
+                |_, _| panic!("must not delete"),
+                |_, _, _, _| panic!("must not activate"),
+                |_| panic!("must not reconcile"),
+                |_, _, _, _| panic!("must not consume pairing"),
+            )
+            .expect_err("unusable credential store target must fail before stdin/consume");
+            assert!(
+                err_iso.contains("symlink") || err_iso.contains("real directory"),
+                "got: {err_iso}"
+            );
+            assert_eq!(edge_state.health_hits.load(Ordering::SeqCst), 0);
+            assert_eq!(edge_state.consume_hits.load(Ordering::SeqCst), 0);
+        }
     }
 }

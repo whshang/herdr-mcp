@@ -142,6 +142,28 @@ pub fn delete_in_config_dir(config_dir: &Path, service: &str, account: &str) -> 
     }
 }
 
+pub fn preflight_in_config_dir(config_dir: &Path, account: &str) -> Result<(), String> {
+    validate_key("herdr-edge-link-preflight", account)?;
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_credential_helper::preflight_in(config_dir, account)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::preflight_in(config_dir)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = config_dir;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = config_dir;
+        Err("secure device credential storage is unsupported on this platform".to_owned())
+    }
+}
+
 fn validate_key(service: &str, account: &str) -> Result<(), String> {
     for (label, value) in [("service", service), ("account", account)] {
         if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
@@ -323,6 +345,57 @@ mod linux {
             })?;
         }
         Ok(())
+    }
+
+    pub(super) fn preflight_in(config_dir: &Path) -> Result<(), String> {
+        let dir = config_dir.join("credentials");
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "Linux credential directory {} must be a real directory",
+                        dir.display()
+                    ));
+                }
+                let mode = meta.permissions().mode() & 0o777;
+                if mode != 0o700 {
+                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(
+                        |error| {
+                            format!(
+                                "cannot secure Linux credential directory {}: {error}",
+                                dir.display()
+                            )
+                        },
+                    )?;
+                }
+                static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let probe = dir.join(format!(
+                    ".preflight-{}-{}-{seq}.tmp",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_nanos())
+                        .unwrap_or_default()
+                ));
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true).mode(0o600);
+                let file = options.open(&probe).map_err(|error| {
+                    format!(
+                        "Linux credential directory {} is not writable: {error}",
+                        dir.display()
+                    )
+                })?;
+                drop(file);
+                let _ = fs::remove_file(&probe);
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "cannot inspect Linux credential directory {}: {error}",
+                dir.display()
+            )),
+        }
     }
 
     pub(super) fn load(service: &str, account: &str) -> Result<String, String> {

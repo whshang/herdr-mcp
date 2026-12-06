@@ -86,6 +86,71 @@ pub fn installed_revision(config_dir: &Path) -> Option<u32> {
 }
 
 #[cfg(target_os = "macos")]
+pub fn preflight_in(config_dir: &Path, account: &str) -> Result<(), String> {
+    if current_account().as_deref() != Some(account) {
+        return Err(
+            "macOS credential helper cannot authorize the resolved local account".to_owned(),
+        );
+    }
+    let target = helper_path(config_dir);
+    match std::fs::symlink_metadata(&target) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.is_file() {
+                return Err(format!(
+                    "credential helper {} must be a regular file and not a symlink",
+                    target.display()
+                ));
+            }
+            if installed_revision(config_dir) != Some(COMPAT_REVISION) {
+                return Err(format!(
+                    "credential helper {} has missing or invalid compatibility metadata",
+                    target.display()
+                ));
+            }
+            return Ok(());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect credential helper {}: {error}",
+                target.display()
+            ));
+        }
+    }
+    let source = candidate_path()?;
+    let source_metadata = std::fs::symlink_metadata(&source).map_err(|e| {
+        format!(
+            "cannot inspect credential helper candidate {}: {e}",
+            source.display()
+        )
+    })?;
+    if source_metadata.file_type().is_symlink() || !source_metadata.is_file() {
+        return Err(format!(
+            "credential helper candidate {} is not a regular file",
+            source.display()
+        ));
+    }
+    let meta_path = metadata_path(config_dir);
+    match std::fs::symlink_metadata(&meta_path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            return Err(format!(
+                "credential helper metadata {} must be a regular file and not a symlink",
+                meta_path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect credential helper metadata {}: {error}",
+                meta_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 pub fn preserve_or_install(config_dir: &Path) -> Result<(), String> {
     let source = candidate_path()?;
     preserve_or_install_from(config_dir, &source)
