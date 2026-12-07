@@ -1951,6 +1951,88 @@ pub fn explicit_registered_tmux_or_rex_target(
     false
 }
 
+/// Single admission decision for `RuntimeBackend::None` terminal requests:
+/// registered tmux/rex endpoints (plus a bare `list`/`search` fan-out) stay
+/// servable; built-in selections, unregistered aliases, unselected verbs and a
+/// `terminal_runtime_not_configured_error`-shaped empty inventory do not.
+pub fn none_terminal_endpoint_admission(
+    terminals: &crate::config::TerminalsConfig,
+    method: &str,
+    params: &Value,
+) -> Result<(), Value> {
+    use crate::progressive_skills as ps;
+    let text = |key: &str| params.get(key).and_then(Value::as_str).map(str::trim);
+    let builtin = text("backend_instance").is_some_and(|alias| {
+        alias == crate::core_terminal::CORE_BUILTIN_ALIAS
+            || alias == crate::tui_terminal::TUI_BUILTIN_ALIAS
+    }) || text("target")
+        .is_some_and(|target| target.starts_with("core:") || target.starts_with("tui:"))
+        || text("terminal_ref").is_some_and(|reference| {
+            reference.starts_with(crate::core_terminal::CORE_REF_PREFIX)
+                || reference.starts_with(crate::tui_terminal::TUI_REF_PREFIX)
+        });
+    let verb = ps::is_terminal_readonly_method(method) || ps::is_terminal_write_method(method);
+    if builtin || !verb {
+        return Err(terminal_runtime_not_configured_error(method));
+    }
+    if explicit_registered_tmux_or_rex_target(terminals, params) {
+        return Ok(());
+    }
+    let bare = matches!(
+        method,
+        ps::TERMINAL_LIST_METHOD | ps::TERMINAL_SEARCH_METHOD
+    ) && ![
+        "target",
+        "terminal_ref",
+        "backend_instance",
+        "expected_generation",
+    ]
+    .iter()
+    .any(|key| params.get(*key).is_some_and(|value| !value.is_null()));
+    if bare && (!terminals.tmux.is_empty() || !terminals.rex.is_empty()) {
+        Ok(())
+    } else {
+        Err(terminal_runtime_not_configured_error(method))
+    }
+}
+
+/// Servability of one `herdr_methods` row under `none`: shared admission first, then
+/// each registered alias against its own provider capability matrix.
+pub fn none_terminal_method_servable(
+    method: &str,
+    terminals: Option<&crate::config::TerminalsConfig>,
+) -> bool {
+    use crate::config::TerminalBackendKind;
+    let (Some(terminals), Some(capability)) =
+        (terminals, method.strip_prefix("herdr_mcp.terminal."))
+    else {
+        return false;
+    };
+    // A bare fan-out carries no selector, so the shared decision alone settles it.
+    if none_terminal_endpoint_admission(terminals, method, &json!({})).is_ok() {
+        return true;
+    }
+    [
+        (TerminalBackendKind::Tmux, &terminals.tmux, &terminals.rex),
+        (TerminalBackendKind::Rex, &terminals.rex, &terminals.tmux),
+    ]
+    .into_iter()
+    .any(|(kind, endpoints, other)| {
+        crate::terminal_router::provider_supports(kind, capability)
+            && endpoints
+                .keys()
+                .filter(|alias| !other.contains_key(*alias))
+                .any(|alias| {
+                    none_terminal_endpoint_admission(
+                        terminals,
+                        method,
+                        &json!({"backend_instance": alias.clone()}),
+                    )
+                    .is_ok()
+                })
+    })
+}
+
 /// Chokepoint for `herdr_call` methods under `RuntimeBackend::None`.
 pub fn check_none_herdr_call_method(
     method: &str,
@@ -1960,13 +2042,10 @@ pub fn check_none_herdr_call_method(
     if !method_requires_terminal_runtime(method) {
         return Ok(());
     }
-    if crate::progressive_skills::is_terminal_readonly_method(method)
-        && let Some(terminals) = terminals
-        && explicit_registered_tmux_or_rex_target(terminals, params)
-    {
-        return Ok(());
+    match terminals {
+        Some(terminals) => none_terminal_endpoint_admission(terminals, method, params),
+        None => Err(terminal_runtime_not_configured_error(method)),
     }
-    Err(terminal_runtime_not_configured_error(method))
 }
 
 const NONE_PUBLIC_TOOLS: [&str; 18] = [
@@ -2013,8 +2092,13 @@ pub fn none_public_tool_route(tool_name: &str) -> Option<NonePublicToolRoute> {
 }
 
 /// `herdr_methods` under `none`: local non-pane registry + public-tool
-/// capability catalog, never invoking Herdr CLI or Core socket.
-pub fn none_backend_methods(query: &str) -> Value {
+/// capability catalog, never invoking Herdr CLI or Core socket. `terminals` is
+/// the same inventory the request path admits from, so `herdr_mcp.terminal.*`
+/// rows report servable exactly when that admission would serve them.
+pub fn none_backend_methods(
+    query: &str,
+    terminals: Option<&crate::config::TerminalsConfig>,
+) -> Value {
     let needle = query.trim().to_ascii_lowercase();
     let methods: Vec<Value> = crate::progressive_skills::local_method_schemas(query)
         .into_iter()
@@ -2022,7 +2106,10 @@ pub fn none_backend_methods(query: &str) -> Value {
             let servable = schema
                 .get("method")
                 .and_then(Value::as_str)
-                .is_some_and(|method| !method_requires_terminal_runtime(method));
+                .is_some_and(|method| {
+                    !method_requires_terminal_runtime(method)
+                        || none_terminal_method_servable(method, terminals)
+                });
             if let Some(object) = schema.as_object_mut() {
                 object.insert("route".to_owned(), json!("workstation_local"));
                 object.insert("servable".to_owned(), json!(servable));
@@ -5128,6 +5215,28 @@ mod tests {
             )
             .is_ok()
         );
+        // Explicitly registered endpoints stay usable under `none`: bare
+        // list/search fan out over them and read/run/send accept their explicit
+        // target/alias. Everything else below is still refused.
+        for admitted in [
+            ("herdr_mcp.terminal.list", json!({})),
+            ("herdr_mcp.terminal.search", json!({"query": "needle"})),
+            ("herdr_mcp.terminal.read", json!({"target": "tmux:%0"})),
+            (
+                "herdr_mcp.terminal.run",
+                json!({"backend_instance": "work"}),
+            ),
+            (
+                "herdr_mcp.terminal.send",
+                json!({"backend_instance": "work"}),
+            ),
+        ] {
+            assert!(
+                check_none_herdr_call_method(admitted.0, &admitted.1, Some(&terminals)).is_ok(),
+                "expected {} to be admitted for a registered endpoint",
+                admitted.0
+            );
+        }
         for refused in [
             ("pane.read", json!({})),
             ("herdr_mcp.core.status", json!({})),
@@ -5138,15 +5247,16 @@ mod tests {
             ("herdr_mcp.codex_session.list", json!({})),
             ("herdr_mcp.github.status", json!({})),
             ("herdr_mcp.cleanup.preview", json!({})),
-            ("herdr_mcp.terminal.list", json!({})),
             (
                 "herdr_mcp.terminal.list",
                 json!({"backend_instance": "tui"}),
             ),
             (
                 "herdr_mcp.terminal.run",
-                json!({"backend_instance": "work"}),
+                json!({"backend_instance": "ghost"}),
             ),
+            ("herdr_mcp.terminal.read", json!({"target": "core:t1"})),
+            ("herdr_mcp.terminal.send", json!({})),
         ] {
             let err = check_none_herdr_call_method(refused.0, &refused.1, Some(&terminals))
                 .expect_err(&format!("expected refusal for {}", refused.0));
@@ -5156,7 +5266,7 @@ mod tests {
             assert_eq!(err["fallback_allowed"], false);
         }
 
-        let none_methods = none_backend_methods("");
+        let none_methods = none_backend_methods("", None);
         let none_rows = none_methods["methods"].as_array().unwrap();
         let public_tool_rows = none_methods["public_tools"].as_array().unwrap();
         assert_eq!(public_tool_rows.len(), NONE_PUBLIC_TOOLS.len());
