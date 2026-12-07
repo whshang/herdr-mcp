@@ -39,6 +39,26 @@ pub fn inspect_core_with_selection(
     if backend_selection.backend == crate::runtime_adapter::RuntimeBackend::HerdrCore {
         return crate::runtime_adapter::inspect_herdr_core(backend_selection);
     }
+    if backend_selection.backend == crate::runtime_adapter::RuntimeBackend::None {
+        return json!({
+            "ok": true,
+            "runtime_backend": backend_selection.summary_json(),
+            "terminal": "not_configured",
+            "terminal_runtime": "not_configured",
+            "focused_workspace": Value::Null,
+            "focused_pane": Value::Null,
+            "workspaces": [],
+            "panes": [],
+            "agents": [],
+            "agents_hidden": 0,
+            "workstation_info": {
+                "server_name": "herdr-mcp",
+                "terminal": "not_configured",
+                "terminal_runtime": "not_configured",
+                "pane_capabilities": "unavailable",
+            },
+        });
+    }
 
     let pong = match client.ping() {
         Ok(value) => value,

@@ -361,6 +361,17 @@ pub fn health_fields_for_core(exec: Option<&ExecRegistry>) -> Map<String, Value>
     output
 }
 
+pub fn health_fields_for_none(exec: Option<&ExecRegistry>) -> Map<String, Value> {
+    let mut output = health_fields_base(exec);
+    output.insert("event_cache".to_owned(), Value::Null);
+    output.insert(
+        "event_cache_scope".to_owned(),
+        json!("not_applicable: runtime.backend is none"),
+    );
+    output.insert("terminal".to_owned(), json!("not_configured"));
+    output
+}
+
 fn health_fields_base(exec: Option<&ExecRegistry>) -> Map<String, Value> {
     let sealed = env::var_os("HOME")
         .map(|home| {

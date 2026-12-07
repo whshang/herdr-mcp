@@ -26,6 +26,8 @@ pub enum RuntimeBackend {
     Tui,
     #[serde(rename = "herdr-core")]
     HerdrCore,
+    #[serde(rename = "none")]
+    None,
 }
 
 impl RuntimeBackend {
@@ -33,6 +35,7 @@ impl RuntimeBackend {
         match self {
             Self::Tui => "tui",
             Self::HerdrCore => "herdr-core",
+            Self::None => "none",
         }
     }
 
@@ -44,8 +47,9 @@ impl RuntimeBackend {
         match raw.trim() {
             "tui" => Ok(Self::Tui),
             "herdr-core" => Ok(Self::HerdrCore),
+            "none" => Ok(Self::None),
             other => Err(format!(
-                "invalid runtime backend '{other}': expected 'tui' or 'herdr-core' (no fallback between runtimes)"
+                "invalid runtime backend '{other}': expected 'tui', 'herdr-core', or 'none' (no fallback between runtimes)"
             )),
         }
     }
@@ -148,6 +152,12 @@ impl TailnetConfig {
         if self.enabled && runtime_backend == RuntimeBackend::HerdrCore {
             return Err(
                 "tailnet_core_backend_unsupported: tailnet direct listener supports the TUI backend only"
+                    .to_owned(),
+            );
+        }
+        if self.enabled && runtime_backend == RuntimeBackend::None {
+            return Err(
+                "tailnet_none_backend_unsupported: tailnet direct listener supports the TUI backend only"
                     .to_owned(),
             );
         }
@@ -417,6 +427,26 @@ impl Config {
             config.update_channel = UpdateChannel::Preview;
         }
         config
+    }
+
+    /// Defaults for a newly written config file: selects `tui` when a local
+    /// `herdr` executable is available, otherwise `none`. Pure/side-effect-free.
+    pub fn fresh_default_for_instance(instance: &InstanceId, herdr_present: bool) -> Self {
+        let mut config = Self::missing_file_default_for_instance(instance);
+        config.runtime_backend = if herdr_present {
+            RuntimeBackend::Tui
+        } else {
+            RuntimeBackend::None
+        };
+        config
+    }
+
+    /// Side-effect-free fresh-config initialization probing `workstation::find_herdr_executable`.
+    pub fn fresh_install_default_for_instance(instance: &InstanceId) -> Self {
+        Self::fresh_default_for_instance(
+            instance,
+            crate::workstation::find_herdr_executable().is_some(),
+        )
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -1898,5 +1928,20 @@ device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
                 "expected {expected_code} in error for {invalid}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn tailnet_enabled_is_rejected_under_none_backend() {
+        let invalid = r#"{"runtime":{"backend":"none"},"tailnet":{"enabled":true,"port":8773}}"#;
+        let err = parse_json(invalid, &InstanceId::default_instance()).unwrap_err();
+        assert!(
+            err.contains("tailnet_none_backend_unsupported"),
+            "expected tailnet_none_backend_unsupported, got: {err}"
+        );
+
+        let disabled = r#"{"runtime":{"backend":"none"},"tailnet":{"enabled":false,"port":8773}}"#;
+        let parsed = parse_json(disabled, &InstanceId::default_instance()).unwrap();
+        assert_eq!(parsed.runtime_backend, RuntimeBackend::None);
+        assert!(!parsed.tailnet.enabled);
     }
 }

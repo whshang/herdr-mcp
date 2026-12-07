@@ -873,6 +873,7 @@ pub fn terminal_remote_read_admission_check(
 
 fn terminal_readonly_call_for_caller(
     admitted_config: Option<&AdmittedBackendConfig>,
+    backend: Option<crate::config::RuntimeBackend>,
     method: &str,
     params: &Value,
     is_remote_caller: bool,
@@ -881,8 +882,21 @@ fn terminal_readonly_call_for_caller(
         Ok(config) => config,
         Err(error) => return router_error_json(method, "config_load_failed", error),
     };
-    let core_config = resolve_builtin_core_config(&config);
-    let tui_config = resolve_builtin_tui_config();
+    let effective_backend = backend.unwrap_or(config.runtime_backend);
+    let (core_config, tui_config) = if effective_backend == crate::config::RuntimeBackend::None {
+        if !crate::runtime_adapter::explicit_registered_tmux_or_rex_target(
+            &config.terminals,
+            params,
+        ) {
+            return crate::runtime_adapter::terminal_runtime_not_configured_error(method);
+        }
+        (CoreEndpointConfig::Disabled, TuiEndpointConfig::Disabled)
+    } else {
+        (
+            resolve_builtin_core_config(&config),
+            resolve_builtin_tui_config(),
+        )
+    };
     if !is_remote_caller {
         return terminal_readonly_call_with_builtins(
             &config.terminals,
@@ -928,20 +942,42 @@ pub fn terminal_namespace_call_for_caller(
     params: &Value,
     is_remote_caller: bool,
 ) -> Value {
+    terminal_namespace_call_for_caller_with_backend(
+        admitted_config,
+        None,
+        method,
+        params,
+        is_remote_caller,
+    )
+}
+
+pub fn terminal_namespace_call_for_caller_with_backend(
+    admitted_config: Option<&AdmittedBackendConfig>,
+    backend: Option<crate::config::RuntimeBackend>,
+    method: &str,
+    params: &Value,
+    is_remote_caller: bool,
+) -> Value {
     if is_remote_caller {
         if crate::progressive_skills::is_terminal_readonly_method(method) {
-            return terminal_readonly_call_for_caller(admitted_config, method, params, true);
+            return terminal_readonly_call_for_caller(
+                admitted_config,
+                backend,
+                method,
+                params,
+                true,
+            );
         }
         if crate::progressive_skills::is_terminal_relay_write_method(method) {
-            return terminal_write_call(admitted_config, method, params);
+            return terminal_write_call(admitted_config, backend, method, params);
         }
         return terminal_remote_caller_refusal(method);
     }
     if crate::progressive_skills::is_terminal_readonly_method(method) {
-        return terminal_readonly_call_for_caller(admitted_config, method, params, false);
+        return terminal_readonly_call_for_caller(admitted_config, backend, method, params, false);
     }
     if crate::progressive_skills::is_terminal_write_method(method) {
-        return terminal_write_call(admitted_config, method, params);
+        return terminal_write_call(admitted_config, backend, method, params);
     }
     terminal_write_refusal(method)
 }
@@ -975,9 +1011,13 @@ fn resolve_tmux_binary_for_write() -> Result<std::path::PathBuf, TmuxError> {
 /// `write_refused` before touching any backend or state store.
 fn terminal_write_call(
     admitted_config: Option<&AdmittedBackendConfig>,
+    backend: Option<crate::config::RuntimeBackend>,
     method: &str,
     params: &Value,
 ) -> Value {
+    if backend == Some(crate::config::RuntimeBackend::None) {
+        return crate::runtime_adapter::terminal_runtime_not_configured_error(method);
+    }
     let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
     let Some(object) = params.as_object() else {
         return router_error_json(
@@ -1002,6 +1042,9 @@ fn terminal_write_call(
             Ok(config) => config,
             Err(error) => return router_error_json(method, "config_load_failed", error),
         };
+        if config.runtime_backend == crate::config::RuntimeBackend::None {
+            return crate::runtime_adapter::terminal_runtime_not_configured_error(method);
+        }
         if alias == CORE_BUILTIN_ALIAS {
             let core_config = resolve_builtin_core_config(&config);
             let mut store = match core_terminal::open_default_state_store() {
@@ -1067,6 +1110,9 @@ fn terminal_write_call(
         Ok(config) => config,
         Err(error) => return router_error_json(method, "config_load_failed", error),
     };
+    if config.runtime_backend == crate::config::RuntimeBackend::None {
+        return crate::runtime_adapter::terminal_runtime_not_configured_error(method);
+    }
     let core_config = resolve_builtin_core_config(&config);
     let tui_config = resolve_builtin_tui_config();
     match discriminate_single_route(&config.terminals, &core_config, &tui_config, object) {

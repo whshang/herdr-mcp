@@ -462,10 +462,10 @@ pub fn run(print_config: bool) -> Result<ExitCode, String> {
     let paths = RuntimePaths::discover()?;
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     if config.runtime_backend != RuntimeBackend::Tui {
-        return Err(
-            "mcp-stdio supports the TUI runtime backend only; the Core backend stays on the Edge path"
-                .to_owned(),
-        );
+        return Err(format!(
+            "mcp-stdio supports the TUI runtime backend only (current backend is '{}')",
+            config.runtime_backend.as_str()
+        ));
     }
     let device_id = config
         .edge_device_id

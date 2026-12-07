@@ -316,7 +316,7 @@ pub(crate) struct CandidateWorkerPlan {
 
 impl CandidateWorkerPlan {
     pub(crate) fn for_backend(backend: crate::runtime_adapter::RuntimeBackend) -> Self {
-        let tui = backend != crate::runtime_adapter::RuntimeBackend::HerdrCore;
+        let tui = backend == crate::runtime_adapter::RuntimeBackend::Tui;
         Self {
             tui_event_cache: tui,
             tui_exec_client: tui,
@@ -355,6 +355,7 @@ fn candidate_workers(
         exec_state_dir.to_path_buf(),
         plan.tui_exec_client.then(|| client.clone()),
     )?;
+    let has_core_socket = admitted_core_socket.is_some();
     let prompt = if plan.tui_prompt_tracker {
         PromptRegistry::with_runtime_and_core_socket(
             state_store.clone(),
@@ -367,8 +368,11 @@ fn candidate_workers(
     };
     // #1113 F1 & #1111: Core OSC 7501 observation and Core parent idle-gated
     // notification retries run independently of the TUI tracker in both
-    // `tui` and `herdr-core` backends (bounded, non-reentrant, no-op when idle).
-    prompt.start_core_sweeper();
+    // `tui` and `herdr-core` backends (bounded, non-reentrant, no-op when idle),
+    // but never under `none`.
+    if plan.tui_prompt_tracker || has_core_socket {
+        prompt.start_core_sweeper();
+    }
     if plan.work_compactor
         && let Ok(store) = state_store.lock()
     {
@@ -422,14 +426,14 @@ pub(crate) async fn prepare_candidate_server(
     // port conflict with runtime.port, or herdr-core backend are hard refusals).
     tailnet_config.validate_for_runtime(port, runtime_backend.backend)?;
     let worker_plan = CandidateWorkerPlan::for_backend(runtime_backend.backend);
-    let client = if runtime_backend.backend == crate::runtime_adapter::RuntimeBackend::HerdrCore {
-        HerdrClient::detached()
-    } else {
+    let client = if runtime_backend.backend == crate::runtime_adapter::RuntimeBackend::Tui {
         let socket = paths
             .herdr_socket
             .clone()
             .ok_or_else(|| "candidate runtime requires a Herdr local transport".to_owned())?;
         HerdrClient::new(socket)
+    } else {
+        HerdrClient::detached()
     };
     let exec_state_dir = env::var_os("HERDR_MCP_STATE_DIR")
         .map(std::path::PathBuf::from)
@@ -1023,6 +1027,17 @@ fn core_tui_pane_control_refusal(path: &str, state: &AppState) -> Response {
 
 fn admitted_backend_is_core(state: &AppState) -> bool {
     state.runtime_backend.backend == crate::runtime_adapter::RuntimeBackend::HerdrCore
+}
+
+fn admitted_backend_is_none(state: &AppState) -> bool {
+    state.runtime_backend.backend == crate::runtime_adapter::RuntimeBackend::None
+}
+
+fn none_terminal_not_configured_response(path: &str) -> Response {
+    json_response(
+        StatusCode::CONFLICT,
+        &crate::runtime_adapter::terminal_runtime_not_configured_error(path),
+    )
 }
 
 fn valid_extension_task_ref(value: &str) -> bool {
@@ -2585,6 +2600,9 @@ async fn push_state(State(state): State<AppState>, headers: HeaderMap) -> Respon
     if admitted_backend_is_core(&state) {
         return core_tui_stream_refusal("/push/state", &state);
     }
+    if admitted_backend_is_none(&state) {
+        return none_terminal_not_configured_response("/push/state");
+    }
     json_response(StatusCode::OK, &push_state_payload(&state.cache))
 }
 
@@ -2605,6 +2623,9 @@ async fn post_extension_control_action(State(state): State<AppState>, body: Byte
     // `browser_control::execute_action` is reached.
     if admitted_backend_is_core(&state) {
         return core_tui_pane_control_refusal("/extension/control/action", &state);
+    }
+    if admitted_backend_is_none(&state) {
+        return none_terminal_not_configured_response("/extension/control/action");
     }
     if body.len() > MAX_REQUEST_BYTES {
         return json_response(
@@ -2678,6 +2699,9 @@ async fn push_events(
     // state, which `herdr-core` does not serve. Refuse before the hello frame.
     if admitted_backend_is_core(&state) {
         return core_tui_stream_refusal("/push/events", &state);
+    }
+    if admitted_backend_is_none(&state) {
+        return none_terminal_not_configured_response("/push/events");
     }
     let filters = PushFilters {
         agent: query.get("agent").filter(|v| !v.is_empty()).cloned(),
@@ -3482,6 +3506,8 @@ async fn health(State(state): State<AppState>) -> Response {
     // live admission without guessing from config alone.
     let mut payload = if admitted_backend_is_core(&state) {
         runtime_meta::health_fields_for_core(Some(&state.exec))
+    } else if admitted_backend_is_none(&state) {
+        runtime_meta::health_fields_for_none(Some(&state.exec))
     } else {
         runtime_meta::health_fields(&state.cache, Some(&state.exec))
     };

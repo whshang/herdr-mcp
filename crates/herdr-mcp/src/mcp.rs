@@ -1614,6 +1614,39 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
         Ok(route) => route,
         Err(rejection) => return Ok(tool_result(rejection, true)),
     };
+    if matches!(route, crate::runtime_adapter::PublicToolRoute::None(_))
+        && name == "herdr_call"
+        && let Some(method) = arguments.get("method").and_then(Value::as_str)
+    {
+        let normalized_params = herdr_call_params.as_ref().unwrap_or(&Value::Null);
+        let terminals = if crate::progressive_skills::is_terminal_readonly_method(method) {
+            context
+                .admitted_config
+                .and_then(|cfg| cfg.read_only_config().ok())
+                .or_else(|| {
+                    crate::paths::RuntimePaths::discover()
+                        .ok()
+                        .and_then(|paths| {
+                            crate::config::Config::read_only_for_instance(
+                                &paths.config_file,
+                                &paths.instance,
+                            )
+                            .ok()
+                            .map(|(cfg, _)| cfg)
+                        })
+                })
+                .map(|cfg| cfg.terminals)
+        } else {
+            None
+        };
+        if let Err(rejection) = crate::runtime_adapter::check_none_herdr_call_method(
+            method,
+            normalized_params,
+            terminals.as_ref(),
+        ) {
+            return Ok(tool_result(rejection, true));
+        }
+    }
     // 1.2/S2: `client_request_id` dedupe wraps the whole admitted dispatch.
     // D-1: one call never holds both idempotency slots; two ledgers would
     // each reserve and one side could re-execute silently.
@@ -2401,6 +2434,7 @@ fn admitted_tool_output(
     route: crate::runtime_adapter::PublicToolRoute,
 ) -> Result<AdmittedToolResult, String> {
     let herdr_core = route.herdr_core_client();
+    let is_none_backend = matches!(route, crate::runtime_adapter::PublicToolRoute::None(_));
     // These local routes use TUI agent identities or topology, or expose TUI
     // execution sessions. Reject before task binding, capture, or dispatch.
     if herdr_core.is_some() {
@@ -2435,24 +2469,31 @@ fn admitted_tool_output(
     // One snapshot per dispatch: the capture and every topology-reading route
     // below share this `Arc` instead of deep-copying the tree again.
     let snapshot = context.cache.snapshot_arc();
-    let _work_capture =
-        if herdr_core.is_none() && crate::work_capture::may_record_tool_call(name, &arguments) {
-            Some(ToolCallCapture {
-                name,
-                arguments: &arguments,
-                snapshot: std::sync::Arc::clone(&snapshot),
-                context,
-            })
-        } else {
-            None
-        };
+    let _work_capture = if herdr_core.is_none()
+        && !is_none_backend
+        && crate::work_capture::may_record_tool_call(name, &arguments)
+    {
+        Some(ToolCallCapture {
+            name,
+            arguments: &arguments,
+            snapshot: std::sync::Arc::clone(&snapshot),
+            context,
+        })
+    } else {
+        None
+    };
 
     let output = match name {
         "herdr_methods" => {
             let query = arguments.get("query").and_then(Value::as_str).unwrap_or("");
-            match herdr_core {
-                Some(client) => crate::runtime_adapter::herdr_core_methods(client, query),
-                None => native_tools::methods(query),
+            match &route {
+                crate::runtime_adapter::PublicToolRoute::HerdrCore(client, _) => {
+                    crate::runtime_adapter::herdr_core_methods(client, query)
+                }
+                crate::runtime_adapter::PublicToolRoute::None(_) => {
+                    crate::runtime_adapter::none_backend_methods(query)
+                }
+                crate::runtime_adapter::PublicToolRoute::Tui(_) => native_tools::methods(query),
             }
         }
         "herdr_inspect" => native_tools::inspect_with_selection(
@@ -2555,12 +2596,15 @@ fn admitted_tool_output(
             } else if crate::progressive_skills::is_terminal_namespace_method(method) {
                 match terminal_caller_admission_check(method, &params, context) {
                     Err(refusal) => refusal,
-                    Ok(remote_scope) => crate::terminal_router::terminal_namespace_call_for_caller(
-                        context.admitted_config,
-                        method,
-                        &params,
-                        remote_scope.is_some(),
-                    ),
+                    Ok(remote_scope) => {
+                        crate::terminal_router::terminal_namespace_call_for_caller_with_backend(
+                            context.admitted_config,
+                            Some(route.selection().backend),
+                            method,
+                            &params,
+                            remote_scope.is_some(),
+                        )
+                    }
                 }
             } else if method == crate::progressive_skills::REQUEST_STATUS_METHOD {
                 request_status_call(context, &params)
@@ -2878,7 +2922,7 @@ fn admitted_tool_output(
                 }
             } else if method.starts_with("artifact.") {
                 // Listing and inspecting cached artifacts do not require TUI topology.
-                let local_snapshot = if herdr_core.is_some() {
+                let local_snapshot = if herdr_core.is_some() || is_none_backend {
                     json!({})
                 } else {
                     // These two local-dispatch helpers take an owned snapshot;
@@ -2933,8 +2977,8 @@ fn admitted_tool_output(
                 }
             } else if method.starts_with("herdr_mcp.") {
                 // Snapshot-dependent local methods are refused above. Pure local
-                // methods receive no TUI snapshot on herdr-core.
-                let local_snapshot = if herdr_core.is_some() {
+                // methods receive no TUI snapshot on herdr-core or none.
+                let local_snapshot = if herdr_core.is_some() || is_none_backend {
                     json!({})
                 } else {
                     // These two local-dispatch helpers take an owned snapshot;
@@ -2948,6 +2992,8 @@ fn admitted_tool_output(
                     method,
                     params,
                 )
+            } else if is_none_backend {
+                crate::runtime_adapter::terminal_runtime_not_configured_error(method)
             } else if let Some(client) = herdr_core {
                 // Raw forwarding first requires an allowlisted read-only method;
                 // the method must also be advertised by herdr-core.

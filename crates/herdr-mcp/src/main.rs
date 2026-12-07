@@ -315,7 +315,7 @@ fn run() -> Result<ExitCode, String> {
                         )
                     })?;
                     let mut config =
-                        config::Config::missing_file_default_for_instance(&paths.instance);
+                        config::Config::fresh_install_default_for_instance(&paths.instance);
                     if let Some(origin) = edge_origin {
                         config.set_edge_public_origin(&origin)?;
                     }
