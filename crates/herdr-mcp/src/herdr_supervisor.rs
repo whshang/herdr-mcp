@@ -11,11 +11,39 @@ use std::process::ExitCode;
 pub(crate) const LABEL: &str = crate::instance::DEFAULT_HERDR_SUPERVISOR_LABEL;
 
 #[cfg(target_os = "macos")]
+fn resolve_backend_for_paths(
+    paths: &RuntimePaths,
+) -> Result<crate::config::RuntimeBackend, String> {
+    let (config, _) =
+        crate::config::Config::read_only_for_instance(&paths.config_file, &paths.instance)?;
+    Ok(crate::runtime_adapter::resolve_backend_selection(&config)?.backend)
+}
+
+#[cfg(target_os = "macos")]
 fn service_should_manage_supervisor(paths: &RuntimePaths) -> Result<bool, String> {
     if paths.instance.is_named() {
         return Ok(false);
     }
+    if resolve_backend_for_paths(paths)? != crate::config::RuntimeBackend::Tui {
+        return Ok(false);
+    }
     Ok(!platform::shared_owned_supervisor_for_other_config(paths)?)
+}
+
+pub(crate) fn ensure_supervisor_cli_backend(
+    backend: crate::config::RuntimeBackend,
+) -> Result<(), String> {
+    match backend {
+        crate::config::RuntimeBackend::Tui => Ok(()),
+        crate::config::RuntimeBackend::None => Err(
+            "herdr-supervisor is unavailable because runtime.backend is none; set runtime.backend=tui in config.json (and install Herdr) to use the Herdr supervisor"
+                .to_owned(),
+        ),
+        crate::config::RuntimeBackend::HerdrCore => Err(
+            "herdr-supervisor is only available when runtime.backend is tui (current backend is herdr-core)"
+                .to_owned(),
+        ),
+    }
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -26,6 +54,8 @@ pub(crate) struct InstallState {
 }
 
 pub(crate) fn run(command: HerdrSupervisorCommand) -> Result<ExitCode, String> {
+    let backend = crate::runtime_adapter::resolve_process_backend_selection()?.backend;
+    ensure_supervisor_cli_backend(backend)?;
     #[cfg(target_os = "macos")]
     {
         platform::run(command)
@@ -647,6 +677,14 @@ mod platform {
             Ok(paths) => paths,
             Err(error) => return format!("LAYER herdr-supervisor unavailable reason={error}"),
         };
+        if let Ok(backend) = super::resolve_backend_for_paths(&paths.runtime)
+            && backend != crate::config::RuntimeBackend::Tui
+        {
+            return format!(
+                "LAYER herdr-supervisor not-applicable backend={}",
+                backend.as_str()
+            );
+        }
         let present = paths.plist.exists();
         let loaded = is_loaded().unwrap_or(false);
         let state = load_state(&paths).unwrap_or_default();
@@ -663,6 +701,9 @@ mod platform {
 
     pub(super) fn connector_ready() -> Result<bool, String> {
         let paths = SupervisorPaths::discover()?;
+        if super::resolve_backend_for_paths(&paths.runtime)? != crate::config::RuntimeBackend::Tui {
+            return Ok(true);
+        }
         if !paths.plist.exists() || !is_loaded()? {
             return Ok(false);
         }
@@ -1047,6 +1088,22 @@ mod platform {
         stop_rx: std::sync::mpsc::Receiver<()>,
         on_update: std::sync::Arc<dyn Fn(SupervisorTickSnapshot) + Send + Sync>,
     ) -> Result<(), String> {
+        if let Ok(backend) = super::resolve_backend_for_paths(&runtime)
+            && backend != crate::config::RuntimeBackend::Tui
+        {
+            on_update(SupervisorTickSnapshot {
+                health_state: "not_applicable".to_owned(),
+                desired_running: false,
+                failure_streak: 0,
+                attempts_total: 0,
+                last_reason: Some(format!(
+                    "supervisor_not_applicable_for_backend_{}",
+                    backend.as_str()
+                )),
+            });
+            let _ = stop_rx.recv();
+            return Ok(());
+        }
         let paths = SupervisorPaths::for_host(runtime)?;
         let mut owned_child: Option<ManagedHerdrChild> = None;
         let mut last_snapshot_probe_at_ms = None;

@@ -54,6 +54,60 @@ enum HerdrReadinessPolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InstallHerdrPlan {
+    #[cfg_attr(not(test), allow(dead_code))]
+    backend: crate::config::RuntimeBackend,
+    prepare_herdr_cli: bool,
+    ensure_herdr_ready: bool,
+}
+
+impl InstallHerdrPlan {
+    fn for_backend(backend: crate::config::RuntimeBackend) -> Self {
+        let uses_tui = backend == crate::config::RuntimeBackend::Tui;
+        Self {
+            backend,
+            prepare_herdr_cli: uses_tui,
+            ensure_herdr_ready: uses_tui,
+        }
+    }
+}
+
+fn ensure_install_config_and_plan() -> Result<InstallHerdrPlan, String> {
+    let paths = RuntimePaths::discover()?;
+    let env = crate::runtime_adapter::EnvOverrides::from_process()?;
+    ensure_install_config_and_plan_with(
+        &paths.config_file,
+        &paths.instance,
+        &env,
+        crate::config::Config::fresh_install_default_for_instance,
+    )
+}
+
+fn ensure_install_config_and_plan_with<F>(
+    config_file: &Path,
+    instance: &crate::instance::InstanceId,
+    env: &crate::runtime_adapter::EnvOverrides,
+    make_fresh_config: F,
+) -> Result<InstallHerdrPlan, String>
+where
+    F: FnOnce(&crate::instance::InstanceId) -> crate::config::Config,
+{
+    let legacy_config = config_file.with_file_name("config.toml");
+    let config = if config_file.exists() || legacy_config.exists() {
+        crate::config::Config::load_for_instance(config_file, instance)?
+    } else {
+        let config = make_fresh_config(instance);
+        config.save(config_file)?;
+        config
+    };
+    let explicit = config.runtime_backend != crate::config::RuntimeBackend::Tui
+        || config.runtime_herdr_core_socket.is_some();
+    let selection =
+        crate::runtime_adapter::resolve_backend_selection_with_env(Some(&config), explicit, env)?;
+    Ok(InstallHerdrPlan::for_backend(selection.backend))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PostCommitSidecarPolicy {
     Required,
     BestEffort,
@@ -147,14 +201,17 @@ fn run_install_command_inner(
         return run_install_from_payload(adopt_node, Path::new(&payload));
     }
 
-    herdr_dependency::prepare_for_service_install()?;
+    let herdr_plan = ensure_install_config_and_plan()?;
+    if herdr_plan.prepare_herdr_cli {
+        herdr_dependency::prepare_for_service_install()?;
+    }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let _ = (language, sidecars);
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let result = service_manager::run(ServiceCommand::Install { adopt_node })?;
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let result = run_install(adopt_node, language, sidecars)?;
-    if result == ExitCode::SUCCESS {
+    if result == ExitCode::SUCCESS && herdr_plan.ensure_herdr_ready {
         apply_herdr_readiness_policy(
             herdr_readiness,
             herdr_dependency::ensure_server_ready_after_install(),
@@ -1818,6 +1875,77 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fresh_install_without_herdr_writes_none_config_and_skips_herdr_steps() {
+        let root = std::env::temp_dir().join(format!(
+            "herdr-mcp-install-plan-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let config_file = root.join("config.json");
+        let instance = crate::instance::InstanceId::default_instance();
+        let env = crate::runtime_adapter::EnvOverrides::default();
+
+        let plan = ensure_install_config_and_plan_with(&config_file, &instance, &env, |inst| {
+            crate::config::Config::fresh_default_for_instance(inst, false)
+        })
+        .expect("fresh install without herdr should succeed");
+
+        assert_eq!(
+            plan,
+            InstallHerdrPlan {
+                backend: crate::config::RuntimeBackend::None,
+                prepare_herdr_cli: false,
+                ensure_herdr_ready: false,
+            }
+        );
+        let persisted = crate::config::Config::load_for_instance(&config_file, &instance)
+            .expect("written config.json must reload");
+        assert_eq!(
+            persisted.runtime_backend,
+            crate::config::RuntimeBackend::None
+        );
+        assert_eq!(
+            InstallHerdrPlan::for_backend(crate::config::RuntimeBackend::HerdrCore),
+            InstallHerdrPlan {
+                backend: crate::config::RuntimeBackend::HerdrCore,
+                prepare_herdr_cli: false,
+                ensure_herdr_ready: false,
+            }
+        );
+        assert_eq!(
+            InstallHerdrPlan::for_backend(crate::config::RuntimeBackend::Tui),
+            InstallHerdrPlan {
+                backend: crate::config::RuntimeBackend::Tui,
+                prepare_herdr_cli: true,
+                ensure_herdr_ready: true,
+            }
+        );
+
+        let sup_err =
+            herdr_supervisor::ensure_supervisor_cli_backend(crate::config::RuntimeBackend::None)
+                .expect_err("herdr-supervisor under none must fail");
+        assert!(sup_err.contains("none"), "unexpected error: {sup_err}");
+        assert!(
+            sup_err.contains("runtime.backend=tui"),
+            "unexpected error: {sup_err}"
+        );
+
+        let host_err =
+            crate::tcc_broker::ensure_herdr_host_backend(crate::config::RuntimeBackend::None)
+                .expect_err("tcc-broker Herdr host under none must fail");
+        assert!(host_err.contains("none"), "unexpected error: {host_err}");
+        assert!(
+            host_err.contains("runtime.backend=tui"),
+            "unexpected error: {host_err}"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
