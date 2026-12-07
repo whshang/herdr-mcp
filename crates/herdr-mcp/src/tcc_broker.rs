@@ -214,8 +214,30 @@ fn same_canonical_file(left: &Path, right: &Path) -> bool {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn ensure_herdr_host_backend(
+    backend: crate::config::RuntimeBackend,
+) -> Result<(), String> {
+    match backend {
+        crate::config::RuntimeBackend::Tui => Ok(()),
+        crate::config::RuntimeBackend::None => Err(
+            "tcc-broker Herdr host mode is unavailable because runtime.backend is none; set runtime.backend=tui in config.json (and install Herdr) to enable Herdr hosting"
+                .to_owned(),
+        ),
+        crate::config::RuntimeBackend::HerdrCore => Err(
+            "tcc-broker Herdr host mode is only available when runtime.backend is tui (current backend is herdr-core)"
+                .to_owned(),
+        ),
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn herdr_host_can_wrap(config_dir: &Path, herdr_binary: &Path) -> bool {
+    if !crate::runtime_adapter::resolve_process_backend_selection()
+        .is_ok_and(|selection| ensure_herdr_host_backend(selection.backend).is_ok())
+    {
+        return false;
+    }
     if !installed_supports_herdr_host(config_dir) {
         return false;
     }
@@ -1995,6 +2017,8 @@ pub(crate) fn spawn_herdr_host(
     stderr: &std::fs::File,
 ) -> Result<MacosHerdrHostChild, String> {
     use std::os::fd::AsRawFd;
+    let selection = crate::runtime_adapter::resolve_process_backend_selection()?;
+    ensure_herdr_host_backend(selection.backend)?;
     if !installed_supports_herdr_host(config_dir) {
         return Err("installed TCC broker does not support stable Herdr hosting".to_owned());
     }
@@ -2023,6 +2047,8 @@ pub fn run_herdr_host() -> Result<ExitCode, String> {
     use std::process::{Command, Stdio};
 
     let paths = crate::paths::RuntimePaths::discover()?;
+    let selection = crate::runtime_adapter::resolve_process_backend_selection()?;
+    ensure_herdr_host_backend(selection.backend)?;
     if paths.instance.is_named() {
         return Err(
             "stable TCC Herdr host is owned only by the default production instance".to_owned(),

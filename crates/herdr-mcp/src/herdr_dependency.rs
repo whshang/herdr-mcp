@@ -1,11 +1,6 @@
 use crate::child_process;
+#[cfg(not(target_os = "macos"))]
 use crate::paths::RuntimePaths;
-use reqwest::blocking::Client;
-use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(not(target_os = "macos"))]
@@ -16,35 +11,20 @@ use std::time::Duration;
 #[cfg(not(target_os = "macos"))]
 use std::time::Instant;
 
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 #[cfg(not(target_os = "macos"))]
 const SERVER_START_BUDGET: Duration = Duration::from_secs(15);
-const MAX_INSTALLER_BYTES: usize = 1024 * 1024;
-const UNIX_INSTALLER_URL: &str = "https://herdr.dev/install.sh";
-const WINDOWS_INSTALLER_URL: &str = "https://herdr.dev/install.ps1";
 
 pub(crate) fn prepare_for_service_install() -> Result<PathBuf, String> {
-    let (binary, installed_now) = match crate::workstation::find_herdr_executable() {
-        Some(binary) => (binary, false),
-        None => {
-            install_official_herdr()?;
-            let binary = crate::workstation::find_herdr_executable().ok_or_else(|| {
-                "Herdr installer completed but herdr-mcp still cannot locate the Herdr executable in its stable user/install paths"
-                    .to_owned()
-            })?;
-            (binary, true)
-        }
-    };
+    prepare_existing_herdr_for_tui(crate::workstation::find_herdr_executable())
+}
 
+pub(crate) fn prepare_existing_herdr_for_tui(binary: Option<PathBuf>) -> Result<PathBuf, String> {
+    let binary = binary.ok_or_else(|| {
+        "runtime.backend is 'tui', but no Herdr executable was found in PATH or standard install locations; install Herdr first, or set runtime.backend to 'none' (or 'herdr-core') in config.json and rerun `herdr-mcp install`"
+            .to_owned()
+    })?;
     verify_cli(&binary)?;
-    if !installed_now {
-        update_existing_herdr(&binary)?;
-    }
-
-    let resolved = crate::workstation::find_herdr_executable().unwrap_or(binary);
-    verify_cli(&resolved)?;
-    Ok(resolved)
+    Ok(binary)
 }
 
 pub(crate) fn ensure_server_ready_after_install() -> Result<(), String> {
@@ -79,32 +59,7 @@ fn verify_cli(binary: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn update_existing_herdr(binary: &Path) -> Result<(), String> {
-    let running = server_reports_running(binary).unwrap_or(false);
-    let args = if running {
-        vec!["update", "--handoff"]
-    } else {
-        vec!["update"]
-    };
-    match run_success(binary, &args, COMMAND_TIMEOUT, "Herdr update") {
-        Ok(()) => Ok(()),
-        Err(update_error) => {
-            // Existing compatible Herdr remains usable when the update service is
-            // temporarily unavailable. Installation must not turn a transient
-            // update-network failure into loss of a working local workspace.
-            verify_cli(binary).map_err(|probe_error| {
-                format!(
-                    "Herdr automatic update failed ({update_error}) and the installed Herdr is not usable ({probe_error})"
-                )
-            })?;
-            eprintln!(
-                "warning: Herdr automatic update did not complete; continuing with the verified installed CLI: {update_error}"
-            );
-            Ok(())
-        }
-    }
-}
-
+#[cfg(not(target_os = "macos"))]
 fn server_reports_running(binary: &Path) -> Result<bool, String> {
     let paths = RuntimePaths::discover()?;
     let socket = paths
@@ -235,144 +190,19 @@ fn run_success(binary: &Path, args: &[&str], timeout: Duration, label: &str) -> 
     })
 }
 
-fn install_official_herdr() -> Result<(), String> {
-    let (url, suffix) = installer_spec();
-    let bytes = Client::builder()
-        .timeout(DOWNLOAD_TIMEOUT)
-        .build()
-        .map_err(|error| format!("cannot create Herdr installer HTTP client: {error}"))?
-        .get(url)
-        .send()
-        .and_then(reqwest::blocking::Response::error_for_status)
-        .map_err(|error| format!("cannot download official Herdr installer: {error}"))?
-        .bytes()
-        .map_err(|error| format!("cannot read official Herdr installer: {error}"))?;
-    if bytes.is_empty() || bytes.len() > MAX_INSTALLER_BYTES {
-        return Err(format!(
-            "official Herdr installer has invalid size {} bytes",
-            bytes.len()
-        ));
-    }
-
-    let path = env::temp_dir().join(format!("herdr-install-{}.{suffix}", std::process::id()));
-    #[cfg(unix)]
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o700)
-        .open(&path)
-        .map_err(|error| format!("cannot create temporary Herdr installer: {error}"))?;
-    #[cfg(not(unix))]
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&path)
-        .map_err(|error| format!("cannot create temporary Herdr installer: {error}"))?;
-    file.write_all(&bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|error| format!("cannot persist temporary Herdr installer: {error}"))?;
-    drop(file);
-
-    let result = run_installer(&path);
-    let _ = fs::remove_file(&path);
-    result
-}
-
-fn installer_spec() -> (&'static str, &'static str) {
-    if cfg!(windows) {
-        (WINDOWS_INSTALLER_URL, "ps1")
-    } else {
-        (UNIX_INSTALLER_URL, "sh")
-    }
-}
-
-fn run_installer(path: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    let mut command = {
-        let mut command = Command::new("powershell.exe");
-        command.args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            path.to_str()
-                .ok_or_else(|| "temporary Herdr installer path is not UTF-8".to_owned())?,
-        ]);
-        command
-    };
-
-    #[cfg(not(windows))]
-    let mut command = {
-        let mut command = Command::new("/bin/sh");
-        command.arg(path);
-        command
-    };
-
-    let Some(output) = child_process::run_bounded_output(&mut command, COMMAND_TIMEOUT, 256 * 1024)
-        .map_err(|error| format!("official Herdr installer failed to start: {error}"))?
-    else {
-        return Err(format!(
-            "official Herdr installer timed out after {} seconds",
-            COMMAND_TIMEOUT.as_secs()
-        ));
-    };
-    if output.status.success() && !output.truncated {
-        Ok(())
-    } else {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        Err(if detail.is_empty() {
-            format!(
-                "official Herdr installer failed with status {}",
-                output.status
-            )
-        } else {
-            format!("official Herdr installer failed: {detail}")
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn installer_spec_uses_only_official_herdr_origin() {
-        let (url, suffix) = installer_spec();
-        assert!(url.starts_with("https://herdr.dev/"));
-        if cfg!(windows) {
-            assert_eq!(suffix, "ps1");
-        } else {
-            assert_eq!(suffix, "sh");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn existing_herdr_is_verified_and_updated_before_service_install() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = env::temp_dir().join(format!(
-            "herdr-dependency-test-{}-{stamp}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        let binary = root.join("herdr");
-        let marker = root.join("updated");
-        let script = format!(
-            "#!/bin/sh\ncase \"$1 $2\" in\n  \"--version \") echo 'herdr 0.9.1'; exit 0 ;;\n  \"api schema\") echo '{{}}'; exit 0 ;;\n  \"status server\") echo '{{\"running\":false}}'; exit 0 ;;\n  \"update \") : > '{}'; exit 0 ;;\nesac\nexit 2\n",
-            marker.display()
+    fn explicit_tui_missing_herdr_returns_actionable_error_without_download() {
+        let err = prepare_existing_herdr_for_tui(None)
+            .expect_err("explicit tui backend with missing herdr must fail without downloading");
+        assert!(err.contains("tui"), "unexpected error: {err}");
+        assert!(
+            err.contains("no Herdr executable"),
+            "unexpected error: {err}"
         );
-        fs::write(&binary, script).unwrap();
-        let mut permissions = fs::metadata(&binary).unwrap().permissions();
-        permissions.set_mode(0o700);
-        fs::set_permissions(&binary, permissions).unwrap();
-
-        update_existing_herdr(&binary).unwrap();
-        assert!(marker.is_file());
-        fs::remove_dir_all(root).unwrap();
+        assert!(err.contains("none"), "unexpected error: {err}");
     }
 }

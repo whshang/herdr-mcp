@@ -501,9 +501,13 @@ fn start_runtime(paths: &WindowsPaths) -> Result<(), String> {
 
     // Herdr is an independent user-owned runtime. Keep herdr-mcp itself
     // available even if Herdr is temporarily absent, but recover the ordinary
-    // Windows login path automatically when an installed Herdr server is not
-    // running. EventCache remains responsible for reconnecting after startup.
-    if let Err(error) = ensure_herdr_dependency_running(paths) {
+    // Windows login path automatically when `tui` is active and an installed
+    // Herdr server is not running. EventCache remains responsible for
+    // reconnecting after startup.
+    if crate::runtime_adapter::resolve_process_backend_selection()?.backend
+        == crate::config::RuntimeBackend::Tui
+        && let Err(error) = ensure_herdr_dependency_running(paths)
+    {
         record_herdr_dependency_warning(paths, &error);
     }
     Ok(())

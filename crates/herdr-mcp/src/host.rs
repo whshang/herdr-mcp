@@ -404,13 +404,26 @@ where
     let (escalation_tx, mut escalation_rx) = watch::channel::<Option<HostEscalation>>(None);
 
     let (supervisor_stop_tx, supervisor_stop_rx) = watch::channel(false);
-    let supervisor_task = tokio::spawn(supervise_supervisor_task(
-        paths.clone(),
-        allow_spawn_herdr,
-        host_status.clone(),
-        supervisor_stop_rx,
-        escalation_tx.clone(),
-    ));
+    let supervisor_task = if prepared.runtime_backend.backend == RuntimeBackend::Tui {
+        Some(tokio::spawn(supervise_supervisor_task(
+            paths.clone(),
+            allow_spawn_herdr,
+            host_status.clone(),
+            supervisor_stop_rx,
+            escalation_tx.clone(),
+        )))
+    } else {
+        let backend_label = prepared.runtime_backend.backend.as_str();
+        update_status(&host_status, |status| {
+            status.supervisor.state = SubsystemHealthState::Absent;
+            status.supervisor.running = false;
+            status.supervisor.health_state = Some("not_applicable".to_owned());
+            status.supervisor.reason = Some(format!(
+                "supervisor_not_applicable_for_backend_{backend_label}"
+            ));
+        });
+        None
+    };
 
     let (link_stop_tx, link_stop_rx) = watch::channel(false);
     #[cfg(test)]
@@ -457,7 +470,9 @@ where
     drop(tcc_guard);
 
     let _ = supervisor_stop_tx.send(true);
-    await_bounded_task("supervisor", supervisor_task, SUPERVISOR_SHUTDOWN_DRAIN).await;
+    if let Some(task) = supervisor_task {
+        await_bounded_task("supervisor", task, SUPERVISOR_SHUTDOWN_DRAIN).await;
+    }
 
     mcp_result?;
     if let Some(escalation) = escalation_tx.borrow().clone() {
