@@ -13,10 +13,10 @@
 把下面一句话发给你电脑上的 Coding Agent：
 
 ```text
-请按 https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/zh-CN/agent-install.md 安装并配置 Herdr 和 herdr-mcp；使用最新 Stable GitHub Release，自动完成所有可安全自动执行的步骤，只在 Cloudflare 登录/授权、macOS 完全磁盘访问和 ChatGPT OAuth/Connector 审批需要我操作时暂停。
+请按 https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/zh-CN/agent-install.md 安装并配置 herdr-mcp；使用最新 Stable GitHub Release，自动完成所有可安全自动执行的步骤，只在 Cloudflare 登录/授权、macOS 完全磁盘访问和 ChatGPT OAuth/Connector 审批需要我操作时暂停。
 ```
 
-Agent 会检查环境、安装 Herdr 与 herdr-mcp、部署 Worker、连接工作站并完成验证。
+Agent 会检查环境、安装 herdr-mcp、部署 Worker、连接工作站并完成验证。Herdr（TUI）、herdr-core、rex、tmux 都是可选的终端运行时，装不装完全由你自己决定；一个都不装也能独立使用，只是窗格类工具会返回 `terminal_runtime_not_configured`。
 
 普通用户不需要 git clone、npm、Cargo、Wrangler，也不需要手动安装 Runtime。
 
@@ -159,13 +159,15 @@ Cloudflare 同时承担公网 MCP/OAuth 地址、设备路由、重连协调，�
 
 ### 支持哪个 Herdr？
 
+终端运行时是可选的：`herdr-mcp install` 不下载、不安装、不升级也不启动任何终端运行时。本机没有 `herdr` 时，新配置写入 `runtime.backend` = `none`，窗格、workspace、agent 与 PTY 类工具返回 `terminal_runtime_not_configured`，WebChat、memory、continuity 与 Edge/设备照常；需要窗格能力时，从 Herdr 官方渠道自行安装 Herdr TUI，把 `runtime.backend` 设为 `tui`，再重启 runtime。
+
 默认全能力主后端为 **Herdr TUI**（`herdr` CLI 与 `herdr server`，CI 固定 `0.9.5`，支持 `--machine=<label>` 原生远端转发）。自 `v1.3.0` / `v1.4.0` 起，已通过显式寻址（`tui:` / `core:`，错配失败关闭、不静默回退）支持 **Herdr app / `herdr-core`（`hc`）** 的观测、跨机派发、OSC 7501 状态完结与受控模板拉起/回收，并支持本机 `tmux` / `Rex` 的只读终端聚合（写路径与跨机聚合由 `#1120` / `#1122` 跟踪；纯 Core 完整隔离由 `#768` / `#935` 跟踪）。Herdr TUI 文档位于 <https://herdr.dev/tui/docs/>，详见[平台支持矩阵](docs/i18n/zh-CN/platform-support-matrix.md)。
 
-### 首次安装后找不到 Herdr 窗口或 Server 怎么办？
+### 窗格类工具返回 `terminal_runtime_not_configured` 怎么办？
 
-从 **v1.0.1** 开始，`herdr-mcp install` 会自动发现、验证并尝试更新已安装的 Herdr；完全找不到 Herdr 时会调用官方安装器，并在安装完成前确认本机 Herdr Server/API 真正可达。
+这表示当前 `runtime.backend` 为 `none`：herdr-mcp 可以独立运行，WebChat、memory、continuity 与 Edge/设备都正常，但没有终端运行时就没有窗格、workspace 与本地 agent。需要时从 Herdr 官方渠道自行安装 Herdr TUI，把 `runtime.backend` 设为 `tui`（或显式配置 herdr-core），再重启 runtime。
 
-如果仍异常，先运行：
+装好后如果仍异常，先运行：
 
 ```bash
 herdr-mcp status

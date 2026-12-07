@@ -13,10 +13,10 @@ Let ChatGPT, Claude, Grok, and other Web AI work on your own computers: files, G
 Send this to a coding agent on the computer:
 
 ```text
-Install and configure Herdr and herdr-mcp by following https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/en/agent-install.md; use the latest Stable GitHub Release, automate every safe step, and pause only when I must sign in or authorize Cloudflare, macOS Full Disk Access, or ChatGPT OAuth/Connector approval.
+Install and configure herdr-mcp by following https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/en/agent-install.md; use the latest Stable GitHub Release, automate every safe step, and pause only when I must sign in or authorize Cloudflare, macOS Full Disk Access, or ChatGPT OAuth/Connector approval.
 ```
 
-The agent checks the machine, installs Herdr and herdr-mcp, deploys the Worker, connects the workstation, and verifies the result.
+The agent checks the machine, installs herdr-mcp, deploys the Worker, connects the workstation, and verifies the result. Herdr (TUI), herdr-core, rex and tmux are optional terminal runtimes that you choose and install yourself; with none of them installed herdr-mcp still runs standalone and only pane tools answer `terminal_runtime_not_configured`.
 
 Normal users do not need git clone, npm, Cargo, Wrangler, or a manual Runtime install.
 
@@ -151,13 +151,15 @@ Private IPs and Tailscale-only addresses are not directly reachable from ChatGPT
 
 ### Which Herdr does herdr-mcp support?
 
+A terminal runtime is optional: `herdr-mcp install` never downloads, installs, updates or starts one. With no `herdr` executable, a fresh config records `runtime.backend` = `none`, so pane, workspace, agent and PTY tools answer `terminal_runtime_not_configured` while WebChat, memory, continuity and Edge/device keep working; when you want panes, install Herdr TUI from its official channel, set `runtime.backend` to `tui`, and restart the runtime.
+
 The default full-capability backend is **Herdr TUI** (`herdr` CLI and `herdr server`, pinned to `0.9.5` in CI, with native `--machine=<label>` remote forwarding). Starting in `v1.3.0` / `v1.4.0`, **Herdr app / `herdr-core` (`hc`)** is supported through explicit addressing (`tui:` / `core:`, fail-closed with no silent fallback) for observation, local/remote dispatch, OSC 7501 structured completion, and controlled template spawn/reclaim, alongside local read-only `tmux` / `Rex` terminal aggregation (terminal writes and cross-machine aggregation are tracked under `#1120` / `#1122`; full pure-Core isolation under `#768` / `#935`). Herdr TUI documentation lives at <https://herdr.dev/tui/docs/>. Details: [platform support matrix](docs/i18n/en/platform-support-matrix.md).
 
-### What if the first install cannot find Herdr windows or the Herdr Server?
+### Why do pane tools answer `terminal_runtime_not_configured`?
 
-Starting with **v1.0.1**, `herdr-mcp install` discovers and verifies installed Herdr, attempts a stable Herdr update, invokes the official Herdr installer when Herdr is absent, and requires the local Herdr Server/API to become reachable before installation is considered complete.
+That means `runtime.backend` is `none`: herdr-mcp runs standalone, so WebChat, memory, continuity, Edge/device and loopback MCP work, but without a terminal runtime there are no panes, workspaces or local agents. Install Herdr TUI from its official channel when you want them, set `runtime.backend` to `tui` (or configure herdr-core explicitly), then restart the runtime.
 
-If something still looks wrong, run:
+If something still looks wrong after that, run:
 
 ```bash
 herdr-mcp status

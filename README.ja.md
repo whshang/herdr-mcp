@@ -13,10 +13,10 @@ ChatGPT・Claude・Grok などの Web AI を自分の開発マシン上で継続
 対象コンピュータ上の Coding Agent に次の一文を送ってください：
 
 ```text
-https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/ja/agent-install.md に従って Herdr と herdr-mcp をインストール・設定してください。最新の Stable GitHub Release を使い、安全に自動化できる手順はすべて自動実行し、Cloudflare のサインイン/承認、macOS のフルディスクアクセス、ChatGPT OAuth/Connector 承認で私の操作が必要なときだけ一時停止してください。
+https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/ja/agent-install.md に従って herdr-mcp をインストール・設定してください。最新の Stable GitHub Release を使い、安全に自動化できる手順はすべて自動実行し、Cloudflare のサインイン/承認、macOS のフルディスクアクセス、ChatGPT OAuth/Connector 承認で私の操作が必要なときだけ一時停止してください。
 ```
 
-Agent が環境確認、Herdr と herdr-mcp のインストール、Worker のデプロイ、ワークステーション接続、最終検証まで実行します。
+Agent が環境確認、herdr-mcp のインストール、Worker のデプロイ、ワークステーション接続、最終検証まで実行します。Herdr（TUI）、herdr-core、rex、tmux はすべて任意のターミナルランタイムで、導入するかはユーザーが決めます。どれも入れなくても herdr-mcp は単体で動作し、ペイン系ツールだけが `terminal_runtime_not_configured` を返します。
 
 通常の利用では git clone、npm、Cargo、Wrangler、手動 Runtime インストールは不要です。
 
@@ -151,13 +151,15 @@ private IP や Tailscale-only address は ChatGPT cloud から直接到達でき
 
 ### どの Herdr をサポートしていますか？
 
+ターミナルランタイムは任意です。`herdr-mcp install` はターミナルランタイムの取得・導入・更新・起動を一切行いません。`herdr` 実行ファイルがない場合、新しい設定は `runtime.backend` = `none` を記録し、ペイン・workspace・agent・PTY 系ツールが `terminal_runtime_not_configured` を返す一方、WebChat、memory、continuity、Edge/デバイスはそのまま動作します。ペインが必要になったら Herdr 公式チャネルから Herdr TUI を導入し、`runtime.backend` を `tui` にして runtime を再起動します。
+
 デフォルトのフル機能バックエンドは **Herdr TUI**（`herdr` CLI と `herdr server`、CI は `0.9.5` に固定、`--machine=<label>` によるネイティブリモート転送対応）です。`v1.3.0` / `v1.4.0` からは明示アドレッシング（`tui:` / `core:`、不一致時は fail-closed で暗黙フォールバックなし）により **Herdr app / `herdr-core`（`hc`）** の観測、ローカル/リモート派発、OSC 7501 構造化完了判定、テンプレート制御起動/回収に対応し、あわせてローカル読み取り専用の `tmux` / `Rex` 端末集約にも対応しています（端末書き込み・クロスホスト集約は `#1120` / `#1122`、純粋な Core 完全分離は `#768` / `#935` で追跡）。Herdr TUI のドキュメントは <https://herdr.dev/tui/docs/>、詳細は [プラットフォームサポートマトリクス](docs/i18n/ja/platform-support-matrix.md) を参照してください。
 
-### 初回インストール後に Herdr window / Server が見つからない場合は？
+### ペイン系ツールが `terminal_runtime_not_configured` を返す場合は？
 
-**v1.0.1** 以降、`herdr-mcp install` は既存 Herdr を自動検出・検証し、stable update を試みます。Herdr が存在しない場合は公式 installer を実行し、Herdr Server/API が実際に到達可能になるまで installation 完了とはみなしません。
+`runtime.backend` が `none` であることを意味します。herdr-mcp は単体で動作するため WebChat、memory、continuity、Edge/デバイス、ローカル MCP は使えますが、ターミナルランタイムがなければペイン・workspace・ローカル agent は提供されません。必要になったら Herdr 公式チャネルから Herdr TUI を導入し、`runtime.backend` を `tui` に設定（または herdr-core を明示設定）して runtime を再起動してください。
 
-問題が残る場合：
+導入後も問題が残る場合は：
 
 ```bash
 herdr-mcp status

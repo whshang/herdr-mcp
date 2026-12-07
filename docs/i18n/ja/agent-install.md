@@ -33,7 +33,7 @@ herdr-mcp install
 herdr-mcp doctor
 ```
 
-`herdr-mcp install` が Herdr 依存関係の復旧を担当する：`HERDR_BIN`、安定パス、Homebrew、PATH を解決し、既存 Herdr を検証・更新、なければ <https://herdr.dev/tui/> の installer を実行して Server/API を確認する。失敗報告がない限り別手順を作らない。「Herdr」は Herdr TUI（`herdr`）で、Herdr app や herdr-core（`hc`）は入れない（v1.1 非対応）。Windows UAT は exact candidate artifact。
+`herdr-mcp install` が導入・起動するのは herdr-mcp 本体のみで、ターミナルランタイムの取得・導入・更新・起動は一切行わない。Herdr TUI（`herdr`）、herdr-core（`hc`）、Rex、tmux はすべて任意で、導入するかどうかはユーザーが決める。どれも入れない場合 runtime は `runtime.backend` = `none` で動作し、WebChat、memory、continuity、Edge/デバイス、ローカル MCP はそのまま使え、ペイン・workspace・agent・PTY 系ツールは `terminal_runtime_not_configured` を返す。ユーザーの代わりにターミナルランタイムを導入しない。ペインを使う場合は、ユーザーが Herdr 公式チャネルから Herdr TUI を導入し、`runtime.backend` を `tui` に設定（または herdr-core を明示設定）してから runtime を再起動する。Windows UAT は exact candidate artifact。
 
 `~/.local/bin/herdr-mcp` はあるのに shell が解決できない場合は `installed_but_not_on_shell_path` と分類し、PATH を修復して検証する。再インストールや二つ目の PATH owner は作らない。
 

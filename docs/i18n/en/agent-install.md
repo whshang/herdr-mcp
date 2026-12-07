@@ -33,7 +33,7 @@ herdr-mcp install
 herdr-mcp doctor
 ```
 
-`herdr-mcp install` owns Herdr dependency recovery: it resolves the Herdr TUI binary, verifies or updates it, invokes the official <https://herdr.dev/tui/> installer if absent, and verifies Server/API reachability. Do not duplicate that flow unless dependency recovery fails. Never install the Herdr app or herdr-core (`hc`) for herdr-mcp v1.1. On Windows Candidate UAT use the exact candidate artifact, not an ad-hoc build.
+`herdr-mcp install` installs and starts only herdr-mcp: it never downloads, installs, updates or starts a terminal runtime. Herdr TUI (`herdr`), herdr-core (`hc`), Rex and tmux are optional and entirely the user's choice; with none of them installed the runtime records `runtime.backend` = `none`, and WebChat, memory, continuity, Edge/device and loopback MCP keep working while pane, workspace, agent and PTY tools answer `terminal_runtime_not_configured`. Never install a terminal runtime on the user's behalf. To enable panes, the user installs Herdr TUI from its official channel, sets `runtime.backend` to `tui` (or configures herdr-core explicitly), then restarts the runtime. On Windows Candidate UAT use the exact candidate artifact, not an ad-hoc build.
 
 If `~/.local/bin/herdr-mcp` exists but the shell cannot resolve it, classify `installed_but_not_on_shell_path`, repair PATH, verify a fresh shell, and do not reinstall or create a second PATH owner.
 

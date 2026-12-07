@@ -33,7 +33,7 @@ herdr-mcp install
 herdr-mcp doctor
 ```
 
-`herdr-mcp install` 自己负责 Herdr 依赖恢复：按 `HERDR_BIN`、稳定路径、Homebrew/`/usr/local`、PATH 查找；已有 Herdr 验证并尝试更新，缺失时调用 <https://herdr.dev/tui/> 官方安装器，最后确认 Server/API 可达。除非命令明确报告 dependency-recovery 失败，不要再另起手工安装流程。这里的 “Herdr” 指 Herdr TUI（`herdr`）；不要为 herdr-mcp 安装 Herdr app 或 herdr-core（`hc`），v1.1 不支持该独立 runtime。Windows Candidate UAT 必须使用正在验收的精确 candidate artifact。
+`herdr-mcp install` 只安装并启动 herdr-mcp 本身：不会下载、安装、升级或启动任何终端运行时。Herdr TUI（`herdr`）、herdr-core（`hc`）、Rex 与 tmux 都是可选能力，装不装完全由用户自己决定；一个都不装时 runtime 以 `runtime.backend` = `none` 运行，WebChat、memory、continuity、Edge/设备与本地 MCP 照常工作，pane、workspace、agent 和 PTY 类工具返回 `terminal_runtime_not_configured`。不要替用户安装任何终端运行时。需要窗格能力时，由用户自行从 Herdr 官方渠道安装 Herdr TUI，把 `runtime.backend` 设为 `tui`（或显式配置 herdr-core），再重启 runtime。Windows Candidate UAT 必须使用正在验收的精确 candidate artifact。
 
 如果 `~/.local/bin/herdr-mcp` 已存在但交互 shell 找不到它，记为 `installed_but_not_on_shell_path`，修复用户 PATH 后用新 shell 验证。不要重复安装，也不要创建第二个 PATH owner。只有实际需要修 PATH 时再打开[故障排查](troubleshooting.md)。
 
