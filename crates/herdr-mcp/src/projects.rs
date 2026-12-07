@@ -326,6 +326,206 @@ pub struct ProjectTopology {
     pub pane_to_workspace: HashMap<String, String>,
 }
 
+/// Derive project routing for a runtime backend from its authoritative root source.
+///
+/// - `RuntimeBackend::None`: builds [`ProjectTopology`] exclusively from validated
+///   `workspace_roots` (Git root iff verified git toplevel; otherwise operational-only
+///   root). Empty `workspace_roots` yields an empty topology (never falls back to
+///   `cwd` or `HOME`).
+/// - `RuntimeBackend::Tui` / `RuntimeBackend::HerdrCore`: returns the exact
+///   snapshot-derived topology (never merges `workspace_roots`).
+#[allow(dead_code)] // Wired into tools in NW2.
+pub fn derive_routing_for_backend(
+    backend: crate::config::RuntimeBackend,
+    snapshot: Option<&Value>,
+    workspace_roots: &[String],
+) -> Result<ProjectTopology, String> {
+    match backend {
+        crate::config::RuntimeBackend::None => {
+            let roots = validate_workspace_roots(workspace_roots)?;
+            let mut projects = BTreeMap::new();
+            for root in roots {
+                let (vcs, managed) = if is_verified_git_toplevel(&root) {
+                    (Some("git"), true)
+                } else {
+                    (None, false)
+                };
+                projects.insert(
+                    root.clone(),
+                    ProjectInfo {
+                        root: root.clone(),
+                        vcs,
+                        managed,
+                        dirty: false,
+                        changed_files: 0,
+                        git_status_observed: false,
+                        git_status_source: None,
+                        pane_ids: Vec::new(),
+                        cwds: vec![root],
+                    },
+                );
+            }
+            Ok(ProjectTopology {
+                projects,
+                pane_to_workspace: HashMap::new(),
+            })
+        }
+        crate::config::RuntimeBackend::Tui | crate::config::RuntimeBackend::HerdrCore => {
+            Ok(snapshot.map(derive_routing).unwrap_or_default())
+        }
+    }
+}
+
+/// Validate configured `workspace_roots` once at the boundary: non-empty,
+/// control-free, absolute, `..`-free, existing canonical directories,
+/// deduplicated, and safe under `fs_security` (`HOME`/ancestors, secret paths,
+/// macOS TCC-protected folders). Invalid entries fail closed with a clear error.
+pub(crate) fn validate_workspace_roots(raw_roots: &[String]) -> Result<Vec<PathBuf>, String> {
+    if raw_roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    if home_dir().is_none() {
+        return Err(
+            "unsafe workspace_roots: HOME directory is not set; cannot verify HOME ancestry or protected-path safety"
+                .to_owned(),
+        );
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut validated = Vec::with_capacity(raw_roots.len());
+    for raw in raw_roots {
+        if raw.is_empty() || raw.chars().any(char::is_control) {
+            return Err(format!(
+                "invalid workspace_roots entry '{raw}': must be non-empty and free of control characters"
+            ));
+        }
+        let path = Path::new(raw);
+        if !path.is_absolute() {
+            return Err(format!(
+                "invalid workspace_roots entry '{raw}': must be an absolute directory path"
+            ));
+        }
+        if path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "invalid workspace_roots entry '{raw}': must not contain '..'"
+            ));
+        }
+        if crate::fs_security::denied_secret_path(path) {
+            return Err(format!(
+                "unsafe workspace_roots entry '{raw}': secret/credential paths are denied"
+            ));
+        }
+        if crate::macos_permissions::is_protected_user_path_lexical(path) {
+            return Err(format!(
+                "unsafe workspace_roots entry '{raw}': macOS TCC-protected folders (Documents/Desktop/Downloads) are not allowed in workspace_roots"
+            ));
+        }
+
+        let real = canonicalize_workspace_root(path, raw)?;
+        if !real.is_dir() {
+            return Err(format!(
+                "invalid workspace_roots entry '{raw}': '{}' must be an existing directory",
+                real.display()
+            ));
+        }
+        if crate::fs_security::denied_secret_path(&real) {
+            return Err(format!(
+                "unsafe workspace_roots entry '{raw}': resolved path '{}' is a denied secret/credential path",
+                real.display()
+            ));
+        }
+        if crate::macos_permissions::is_protected_user_path(&real) {
+            return Err(format!(
+                "unsafe workspace_roots entry '{raw}': resolved path '{}' is inside a macOS TCC-protected folder",
+                real.display()
+            ));
+        }
+
+        let mut probe_projects = BTreeMap::new();
+        probe_projects.insert(
+            real.clone(),
+            ProjectInfo {
+                root: real.clone(),
+                vcs: None,
+                managed: false,
+                dirty: false,
+                changed_files: 0,
+                git_status_observed: false,
+                git_status_source: None,
+                pane_ids: Vec::new(),
+                cwds: vec![real.clone()],
+            },
+        );
+        let probe = ProjectTopology {
+            projects: probe_projects,
+            pane_to_workspace: HashMap::new(),
+        };
+        if !crate::fs_security::is_operational_root(&probe, &real) {
+            return Err(format!(
+                "unsafe workspace_roots entry '{raw}': resolved path '{}' is rejected by fs_security (HOME, HOME ancestor, or unsafe path)",
+                real.display()
+            ));
+        }
+
+        if seen.insert(real.clone()) {
+            validated.push(real);
+        }
+    }
+    Ok(validated)
+}
+
+fn canonicalize_workspace_root(path: &Path, raw: &str) -> Result<PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    {
+        match crate::macos_permissions::bounded_real_path(path) {
+            crate::macos_permissions::BoundedRealPath::Resolved(real) => Ok(real),
+            crate::macos_permissions::BoundedRealPath::NotFound => Err(format!(
+                "invalid workspace_roots entry '{raw}': directory does not exist"
+            )),
+            crate::macos_permissions::BoundedRealPath::TimedOut => Err(format!(
+                "unsafe workspace_roots entry '{raw}': canonicalization timed out (macOS TCC-protected or slow path)"
+            )),
+            crate::macos_permissions::BoundedRealPath::Failed => Err(format!(
+                "invalid workspace_roots entry '{raw}': cannot resolve directory path"
+            )),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::canonicalize(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                format!("invalid workspace_roots entry '{raw}': directory does not exist")
+            } else {
+                format!("invalid workspace_roots entry '{raw}': cannot resolve directory: {error}")
+            }
+        })
+    }
+}
+
+#[allow(dead_code)] // Wired into tools in NW2 via derive_routing_for_backend.
+fn is_verified_git_toplevel(real: &Path) -> bool {
+    if !real.join(".git").exists() {
+        return false;
+    }
+    let Some(output) = run_git(real, &["rev-parse", "--show-toplevel"], GIT_STATUS_TIMEOUT) else {
+        return false;
+    };
+    if !output.success {
+        return false;
+    }
+    let trimmed = String::from_utf8_lossy(&output.stdout);
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    std::fs::canonicalize(Path::new(trimmed))
+        .ok()
+        .is_some_and(|top| top == real)
+}
+
 pub fn derive(snapshot: &Value) -> ProjectTopology {
     derive_inner(snapshot, true)
 }
@@ -1142,6 +1342,8 @@ fn run_git(cwd: &Path, args: &[&str], timeout: Duration) -> Option<CommandOutput
         .current_dir(cwd)
         .env("GIT_PAGER", "cat")
         .env("PAGER", "cat")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1939,5 +2141,132 @@ mod tests {
             .is_err(),
             "drop_unidentified=true invalidation without owning test_env::lock() must panic"
         );
+    }
+
+    #[test]
+    fn derive_routing_for_backend_none_builds_git_and_operational_roots_and_tui_stays_snapshot_only()
+     {
+        let base = temp_dir();
+        let git_repo = base.join("git-repo");
+        let git_sub = git_repo.join("sub");
+        let plain = base.join("plain-dir");
+        let tui_repo = base.join("tui-repo");
+        for dir in [&git_sub, &plain, &tui_repo] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for repo in [&git_repo, &tui_repo] {
+            assert!(
+                Command::new("git")
+                    .args(["init", "-q"])
+                    .current_dir(repo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let canon_git = std::fs::canonicalize(&git_repo).unwrap();
+        let canon_sub = std::fs::canonicalize(&git_sub).unwrap();
+        let canon_plain = std::fs::canonicalize(&plain).unwrap();
+        let canon_tui = std::fs::canonicalize(&tui_repo).unwrap();
+
+        let tui_snapshot = git_snapshot(&canon_tui);
+        let configured = vec![
+            git_repo.to_string_lossy().to_string(),
+            format!("{}/", git_repo.to_string_lossy()),
+            plain.to_string_lossy().to_string(),
+            git_sub.to_string_lossy().to_string(),
+        ];
+
+        let none_topology = derive_routing_for_backend(
+            crate::config::RuntimeBackend::None,
+            Some(&tui_snapshot),
+            &configured,
+        )
+        .unwrap();
+        assert_eq!(none_topology.projects.len(), 3);
+        assert!(!none_topology.projects.contains_key(&canon_tui));
+
+        let git_project = none_topology.projects.get(&canon_git).unwrap();
+        assert_eq!(git_project.vcs, Some("git"));
+        assert!(git_project.managed);
+        assert!(!crate::fs_security::is_operational_root(
+            &none_topology,
+            &canon_git
+        ));
+
+        for op_root in [&canon_plain, &canon_sub] {
+            let op_project = none_topology.projects.get(op_root).unwrap();
+            assert_eq!(op_project.vcs, None);
+            assert!(!op_project.managed);
+            assert!(crate::fs_security::is_operational_root(
+                &none_topology,
+                op_root
+            ));
+        }
+
+        let managed = crate::fs_security::managed_roots_from(&none_topology);
+        assert_eq!(managed, vec![canon_git.clone()]);
+        let validated = crate::fs_security::validated_roots_from(&none_topology);
+        assert_eq!(validated.len(), 3);
+        assert!(validated.contains(&canon_git));
+        assert!(validated.contains(&canon_plain));
+        assert!(validated.contains(&canon_sub));
+
+        let empty_none = derive_routing_for_backend(
+            crate::config::RuntimeBackend::None,
+            Some(&tui_snapshot),
+            &[],
+        )
+        .unwrap();
+        assert!(empty_none.projects.is_empty());
+
+        let tui_topology = derive_routing_for_backend(
+            crate::config::RuntimeBackend::Tui,
+            Some(&tui_snapshot),
+            &configured,
+        )
+        .unwrap();
+        assert_eq!(
+            tui_topology.projects.keys().cloned().collect::<Vec<_>>(),
+            vec![canon_tui]
+        );
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn derive_routing_for_backend_none_fails_closed_on_invalid_or_unsafe_roots() {
+        let base = temp_dir();
+        let file_path = base.join("not-a-dir.txt");
+        let ssh_dir = base.join(".ssh");
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::write(&file_path, "x").unwrap();
+
+        let mut bad_roots = vec![
+            "relative/path".to_owned(),
+            base.join("missing").to_string_lossy().to_string(),
+            file_path.to_string_lossy().to_string(),
+            "/".to_owned(),
+            ssh_dir.to_string_lossy().to_string(),
+        ];
+        if let Some(home) = home_dir() {
+            bad_roots.push(home.to_string_lossy().to_string());
+            #[cfg(target_os = "macos")]
+            bad_roots.push(
+                home.join("Documents/nw1-nonexistent-probe-test")
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+
+        for bad in bad_roots {
+            assert!(
+                derive_routing_for_backend(crate::config::RuntimeBackend::None, None, &[bad])
+                    .is_err()
+            );
+        }
+
+        fs::remove_dir_all(base).unwrap();
     }
 }
