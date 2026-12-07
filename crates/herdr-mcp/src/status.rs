@@ -283,8 +283,8 @@ pub fn probe_mutation_leases(state_db_path: &Path, now_ms: i64) -> MutationLease
 
 fn collect(paths: &RuntimePaths, config: &Config) -> StatusReport {
     let probe_herdr = crate::runtime_adapter::resolve_backend_selection(config)
-        .map(|sel| sel.backend == crate::runtime_adapter::RuntimeBackend::Tui)
-        .unwrap_or(false);
+        .map(|sel| sel.backend != crate::runtime_adapter::RuntimeBackend::None)
+        .unwrap_or(true);
     StatusReport {
         runtime: probe_runtime(config.runtime_port),
         herdr_transport_reachable: probe_herdr && probe_herdr_transport(paths),
@@ -504,9 +504,8 @@ fn print_status_verbose(paths: &RuntimePaths, config: &Config, language: crate::
     let selected_backend = runtime_backend_json["selected"]
         .as_str()
         .unwrap_or("invalid");
-    let tui_selected = selected_backend == "tui";
     let cli_probe = herdr_native::probe_cli();
-    let server_version = if tui_selected {
+    let server_version = if selected_backend != "none" {
         paths
             .herdr_socket
             .as_ref()
@@ -911,7 +910,7 @@ pub fn print_doctor(
     };
     let inspect_healthy = inspect_result["ok"].as_bool() == Some(true);
     let cli_probe = herdr_native::probe_cli();
-    let server_version = if tui_backend_selected {
+    let server_version = if selected_backend != "none" {
         paths
             .herdr_socket
             .as_ref()
@@ -4691,5 +4690,88 @@ mod tests {
         let consequence = items[1].consequence.as_deref().unwrap_or("");
         assert!(consequence.contains("--confirm"), "{consequence}");
         assert!(consequence.contains("major-rollback"), "{consequence}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_probes_herdr_transport_under_herdr_core_and_skips_under_none() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let _env_guard = crate::test_env::lock();
+        let prev_backend = std::env::var_os("HERDR_MCP_RUNTIME_BACKEND");
+        unsafe {
+            std::env::remove_var("HERDR_MCP_RUNTIME_BACKEND");
+        }
+
+        let socket = std::env::temp_dir().join(format!(
+            "hm-status-core-probe-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _socket_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server_listener = listener.try_clone().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = server_listener.accept() {
+                let mut line = String::new();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let _ = reader.read_line(&mut line);
+                let req: Value = serde_json::from_str(&line).unwrap_or_else(|_| json!({}));
+                let resp = json!({
+                    "id": req.get("id").cloned().unwrap_or(json!("1")),
+                    "result": { "ok": true, "version": "0.9.1" }
+                });
+                let _ = writeln!(stream, "{resp}");
+            }
+        });
+
+        let paths = RuntimePaths {
+            instance: crate::instance::InstanceId::default_instance(),
+            config_dir: std::env::temp_dir(),
+            config_file: std::env::temp_dir().join("nonexistent-status-test.json"),
+            dev_state_dir: std::env::temp_dir(),
+            herdr_socket: Some(socket.clone()),
+        };
+
+        let core_config = Config {
+            runtime_port: 0,
+            runtime_backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+            runtime_herdr_core_socket: Some("/tmp/fake-herdr-core.sock".to_owned()),
+            ..Default::default()
+        };
+        let core_report = collect(&paths, &core_config);
+        assert!(
+            core_report.herdr_transport_reachable,
+            "herdr-core config must keep probing TUI transport in status::collect"
+        );
+        server.join().unwrap();
+
+        listener.set_nonblocking(true).unwrap();
+        let none_config = Config {
+            runtime_port: 0,
+            runtime_backend: crate::runtime_adapter::RuntimeBackend::None,
+            ..Default::default()
+        };
+        let none_report = collect(&paths, &none_config);
+        assert!(
+            !none_report.herdr_transport_reachable,
+            "none config must not probe TUI transport in status::collect"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "none config must not connect to the TUI socket"
+        );
+
+        unsafe {
+            match prev_backend {
+                Some(v) => std::env::set_var("HERDR_MCP_RUNTIME_BACKEND", v),
+                None => std::env::remove_var("HERDR_MCP_RUNTIME_BACKEND"),
+            }
+        }
     }
 }

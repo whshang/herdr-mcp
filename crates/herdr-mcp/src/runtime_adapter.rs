@@ -1862,30 +1862,49 @@ pub fn terminal_runtime_not_configured_error(operation: &str) -> Value {
     })
 }
 
-pub fn none_backend_allows_non_terminal_method(method: &str) -> bool {
-    use crate::progressive_skills as ps;
-    let m = method.trim();
-    m.starts_with("continuity.")
-        || m.starts_with("work_memory.")
-        || m.starts_with("herdr_mcp.browser_")
+/// Local methods whose implementation genuinely depends on a live Herdr TUI
+/// runtime (pane/session/exec/snapshot topology).
+///
+/// Shared by `method_requires_terminal_runtime` (`none` backend refusal) and
+/// `herdr_core_local_method_refusal` (`herdr-core` `tui_backend_isolation`).
+pub fn method_requires_tui_runtime(normalized: &str) -> bool {
+    normalized.starts_with("herdr_mcp.agent.task.")
         || matches!(
-            m,
-            ps::WORKSTATION_PREFLIGHT_METHOD
-                | ps::REQUEST_STATUS_METHOD
-                | ps::ORCHESTRATION_LEASE_ACQUIRE_METHOD
-                | ps::ORCHESTRATION_LEASE_RENEW_METHOD
-                | ps::ORCHESTRATION_LEASE_RELEASE_METHOD
-                | ps::ORCHESTRATION_LEASE_LIST_METHOD
-                | ps::BILIBILI_VIDEO_TRANSCRIPT_METHOD
-                | ps::X_SEARCH_POSTS_METHOD
-                | ps::X_THREAD_READ_METHOD
-                | ps::DOUBAO_IMAGE_GENERATE_METHOD
-                | ps::DOUBAO_IMAGE_STATUS_METHOD
-                | ps::TEXT_READ_METHOD
-                | "herdr_mcp.page_assist"
-                | "artifact.list"
-                | "artifact.info"
+            normalized,
+            crate::codex_history::RESUME_METHOD
+                | crate::codex_history::LIST_METHOD
+                | crate::codex_history::READ_METHOD
+                | crate::progressive_skills::EXEC_WAIT_METHOD
+                | crate::progressive_skills::WORK_PICKUP_METHOD
+                | "artifact.import"
+                | crate::progressive_skills::GITHUB_STATUS_METHOD
+                | crate::progressive_skills::CLEANUP_PREVIEW_METHOD
         )
+}
+
+/// Positive classification: returns `true` iff `herdr_call` for `method`
+/// requires a configured terminal runtime (`tui` or `herdr-core`).
+///
+/// Non-local methods (outside `herdr_mcp.*`, `continuity.*`, `work_memory.*`,
+/// `artifact.*`) are raw Herdr TUI/Core RPCs and require a terminal runtime.
+/// Within local namespaces, TUI-dependent methods
+/// (`method_requires_tui_runtime`), `herdr_mcp.core.*`, and
+/// `herdr_mcp.terminal.*` require a terminal runtime.
+pub fn method_requires_terminal_runtime(method: &str) -> bool {
+    let normalized = method.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return true;
+    }
+    if method_requires_tui_runtime(&normalized)
+        || normalized.starts_with("herdr_mcp.core.")
+        || crate::progressive_skills::is_terminal_namespace_method(&normalized)
+    {
+        return true;
+    }
+    !(normalized.starts_with("herdr_mcp.")
+        || normalized.starts_with("continuity.")
+        || normalized.starts_with("work_memory.")
+        || normalized.starts_with("artifact."))
 }
 
 /// Returns true only when `terminals` has registered tmux/rex endpoints AND
@@ -1937,7 +1956,7 @@ pub fn check_none_herdr_call_method(
     params: &Value,
     terminals: Option<&crate::config::TerminalsConfig>,
 ) -> Result<(), Value> {
-    if none_backend_allows_non_terminal_method(method) {
+    if !method_requires_terminal_runtime(method) {
         return Ok(());
     }
     if crate::progressive_skills::is_terminal_readonly_method(method)
@@ -1959,7 +1978,7 @@ pub fn none_backend_methods(query: &str) -> Value {
                 .get("method")
                 .and_then(Value::as_str)
                 .is_some_and(|method| {
-                    none_backend_allows_non_terminal_method(method)
+                    !method_requires_terminal_runtime(method)
                         || crate::progressive_skills::is_terminal_readonly_method(method)
                 });
             if let Some(object) = schema.as_object_mut() {
@@ -2017,21 +2036,16 @@ pub fn herdr_core_local_method_refusal(method: &str) -> Option<(&'static str, &'
             "herdr_mcp.text.write cannot run locally while the herdr-core backend is selected",
         ));
     }
-    if normalized.starts_with("herdr_mcp.agent.task.")
+    // Shared TUI-runtime classifier plus the four snapshot-adjacent local
+    // helpers (`skill.*`, `planning.advise`) that `herdr-core` keeps fenced
+    // under `tui_backend_isolation` to preserve herdr-core observable behavior.
+    if method_requires_tui_runtime(&normalized)
         || matches!(
             normalized.as_str(),
-            crate::codex_history::RESUME_METHOD
-                | crate::codex_history::LIST_METHOD
-                | crate::codex_history::READ_METHOD
-                | crate::progressive_skills::EXEC_WAIT_METHOD
-                | crate::progressive_skills::WORK_PICKUP_METHOD
-                | "artifact.import"
-                | "herdr_mcp.skill.list"
-                | "herdr_mcp.skill.describe"
-                | "herdr_mcp.skill.load"
-                | "herdr_mcp.planning.advise"
-                | "herdr_mcp.github.status"
-                | "herdr_mcp.cleanup.preview"
+            crate::progressive_skills::LOCAL_LIST_METHOD
+                | crate::progressive_skills::LOCAL_DESCRIBE_METHOD
+                | crate::progressive_skills::LOCAL_LOAD_METHOD
+                | crate::progressive_skills::PLANNING_ADVISE_METHOD
         )
     {
         return Some((
@@ -4997,12 +5011,27 @@ mod tests {
         terminals
             .tmux
             .insert("work".to_owned(), "/tmp/fake-tmux.sock".to_owned());
-        assert!(check_none_herdr_call_method("continuity.resume", &json!({}), None).is_ok());
-        assert!(check_none_herdr_call_method("work_memory.search", &json!({}), None).is_ok());
-        assert!(
-            check_none_herdr_call_method("herdr_mcp.browser_session.inspect", &json!({}), None)
-                .is_ok()
-        );
+        for allowed in [
+            "continuity.resume",
+            "work_memory.search",
+            "herdr_mcp.browser_session.inspect",
+            "herdr_mcp.skill.list",
+            "herdr_mcp.skill.describe",
+            "herdr_mcp.skill.load",
+            "herdr_mcp.planning.advise",
+            "herdr_mcp.agent.closeout.advise",
+            "herdr_mcp.agent.attention.advise",
+            "herdr_mcp.validation.advise",
+            "herdr_mcp.text.write",
+            "herdr_mcp.text.read",
+            "artifact.list",
+            "artifact.info",
+        ] {
+            assert!(
+                check_none_herdr_call_method(allowed, &json!({}), None).is_ok(),
+                "expected {allowed} to be allowed under none"
+            );
+        }
         assert!(
             check_none_herdr_call_method(
                 "herdr_mcp.terminal.list",
@@ -5014,6 +5043,13 @@ mod tests {
         for refused in [
             ("pane.read", json!({})),
             ("herdr_mcp.core.status", json!({})),
+            ("herdr_mcp.agent.task.dispatch", json!({})),
+            ("herdr_mcp.exec.wait", json!({})),
+            ("work.pickup", json!({})),
+            ("artifact.import", json!({})),
+            ("herdr_mcp.codex_session.list", json!({})),
+            ("herdr_mcp.github.status", json!({})),
+            ("herdr_mcp.cleanup.preview", json!({})),
             ("herdr_mcp.terminal.list", json!({})),
             (
                 "herdr_mcp.terminal.list",
@@ -5031,6 +5067,38 @@ mod tests {
             assert_eq!(err["delivery_state"], "not_delivered");
             assert_eq!(err["fallback_allowed"], false);
         }
+
+        let none_methods = none_backend_methods("");
+        let none_rows = none_methods["methods"].as_array().unwrap();
+        for servable_method in [
+            "herdr_mcp.skill.list",
+            "herdr_mcp.skill.describe",
+            "herdr_mcp.skill.load",
+            "herdr_mcp.planning.advise",
+            "herdr_mcp.agent.closeout.advise",
+            "herdr_mcp.agent.attention.advise",
+            "herdr_mcp.validation.advise",
+            "herdr_mcp.text.write",
+        ] {
+            let row = none_rows
+                .iter()
+                .find(|entry| entry["method"] == servable_method)
+                .unwrap_or_else(|| panic!("missing {servable_method} in none_backend_methods"));
+            assert_eq!(row["servable"], true, "{servable_method}: {row}");
+            assert_eq!(row["blocked_on_backend"], false, "{servable_method}: {row}");
+        }
+        assert_eq!(
+            herdr_core_local_method_refusal("herdr_mcp.text.write").map(|(cap, _)| cap),
+            Some("public_tool_policy_parity")
+        );
+        assert_eq!(
+            herdr_core_local_method_refusal("herdr_mcp.skill.list").map(|(cap, _)| cap),
+            Some("tui_backend_isolation")
+        );
+        assert_eq!(
+            herdr_core_local_method_refusal("herdr_mcp.agent.closeout.advise"),
+            None
+        );
 
         let inspect = crate::inspect::inspect_core_with_selection(
             &crate::herdr::HerdrClient::detached(),
