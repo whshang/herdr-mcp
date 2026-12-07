@@ -8,11 +8,11 @@
 //!   status/health paths never stall on a macOS consent dialog.
 //! - Live probes are bounded and non-blocking (never spawn unbounded threads or
 //!   block when a prompt is already pending).
-//! - Ad-hoc builds bind TCC to `cdhash`: any cdhash change invalidates previous
-//!   authorization, pauses `update apply` / `update auto` before switching (unless
-//!   explicit `--force`), and keeps protected-root fs requests closed until
-//!   `herdr-mcp permissions verify` passes.
+//! - Local self-signed builds bind TCC to a strict designated requirement;
+//!   legacy ad-hoc builds bind TCC to `cdhash`. Identity changes pause updates
+//!   unless explicitly forced and require authorization to be verified again.
 
+use crate::local_signing_identity::{IdentityContinuity, compare_requirements, parse_requirement};
 use crate::locale::Locale;
 #[cfg(any(target_os = "macos", test))]
 use crate::macos_permissions;
@@ -59,7 +59,7 @@ const CODESIGN_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// Code-signing identity of a runtime (or candidate) executable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RuntimeCodeIdentity {
-    /// Signing mode: `"adhoc"`, `"developer-id"`, `"signed-no-team"`,
+    /// Signing mode: `"adhoc"`, `"developer-id"`, `"local-self-signed"`, `"signed-no-team"`,
     /// `"unsigned-or-unverifiable"`, `"unverifiable"`, or `"not-applicable"`.
     pub mode: String,
     pub identifier: Option<String>,
@@ -292,6 +292,13 @@ pub(crate) fn compare_identities(
         return IdentityTransition::AuthorizationLost;
     }
     match current.mode.as_str() {
+        "local-self-signed" => {
+            match compare_requirements(local_requirement(current), local_requirement(candidate)) {
+                IdentityContinuity::Same => IdentityTransition::Preserved,
+                IdentityContinuity::Changed => IdentityTransition::AuthorizationLost,
+                IdentityContinuity::Unknown => IdentityTransition::Unknown,
+            }
+        }
         "developer-id" => {
             if current.team.is_some()
                 && current.team == candidate.team
@@ -310,6 +317,13 @@ pub(crate) fn compare_identities(
         },
         _ => IdentityTransition::Unknown,
     }
+}
+
+fn local_requirement(identity: &RuntimeCodeIdentity) -> Option<&str> {
+    let requirement = identity.designated_requirement.as_deref()?;
+    let (identifier, _) = parse_requirement(requirement)?;
+    (identity.team.is_none() && identity.identifier.as_deref() == Some(identifier))
+        .then_some(requirement)
 }
 
 fn is_unverifiable_mode(mode: &str) -> bool {
@@ -443,10 +457,20 @@ fn inspect_runtime_code_identity_macos(path: &Path) -> RuntimeCodeIdentity {
             designated_requirement: None,
         };
     }
-    let identity = parse_codesign_output(
+    let mut identity = parse_codesign_output(
         &String::from_utf8_lossy(&out_bytes),
         &String::from_utf8_lossy(&err_bytes),
     );
+    if identity.mode == "signed-no-team"
+        && let Some(requirement) = local_requirement(&identity)
+        && parse_requirement(requirement).map(|(identifier, _)| identifier)
+            == Some(crate::macos_privacy::STABLE_CODE_IDENTIFIER)
+    {
+        if crate::local_signing_identity::macos::verify_requirement(path, requirement).is_err() {
+            return RuntimeCodeIdentity::unverifiable();
+        }
+        identity.mode = "local-self-signed".to_owned();
+    }
     if let Ok(mut guard) = IDENTITY_CACHE.lock() {
         *guard = Some((key, identity.clone()));
     }
