@@ -269,9 +269,9 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         group: CommandGroupId::Terminals,
         name: "kill",
         alias: Some("terminal kill"),
-        usage: "kill <target> --confirm",
+        usage: "kill <target> [--confirm]",
         summary: "end a receipt-owned terminal created by hm/herdr-mcp",
-        status: CommandStatus::Planned,
+        status: CommandStatus::Implemented,
         mutating: true,
         allows_on_device: true,
     },
@@ -340,9 +340,9 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         group: CommandGroupId::Talk,
         name: "wait",
         alias: Some("terminal wait"),
-        usage: "wait <target> [--output <text>] [--children]",
-        summary: "wait with 20s cap and checkpoint semantics",
-        status: CommandStatus::Planned,
+        usage: "wait <target> --for <text> [--timeout-ms <ms>]",
+        summary: "wait for output (clamped to 20s; timeout returns checkpoint)",
+        status: CommandStatus::Implemented,
         mutating: false,
         allows_on_device: true,
     },
@@ -351,8 +351,8 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         name: "put",
         alias: Some("terminal put"),
         usage: "put <target> <file>",
-        summary: "send a file beside a terminal",
-        status: CommandStatus::Planned,
+        summary: "send a validated file beside a local Core terminal",
+        status: CommandStatus::Implemented,
         mutating: true,
         allows_on_device: true,
     },
@@ -402,9 +402,9 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         group: CommandGroupId::More,
         name: "events",
         alias: None,
-        usage: "events",
-        summary: "follow bounded runtime events with cursor checkpoints",
-        status: CommandStatus::Planned,
+        usage: "events [--since <cursor>] [--limit <n>]",
+        summary: "read a bounded page of runtime events with next cursor",
+        status: CommandStatus::Implemented,
         mutating: false,
         allows_on_device: true,
     },
@@ -470,26 +470,6 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
     },
     CommandSpec {
         group: CommandGroupId::More,
-        name: "server",
-        alias: None,
-        usage: "server status",
-        summary: "read-only runtime status (lifecycle stays on herdr-mcp)",
-        status: CommandStatus::Planned,
-        mutating: false,
-        allows_on_device: false,
-    },
-    CommandSpec {
-        group: CommandGroupId::More,
-        name: "update",
-        alias: None,
-        usage: "update check",
-        summary: "check for updates (apply stays on herdr-mcp)",
-        status: CommandStatus::Planned,
-        mutating: false,
-        allows_on_device: false,
-    },
-    CommandSpec {
-        group: CommandGroupId::More,
         name: "help",
         alias: None,
         usage: "help [command]",
@@ -502,6 +482,8 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
 
 /// Operational/internal commands intentionally retained on `herdr-mcp` only.
 const HERDR_MCP_ONLY_COMMANDS: &[&str] = &[
+    "server",
+    "update",
     "install",
     "reinstall",
     "uninstall",
@@ -1409,7 +1391,7 @@ fn handle_help(topic: &[String], format: OutputFormat) -> HmResponse {
             // Allow `hm help file read` style lookup on multi-subcommand verbs.
             if matches!(
                 verb.as_str(),
-                "file" | "agent" | "device" | "machine" | "permissions" | "server" | "update"
+                "file" | "agent" | "device" | "machine" | "permissions"
             ) {
                 find_spec(verb.as_str())
             } else {
@@ -1526,11 +1508,15 @@ fn dispatch_spec(
             "attach" => crate::hm_attach::handle_attach(rest, on_device, format, ctx),
             "read" => handle_read(rest, on_device, format, ctx),
             "search" => handle_search(rest, on_device, format, ctx),
+            "kill" => daily::handle_kill(rest, on_device, format, ctx),
             "send" => handle_send(rest, on_device, format, ctx),
             "keys" => handle_keys(rest, on_device, format, ctx),
+            "wait" => daily::handle_wait(rest, on_device, format, ctx),
+            "put" => daily::handle_put(rest, on_device, format, ctx),
             "exec" => handle_exec(rest, on_device, format, ctx),
             "file" => daily::handle_file(spec, rest, on_device, format, ctx),
             "agent" => daily::handle_agent(spec, rest, on_device, format, ctx),
+            "events" => daily::handle_events(rest, on_device, format, ctx),
             "schema" => handle_schema(rest, on_device, format, ctx),
             "device" => daily::handle_device(spec, rest, on_device, format, ctx),
             "status" => handle_status(rest, on_device, format, ctx),
@@ -1597,30 +1583,6 @@ fn dispatch_planned_spec(
                 rest,
                 &["status", "verify"],
                 &[("setup", "herdr-mcp permissions setup")],
-                on_device,
-                format,
-            );
-        }
-        "server" => {
-            return dispatch_subcommand(
-                spec,
-                rest,
-                &["status"],
-                &[
-                    ("start", "herdr-mcp service start"),
-                    ("stop", "herdr-mcp service stop"),
-                    ("restart", "herdr-mcp service restart"),
-                ],
-                on_device,
-                format,
-            );
-        }
-        "update" => {
-            return dispatch_subcommand(
-                spec,
-                rest,
-                &["check"],
-                &[("apply", "herdr-mcp update apply")],
                 on_device,
                 format,
             );
@@ -9419,7 +9381,7 @@ mod tests {
         assert!(unknown.payload["next_step"].as_str().is_some());
 
         // 2. Not-yet-implemented planned verb -> code `unsupported`, exit 3 (piped JSON vs TTY text).
-        let planned_piped = execute(&args(&["put", "core:t7", "file.txt"]), false);
+        let planned_piped = execute(&args(&["rm", "core:t7"]), false);
         assert_eq!(
             planned_piped.exit_code,
             exit_code::PERMISSION_OR_UNSUPPORTED
@@ -9434,7 +9396,7 @@ mod tests {
         );
         assert!(planned_piped.stderr.is_empty());
 
-        let planned_tty = execute(&args(&["events"]), true);
+        let planned_tty = execute(&args(&["templates"]), true);
         assert_eq!(planned_tty.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
         assert_eq!(planned_tty.format, OutputFormat::Text);
         assert!(planned_tty.stdout.is_empty());
@@ -9580,6 +9542,8 @@ mod tests {
             pub drop_on_method: Option<String>,
             pub recorded_sends: Vec<Value>,
             pub recorded_keys: Vec<Value>,
+            pub recorded_puts: Vec<Value>,
+            pub recorded_kills: Vec<Value>,
         }
 
         pub struct FakeCoreServer {
@@ -9890,6 +9854,70 @@ mod tests {
                                                 "status": "idle",
                                             }
                                         })
+                                    }
+                                    "terminal.put" => {
+                                        use base64::Engine as _;
+                                        let target = params
+                                            .get("terminal")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("t1");
+                                        let name = params
+                                            .get("name")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("file");
+                                        let decoded_len = params
+                                            .get("data")
+                                            .and_then(Value::as_str)
+                                            .and_then(|b64| {
+                                                base64::engine::general_purpose::STANDARD
+                                                    .decode(b64)
+                                                    .ok()
+                                            })
+                                            .map(|b| b.len())
+                                            .unwrap_or(0);
+                                        write_bg.lock().unwrap().recorded_puts.push(params.clone());
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "path": format!("/tmp/core-sidecar/{target}/{name}"),
+                                                "bytes": decoded_len,
+                                            }
+                                        })
+                                    }
+                                    "terminal.kill" => {
+                                        let target = params
+                                            .get("terminal")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        write_bg
+                                            .lock()
+                                            .unwrap()
+                                            .recorded_kills
+                                            .push(params.clone());
+                                        let mut guard = state_bg.lock().unwrap();
+                                        if let Some(found) = guard.terminals.iter_mut().find(|t| {
+                                            t.get("address").and_then(Value::as_str) == Some(target)
+                                        }) {
+                                            if let Some(obj) = found.as_object_mut() {
+                                                obj.insert("state".to_owned(), json!("finished"));
+                                            }
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": found.clone(),
+                                            })
+                                        } else {
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": {
+                                                    "code": -32004,
+                                                    "message": format!("terminal '{target}' not found"),
+                                                    "data": { "kind": "not_found" },
+                                                }
+                                            })
+                                        }
                                     }
                                     other => json!({
                                         "jsonrpc": "2.0",
@@ -14210,6 +14238,488 @@ for cmd in cmds:
         assert_eq!(local_server.business_rpc_count(), 0);
 
         drop((fake_edge, local_server));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_h17_wait_events_put_kill_main_path() {
+        let _env_guard = crate::test_env::lock();
+        const LOCAL_DEV: &str = "dev_01J9Z000000000000000000701";
+        const PEER_DEV: &str = "dev_01J9Z000000000000000000702";
+        let _ro = fake_core::EnvVarGuard::remove("HERDR_MCP_READONLY");
+
+        let root = fake_core::temp_socket_dir("h17-main");
+        let state_dir = root.join("state");
+        let repo_dir = root.join("repo");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        let repo_canon = std::fs::canonicalize(&repo_dir).unwrap();
+        let _write_roots =
+            fake_core::EnvVarGuard::set("HERDR_MCP_WRITE_ROOTS", repo_canon.to_str().unwrap());
+        let allowed_file = repo_canon.join("note.txt");
+        std::fs::write(&allowed_file, "hello-put-payload").unwrap();
+
+        let sock_path = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+        let core_server = fake_core::FakeCoreServer::start_with_write(
+            &sock_path,
+            fake_core::FakeCoreState {
+                core_id: "core-h17-main".to_owned(),
+                methods: vec![
+                    "server.status".to_owned(),
+                    "terminal.list".to_owned(),
+                    "terminal.get".to_owned(),
+                    "terminal.read".to_owned(),
+                    "terminal.run".to_owned(),
+                    "terminal.put".to_owned(),
+                    "terminal.kill".to_owned(),
+                ],
+                terminals: vec![json!({
+                    "address": "t1",
+                    "state": "live",
+                    "cwd": repo_canon.to_string_lossy(),
+                    "title": "main",
+                    "created_ms": 1_796_700_000_001u64,
+                    "reported": true,
+                    "keep": false,
+                    "turn": 1,
+                    "status": { "state": "idle" },
+                    "foreground": {
+                        "pid": std::process::id(),
+                        "name": "sh",
+                        "cwd": repo_canon.to_string_lossy(),
+                    }
+                })],
+                hidden_finished: 0,
+                screen_by_addr: vec![("t1".to_owned(), "booting...\nREADY\n".to_owned())],
+            },
+            fake_core::FakeCoreWriteExt {
+                next_seq: 1,
+                ..Default::default()
+            },
+        );
+
+        let fake_http =
+            FakeHttpRouteServer::start(move |method, path, body| match (method, path) {
+                ("GET", "/devices") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "devices": [
+                            {
+                                "device_id": LOCAL_DEV,
+                                "name": "local-box",
+                                "authorization": "active",
+                                "scheduling": "enabled",
+                                "connection": "online",
+                                "health": "ok"
+                            },
+                            {
+                                "device_id": PEER_DEV,
+                                "name": "peer-box",
+                                "authorization": "active",
+                                "scheduling": "enabled",
+                                "connection": "online",
+                                "health": "ok"
+                            }
+                        ]
+                    }),
+                ),
+                ("POST", "/mcp") => {
+                    let req: Value = serde_json::from_str(body).expect("jsonrpc");
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let tool = req.pointer("/params/name").and_then(Value::as_str);
+                    let result_json = match tool {
+                        Some("herdr_since") => {
+                            let cursor = req
+                                .pointer("/params/arguments/cursor")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let all_events = vec![
+                                json!({"cursor": 11, "type": "pane.update", "workspace_id": "w1"}),
+                                json!({"cursor": 12, "type": "agent.idle", "workspace_id": "w1"}),
+                                json!({"cursor": 13, "type": "pane.update", "workspace_id": "w1"}),
+                            ];
+                            let events: Vec<Value> = all_events
+                                .into_iter()
+                                .filter(|e| e["cursor"].as_u64().unwrap_or(0) > cursor)
+                                .collect();
+                            json!({
+                                "ok": true,
+                                "boot_id": "boot-h17",
+                                "cursor": 13,
+                                "cursor_reset": false,
+                                "event_count": events.len(),
+                                "events": events,
+                                "agents": [],
+                                "workspaces": [],
+                            })
+                        }
+                        Some("herdr_call") => {
+                            let m = req
+                                .pointer("/params/arguments/method")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            assert_eq!(
+                                m, TERMINAL_READ_METHOD,
+                                "cross-device wait must use read-classified terminal.read"
+                            );
+                            json!({
+                                "ok": true,
+                                "runtime": "core",
+                                "endpoint_identity": "core-peer",
+                                "object_generation": "core-peer:t7:1796700000009",
+                                "text": "peer line\nREMOTE_OK\n",
+                                "complete": true,
+                            })
+                        }
+                        _ => json!({"ok": false, "code": "unknown_tool"}),
+                    };
+                    (
+                        200,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": result_json.to_string() }],
+                                "isError": false,
+                            }
+                        }),
+                    )
+                }
+                _ => (404, json!({"ok": false, "code": "not_found"})),
+            });
+
+        let xdev_cfg = CrossDeviceClientConfig::for_test(
+            LOCAL_DEV.to_owned(),
+            "default".to_owned(),
+            fake_http.origin.clone(),
+            "sec_h17_test_token".to_owned(),
+            6,
+            "hash-h17".to_owned(),
+        );
+        let core_ctx = HmLocalCoreContext::for_core_socket_with_state_dir(
+            sock_path.clone(),
+            state_dir.clone(),
+        )
+        .with_cross_device(
+            xdev_cfg.clone(),
+            CrossDeviceTailnetRouter::new_unavailable_for_test(),
+        );
+
+        // 1. `hm wait` local match + 20s clamp, and timeout checkpoint (ok=true, exit 0).
+        let wait_hit = execute_with_context(
+            &args(&["wait", "core:t1", "--for", "READY", "--timeout-ms", "60000"]),
+            false,
+            &core_ctx,
+        );
+        assert_eq!(wait_hit.exit_code, exit_code::OK, "{}", wait_hit.payload);
+        assert_eq!(wait_hit.payload["ok"], json!(true));
+        assert_eq!(
+            wait_hit.payload["data"]["wait"]["outcome"],
+            json!("matched")
+        );
+        assert_eq!(wait_hit.payload["data"]["wait"]["clamped"], json!(true));
+        assert_eq!(
+            wait_hit.payload["data"]["wait"]["effective_timeout_ms"],
+            json!(20_000)
+        );
+
+        let wait_ckpt = execute_with_context(
+            &args(&[
+                "wait",
+                "core:t1",
+                "--for",
+                "NEVER_SEEN",
+                "--timeout-ms",
+                "40",
+            ]),
+            false,
+            &core_ctx,
+        );
+        assert_eq!(wait_ckpt.exit_code, exit_code::OK, "{}", wait_ckpt.payload);
+        assert_eq!(wait_ckpt.payload["ok"], json!(true));
+        assert_eq!(
+            wait_ckpt.payload["data"]["wait"]["outcome"],
+            json!("checkpoint")
+        );
+        assert_eq!(
+            wait_ckpt.payload["data"]["wait"]["reason"],
+            json!("timeout")
+        );
+        assert_eq!(wait_ckpt.payload["data"]["wait"]["matched"], json!(false));
+
+        let wait_remote = execute_with_context(
+            &args(&[
+                "--on",
+                "peer-box",
+                "wait",
+                "core:t7",
+                "--for",
+                "REMOTE_OK",
+                "--timeout-ms",
+                "200",
+            ]),
+            false,
+            &core_ctx,
+        );
+        assert_eq!(
+            wait_remote.exit_code,
+            exit_code::OK,
+            "{}",
+            wait_remote.payload
+        );
+        assert_eq!(
+            wait_remote.payload["data"]["wait"]["outcome"],
+            json!("matched")
+        );
+        assert_eq!(
+            wait_remote.payload["data"]["target_device"]["device_id"],
+            json!(PEER_DEV)
+        );
+
+        // 2. `hm events` local bounded page + next_cursor, plus cross-device read-classified route.
+        let mut tui_ctx = HmLocalCoreContext::for_unified(
+            TerminalsConfig::default(),
+            CoreEndpointConfig::Disabled,
+            TuiEndpointConfig::Configured(root.join("unused-tui.sock")),
+            None,
+        )
+        .with_local_mcp(format!("{}/mcp", fake_http.origin), "tok-h17".into())
+        .with_cross_device(
+            xdev_cfg,
+            CrossDeviceTailnetRouter::new_unavailable_for_test(),
+        );
+        tui_ctx.backend_selection = Some(RuntimeBackendSelection {
+            backend: RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        });
+        let ev_page = execute_with_context(
+            &args(&["events", "--since", "10", "--limit", "2"]),
+            false,
+            &tui_ctx,
+        );
+        assert_eq!(ev_page.exit_code, exit_code::OK, "{}", ev_page.payload);
+        assert_eq!(ev_page.payload["data"]["event_count"], json!(2));
+        assert_eq!(ev_page.payload["data"]["total_events"], json!(3));
+        assert_eq!(ev_page.payload["data"]["truncated"], json!(true));
+        assert_eq!(ev_page.payload["data"]["next_cursor"], json!(12));
+
+        let ev_remote = execute_with_context(
+            &args(&["--on", "peer-box", "events", "--since", "12"]),
+            false,
+            &tui_ctx,
+        );
+        assert_eq!(ev_remote.exit_code, exit_code::OK, "{}", ev_remote.payload);
+        assert_eq!(ev_remote.payload["data"]["event_count"], json!(1));
+        assert_eq!(ev_remote.payload["data"]["truncated"], json!(false));
+        assert_eq!(ev_remote.payload["data"]["next_cursor"], json!(13));
+        assert_eq!(
+            ev_remote.payload["data"]["target_device"]["device_id"],
+            json!(PEER_DEV)
+        );
+
+        // 3. `hm put` admits file inside validated root and sends base64 via Core `terminal.put`.
+        let put_resp = execute_with_context(
+            &args(&["put", "core:t1", allowed_file.to_str().unwrap()]),
+            false,
+            &core_ctx,
+        );
+        assert_eq!(put_resp.exit_code, exit_code::OK, "{}", put_resp.payload);
+        assert_eq!(put_resp.payload["ok"], json!(true));
+        assert_eq!(put_resp.payload["data"]["name"], json!("note.txt"));
+        assert_eq!(
+            put_resp.payload["data"]["bytes"],
+            json!("hello-put-payload".len())
+        );
+        assert_eq!(
+            put_resp.payload["data"]["path"],
+            json!("/tmp/core-sidecar/t1/note.txt")
+        );
+        assert_eq!(core_server.write.lock().unwrap().recorded_puts.len(), 1);
+
+        // 4. `hm kill` ends a terminal created by `hm run` with a durable B4 creation receipt.
+        let run_resp = execute_with_context(
+            &args(&[
+                "run",
+                "--cwd",
+                repo_canon.to_str().unwrap(),
+                "--",
+                "sh",
+                "-c",
+                "true",
+            ]),
+            false,
+            &core_ctx,
+        );
+        assert_eq!(run_resp.exit_code, exit_code::OK, "{}", run_resp.payload);
+        let created_target = run_resp.payload["target"].as_str().unwrap().to_owned();
+        let kill_resp = execute_with_context(&args(&["kill", &created_target]), false, &core_ctx);
+        assert_eq!(kill_resp.exit_code, exit_code::OK, "{}", kill_resp.payload);
+        assert_eq!(kill_resp.payload["ok"], json!(true));
+        assert_eq!(kill_resp.payload["data"]["killed"], json!(true));
+        assert_eq!(kill_resp.payload["data"]["receipt_reclaimed"], json!(true));
+        assert!(
+            kill_resp.payload["data"]["creation_receipt_op_id"]
+                .as_str()
+                .is_some()
+        );
+        assert_eq!(core_server.write.lock().unwrap().recorded_kills.len(), 1);
+
+        drop((fake_http, core_server));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_h17_wait_events_put_kill_key_refusals_and_surface_bounds() {
+        let _env_guard = crate::test_env::lock();
+        let _ro = fake_core::EnvVarGuard::remove("HERDR_MCP_READONLY");
+        let root = fake_core::temp_socket_dir("h17-refuse");
+        let state_dir = root.join("state");
+        let repo_dir = root.join("repo");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let repo_canon = std::fs::canonicalize(&repo_dir).unwrap();
+        let outside_file = std::fs::canonicalize(&outside_dir)
+            .unwrap()
+            .join("escape.txt");
+        std::fs::write(&outside_file, "blocked").unwrap();
+        let allowed_file = repo_canon.join("ok.txt");
+        std::fs::write(&allowed_file, "ok").unwrap();
+
+        let sock_path = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+        let core_server = fake_core::FakeCoreServer::start(
+            &sock_path,
+            fake_core::FakeCoreState {
+                core_id: "core-h17-refuse".to_owned(),
+                methods: vec![
+                    "server.status".to_owned(),
+                    "terminal.list".to_owned(),
+                    "terminal.get".to_owned(),
+                    "terminal.read".to_owned(),
+                    "terminal.put".to_owned(),
+                    "terminal.kill".to_owned(),
+                ],
+                terminals: vec![json!({
+                    "address": "t1",
+                    "state": "live",
+                    "cwd": repo_canon.to_string_lossy(),
+                    "title": "user-owned",
+                    "created_ms": 1_796_700_000_005u64,
+                    "reported": true,
+                    "keep": false,
+                    "turn": 1,
+                    "status": { "state": "idle" },
+                    "foreground": {
+                        "pid": std::process::id(),
+                        "name": "sh",
+                        "cwd": repo_canon.to_string_lossy(),
+                    }
+                })],
+                hidden_finished: 0,
+                screen_by_addr: vec![("t1".to_owned(), "hello\n".to_owned())],
+            },
+        );
+        let ctx = HmLocalCoreContext::for_core_socket_with_state_dir(sock_path.clone(), state_dir);
+
+        // 1. `hm wait` refusal: missing target fails (exit 1), never masked as checkpoint.
+        let wait_missing = execute_with_context(
+            &args(&[
+                "wait",
+                "core:missing",
+                "--for",
+                "READY",
+                "--timeout-ms",
+                "50",
+            ]),
+            false,
+            &ctx,
+        );
+        assert_eq!(wait_missing.exit_code, exit_code::FAILED);
+        assert_eq!(wait_missing.payload["ok"], json!(false));
+
+        // 2. `hm events` refusal: Core backend has no `herdr_since` route -> unsupported (exit 3).
+        let ev_core = execute_with_context(&args(&["events"]), false, &ctx);
+        assert_eq!(ev_core.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(
+            ev_core.payload["code"],
+            json!("runtime_capability_unsupported")
+        );
+        assert_eq!(ev_core.payload["fallback_allowed"], json!(false));
+
+        // 3. `hm put` refusal: outside allowed roots + cross-device -> refused with ZERO terminal.put RPCs.
+        let put_outside = execute_with_context(
+            &args(&["put", "core:t1", outside_file.to_str().unwrap()]),
+            false,
+            &ctx,
+        );
+        assert_eq!(put_outside.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(put_outside.payload["code"], json!("outside_managed_roots"));
+        assert_eq!(
+            put_outside.payload["delivery_state"],
+            json!("not_delivered")
+        );
+
+        let put_remote = execute_with_context(
+            &args(&[
+                "--on",
+                "peer-box",
+                "put",
+                "core:t1",
+                allowed_file.to_str().unwrap(),
+            ]),
+            false,
+            &ctx,
+        );
+        assert_eq!(put_remote.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(put_remote.payload["code"], json!("unsupported"));
+        assert_eq!(core_server.write.lock().unwrap().recorded_puts.len(), 0);
+
+        // 4. `hm kill` refusal: unreceipted user terminal -> `creation_receipt_missing`, ZERO terminal.kill RPCs;
+        //    cross-device -> `unsupported`.
+        let kill_user = execute_with_context(&args(&["kill", "core:t1"]), false, &ctx);
+        assert_eq!(kill_user.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(kill_user.payload["code"], json!("creation_receipt_missing"));
+        assert_eq!(kill_user.payload["delivery_state"], json!("not_delivered"));
+
+        let kill_remote =
+            execute_with_context(&args(&["--on", "peer-box", "kill", "core:t1"]), false, &ctx);
+        assert_eq!(kill_remote.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(kill_remote.payload["code"], json!("unsupported"));
+        assert_eq!(core_server.write.lock().unwrap().recorded_kills.len(), 0);
+
+        // 5. Surface bounds: no rm/label/keep implemented; server/update/service/link never in hm.
+        for unimpl in [
+            &["rm", "core:t1"][..],
+            &["label", "core:t1", "k=v"][..],
+            &["keep", "core:t1"][..],
+        ] {
+            let r = execute_with_context(&args(unimpl), false, &ctx);
+            assert_eq!(r.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+            assert_eq!(r.payload["code"], json!("unsupported"));
+        }
+        let help = execute(&args(&["--help"]), true);
+        for forbidden in ["server", "update", "service", "link"] {
+            assert!(
+                find_spec(forbidden).is_none(),
+                "{forbidden} must never be in hm COMMAND_CATALOG"
+            );
+            let r = execute(&args(&[forbidden]), false);
+            assert_eq!(r.exit_code, exit_code::USAGE);
+            assert_eq!(r.payload["code"], json!("unknown_command"));
+            assert!(
+                !help.stdout.contains(&format!("  {forbidden} ")),
+                "hm --help must not list {forbidden}"
+            );
+        }
+
+        drop(core_server);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

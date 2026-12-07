@@ -52,8 +52,8 @@ use sha2::{Digest as _, Sha256};
 use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
     CORE_TERMINALS_GET_METHOD, CORE_TERMINALS_LIST_METHOD, CORE_TERMINALS_READ_METHOD,
-    CORE_TERMINALS_SEND_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_READ_METHOD, TERMINAL_RUN_METHOD,
-    TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
+    CORE_TERMINALS_SEND_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_READ_METHOD,
+    TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
 };
 use crate::runtime_adapter::{
     HC_TERMINAL_SEND_MAX_BYTES, HC_TERMINALS_LIST_MAX_ITEMS, HERDR_CORE_PROTOCOL_GENERATION,
@@ -3148,6 +3148,295 @@ pub(crate) fn handle_keys(
             "turn": raw.get("turn").cloned().unwrap_or(Value::Null),
             "status": raw.get("status").cloned().unwrap_or(Value::Null),
             "creation_receipt_op_id": receipt.op_id,
+            "capabilities": capabilities_json(),
+        })
+    }
+}
+
+pub(crate) const CORE_TERMINAL_PUT_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Handles `hm kill` on a runtime-created Core terminal (B4 durable receipt
+/// required; user terminals and unreceipted terminals fail closed with
+/// `creation_receipt_missing` before any `terminal.kill` RPC).
+pub(crate) fn handle_kill(
+    core_config: &CoreEndpointConfig,
+    store: &mut StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_KILL_METHOD;
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+
+    let socket_path = match core_config {
+        CoreEndpointConfig::Configured(path) => path.as_path(),
+        CoreEndpointConfig::Unconfigured(reason) => {
+            return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
+        }
+        CoreEndpointConfig::Disabled => {
+            return CoreError::new(
+                "endpoint_not_registered",
+                "built-in core endpoint is not enabled in this router context",
+            )
+            .into_json(method);
+        }
+    };
+
+    let resolved = match resolve_single_terminal_for_write(socket_path, object, deadline) {
+        Ok(resolved) => resolved,
+        Err(err) => return err.into_json(method),
+    };
+    let receipt = match verify_owned_terminal_receipt(store, &resolved) {
+        Ok(receipt) => receipt,
+        Err(err) => return err.into_json(method),
+    };
+
+    if Instant::now() >= deadline {
+        return CoreError::deadline_exceeded(
+            "overall deadline exceeded before killing core terminal",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (receipt, socket_path);
+        return CoreError::new(
+            "herdr_core_windows_ipc_unverified",
+            "herdr-core terminal.kill is fail-closed on non-Unix platforms",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(unix)]
+    {
+        let expected_target = parse_expected_unix_target(&resolved.info.endpoint_generation);
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CORE_WRITE_RPC_TIMEOUT);
+        let mut session =
+            match CoreUnixSession::connect(socket_path, expected_target.as_ref(), remaining) {
+                Ok(session) => session,
+                Err(err) => return err.into_json(method),
+            };
+        if let Err(err) = session.require_method("terminal.kill") {
+            return err.into_json(method);
+        }
+
+        let call_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CORE_WRITE_RPC_TIMEOUT);
+        let raw = match session.rpc_call_raw(
+            "terminal.kill",
+            json!({ "terminal": resolved.record.address }),
+            call_timeout,
+        ) {
+            Ok(raw) => raw,
+            Err(err) => return err.into_json(method),
+        };
+
+        let receipt_reclaimed = mark_creation_receipt_reclaimed(store, &receipt).is_ok();
+        let target = format!("core:{}", resolved.record.address);
+        let terminal_ref = resolved.record.terminal_ref(&resolved.info);
+        let object_generation = resolved
+            .record
+            .object_generation(&resolved.info.endpoint_identity);
+        json!({
+            "ok": true,
+            "runtime": "core",
+            "backend_kind": "core",
+            "backend_instance": CORE_BUILTIN_ALIAS,
+            "delivery_state": "delivered",
+            "fallback_allowed": false,
+            "killed": true,
+            "receipt_reclaimed": receipt_reclaimed,
+            "endpoint_identity": resolved.info.endpoint_identity,
+            "endpoint_generation": resolved.info.endpoint_generation,
+            "pane_id": resolved.record.address,
+            "address": resolved.record.address,
+            "target": target,
+            "terminal_ref": terminal_ref,
+            "identity": {
+                "backend_kind": "core",
+                "backend_instance": CORE_BUILTIN_ALIAS,
+                "endpoint_identity": resolved.info.endpoint_identity,
+                "endpoint_generation": resolved.info.endpoint_generation,
+                "object_id": resolved.record.address,
+                "object_generation": object_generation,
+            },
+            "state": raw.get("state").cloned().unwrap_or_else(|| json!("finished")),
+            "creation_receipt_op_id": receipt.op_id,
+            "capabilities": capabilities_json(),
+        })
+    }
+}
+
+/// Handles `hm put` on a live local Core terminal after the caller has passed
+/// the existing `fs_security` allowed-root path gate.
+pub(crate) fn handle_put(
+    core_config: &CoreEndpointConfig,
+    object: &Map<String, Value>,
+    file_name: &str,
+    bytes: &[u8],
+    source_root: &Path,
+    deadline: Instant,
+) -> Value {
+    let method = "herdr_mcp.terminal.put";
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if file_name.is_empty()
+        || file_name.len() > 255
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.chars().any(char::is_control)
+    {
+        return CoreError::new(
+            "invalid_params",
+            "put file name must be a non-empty basename without path separators or control characters",
+        )
+        .into_json(method);
+    }
+    if bytes.len() > CORE_TERMINAL_PUT_MAX_BYTES {
+        return CoreError::new(
+            "file_too_large",
+            format!(
+                "file size {} bytes exceeds Core terminal.put limit of {CORE_TERMINAL_PUT_MAX_BYTES} bytes",
+                bytes.len()
+            ),
+        )
+        .into_json(method);
+    }
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+
+    let socket_path = match core_config {
+        CoreEndpointConfig::Configured(path) => path.as_path(),
+        CoreEndpointConfig::Unconfigured(reason) => {
+            return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
+        }
+        CoreEndpointConfig::Disabled => {
+            return CoreError::new(
+                "endpoint_not_registered",
+                "built-in core endpoint is not enabled in this router context",
+            )
+            .into_json(method);
+        }
+    };
+
+    let resolved = match resolve_single_terminal_for_write(socket_path, object, deadline) {
+        Ok(resolved) => resolved,
+        Err(err) => return err.into_json(method),
+    };
+
+    if Instant::now() >= deadline {
+        return CoreError::deadline_exceeded(
+            "overall deadline exceeded before sending file to core terminal",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (source_root, socket_path);
+        return CoreError::new(
+            "herdr_core_windows_ipc_unverified",
+            "herdr-core terminal.put is fail-closed on non-Unix platforms",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(unix)]
+    {
+        use base64::Engine as _;
+
+        let expected_target = parse_expected_unix_target(&resolved.info.endpoint_generation);
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CORE_WRITE_RPC_TIMEOUT);
+        let mut session =
+            match CoreUnixSession::connect(socket_path, expected_target.as_ref(), remaining) {
+                Ok(session) => session,
+                Err(err) => return err.into_json(method),
+            };
+        if let Err(err) = session.require_method("terminal.put") {
+            return err.into_json(method);
+        }
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let call_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CORE_WRITE_RPC_TIMEOUT);
+        let raw = match session.rpc_call_raw(
+            "terminal.put",
+            json!({
+                "terminal": resolved.record.address,
+                "name": file_name,
+                "data": encoded,
+            }),
+            call_timeout,
+        ) {
+            Ok(raw) => raw,
+            Err(err) => return err.into_json(method),
+        };
+
+        let target = format!("core:{}", resolved.record.address);
+        let terminal_ref = resolved.record.terminal_ref(&resolved.info);
+        let object_generation = resolved
+            .record
+            .object_generation(&resolved.info.endpoint_identity);
+        json!({
+            "ok": true,
+            "runtime": "core",
+            "backend_kind": "core",
+            "backend_instance": CORE_BUILTIN_ALIAS,
+            "delivery_state": "delivered",
+            "fallback_allowed": false,
+            "endpoint_identity": resolved.info.endpoint_identity,
+            "endpoint_generation": resolved.info.endpoint_generation,
+            "pane_id": resolved.record.address,
+            "address": resolved.record.address,
+            "target": target,
+            "terminal_ref": terminal_ref,
+            "identity": {
+                "backend_kind": "core",
+                "backend_instance": CORE_BUILTIN_ALIAS,
+                "endpoint_identity": resolved.info.endpoint_identity,
+                "endpoint_generation": resolved.info.endpoint_generation,
+                "object_id": resolved.record.address,
+                "object_generation": object_generation,
+            },
+            "name": file_name,
+            "path": raw.get("path").cloned().unwrap_or(Value::Null),
+            "bytes": raw.get("bytes").and_then(Value::as_u64).unwrap_or(bytes.len() as u64),
+            "source_root": source_root.to_string_lossy(),
             "capabilities": capabilities_json(),
         })
     }

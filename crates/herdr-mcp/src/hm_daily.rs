@@ -3,12 +3,14 @@
 
 use super::*;
 use crate::durable_request_ledger;
+use crate::fs_security;
 use crate::herdr;
 use crate::local_agent_cli;
 #[cfg(any(target_os = "macos", test))]
 use crate::macos_permissions::PermissionState;
 use crate::macos_permissions::{self, PermissionReport};
 use crate::mcp;
+use crate::progressive_skills::TERMINAL_KILL_METHOD;
 use crate::prompt;
 use crate::request_ledger;
 use crate::runtime_adapter::RuntimeProcessAdmissionObservation;
@@ -17,10 +19,14 @@ use crate::state_store::MutationLeaseEnforcementVerdict;
 use crate::status;
 use crate::worker;
 use std::io::Read;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const HM_FILE_WRITE_MAX_BYTES: usize = 4 * 1024 * 1024;
 const HM_AGENT_WAIT_MAX_TIMEOUT_MS: u64 = 20_000;
+const HM_WAIT_MAX_TIMEOUT_MS: u64 = 20_000;
+const HM_WAIT_POLL_BACKOFF_MS: [u64; 5] = [10, 20, 50, 100, 200];
+const HM_EVENTS_DEFAULT_LIMIT: usize = 50;
+const HM_EVENTS_MAX_LIMIT: usize = 200;
 const HM_LOCAL_LEDGER_SCOPE: &str = "hm-local";
 
 #[derive(Debug, Clone, Default)]
@@ -1367,8 +1373,969 @@ pub(super) fn render_text(cmd: &str, payload: &Value) -> Option<String> {
                 "refused_unverified"
             ),
         ),
+        "wait" => {
+            let outcome = ptr_str(payload, "/data/wait/outcome", "checkpoint");
+            let reason = ptr_str(payload, "/data/wait/reason", "timeout");
+            let polls = payload
+                .pointer("/data/wait/polls")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let elapsed_ms = payload
+                .pointer("/data/wait/elapsed_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let target = payload.get("target").and_then(Value::as_str).unwrap_or("-");
+            format!(
+                "wait: target={target} outcome={outcome} reason={reason} polls={polls} elapsed_ms={elapsed_ms}\n"
+            )
+        }
+        "events" => {
+            let next_cursor = payload
+                .pointer("/data/next_cursor")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let count = payload
+                .pointer("/data/event_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let truncated = ptr_bool(payload, "/data/truncated");
+            let reset = ptr_bool(payload, "/data/cursor_reset");
+            let mut out = format!(
+                "events: count={count} next_cursor={next_cursor} truncated={truncated} cursor_reset={reset}\n"
+            );
+            if let Some(items) = payload.pointer("/data/events").and_then(Value::as_array) {
+                for ev in items {
+                    let cur = ev.get("cursor").and_then(Value::as_u64).unwrap_or(0);
+                    let kind = ev
+                        .get("type")
+                        .or_else(|| ev.get("kind"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("event");
+                    let ws = ev
+                        .get("workspace_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("-");
+                    out.push_str(&format!("  [{cur}] {kind} workspace={ws}\n"));
+                }
+            }
+            out
+        }
+        "put" => format!(
+            "put: target={} path={} bytes={}\n",
+            payload.get("target").and_then(Value::as_str).unwrap_or("-"),
+            ptr_str(payload, "/data/path", "-"),
+            payload
+                .pointer("/data/bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        ),
+        "kill" => {
+            let mut out = render_write_status_header(payload);
+            let killed = ptr_bool(payload, "/data/killed");
+            let reclaimed = ptr_bool(payload, "/data/receipt_reclaimed");
+            let receipt = ptr_str(payload, "/data/creation_receipt_op_id", "-");
+            out.push_str(&format!(
+                "killed: {killed}\nreceipt_reclaimed: {reclaimed}\ncreation_receipt_op_id: {receipt}\n"
+            ));
+            out
+        }
         _ => return None,
     })
+}
+
+// ---------------------------------------------------------------------------
+// H1-7: wait / events / put / kill (receipt-owned only)
+// ---------------------------------------------------------------------------
+
+/// `hm wait <terminal> --for <text> [--timeout-ms <ms>]`
+/// Reuses existing read-only terminal routes (local `terminal_readonly_read_for_cli`;
+/// cross-device read-classified `herdr_mcp.terminal.read`), clamps to 20s, and
+/// returns a checkpoint (`ok: true`, exit 0) on timeout.
+pub(super) fn handle_wait(
+    rest: &[String],
+    on_device: Option<&str>,
+    fmt: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    run_wait(rest, on_device, fmt, ctx).unwrap_or_else(|e| e)
+}
+
+fn run_wait(
+    rest: &[String],
+    on_device: Option<&str>,
+    fmt: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> Result<HmResponse, HmResponse> {
+    const USAGE: &str = "Usage: hm wait <target> --for <text> [--timeout-ms <ms>] [--history]";
+    let mut s = FlagScanner::new("wait", rest, on_device, USAGE, fmt);
+    let (mut pattern, mut timeout_ms, mut endpoint_flag, mut expected_gen) =
+        (None, None, None, None);
+    let (mut history, mut pos) = (false, Vec::new());
+    while let Some(arg) = s.cur() {
+        if arg == "--" {
+            pos.extend(rest[s.i + 1..].iter().cloned());
+            break;
+        }
+        if s.str_opt(
+            &["--for", "--output"],
+            &mut pattern,
+            "'--for' requires expected output text",
+        )? || s.u64_opt("--timeout-ms", &mut timeout_ms, u64::MAX)?
+            || s.bool_flag("--history", &mut history)?
+        {
+            continue;
+        }
+        if let Some(val) = s.value(
+            &["--endpoint"],
+            endpoint_flag.is_some(),
+            "'--endpoint' requires an endpoint alias",
+        )? {
+            endpoint_flag = Some(parse_endpoint_flag("wait", val, fmt)?);
+            continue;
+        }
+        if let Some(val) = s.value(
+            &["--expected-generation"],
+            expected_gen.is_some(),
+            "'--expected-generation' requires a value",
+        )? {
+            expected_gen = Some(parse_expected_generation_flag("wait", val, fmt)?);
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(s.usage_err(
+                on_device,
+                format!(
+                    "unknown option '{}' for 'hm wait'",
+                    sanitize_for_message(arg)
+                ),
+            ));
+        }
+        pos.push(arg.to_owned());
+        s.i += 1;
+    }
+
+    let raw_target = match pos.as_slice() {
+        [t] => t.as_str(),
+        [] => return Err(s.usage_err(on_device, "'hm wait' requires a terminal target")),
+        _ => return Err(s.usage_err(on_device, "too many positional arguments for 'hm wait'")),
+    };
+    let pattern = pattern
+        .filter(|p| !p.is_empty() && p.len() <= HM_SEARCH_MAX_QUERY_BYTES && !p.contains('\0'))
+        .ok_or_else(|| {
+            s.usage_err(
+                Some(raw_target),
+                "'hm wait' requires non-empty '--for <text>' (1..=512 bytes, no NUL)",
+            )
+        })?;
+
+    let requested_timeout_ms = timeout_ms.unwrap_or(HM_WAIT_MAX_TIMEOUT_MS);
+    let effective_timeout_ms = requested_timeout_ms.min(HM_WAIT_MAX_TIMEOUT_MS);
+    let clamped = requested_timeout_ms > HM_WAIT_MAX_TIMEOUT_MS;
+    let source = if history {
+        ReadSource::History
+    } else {
+        ReadSource::Visible
+    };
+
+    let dispatch = parse_single_target_maybe_remote(
+        "wait",
+        raw_target,
+        on_device,
+        endpoint_flag.as_deref(),
+        ctx,
+        fmt,
+    )?;
+
+    match dispatch {
+        SingleTargetDispatch::Local(target) => {
+            ensure_local_config_loaded("wait", Some(target.raw()), ctx, fmt)?;
+            let mut params = Map::new();
+            target.insert_into_params(&mut params);
+            if let Some(ep) = endpoint_flag.as_deref() {
+                params.insert("backend_instance".to_owned(), json!(ep));
+            }
+            if let Some(expected) = expected_gen.as_deref() {
+                params.insert("expected_generation".to_owned(), json!(expected));
+            }
+            params.insert("source".to_owned(), json!(source.as_str()));
+            params.insert(
+                "lines".to_owned(),
+                json!(HC_TERMINAL_READ_DEFAULT_LINES as usize),
+            );
+            params.insert(
+                "max_bytes".to_owned(),
+                json!(HC_TERMINAL_READ_DEFAULT_MAX_BYTES),
+            );
+
+            let started = Instant::now();
+            let wait_deadline = started + Duration::from_millis(effective_timeout_ms);
+            let mut polls: u64 = 0;
+            loop {
+                polls += 1;
+                let read_deadline = wait_deadline
+                    .max(Instant::now() + Duration::from_millis(500))
+                    .min(started + TERMINAL_OVERALL_DEADLINE);
+                let mut raw = terminal_router::terminal_readonly_read_for_cli(
+                    &ctx.terminals,
+                    &ctx.core_config,
+                    &ctx.tui_config,
+                    &Value::Object(params.clone()),
+                    read_deadline,
+                    ctx.tmux_bin_override.as_deref(),
+                );
+                if raw.get("ok").and_then(Value::as_bool) != Some(true) {
+                    return Ok(project_tool_response(
+                        "wait",
+                        Some(target.raw()),
+                        sanitize_context_sockets(raw, ctx),
+                        fmt,
+                    ));
+                }
+                let matched = raw
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.contains(&pattern));
+                if matched || Instant::now() >= wait_deadline {
+                    stamp_wait_outcome(
+                        &mut raw,
+                        matched,
+                        &pattern,
+                        polls,
+                        started.elapsed(),
+                        requested_timeout_ms,
+                        effective_timeout_ms,
+                        clamped,
+                    );
+                    return Ok(project_tool_response(
+                        "wait",
+                        Some(target.raw()),
+                        sanitize_context_sockets(raw, ctx),
+                        fmt,
+                    ));
+                }
+                sleep_wait_backoff(polls, wait_deadline);
+            }
+        }
+        SingleTargetDispatch::Remote(remote) => {
+            let (cfg, target_device) = resolve_enrolled_target_device(
+                "wait",
+                &remote.device,
+                Some(&remote.local_target),
+                remote.target_namespace,
+                endpoint_flag.as_deref(),
+                &remote.canonical_target,
+                fmt,
+                ctx,
+            )?;
+            let audited_target = format!("{}/{}", target_device.device_id, remote.local_target);
+            let resolved_target = resolve_remote_target_for_device(
+                "wait",
+                &remote,
+                endpoint_flag.as_deref(),
+                &target_device,
+                &audited_target,
+                fmt,
+            )?;
+
+            // Always use read-classified `herdr_mcp.terminal.read` so both Edge
+            // (`READ_HERDR_CALL_METHODS`) and tailnet direct admit the request.
+            let mut params = Map::new();
+            match resolved_target {
+                ResolvedRemoteTarget::Core { address, .. } => {
+                    if remote.local_target.starts_with(CORE_REF_PREFIX) {
+                        params.insert("terminal_ref".to_owned(), json!(remote.local_target));
+                    } else {
+                        params.insert("target".to_owned(), json!(format!("core:{address}")));
+                    }
+                    params.insert("backend_instance".to_owned(), json!(CORE_BUILTIN_ALIAS));
+                }
+                ResolvedRemoteTarget::NonCore {
+                    canonical_target,
+                    terminal_ref,
+                    endpoint_alias,
+                } => {
+                    if let Some(t) = canonical_target {
+                        params.insert("target".to_owned(), json!(t));
+                    }
+                    if let Some(r) = terminal_ref {
+                        params.insert("terminal_ref".to_owned(), json!(r));
+                    }
+                    if let Some(alias) = endpoint_alias {
+                        params.insert("backend_instance".to_owned(), json!(alias));
+                    }
+                }
+            }
+            if let Some(expected) = expected_gen.as_deref() {
+                params.insert("expected_generation".to_owned(), json!(expected));
+            }
+            params.insert("source".to_owned(), json!(source.as_str()));
+            params.insert(
+                "lines".to_owned(),
+                json!(HC_TERMINAL_READ_DEFAULT_LINES as usize),
+            );
+            params.insert(
+                "max_bytes".to_owned(),
+                json!(HC_TERMINAL_READ_DEFAULT_MAX_BYTES),
+            );
+
+            let mut args = Map::new();
+            args.insert("method".to_owned(), json!(TERMINAL_READ_METHOD));
+            args.insert("params".to_owned(), Value::Object(params));
+
+            let started = Instant::now();
+            let wait_deadline = started + Duration::from_millis(effective_timeout_ms);
+            let mut polls: u64 = 0;
+            loop {
+                polls += 1;
+                let (mut raw, route) = execute_remote_readonly_tool_call(
+                    "wait",
+                    &audited_target,
+                    cfg,
+                    &remote.device,
+                    &target_device,
+                    "herdr_call",
+                    args.clone(),
+                    fmt,
+                    ctx,
+                )?;
+                if raw.get("ok").and_then(Value::as_bool) != Some(true) {
+                    attach_remote_audit_metadata(
+                        &mut raw,
+                        cfg,
+                        &remote.device,
+                        &target_device,
+                        &route,
+                    );
+                    return Ok(project_tool_response(
+                        "wait",
+                        Some(&audited_target),
+                        raw,
+                        fmt,
+                    ));
+                }
+                let matched = raw
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.contains(&pattern));
+                if matched || Instant::now() >= wait_deadline {
+                    stamp_wait_outcome(
+                        &mut raw,
+                        matched,
+                        &pattern,
+                        polls,
+                        started.elapsed(),
+                        requested_timeout_ms,
+                        effective_timeout_ms,
+                        clamped,
+                    );
+                    attach_remote_audit_metadata(
+                        &mut raw,
+                        cfg,
+                        &remote.device,
+                        &target_device,
+                        &route,
+                    );
+                    return Ok(project_tool_response(
+                        "wait",
+                        Some(&audited_target),
+                        raw,
+                        fmt,
+                    ));
+                }
+                sleep_wait_backoff(polls, wait_deadline);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stamp_wait_outcome(
+    raw: &mut Value,
+    matched: bool,
+    pattern: &str,
+    polls: u64,
+    elapsed: Duration,
+    requested_timeout_ms: u64,
+    effective_timeout_ms: u64,
+    clamped: bool,
+) {
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    let (outcome, reason, message) = if matched {
+        (
+            "matched",
+            "output",
+            format!("matched output after {polls} poll(s) ({elapsed_ms}ms)"),
+        )
+    } else {
+        (
+            "checkpoint",
+            "timeout",
+            format!(
+                "wait reached {effective_timeout_ms}ms checkpoint without matching output; target is still active"
+            ),
+        )
+    };
+    if let Some(obj) = raw.as_object_mut() {
+        obj.insert("delivery_state".to_owned(), json!("delivered"));
+        obj.insert("message".to_owned(), json!(message));
+        obj.insert(
+            "wait".to_owned(),
+            json!({
+                "outcome": outcome,
+                "matched": matched,
+                "reason": reason,
+                "pattern": pattern,
+                "polls": polls,
+                "elapsed_ms": elapsed_ms,
+                "requested_timeout_ms": requested_timeout_ms,
+                "effective_timeout_ms": effective_timeout_ms,
+                "clamped": clamped,
+            }),
+        );
+    }
+}
+
+fn sleep_wait_backoff(polls: u64, deadline: Instant) {
+    let idx = usize::try_from(polls.saturating_sub(1))
+        .unwrap_or(usize::MAX)
+        .min(HM_WAIT_POLL_BACKOFF_MS.len() - 1);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let step = Duration::from_millis(HM_WAIT_POLL_BACKOFF_MS[idx]).min(remaining);
+    if !step.is_zero() {
+        std::thread::sleep(step);
+    }
+}
+
+/// `hm events [--since <cursor>] [--limit <n>]`
+/// Reuses existing read-classified `herdr_since` (local MCP or cross-device
+/// tailnet/Edge) and returns a bounded page + `next_cursor`.
+pub(super) fn handle_events(
+    rest: &[String],
+    on_device: Option<&str>,
+    fmt: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    run_events(rest, on_device, fmt, ctx).unwrap_or_else(|e| e)
+}
+
+fn run_events(
+    rest: &[String],
+    on_device: Option<&str>,
+    fmt: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> Result<HmResponse, HmResponse> {
+    const USAGE: &str = "Usage: hm events [--since <cursor>] [--limit <n>]";
+    let mut s = FlagScanner::new("events", rest, on_device, USAGE, fmt);
+    let mut since: Option<u64> = None;
+    let mut limit: Option<usize> = None;
+    while let Some(arg) = s.cur() {
+        if let Some(v) = s.value(
+            &["--since"],
+            since.is_some(),
+            "'--since' requires a non-negative integer cursor",
+        )? {
+            since = Some(parse_u64_flag("events", "--since", v, 0, u64::MAX, fmt)?);
+            continue;
+        }
+        if s.usize_opt("--limit", &mut limit, HM_EVENTS_MAX_LIMIT)? {
+            continue;
+        }
+        return Err(s.usage_err(
+            on_device,
+            format!(
+                "unexpected argument '{}' for 'hm events'",
+                sanitize_for_message(arg)
+            ),
+        ));
+    }
+
+    let since = since.unwrap_or(0);
+    let limit = limit.unwrap_or(HM_EVENTS_DEFAULT_LIMIT);
+    let tool_args = Map::from_iter([("cursor".to_owned(), json!(since))]);
+
+    if let Some(dev) = on_device {
+        let selector = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+        let (cfg, target_device) = resolve_enrolled_target_device(
+            "events",
+            &selector,
+            None,
+            "events",
+            None,
+            &selector.normalized_device,
+            fmt,
+            ctx,
+        )?;
+        let (mut raw, route) = execute_remote_readonly_tool_call(
+            "events",
+            &target_device.device_id,
+            cfg,
+            &selector,
+            &target_device,
+            "herdr_since",
+            tool_args,
+            fmt,
+            ctx,
+        )?;
+        if raw.get("ok").and_then(Value::as_bool) == Some(true) {
+            project_events_page(&mut raw, since, limit);
+        }
+        attach_remote_audit_metadata(&mut raw, cfg, &selector, &target_device, &route);
+        return Ok(project_tool_response(
+            "events",
+            Some(&target_device.device_id),
+            raw,
+            fmt,
+        ));
+    }
+
+    if ctx
+        .backend_selection
+        .as_ref()
+        .is_some_and(|sel| sel.backend == RuntimeBackend::HerdrCore)
+        && ctx.daily.local_mcp_override.is_none()
+    {
+        let raw = runtime_adapter::unsupported_capability_error(
+            RuntimeBackend::HerdrCore,
+            "herdr_since",
+            "events_subscribe",
+        );
+        return Ok(project_tool_response("events", None, raw, fmt));
+    }
+
+    let override_ep = ctx
+        .daily
+        .local_mcp_override
+        .as_ref()
+        .map(|(e, t)| (e.as_str(), t.as_str()));
+    let mut raw =
+        local_agent_cli::dispatch_local_public_tool_for_hm("herdr_since", tool_args, override_ep);
+    if raw.get("ok").and_then(Value::as_bool) == Some(true) {
+        project_events_page(&mut raw, since, limit);
+    }
+    Ok(project_tool_response(
+        "events",
+        None,
+        sanitize_context_sockets(raw, ctx),
+        fmt,
+    ))
+}
+
+fn project_events_page(raw: &mut Value, since: u64, limit: usize) {
+    let Some(obj) = raw.as_object_mut() else {
+        return;
+    };
+    let digest_cursor = obj.get("cursor").and_then(Value::as_u64).unwrap_or(since);
+    let mut events = obj
+        .get("events")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let total_events = events.len();
+    let truncated = total_events > limit;
+    if truncated {
+        events.truncate(limit);
+    }
+    let next_cursor = if truncated {
+        events
+            .last()
+            .and_then(|ev| ev.get("cursor").and_then(Value::as_u64))
+            .unwrap_or(digest_cursor)
+    } else {
+        digest_cursor
+    };
+    obj.insert("since".to_owned(), json!(since));
+    obj.insert("limit".to_owned(), json!(limit));
+    obj.insert("cursor".to_owned(), json!(digest_cursor));
+    obj.insert("next_cursor".to_owned(), json!(next_cursor));
+    obj.insert("event_count".to_owned(), json!(events.len()));
+    obj.insert("total_events".to_owned(), json!(total_events));
+    obj.insert("truncated".to_owned(), json!(truncated));
+    obj.insert("events".to_owned(), Value::Array(events));
+    obj.insert("delivery_state".to_owned(), json!("delivered"));
+}
+
+/// `hm put <terminal> <file>`
+/// Validates `<file>` through the existing `fs_security` allowed-root path gate
+/// before calling Core's `terminal.put` sidecar RPC. Cross-device is refused
+/// (`unsupported`).
+pub(super) fn handle_put(
+    rest: &[String],
+    on_device: Option<&str>,
+    fmt: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    run_put(rest, on_device, fmt, ctx).unwrap_or_else(|e| e)
+}
+
+fn run_put(
+    rest: &[String],
+    on_device: Option<&str>,
+    fmt: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> Result<HmResponse, HmResponse> {
+    const USAGE: &str =
+        "Usage: hm put <target> <file> [--endpoint <alias>] [--expected-generation <gen>]";
+    let mut s = FlagScanner::new("put", rest, on_device, USAGE, fmt);
+    let (mut endpoint_flag, mut expected_gen) = (None, None);
+    let mut pos = Vec::new();
+    while let Some(arg) = s.cur() {
+        if arg == "--" {
+            pos.extend(rest[s.i + 1..].iter().cloned());
+            break;
+        }
+        if let Some(val) = s.value(
+            &["--endpoint"],
+            endpoint_flag.is_some(),
+            "'--endpoint' requires an endpoint alias",
+        )? {
+            endpoint_flag = Some(parse_endpoint_flag("put", val, fmt)?);
+            continue;
+        }
+        if let Some(val) = s.value(
+            &["--expected-generation"],
+            expected_gen.is_some(),
+            "'--expected-generation' requires a value",
+        )? {
+            expected_gen = Some(parse_expected_generation_flag("put", val, fmt)?);
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(s.usage_err(
+                on_device,
+                format!(
+                    "unknown option '{}' for 'hm put'",
+                    sanitize_for_message(arg)
+                ),
+            ));
+        }
+        pos.push(arg.to_owned());
+        s.i += 1;
+    }
+
+    let (raw_target, raw_file) = match pos.as_slice() {
+        [t, f] => (t.as_str(), f.as_str()),
+        _ => return Err(s.usage_err(on_device, "'hm put' requires <target> <file>")),
+    };
+    if raw_file.trim().is_empty() {
+        return Err(s.usage_err(
+            Some(raw_target),
+            "'hm put' requires a non-empty <file> path",
+        ));
+    }
+
+    let target = match parse_single_target_maybe_remote(
+        "put",
+        raw_target,
+        on_device,
+        endpoint_flag.as_deref(),
+        ctx,
+        fmt,
+    )? {
+        SingleTargetDispatch::Local(target) => target,
+        SingleTargetDispatch::Remote(remote) => {
+            return Ok(cross_device_unsupported_response(
+                "put",
+                &remote.device,
+                Some(&remote.local_target),
+                remote.target_namespace,
+                endpoint_flag.as_deref(),
+                &remote.canonical_target,
+                fmt,
+            ));
+        }
+    };
+    if !is_core_local_target(&target) {
+        return Ok(local_write_unsupported_response(
+            "put",
+            Some(target.raw()),
+            local_target_namespace(&target),
+            fmt,
+        ));
+    }
+    check_readonly_for_hm(
+        "put",
+        Some(target.raw()),
+        "herdr_mcp.terminal.put",
+        "core",
+        fmt,
+    )?;
+
+    let sock = core_socket_from_context("put", Some(target.raw()), ctx, fmt)?;
+    let store = ctx.open_state_store().map_err(|e| {
+        state_store_unavailable_response("put", Some(target.raw()), "core", &e, fmt)
+    })?;
+    let snap = core_topology::fs_snapshot_with_store(&HerdrCoreClient::new(sock), &store).map_err(
+        |e| {
+            project_tool_response(
+                "put",
+                Some(target.raw()),
+                sanitize_context_sockets(e, ctx),
+                fmt,
+            )
+        },
+    )?;
+    let managed =
+        fs_security::validate_existing_validated(&snap, raw_file).map_err(|mut err| {
+            stamp_defaults(&mut err, "core");
+            if let Some(obj) = err.as_object_mut() {
+                obj.entry("delivery_state".to_owned())
+                    .or_insert_with(|| json!("not_delivered"));
+            }
+            project_tool_response(
+                "put",
+                Some(target.raw()),
+                sanitize_context_sockets(err, ctx),
+                fmt,
+            )
+        })?;
+
+    let file_name = managed
+        .resolved
+        .file_name()
+        .and_then(OsStr::to_str)
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            err_resp(
+                "put",
+                Some(target.raw()),
+                "invalid_argument",
+                "core",
+                "put source path must have a valid UTF-8 file name",
+                fmt,
+            )
+        })?;
+
+    let bytes = read_validated_put_file(&managed.real)
+        .map_err(|(code, msg)| err_resp("put", Some(target.raw()), code, "core", msg, fmt))?;
+
+    let mut params = Map::new();
+    target.insert_into_params(&mut params);
+    params.insert("backend_instance".to_owned(), json!(CORE_BUILTIN_ALIAS));
+    if let Some(expected) = expected_gen {
+        params.insert("expected_generation".to_owned(), json!(expected));
+    }
+    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+    let raw = core_terminal::handle_put(
+        &ctx.core_config,
+        &params,
+        file_name,
+        &bytes,
+        &managed.root,
+        deadline,
+    );
+    Ok(project_tool_response(
+        "put",
+        Some(target.raw()),
+        sanitize_context_sockets(raw, ctx),
+        fmt,
+    ))
+}
+
+fn read_validated_put_file(real_path: &Path) -> Result<Vec<u8>, (&'static str, String)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(real_path)
+        .map_err(|e| ("read_failed", format!("cannot open put source file: {e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ("read_failed", format!("cannot stat put source file: {e}")))?;
+    if !meta.is_file() {
+        return Err((
+            "path_not_file",
+            "put source must be a regular file".to_owned(),
+        ));
+    }
+    let max_bytes = core_terminal::CORE_TERMINAL_PUT_MAX_BYTES;
+    if meta.len() > max_bytes as u64 {
+        return Err((
+            "file_too_large",
+            format!("put source exceeds Core terminal.put limit of {max_bytes} bytes"),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(max_bytes));
+    let cap = u64::try_from(max_bytes + 1).unwrap_or(u64::MAX);
+    file.take(cap)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ("read_failed", format!("cannot read put source file: {e}")))?;
+    if bytes.len() > max_bytes {
+        return Err((
+            "file_too_large",
+            format!("put source exceeds Core terminal.put limit of {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// `hm kill <terminal> [--confirm]`
+/// Ends only herdr-mcp-created terminals carrying a durable creation receipt
+/// (B4 Core / B7 tmux). Any unreceipted terminal fails closed with
+/// `creation_receipt_missing`. Cross-device is refused (`unsupported`).
+pub(super) fn handle_kill(
+    rest: &[String],
+    on_device: Option<&str>,
+    fmt: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    run_kill(rest, on_device, fmt, ctx).unwrap_or_else(|e| e)
+}
+
+fn run_kill(
+    rest: &[String],
+    on_device: Option<&str>,
+    fmt: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> Result<HmResponse, HmResponse> {
+    const USAGE: &str =
+        "Usage: hm kill <target> [--confirm] [--endpoint <alias>] [--expected-generation <gen>]";
+    let mut s = FlagScanner::new("kill", rest, on_device, USAGE, fmt);
+    let (mut endpoint_flag, mut expected_gen) = (None, None);
+    let (mut confirm, mut pos) = (false, Vec::new());
+    while let Some(arg) = s.cur() {
+        if arg == "--" {
+            pos.extend(rest[s.i + 1..].iter().cloned());
+            break;
+        }
+        if s.bool_flag("--confirm", &mut confirm)? {
+            continue;
+        }
+        if let Some(val) = s.value(
+            &["--endpoint"],
+            endpoint_flag.is_some(),
+            "'--endpoint' requires an endpoint alias",
+        )? {
+            endpoint_flag = Some(parse_endpoint_flag("kill", val, fmt)?);
+            continue;
+        }
+        if let Some(val) = s.value(
+            &["--expected-generation"],
+            expected_gen.is_some(),
+            "'--expected-generation' requires a value",
+        )? {
+            expected_gen = Some(parse_expected_generation_flag("kill", val, fmt)?);
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(s.usage_err(
+                on_device,
+                format!(
+                    "unknown option '{}' for 'hm kill'",
+                    sanitize_for_message(arg)
+                ),
+            ));
+        }
+        pos.push(arg.to_owned());
+        s.i += 1;
+    }
+
+    let raw_target = match pos.as_slice() {
+        [t] => t.as_str(),
+        [] => return Err(s.usage_err(on_device, "'hm kill' requires a terminal target")),
+        _ => return Err(s.usage_err(on_device, "too many positional arguments for 'hm kill'")),
+    };
+
+    let target = match parse_single_target_maybe_remote(
+        "kill",
+        raw_target,
+        on_device,
+        endpoint_flag.as_deref(),
+        ctx,
+        fmt,
+    )? {
+        SingleTargetDispatch::Local(target) => target,
+        SingleTargetDispatch::Remote(remote) => {
+            return Ok(cross_device_unsupported_response(
+                "kill",
+                &remote.device,
+                Some(&remote.local_target),
+                remote.target_namespace,
+                endpoint_flag.as_deref(),
+                &remote.canonical_target,
+                fmt,
+            ));
+        }
+    };
+
+    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+    if is_core_local_target(&target) {
+        check_readonly_for_hm(
+            "kill",
+            Some(target.raw()),
+            TERMINAL_KILL_METHOD,
+            "core",
+            fmt,
+        )?;
+        core_socket_from_context("kill", Some(target.raw()), ctx, fmt)?;
+        let mut store = ctx.open_state_store().map_err(|e| {
+            state_store_unavailable_response("kill", Some(target.raw()), "core", &e, fmt)
+        })?;
+        let mut params = Map::new();
+        target.insert_into_params(&mut params);
+        params.insert("backend_instance".to_owned(), json!(CORE_BUILTIN_ALIAS));
+        if let Some(expected) = expected_gen {
+            params.insert("expected_generation".to_owned(), json!(expected));
+        }
+        let raw = core_terminal::handle_kill(&ctx.core_config, &mut store, &params, deadline);
+        return Ok(project_tool_response(
+            "kill",
+            Some(target.raw()),
+            sanitize_context_sockets(raw, ctx),
+            fmt,
+        ));
+    }
+
+    if local_target_namespace(&target) == "tmux" {
+        check_readonly_for_hm(
+            "kill",
+            Some(target.raw()),
+            TERMINAL_KILL_METHOD,
+            "tmux",
+            fmt,
+        )?;
+        ensure_local_config_loaded("kill", Some(target.raw()), ctx, fmt)?;
+        let tmux_bin = match ctx.tmux_bin_override.clone() {
+            Some(bin) => bin,
+            None => tmux_terminal::resolve_tmux_binary().map_err(|err| {
+                project_tool_response(
+                    "kill",
+                    Some(target.raw()),
+                    err.into_json(TERMINAL_KILL_METHOD),
+                    fmt,
+                )
+            })?,
+        };
+        let mut store = ctx.open_state_store().map_err(|e| {
+            state_store_unavailable_response("kill", Some(target.raw()), "tmux", &e, fmt)
+        })?;
+        let mut params = Map::new();
+        target.insert_into_params(&mut params);
+        if let Some(ep) = endpoint_flag {
+            params.insert("backend_instance".to_owned(), json!(ep));
+        }
+        if let Some(expected) = expected_gen {
+            params.insert("expected_generation".to_owned(), json!(expected));
+        }
+        let raw =
+            tmux_terminal::handle_kill(&ctx.terminals, &tmux_bin, &mut store, &params, deadline);
+        return Ok(project_tool_response(
+            "kill",
+            Some(target.raw()),
+            sanitize_context_sockets(raw, ctx),
+            fmt,
+        ));
+    }
+
+    Ok(local_write_unsupported_response(
+        "kill",
+        Some(target.raw()),
+        local_target_namespace(&target),
+        fmt,
+    ))
 }
 
 fn render_file_mutation_text(kind: &str, metric: &str, payload: &Value) -> String {
