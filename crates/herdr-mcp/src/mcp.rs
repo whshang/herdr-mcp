@@ -1631,23 +1631,8 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
         && let Some(method) = arguments.get("method").and_then(Value::as_str)
     {
         let normalized_params = herdr_call_params.as_ref().unwrap_or(&Value::Null);
-        let terminals = if crate::progressive_skills::is_terminal_readonly_method(method) {
-            context
-                .admitted_config
-                .and_then(|cfg| cfg.read_only_config().ok())
-                .or_else(|| {
-                    crate::paths::RuntimePaths::discover()
-                        .ok()
-                        .and_then(|paths| {
-                            crate::config::Config::read_only_for_instance(
-                                &paths.config_file,
-                                &paths.instance,
-                            )
-                            .ok()
-                            .map(|(cfg, _)| cfg)
-                        })
-                })
-                .map(|cfg| cfg.terminals)
+        let terminals = if crate::progressive_skills::is_terminal_namespace_method(method) {
+            crate::terminal_router::load_terminals(context.admitted_config)
         } else {
             None
         };
@@ -2522,7 +2507,8 @@ fn admitted_tool_output(
                     crate::runtime_adapter::herdr_core_methods(client, query)
                 }
                 crate::runtime_adapter::PublicToolRoute::None(_) => {
-                    crate::runtime_adapter::none_backend_methods(query)
+                    let terminals = crate::terminal_router::load_terminals(context.admitted_config);
+                    crate::runtime_adapter::none_backend_methods(query, terminals.as_ref())
                 }
                 crate::runtime_adapter::PublicToolRoute::Tui(_) => native_tools::methods(query),
             }

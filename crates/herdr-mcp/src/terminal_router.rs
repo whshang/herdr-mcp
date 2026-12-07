@@ -116,6 +116,10 @@ fn provider_capabilities_json(kind: TerminalBackendKind, available: bool) -> Val
     Value::Object(map)
 }
 
+pub(crate) fn provider_supports(kind: TerminalBackendKind, capability: &str) -> bool {
+    provider_capabilities_json(kind, true).get(capability) == Some(&json!("supported"))
+}
+
 struct ProviderEntry {
     kind: TerminalBackendKind,
     instance: String,
@@ -1017,6 +1021,22 @@ pub fn terminal_remote_read_admission_check(
 // Entry points
 // ---------------------------------------------------------------------------
 
+fn unselected_write_refusal(backend: Option<crate::config::RuntimeBackend>, method: &str) -> Value {
+    if backend == Some(crate::config::RuntimeBackend::None) {
+        crate::runtime_adapter::terminal_runtime_not_configured_error(method)
+    } else {
+        terminal_write_refusal(method)
+    }
+}
+
+fn none_terminal_refusal(
+    terminals: &TerminalsConfig,
+    method: &str,
+    params: &Value,
+) -> Option<Value> {
+    crate::runtime_adapter::none_terminal_endpoint_admission(terminals, method, params).err()
+}
+
 fn terminal_readonly_call_for_caller(
     admitted_config: Option<&AdmittedBackendConfig>,
     backend: Option<crate::config::RuntimeBackend>,
@@ -1030,11 +1050,8 @@ fn terminal_readonly_call_for_caller(
     };
     let effective_backend = backend.unwrap_or(config.runtime_backend);
     let (core_config, tui_config) = if effective_backend == crate::config::RuntimeBackend::None {
-        if !crate::runtime_adapter::explicit_registered_tmux_or_rex_target(
-            &config.terminals,
-            params,
-        ) {
-            return crate::runtime_adapter::terminal_runtime_not_configured_error(method);
+        if let Some(refusal) = none_terminal_refusal(&config.terminals, method, params) {
+            return refusal;
         }
         (CoreEndpointConfig::Disabled, TuiEndpointConfig::Disabled)
     } else {
@@ -1161,9 +1178,6 @@ fn terminal_write_call(
     method: &str,
     params: &Value,
 ) -> Value {
-    if backend == Some(crate::config::RuntimeBackend::None) {
-        return crate::runtime_adapter::terminal_runtime_not_configured_error(method);
-    }
     let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
     let Some(object) = params.as_object() else {
         return router_error_json(
@@ -1175,21 +1189,23 @@ fn terminal_write_call(
     if let Err(err) = reject_cross_machine(object) {
         return router_error_json(method, err.code, err.message);
     }
-
     if method == TERMINAL_RUN_METHOD {
         let alias = match optional_endpoint_alias(object, "backend_instance") {
             Ok(alias) => alias,
             Err(err) => return router_error_json(method, err.code, err.message),
         };
+        // Unselected calls never read config; `none` reports the backend refusal.
         let Some(alias) = alias else {
-            return terminal_write_refusal(method);
+            return unselected_write_refusal(backend, method);
         };
         let config = match load_config(admitted_config) {
             Ok(config) => config,
             Err(error) => return router_error_json(method, "config_load_failed", error),
         };
-        if config.runtime_backend == crate::config::RuntimeBackend::None {
-            return crate::runtime_adapter::terminal_runtime_not_configured_error(method);
+        if backend.unwrap_or(config.runtime_backend) == crate::config::RuntimeBackend::None
+            && let Some(refusal) = none_terminal_refusal(&config.terminals, method, params)
+        {
+            return refusal;
         }
         if alias == CORE_BUILTIN_ALIAS {
             let core_config = resolve_builtin_core_config(&config);
@@ -1249,18 +1265,27 @@ fn terminal_write_call(
             .get("expected_generation")
             .is_some_and(|v| !v.is_null());
     if !has_any_selector {
-        return terminal_write_refusal(method);
+        return unselected_write_refusal(backend, method);
     }
 
     let config = match load_config(admitted_config) {
         Ok(config) => config,
         Err(error) => return router_error_json(method, "config_load_failed", error),
     };
-    if config.runtime_backend == crate::config::RuntimeBackend::None {
-        return crate::runtime_adapter::terminal_runtime_not_configured_error(method);
+    let effective_backend = backend.unwrap_or(config.runtime_backend);
+    if effective_backend == crate::config::RuntimeBackend::None
+        && let Some(refusal) = none_terminal_refusal(&config.terminals, method, params)
+    {
+        return refusal;
     }
-    let core_config = resolve_builtin_core_config(&config);
-    let tui_config = resolve_builtin_tui_config();
+    let (core_config, tui_config) = if effective_backend == crate::config::RuntimeBackend::None {
+        (CoreEndpointConfig::Disabled, TuiEndpointConfig::Disabled)
+    } else {
+        (
+            resolve_builtin_core_config(&config),
+            resolve_builtin_tui_config(),
+        )
+    };
     match discriminate_single_route(&config.terminals, &core_config, &tui_config, object) {
         Ok(SingleRoute::Core) => {
             let mut store = match core_terminal::open_default_state_store() {
@@ -1598,6 +1623,14 @@ pub(crate) fn terminal_readonly_call_with_access_and_deadline(
             format!("unsupported terminal method '{method}'"),
         ),
     }
+}
+
+pub(crate) fn load_terminals(
+    admitted_config: Option<&AdmittedBackendConfig>,
+) -> Option<TerminalsConfig> {
+    load_config(admitted_config)
+        .ok()
+        .map(|config| config.terminals)
 }
 
 pub(crate) fn load_config(
@@ -9014,6 +9047,7 @@ mod tests {
         tag: &str,
         alias: &str,
         socket_path: &std::path::Path,
+        backend: crate::config::RuntimeBackend,
     ) -> (
         std::path::PathBuf,
         AdmittedBackendConfig,
@@ -9039,7 +9073,10 @@ mod tests {
         std::fs::create_dir_all(&state_dir).unwrap();
         std::fs::create_dir_all(&work_dir).unwrap();
         let config_path = root.join("config.json");
-        let mut cfg = Config::default();
+        let mut cfg = Config {
+            runtime_backend: backend,
+            ..Config::default()
+        };
         cfg.terminals
             .rex
             .insert(alias.to_owned(), socket_path.to_string_lossy().into_owned());
@@ -9074,6 +9111,378 @@ mod tests {
             .collect()
     }
 
+    /// `runtime.backend=none` + one explicitly registered Rex endpoint, driven
+    /// through the public `herdr_call` tools/call entrypoint: bare list/search
+    /// fan out over that endpoint only (no built-in Core/TUI entries),
+    /// `run`/`send` keep their receipt and request-ledger path, and legacy pane
+    /// tools plus `core:` targets stay refused.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn none_backend_serves_registered_rex_endpoint_through_mcp_tools_call() {
+        let _env_guard = crate::test_env::lock();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(B5MockRexState::new()));
+        let server = b5_start_stateful_mock_rex(std::sync::Arc::clone(&state)).await;
+        let (root, admitted, state_dir, work_dir) = b5_setup_env(
+            "nonemcp",
+            "rex-work",
+            &server.socket_path,
+            crate::config::RuntimeBackend::None,
+        );
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::state_store::StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        let client = crate::herdr::HerdrClient::detached();
+        let cache = crate::state_cache::EventCache::detached();
+        let exec = crate::exec_sessions::ExecRegistry::new(root.join("exec")).unwrap();
+        let prompt =
+            crate::prompt::PromptRegistry::with_store_only(std::sync::Arc::clone(&state_store));
+        let skill = crate::skill::SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::config::RuntimeBackend::None,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let ctx = crate::mcp::RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("ws-none"),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        };
+        let call = |id: u64, tool: &str, arguments: Value| -> Value {
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments},
+            });
+            let response = crate::mcp::handle(&request, &ctx).unwrap();
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+        let call_terminal = |id: u64, method: &str, key: &str, params: Value| -> Value {
+            call(
+                id,
+                "herdr_call",
+                json!({"method": method, "client_request_id": key, "params": params}),
+            )
+        };
+
+        // 1. Bare list/search reach the registered rex endpoint and nothing else.
+        let listed = call_terminal(1, TERMINAL_LIST_METHOD, "rnn-list-0001", json!({}));
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        assert_eq!(listed["runtime"], json!("rex"), "{listed}");
+        assert_eq!(listed["partial_failures"], json!(0), "{listed}");
+        let entries = listed["terminals"].as_array().expect("terminals array");
+        assert!(!entries.is_empty(), "{listed}");
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry["backend_kind"] == json!("rex")),
+            "no built-in entries under none: {listed}"
+        );
+        let endpoints = listed["endpoints"].as_array().expect("endpoints array");
+        assert_eq!(endpoints.len(), 1, "{listed}");
+        assert_eq!(endpoints[0]["backend_instance"], json!("rex-work"));
+        assert_eq!(endpoints[0]["ok"], json!(true), "{listed}");
+
+        let searched = call_terminal(
+            2,
+            TERMINAL_SEARCH_METHOD,
+            "rnn-search-0001",
+            json!({"query": "canned"}),
+        );
+        assert_eq!(searched["ok"], json!(true), "{searched}");
+        assert_eq!(searched["runtime"], json!("rex"), "{searched}");
+        assert_eq!(searched["searched_panes"], json!(1), "{searched}");
+        assert_eq!(searched["errors"], json!([]), "{searched}");
+
+        // 2. `run` then `send` to the runtime-owned block keep receipts + ledger.
+        let created = call_terminal(
+            3,
+            TERMINAL_RUN_METHOD,
+            "rnn-run-0001",
+            json!({
+                "backend_instance": "rex-work",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+                "label": "none-owned",
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(created["delivery_state"], json!("delivered"), "{created}");
+        assert_eq!(created["receipt_state"], json!("sent"), "{created}");
+        assert_eq!(created["receipt_recorded"], json!(true), "{created}");
+        let terminal_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+
+        let sent = call_terminal(
+            4,
+            TERMINAL_SEND_METHOD,
+            "rnn-send-0001",
+            json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+                "text": "none-backend-send\n",
+            }),
+        );
+        assert_eq!(sent["ok"], json!(true), "{sent}");
+        assert_eq!(sent["delivery_state"], json!("delivered"), "{sent}");
+        assert_eq!(sent["receipt_state"], json!("sent"), "{sent}");
+        assert_eq!(sent["write_receipt"]["state"], json!("sent"), "{sent}");
+
+        // 3. The capability catalog reports exactly what routing serves: the same
+        //    admission decision with the same registered inventory. A Rex-only
+        //    registry serves list/read/search/run/send but never keys/kill.
+        let methods_catalog = call(5, "herdr_methods", json!({"query": "terminal."}));
+        assert_eq!(methods_catalog["ok"], json!(true), "{methods_catalog}");
+        let method_row = |method: &str| -> Value {
+            methods_catalog["methods"]
+                .as_array()
+                .expect("methods array")
+                .iter()
+                .find(|row| row["method"] == json!(method))
+                .unwrap_or_else(|| panic!("missing {method} in catalog: {methods_catalog}"))
+                .clone()
+        };
+        for servable_method in [
+            TERMINAL_LIST_METHOD,
+            TERMINAL_READ_METHOD,
+            TERMINAL_SEARCH_METHOD,
+            TERMINAL_RUN_METHOD,
+            TERMINAL_SEND_METHOD,
+        ] {
+            let row = method_row(servable_method);
+            assert_eq!(row["servable"], json!(true), "{servable_method}: {row}");
+            assert_eq!(
+                row["blocked_on_backend"],
+                json!(false),
+                "{servable_method}: {row}"
+            );
+        }
+        for unsupported_method in [TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD] {
+            let row = method_row(unsupported_method);
+            assert_eq!(row["servable"], json!(false), "{unsupported_method}: {row}");
+            assert_eq!(
+                row["blocked_on_backend"],
+                json!(true),
+                "{unsupported_method}: {row}"
+            );
+        }
+
+        // 4. Legacy pane tools stay on the `none` refusal through the public tool.
+        let legacy = call(6, "herdr_prompt", json!({"target": "pi", "text": "hi"}));
+        assert_eq!(legacy["ok"], json!(false), "{legacy}");
+        assert_eq!(
+            legacy["code"],
+            json!(crate::runtime_adapter::TERMINAL_RUNTIME_NOT_CONFIGURED_CODE),
+            "{legacy}"
+        );
+
+        // 5. Ordering: an unselected write fails closed before any config read, so
+        //    an unreadable config still yields the pre-existing refusal — plain
+        //    `write_refused`, or the backend refusal when `none` is named.
+        let unreadable_config = root.join("unreadable-config.json");
+        std::fs::write(&unreadable_config, "not json {{{").unwrap();
+        let unreadable = AdmittedBackendConfig::from_parts(
+            unreadable_config,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+        for (label, mode, expected) in [
+            ("plain", None, "write_refused"),
+            (
+                "none",
+                Some(crate::config::RuntimeBackend::None),
+                crate::runtime_adapter::TERMINAL_RUNTIME_NOT_CONFIGURED_CODE,
+            ),
+        ] {
+            let refusal = terminal_namespace_call_for_caller_with_backend(
+                Some(&unreadable),
+                mode,
+                TERMINAL_SEND_METHOD,
+                &json!({}),
+                false,
+            );
+            assert_eq!(refusal["code"], json!(expected), "{label}: {refusal}");
+        }
+
+        // 6. Catalog capability is per endpoint: a tmux endpoint advertises
+        //    keys/kill, a Rex-only registry never does, and a reserved alias
+        //    cannot make a verb look servable.
+        let mut rex_only = admitted.read_only_config().unwrap().terminals;
+        assert!(crate::runtime_adapter::none_terminal_method_servable(
+            TERMINAL_SEND_METHOD,
+            Some(&rex_only)
+        ));
+        assert!(!crate::runtime_adapter::none_terminal_method_servable(
+            TERMINAL_KEYS_METHOD,
+            Some(&rex_only)
+        ));
+        rex_only
+            .tmux
+            .insert("tmux-work".to_owned(), "/absent-tmux.sock".to_owned());
+        for method in [TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD] {
+            assert!(
+                crate::runtime_adapter::none_terminal_method_servable(method, Some(&rex_only)),
+                "mixed inventory must advertise {method}"
+            );
+        }
+        // Colliding aliases (same name in tmux and rex) are ambiguous for routed
+        // calls, yet the catalog must keep bare list/search servable.
+        let mut colliding = crate::config::TerminalsConfig::default();
+        colliding
+            .tmux
+            .insert("dup".to_owned(), "/absent-tmux.sock".to_owned());
+        colliding
+            .rex
+            .insert("dup".to_owned(), "/absent-rex.sock".to_owned());
+        let colliding_catalog = crate::runtime_adapter::none_backend_methods("", Some(&colliding));
+        let colliding_row = |method: &str| -> Value {
+            colliding_catalog["methods"]
+                .as_array()
+                .expect("methods array")
+                .iter()
+                .find(|row| row["method"] == json!(method))
+                .unwrap_or_else(|| panic!("missing {method}: {colliding_catalog}"))
+                .clone()
+        };
+        for bare_method in [TERMINAL_LIST_METHOD, TERMINAL_SEARCH_METHOD] {
+            assert_eq!(
+                colliding_row(bare_method)["servable"],
+                json!(true),
+                "{bare_method}: {colliding_catalog}"
+            );
+        }
+        assert_eq!(
+            colliding_row(TERMINAL_RUN_METHOD)["servable"],
+            json!(false),
+            "{colliding_catalog}"
+        );
+
+        let mut reserved_only = crate::config::TerminalsConfig::default();
+        reserved_only
+            .rex
+            .insert("core".to_owned(), "/absent-rex.sock".to_owned());
+        assert!(!crate::runtime_adapter::none_terminal_method_servable(
+            TERMINAL_RUN_METHOD,
+            Some(&reserved_only)
+        ));
+
+        // 7. Built-in `core:`/`tui:` selections are still not implicit under none.
+        for (id, target) in [(7_u64, "core:t1"), (8, "tui:w1:p1")] {
+            let read = call_terminal(
+                id,
+                TERMINAL_READ_METHOD,
+                &format!("rnn-read-{id}"),
+                json!({"target": target}),
+            );
+            assert_eq!(read["ok"], json!(false), "{target}: {read}");
+            assert_eq!(
+                read["code"],
+                json!(crate::runtime_adapter::TERMINAL_RUNTIME_NOT_CONFIGURED_CODE),
+                "{target}: {read}"
+            );
+        }
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `runtime.backend=none` + a rex target that is not registered: refused
+    /// through the same admission point, with zero backend frames.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn none_backend_refuses_unregistered_rex_target_with_zero_calls() {
+        let _env_guard = crate::test_env::lock();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(B5MockRexState::new()));
+        let server = b5_start_stateful_mock_rex(std::sync::Arc::clone(&state)).await;
+        let (root, admitted, state_dir, work_dir) = b5_setup_env(
+            "noneref",
+            "rex-work",
+            &server.socket_path,
+            crate::config::RuntimeBackend::None,
+        );
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let frames_before = server.received.lock().unwrap().len();
+
+        // Unknown alias: refused by the shared admission check.
+        let ghost_run = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "ghost",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(ghost_run["ok"], json!(false), "{ghost_run}");
+        assert_eq!(
+            ghost_run["code"],
+            json!(crate::runtime_adapter::TERMINAL_RUNTIME_NOT_CONFIGURED_CODE),
+            "{ghost_run}"
+        );
+
+        // Registered endpoint socket, but the request names an alias that is
+        // not registered: still refused before any backend work.
+        let ghost_send = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({
+                "backend_instance": "ghost",
+                "target": format!(
+                    "rex:{}/{}",
+                    crate::rex_terminal::mock::SESSION_ID,
+                    "block:11111111-1111-7111-8111-111111111111"
+                ),
+                "text": "never-delivered\n",
+            }),
+        );
+        assert_eq!(ghost_send["ok"], json!(false), "{ghost_send}");
+        assert_eq!(
+            ghost_send["code"],
+            json!(crate::runtime_adapter::TERMINAL_RUNTIME_NOT_CONFIGURED_CODE),
+            "{ghost_send}"
+        );
+        assert_eq!(
+            ghost_send["delivery_state"],
+            json!("not_delivered"),
+            "{ghost_send}"
+        );
+
+        assert_eq!(
+            server.received.lock().unwrap().len(),
+            frames_before,
+            "refused requests must touch zero backend frames"
+        );
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Rex ①: Same attach connection verifies endpoint generation + block identity
     /// before writing; three-state receipt (`sent` / `not_sent` / `unknown`);
     /// unconditional Rex `send` requires explicit `backend_instance` and refuses `if`.
@@ -9083,8 +9492,12 @@ mod tests {
         let _env_guard = crate::test_env::lock();
         let state = std::sync::Arc::new(std::sync::Mutex::new(B5MockRexState::new()));
         let server = b5_start_stateful_mock_rex(std::sync::Arc::clone(&state)).await;
-        let (root, admitted, state_dir, work_dir) =
-            b5_setup_env("r1", "rex-work", &server.socket_path);
+        let (root, admitted, state_dir, work_dir) = b5_setup_env(
+            "r1",
+            "rex-work",
+            &server.socket_path,
+            crate::config::RuntimeBackend::Tui,
+        );
         let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
 
@@ -9287,8 +9700,12 @@ mod tests {
         let _env_guard = crate::test_env::lock();
         let state = std::sync::Arc::new(std::sync::Mutex::new(B5MockRexState::new()));
         let server = b5_start_stateful_mock_rex(std::sync::Arc::clone(&state)).await;
-        let (root, admitted, state_dir, work_dir) =
-            b5_setup_env("r2", "rex-work", &server.socket_path);
+        let (root, admitted, state_dir, work_dir) = b5_setup_env(
+            "r2",
+            "rex-work",
+            &server.socket_path,
+            crate::config::RuntimeBackend::Tui,
+        );
         let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
 
@@ -9469,8 +9886,12 @@ mod tests {
         let _env_guard = crate::test_env::lock();
         let state = std::sync::Arc::new(std::sync::Mutex::new(B5MockRexState::new()));
         let server = b5_start_stateful_mock_rex(std::sync::Arc::clone(&state)).await;
-        let (root, admitted, state_dir, work_dir) =
-            b5_setup_env("r3", "rex-work", &server.socket_path);
+        let (root, admitted, state_dir, work_dir) = b5_setup_env(
+            "r3",
+            "rex-work",
+            &server.socket_path,
+            crate::config::RuntimeBackend::Tui,
+        );
         let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
 
@@ -9619,8 +10040,12 @@ mod tests {
         }
 
         let _env_guard = crate::test_env::lock();
-        let (root, admitted, state_dir, work_dir) =
-            b5_setup_env("r4live", "local-rex", &socket_path);
+        let (root, admitted, state_dir, work_dir) = b5_setup_env(
+            "r4live",
+            "local-rex",
+            &socket_path,
+            crate::config::RuntimeBackend::Tui,
+        );
         let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
 
