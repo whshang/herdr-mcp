@@ -2,9 +2,12 @@
 //!
 //! This layer mirrors Node `src/link/daemon.ts`: env config, runtime-generation
 //! manager, runtime-control loop, and the staged I/O loop. CLI `link run` loads
-//! credentials via `link::run` and calls `run_link_daemon`. This module still
-//! does not own launchd, `runtime/current`, or production cutover. Production
-//! Link remains on the Node path until later cutover gates are complete.
+//! credentials via `link::run` and calls `run_link_daemon`. An in-process host
+//! Link (P1-4C) skips the runtime-control loop and pins its generation to the
+//! running host executable, because generation hot-switching only exists for a
+//! separate `link run` owner. This module still does not own launchd,
+//! `runtime/current`, or production cutover. Production Link remains on the
+//! Node path until later cutover gates are complete.
 
 use std::collections::HashMap;
 use std::env;
@@ -245,6 +248,20 @@ pub fn read_link_daemon_config(
     })
 }
 
+/// In-process single-host Link mode (P1-4C).
+///
+/// Present only when the Link runs inside `herdr-mcp host run`. It disables the
+/// external runtime-control generation plane, pins the reported identity to the
+/// running host binary, and consults `dial_admission` on every Edge dial so a
+/// reappearing legacy split Link owner is refused before any connection opens.
+pub(crate) struct HostLinkMode {
+    /// Immutable generation of the running host binary, captured and validated
+    /// once at host startup. The in-process Link reports this, never a value it
+    /// re-derives from `runtime/current` or `runtime-control`.
+    pub(crate) generation: String,
+    pub(crate) dial_admission: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+}
+
 /// Process exit status mirroring Node daemon deliberate-stop handling.
 pub fn exit_status_for_kind(kind: LinkExitKind) -> i32 {
     match kind {
@@ -277,7 +294,7 @@ pub async fn run_link_daemon(config: LinkDaemonConfig) -> Result<i32, String> {
         wait_for_stop_signal().await;
         let _ = signal_stop_tx.send(true);
     });
-    let result = run_link_daemon_with_shutdown(config, stop_rx, None).await;
+    let result = run_link_daemon_with_shutdown(config, stop_rx, None, None).await;
     signal_task.abort();
     result.map(exit_status_for_kind)
 }
@@ -289,12 +306,14 @@ pub(crate) async fn run_link_daemon_with_shutdown(
     config: LinkDaemonConfig,
     stop_rx: watch::Receiver<bool>,
     on_transport_state: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
+    host_mode: Option<HostLinkMode>,
 ) -> Result<LinkExitKind, String> {
     run_link_daemon_with_options(
         config,
         stop_rx,
         on_transport_state,
         crate::tailnet_sync::TAILNET_FINAL_REVOCATION_SYNC_TIMEOUT,
+        host_mode,
     )
     .await
 }
@@ -304,6 +323,7 @@ async fn run_link_daemon_with_options(
     stop_rx: watch::Receiver<bool>,
     on_transport_state: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
     final_revocation_sync_timeout: std::time::Duration,
+    host_mode: Option<HostLinkMode>,
 ) -> Result<LinkExitKind, String> {
     if config.contract_epoch != LOCAL_MCP_CONTRACT_EPOCH {
         return Err(format!(
@@ -320,12 +340,24 @@ async fn run_link_daemon_with_options(
     // instead of leaving the placeholder active and tripping
     // `runtime_generation_superseded_before_dispatch` on the first remote request.
     // An explicit `HERDR_RUNTIME_GENERATION` is preserved verbatim.
-    let generation = resolve_daemon_base_generation(&config)?;
+    //
+    // An in-process host Link is different (P1-4C): it must describe the binary
+    // that is actually running, never a generation switched underneath it by
+    // `runtime/current` or `runtime-control`. Its identity is the immutable
+    // generation directory the host executable lives in.
+    let generation = match host_mode.as_ref() {
+        Some(mode) => mode.generation.clone(),
+        None => resolve_daemon_base_generation(&config)?,
+    };
 
     let base = RuntimeGenerationSpec {
         generation,
         endpoint: config.runtime_endpoint.clone(),
-        expected_runtime_version: config.runtime_version.clone(),
+        expected_runtime_version: if host_mode.is_some() {
+            Some(env!("CARGO_PKG_VERSION").to_owned())
+        } else {
+            config.runtime_version.clone()
+        },
         runtime_commit: None,
     };
     let mut manager_options = RuntimeGenerationManagerOptions::new(
@@ -347,19 +379,29 @@ async fn run_link_daemon_with_options(
         RuntimeGenerationManager::new(manager_options)
             .map_err(|error| format!("herdr-link daemon: manager config: {error:?}"))?,
     );
-    let runtime_control = RuntimeControlLoop::new(RuntimeControlLoopOptions {
-        manager: Arc::clone(&manager),
-        base: base.clone(),
-        control_path: config.runtime_control_path.clone(),
-        status_path: config.runtime_status_path.clone(),
-        poll_interval_ms: Some(config.runtime_control_poll_ms),
-        now_ms: None,
-    });
-    runtime_control
-        .initialize()
-        .await
-        .map_err(|error| format!("herdr-link daemon: runtime-control initialize: {error}"))?;
-    runtime_control.start();
+    let runtime_control = if host_mode.is_some() {
+        // Single-host control-plane decision (P1-4C): the in-process Link owns
+        // no external `runtime-control*.json` plane. Generation hot-switching
+        // exists for the separate `link run` owner and would let a control file
+        // make the host Link claim a generation the running host binary is not;
+        // the host `/health` projection is this Link's status instead.
+        None
+    } else {
+        let control = RuntimeControlLoop::new(RuntimeControlLoopOptions {
+            manager: Arc::clone(&manager),
+            base: base.clone(),
+            control_path: config.runtime_control_path.clone(),
+            status_path: config.runtime_status_path.clone(),
+            poll_interval_ms: Some(config.runtime_control_poll_ms),
+            now_ms: None,
+        });
+        control
+            .initialize()
+            .await
+            .map_err(|error| format!("herdr-link daemon: runtime-control initialize: {error}"))?;
+        control.start();
+        Some(control)
+    };
 
     let initial_health = manager.get_health().await;
     if !initial_health.healthy {
@@ -452,7 +494,14 @@ async fn run_link_daemon_with_options(
         telemetry_path,
         on_transport_state,
     };
-    let io = LinkIoLoop::production(io_config, transport, runner);
+    let io = LinkIoLoop::with_connector(
+        io_config,
+        transport,
+        runner,
+        Arc::new(super::io_loop::AdmissionGateConnector::new(
+            host_mode.and_then(|mode| mode.dial_admission),
+        )),
+    );
 
     let (sync_stop_tx, sync_stop_rx) = watch::channel(*stop_rx.borrow());
     let mut forward_rx = stop_rx.clone();
@@ -509,7 +558,7 @@ async fn run_link_daemon_with_options(
     }
 
     let mut cleanup = LinkDaemonCleanupGuard {
-        runtime_control: Some(runtime_control),
+        runtime_control,
         stop_tx: sync_stop_tx,
         stop_forward_task: Some(stop_forward_task),
         tailnet_sync_task,
@@ -780,6 +829,38 @@ fn default_prod_config_dir(env_map: &HashMap<String, String>) -> Option<PathBuf>
 
 fn new_boot_id() -> String {
     format!("boot-{}-{}", std::process::id(), system_now_ms())
+}
+
+/// Generation identity of the binary the host runs, validated once at startup.
+///
+/// Managed generations are immutable directories at
+/// `runtime/generations/rust-<content-id>/` holding the installed `herdr-mcp`
+/// image. A path is accepted only when the executable really is that directory's
+/// regular `herdr-mcp` file (not a link to somewhere else) and the directory name
+/// and parent match the managed layout. Anything else — development or test
+/// build — keeps the `local-mcp-active` placeholder identity so an unmanaged
+/// binary never claims a release generation.
+pub(crate) fn managed_host_generation(executable: &Path) -> String {
+    let Some(generation_dir) = executable.parent() else {
+        return DEFAULT_RUNTIME_GENERATION.to_owned();
+    };
+    let managed_generation = generation_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| name.starts_with("rust-") && *name != "rust-");
+    let managed_root = generation_dir
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .is_some_and(|name| name == "generations");
+    let installed_image = executable
+        .file_name()
+        .is_some_and(|name| name == "herdr-mcp" || name == "herdr-mcp.exe")
+        && std::fs::symlink_metadata(generation_dir).is_ok_and(|metadata| metadata.is_dir())
+        && std::fs::symlink_metadata(executable).is_ok_and(|metadata| metadata.is_file());
+    match managed_generation {
+        Some(generation) if managed_root && installed_image => generation.to_owned(),
+        _ => DEFAULT_RUNTIME_GENERATION.to_owned(),
+    }
 }
 
 /// Resolve the base runtime generation for a fresh daemon start.
@@ -1495,6 +1576,7 @@ mod tests {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
+            #[allow(clippy::result_large_err)]
             let callback = |_req: &Request, response: Response| {
                 let (parts, body) = response.into_parts();
                 let mut response = Response::from_parts(parts, body);
@@ -1722,6 +1804,7 @@ mod tests {
             stop_rx,
             Some(on_state),
             crate::tailnet_sync::TAILNET_FINAL_REVOCATION_SYNC_TIMEOUT,
+            None,
         ));
 
         // Wait for Link WSS to reach Online and initial tick 0 snapshot to arrive.
@@ -1912,6 +1995,7 @@ mod tests {
             stop_rx,
             Some(on_state),
             final_sync_bound,
+            None,
         ));
 
         tokio::time::timeout(
@@ -1983,6 +2067,253 @@ mod tests {
         ws_task.abort();
         http_task.abort();
         runtime.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// P1-4C: an in-process host Link must describe the generation of the binary
+    /// it runs inside. `runtime-control.json` belongs to the separate `link run`
+    /// owner and must never relabel the host's Edge hello or create a status
+    /// plane the host does not own.
+    #[tokio::test]
+    async fn host_mode_link_reports_its_own_generation_and_ignores_runtime_control() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "herdr-link-host-pin-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let control_path = root.join("runtime-control.json");
+        let status_path = root.join("runtime-status.json");
+
+        // A healthy, contract-compatible local runtime: if host mode regressed
+        // and ingested runtime-control, registering and activating the alternate
+        // generation below would actually succeed and change the Edge hello.
+        let catalog = vec![serde_json::json!({
+            "name": "herdr_inspect",
+            "description": "isolated p14c runtime",
+            "inputSchema": { "type": "object", "properties": {} },
+        })];
+        let contract_hash = crate::relay::contract::compute_contract_hash(&catalog).unwrap();
+        let runtime_endpoint = {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let catalog = catalog.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let catalog = catalog.clone();
+                    tokio::spawn(async move {
+                        let mut raw = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            let Ok(n) = stream.read(&mut buf).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            raw.extend_from_slice(&buf[..n]);
+                            if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&raw);
+                        let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(body).unwrap_or(serde_json::json!({}));
+                        let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        let id = parsed.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                        let response = match method {
+                            "server/discover" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "serverInfo": {
+                                        "name": "herdr",
+                                        "version": env!("CARGO_PKG_VERSION"),
+                                    }
+                                }
+                            }),
+                            "tools/list" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "tools": catalog },
+                            }),
+                            _ => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32601, "message": "unsupported" }
+                            }),
+                        };
+                        let payload = response.to_string();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(payload.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+            format!("http://{address}/mcp")
+        };
+
+        std::fs::write(
+            &control_path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "revision": 9,
+                "desired_active": "rust-hijacked",
+                "generations": [
+                    { "generation": DEFAULT_RUNTIME_GENERATION, "endpoint": runtime_endpoint },
+                    { "generation": "rust-hijacked", "endpoint": runtime_endpoint },
+                ],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = listener.local_addr().unwrap();
+        let hello_generation: Arc<tokio::sync::Mutex<Option<String>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
+        let hello_for_server = Arc::clone(&hello_generation);
+        let edge_task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            #[allow(clippy::result_large_err)]
+            let callback = |_req: &Request, response: Response| {
+                let (parts, body) = response.into_parts();
+                let mut response = Response::from_parts(parts, body);
+                response.headers_mut().insert(
+                    "Sec-WebSocket-Protocol",
+                    super::super::socket_driver::LINK_SUBPROTOCOL
+                        .parse()
+                        .expect("header value"),
+                );
+                Ok(response)
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await else {
+                return;
+            };
+            while let Some(Ok(frame)) = ws.next().await {
+                let Message::Text(text) = frame else { continue };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                *hello_for_server.lock().await = value
+                    .get("runtime")
+                    .and_then(|runtime| runtime.get("runtime_generation"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                break;
+            }
+            let _ = ws.close(None).await;
+        });
+
+        let cfg = LinkDaemonConfig {
+            edge_url: format!("ws://{edge_addr}/ws"),
+            workstation_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+            device_name: None,
+            link_token: "p14c-link-token".to_owned(),
+            runtime_token: "p14c-runtime-token".to_owned(),
+            runtime_endpoint,
+            runtime_generation: DEFAULT_RUNTIME_GENERATION.to_owned(),
+            runtime_version: None,
+            contract_epoch: PUBLIC_CONTRACT_EPOCH,
+            contract_hash,
+            runtime_control_path: control_path.clone(),
+            runtime_status_path: status_path.clone(),
+            runtime_control_poll_ms: 100,
+            public_origin: None,
+            link_upstream_origin: None,
+            preferred_route_kind: None,
+            ladder: None,
+        };
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let daemon_task = tokio::spawn(run_link_daemon_with_options(
+            cfg,
+            stop_rx,
+            None,
+            crate::tailnet_sync::TAILNET_FINAL_REVOCATION_SYNC_TIMEOUT,
+            Some(HostLinkMode {
+                generation: DEFAULT_RUNTIME_GENERATION.to_owned(),
+                dial_admission: None,
+            }),
+        ));
+
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(generation) = hello_generation.lock().await.clone() {
+                    break generation;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("host-mode Link must reach the fake Edge hello");
+        assert_eq!(
+            observed, DEFAULT_RUNTIME_GENERATION,
+            "the in-process Link must report the running host generation, not the control document's desired generation"
+        );
+
+        let _ = stop_tx.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), daemon_task).await;
+        assert!(
+            !status_path.exists(),
+            "the in-process host Link must not own the external runtime-control status plane"
+        );
+        edge_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// P1-4C: the host's reported generation is captured from the running image
+    /// and only accepted when that image really is a managed generation file.
+    #[test]
+    fn managed_host_generation_requires_the_installed_image_inside_a_generation() {
+        let root = std::env::temp_dir().join(format!(
+            "herdr-managed-generation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let generation_dir = root.join("runtime").join("generations").join("rust-abc123");
+        std::fs::create_dir_all(&generation_dir).unwrap();
+        let installed = generation_dir.join("herdr-mcp");
+        std::fs::write(&installed, b"image").unwrap();
+
+        assert_eq!(managed_host_generation(&installed), "rust-abc123");
+
+        // An unmanaged or misnamed image never claims a release generation.
+        let elsewhere = root.join("elsewhere").join("herdr-mcp");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::write(&elsewhere, b"image").unwrap();
+        assert_eq!(
+            managed_host_generation(&elsewhere),
+            DEFAULT_RUNTIME_GENERATION
+        );
+
+        let wrong_name = generation_dir.join("other-binary");
+        std::fs::write(&wrong_name, b"image").unwrap();
+        assert_eq!(
+            managed_host_generation(&wrong_name),
+            DEFAULT_RUNTIME_GENERATION
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

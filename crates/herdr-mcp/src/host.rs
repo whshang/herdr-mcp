@@ -5,7 +5,11 @@
 //!    optional extension IPC) on a bounded Tokio runtime;
 //! 2. Herdr dependency supervisor reconcile loop as a supervised task;
 //! 3. Link daemon as a lazy supervised task (started only when Edge config
-//!    exists; transient Link failures never restart MCP);
+//!    exists; transient Link failures never restart MCP). It connects only after
+//!    `link/handover.rs` proves the previous split Link owner absent and the
+//!    instance `LinkOwnerLock` is held, and it owns no external
+//!    `runtime-control*.json` plane: its generation is pinned to the running
+//!    host executable;
 //! 4. In-process read-only TCC capability (`tcc_broker::dispatch_in_process_readonly`,
 //!    reusing allowlist, path validation, and size caps; protected-root exec
 //!    remains refused).
@@ -15,7 +19,11 @@
 
 use crate::config::Config;
 use crate::herdr_supervisor::{self, SupervisorTickSnapshot};
+use crate::link::daemon::HostLinkMode;
 use crate::link::daemon::run_link_daemon_with_shutdown;
+use crate::link::handover::{
+    HANDOVER_BLOCKED_REASON, LegacyLinkHandoverProbe, SplitToSingleHandover,
+};
 use crate::link::ownership::{LinkOwnerLock, LinkOwnerLockStatus};
 use crate::link::policy::LinkExitKind;
 use crate::link::run::{load_link_config_for_host, probe_edge_contract_for_host};
@@ -56,6 +64,10 @@ pub(crate) const HOST_EXIT_CRASH_LOOP: u8 = 75;
 const LINK_SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 const SUPERVISOR_SHUTDOWN_DRAIN: Duration = Duration::from_secs(3);
 const LINK_OWNER_LOCK_POLL: Duration = Duration::from_millis(150);
+/// While the in-process Link is online, re-prove the split→single handover this
+/// often. A reappearing legacy external Link owner drains this Link instead of
+/// leaving two Edge owners for the same device.
+const LINK_HANDOVER_WATCH_INTERVAL: Duration = Duration::from_secs(15);
 const LINK_OFFLINE_PROBE_RETRY_BASE: Duration = Duration::from_secs(1);
 const LINK_OFFLINE_PROBE_RETRY_MAX: Duration = Duration::from_secs(30);
 
@@ -363,6 +375,7 @@ struct HostTestHooks {
     status_tx: Option<tokio::sync::oneshot::Sender<Arc<RwLock<HostRuntimeStatus>>>>,
     link_budget: Option<RestartBudget>,
     link_attempt_factory: Option<LinkAttemptFactory>,
+    handover_probe: Option<LegacyLinkHandoverProbe>,
 }
 
 async fn run_host_async<F>(
@@ -404,6 +417,11 @@ where
     let paths = prepared.paths.clone();
     let config = prepared.config.clone();
     let runtime_token = prepared.runtime_token.clone();
+    // Capture and validate the running binary's generation once, before any
+    // readiness or Link work, so no Link attempt can re-derive a different one.
+    let host_generation = std::env::current_exe()
+        .map(|executable| crate::link::daemon::managed_host_generation(&executable))
+        .unwrap_or_else(|_| crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned());
     let allow_spawn_herdr =
         should_allow_supervisor_spawn_herdr(&paths, prepared.runtime_backend.backend);
 
@@ -450,15 +468,21 @@ where
 
     let (link_stop_tx, link_stop_rx) = watch::channel(false);
     #[cfg(test)]
-    let (link_budget_override, link_factory_override) = match test_hooks.as_mut() {
-        Some(hooks) => (hooks.link_budget.take(), hooks.link_attempt_factory.take()),
-        None => (None, None),
-    };
+    let (link_budget_override, link_factory_override, handover_probe_override) =
+        match test_hooks.as_mut() {
+            Some(hooks) => (
+                hooks.link_budget.take(),
+                hooks.link_attempt_factory.take(),
+                hooks.handover_probe.take(),
+            ),
+            None => (None, None, None),
+        };
     let link_task = start_lazy_link_task(
         &paths,
         &config,
         bound_port,
         &runtime_token,
+        host_generation,
         host_status.clone(),
         link_stop_rx,
         escalation_tx.clone(),
@@ -466,6 +490,8 @@ where
         link_budget_override,
         #[cfg(test)]
         link_factory_override,
+        #[cfg(test)]
+        handover_probe_override,
     );
 
     println!(
@@ -561,11 +587,13 @@ fn start_lazy_link_task(
     config: &Config,
     bound_port: u16,
     runtime_token: &str,
+    host_generation: String,
     host_status: Arc<RwLock<HostRuntimeStatus>>,
     stop_rx: watch::Receiver<bool>,
     escalation_tx: watch::Sender<Option<HostEscalation>>,
     #[cfg(test)] budget_override: Option<RestartBudget>,
     #[cfg(test)] attempt_factory_override: Option<LinkAttemptFactory>,
+    #[cfg(test)] handover_probe_override: Option<LegacyLinkHandoverProbe>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     match load_link_config_for_host(paths, config, bound_port, runtime_token) {
         Ok(None) => {
@@ -590,6 +618,18 @@ fn start_lazy_link_task(
             None
         }
         Ok(Some(link_config)) => {
+            // The migration executor (P1-4F) supplies the captured-PID exit proof;
+            // until that seam exists, managed split→single admission stays blocked
+            // while a named-instance rehearsal reasons over an isolated launchd plane.
+            #[cfg(test)]
+            let handover_probe = Arc::new(handover_probe_override.unwrap_or_else(|| {
+                LegacyLinkHandoverProbe::for_instance(paths.instance.is_named(), None)
+            }));
+            #[cfg(not(test))]
+            let handover_probe = Arc::new(LegacyLinkHandoverProbe::for_instance(
+                paths.instance.is_named(),
+                None,
+            ));
             #[cfg(test)]
             let budget = budget_override.unwrap_or_else(RestartBudget::default_budget);
             #[cfg(not(test))]
@@ -605,6 +645,9 @@ fn start_lazy_link_task(
             Some(tokio::spawn(supervise_link_task(
                 link_config,
                 bound_port,
+                paths.config_dir.clone(),
+                host_generation,
+                handover_probe,
                 budget,
                 host_status,
                 stop_rx,
@@ -652,8 +695,14 @@ fn make_link_transport_state_callback(
 /// connection. While another live host/Link owns the lock (e.g. during update
 /// handoff), wait cooperatively without opening a duplicate Link or consuming
 /// the crash-loop restart budget.
+///
+/// The split→single handover gate runs first and again after the lock is held:
+/// a legacy external Link owner (`link-prod`/`link`) that predates
+/// `LinkOwnerLock` must be stopped and its plist moved out before this process
+/// may connect. Evidence unknown is never treated as absence.
 async fn acquire_link_owner_lock_or_wait(
     lock_dir: &Path,
+    handover_probe: &LegacyLinkHandoverProbe,
     workstation_id: &str,
     bound_port: u16,
     host_status: &Arc<RwLock<HostRuntimeStatus>>,
@@ -663,9 +712,30 @@ async fn acquire_link_owner_lock_or_wait(
         if *stop_rx.borrow() {
             return Ok(None);
         }
+        if let SplitToSingleHandover::Blocked(evidence) = handover_probe.assess() {
+            report_link_handover_blocked(host_status, &evidence);
+            tokio::select! {
+                _ = tokio::time::sleep(LINK_OWNER_LOCK_POLL) => {}
+                _ = wait_until_stopped(stop_rx) => return Ok(None),
+            }
+            continue;
+        }
         match LinkOwnerLock::try_acquire(lock_dir, "single_host", workstation_id, Some(bound_port))?
         {
-            LinkOwnerLockStatus::Acquired(lock) => return Ok(Some(lock)),
+            LinkOwnerLockStatus::Acquired(lock) => {
+                // Close the race between the gate and the lock: a legacy owner
+                // may have reappeared while this process was waiting.
+                if let SplitToSingleHandover::Blocked(evidence) = handover_probe.assess() {
+                    drop(lock);
+                    report_link_handover_blocked(host_status, &evidence);
+                    tokio::select! {
+                        _ = tokio::time::sleep(LINK_OWNER_LOCK_POLL) => {}
+                        _ = wait_until_stopped(stop_rx) => return Ok(None),
+                    }
+                    continue;
+                }
+                return Ok(Some(lock));
+            }
             LinkOwnerLockStatus::HeldBy(holder) => {
                 let reason = match holder {
                     Some(info) => format!("link_owner_held_by_pid:{}", info.pid),
@@ -682,6 +752,37 @@ async fn acquire_link_owner_lock_or_wait(
                     _ = wait_until_stopped(stop_rx) => return Ok(None),
                 }
             }
+        }
+    }
+}
+
+fn report_link_handover_blocked(host_status: &Arc<RwLock<HostRuntimeStatus>>, evidence: &[String]) {
+    let reason = format!(
+        "{}:{}",
+        crate::link::handover::HANDOVER_BLOCKED_REASON,
+        evidence.join(",")
+    );
+    update_status(host_status, |host| {
+        host.link.state = SubsystemHealthState::Degraded;
+        host.link.running = false;
+        host.link.transport_state = Some(link_telemetry::STATE_OFFLINE.to_owned());
+        host.link.reason = Some(reason);
+    });
+}
+
+/// Watch the split→single handover while the in-process Link is online.
+///
+/// Returns the blocked reason as soon as a legacy external Link owner reappears,
+/// so the caller can drain this Link rather than hold a second Edge owner.
+async fn wait_for_handover_revocation(
+    probe: Arc<LegacyLinkHandoverProbe>,
+    host_status: &Arc<RwLock<HostRuntimeStatus>>,
+) -> String {
+    loop {
+        tokio::time::sleep(LINK_HANDOVER_WATCH_INTERVAL).await;
+        if let SplitToSingleHandover::Blocked(evidence) = probe.assess() {
+            report_link_handover_blocked(host_status, &evidence);
+            return format!("{HANDOVER_BLOCKED_REASON}:{}", evidence.join(","));
         }
     }
 }
@@ -743,6 +844,9 @@ async fn probe_edge_contract_until_reachable(
 async fn supervise_link_task(
     link_config: crate::link::daemon::LinkDaemonConfig,
     bound_port: u16,
+    lock_dir: std::path::PathBuf,
+    host_generation: String,
+    handover_probe: Arc<LegacyLinkHandoverProbe>,
     budget: RestartBudget,
     host_status: Arc<RwLock<HostRuntimeStatus>>,
     stop_rx: watch::Receiver<bool>,
@@ -750,11 +854,12 @@ async fn supervise_link_task(
     #[cfg(test)] mut attempt_factory_override: Option<LinkAttemptFactory>,
 ) {
     let status_for_events = host_status.clone();
-    let lock_dir = link_config
-        .runtime_control_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    // Admission gate feeding the daemon's dial-time check.
+    let dial_admission = {
+        let probe = Arc::clone(&handover_probe);
+        Arc::new(move || probe.assess().blocked_reason())
+            as Arc<dyn Fn() -> Option<String> + Send + Sync>
+    };
 
     #[cfg(test)]
     let factory_cell = Arc::new(tokio::sync::Mutex::new(attempt_factory_override.take()));
@@ -767,11 +872,15 @@ async fn supervise_link_task(
             let cfg = link_config.clone();
             let status = host_status.clone();
             let lock_dir = lock_dir.clone();
+            let host_generation = host_generation.clone();
+            let handover_probe = Arc::clone(&handover_probe);
+            let dial_admission = Arc::clone(&dial_admission);
             #[cfg(test)]
             let factory_cell = factory_cell.clone();
             async move {
                 let owner_lock = match acquire_link_owner_lock_or_wait(
                     &lock_dir,
+                    handover_probe.as_ref(),
                     &cfg.workstation_id,
                     bound_port,
                     &status,
@@ -802,13 +911,16 @@ async fn supervise_link_task(
                         probe_edge_contract_until_reachable(&cfg, &status, &mut attempt_stop_rx)
                             .await
                     {
-                        drop(owner_lock);
                         return early;
                     }
                     tokio::spawn(run_link_daemon_with_shutdown(
                         cfg,
                         attempt_stop_rx,
                         Some(on_state),
+                        Some(HostLinkMode {
+                            generation: host_generation.clone(),
+                            dial_admission: Some(Arc::clone(&dial_admission)),
+                        }),
                     ))
                 };
 
@@ -818,34 +930,65 @@ async fn supervise_link_task(
                         probe_edge_contract_until_reachable(&cfg, &status, &mut attempt_stop_rx)
                             .await
                     {
-                        drop(owner_lock);
                         return early;
                     }
                     tokio::spawn(run_link_daemon_with_shutdown(
                         cfg,
                         attempt_stop_rx,
                         Some(on_state),
+                        Some(HostLinkMode {
+                            generation: host_generation.clone(),
+                            dial_admission: Some(Arc::clone(&dial_admission)),
+                        }),
                     ))
                 };
 
-                let outcome = match inner.await {
-                    Ok(Ok(LinkExitKind::Stopped)) => TaskAttemptOutcome::Stopped,
-                    Ok(Ok(
-                        kind @ (LinkExitKind::AuthRejected
-                        | LinkExitKind::ContractRejected
-                        | LinkExitKind::Superseded),
-                    )) => TaskAttemptOutcome::Terminal {
-                        reason: format!("link_exit_{}", kind.as_str()),
+                let daemon_future: std::pin::Pin<
+                    Box<dyn Future<Output = Result<LinkExitKind, String>> + Send>,
+                > = Box::pin(async move {
+                    match inner.await {
+                        Ok(result) => result,
+                        Err(join_error) => Err(format!("link_task_panicked: {join_error}")),
+                    }
+                });
+                // The socket-owning task retains LinkOwnerLock: aborting the
+                // supervisor can no longer drop the lock while a detached daemon
+                // still holds an Edge connection. The lock is released only when
+                // this task -- socket and lock together -- has actually ended.
+                let mut inner = tokio::spawn(async move {
+                    let _owner_lock = owner_lock;
+                    daemon_future.await
+                });
+                let outcome = tokio::select! {
+                    joined = &mut inner => match joined {
+                        Ok(Ok(LinkExitKind::Stopped)) => TaskAttemptOutcome::Stopped,
+                        Ok(Ok(
+                            kind @ (LinkExitKind::AuthRejected
+                            | LinkExitKind::ContractRejected
+                            | LinkExitKind::Superseded),
+                        )) => TaskAttemptOutcome::Terminal {
+                            reason: format!("link_exit_{}", kind.as_str()),
+                        },
+                        Ok(Ok(kind)) => TaskAttemptOutcome::Transient {
+                            reason: format!("link_exit_{}", kind.as_str()),
+                        },
+                        Ok(Err(error)) => TaskAttemptOutcome::Transient { reason: error },
+                        Err(join_error) => TaskAttemptOutcome::Transient {
+                            reason: format!("link_task_join_failed: {join_error}"),
+                        },
                     },
-                    Ok(Ok(kind)) => TaskAttemptOutcome::Transient {
-                        reason: format!("link_exit_{}", kind.as_str()),
-                    },
-                    Ok(Err(error)) => TaskAttemptOutcome::Transient { reason: error },
-                    Err(join_error) => TaskAttemptOutcome::Transient {
-                        reason: format!("link_task_panicked: {join_error}"),
-                    },
+                    reason = wait_for_handover_revocation(
+                        Arc::clone(&handover_probe),
+                        &status,
+                    ) => {
+                        // Drain this Link instead of leaving a second Edge owner:
+                        // abort and await the in-process daemon (closing its
+                        // socket) before the lock is released below.
+                        inner.abort();
+                        let _ = inner.await;
+                        TaskAttemptOutcome::Transient { reason }
+                    }
                 };
-                drop(owner_lock);
                 outcome
             }
         },
@@ -1720,6 +1863,7 @@ mod tests {
                     Duration::from_millis(160),
                 )),
                 link_attempt_factory: Some(factory),
+                handover_probe: None,
             };
 
             let host_handle = tokio::spawn(run_host_async_inner(
@@ -1827,6 +1971,373 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// P1-4C: a split→single migration and a lock-aware host→host handoff must
+    /// never produce two live Edge connections for one device. The fake Edge is a
+    /// real WebSocket server that counts server-side live sessions; the legacy
+    /// owner is a real non-lock-aware client that stays connected until the
+    /// migration stops it.
+    #[test]
+    fn single_host_link_handover_blocks_legacy_owner_and_keeps_one_edge_connection() {
+        use futures_util::StreamExt;
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+        use tokio_tungstenite::tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL;
+
+        let root = unique_temp_dir("herdr-p14c-handover");
+        let device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let lock_dir = root.join("config");
+        fs::create_dir_all(&lock_dir).unwrap();
+
+        // Migration evidence is launchd's live answer: unknown and reported-live
+        // both block admission, and only a stopped job clears it.
+        let legacy_loaded = Arc::new(AtomicBool::new(true));
+        let launchd_unknown = Arc::new(AtomicBool::new(false));
+        // The migration's captured-PID exit proof is a fixed input here; the
+        // missing/unexited classification is covered by the handover unit test.
+        let make_probe = || {
+            let loaded = Arc::clone(&legacy_loaded);
+            let unknown = Arc::clone(&launchd_unknown);
+            LegacyLinkHandoverProbe::with_launchd_probe(
+                move |label| {
+                    if unknown.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    if label == crate::link::ownership::LINK_PROD_LABEL {
+                        Some(loaded.load(Ordering::SeqCst))
+                    } else {
+                        Some(false)
+                    }
+                },
+                Some(crate::link::handover::SplitLinkStopProof {
+                    captured_pid: Some(std::process::id()),
+                    pid_exited: true,
+                }),
+            )
+        };
+
+        let link_config = |lock_dir: &Path| crate::link::daemon::LinkDaemonConfig {
+            edge_url: "ws://127.0.0.1:9/ws".to_owned(),
+            workstation_id: device_id.to_owned(),
+            device_name: None,
+            link_token: "p14c-link-token".to_owned(),
+            runtime_token: "p14c-runtime-token".to_owned(),
+            runtime_endpoint: "http://127.0.0.1:9/mcp".to_owned(),
+            runtime_generation: "local-mcp-active".to_owned(),
+            runtime_version: None,
+            contract_epoch: crate::link::daemon::PUBLIC_CONTRACT_EPOCH,
+            contract_hash: crate::link::daemon::PUBLIC_CONTRACT_HASH.to_owned(),
+            runtime_control_path: lock_dir.join("runtime-control.json"),
+            runtime_status_path: lock_dir.join("runtime-status.json"),
+            runtime_control_poll_ms: 100,
+            public_origin: None,
+            link_upstream_origin: None,
+            preferred_route_kind: None,
+            ladder: None,
+        };
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let edge_addr = listener.local_addr().unwrap();
+            let live = Arc::new(AtomicUsize::new(0));
+            let max_live = Arc::new(AtomicUsize::new(0));
+            let sessions = Arc::new(AtomicU32::new(0));
+            let health_body = format!(
+                "{{\"currentRuntimeContractEpoch\":{},\"currentRuntimeContractHash\":\"{}\"}}",
+                crate::link::daemon::PUBLIC_CONTRACT_EPOCH,
+                crate::link::daemon::PUBLIC_CONTRACT_HASH
+            );
+            let edge_server = {
+                let live = Arc::clone(&live);
+                let max_live = Arc::clone(&max_live);
+                let sessions = Arc::clone(&sessions);
+                tokio::spawn(async move {
+                    loop {
+                        let Ok((mut stream, _)) = listener.accept().await else {
+                            return;
+                        };
+                        let health_body = health_body.clone();
+                        let live = Arc::clone(&live);
+                        let max_live = Arc::clone(&max_live);
+                        let sessions = Arc::clone(&sessions);
+                        tokio::spawn(async move {
+                            // Peek (never consume) the request head so the WS
+                            // handshake bytes stay intact for tungstenite.
+                            let mut buf = [0u8; 512];
+                            loop {
+                                let Ok(available) = stream.peek(&mut buf).await else {
+                                    return;
+                                };
+                                if available == 0 {
+                                    return;
+                                }
+                                if buf[..available]
+                                    .windows(4)
+                                    .any(|window| window == b"\r\n\r\n")
+                                {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                            }
+                            if buf.starts_with(b"GET /health ") {
+                                let response = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    health_body.len(),
+                                    health_body
+                                );
+                                use tokio::io::AsyncWriteExt;
+                                let _ = stream.write_all(response.as_bytes()).await;
+                                return;
+                            }
+                            #[allow(clippy::result_large_err)]
+                            let callback = |_req: &Request, response: Response| {
+                                let (parts, body) = response.into_parts();
+                                let mut response = Response::from_parts(parts, body);
+                                response.headers_mut().insert(
+                                    SEC_WEBSOCKET_PROTOCOL,
+                                    HeaderValue::from_static(
+                                        crate::link::socket_driver::LINK_SUBPROTOCOL,
+                                    ),
+                                );
+                                Ok(response)
+                            };
+                            let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback)
+                                .await
+                            else {
+                                return;
+                            };
+                            sessions.fetch_add(1, Ordering::SeqCst);
+                            let current = live.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_live.fetch_max(current, Ordering::SeqCst);
+                            while let Some(Ok(frame)) = ws.next().await {
+                                if matches!(frame, Message::Close(_)) {
+                                    break;
+                                }
+                            }
+                            // Decrement before this task drops the socket: a
+                            // successor can only complete its dial after that FIN,
+                            // which keeps the measured overlap deterministic.
+                            live.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                })
+            };
+
+            async fn connect_ws(
+                addr: std::net::SocketAddr,
+                device_id: &str,
+            ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+                let mut request = format!("ws://{addr}/ws/{device_id}")
+                    .into_client_request()
+                    .unwrap();
+                request.headers_mut().insert(
+                    SEC_WEBSOCKET_PROTOCOL,
+                    HeaderValue::from_static(crate::link::socket_driver::LINK_SUBPROTOCOL),
+                );
+                let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let (ws, _) = tokio_tungstenite::client_async(request, tcp)
+                    .await
+                    .expect("fake Edge WS handshake");
+                ws
+            }
+
+            async fn close_and_drain(
+                mut ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            ) {
+                let _ = ws.close(None).await;
+                while let Some(Ok(_)) = ws.next().await {}
+                while ws.next().await.is_some() {}
+            }
+
+            // A non-lock-aware legacy split Link owner is already connected.
+            let legacy_ws = connect_ws(edge_addr, device_id).await;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while live.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < deadline, "legacy Edge session must connect");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            let host_dials = Arc::new(AtomicU32::new(0));
+            let make_factory = || {
+                let dials = Arc::clone(&host_dials);
+                let factory: LinkAttemptFactory =
+                    Box::new(move |mut stop_rx, _status, on_state| {
+                        let dials = Arc::clone(&dials);
+                        tokio::spawn(async move {
+                            dials.fetch_add(1, Ordering::SeqCst);
+                            let ws = connect_ws(edge_addr, device_id).await;
+                            on_state(link_telemetry::STATE_ONLINE);
+                            wait_until_stopped(&mut stop_rx).await;
+                            close_and_drain(ws).await;
+                            Ok(LinkExitKind::Stopped)
+                        })
+                    });
+                factory
+            };
+
+            let start_link_task = |factory: LinkAttemptFactory,
+                                   stop_rx: watch::Receiver<bool>,
+                                   probe: LegacyLinkHandoverProbe| {
+                let status = Arc::new(RwLock::new(HostRuntimeStatus::new(std::process::id())));
+                let (escalation_tx, _escalation_rx) = watch::channel(None);
+                let handle = tokio::spawn(supervise_link_task(
+                    link_config(&lock_dir),
+                    40_001,
+                    lock_dir.clone(),
+                    crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned(),
+                    Arc::new(probe),
+                    RestartBudget::new(
+                        3,
+                        Duration::from_secs(60),
+                        Duration::from_millis(20),
+                        Duration::from_millis(40),
+                    ),
+                    Arc::clone(&status),
+                    stop_rx,
+                    escalation_tx,
+                    Some(factory),
+                ));
+                (handle, status)
+            };
+
+            let link_reason = |status: &Arc<RwLock<HostRuntimeStatus>>| {
+                status.read().unwrap().link.reason.clone()
+            };
+
+            let (stop_a, stop_a_rx) = watch::channel(false);
+            let (task_a, status_a) = start_link_task(make_factory(), stop_a_rx, make_probe());
+
+            // Phase 1: launchd proves the old job loaded (its plist may already be
+            // gone); the live job itself blocks admission.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while link_reason(&status_a).as_deref()
+                != Some("stale_external_link_owner:dev.herdr-mcp.link-prod:launchd_loaded")
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "host Link must report the live split owner; last reason={:?}",
+                    link_reason(&status_a)
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // Phase 3: unknown launchd state can never be promoted to absence.
+            launchd_unknown.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !link_reason(&status_a)
+                .as_deref()
+                .is_some_and(|reason| reason.contains("launchd_state_unknown"))
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "host Link must report unknown launchd state; last reason={:?}",
+                    link_reason(&status_a)
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(
+                host_dials.load(Ordering::SeqCst),
+                0,
+                "host Link must not dial while split ownership is unproven"
+            );
+
+            // Phase 4: migration stopped the old Link (client gone, launchd says
+            // unloaded) and proved the captured PID exited. Only now may it dial.
+            launchd_unknown.store(false, Ordering::SeqCst);
+            close_and_drain(legacy_ws).await;
+            legacy_loaded.store(false, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while host_dials.load(Ordering::SeqCst) == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "host Link must dial once the split owner is proven stopped"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while live.load(Ordering::SeqCst) == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "host Link must hold the single Edge session"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                matches!(
+                    LinkOwnerLock::try_acquire(&lock_dir, "single_host", device_id, Some(1))
+                        .expect("lock probe must not error"),
+                    LinkOwnerLockStatus::HeldBy(Some(_))
+                ),
+                "the connected Link task must hold LinkOwnerLock for the device"
+            );
+
+            // Host→host handoff: the second task waits for the lock (no dial).
+            let (stop_b, stop_b_rx) = watch::channel(false);
+            let (task_b, status_b) = start_link_task(make_factory(), stop_b_rx, make_probe());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !link_reason(&status_b)
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("link_owner_held_by_pid:"))
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "second Link task must wait for the lock; last reason={:?}",
+                    link_reason(&status_b)
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(
+                host_dials.load(Ordering::SeqCst),
+                1,
+                "the waiting host must not dial while another owner holds the lock"
+            );
+
+            let _ = stop_a.send(true);
+            task_a.await.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while host_dials.load(Ordering::SeqCst) < 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "second Link task must dial after the first releases the lock"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let _ = stop_b.send(true);
+            task_b.await.unwrap();
+            // Wait for both sockets to be fully closed server-side before judging
+            // the maximum concurrent session count.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while live.load(Ordering::SeqCst) != 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "all Edge sessions must close after shutdown"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // One legacy session plus one per host: the serialization proof does
+            // not come from a low session count but from the live maximum below.
+            assert_eq!(sessions.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                max_live.load(Ordering::SeqCst),
+                1,
+                "at most one live Edge session for the device across migration and handoff"
+            );
+            edge_server.abort();
+        });
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn single_host_crash_loop_is_bounded_and_gives_up_to_external_manager() {
         let _env_guard = crate::test_env::lock();
@@ -1864,6 +2375,7 @@ mod tests {
                     Duration::from_millis(30),
                 )),
                 link_attempt_factory: Some(factory),
+                handover_probe: None,
             };
 
             // Shutdown future never fires: the host MUST exit on its own once

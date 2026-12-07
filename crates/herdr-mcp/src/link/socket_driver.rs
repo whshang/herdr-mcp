@@ -121,6 +121,10 @@ pub enum SocketDriverError {
     CommandChannelClosed,
     CommandChannelFull,
     MissingHello,
+    /// A caller-supplied admission gate refused this dial (P1-4C split→single
+    /// Link handover). The Link reports offline and retries; it must not treat
+    /// this as a terminal auth/contract rejection.
+    AdmissionRefused(String),
     Transport(TransportError),
 }
 

@@ -175,6 +175,36 @@ impl LoopSocketConnector for ProductionSocketConnector {
     }
 }
 
+/// Dial-time admission gate for an in-process host Link (P1-4C).
+///
+/// The gate is consulted on **every** socket dial, including the daemon's own
+/// reconnects, so a reappearing legacy split Link owner is refused before any
+/// Edge connection is opened. `None` keeps the ordinary production behavior.
+#[derive(Clone)]
+pub(crate) struct AdmissionGateConnector {
+    admission: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+}
+
+impl AdmissionGateConnector {
+    pub(crate) fn new(admission: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>) -> Self {
+        Self { admission }
+    }
+}
+
+impl LoopSocketConnector for AdmissionGateConnector {
+    type Handle = SocketAttemptHandle;
+
+    async fn connect(
+        &self,
+        request: SocketConnectRequest,
+    ) -> Result<Self::Handle, SocketDriverError> {
+        if let Some(reason) = self.admission.as_ref().and_then(|admission| admission()) {
+            return Err(SocketDriverError::AdmissionRefused(reason));
+        }
+        ProductionSocketConnector.connect(request).await
+    }
+}
+
 enum LoopEvent<H> {
     ConnectCompleted {
         attempt_id: SocketAttemptId,
@@ -2798,5 +2828,57 @@ mod tests {
         );
         route0_task.abort();
         route1_task.abort();
+    }
+
+    /// P1-4C: the in-process host Link consults the split→single admission gate
+    /// on every dial, including daemon reconnects, and never attempts a socket
+    /// while the handover is unproven.
+    #[tokio::test]
+    async fn admission_gate_refuses_every_dial_while_handover_is_blocked() {
+        let blocked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let blocked_for_gate = std::sync::Arc::clone(&blocked);
+        let admission: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync> =
+            std::sync::Arc::new(move || {
+                blocked_for_gate
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    .then(|| {
+                        "stale_external_link_owner:dev.herdr-mcp.link-prod:launchd_loaded"
+                            .to_owned()
+                    })
+            });
+        let connector = super::AdmissionGateConnector::new(Some(admission));
+        let request = || SocketConnectRequest {
+            edge_url: "ws://127.0.0.1:9/ws/w1".to_owned(),
+            application_protocol: LINK_SUBPROTOCOL.to_owned(),
+            link_token: "p14c-link-token".to_owned(),
+            device_name: None,
+            attempt_id: SocketAttemptId(1),
+            config: SocketDriverConfig::default(),
+            proxy: None,
+        };
+
+        let error = match connector.connect(request()).await {
+            Ok(_) => panic!("a blocked handover must refuse the dial"),
+            Err(error) => error,
+        };
+        match error {
+            SocketDriverError::AdmissionRefused(reason) => assert!(
+                reason.contains("stale_external_link_owner"),
+                "refusal must name the blocked handover: {reason}"
+            ),
+            other => panic!("expected AdmissionRefused, got {other:?}"),
+        }
+
+        // Clearing the gate lets the same connector delegate a real dial attempt
+        // (which then fails on transport, not on admission).
+        blocked.store(false, std::sync::atomic::Ordering::SeqCst);
+        let error = match connector.connect(request()).await {
+            Ok(_) => panic!("no Edge listens on the test port"),
+            Err(error) => error,
+        };
+        assert!(
+            !matches!(error, SocketDriverError::AdmissionRefused(_)),
+            "cleared gate must not refuse admission: {error:?}"
+        );
     }
 }

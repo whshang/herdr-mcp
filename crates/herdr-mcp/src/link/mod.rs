@@ -22,6 +22,7 @@ pub mod daemon;
 pub mod edge_contract;
 pub mod generation_fence;
 pub mod generation_refresh;
+pub mod handover;
 pub mod heartbeat;
 pub mod install;
 pub mod io_loop;

@@ -864,6 +864,40 @@ fn build_link_health(
         .and_then(|value| value.get("transport_state"))
         .and_then(Value::as_str);
 
+    // P1-4C: in single-host mode a live or reappearing external Link owner
+    // (`link-prod`/legacy `link`) is a conflict, not a second owner to report as
+    // ready. A live job is reported even when its plist is gone, so live host
+    // health can never mask it. The in-process host Link refuses to connect while
+    // the job is live.
+    if is_single_host_service {
+        let stale = if probes.link_loaded == Some(true) {
+            Some((LINK_PROD_LABEL, "launchd_loaded"))
+        } else if prod.present {
+            Some((LINK_PROD_LABEL, "plist_present"))
+        } else if legacy.present {
+            Some((LINK_LABEL, "plist_present"))
+        } else {
+            None
+        };
+        if let Some((label, evidence)) = stale {
+            return (
+                SubsystemHealth {
+                    state: SubsystemHealthState::Degraded,
+                    loaded: probes.link_loaded,
+                    running: probes.link_running,
+                    owned: Some(false),
+                    owner: SubsystemOwner::Unmanaged,
+                    label: Some(label.to_owned()),
+                    reason: Some(format!(
+                        "{}:{label}:{evidence}",
+                        crate::link::handover::HANDOVER_BLOCKED_REASON
+                    )),
+                },
+                prod.workstation_id,
+            );
+        }
+    }
+
     if let Some(live) = probes.live_single_host
         && !prod.present
         && !legacy.present
