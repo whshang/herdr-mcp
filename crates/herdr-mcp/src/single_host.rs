@@ -182,6 +182,7 @@ pub struct SingleHostState {
     pub link_device_id: Option<String>,
     pub broker: BrokerInventory,
     pub tcc: TccInventory,
+    pub migration_journal: crate::migration_journal::MigrationJournalSummary,
 }
 
 /// Live single-host subsystem snapshot returned inside `GET /health` by
@@ -497,7 +498,7 @@ impl MigrationJournal {
     }
 }
 
-fn is_safe_identifier(value: &str) -> bool {
+pub(crate) fn is_safe_identifier(value: &str) -> bool {
     let trimmed = value.trim();
     !trimmed.is_empty()
         && trimmed == value
@@ -506,7 +507,7 @@ fn is_safe_identifier(value: &str) -> bool {
         && !trimmed.contains("..")
 }
 
-fn is_valid_managed_generation(value: &str) -> bool {
+pub(crate) fn is_valid_managed_generation(value: &str) -> bool {
     is_safe_identifier(value) && value.starts_with("rust-") && value.len() > "rust-".len()
 }
 
@@ -663,6 +664,8 @@ fn collect_inventory_with_snapshots(
         &tcc_health,
     );
 
+    let migration_journal = crate::migration_journal::probe_doctor_summary(config_dir);
+
     SingleHostState {
         schema_version: SINGLE_HOST_STATE_SCHEMA_VERSION,
         platform: std::env::consts::OS,
@@ -679,6 +682,7 @@ fn collect_inventory_with_snapshots(
         link_device_id,
         broker,
         tcc: tcc_inventory,
+        migration_journal,
     }
 }
 
