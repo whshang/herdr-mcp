@@ -301,6 +301,10 @@ fn terminal_caller_is_relay_write_eligible(context: &RuntimeContext<'_>) -> bool
 ///   `terminal_write_call` with an isolated ledger scope (`Ok(Some("relay_write"))`);
 ///   `terminal.kill`, other writes, and unknown verbs stay refused with
 ///   `local_loopback_required`.
+/// - The same Edge/relay callers may call the explicit core observation reads
+///   (`herdr_mcp.core.{status,terminals.list,terminals.get,terminals.read}`,
+///   H1-6 Option B) without `config.terminals.remote_read_allowlist`:
+///   `Ok(None)` keeps them on the `herdr_core_explicit_readonly_call` route.
 /// - Non-loopback/Edge/relay callers for read methods are checked purely locally
 ///   (zero backend I/O) against `config.terminals.remote_read_allowlist`.
 /// - Admitted remote reads return `Ok(Some(allowlist_fingerprint))` so the
@@ -311,6 +315,14 @@ fn terminal_caller_admission_check(
     params: &Value,
     context: &RuntimeContext<'_>,
 ) -> Result<Option<String>, Value> {
+    // H1-6 Option B: the explicit `herdr_mcp.core.*` observation reads need no
+    // allowlist for Edge-relayed callers. Every other remote read keeps the
+    // allowlist gate below, and writes are unaffected (they never reach it).
+    if crate::progressive_skills::is_core_observation_read_method(method)
+        && terminal_caller_is_relay_write_eligible(context)
+    {
+        return Ok(None);
+    }
     if !crate::progressive_skills::is_terminal_namespace_method(method) {
         return Ok(None);
     }
@@ -31900,6 +31912,202 @@ mod tests {
             );
             assert_eq!(refused["delivery_state"], json!("not_delivered"));
         }
+
+        stop.store(true, Ordering::SeqCst);
+        server_thread.thread().unpark();
+        let _ = server_thread.join();
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// user relay core read | Given an Edge-relayed caller (relay transport, no
+    /// tailnet device id) and an empty
+    /// `config.terminals.remote_read_allowlist` | When it calls the explicit
+    /// core observation read `herdr_mcp.core.terminals.list` and then the
+    /// generic `herdr_mcp.terminal.read` | Then the core read executes against
+    /// `herdr-core` while the generic terminal read stays refused with
+    /// `local_loopback_required`.
+    #[cfg(unix)]
+    #[test]
+    fn relay_caller_core_observation_read_is_admitted_without_remote_read_allowlist() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let _env_guard = crate::test_env::lock();
+        let base = if std::path::Path::new("/private/tmp").is_dir() {
+            std::path::PathBuf::from("/private/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let temp_root = base.join(format!("hm-relay-core-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let cfg_dir = temp_root.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        let core_sock = temp_root.join("mock-core.sock");
+        let _core_sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let listener = UnixListener::bind(&core_sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let t_list_calls = Arc::clone(&list_calls);
+        let t_stop = Arc::clone(&stop);
+
+        let server_thread = std::thread::spawn(move || {
+            while !t_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                            .unwrap();
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        loop {
+                            let mut line = String::new();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                                        break;
+                                    };
+                                    let id = req["id"].clone();
+                                    let reply = match req["method"].as_str().unwrap_or_default() {
+                                        "hello" => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "generation": 1,
+                                                "version": "0.1.23-mock",
+                                                "core": {"id": "abcdef0123456789abcdef0123456789", "name": "mock-core"},
+                                                "framed": false,
+                                                "methods": ["hello", "terminal.list"],
+                                                "features": []
+                                            }
+                                        }),
+                                        "terminal.list" => {
+                                            t_list_calls.fetch_add(1, Ordering::SeqCst);
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": {"terminals": [], "hidden_finished": 0}
+                                            })
+                                        }
+                                        _ => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": {"code": -32601, "message": "method not found"}
+                                        }),
+                                    };
+                                    let _ = writeln!(stream, "{reply}");
+                                    let _ = stream.flush();
+                                }
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let config_path = cfg_dir.join("config.json");
+        let config = crate::config::Config {
+            runtime_backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+            runtime_herdr_core_socket: Some(core_sock.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        std::fs::write(&config_path, config.render()).unwrap();
+
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(temp_root.join("exec")).unwrap();
+        let state_store = Arc::new(std::sync::Mutex::new(
+            StateStore::open(cfg_dir.join("state.sqlite")).unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only(state_store.clone());
+        let skill = SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+            source: "test",
+            herdr_core_socket: Some(core_sock.clone()),
+        };
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let relay_ctx = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("ws-relay-core-read"),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: true,
+            wire_request_id: None,
+        };
+
+        let invoke = |method: &str, params: Value| -> Value {
+            let resp = handle(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1701,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "herdr_call",
+                        "arguments": {"method": method, "params": params}
+                    }
+                }),
+                &relay_ctx,
+            )
+            .unwrap();
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // The explicit core observation read needs no remote read allowlist.
+        let list_body = invoke(
+            crate::progressive_skills::CORE_TERMINALS_LIST_METHOD,
+            json!({}),
+        );
+        assert_eq!(list_body["ok"], json!(true), "{list_body}");
+        assert_eq!(list_body["runtime"], json!("herdr-core"), "{list_body}");
+        assert_eq!(list_body["terminals"], json!([]), "{list_body}");
+        assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+
+        // The generic terminal read keeps requiring the allowlist.
+        let read_body = invoke(
+            crate::progressive_skills::TERMINAL_READ_METHOD,
+            json!({"backend_instance": "core", "target": "core:t1"}),
+        );
+        assert_eq!(read_body["ok"], json!(false), "{read_body}");
+        assert_eq!(read_body["code"], json!("local_loopback_required"));
+        assert_eq!(read_body["delivery_state"], json!("not_delivered"));
+        assert_eq!(
+            list_calls.load(Ordering::SeqCst),
+            1,
+            "the refused generic read must not touch herdr-core"
+        );
 
         stop.store(true, Ordering::SeqCst);
         server_thread.thread().unpark();

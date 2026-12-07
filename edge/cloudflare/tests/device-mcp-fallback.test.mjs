@@ -269,6 +269,45 @@ test("user reads same-device and peer same-registry devices with a device creden
   assert.equal(h.forwarded.length, beforeConflict, "conflicting ref must forward zero business frames");
 });
 
+test("user reads peer core status and terminals cross-device | Given two enrolled active devices and CROSS_DEVICE_GRANT_ENABLED=true | When device A sends the read-only herdr_mcp.core.* methods to device B over herdr_call | Then every core read passes the grant with one forwarded frame and core.terminals.send stays refused", async () => {
+  const h = makeHarness({ CROSS_DEVICE_GRANT_ENABLED: "true" });
+  const deviceA = await enrollDevice(h.registry);
+  const deviceB = await enrollDevice(h.registry);
+
+  // `hm --on <device> status|ls|get|read` reach the peer runtime through these
+  // four read-only core methods; the Edge grant must classify each as `read`.
+  let id = 120;
+  for (const method of [
+    "herdr_mcp.core.status",
+    "herdr_mcp.core.terminals.list",
+    "herdr_mcp.core.terminals.get",
+    "herdr_mcp.core.terminals.read",
+  ]) {
+    const before = h.forwarded.length;
+    const res = await deviceCallJson(h.env, deviceA, id++, "herdr_call", {
+      device: deviceB.device_id,
+      method,
+      params: "{}",
+    });
+    assert.equal(res.body.result.isError, undefined, `${method}: ${JSON.stringify(res.result)}`);
+    assert.equal(h.forwarded.length, before + 1, method);
+    assert.equal(h.forwarded[before].workstationId, deviceB.workstation_id, method);
+    assert.equal(h.forwarded[before].payload.routeDeviceId, deviceB.device_id, method);
+  }
+
+  // The core write verb stays refused cross-device with zero business frames.
+  const beforeWrite = h.forwarded.length;
+  const write = await deviceCallJson(h.env, deviceA, id++, "herdr_call", {
+    device: deviceB.device_id,
+    method: "herdr_mcp.core.terminals.send",
+    params: "{}",
+  });
+  assert.equal(write.body.result.isError, true);
+  assert.equal(write.result.code, "automation_device_scope_violation");
+  assert.equal(write.result.delivery_state, "not_delivered");
+  assert.equal(h.forwarded.length, beforeWrite, "core write must forward zero business frames");
+});
+
 test("user cross-device reads fail closed when kill switch is missing, false, or invalid | Given two enrolled active devices | When CROSS_DEVICE_GRANT_ENABLED is missing, false, or non-true | Then cross-device reads return cross_device_grant_disabled with zero forwarded frames while same-device reads still succeed", async () => {
   const h = makeHarness();
   const deviceA = await enrollDevice(h.registry);
