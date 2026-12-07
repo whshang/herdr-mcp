@@ -534,7 +534,6 @@ impl Config {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn set_edge_link_upstream_origin(&mut self, origin: &str) -> Result<(), String> {
         self.edge_link_upstream_origin = Some(normalize_edge_origin_field(
             origin,

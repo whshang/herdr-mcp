@@ -911,6 +911,7 @@ export default {
       if (parsed.value.name !== undefined) input.name = parsed.value.name as string;
       const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
       const result = await consumePairingSession(registry, input);
+      const linkUpstreamOrigin = resolveWorkersDevLinkUpstreamOrigin(env);
       return result.ok
         ? noStoreJsonResponse({
             ok: true,
@@ -919,6 +920,7 @@ export default {
             credential_id: result.credential.credential_id,
             device_secret: result.credential.device_secret,
             recovered_existing: result.credential.recovered_existing,
+            ...(linkUpstreamOrigin ? { link_upstream_origin: linkUpstreamOrigin } : {}),
           })
         : noStoreJsonResponse({ ok: false, code: result.code }, result.status);
     }
@@ -1829,6 +1831,50 @@ function pairingWorkerContext(env: Env): string {
 function directTokenIssuer(env: Env, url: URL): string {
   const configured = env.OAUTH_ISSUER?.trim().replace(/\/+$/, "");
   return configured && configured.length > 0 ? configured : url.origin;
+}
+
+const WORKERS_DEV_HOST_REGEX =
+  /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.workers\.dev$/;
+
+function normalizeWorkersDevOrigin(raw: string | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.port !== "" ||
+    (parsed.pathname !== "/" && parsed.pathname !== "") ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    return null;
+  }
+  const withoutScheme = trimmed.slice("https://".length);
+  const authority = withoutScheme.split("/", 1)[0] ?? "";
+  if (authority.includes(":")) return null;
+  const host = parsed.hostname.toLowerCase();
+  if (!host.endsWith(".workers.dev") || host === "workers.dev" || !WORKERS_DEV_HOST_REGEX.test(host)) {
+    return null;
+  }
+  return `https://${host}`;
+}
+
+/**
+ * Resolve this Worker's authoritative `*.workers.dev` upstream origin strictly
+ * from the explicit `LINK_UPSTREAM_ORIGIN` Worker binding (never from caller
+ * headers or body, OAuth issuer bindings, or request `url.origin`). Returns
+ * null when unset or invalid so the response omits `link_upstream_origin`.
+ */
+function resolveWorkersDevLinkUpstreamOrigin(env: Env): string | null {
+  return normalizeWorkersDevOrigin(env.LINK_UPSTREAM_ORIGIN);
 }
 
 /**

@@ -2956,3 +2956,116 @@ test("user is refused first-fleet pairing while a live device exists | Given the
     assert.equal(pairingRows.length, 0, "no pairing session was created");
   }
 });
+
+test("user learns the Worker workers.dev upstream origin during pairing consume | Given a custom-domain Edge with a valid LINK_UPSTREAM_ORIGIN | When POST /devices/pairings/consume succeeds | Then the response includes canonical link_upstream_origin and ignores any caller-supplied value", async () => {
+  const explicit = makeEnv({
+    OAUTH_ISSUER: "https://custom.edge.example",
+    LINK_UPSTREAM_ORIGIN: "https://Herdr-Edge-Test.acct.workers.dev/",
+  });
+  const create1 = await worker.fetch(post("/devices/pairings", { ttl_seconds: 60, name: "relay-box" }, "owner-secret"), explicit.env);
+  assert.equal(create1.status, 200);
+  const s1 = await create1.json();
+  const consume1 = await worker.fetch(
+    new Request("https://custom.edge.example/devices/pairings/consume", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://spoofed.workers.dev",
+      },
+      body: JSON.stringify({
+        pairing_id: s1.pairing_id,
+        code: s1.code,
+        link_upstream_origin: "https://caller-spoofed.workers.dev",
+      }),
+    }),
+    explicit.env,
+  );
+  assert.equal(consume1.status, 200);
+  const body1 = await consume1.json();
+  assert.equal(body1.link_upstream_origin, "https://herdr-edge-test.acct.workers.dev");
+});
+
+test("user receives no link_upstream_origin when LINK_UPSTREAM_ORIGIN is missing | Given an Edge Worker without LINK_UPSTREAM_ORIGIN even with workers.dev OAuth issuers and request origin | When POST /devices/pairings/consume succeeds | Then link_upstream_origin is omitted from the response", async () => {
+  for (const configured of [undefined, "", "   "]) {
+    const h = makeEnv({
+      OAUTH_ISSUER: "https://issuer.acct.workers.dev",
+      OAUTH_LEGACY_ISSUER: "https://legacy.acct.workers.dev",
+      ...(configured !== undefined ? { LINK_UPSTREAM_ORIGIN: configured } : {}),
+    });
+    const create = await worker.fetch(
+      post("/devices/pairings", { ttl_seconds: 60, name: "missing-upstream" }, "owner-secret"),
+      h.env,
+    );
+    assert.equal(create.status, 200);
+    const session = await create.json();
+    const consume = await worker.fetch(
+      new Request("https://request-origin.acct.workers.dev/devices/pairings/consume", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://spoofed.workers.dev",
+        },
+        body: JSON.stringify({
+          pairing_id: session.pairing_id,
+          code: session.code,
+          link_upstream_origin: "https://caller-spoofed.workers.dev",
+        }),
+      }),
+      h.env,
+    );
+    assert.equal(consume.status, 200);
+    const body = await consume.json();
+    assert.equal(body.ok, true);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(body, "link_upstream_origin"),
+      false,
+      `missing/blank LINK_UPSTREAM_ORIGIN (${String(configured)}) must omit link_upstream_origin without falling back`,
+    );
+  }
+});
+
+test("user receives no link_upstream_origin when LINK_UPSTREAM_ORIGIN is invalid | Given an Edge Worker with a non-workers.dev or malformed LINK_UPSTREAM_ORIGIN | When POST /devices/pairings/consume succeeds | Then link_upstream_origin is omitted from the response", async () => {
+  for (const bad of [
+    "https://custom.edge.example",
+    "http://insecure.acct.workers.dev",
+    "https://workers.dev",
+    "https://bad-port.acct.workers.dev:8443",
+    "https://bad-port.acct.workers.dev:443",
+    "https://bad-path.acct.workers.dev/ws",
+    "https://query.acct.workers.dev?x=1",
+    "https://user:pass@creds.acct.workers.dev",
+    "https://bad_host.acct.workers.dev",
+    "not-a-valid-url",
+  ]) {
+    const h = makeEnv({
+      OAUTH_ISSUER: "https://issuer.acct.workers.dev",
+      OAUTH_LEGACY_ISSUER: "https://legacy.acct.workers.dev",
+      LINK_UPSTREAM_ORIGIN: bad,
+    });
+    const create = await worker.fetch(
+      post("/devices/pairings", { ttl_seconds: 60, name: "invalid-upstream" }, "owner-secret"),
+      h.env,
+    );
+    assert.equal(create.status, 200);
+    const session = await create.json();
+    const consume = await worker.fetch(
+      new Request("https://request-origin.acct.workers.dev/devices/pairings/consume", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          pairing_id: session.pairing_id,
+          code: session.code,
+        }),
+      }),
+      h.env,
+    );
+    assert.equal(consume.status, 200);
+    const body = await consume.json();
+    assert.equal(body.ok, true);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(body, "link_upstream_origin"),
+      false,
+      `invalid LINK_UPSTREAM_ORIGIN (${bad}) must omit link_upstream_origin without falling back`,
+    );
+  }
+});
