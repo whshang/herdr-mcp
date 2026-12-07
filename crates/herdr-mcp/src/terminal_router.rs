@@ -10919,16 +10919,25 @@ mod tests {
         /// and recreated on launch, so two concurrent fixtures sharing a tag
         /// can delete each other's sockets.
         async fn launch_mp1(tag: &str) -> Self {
+            use crate::hm::tests::fake_core::temp_socket_dir;
+
+            Self::launch_mp1_in(temp_socket_dir(tag)).await
+        }
+
+        /// Same fixture with the socket directory chosen by the caller: an
+        /// isolated child process can then be started with
+        /// `HERDR_SOCKET_PATH=<root>/tui.sock` already set, instead of mutating
+        /// the process environment after Tokio worker threads exist.
+        async fn launch_mp1_in(root: std::path::PathBuf) -> Self {
             use crate::hm::tests::fake_core::{
                 FakeCoreServer, FakeCoreState, full_readonly_methods, sample_t7_terminal,
-                temp_socket_dir,
             };
             use crate::hm::tests::fake_endpoints::{
                 FakeTuiServer, FakeTuiState, sample_tui_pane, write_fake_tmux_script,
             };
             use std::os::unix::fs::PermissionsExt;
 
-            let root = temp_socket_dir(tag);
+            std::fs::create_dir_all(&root).expect("create fixture socket dir");
             let core_sock = root.join("core.sock");
             let tui_sock = root.join("tui.sock");
             let tmux_sock = root.join("tmux.sock");
@@ -11584,6 +11593,10 @@ mod tests {
                 .env("HOME", &root)
                 .env("TMPDIR", &root)
                 .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                // The fixture binds exactly this path, and the router resolves
+                // the built-in TUI endpoint from the environment at request
+                // time, so the child starts with it already in place.
+                .env("HERDR_SOCKET_PATH", root.join("sockets").join("tui.sock"))
                 .env("HERDR_MCP_DEV_STATE_DIR", root.join("state"))
                 .env("XDG_CONFIG_HOME", root.join("xdg-config"))
                 .env("XDG_STATE_HOME", root.join("xdg-state"))
@@ -11608,7 +11621,7 @@ mod tests {
         runtime.block_on(async move {
             use crate::config::RuntimeBackend;
 
-            let fx = Mp1Providers::launch_mp1("mp2-legacy").await;
+            let fx = Mp1Providers::launch_mp1_in(root.join("sockets")).await;
             let terminals = fx.terminals();
             let core_socket = match &fx.core_cfg {
                 CoreEndpointConfig::Configured(path) => path.clone(),
@@ -11618,10 +11631,12 @@ mod tests {
                 TuiEndpointConfig::Configured(path) => path.clone(),
                 other => panic!("unexpected tui fixture: {other:?}"),
             };
-            // The router resolves the built-in TUI endpoint from the process
-            // environment; this child owns its process, so point it at the
-            // fixture instead of any host runtime.
-            unsafe { std::env::set_var("HERDR_SOCKET_PATH", &tui_socket) };
+            // The parent already exported this path as `HERDR_SOCKET_PATH`.
+            assert_eq!(
+                std::env::var_os("HERDR_SOCKET_PATH").map(std::path::PathBuf::from),
+                Some(tui_socket.clone()),
+                "fixture TUI socket and exported HERDR_SOCKET_PATH must agree"
+            );
             // `herdr_prompt`/`herdr_exec` are admitted on Core only when the
             // selected listener advertises their capability; advertise it so
             // this test asserts routing, not capability negotiation.
@@ -11826,6 +11841,60 @@ mod tests {
                 }
                 assert_eq!(after.2, before.2, "{label}: dispatch touched tmux");
                 assert_eq!(after.3, before.3, "{label}: dispatch touched rex");
+
+                // MP2 decision A: an explicit legacy `core:<terminal>` target
+                // is an explicit Core endpoint choice, independent of
+                // `runtime.backend`. It reads the configured Core baseline once
+                // and never delivers through TUI, tmux, or Rex.
+                let before = fx.counts();
+                let core_prompt = mp2_call_body(
+                    &context,
+                    "herdr_prompt",
+                    &json!({"target": "core:t7", "text": "mp2 core probe"}),
+                );
+                let after = fx.counts();
+                assert_eq!(core_prompt["ok"], json!(false), "{label}: {core_prompt}");
+                assert_eq!(
+                    core_prompt["runtime"],
+                    json!("herdr-core"),
+                    "{label}: {core_prompt}"
+                );
+                assert_eq!(
+                    core_prompt["code"],
+                    json!("target_busy"),
+                    "{label}: {core_prompt}"
+                );
+                assert_eq!(
+                    core_prompt["core_status"]["turn"],
+                    json!(3),
+                    "{label}: explicit core: prompt must read the configured Core: {core_prompt}"
+                );
+                assert_eq!(
+                    core_prompt["delivery_state"],
+                    json!("not_delivered"),
+                    "{label}: {core_prompt}"
+                );
+                assert_eq!(
+                    core_prompt["fallback_allowed"],
+                    json!(false),
+                    "{label}: {core_prompt}"
+                );
+                assert!(
+                    after.0 > before.0,
+                    "{label}: explicit core: prompt must read the configured Core"
+                );
+                assert_eq!(
+                    after.1, before.1,
+                    "{label}: explicit core: prompt delivered through TUI"
+                );
+                assert_eq!(
+                    after.2, before.2,
+                    "{label}: explicit core: prompt touched tmux"
+                );
+                assert_eq!(
+                    after.3, before.3,
+                    "{label}: explicit core: prompt touched rex"
+                );
 
                 // An explicit `terminal.read` target still reaches another
                 // enabled provider: `runtime.backend` is never a target override.

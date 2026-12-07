@@ -161,6 +161,7 @@
 - **被取代**：`herdr_mcp.core.terminals.{list,get,read,send}`（`progressive_skills.rs` 常量，`mcp.rs` 分派到 `herdr_core_explicit_readonly_call`）在功能上成为 `terminal.*` Core 后端的子集，迁移后保留为别名（G2）。
 - **保持独立**：`herdr_mcp.core.status` 调的是 Core 的 `server.status`（`herdr_core_explicit_readonly_call` 的 `CORE_STATUS_METHOD` 分支），返回 Core 身份、进程、运行时长、终端计数、方法计数与能力摘要，属于服务器状态，不是终端寻址，不迁入 `terminal.*`，也不在 B2/B4 定义等价操作。
 - **旧 `core:` 派发合同不变**：`agent.task.dispatch` 对 `core:<terminal>` 的现有行为保留，包括对 `reported=false` 的终端不带 `if` 发送并记 `report_only`（`prompt.rs` 派发分支「`reported=false` targets keep unconditional send」，测试 `prompt.rs` 中 `core:t71` 用例）。新旧两个入口只共用发送实现（今天是 `send_to_core_terminal_with_if` 经 `CORE_TERMINALS_SEND_METHOD` 调用的同一函数），准入各自判定，新的 `terminal.*` 写入口更严格。
+- **显式 `core:` 目标是独立的 Core 端点选择（MP2 决策 A，2026-12-07）**：`runtime.backend` 只决定 legacy 工具的隐式/裸目标由谁执行，带 `core:<terminal>` 目标的 `herdr_prompt` 与包装的 `agent.task.dispatch` 一律访问已配置 Core，与主后端选择无关：主后端为 `tui` 时也只读 Core 基线（`terminal.get`），从不向 TUI 投递、不换后端，结果按 Core 语义返回（如忙态 `target_busy`、`not_delivered`、`fallback_allowed:false`）。反方向（主后端 `herdr-core`）包装 `agent.task.dispatch` 属 TUI 绑定方法，仍以 `tui_backend_isolation` 拒绝。回归：`terminal_router.rs` 的 `mp2_legacy_tools_follow_only_runtime_backend_while_explicit_terminal_read_crosses`；send 真正发生的证据由后续写回执切片（MP3）补。
 - **顺序**：
   1. expand（B2/B3/B4）：`terminal.*` 加 Core、TUI 后端，Core 后端直接复用 `HerdrCoreClient` 的会话与校验函数，不复制参数校验；`core.terminals.*` 不动。
   2. migrate：`local_agent_skill.rs`、`progressive_skills/schemas.rs` 的方法目录与技能说明改为推荐 `terminal.*`；`core.terminals.*` 与旧派发改调同一个发送实现，各自保留原准入。
