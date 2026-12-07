@@ -143,25 +143,28 @@ pub struct BrokerInventory {
 }
 
 /// Read-only TCC authorization and runtime code-identity facts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+///
+/// The same shape is persisted in the migration preflight inventory, so it is
+/// both serialized (redacted identity projection) and deserialized.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TccInventory {
     pub authorization_state: TccAuthorizationState,
     /// Strictly `authorization_state == Granted`; `Unknown` is never ready.
     pub ready: bool,
     pub authorization_required: bool,
-    #[serde(serialize_with = "serialize_option_code_identity")]
+    #[serde(serialize_with = "serialize_option_code_identity", default)]
     pub code_identity: Option<BrokerCodeIdentity>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_code_identity: Option<RuntimeCodeIdentity>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_identity_reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probed_at_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_action: Option<String>,
 }
 
@@ -182,6 +185,7 @@ pub struct SingleHostState {
     pub link_device_id: Option<String>,
     pub broker: BrokerInventory,
     pub tcc: TccInventory,
+    pub migration_journal: crate::migration_journal::MigrationJournalSummary,
 }
 
 /// Live single-host subsystem snapshot returned inside `GET /health` by
@@ -208,7 +212,7 @@ pub(crate) struct LiveSingleHostHealth {
     pub(crate) subsystems: LiveSingleHostSubsystems,
 }
 
-fn serialize_option_code_identity<S>(
+pub(crate) fn serialize_option_code_identity<S>(
     identity: &Option<BrokerCodeIdentity>,
     serializer: S,
 ) -> Result<S::Ok, S::Error>
@@ -497,7 +501,7 @@ impl MigrationJournal {
     }
 }
 
-fn is_safe_identifier(value: &str) -> bool {
+pub(crate) fn is_safe_identifier(value: &str) -> bool {
     let trimmed = value.trim();
     !trimmed.is_empty()
         && trimmed == value
@@ -506,7 +510,7 @@ fn is_safe_identifier(value: &str) -> bool {
         && !trimmed.contains("..")
 }
 
-fn is_valid_managed_generation(value: &str) -> bool {
+pub(crate) fn is_valid_managed_generation(value: &str) -> bool {
     is_safe_identifier(value) && value.starts_with("rust-") && value.len() > "rust-".len()
 }
 
@@ -663,6 +667,8 @@ fn collect_inventory_with_snapshots(
         &tcc_health,
     );
 
+    let migration_journal = crate::migration_journal::probe_doctor_summary(config_dir);
+
     SingleHostState {
         schema_version: SINGLE_HOST_STATE_SCHEMA_VERSION,
         platform: std::env::consts::OS,
@@ -679,6 +685,7 @@ fn collect_inventory_with_snapshots(
         link_device_id,
         broker,
         tcc: tcc_inventory,
+        migration_journal,
     }
 }
 

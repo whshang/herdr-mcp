@@ -40,9 +40,88 @@ pub fn run(command: ServiceCommand) -> Result<ExitCode, String> {
     }
 }
 
+/// Only the macOS lifecycle and the (currently test-covered) migration
+/// journal executor acquire this lease; other platforms use their own managed
+/// service artifacts.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MUTATION_LOCK_FILE: &str = "service-mutation.lock";
+
+/// Exclusive file-backed lease on `<config_dir>/service-mutation.lock`.
+///
+/// Shared by the macOS service lifecycle and the single-host migration journal
+/// so both serialize on the same lock file instead of keeping parallel lock
+/// implementations. The lease records the canonical config directory it locked,
+/// so a caller can refuse to mutate a different directory.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct ServiceMutationLease {
+    config_dir: std::path::PathBuf,
+    /// Held for its lifetime: dropping it closes the descriptor, which releases
+    /// the advisory lock. Only the macOS guardian reads the descriptor.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    file: std::fs::File,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl ServiceMutationLease {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn acquire(config_dir: &std::path::Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            use std::os::unix::io::AsRawFd;
+
+            ensure_secure_dir(config_dir)?;
+            let lock_path = config_dir.join(MUTATION_LOCK_FILE);
+            if let Ok(metadata) = std::fs::symlink_metadata(&lock_path)
+                && metadata.file_type().is_symlink()
+            {
+                return Err("service mutation lock must not be a symlink".to_owned());
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&lock_path)
+                .map_err(|error| format!("cannot open service mutation lock: {error}"))?;
+            std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| format!("cannot secure service mutation lock: {error}"))?;
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err(format!(
+                    "another service mutation is in progress: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(Self {
+                config_dir: canonical_config_dir(config_dir),
+                file,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = config_dir;
+            Err("service mutation lock is unsupported on this platform".to_owned())
+        }
+    }
+
+    /// Config directory this lease actually locked (canonicalized when possible).
+    pub(crate) fn config_dir(&self) -> &std::path::Path {
+        &self.config_dir
+    }
+
+    /// Raw descriptor the leased file holds, for the macOS guardian hand-off check.
     #[cfg(target_os = "macos")]
-    inner: macos::ServiceMutationLock,
+    pub(super) fn fd(&self) -> i32 {
+        use std::os::unix::io::AsRawFd;
+
+        self.file.as_raw_fd()
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn canonical_config_dir(config_dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf())
 }
 
 pub(crate) fn acquire_mutation_lock() -> Result<ServiceMutationLease, String> {
@@ -52,10 +131,117 @@ pub(crate) fn acquire_mutation_lock() -> Result<ServiceMutationLease, String> {
     }
     #[cfg(target_os = "macos")]
     {
-        Ok(ServiceMutationLease {
-            inner: macos::acquire_mutation_lock()?,
-        })
+        macos::acquire_mutation_lock()
     }
+}
+
+/// Private-directory helper: refuses a symlinked path, creates what is missing,
+/// and secures the result with mode `0o700`.
+pub(crate) fn ensure_secure_dir(path: &std::path::Path) -> Result<(), String> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && metadata.file_type().is_symlink()
+    {
+        return Err(format!("{} must not be a symlink", path.display()));
+    }
+    std::fs::create_dir_all(path)
+        .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("cannot secure {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// `fsync` a directory so a rename or a new directory entry survives a crash.
+#[cfg(unix)]
+pub(crate) fn sync_dir(path: &std::path::Path) -> Result<(), String> {
+    std::fs::File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| format!("cannot sync directory {}: {error}", path.display()))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_dir(_path: &std::path::Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// Durable artifact write: exclusive sibling temp file, permissions and file
+/// `fsync` before an atomic `rename`, then a parent-directory `fsync`.
+#[cfg(unix)]
+pub(crate) fn atomic_write_fsynced(
+    path: &std::path::Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && metadata.file_type().is_symlink()
+    {
+        return Err(format!("{} must not be a symlink", path.display()));
+    }
+
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random)
+        .map_err(|error| format!("cannot generate temp filename suffix: {error}"))?;
+    let temp = parent.join(format!(
+        ".{}.tmp-{}-{:x}",
+        path.file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or("herdr-mcp"),
+        std::process::id(),
+        u64::from_le_bytes(random)
+    ));
+    // `create_new` is the ownership claim: never remove a temp path we did not
+    // create, so cleanup below only runs for a file this call produced.
+    let opened = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&temp);
+    let mut file = match opened {
+        Ok(file) => file,
+        Err(error) => return Err(format!("cannot create {}: {error}", temp.display())),
+    };
+    let written = (|| -> Result<(), String> {
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|error| format!("cannot chmod {}: {error}", temp.display()))?;
+        file.write_all(bytes)
+            .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("cannot sync {}: {error}", temp.display()))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("cannot replace {}: {error}", path.display()));
+    }
+    sync_dir(parent)
+}
+
+/// Non-Unix builds have no service-lifecycle artifact writer; the migration
+/// journal and the macOS lifecycle are the only callers.
+#[cfg(not(unix))]
+pub(crate) fn atomic_write_fsynced(
+    _path: &std::path::Path,
+    _bytes: &[u8],
+    _mode: u32,
+) -> Result<(), String> {
+    Err("durable artifact writes are unsupported on this platform".to_owned())
 }
 
 pub(crate) fn run_with_mutation_lock(
@@ -69,7 +255,7 @@ pub(crate) fn run_with_mutation_lock(
     }
     #[cfg(target_os = "macos")]
     {
-        macos::run_with_mutation_lock(command, &mutation_lock.inner)
+        macos::run_with_mutation_lock(command, mutation_lock)
     }
 }
 
@@ -91,7 +277,7 @@ pub(crate) fn run_install_from_payload(
     }
     #[cfg(target_os = "macos")]
     {
-        macos::run_install_from_payload(adopt_node, payload_binary, &mutation_lock.inner)
+        macos::run_install_from_payload(adopt_node, payload_binary, mutation_lock)
     }
 }
 

@@ -63,6 +63,7 @@ mod macos_privacy;
 mod mcp;
 mod mcp_http;
 mod mcp_stdio_shim;
+mod migration_journal;
 mod model_alias;
 mod mutation;
 mod native_host;

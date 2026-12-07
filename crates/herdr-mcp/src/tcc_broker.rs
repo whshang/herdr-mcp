@@ -361,11 +361,15 @@ pub fn installed_compat_revision(config_dir: &Path) -> Option<u32> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct BrokerCodeIdentity {
     pub mode: String,
     pub identifier: Option<String>,
     pub team: Option<String>,
+    /// Signing requirement text; never serialized (see
+    /// `single_host::serialize_option_code_identity`) and dropped when a
+    /// persisted projection is read back.
+    #[serde(skip_deserializing)]
     designated_requirement: Option<String>,
 }
 
