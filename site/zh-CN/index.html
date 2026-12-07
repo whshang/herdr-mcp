@@ -65,10 +65,10 @@
       </div>
       <div class="channels-pills">
         <article class="channel-pill"><strong>独立模式（<code>none</code>）</strong><span>未检测到 <code>herdr</code> 时新装默认启用；凭 <code>workspace_roots</code> 直接读写文件、Git 与执行命令。</span></article>
-        <article class="channel-pill"><strong>Herdr App / <code>herdr-core</code></strong><span>显式 <code>core:</code> 目标支持 <code>list</code>/<code>read</code>/<code>search</code> 与带回执 <code>run</code>/<code>send</code>/<code>keys</code>/<code>kill</code>。</span></article>
-        <article class="channel-pill"><strong>Herdr TUI</strong><span>可选的传统 TUI 后端（<code>tui:</code>），支持持久工作区、窗格与 Agent 派发。</span></article>
-        <article class="channel-pill"><strong>Superlogical Rex</strong><span>通过已登记 <code>rex:</code> 端点支持 <code>list</code>/<code>read</code>/<code>search</code> 及 <code>run</code>/<code>send</code>。</span></article>
-        <article class="channel-pill"><strong>tmux（≥ 3.3）</strong><span>通过已登记 <code>tmux:</code> socket 支持读/搜，并对受管新建窗格开放带回执写入。</span></article>
+        <article class="channel-pill"><strong>Herdr App / <code>herdr-core</code></strong><span>显式 <code>core:</code> 目标支持 <code>list</code>/<code>read</code>/<code>search</code>、<code>run</code>，以及受管新建终端上的带回执 <code>send</code>/<code>keys</code>/<code>kill</code>。</span></article>
+        <article class="channel-pill"><strong>Herdr TUI</strong><span>可选传统 TUI 后端（<code>tui:</code>），支持工作区、窗格与 Agent 派发；<code>terminal.*</code> 仅只读。</span></article>
+        <article class="channel-pill"><strong>Superlogical Rex</strong><span>已登记 <code>rex:</code> 端点支持 <code>list</code>/<code>read</code>/<code>search</code>、<code>run</code>，及受管新建块上的带回执 <code>send</code>（无 <code>keys</code>/<code>kill</code>）。</span></article>
+        <article class="channel-pill"><strong>tmux（≥ 3.3）</strong><span>已登记 <code>tmux:</code> socket 支持 <code>list</code>/<code>read</code>/<code>search</code>、<code>run</code>，及受管新建窗格上的带回执 <code>send</code>/<code>keys</code>/<code>kill</code>。</span></article>
       </div>
     </section>
 

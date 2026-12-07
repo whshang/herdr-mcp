@@ -25,9 +25,9 @@ Herdr-MCP 有多层彼此独立的协议，它们不会共用一个版本号。
 | 运行时 / 终端渠道 | 当前 `main`（面向 1.5）状态 | 说明 |
 | --- | --- | --- |
 | 独立模式（`runtime.backend = "none"`） | **默认可用（无 `herdr` 时）** | 通过 `workspace_roots` 本地提供 `15` / `18` 个公共工具（文件读写编辑、Git、原生 `herdr_exec*`、`herdr_inspect`、`herdr_methods`、`herdr_call`）；仅 `herdr_prompt`/`herdr_since`/`herdr_skill` 返回 `terminal_runtime_not_configured`；仍可通过 `herdr_call` 只读查询已登记的 `tmux`/`rex`。 |
-| Herdr App / `herdr-core`（`hc`） | **显式主后端与完整 `terminal.*` 渠道** | 设为 `runtime.backend = "herdr-core"` 或使用显式 `core:<t>` / `core:<machine>/<t>`。在 `herdr_mcp.terminal.*` 中支持 `list` / `read` / `search`，以及带创建回执门禁的 `run` / `send`（需 `if` 条件）/ `keys`（需 `allow_submit: true`）/ `kill`（仅本机回环）。 |
+| Herdr App / `herdr-core`（`hc`） | **显式主后端与完整 `terminal.*` 渠道** | 设为 `runtime.backend = "herdr-core"` 或使用显式 `core:<t>` / `core:<machine>/<t>`。在 `herdr_mcp.terminal.*` 中支持 `list` / `read` / `search`，以及 `run`（写创建回执）和对受管新建终端开放的带创建回执门禁 `send`（需 `if` 条件）/ `keys`（提交/中断键须显式 `allow_submit: true` / `allow_interrupt: true`）/ `kill`（仅本机回环）。 |
 | Herdr TUI（`herdr` CLI + `herdr server`） | **可选传统全能力后端；`terminal.*` 只读** | 设为 `runtime.backend = "tui"` 时保留传统 TUI workspace、tab、pane、agent 与 `--machine=<label>`；在 `herdr_mcp.terminal.*` 中开放 `list` / `read` / `search`，写动词一律 `write_refused`。CI 固定使用 Herdr TUI `0.9.5`（[Herdr TUI 文档](https://herdr.dev/tui/docs/)）。 |
-| Superlogical Rex（`terminals.rex`） | **显式登记渠道（读/搜 + 受限 `run`/`send`）** | 通过 `rex.control.v1` 连接 `/api/control`（API revision `12`–`24`）。支持 `list` / `read` / `search`、shell flavor `run`（写创建回执）与需显式 `backend_instance` 的无条件 `send`；`keys` 与 `kill` 返回 `write_refused`。 |
+| Superlogical Rex（`terminals.rex`） | **显式登记渠道（读/搜 + 受管块 `run`/`send`）** | 通过 `rex.control.v1` 连接 `/api/control`（API revision `12`–`24`）。支持 `list` / `read` / `search`、shell flavor `run`（写创建回执），以及仅限本 runtime 经 `terminal.run` 创建且带创建回执的块上的无条件 `send`（否则 `creation_receipt_missing`，须显式传 `backend_instance`）；`keys` 与 `kill` 返回 `write_refused`。 |
 | tmux（`terminals.tmux`，`3.3`+） | **显式登记渠道（读/搜 + 受管窗格读写）** | 仅连接已登记的本地 socket（`-N -S <socket>`，发现 `after-*` hook 以 `tmux_hooks_present` 拒绝）。支持 `list` / `read` / `search`，以及对受管新建窗格开放带创建回执门禁的 `run` / `send` / `keys` / `kill`。 |
 
 ## N、N-1 与 N+1 规则

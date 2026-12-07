@@ -471,8 +471,6 @@ pre.agent-prompt code {
   letter-spacing: -0.035em;
   font-weight: 800;
   text-wrap: balance;
-  word-break: keep-all;
-  overflow-wrap: break-word;
 }
 
 :lang(zh-CN) .landing-hero h1,
@@ -916,7 +914,12 @@ pre.agent-prompt code {
   letter-spacing: -0.03em;
   font-weight: 780;
   text-wrap: balance;
-  word-break: keep-all;
+}
+
+.landing-hero h1,
+.doc-body h1,
+.home-hero-copy h1 {
+  word-break: normal;
   overflow-wrap: break-word;
 }
 
@@ -1290,7 +1293,6 @@ pre.agent-prompt code {
   letter-spacing: -0.03em;
   font-weight: 790;
   text-wrap: balance;
-  word-break: keep-all;
 }
 
 .home-hero-copy p {
@@ -1636,7 +1638,7 @@ pre.agent-prompt code {
     display: none;
   }
   .landing-hero-split {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .channels-pills {
     grid-template-columns: repeat(2, minmax(0, 1fr));

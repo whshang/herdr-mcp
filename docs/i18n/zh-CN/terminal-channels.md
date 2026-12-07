@@ -55,15 +55,15 @@
 
 | 终端渠道 | 目标前缀 / 登记方式 | `list` / `read` / `search` | `run` | `send` | `keys` | `kill` |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Herdr App / `herdr-core` (`hc`)** | `core:<address>`（内置 Core socket 自动发现） | 支持 | 支持（显式 `argv` 与 `cwd`，写创建回执） | 支持（需匹配创建回执且带 `if` 条件） | 支持（提交键需 `allow_submit: true`） | 支持（仅限本机回环，需 `client_request_id`） |
+| **Herdr App / `herdr-core` (`hc`)** | `core:<address>`（内置 Core socket 自动发现） | 支持 | 支持（显式 `argv` 与 `cwd`，写创建回执） | 支持（仅限本 runtime 经 `terminal.run` 创建且带创建回执的终端，否则 `creation_receipt_missing`；且需带 `if` 条件） | 支持（仅限带创建回执的受管终端；提交键需 `allow_submit: true`，中断键需 `allow_interrupt: true`） | 支持（仅限带创建回执的受管终端；仅本机回环，需 `client_request_id`） |
 | **Herdr TUI** | `tui:<w:p>`（内置 `herdr.sock`） | 支持 | `write_refused` | `write_refused` | `write_refused` | `write_refused` |
-| **Superlogical Rex** | `rex:<session>/<block>`（须在 `terminals.rex` 登记） | 支持 | 支持（按 shell flavor 启动并写创建回执） | 支持（**无 `if` 条件原语**，须显式传 `backend_instance`） | `write_refused` | `write_refused` |
-| **tmux（`3.3` 及以上）** | `tmux:%<pane>`（须在 `terminals.tmux` 登记） | 支持 | 支持（仅限受管创建，`-N -S <socket>`） | 支持（仅限带创建回执的受管窗格） | 支持（仅限带创建回执的受管窗格） | 支持（仅限带创建回执的受管窗格） |
+| **Superlogical Rex** | `rex:<session>/<block>`（须在 `terminals.rex` 登记） | 支持 | 支持（按 shell flavor 启动并写创建回执） | 支持（仅限本 runtime 经 `terminal.run` 创建且带创建回执的块，否则 `creation_receipt_missing`；无 `if` 原语，须显式传 `backend_instance`） | `write_refused` | `write_refused` |
+| **tmux（`3.3` 及以上）** | `tmux:%<pane>`（须在 `terminals.tmux` 登记） | 支持 | 支持（受管创建并写创建回执，`-N -S <socket>`） | 支持（仅限本 runtime 经 `terminal.run` 创建且带创建回执的窗格，否则 `creation_receipt_missing`） | 支持（仅限本 runtime 经 `terminal.run` 创建且带创建回执的窗格；提交键需 `allow_submit: true`，中断键需 `allow_interrupt: true`） | 支持（仅限本 runtime 经 `terminal.run` 创建且带创建回执的窗格，否则 `creation_receipt_missing`） |
 
 补充说明：
 
 - **Herdr TUI 传统工作流**：当 `runtime.backend` 设为 `tui` 时，`herdr_prompt`、`herdr_since` 与 `herdr_skill` 继续工作在传统 TUI workspace/pane 模型上；而在 `herdr_mcp.terminal.*` 新路由中，TUI 仅开放只读能力。
-- **Superlogical Rex 协议边界**：通过 `rex.control.v1` WebSocket 连接 Unix socket `/api/control`（兼容 API revision `12` 至 `24`）。由于 Rex 没有与 Core 等价的条件发送原语，调用 `terminal.send` 必须显式指定 `backend_instance`。
+- **Superlogical Rex 协议与回执边界**：通过 `rex.control.v1` WebSocket 连接 Unix socket `/api/control`（兼容 API revision `12` 至 `24`）。`terminal.send` 实行与 tmux 对称的创建回执门禁：仅允许写入本 runtime 经 `terminal.run` 创建且存在持久化创建回执的块，用户已有块或仅带标签的块一律在连接前以 `creation_receipt_missing` 拒绝（标签绝不授权写入）；同时因 Rex 没有等价的条件 `if` 原语，调用 `terminal.send` 还必须显式传 `backend_instance`。
 - **tmux 安全边界**：仅连接已登记的本地 socket，使用 `-N -S <socket>` 确保缺失时不会自动拉起服务，并在执行前检查全局、会话、窗口、窗格四层 `after-*` hook；发现受禁 hook 时以 `tmux_hooks_present` 失败关闭。
 
 ## 登记外部终端与远程准入配置

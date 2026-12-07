@@ -81,10 +81,10 @@
       </div>
       <div class="channels-pills">
         <article class="channel-pill"><strong>Standalone (<code>none</code>)</strong><span>Default when no <code>herdr</code> CLI is found. Files, Git &amp; native exec via <code>workspace_roots</code>.</span></article>
-        <article class="channel-pill"><strong>Herdr App / <code>herdr-core</code></strong><span>Explicit <code>core:</code> targets for <code>list</code>/<code>read</code>/<code>search</code> and receipt-gated <code>run</code>/<code>send</code>/<code>keys</code>/<code>kill</code>.</span></article>
-        <article class="channel-pill"><strong>Herdr TUI</strong><span>Optional legacy backend (<code>tui:</code>) with workspaces, panes, and agent dispatch.</span></article>
-        <article class="channel-pill"><strong>Superlogical Rex</strong><span>Registered <code>rex:</code> endpoints for <code>list</code>/<code>read</code>/<code>search</code> and <code>run</code>/<code>send</code>.</span></article>
-        <article class="channel-pill"><strong>tmux (≥ 3.3)</strong><span>Registered <code>tmux:</code> sockets for read/search plus receipt-gated writes on created panes.</span></article>
+        <article class="channel-pill"><strong>Herdr App / <code>herdr-core</code></strong><span>Explicit <code>core:</code> targets for <code>list</code>/<code>read</code>/<code>search</code>, <code>run</code>, and receipt-gated <code>send</code>/<code>keys</code>/<code>kill</code> on runtime-created terminals.</span></article>
+        <article class="channel-pill"><strong>Herdr TUI</strong><span>Optional legacy backend (<code>tui:</code>) with workspaces, panes, and agent dispatch; read-only in <code>terminal.*</code>.</span></article>
+        <article class="channel-pill"><strong>Superlogical Rex</strong><span>Registered <code>rex:</code> endpoints for <code>list</code>/<code>read</code>/<code>search</code>, <code>run</code>, and receipt-gated <code>send</code> on runtime-created blocks (no <code>keys</code>/<code>kill</code>).</span></article>
+        <article class="channel-pill"><strong>tmux (≥ 3.3)</strong><span>Registered <code>tmux:</code> sockets for <code>list</code>/<code>read</code>/<code>search</code>, <code>run</code>, and receipt-gated <code>send</code>/<code>keys</code>/<code>kill</code> on runtime-created panes.</span></article>
       </div>
     </section>
 

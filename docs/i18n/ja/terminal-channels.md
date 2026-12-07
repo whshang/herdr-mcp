@@ -55,15 +55,15 @@
 
 | 端末チャネル | ターゲット形式 / 登録 | `list` / `read` / `search` | `run` | `send` | `keys` | `kill` |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Herdr App / `herdr-core` (`hc`)** | `core:<address>`（組み込み Core ソケット自動検出） | 対応 | 対応（明示的 `argv` と `cwd`、作成受領証を記録） | 対応（一致する作成受領証と `if` 条件が必須） | 対応（送信キーは `allow_submit: true` 必須） | 対応（ローカルループバック限定、`client_request_id` 必須） |
+| **Herdr App / `herdr-core` (`hc`)** | `core:<address>`（組み込み Core ソケット自動検出） | 対応 | 対応（明示的 `argv` と `cwd`、作成受領証を記録） | 対応（本ランタイムが `terminal.run` で作成し作成受領証を持つ端末限定、なければ `creation_receipt_missing`；`if` 条件必須） | 対応（作成受領証付き端末限定；送信キーは `allow_submit: true`、割り込みキーは `allow_interrupt: true` 必須） | 対応（作成受領証付き端末限定；ローカルループバック限定、`client_request_id` 必須） |
 | **Herdr TUI** | `tui:<w:p>`（組み込み `herdr.sock`） | 対応 | `write_refused` | `write_refused` | `write_refused` | `write_refused` |
-| **Superlogical Rex** | `rex:<session>/<block>`（`terminals.rex` に登録） | 対応 | 対応（shell flavor で起動し作成受領証を記録） | 対応（**`if` 条件原語なし**、明示的 `backend_instance` 必須） | `write_refused` | `write_refused` |
-| **tmux（`3.3` 以上）** | `tmux:%<pane>`（`terminals.tmux` に登録） | 対応 | 対応（管理下の作成、`-N -S <socket>`） | 対応（作成受領証のある管理ペイン限定） | 対応（作成受領証のある管理ペイン限定） | 対応（作成受領証のある管理ペイン限定） |
+| **Superlogical Rex** | `rex:<session>/<block>`（`terminals.rex` に登録） | 対応 | 対応（shell flavor で起動し作成受領証を記録） | 対応（本ランタイムが `terminal.run` で作成し作成受領証を持つブロック限定、なければ `creation_receipt_missing`；`if` 原語なし、明示的 `backend_instance` 必須） | `write_refused` | `write_refused` |
+| **tmux（`3.3` 以上）** | `tmux:%<pane>`（`terminals.tmux` に登録） | 対応 | 対応（作成受領証付きの管理作成、`-N -S <socket>`） | 対応（本ランタイムが `terminal.run` で作成し作成受領証を持つペイン限定、なければ `creation_receipt_missing`） | 対応（本ランタイムが `terminal.run` で作成し作成受領証を持つペイン限定；送信キーは `allow_submit: true`、割り込みキーは `allow_interrupt: true` 必須） | 対応（本ランタイムが `terminal.run` で作成し作成受領証を持つペイン限定、なければ `creation_receipt_missing`） |
 
 補足：
 
 - **従来の Herdr TUI ワークフロー**：`runtime.backend` が `tui` の場合、`herdr_prompt`・`herdr_since`・`herdr_skill` は引き続き従来の TUI ワークスペース／ペインモデルで動作します。一方、新しい `herdr_mcp.terminal.*` ルータ内では TUI は読み取り専用動詞のみ提供します。
-- **Superlogical Rex プロトコル境界**：登録された Unix ソケット上の `/api/control` へ `rex.control.v1` WebSocket で接続します（対応 API リビジョン `12`〜`24`）。Rex には Core と同等の条件付き送信原語がないため、`terminal.send` では明示的な `backend_instance` が必須です。
+- **Superlogical Rex プロトコルと受領証境界**：登録された Unix ソケット上の `/api/control` へ `rex.control.v1` WebSocket で接続します（対応 API リビジョン `12`〜`24`）。`terminal.send` は tmux と対称の作成受領証ゲートを適用し、本ランタイムが `terminal.run` で作成して永続受領証を持つブロックのみ書き込みを許可します。既存ユーザーブロックやラベルのみのブロックは接続前に `creation_receipt_missing` で fail-closed 拒否されます（ラベルは書き込みを認可しません）。また Rex には条件付き `if` 送信原語がないため、`terminal.send` では明示的な `backend_instance` が必須です。
 - **tmux 安全境界**：登録済みローカルソケットのみに接続し、`-N -S <socket>` により未起動サーバーの自動起動を防ぎます。アクセス前に 4 層の `after-*` hook 検査を行い、禁止 hook を検出すると `tmux_hooks_present` で fail-closed します。
 
 ## 外部端末の登録とリモートアドミッション

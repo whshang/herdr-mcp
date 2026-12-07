@@ -25,9 +25,9 @@ Herdr-MCP には互いに独立した複数のプロトコル層があります�
 | ランタイム / 端末チャネル | 現在の `main`（1.5 向け）の状態 | 備考 |
 | --- | --- | --- |
 | 単体モード（`runtime.backend = "none"`） | **`herdr` 未導入時の既定** | `workspace_roots` 経由で `15` / `18` 個の公開ツールをローカル提供（ファイル操作・Git・ネイティブ `herdr_exec*`・`herdr_inspect`・`herdr_methods`・`herdr_call`）。`herdr_prompt`/`herdr_since`/`herdr_skill` のみ `terminal_runtime_not_configured` を返し、登録済み `tmux`/`rex` は `herdr_call` で読み取り可能です。 |
-| Herdr App / `herdr-core`（`hc`） | **明示的主バックエンド & 完全な `terminal.*` チャネル** | `runtime.backend = "herdr-core"` または明示 `core:<t>` / `core:<machine>/<t>` を使用。`herdr_mcp.terminal.*` で `list` / `read` / `search` に加え、受領証ゲート付きの `run` / `send`（`if` 必須）/ `keys`（`allow_submit: true` 必須）/ `kill`（ループバック限定）に対応します。 |
+| Herdr App / `herdr-core`（`hc`） | **明示的主バックエンド & 完全な `terminal.*` チャネル** | `runtime.backend = "herdr-core"` または明示 `core:<t>` / `core:<machine>/<t>` を使用。`herdr_mcp.terminal.*` で `list` / `read` / `search`、`run`（作成受領証を記録）、およびランタイム作成端末への受領証ゲート付き `send`（`if` 必須）/ `keys`（`allow_submit: true` / `allow_interrupt: true` 必須）/ `kill`（ループバック限定）に対応します。 |
 | Herdr TUI（`herdr` CLI + `herdr server`） | **任意の従来型バックエンド；`terminal.*` は読み取り専用** | `runtime.backend = "tui"` のとき従来の TUI ワークスペース・タブ・ペイン・Agent と `--machine=<label>` を維持します。`herdr_mcp.terminal.*` では `list` / `read` / `search` のみ提供し、書き込み動詞は `write_refused` になります。CI は Herdr TUI `0.9.5` に固定しています（[Herdr TUI docs](https://herdr.dev/tui/docs/)）。 |
-| Superlogical Rex（`terminals.rex`） | **明示登録チャネル（読み取り/検索 + 制限付き `run`/`send`）** | `rex.control.v1` で `/api/control` に接続します（API リビジョン `12`〜`24`）。`list` / `read` / `search`、作成受領証付き shell flavor `run`、および明示的 `backend_instance` 必須の無条件 `send` に対応し、`keys` と `kill` は `write_refused` になります。 |
+| Superlogical Rex（`terminals.rex`） | **明示登録チャネル（読み取り/検索 + 受領証ゲート付き `run`/`send`）** | `rex.control.v1` で `/api/control` に接続します（API リビジョン `12`〜`24`）。`list` / `read` / `search`、作成受領証付き shell flavor `run`、および本ランタイムが `terminal.run` で作成した受領証付きブロック限定の無条件 `send`（なければ `creation_receipt_missing`、明示的 `backend_instance` 必須）に対応し、`keys` と `kill` は `write_refused` になります。 |
 | tmux（`terminals.tmux`、`3.3`+） | **明示登録チャネル（読み取り/検索 + 管理ペイン書き込み）** | 登録済みローカルソケットのみに接続します（`-N -S <socket>`、`after-*` hook 検出時は `tmux_hooks_present` で拒否）。`list` / `read` / `search` に加え、ランタイム作成ペインへの受領証付き `run` / `send` / `keys` / `kill` に対応します。 |
 
 ## N、N-1、N+1 ポリシー
