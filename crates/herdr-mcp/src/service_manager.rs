@@ -362,6 +362,20 @@ pub(crate) fn installed_service_layout(
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use macos::activate_host_update;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn installed_single_host(paths: &crate::paths::RuntimePaths) -> bool {
+    std::env::var_os("HOME").is_some_and(|home| {
+        installed_service_layout(
+            std::path::Path::new(&home),
+            &paths.config_dir,
+            &paths.instance,
+        ) == Some(ServiceLayout::SingleHostV1)
+    })
+}
+
 /// Read-only snapshot of on-disk service artifacts (plist + `runtime/current`).
 /// Never reads or returns `HERDR_MCP_TOKEN` or other secrets, and never mutates
 /// launchd, plists, or `runtime/current`.

@@ -333,6 +333,10 @@ where
     Install: FnOnce(&service_manager::ServiceMutationLease) -> Result<ExitCode, String>,
 {
     let mutation_lock = service_manager::acquire_mutation_lock()?;
+    #[cfg(target_os = "macos")]
+    if service_manager::installed_single_host(&RuntimePaths::discover()?) {
+        return Err("installed service uses the single-host layout; use update apply instead of service install".into());
+    }
     let before_service = service_snapshot()?;
     let before_supervisor = herdr_supervisor::capture_install_state_for_service()?;
     herdr_supervisor::preflight_install_for_service()?;
@@ -607,6 +611,10 @@ fn run_rollback_inner() -> Result<ExitCode, String> {
         return Ok(code);
     }
     let mutation_lock = service_manager::acquire_mutation_lock()?;
+    #[cfg(target_os = "macos")]
+    if service_manager::installed_single_host(&RuntimePaths::discover()?) {
+        return service_manager::run_with_mutation_lock(ServiceCommand::Rollback, &mutation_lock);
+    }
     let before_supervisor = herdr_supervisor::capture_install_state_for_service()?;
     let target_supports_supervisor = match service_manager::rollback_target_runtime_binary()? {
         Some(binary) => herdr_supervisor::runtime_binary_supports_supervisor(&binary)?,

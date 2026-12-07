@@ -1344,7 +1344,7 @@ fn guardian_restore_known_good(
         return Err("guardian previous runtime/current target is not managed".to_owned());
     }
 
-    guardian_quiesce_label(WATCHDOG_LABEL)?;
+    guardian_quiesce_label(&paths.watchdog_label)?;
     guardian_quiesce_label(&paths.service_label)?;
     match server_bytes.as_deref() {
         Some(bytes) => atomic_write_fsynced(&paths.plist, bytes, 0o600)?,
@@ -1529,12 +1529,44 @@ fn install(
     )
 }
 
+pub(crate) fn activate_host_update(
+    payload: &Path,
+    mutation_lock: &ServiceMutationLease,
+) -> Result<ExitCode, String> {
+    if env::var_os("HERDR_MCP_EXEC_ID").is_some() {
+        return Err("host updates require an independent process".to_owned());
+    }
+    let mut paths = ServicePaths::discover()?;
+    paths.source_binary = payload.to_path_buf();
+    crate::qualification::ensure_generation_change_allowed_in(
+        &paths.config_dir,
+        &crate::qualification::generation_trigger("service_install"),
+    )?;
+    install_transaction(&paths, false, mutation_lock, || false, || false, true)?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn install_with_noop_checks<Loaded, Healthy>(
     paths: &ServicePaths,
     adopt_node: bool,
     mutation_lock: &ServiceMutationLease,
     loaded: Loaded,
     healthy: Healthy,
+) -> Result<Value, String>
+where
+    Loaded: FnOnce() -> bool,
+    Healthy: FnOnce() -> bool,
+{
+    install_transaction(paths, adopt_node, mutation_lock, loaded, healthy, false)
+}
+
+fn install_transaction<Loaded, Healthy>(
+    paths: &ServicePaths,
+    adopt_node: bool,
+    mutation_lock: &ServiceMutationLease,
+    loaded: Loaded,
+    healthy: Healthy,
+    host_update: bool,
 ) -> Result<Value, String>
 where
     Loaded: FnOnce() -> bool,
@@ -1548,11 +1580,15 @@ where
     }
     let existing_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?;
     let existing = describe_service(existing_bytes.as_deref(), paths)?;
-    if existing.layout == Some(ServiceLayout::SingleHostV1) {
+    let existing_host = existing.layout == Some(ServiceLayout::SingleHostV1);
+    if existing_host && !host_update {
         return Err(
             "installed service is the single-host layout; service install must not rewrite it to the split candidate layout (returning to the four-process topology requires an explicit reverse migration)"
                 .to_owned(),
         );
+    }
+    if host_update && !existing_host {
+        return Err("host update requires an existing single-host service".to_owned());
     }
     match existing.kind {
         ServiceKind::Missing | ServiceKind::Rust => {}
@@ -1569,6 +1605,26 @@ where
     }
 
     let watchdog_bytes = read_optional_bounded(&paths.watchdog_plist, 256 * 1024)?;
+    if host_update {
+        let mut excluded = vec![
+            paths.watchdog_label.as_str(),
+            paths.health_watchdog_label.as_str(),
+        ];
+        if !paths.instance.is_named() {
+            excluded.extend([
+                crate::link::ownership::LINK_LABEL,
+                crate::link::ownership::LINK_PROD_LABEL,
+                crate::herdr_supervisor::LABEL,
+            ]);
+        }
+        for label in excluded {
+            if crate::link::ownership::launchd_label_loaded_state(label) != Some(false) {
+                return Err(format!(
+                    "single-host update cannot prove sidecar {label} is absent"
+                ));
+            }
+        }
+    }
     if watchdog_bytes.is_some() && !watchdog_is_legacy_owned(watchdog_bytes.as_deref())? {
         return Err("existing watchdog plist is not the legacy herdr-mcp watchdog".to_owned());
     }
@@ -1592,13 +1648,47 @@ where
     // fail-closed precondition for mutation: a healthy current generation,
     // rollback-safe previous generation, and the new candidate are the only
     // generations normally needed during an install transaction.
-    let pre_install_gc = prune_obsolete_generations(paths)?;
-    let generation = prepare_generation(paths)?;
+    let previous_current = current_target(paths)?;
+    let host_pid = if host_update {
+        let previous = previous_current
+            .as_deref()
+            .and_then(generation_id_from_target)
+            .filter(|id| crate::single_host::is_valid_managed_generation(id))
+            .ok_or("single-host update requires a managed source generation")?;
+        let pid = launchd_service_pid(&paths.service_label)
+            .ok_or("single-host update requires a running managed host")?;
+        if existing
+            .env
+            .get("HERDR_MCP_RUNTIME_GENERATION")
+            .map(String::as_str)
+            != Some(previous)
+            || !fetch_health_payload(paths.port)
+                .is_some_and(|health| host_health_matches(&health, previous, pid))
+        {
+            return Err("running single host, generation pointer, and plist do not agree".into());
+        }
+        Some(pid)
+    } else {
+        None
+    };
     let now = now_ms_i64();
     let mut store = StateStore::open_in_dir(&paths.config_dir, "state")?;
     let previous_generation = store
         .active_runtime_generation()?
         .map(|record| record.generation_id);
+    if host_update
+        && previous_current
+            .as_deref()
+            .and_then(generation_id_from_target)
+            != previous_generation.as_deref()
+    {
+        return Err("single-host generation ledger does not match runtime/current".into());
+    }
+    let pre_install_gc = prune_obsolete_generations(paths)?;
+    let generation = prepare_generation(paths)?;
+    if host_update && previous_generation.as_deref() == Some(&generation.generation_id) {
+        return Ok(json!({"ok": true, "generation": generation.generation_id, "unchanged": true}));
+    }
     let previous_source_commit = running_source_commit(paths.port);
     let new_source_commit = if paths.source_binary == paths.orchestrator_binary {
         crate::runtime_meta::compiled_source_commit().map(str::to_owned)
@@ -1618,14 +1708,21 @@ where
         now,
     )?;
 
-    let env = service_environment(paths, &existing.env, &generation)?;
-    let new_plist = encode_service_plist(paths, &env)?;
+    let new_plist = if host_update {
+        update_host_plist(
+            existing_bytes.as_deref().unwrap(),
+            &generation.generation_id,
+        )?
+    } else {
+        let env = service_environment(paths, &existing.env, &generation)?;
+        encode_service_plist(paths, &env)?
+    };
     let rollback = RollbackState {
         server_plist: existing_bytes.clone(),
-        server_was_loaded: is_loaded(&paths.service_label),
+        server_was_loaded: host_update || is_loaded(&paths.service_label),
         watchdog_plist: watchdog_bytes.clone(),
         watchdog_was_loaded: is_loaded(&paths.watchdog_label),
-        previous_current: current_target(paths)?,
+        previous_current,
     };
 
     let source_kind = match existing.kind {
@@ -1711,6 +1808,7 @@ where
     };
 
     let mut server_bootout_pending = false;
+    let mut candidate_bootstrapped = false;
     let mut user_cli_link: Option<UserCliReport> = None;
     let activation = (|| -> Result<(), String> {
         if rollback.watchdog_was_loaded {
@@ -1719,7 +1817,14 @@ where
         if rollback.watchdog_plist.is_some() {
             remove_regular_file(&paths.watchdog_plist)?;
         }
-        if rollback.server_was_loaded {
+        if let Some(pid) = host_pid {
+            if !request_bootout(&paths.service_label)? {
+                return Err("single host disappeared before bootout".to_owned());
+            }
+            server_bootout_pending = true;
+            wait_host_stopped(&paths.service_label, pid)?;
+            server_bootout_pending = false;
+        } else if rollback.server_was_loaded {
             server_bootout_pending = request_bootout(&paths.service_label)?;
             if server_bootout_pending {
                 wait_launchd_absent(&paths.service_label, LAUNCHD_BOOTOUT_BUDGET)?;
@@ -1731,14 +1836,32 @@ where
         // Point PATH entry at runtime/current before bootstrap so a failed
         // link rolls back with the rest of activation. The link always
         // resolves through `current`, so generation rollback stays valid.
-        user_cli_link = Some(maybe_ensure_user_cli(paths)?);
+        user_cli_link = Some(if host_update {
+            UserCliReport {
+                path: None,
+                target: None,
+                changed: false,
+                skipped: true,
+            }
+        } else {
+            maybe_ensure_user_cli(paths)?
+        });
         bootstrap_with_retry(&paths.plist, &paths.service_label)?;
-        wait_for_generation_health(
-            paths.port,
-            &generation.generation_id,
-            paths.legacy_health_version.as_deref(),
-            &paths.service_label,
-        )?;
+        candidate_bootstrapped = true;
+        if host_update {
+            wait_for_service_health(
+                &describe_service(Some(&new_plist), paths)?,
+                paths.port,
+                &paths.service_label,
+            )?;
+        } else {
+            wait_for_generation_health(
+                paths.port,
+                &generation.generation_id,
+                paths.legacy_health_version.as_deref(),
+                &paths.service_label,
+            )?;
+        }
         let transition = GenerationTransitionRecord {
             timestamp_ms: now_ms_i64(),
             previous_generation: previous_generation.clone(),
@@ -1757,7 +1880,25 @@ where
     })();
 
     if let Err(error) = activation {
-        let rollback_error = rollback_install(paths, &rollback, server_bootout_pending).err();
+        let rollback_error = (|| {
+            if host_update {
+                if server_bootout_pending && let Some(pid) = host_pid {
+                    wait_host_stopped(&paths.service_label, pid)?;
+                }
+                if candidate_bootstrapped
+                    && let Some(pid) = launchd_service_pid(&paths.service_label)
+                {
+                    request_bootout(&paths.service_label)?;
+                    wait_host_stopped(&paths.service_label, pid)?;
+                }
+            }
+            rollback_install(paths, &rollback, server_bootout_pending)?;
+            if host_update {
+                wait_for_service_health(&existing, paths.port, &paths.service_label)?;
+            }
+            Ok::<_, String>(())
+        })()
+        .err();
         if let Some(rollback_id) = rollback_id.as_deref() {
             let _ = store.mark_prepared_service_rollback(
                 rollback_id,
@@ -2255,6 +2396,15 @@ fn rollback(paths: &ServicePaths, mutation_lock: &ServiceMutationLease) -> Resul
         return Err("Rust service runtime/current pointer is not managed".to_owned());
     }
     let current_was_loaded = is_loaded(&paths.service_label);
+    let current_host_pid =
+        if current_was_loaded && current.layout == Some(ServiceLayout::SingleHostV1) {
+            Some(
+                launchd_service_pid(&paths.service_label)
+                    .ok_or("cannot verify the running host PID for rollback")?,
+            )
+        } else {
+            None
+        };
 
     let mut store = StateStore::open_in_dir(&paths.config_dir, "state")?;
     let rollback = store
@@ -2294,6 +2444,11 @@ fn rollback(paths: &ServicePaths, mutation_lock: &ServiceMutationLease) -> Resul
         Ok(source) => source,
         Err(error) => return reject_ready(error),
     };
+    if current.layout == Some(ServiceLayout::SingleHostV1) && source.layout != current.layout {
+        return reject_ready(
+            "returning from single host to split requires an explicit reverse migration".to_owned(),
+        );
+    }
     let source_kind = service_kind_name(&source.kind);
     if source_kind != rollback.source_kind {
         return reject_ready(format!(
@@ -2427,7 +2582,11 @@ fn rollback(paths: &ServicePaths, mutation_lock: &ServiceMutationLease) -> Resul
         if current_was_loaded {
             current_bootout_pending = request_bootout(&paths.service_label)?;
             if current_bootout_pending {
-                wait_launchd_absent(&paths.service_label, LAUNCHD_BOOTOUT_BUDGET)?;
+                if let Some(pid) = current_host_pid {
+                    wait_host_stopped(&paths.service_label, pid)?;
+                } else {
+                    wait_launchd_absent(&paths.service_label, LAUNCHD_BOOTOUT_BUDGET)?;
+                }
                 current_bootout_pending = false;
             }
         }
@@ -2746,6 +2905,24 @@ fn encode_service_plist(
     encode_service_plist_for_layout(paths, env, ServiceLayout::SplitCandidateV1)
 }
 
+fn update_host_plist(bytes: &[u8], generation: &str) -> Result<Vec<u8>, String> {
+    let mut plist = PlistValue::from_reader(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let env = plist
+        .as_dictionary_mut()
+        .and_then(|root| root.get_mut("EnvironmentVariables"))
+        .and_then(PlistValue::as_dictionary_mut)
+        .ok_or("single-host service environment is missing")?;
+    env.insert(
+        "HERDR_MCP_RUNTIME_GENERATION".to_owned(),
+        PlistValue::String(generation.to_owned()),
+    );
+    let mut updated = Vec::new();
+    plist
+        .to_writer_xml(&mut updated)
+        .map_err(|e| e.to_string())?;
+    Ok(updated)
+}
+
 /// Encode a managed plist for an explicit layout. Split output is byte-identical
 /// to the historical production plist; the host shape is only reachable through
 /// this internal option until a migration slice activates it.
@@ -2969,6 +3146,19 @@ fn protect_generation_target(target: &str, protected: &mut BTreeSet<String>) {
 
 fn prune_obsolete_generations(paths: &ServicePaths) -> Result<GenerationGcReport, String> {
     let mut protected = BTreeSet::new();
+    use crate::migration_journal::ResumeOutcome;
+    let migration = crate::migration_journal::inspect_resume_state(&paths.config_dir);
+    match migration.outcome {
+        ResumeOutcome::None | ResumeOutcome::AlreadyCommitted | ResumeOutcome::RolledBack => {}
+        _ => {
+            let journal = migration
+                .journal
+                .ok_or("cannot prune generations with an unreadable migration journal")?
+                .journal;
+            protected.insert(journal.rollback.previous_generation);
+            protected.insert(journal.target_generation);
+        }
+    }
     if let Some(target) = current_target(paths)? {
         let generation_id = generation_id_from_target(&target).ok_or_else(|| {
             format!(
@@ -3115,7 +3305,10 @@ fn prepare_generation(paths: &ServicePaths) -> Result<PreparedGeneration, String
     let generation_dir = paths.generations_dir.join(&generation_id);
     ensure_secure_dir(&generation_dir)?;
     let binary = generation_dir.join("herdr-mcp");
-    atomic_copy_executable(&paths.source_binary, &binary)?;
+    if matches!(fs::symlink_metadata(&binary), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        atomic_copy_executable(&paths.source_binary, &binary)?;
+    }
     let copied = file_sha256(&binary)?;
     if copied != sha256 {
         return Err("runtime generation checksum mismatch after copy".to_owned());
@@ -3405,6 +3598,24 @@ fn wait_launchd_absent(label: &str, budget: Duration) -> Result<(), String> {
             return Err(format!(
                 "launchd service {label} remained loaded for {}ms after bootout",
                 budget.as_millis()
+            ));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_host_stopped(label: &str, pid: u64) -> Result<(), String> {
+    let pid = i32::try_from(pid).map_err(|_| "invalid managed host PID")?;
+    let deadline = Instant::now() + LAUNCHD_BOOTOUT_BUDGET;
+    loop {
+        let exited = unsafe { libc::kill(pid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if exited && crate::link::ownership::launchd_label_loaded_state(label) == Some(false) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "could not prove host {pid} and launchd job {label} stopped"
             ));
         }
         thread::sleep(Duration::from_millis(50));
@@ -3724,6 +3935,16 @@ fn wait_for_service_health(
     let deadline = Instant::now() + HEALTH_BUDGET;
     while Instant::now() < deadline {
         let healthy = match descriptor.kind {
+            ServiceKind::Rust if descriptor.layout == Some(ServiceLayout::SingleHostV1) => {
+                descriptor
+                    .env
+                    .get("HERDR_MCP_RUNTIME_GENERATION")
+                    .zip(launchd_service_pid(service_label))
+                    .is_some_and(|(generation, pid)| {
+                        fetch_health_payload(port)
+                            .is_some_and(|health| host_health_matches(&health, generation, pid))
+                    })
+            }
             ServiceKind::Rust => health_once_for_generation(
                 port,
                 descriptor
@@ -3744,6 +3965,27 @@ fn wait_for_service_health(
         service_kind_name(&descriptor.kind),
         HEALTH_BUDGET.as_secs()
     ))
+}
+
+fn host_health_matches(health: &Value, generation: &str, pid: u64) -> bool {
+    let host = &health["single_host"];
+    let subsystems = &host["subsystems"];
+    let link = &subsystems["link"];
+    health_payload_matches_generation(health, Some(generation))
+        && host["mode"] == "single_host"
+        && host["pid"].as_u64() == Some(pid)
+        && host["supervision"]["crash_loop"] == false
+        && subsystems["mcp"]["state"] == "ready"
+        && matches!(
+            subsystems["supervisor"]["state"].as_str(),
+            Some("ready" | "absent")
+        )
+        && subsystems["tcc"]["running"] == true
+        && match link["configured"].as_bool() {
+            Some(true) => link["state"] == "ready" && link["transport_state"] == "online",
+            Some(false) => link["state"] == "absent",
+            None => false,
+        }
 }
 
 fn wait_for_generation_health(
@@ -3772,6 +4014,309 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn user_updates_host_with_one_link_and_recovers_exact_previous_service() {
+        use crate::updater_store::{UpdateJobRecord, UpdateStore};
+
+        if crate::service_lifecycle::probe_gui_domain_active().map(|(active, _)| active) != Ok(true)
+        {
+            eprintln!("SKIP single-host update: user launchd GUI domain is unavailable");
+            return;
+        }
+        let binary = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/herdr-mcp");
+        let binary = env::var_os("HERDR_TEST_UPDATE_BINARY")
+            .map(PathBuf::from)
+            .unwrap_or(binary);
+        assert!(
+            binary.is_file(),
+            "build the runtime binary before running this test"
+        );
+        let root = root("p14d");
+        let home = root.join("home");
+        let config = root.join("config");
+        let instance = InstanceId::parse(&format!("p14d-{}", std::process::id())).unwrap();
+        let source = root.join("source");
+        let mut paths = ServicePaths::for_values(
+            instance.clone(),
+            home.clone(),
+            config.clone(),
+            source.clone(),
+            binary.clone(),
+            root.join("herdr.sock"),
+        );
+        assert_eq!(
+            crate::link::ownership::launchd_label_loaded_state(&paths.service_label),
+            Some(false)
+        );
+        struct Cleanup<'a>(&'a Path, &'a str);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                if let Some(pid) = launchd_service_pid(self.1) {
+                    let _ = request_bootout(self.1);
+                    let _ = wait_host_stopped(self.1, pid);
+                } else {
+                    let _ = request_bootout(self.1);
+                }
+                let _ = fs::remove_dir_all(self.0);
+            }
+        }
+        let cleanup_label = paths.service_label.clone();
+        let _cleanup = Cleanup(&root, &cleanup_label);
+        fs::create_dir_all(&root).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (edge_addr, edge, _edge_server) =
+            runtime.block_on(crate::host::tests::spawn_counted_fake_edge());
+        let sign = |path: &Path, identifier: &str| {
+            assert!(
+                Command::new("/usr/bin/codesign")
+                    .args(["--force", "--sign", "-", "--identifier", identifier])
+                    .arg(path)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        fs::copy(&binary, &source).unwrap();
+        assert!(
+            Command::new("/usr/bin/strip")
+                .arg(&source)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        sign(&source, "isolated.p14d.source");
+        let initial = prepare_generation(&paths).unwrap();
+        fs::create_dir_all(paths.plist.parent().unwrap()).unwrap();
+        let mut host_env = service_environment(&paths, &BTreeMap::new(), &initial).unwrap();
+        host_env.remove("HERDR_EXTENSION_IPC_SOCKET");
+        host_env.extend([
+            ("HERDR_MCP_RUNTIME_BACKEND".into(), "none".into()),
+            ("HERDR_EDGE_URL".into(), format!("ws://{edge_addr}/ws")),
+            (
+                "HERDR_WORKSTATION_ID".into(),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+            ),
+            ("HERDR_LINK_TOKEN".into(), "isolated-link-token".into()),
+            ("NO_PROXY".into(), "127.0.0.1,localhost,::1".into()),
+        ]);
+        let plist = encode_service_plist_for_layout(&paths, &host_env, ServiceLayout::SingleHostV1)
+            .unwrap();
+        atomic_write_fsynced(&paths.plist, &plist, 0o600).unwrap();
+        switch_current(&paths, &initial).unwrap();
+        {
+            let mut state = StateStore::open_in_dir(&config, "state").unwrap();
+            state
+                .stage_runtime_generation(
+                    &initial.generation_id,
+                    initial.binary.to_str().unwrap(),
+                    &initial.sha256,
+                    "isolated",
+                    1,
+                )
+                .unwrap();
+            state
+                .activate_runtime_generation(&initial.generation_id, 2)
+                .unwrap();
+        }
+        bootstrap_with_retry(&paths.plist, &paths.service_label).unwrap();
+        wait_for_service_health(
+            &describe_service(Some(&plist), &paths).unwrap(),
+            paths.port,
+            &paths.service_label,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "{error}; {:?}",
+                fetch_health_payload(paths.port).map(|health| health["single_host"].clone())
+            )
+        });
+
+        let runtime_paths = RuntimePaths {
+            instance: instance.clone(),
+            config_dir: config.clone(),
+            config_file: config.join("config.json"),
+            dev_state_dir: root.join("dev"),
+            herdr_socket: Some(paths.herdr_socket.clone()),
+        };
+        let store = UpdateStore::open(&runtime_paths).unwrap();
+        let run_update = |id: &str, payload: &Path, detail: &str| {
+            let job_folder = config.join("update/jobs").join(id);
+            fs::create_dir_all(&job_folder).unwrap();
+            let staged = job_folder.join("herdr-mcp");
+            fs::copy(payload, &staged).unwrap();
+            store
+                .create_update_job(&UpdateJobRecord {
+                    job_id: id.into(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    target: "isolated".into(),
+                    asset_name: "herdr-mcp".into(),
+                    sha256: file_sha256(&staged).unwrap(),
+                    binary_path: staged.to_str().unwrap().into(),
+                    state_schema_source: crate::state_store::SCHEMA_VERSION,
+                    state_schema_target: crate::state_store::SCHEMA_VERSION,
+                    state: "queued".into(),
+                    detail: Some(detail.into()),
+                    worker_pid: None,
+                    created_at: now_ms_i64(),
+                    updated_at: now_ms_i64(),
+                })
+                .unwrap();
+            let mut command = Command::new(&binary);
+            command
+                .args(["update", "worker", "--job", id])
+                .env_clear()
+                .env("HOME", &home)
+                .env("HERDR_MCP_CONFIG_DIR", &config)
+                .env("HERDR_MCP_STATE_DIR", &config)
+                .env("HERDR_MCP_INSTANCE", instance.name().unwrap())
+                .env("HERDR_SOCKET_PATH", &paths.herdr_socket)
+                .env("PATH", "/usr/bin:/bin")
+                .env("NO_PROXY", "127.0.0.1,localhost,::1")
+                .env("TMPDIR", std::env::temp_dir());
+            crate::child_process::run_bounded_output(
+                &mut command,
+                Duration::from_secs(85),
+                64 * 1024,
+            )
+            .unwrap()
+            .unwrap()
+        };
+
+        let target = root.join("target");
+        fs::copy(&source, &target).unwrap();
+        sign(&target, "isolated.p14d.target");
+        let previous_pid = launchd_service_pid(&paths.service_label).unwrap();
+        let pause = run_update("upd-p14d-pause", &source, "verified candidate staged");
+        assert_eq!(
+            pause.status.code(),
+            Some(2),
+            "{}",
+            String::from_utf8_lossy(&pause.stderr)
+        );
+        assert_eq!(
+            launchd_service_pid(&paths.service_label),
+            Some(previous_pid)
+        );
+        assert_eq!(fs::read(&paths.plist).unwrap(), plist);
+        let paused = crate::tcc_auth::persisted_tcc_update_pause(&config).unwrap();
+        assert_eq!(
+            paused.authorization_state,
+            crate::single_host::TccAuthorizationState::Unknown
+        );
+        assert_eq!(
+            current_target(&paths).unwrap().unwrap(),
+            PathBuf::from("generations").join(&initial.generation_id)
+        );
+        let output = run_update(
+            "upd-p14d-apply",
+            &target,
+            crate::updater::STAGED_FORCED_UPDATE,
+        );
+        assert!(
+            output.status.success(),
+            "update failed: {}",
+            store
+                .update_job("upd-p14d-apply")
+                .unwrap()
+                .unwrap()
+                .detail
+                .unwrap()
+        );
+        let committed_plist = fs::read(&paths.plist).unwrap();
+        let committed_target = current_target(&paths).unwrap().unwrap();
+        assert_ne!(committed_plist, plist);
+        assert_ne!(
+            launchd_service_pid(&paths.service_label),
+            Some(previous_pid)
+        );
+        let ready = StateStore::open_in_dir(&config, "state")
+            .unwrap()
+            .latest_ready_service_rollback()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ready.previous_current_target.as_deref(),
+            Some(format!("generations/{}", initial.generation_id).as_str())
+        );
+        assert_eq!(fs::read(ready.server_plist_backup.unwrap()).unwrap(), plist);
+        assert!(initial.binary.is_file());
+        assert_eq!(edge.max_live.load(Ordering::SeqCst), 1);
+        assert_eq!(edge.sessions.load(Ordering::SeqCst), 2);
+        assert!(
+            store
+                .update_job("upd-p14d-apply")
+                .unwrap()
+                .unwrap()
+                .detail
+                .unwrap()
+                .contains("explicit update apply --force")
+        );
+        assert!(crate::tcc_auth::persisted_tcc_update_pause(&config).is_none());
+
+        use crate::migration_journal::{executor, tests::synthetic_valid_inventory};
+        let lease = ServiceMutationLease::acquire(&config).unwrap();
+        let journal_target = "rust-0000000000000001";
+        let journal_source = "rust-0000000000000002";
+        executor::open_planned(
+            &config,
+            &lease,
+            journal_target,
+            &synthetic_valid_inventory(journal_source),
+            crate::tcc_auth::unix_now_ms(),
+        )
+        .unwrap();
+        for generation in [journal_source, journal_target] {
+            create_generation_dir(&paths, generation);
+        }
+        let report = prune_obsolete_generations(&paths).unwrap();
+        assert!(
+            report
+                .retained
+                .iter()
+                .any(|generation| generation == journal_source)
+        );
+        assert!(
+            report
+                .retained
+                .iter()
+                .any(|generation| generation == journal_target)
+        );
+        drop(lease);
+
+        let broken = root.join("broken");
+        let version = Command::new(&binary).arg("version").output().unwrap();
+        fs::write(
+            &broken,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = version ]; then cat <<'EOF'\n{}EOF\nelse exit 1; fi\n",
+                String::from_utf8(version.stdout).unwrap()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o700)).unwrap();
+        paths.source_binary = broken.clone();
+        let output = run_update(
+            "upd-p14d-failure",
+            &broken,
+            crate::updater::STAGED_FORCED_UPDATE,
+        );
+        assert!(!output.status.success());
+        assert!(
+            store
+                .update_job("upd-p14d-failure")
+                .unwrap()
+                .unwrap()
+                .detail
+                .unwrap()
+                .contains("was rolled back")
+        );
+        assert_eq!(fs::read(&paths.plist).unwrap(), committed_plist);
+        assert_eq!(current_target(&paths).unwrap(), Some(committed_target));
+        assert_eq!(edge.max_live.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn health_generation_gate_rejects_a_healthy_old_listener() {

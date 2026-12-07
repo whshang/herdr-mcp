@@ -1530,7 +1530,7 @@ pub(crate) mod executor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[cfg(target_os = "macos")]
     use crate::macos_permissions::{PermissionReport, PermissionState};
@@ -1583,7 +1583,9 @@ mod tests {
         }
     }
 
-    fn synthetic_valid_inventory(previous_generation: &str) -> preflight::PreflightInventory {
+    pub(crate) fn synthetic_valid_inventory(
+        previous_generation: &str,
+    ) -> preflight::PreflightInventory {
         preflight::PreflightInventory {
             captured_at_ms: 1_700_000_000_000,
             platform: std::env::consts::OS.to_owned(),
