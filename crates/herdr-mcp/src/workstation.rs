@@ -103,6 +103,15 @@ fn which(name: &str) -> Value {
 }
 
 pub(crate) fn find_herdr_executable() -> Option<PathBuf> {
+    // One discovery path for every caller: the explicit override always wins,
+    // then the stable per-user install locations, then PATH discovery.
+    if let Some(configured) = env::var_os("HERDR_BIN")
+        .map(PathBuf::from)
+        .filter(|path| is_executable(path))
+    {
+        return Some(configured);
+    }
+
     // The official Windows installer does not guarantee that a detached child
     // launched from Startup inherits the interactive shell's PATH. Prefer the
     // stable per-user install location, then preserve the Unix user-local and
@@ -121,11 +130,13 @@ pub(crate) fn find_herdr_executable() -> Option<PathBuf> {
         return Some(candidate);
     }
 
+    // Windows installs place a `herdr.exe` in the user-local bin directory.
+    const HERDR_BINARY_NAME: &str = if cfg!(windows) { "herdr.exe" } else { "herdr" };
     let home = env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
         .map(PathBuf::from);
     let candidates = [
-        home.map(|home| home.join(".local/bin/herdr")),
+        home.map(|home| home.join(".local").join("bin").join(HERDR_BINARY_NAME)),
         Some(PathBuf::from("/opt/homebrew/bin/herdr")),
         Some(PathBuf::from("/usr/local/bin/herdr")),
     ];

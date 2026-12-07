@@ -1266,13 +1266,27 @@ fn activate_generation(
     generation_id: &str,
     expected_sha: &str,
 ) -> Result<(), String> {
+    // The `herdr-mcp.cmd` shim runs this very binary, so a CLI started through
+    // runtime/current can be asked to activate its own content. Windows cannot
+    // delete a running image, so re-activating identical content only updates
+    // the generation marker.
+    if paths.current_binary.exists()
+        && file_sha256(&paths.current_binary).is_ok_and(|sha| sha == expected_sha)
+    {
+        retire_old_binaries(&paths.current_binary);
+        return write_generation_marker(&paths.current_generation, generation_id);
+    }
     let temp_binary = paths
         .current_dir
         .join(format!(".herdr-mcp-{}.exe", std::process::id()));
     let _ = fs::remove_file(&temp_binary);
     copy_verified(generation_binary, &temp_binary, expected_sha)?;
     if paths.current_binary.exists() {
-        fs::remove_file(&paths.current_binary).map_err(|error| {
+        // Windows permits renaming a running image but not deleting it, so the
+        // previous binary is parked beside it and swept up once its process
+        // has exited.
+        rename_replaced_binary(&paths.current_binary).map_err(|error| {
+            let _ = fs::remove_file(&temp_binary);
             format!("cannot replace stopped Windows runtime/current binary: {error}")
         })?;
     }
@@ -1280,7 +1294,51 @@ fn activate_generation(
         let _ = fs::remove_file(&temp_binary);
         format!("cannot activate Windows runtime/current binary: {error}")
     })?;
+    retire_old_binaries(&paths.current_binary);
     write_generation_marker(&paths.current_generation, generation_id)
+}
+
+/// Move the currently installed `herdr-mcp.exe` aside so a new image can take
+/// its place.
+fn rename_replaced_binary(current: &Path) -> Result<(), std::io::Error> {
+    let mut last = None;
+    for suffix in ["old".to_owned(), format!("old-{}", std::process::id())] {
+        let parked = sibling_with_suffix(current, &suffix);
+        // Best effort: a still-running previous image keeps its parked file.
+        let _ = fs::remove_file(&parked);
+        match fs::rename(current, &parked) {
+            Ok(()) => return Ok(()),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.expect("at least one parked name is attempted"))
+}
+
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".");
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// Best-effort removal of parked `.old` images left by earlier activations.
+fn retire_old_binaries(current: &Path) {
+    let Some(directory) = current.parent() else {
+        return;
+    };
+    let prefix = sibling_with_suffix(current, "old")
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == prefix || name.starts_with(&format!("{prefix}-")) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn restore_generation(paths: &WindowsPaths, generation: Option<&str>) -> Result<(), String> {

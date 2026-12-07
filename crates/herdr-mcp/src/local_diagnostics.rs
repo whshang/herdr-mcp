@@ -61,6 +61,9 @@ pub trait LocalProbe {
 pub struct SystemProbe;
 
 impl LocalProbe for SystemProbe {
+    /// `ps -o etime=` is Unix-only. Windows has no equivalent probe here, so
+    /// the row list is empty instead of failing the caller's snapshot.
+    #[cfg(unix)]
     fn processes(&self) -> Result<Vec<ProcessRow>, String> {
         let output = std::process::Command::new("ps")
             .args(["-A", "-o", "pid=,etime=,comm="])
@@ -76,6 +79,11 @@ impl LocalProbe for SystemProbe {
         Ok(parse_ps_output(&text, now_ms()))
     }
 
+    #[cfg(not(unix))]
+    fn processes(&self) -> Result<Vec<ProcessRow>, String> {
+        Ok(Vec::new())
+    }
+
     fn port_listening(&self, port: u16) -> bool {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         TcpStream::connect_timeout(&address, PORT_PROBE_TIMEOUT).is_ok()
@@ -85,6 +93,7 @@ impl LocalProbe for SystemProbe {
 /// Parse `ps -A -o pid=,etime=,comm=`. Unparsable rows and non-whitelisted
 /// images are dropped, so a malformed or noisy process table can never widen
 /// what the snapshot exposes.
+#[cfg(any(unix, test))]
 pub fn parse_ps_output(text: &str, now_ms: i64) -> Vec<ProcessRow> {
     let mut rows = Vec::new();
     for line in text.lines() {
@@ -111,6 +120,7 @@ pub fn parse_ps_output(text: &str, now_ms: i64) -> Vec<ProcessRow> {
 }
 
 /// `ps` elapsed time: `[[dd-]hh:]mm:ss`.
+#[cfg(any(unix, test))]
 fn parse_etime_seconds(value: &str) -> Option<i64> {
     let (days, rest) = match value.split_once('-') {
         Some((days, rest)) => (days.parse::<i64>().ok()?, rest),
