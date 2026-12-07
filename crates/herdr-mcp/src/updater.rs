@@ -35,6 +35,12 @@ use std::process::ExitCode;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::{Command, Stdio};
 use std::time::Duration;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const STAGED_MANUAL_UPDATE: &str = "verified candidate staged; manual update apply";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) const STAGED_FORCED_UPDATE: &str =
+    "verified candidate staged; explicit update apply --force";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1456,6 +1462,17 @@ fn apply_inner(
             .map_or((SCHEMA_VERSION, SCHEMA_VERSION), |migration| {
                 (migration.from, migration.to)
             });
+        #[cfg(target_os = "macos")]
+        let host_update = crate::service_manager::installed_single_host(&paths);
+        #[cfg(not(target_os = "macos"))]
+        let host_update = false;
+        if host_update && expected_source_schema != expected_schema {
+            cleanup_staging(&binary_path);
+            return Err(
+                "single-host updates cannot combine activation with a state-schema migration"
+                    .into(),
+            );
+        }
         if let Err(error) =
             probe_candidate_binary(&binary_path, &plan.version, &plan.contract, expected_schema)
         {
@@ -1473,7 +1490,7 @@ fn apply_inner(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(_) => true,
         };
-        if cfg!(target_os = "macos") && has_installed_generation {
+        if cfg!(target_os = "macos") && has_installed_generation && !host_update {
             let current_auth = crate::tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, true);
             let candidate_identity = crate::tcc_auth::inspect_runtime_code_identity(&binary_path);
             match crate::tcc_auth::evaluate_tcc_update_gate(
@@ -1546,7 +1563,7 @@ fn apply_inner(
                 }
             }
         }
-        progress.phase("Candidate identity verified. Starting installer...");
+        progress.phase("Candidate release verified. Starting installer...");
 
         let now = now_ms_i64();
         let job = UpdateJobRecord {
@@ -1559,7 +1576,16 @@ fn apply_inner(
             state_schema_source: expected_source_schema,
             state_schema_target: expected_schema,
             state: "queued".to_owned(),
-            detail: Some("verified candidate staged".to_owned()),
+            detail: Some(
+                if host_update && force && !is_auto {
+                    STAGED_FORCED_UPDATE
+                } else if host_update && !is_auto {
+                    STAGED_MANUAL_UPDATE
+                } else {
+                    "verified candidate staged"
+                }
+                .to_owned(),
+            ),
             worker_pid: None,
             created_at: now,
             updated_at: now,
@@ -1625,6 +1651,15 @@ fn apply_inner(
 
         if progress.enabled {
             if let Some(job) = watch_update_job(&store, &job_id, &mut child, &mut progress)? {
+                if job.state == "paused" {
+                    let mut payload = json!({"ok": false, "paused": true, "switched": false, "job": public_job_view(&job)});
+                    crate::tcc_auth::attach_tcc_update_pause_to_status(
+                        payload.as_object_mut().expect("update result object"),
+                        &paths.config_dir,
+                    );
+                    print_json(&payload)?;
+                    return Ok(ExitCode::from(2));
+                }
                 let target_version = plan.version.to_string();
                 if worker_chain == WorkerChain::WithWorker {
                     progress.phase(
@@ -2865,6 +2900,7 @@ fn runtime_job_outcome(state: &str) -> &'static str {
     match state {
         "succeeded" => "succeeded",
         "failed" => "failed",
+        "paused" => "paused",
         "queued" | "installing" => "in_progress",
         _ => "unknown",
     }
@@ -2988,6 +3024,111 @@ fn status() -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[cfg(target_os = "macos")]
+fn activate_single_host_update(
+    paths: &RuntimePaths,
+    store: &UpdateStore,
+    job: &UpdateJobRecord,
+    binary: &Path,
+) -> Result<ExitCode, String> {
+    use crate::tcc_auth::{self, RuntimeCodeIdentity, TccUpdateGateDecision};
+
+    if job.state_schema_source != job.state_schema_target {
+        return Err(
+            "single-host updates cannot combine activation with a state-schema migration".into(),
+        );
+    }
+    let lease = crate::service_manager::ServiceMutationLease::acquire(&paths.config_dir)?;
+    crate::update_scheduler::ensure_updates_allowed()?;
+    let force = job.detail.as_deref() == Some(STAGED_FORCED_UPDATE);
+    let is_auto = !force && job.detail.as_deref() != Some(STAGED_MANUAL_UPDATE);
+    let signed = binary.with_file_name("signed-runtime");
+    let signing = crate::local_signing_identity::macos::resign_staged_generation(
+        &paths.config_dir,
+        &signed,
+        || {
+            crate::service_manager::atomic_write_fsynced(
+                &signed,
+                &fs::read(binary).map_err(|error| error.to_string())?,
+                0o700,
+            )?;
+            verify_staged_file(&signed, &job.sha256)
+        },
+    );
+    let (candidate, identity) = match signing {
+        Ok(true) => (
+            signed.as_path(),
+            tcc_auth::inspect_runtime_code_identity(&signed),
+        ),
+        Ok(false) => (binary, tcc_auth::inspect_runtime_code_identity(binary)),
+        Err(ref error) => {
+            eprintln!("[herdr-mcp update] Local re-signing failed: {error}");
+            (binary, RuntimeCodeIdentity::unverifiable())
+        }
+    };
+    let current_auth = tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, false);
+    let forced_reason = match tcc_auth::evaluate_tcc_update_gate(
+        true,
+        force,
+        is_auto,
+        &current_auth,
+        &identity,
+        &job.version,
+        &format!("v{}", job.version),
+        None,
+        tcc_auth::unix_now_ms(),
+    ) {
+        TccUpdateGateDecision::Proceed => None,
+        TccUpdateGateDecision::Pause(record) => {
+            tcc_auth::persist_tcc_update_pause(&paths.config_dir, &record)?;
+            store.update_update_job(
+                &job.job_id,
+                "paused",
+                Some(&record.reason),
+                None,
+                now_ms_i64(),
+            )?;
+            return Ok(ExitCode::from(2));
+        }
+        TccUpdateGateDecision::ProceedForced { reason, .. } => {
+            store.update_update_job(
+                &job.job_id,
+                "installing",
+                Some(&format!("explicit update apply --force; {reason}")),
+                None,
+                now_ms_i64(),
+            )?;
+            Some(reason)
+        }
+    };
+    signing?;
+    probe_candidate_binary(
+        candidate,
+        &Version::parse(&job.version).map_err(|error| error.to_string())?,
+        &crate::contract::identity()?,
+        job.state_schema_target,
+    )?;
+    let result = crate::service_manager::activate_host_update(candidate, &lease)?;
+    if let Some(reason) = forced_reason {
+        let recorded = crate::macos_permissions::mark_authorization_required(&paths.config_dir)
+            .and_then(|()| {
+                tcc_auth::record_reauth_required_for_identity(
+                    &paths.config_dir,
+                    tcc_auth::inspect_runtime_code_identity(candidate),
+                    &reason,
+                )
+            });
+        if let Err(error) = recorded {
+            eprintln!(
+                "[herdr-mcp update] Host committed, but recording required re-authorization failed: {error}"
+            );
+            return Ok(result);
+        }
+    }
+    tcc_auth::clear_tcc_update_pause(&paths.config_dir);
+    Ok(result)
+}
+
 fn worker(job_id: &str) -> Result<ExitCode, String> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -3067,7 +3208,24 @@ fn worker(job_id: &str) -> Result<ExitCode, String> {
             };
         }
 
-        let install = crate::service_lifecycle::run(ServiceCommand::Install { adopt_node: false });
+        #[cfg(target_os = "macos")]
+        let host_update = crate::service_manager::installed_single_host(&paths);
+        #[cfg(not(target_os = "macos"))]
+        let host_update = false;
+        let install = if host_update {
+            #[cfg(target_os = "macos")]
+            {
+                activate_single_host_update(&paths, &store, &job, &binary)
+            }
+            #[cfg(not(target_os = "macos"))]
+            unreachable!()
+        } else {
+            crate::service_lifecycle::run(ServiceCommand::Install { adopt_node: false })
+        };
+        if host_update && install == Ok(ExitCode::from(2)) {
+            cleanup_staging(&binary);
+            return Ok(ExitCode::from(2));
+        }
         let succeeded = matches!(install, Ok(code) if code == ExitCode::SUCCESS);
         if succeeded {
             // #844: this process is the newly downloaded binary, and every apply
@@ -3082,7 +3240,7 @@ fn worker(job_id: &str) -> Result<ExitCode, String> {
             // stage the extension. Staging may probe the Chrome-facing alias, so
             // it uses the preflight result instead of asking a second time.
             let mut broker_preflight_pending = false;
-            if let Ok(paths) = crate::paths::RuntimePaths::discover() {
+            if !host_update && let Ok(paths) = crate::paths::RuntimePaths::discover() {
                 let mut scratch = json!({});
                 let installed_revision =
                     crate::tcc_broker::installed_compat_revision(&paths.config_dir);
@@ -3109,7 +3267,7 @@ fn worker(job_id: &str) -> Result<ExitCode, String> {
             // Staging is best-effort: the Runtime update already committed.
             let staging = stage_standalone_extension_after_update_with_policy(
                 None,
-                !broker_preflight_pending,
+                !host_update && !broker_preflight_pending,
             );
             report_standalone_extension_staging(&staging);
             let detail = match staging {
@@ -3126,16 +3284,29 @@ fn worker(job_id: &str) -> Result<ExitCode, String> {
                     "[herdr-mcp update] The macOS Documents prompt is still unanswered; the Chrome load-path alias was not probed again, so the extension may report load_path_ready=false until `herdr-mcp extension standalone status` can confirm it."
                 );
             }
+            let detail = if host_update && job.detail.as_deref() == Some(STAGED_FORCED_UPDATE) {
+                format!("explicit update apply --force; {detail}")
+            } else {
+                detail
+            };
             store.finish_install(job_id, &detail, now_ms_i64())?;
             crate::local_agent_skill::sync_after_install_best_effort();
             cleanup_staging(&binary);
             Ok(ExitCode::SUCCESS)
         } else {
             let detail = match &install {
-                Ok(_) => "service install returned non-zero",
-                Err(_) => "service install failed; service manager rollback policy applied",
+                Ok(_) => "service install returned non-zero".to_owned(),
+                Err(error)
+                    if host_update && job.detail.as_deref() == Some(STAGED_FORCED_UPDATE) =>
+                {
+                    format!("explicit update apply --force; {error}")
+                }
+                Err(error) if host_update => error.clone(),
+                Err(_) => {
+                    "service install failed; service manager rollback policy applied".to_owned()
+                }
             };
-            store.update_update_job(job_id, "failed", Some(detail), None, now_ms_i64())?;
+            store.update_update_job(job_id, "failed", Some(&detail), None, now_ms_i64())?;
             cleanup_staging(&binary);
             let migration_recovery = recover_failed_state_schema_migration(&paths, &job);
             match migration_recovery {
@@ -3511,7 +3682,7 @@ fn watch_update_job<W: Write>(
         })?;
         progress.job(&job);
         match job.state.as_str() {
-            "succeeded" => {
+            "succeeded" | "paused" => {
                 child.cleanup_after_exit();
                 return Ok(Some(job));
             }
@@ -3542,7 +3713,7 @@ fn watch_update_job<W: Write>(
                 .ok_or_else(|| format!("update job {job_id} disappeared after worker exit"))?;
             progress.job(&final_job);
             return match final_job.state.as_str() {
-                "succeeded" => Ok(Some(final_job)),
+                "succeeded" | "paused" => Ok(Some(final_job)),
                 "failed" => Err(format!(
                     "update job {job_id} failed: {}",
                     final_job.detail.as_deref().unwrap_or("no detail")
@@ -4172,6 +4343,7 @@ fn cleanup_staging(binary: &Path) {
     let parent = binary.parent().map(Path::to_path_buf);
     let _ = fs::remove_file(binary);
     if let Some(parent) = parent {
+        let _ = fs::remove_file(parent.join("signed-runtime"));
         let _ = fs::remove_file(parent.join("gui-worker.plist"));
         let _ = fs::remove_file(parent.join("gui-worker.out.log"));
         let _ = fs::remove_file(parent.join("gui-worker.err.log"));

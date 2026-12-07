@@ -1409,7 +1409,7 @@ fn update_status(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cli::{Command, HostCommand, LinkCommand, parse};
     #[cfg(target_os = "macos")]
@@ -2035,21 +2035,21 @@ mod tests {
     }
 
     /// Server-side session counters of the loopback fake Edge below.
-    struct FakeEdgeSessions {
-        live: Arc<std::sync::atomic::AtomicUsize>,
-        max_live: Arc<std::sync::atomic::AtomicUsize>,
-        sessions: Arc<std::sync::atomic::AtomicU32>,
+    pub(crate) struct FakeEdgeSessions {
+        pub(crate) live: Arc<std::sync::atomic::AtomicUsize>,
+        pub(crate) max_live: Arc<std::sync::atomic::AtomicUsize>,
+        pub(crate) sessions: Arc<std::sync::atomic::AtomicU32>,
     }
 
     /// Real loopback Edge used by the handover/revocation tests: it answers
     /// `/health` with this build's contract and counts server-side WebSocket
     /// sessions, so a test can prove how many Edge connections really existed.
-    async fn spawn_counted_fake_edge() -> (
+    pub(crate) async fn spawn_counted_fake_edge() -> (
         std::net::SocketAddr,
         FakeEdgeSessions,
         tokio::task::JoinHandle<()>,
     ) {
-        use futures_util::StreamExt;
+        use futures_util::{SinkExt, StreamExt};
         use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
         use tokio_tungstenite::tungstenite::Message;
         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -2129,8 +2129,24 @@ mod tests {
                         let current = live.fetch_add(1, Ordering::SeqCst) + 1;
                         max_live.fetch_max(current, Ordering::SeqCst);
                         while let Some(Ok(frame)) = ws.next().await {
-                            if matches!(frame, Message::Close(_)) {
-                                break;
+                            match frame {
+                                Message::Close(_) => break,
+                                Message::Text(text) => {
+                                    if let Ok(hello) = serde_json::from_str::<Value>(&text)
+                                        && hello["kind"] == "hello"
+                                        && let Some(device_id) = hello["workstation_id"].as_str()
+                                    {
+                                        let ack = json!({"protocol_version": 1, "kind": "hello_ack", "workstation_id": device_id, "ok": true});
+                                        if ws
+                                            .send(Message::Text(ack.to_string().into()))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         // Decrement before this task drops the socket: a

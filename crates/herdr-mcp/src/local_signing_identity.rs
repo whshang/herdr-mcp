@@ -101,6 +101,37 @@ pub(crate) mod macos {
         pub identity: &'a SignedIdentity,
     }
 
+    pub(crate) fn resign_staged_generation(
+        config_dir: &Path,
+        path: &Path,
+        stage: impl FnOnce() -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let state = config_dir.join("local-signing-identity.json");
+        let metadata = match std::fs::symlink_metadata(&state) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            other => other.map_err(|error| error.to_string())?,
+        };
+        if !metadata.is_file() || metadata.len() > 16 * 1024 {
+            return Err("local signing identity must be a bounded regular file".into());
+        }
+        let identity =
+            serde_json::from_reader(std::fs::File::open(state).map_err(|error| error.to_string())?)
+                .map_err(|error| format!("invalid local signing identity: {error}"))?;
+        let keychain = if crate::instance::InstanceId::discover()?.is_named() {
+            config_dir.join("local-signing.keychain-db")
+        } else {
+            PathBuf::from(std::env::var_os("HOME").ok_or("cannot determine signing user's home")?)
+                .join("Library/Keychains/login.keychain-db")
+        };
+        stage()?;
+        LocalSigner {
+            keychain: &keychain,
+            identity: &identity,
+        }
+        .sign_generation(path)?;
+        Ok(true)
+    }
+
     impl LocalSigner<'_> {
         pub(crate) fn sign_generation(&self, path: &Path) -> Result<SignedIdentity, String> {
             self.find_identity()?;
