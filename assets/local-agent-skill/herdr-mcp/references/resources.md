@@ -4,6 +4,7 @@ Herdr workspaces, tabs, panes, agents, worktrees, WebChat sessions, and browser 
 
 - Read project `AGENTS.md`/`CLAUDE.md`/`README.md` before substantive work.
 - Prefer current project/workspace state and deterministic file/Git/command work before creating another agent or worktree.
+- Start every child agent in that agent's own yolo/auto-approve mode so permission prompts do not block it; the per-kind flags and the limits of that mode are in `~/.agents/skills/herdr/SKILL.md` ("Start child agents in yolo mode").
 - Do not let two writers edit the same checkout concurrently. Use an isolated worktree only for a genuinely independent mutation lane.
 - Address Herdr resources by returned IDs/names. Do not infer IDs from labels or sidebar order.
 - A historical checkpoint is not evidence that current Git/runtime/resources are unchanged.
