@@ -113,6 +113,10 @@ fn service_kind_name(kind: &ServiceKind) -> &'static str {
 struct ServiceDescriptor {
     kind: ServiceKind,
     env: BTreeMap<String, String>,
+    /// Versioned layout resolved from `ProgramArguments` plus (when present)
+    /// the plist layout marker. `None` means the plist is not a supported
+    /// herdr-mcp Rust service shape.
+    layout: Option<ServiceLayout>,
 }
 
 #[derive(Debug, Clone)]
@@ -1582,6 +1586,12 @@ where
     }
     let existing_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?;
     let existing = describe_service(existing_bytes.as_deref(), paths)?;
+    if existing.layout == Some(ServiceLayout::SingleHostV1) {
+        return Err(
+            "installed service is the single-host layout; service install must not rewrite it to the split candidate layout (returning to the four-process topology requires an explicit reverse migration)"
+                .to_owned(),
+        );
+    }
     match existing.kind {
         ServiceKind::Missing | ServiceKind::Rust => {}
         ServiceKind::Node if adopt_node => {}
@@ -2063,10 +2073,7 @@ pub(super) fn inspect_service_artifacts(
         Ok(descriptor) => ServiceArtifactSnapshot {
             label: paths.service_label,
             implementation: service_kind_name(&descriptor.kind),
-            host_owner_marker: descriptor
-                .env
-                .get(crate::single_host::SINGLE_HOST_OWNER_ENV_KEY)
-                .cloned(),
+            service_layout: descriptor.layout,
             plist_generation: descriptor.env.get("HERDR_MCP_RUNTIME_GENERATION").cloned(),
             current_generation,
             current_target_present,
@@ -2077,7 +2084,7 @@ pub(super) fn inspect_service_artifacts(
         Err(error) => ServiceArtifactSnapshot {
             label: paths.service_label,
             implementation: "unknown",
-            host_owner_marker: None,
+            service_layout: None,
             plist_generation: None,
             current_generation,
             current_target_present,
@@ -2086,6 +2093,27 @@ pub(super) fn inspect_service_artifacts(
             platform_unsupported_reason: None,
         },
     }
+}
+
+/// Read-only layout of the installed managed service plist.
+pub(super) fn installed_service_layout(
+    home: &Path,
+    config_dir: &Path,
+    instance: &InstanceId,
+) -> Option<ServiceLayout> {
+    let placeholder = config_dir.join("runtime/current/herdr-mcp");
+    let paths = ServicePaths::for_values(
+        instance.clone(),
+        home.to_path_buf(),
+        config_dir.to_path_buf(),
+        placeholder.clone(),
+        placeholder,
+        config_dir.join("herdr.sock"),
+    );
+    let bytes = read_optional_bounded(&paths.plist, 256 * 1024).ok()??;
+    describe_service(Some(&bytes), &paths)
+        .ok()
+        .and_then(|descriptor| descriptor.layout)
 }
 
 pub(super) fn doctor_runtime_token() -> Result<Option<String>, String> {
@@ -2149,6 +2177,7 @@ where
         "ok": descriptor.kind == ServiceKind::Rust && loaded && health,
         "label": paths.service_label,
         "implementation": implementation,
+        "layout": descriptor.layout.map(ServiceLayout::as_str),
         "loaded": loaded,
         "healthy": health,
         "generation": generation,
@@ -2752,6 +2781,32 @@ fn encode_service_plist(
     paths: &ServicePaths,
     env: &BTreeMap<String, String>,
 ) -> Result<Vec<u8>, String> {
+    encode_service_plist_for_layout(paths, env, ServiceLayout::SplitCandidateV1)
+}
+
+/// Encode a managed plist for an explicit layout. Split output is byte-identical
+/// to the historical production plist; the host shape is only reachable through
+/// this internal option until a migration slice activates it.
+fn encode_service_plist_for_layout(
+    paths: &ServicePaths,
+    env: &BTreeMap<String, String>,
+    layout: ServiceLayout,
+) -> Result<Vec<u8>, String> {
+    let port = paths.port.to_string();
+    let arguments = match layout {
+        ServiceLayout::SplitCandidateV1 => vec!["candidate", "--port", port.as_str()],
+        ServiceLayout::SingleHostV1 => vec!["host", "run", "--port", port.as_str()],
+    };
+    let mut env = env.clone();
+    if layout == ServiceLayout::SingleHostV1 {
+        // The host owns TCC in-process; never persist the external broker mode
+        // or broker expectation into a single-host plist.
+        env.remove("HERDR_MCP_TCC_BROKER");
+        env.insert(
+            SERVICE_LAYOUT_ENV_KEY.to_owned(),
+            layout.as_str().to_owned(),
+        );
+    }
     let mut root = Dictionary::new();
     root.insert(
         "Label".to_owned(),
@@ -2759,12 +2814,12 @@ fn encode_service_plist(
     );
     root.insert(
         "ProgramArguments".to_owned(),
-        PlistValue::Array(vec![
-            PlistValue::String(paths.current_binary.to_string_lossy().into_owned()),
-            PlistValue::String("candidate".to_owned()),
-            PlistValue::String("--port".to_owned()),
-            PlistValue::String(paths.port.to_string()),
-        ]),
+        PlistValue::Array(
+            std::iter::once(paths.current_binary.to_string_lossy().into_owned())
+                .chain(arguments.iter().map(|value| (*value).to_owned()))
+                .map(PlistValue::String)
+                .collect(),
+        ),
     );
     root.insert(
         "WorkingDirectory".to_owned(),
@@ -2814,6 +2869,7 @@ fn describe_service(
         return Ok(ServiceDescriptor {
             kind: ServiceKind::Missing,
             env: BTreeMap::new(),
+            layout: None,
         });
     };
     let value = PlistValue::from_reader(Cursor::new(bytes))
@@ -2847,11 +2903,28 @@ fn describe_service(
                 .collect::<BTreeMap<_, _>>()
         })
         .unwrap_or_default();
-    let rust_owned = label == Some(paths.service_label.as_str())
+    let rust_binary_owned = label == Some(paths.service_label.as_str())
         && program_arguments.first().map(String::as_str)
             == Some(paths.current_binary.to_string_lossy().as_ref())
-        && program_arguments.get(1).map(String::as_str) == Some("candidate")
         && env.get("HERDR_MCP_SERVICE_IMPL").map(String::as_str) == Some(SERVICE_IMPL);
+    let shape = program_arguments.get(1).map(String::as_str);
+    let shape_layout = match (shape, program_arguments.get(2).map(String::as_str)) {
+        (Some("candidate"), _) => Some(ServiceLayout::SplitCandidateV1),
+        (Some("host"), Some("run")) => Some(ServiceLayout::SingleHostV1),
+        _ => None,
+    };
+    let declared_layout = env
+        .get(SERVICE_LAYOUT_ENV_KEY)
+        .and_then(|value| ServiceLayout::parse(value));
+    // A declared marker must agree with the command shape. A missing marker is
+    // accepted only for the split shape, which predates the marker; the host
+    // shape is always explicit so a hand-edited plist cannot promote itself.
+    let layout = match (declared_layout, shape_layout) {
+        (Some(declared), Some(shape)) if declared == shape => Some(shape),
+        (None, Some(ServiceLayout::SplitCandidateV1)) => shape_layout,
+        _ => None,
+    };
+    let rust_owned = rust_binary_owned && layout.is_some();
     let node_owned = label == Some(paths.service_label.as_str())
         && program_arguments
             .first()
@@ -2871,6 +2944,7 @@ fn describe_service(
         } else {
             ServiceKind::Other
         },
+        layout: if rust_owned { layout } else { None },
         env,
     })
 }
@@ -4327,6 +4401,134 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn plist_arguments_and_env(bytes: &[u8]) -> (Vec<String>, BTreeMap<String, String>) {
+        let value = PlistValue::from_reader(Cursor::new(bytes)).unwrap();
+        let dict = value.as_dictionary().unwrap();
+        let args = dict
+            .get("ProgramArguments")
+            .and_then(PlistValue::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(PlistValue::as_string)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let env = dict
+            .get("EnvironmentVariables")
+            .and_then(PlistValue::as_dictionary)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|(key, value)| {
+                        value
+                            .as_string()
+                            .map(|value| (key.clone(), value.to_owned()))
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            })
+            .unwrap_or_default();
+        (args, env)
+    }
+
+    #[test]
+    fn service_layout_shapes_parse_and_split_plist_stays_byte_compatible() {
+        let (root, paths) = fixture();
+        let generation = prepare_generation(&paths).unwrap();
+        let env = service_environment(&paths, &BTreeMap::new(), &generation).unwrap();
+
+        // Split (today's production) shape: `candidate`, no layout marker, broker env kept.
+        let split = encode_service_plist(&paths, &env).unwrap();
+        let split_descriptor = describe_service(Some(&split), &paths).unwrap();
+        assert_eq!(split_descriptor.kind, ServiceKind::Rust);
+        assert_eq!(
+            split_descriptor.layout,
+            Some(ServiceLayout::SplitCandidateV1)
+        );
+        let (split_args, split_env) = plist_arguments_and_env(&split);
+        assert_eq!(
+            split_args,
+            vec![
+                paths.current_binary.to_string_lossy().into_owned(),
+                "candidate".to_owned(),
+                "--port".to_owned(),
+                paths.port.to_string(),
+            ]
+        );
+        assert!(!split_env.contains_key(SERVICE_LAYOUT_ENV_KEY));
+        assert_eq!(
+            split_env.get("HERDR_MCP_TCC_BROKER").map(String::as_str),
+            Some("1")
+        );
+
+        // Host shape (internal option): explicit marker, `host run`, no external broker.
+        let host =
+            encode_service_plist_for_layout(&paths, &env, ServiceLayout::SingleHostV1).unwrap();
+        let host_descriptor = describe_service(Some(&host), &paths).unwrap();
+        assert_eq!(host_descriptor.kind, ServiceKind::Rust);
+        assert_eq!(host_descriptor.layout, Some(ServiceLayout::SingleHostV1));
+        let (host_args, host_env) = plist_arguments_and_env(&host);
+        assert_eq!(
+            host_args,
+            vec![
+                paths.current_binary.to_string_lossy().into_owned(),
+                "host".to_owned(),
+                "run".to_owned(),
+                "--port".to_owned(),
+                paths.port.to_string(),
+            ]
+        );
+        assert_eq!(
+            host_env.get(SERVICE_LAYOUT_ENV_KEY).map(String::as_str),
+            Some("single_host_v1")
+        );
+        assert!(!host_env.contains_key("HERDR_MCP_TCC_BROKER"));
+
+        // Sidecar reconciliation belongs to the split layout only.
+        assert!(layout_needs_separate_sidecars(None));
+        assert!(layout_needs_separate_sidecars(Some(
+            ServiceLayout::SplitCandidateV1
+        )));
+        assert!(!layout_needs_separate_sidecars(Some(
+            ServiceLayout::SingleHostV1
+        )));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn service_layout_mismatch_and_split_rewrite_fail_closed() {
+        let (root, paths) = fixture();
+        let generation = prepare_generation(&paths).unwrap();
+        let env = service_environment(&paths, &BTreeMap::new(), &generation).unwrap();
+
+        // A split-shaped plist declaring the single-host layout is a mismatch and
+        // must not be classified as an owned host service.
+        let mut claimed = env.clone();
+        claimed.insert(
+            SERVICE_LAYOUT_ENV_KEY.to_owned(),
+            ServiceLayout::SingleHostV1.as_str().to_owned(),
+        );
+        let claimed_plist = encode_service_plist(&paths, &claimed).unwrap();
+        let claimed_descriptor = describe_service(Some(&claimed_plist), &paths).unwrap();
+        assert_eq!(claimed_descriptor.kind, ServiceKind::Other);
+        assert_eq!(claimed_descriptor.layout, None);
+
+        // `service install` must never rewrite an installed host layout back into
+        // the split candidate shape; that needs an explicit reverse migration.
+        let host =
+            encode_service_plist_for_layout(&paths, &env, ServiceLayout::SingleHostV1).unwrap();
+        fs::create_dir_all(paths.plist.parent().unwrap()).unwrap();
+        fs::write(&paths.plist, &host).unwrap();
+        let lock = ServiceMutationLock::acquire(&paths).unwrap();
+        let error = install_with_noop_checks(&paths, false, &lock, || false, || false).unwrap_err();
+        assert!(error.contains("single-host layout"));
+        assert_eq!(fs::read(&paths.plist).unwrap(), host);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn generation_copy_is_content_addressed_and_current_pointer_is_managed() {
         let (root, paths) = fixture();
@@ -4389,6 +4591,7 @@ mod tests {
                 "HERDR_MCP_RUNTIME_GENERATION".to_owned(),
                 generation_id.to_owned(),
             )]),
+            layout: Some(ServiceLayout::SplitCandidateV1),
         }
     }
 
@@ -4406,6 +4609,7 @@ mod tests {
                 &ServiceDescriptor {
                     kind: ServiceKind::Node,
                     env: BTreeMap::new(),
+                    layout: None,
                 },
                 || true,
                 || true,

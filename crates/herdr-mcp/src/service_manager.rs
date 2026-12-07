@@ -111,6 +111,71 @@ pub fn rollback_target_runtime_binary() -> Result<Option<std::path::PathBuf>, St
     }
 }
 
+/// Versioned managed-service layout contract.
+///
+/// `SplitCandidateV1` is the historical four-process topology (a `candidate`
+/// launchd job plus separate supervisor and production Link owners).
+/// `SingleHostV1` is the single host that owns every subsystem in one process.
+/// The layout is recorded in the managed plist so read-only inspection can
+/// distinguish the two shapes without guessing from process or health state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) enum ServiceLayout {
+    SplitCandidateV1,
+    SingleHostV1,
+}
+
+impl ServiceLayout {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::SplitCandidateV1 => "split_candidate_v1",
+            Self::SingleHostV1 => "single_host_v1",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "split_candidate_v1" => Some(Self::SplitCandidateV1),
+            "single_host_v1" => Some(Self::SingleHostV1),
+            _ => None,
+        }
+    }
+}
+
+/// Managed-plist environment key carrying the versioned [`ServiceLayout`].
+/// Split plists stay markerless (their shape is already unambiguous from
+/// `ProgramArguments`), so existing production plist bytes do not change.
+pub(crate) const SERVICE_LAYOUT_ENV_KEY: &str = "HERDR_MCP_SERVICE_LAYOUT";
+
+/// Separate supervisor and production Link sidecars belong to the split layout
+/// only. An unknown/absent layout keeps the legacy behavior: the installed
+/// shape today is always split.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn layout_needs_separate_sidecars(layout: Option<ServiceLayout>) -> bool {
+    layout != Some(ServiceLayout::SingleHostV1)
+}
+
+/// Read-only layout of the installed managed service artifact. `None` means
+/// absent, unparsable, unowned, or unsupported-platform; callers must then keep
+/// the legacy split behavior instead of assuming a host owner.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn installed_service_layout(
+    home: &std::path::Path,
+    config_dir: &std::path::Path,
+    instance: &crate::instance::InstanceId,
+) -> Option<ServiceLayout> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::installed_service_layout(home, config_dir, instance)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (home, config_dir, instance);
+        None
+    }
+}
+
 /// Read-only snapshot of on-disk service artifacts (plist + `runtime/current`).
 /// Never reads or returns `HERDR_MCP_TOKEN` or other secrets, and never mutates
 /// launchd, plists, or `runtime/current`.
@@ -118,7 +183,7 @@ pub fn rollback_target_runtime_binary() -> Result<Option<std::path::PathBuf>, St
 pub(crate) struct ServiceArtifactSnapshot {
     pub(crate) label: String,
     pub(crate) implementation: &'static str,
-    pub(crate) host_owner_marker: Option<String>,
+    pub(crate) service_layout: Option<ServiceLayout>,
     pub(crate) plist_generation: Option<String>,
     pub(crate) current_generation: Option<String>,
     pub(crate) current_target_present: bool,
@@ -135,7 +200,7 @@ impl ServiceArtifactSnapshot {
         Self {
             label: instance.service_label(),
             implementation: "unsupported",
-            host_owner_marker: None,
+            service_layout: None,
             plist_generation: None,
             current_generation: None,
             current_target_present: false,

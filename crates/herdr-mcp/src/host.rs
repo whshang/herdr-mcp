@@ -1,4 +1,4 @@
-//! Single-host candidate mode (P1-1, isolated, no production cutover).
+//! Single host mode (P1-1; isolated candidate by default, no production cutover).
 //!
 //! Runs the four long-lived herdr-mcp subsystems inside one process:
 //! 1. MCP HTTP candidate (`/health`, `/mcp`, loopback private tailnet routes,
@@ -37,6 +37,9 @@ use tokio::sync::watch;
 /// Bounded worker thread pool for the single-host candidate Tokio runtime
 /// (P1-design §3 memory budget: avoid per-core default worker stacks).
 const HOST_TOKIO_WORKER_THREADS: usize = 2;
+/// Schema version of the `/health.single_host` object. Promoted from the
+/// candidate-only payload to the production-capable host contract.
+pub(crate) const HOST_HEALTH_SCHEMA_VERSION: u32 = 1;
 const HOST_TOKIO_MAX_BLOCKING_THREADS: usize = 16;
 
 /// Default bounded restart budget for supervised subsystem tasks.
@@ -214,6 +217,24 @@ pub(crate) struct HostRuntimeStatus {
     pub(crate) supervisor: SupervisorTaskStatus,
 }
 
+/// Layout declared by the managed service plist that launched this process.
+/// An isolated `host run` has no marker, so it stays a candidate.
+fn managed_service_layout() -> Option<crate::service_manager::ServiceLayout> {
+    std::env::var(crate::service_manager::SERVICE_LAYOUT_ENV_KEY)
+        .ok()
+        .as_deref()
+        .and_then(crate::service_manager::ServiceLayout::parse)
+}
+
+/// `/health.single_host.mode`: only the managed single-host service is the
+/// production mode; every other invocation keeps the isolated candidate value.
+fn host_health_mode(layout: Option<crate::service_manager::ServiceLayout>) -> &'static str {
+    match layout {
+        Some(crate::service_manager::ServiceLayout::SingleHostV1) => "single_host",
+        _ => "single_host_candidate",
+    }
+}
+
 impl HostRuntimeStatus {
     pub(crate) fn new(pid: u32) -> Self {
         Self {
@@ -253,9 +274,11 @@ impl HostRuntimeStatus {
     pub(crate) fn health_json(&self) -> Value {
         let (tcc_requests_total, tcc_requests_denied) = tcc_broker::in_process_tcc_stats();
         let tcc_active = tcc_broker::in_process_readonly_enabled();
+        let mode = host_health_mode(managed_service_layout());
         json!({
+            "schema_version": HOST_HEALTH_SCHEMA_VERSION,
             "pid": self.pid,
-            "mode": "single_host_candidate",
+            "mode": mode,
             "supervision": {
                 "crash_loop": self.supervision.crash_loop,
                 "escalated_to_external_manager": self.supervision.escalated_to_external_manager,
@@ -1358,6 +1381,11 @@ mod tests {
         status.supervisor.reason = None;
 
         let health_value = status.health_json();
+        assert_eq!(
+            health_value["schema_version"],
+            json!(HOST_HEALTH_SCHEMA_VERSION)
+        );
+        assert_eq!(health_value["mode"], json!("single_host_candidate"));
         let live: LiveSingleHostHealth = serde_json::from_value(health_value).unwrap();
         let home_dir = root.join("iso-home");
         let cfg_dir = root.join("iso-cfg");
@@ -1398,6 +1426,23 @@ mod tests {
         assert_eq!(state.subsystems.tcc.state, SubsystemHealthState::Unknown);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_health_mode_is_production_only_for_the_managed_single_host_layout() {
+        // An isolated `host run` (no managed plist marker) stays a candidate.
+        assert_eq!(host_health_mode(None), "single_host_candidate");
+        assert_eq!(
+            host_health_mode(Some(
+                crate::service_manager::ServiceLayout::SplitCandidateV1
+            )),
+            "single_host_candidate"
+        );
+        // Only the managed single-host service is the production contract.
+        assert_eq!(
+            host_health_mode(Some(crate::service_manager::ServiceLayout::SingleHostV1)),
+            "single_host"
+        );
     }
 
     #[test]

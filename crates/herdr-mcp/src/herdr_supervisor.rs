@@ -24,6 +24,19 @@ fn service_should_manage_supervisor(paths: &RuntimePaths) -> Result<bool, String
     if paths.instance.is_named() {
         return Ok(false);
     }
+    // A single-host managed service runs the supervisor inside the host process;
+    // install/update must never recreate the separate supervisor LaunchAgent.
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from)
+        && !crate::service_manager::layout_needs_separate_sidecars(
+            crate::service_manager::installed_service_layout(
+                &home,
+                &paths.config_dir,
+                &paths.instance,
+            ),
+        )
+    {
+        return Ok(false);
+    }
     if resolve_backend_for_paths(paths)? != crate::config::RuntimeBackend::Tui {
         return Ok(false);
     }

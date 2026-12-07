@@ -17,7 +17,7 @@ use crate::macos_permissions::authorization_required;
 use crate::macos_permissions::{PermissionReport, PermissionState};
 use crate::macos_privacy::DocumentsPermission;
 use crate::paths::RuntimePaths;
-use crate::service_manager;
+use crate::service_manager::{self, ServiceLayout};
 use crate::tcc_auth::{self, RuntimeCodeIdentity, RuntimeTccAuthSnapshot};
 use crate::tcc_broker::{self, BrokerCodeIdentity};
 use serde::ser::SerializeStruct;
@@ -30,14 +30,6 @@ use std::path::{Path, PathBuf};
 pub const SINGLE_HOST_STATE_SCHEMA_VERSION: u32 = 1;
 /// Schema version for [`MigrationJournal`].
 pub const MIGRATION_JOURNAL_SCHEMA_VERSION: u32 = 1;
-/// LaunchAgent environment key reserved for the P1 single-host owner marker.
-///
-/// Only the macOS launchd plist reader consults it; Linux/Windows ownership is
-/// classified through their own managed-service artifacts.
-#[cfg(target_os = "macos")]
-pub const SINGLE_HOST_OWNER_ENV_KEY: &str = "HERDR_MCP_HOST_OWNER";
-/// Environment marker value identifying a single-host managed service plist.
-pub const SINGLE_HOST_OWNER_MARKER: &str = "single_host";
 
 /// Top-level ownership topology across MCP, Link, supervisor, and TCC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -632,8 +624,8 @@ fn collect_inventory_with_snapshots(
     };
     let effective_config = config.or(loaded_config.as_ref());
 
-    let is_single_host_service = service_snapshot.host_owner_marker.as_deref()
-        == Some(SINGLE_HOST_OWNER_MARKER)
+    let is_single_host_service = service_snapshot.service_layout
+        == Some(ServiceLayout::SingleHostV1)
         && service_snapshot.plist_error.is_none();
 
     let mcp = build_mcp_health(&service_snapshot, is_single_host_service, probes);
