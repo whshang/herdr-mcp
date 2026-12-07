@@ -181,11 +181,15 @@ pub fn generation_looks_rust_compatible(generation: &str) -> bool {
         || trimmed.contains("alpha.")
 }
 
-pub fn assess_agent(home: &Path, label: &str, loaded: bool) -> LinkAgentView {
-    let plist_path = home
-        .join("Library")
+/// Canonical LaunchAgent plist path for a Link label under `home`.
+pub(crate) fn launch_agent_plist_path(home: &Path, label: &str) -> PathBuf {
+    home.join("Library")
         .join("LaunchAgents")
-        .join(format!("{label}.plist"));
+        .join(format!("{label}.plist"))
+}
+
+pub fn assess_agent(home: &Path, label: &str, loaded: bool) -> LinkAgentView {
+    let plist_path = launch_agent_plist_path(home, label);
     if !plist_path.is_file() {
         return LinkAgentView {
             label: label.to_owned(),
@@ -476,25 +480,39 @@ fn describe_symlink(path: &Path) -> String {
     }
 }
 
-fn launchd_label_loaded(label: &str) -> bool {
+/// Read-only launchd job state for `label` in the exact user GUI domain.
+///
+/// `Some(true)` = the domain reports the job; `Some(false)` = the domain
+/// answers "could not find service"; `None` = the probe could not verify it, so
+/// callers must fail closed rather than assume the job is absent.
+pub(crate) fn launchd_label_loaded_state(label: &str) -> Option<bool> {
     #[cfg(target_os = "macos")]
     {
-        let output = Command::new("launchctl").arg("list").output();
-        let Ok(output) = output else {
-            return false;
-        };
-        if !output.status.success() {
-            return false;
+        let target = format!("gui/{}/{label}", unsafe { libc::geteuid() });
+        let output = Command::new("launchctl")
+            .args(["print", target.as_str()])
+            .output()
+            .ok()?;
+        if output.status.success() {
+            return Some(true);
         }
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .any(|line| line.split_whitespace().nth(2) == Some(label))
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        if text.contains("Could not find service") {
+            return Some(false);
+        }
+        None
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = label;
-        false
+        // No launchd on this platform: a LaunchAgent label cannot be loaded.
+        Some(false)
     }
+}
+
+fn launchd_label_loaded(label: &str) -> bool {
+    launchd_label_loaded_state(label).unwrap_or(false)
 }
 
 pub(crate) fn parse_launchd_environment_value(output: &str, key: &str) -> Option<String> {

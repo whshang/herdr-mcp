@@ -54,6 +54,10 @@ pub(crate) struct LinkIoConfig {
     /// (used by P1-1 single-host mode to project live Link health without
     /// polling disk).
     pub on_transport_state: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
+    /// Ownership token held by this loop, every in-flight dial and every socket
+    /// driver, so a Link owner lock is released only after the last transport of
+    /// this loop is gone (`None` for an unmanaged `link run`).
+    pub lifetime_guard: Option<Arc<dyn Send + Sync>>,
 }
 
 impl LinkIoConfig {
@@ -71,6 +75,7 @@ impl LinkIoConfig {
             ladder: None,
             telemetry_path: None,
             on_transport_state: None,
+            lifetime_guard: None,
         }
     }
 }
@@ -110,6 +115,8 @@ pub(crate) struct SocketConnectRequest {
     pub(crate) attempt_id: SocketAttemptId,
     pub(crate) config: SocketDriverConfig,
     pub(crate) proxy: Option<ResolvedProxy>,
+    /// Ownership token that must outlive the socket this dial produces.
+    pub(crate) lifetime_guard: Option<Arc<dyn Send + Sync>>,
 }
 
 pub(crate) trait LoopSocketHandle: Send + 'static {
@@ -170,8 +177,39 @@ impl LoopSocketConnector for ProductionSocketConnector {
             request.attempt_id,
             request.config,
             request.proxy.as_ref(),
+            request.lifetime_guard.clone(),
         )
         .await
+    }
+}
+
+/// Dial-time admission gate for an in-process host Link (P1-4C).
+///
+/// The gate is consulted on **every** socket dial, including the daemon's own
+/// reconnects, so a reappearing legacy split Link owner is refused before any
+/// Edge connection is opened. `None` keeps the ordinary production behavior.
+#[derive(Clone)]
+pub(crate) struct AdmissionGateConnector {
+    admission: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+}
+
+impl AdmissionGateConnector {
+    pub(crate) fn new(admission: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>) -> Self {
+        Self { admission }
+    }
+}
+
+impl LoopSocketConnector for AdmissionGateConnector {
+    type Handle = SocketAttemptHandle;
+
+    async fn connect(
+        &self,
+        request: SocketConnectRequest,
+    ) -> Result<Self::Handle, SocketDriverError> {
+        if let Some(reason) = self.admission.as_ref().and_then(|admission| admission()) {
+            return Err(SocketDriverError::AdmissionRefused(reason));
+        }
+        ProductionSocketConnector.connect(request).await
     }
 }
 
@@ -784,11 +822,16 @@ where
             attempt_id,
             config: self.config.socket,
             proxy: current_route.proxy,
+            lifetime_guard: self.config.lifetime_guard.clone(),
         };
         let connector = Arc::clone(&self.connector);
         let event_tx = self.event_tx.clone();
         self.connect_attempt = Some(attempt_id);
+        // The dial itself holds the ownership token: an in-flight handshake must
+        // keep the owner lock taken even if this loop is cancelled meanwhile.
+        let dial_guard = self.config.lifetime_guard.clone();
         self.connect_task = Some(tokio::spawn(async move {
+            let _dial_guard = dial_guard;
             let result = connector.connect(request).await;
             let _ = event_tx.send(LoopEvent::ConnectCompleted { attempt_id, result });
         }));
@@ -1411,8 +1454,10 @@ mod tests {
             ladder: None,
             telemetry_path: None,
             on_transport_state: None,
+            lifetime_guard: None,
         }
     }
+
     /// Bounded wait for the daemon-published telemetry document. The loop
     /// publishes synchronously inside its action handler, so this only bridges
     /// the scheduler hand-off; it never depends on a fixed long sleep.
@@ -2798,5 +2843,58 @@ mod tests {
         );
         route0_task.abort();
         route1_task.abort();
+    }
+
+    /// P1-4C: the in-process host Link consults the split→single admission gate
+    /// on every dial, including daemon reconnects, and never attempts a socket
+    /// while the handover is unproven.
+    #[tokio::test]
+    async fn admission_gate_refuses_every_dial_while_handover_is_blocked() {
+        let blocked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let blocked_for_gate = std::sync::Arc::clone(&blocked);
+        let admission: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync> =
+            std::sync::Arc::new(move || {
+                blocked_for_gate
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    .then(|| {
+                        "stale_external_link_owner:dev.herdr-mcp.link-prod:launchd_loaded"
+                            .to_owned()
+                    })
+            });
+        let connector = super::AdmissionGateConnector::new(Some(admission));
+        let request = || SocketConnectRequest {
+            edge_url: "ws://127.0.0.1:9/ws/w1".to_owned(),
+            application_protocol: LINK_SUBPROTOCOL.to_owned(),
+            link_token: "p14c-link-token".to_owned(),
+            device_name: None,
+            attempt_id: SocketAttemptId(1),
+            config: SocketDriverConfig::default(),
+            proxy: None,
+            lifetime_guard: None,
+        };
+
+        let error = match connector.connect(request()).await {
+            Ok(_) => panic!("a blocked handover must refuse the dial"),
+            Err(error) => error,
+        };
+        match error {
+            SocketDriverError::AdmissionRefused(reason) => assert!(
+                reason.contains("stale_external_link_owner"),
+                "refusal must name the blocked handover: {reason}"
+            ),
+            other => panic!("expected AdmissionRefused, got {other:?}"),
+        }
+
+        // Clearing the gate lets the same connector delegate a real dial attempt
+        // (which then fails on transport, not on admission).
+        blocked.store(false, std::sync::atomic::Ordering::SeqCst);
+        let error = match connector.connect(request()).await {
+            Ok(_) => panic!("no Edge listens on the test port"),
+            Err(error) => error,
+        };
+        assert!(
+            !matches!(error, SocketDriverError::AdmissionRefused(_)),
+            "cleared gate must not refuse admission: {error:?}"
+        );
     }
 }

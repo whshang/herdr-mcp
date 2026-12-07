@@ -8,6 +8,7 @@
 //! It deliberately does not own runtime dispatch, daemon configuration,
 //! launchd/service mutation, or production activation.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -121,6 +122,10 @@ pub enum SocketDriverError {
     CommandChannelClosed,
     CommandChannelFull,
     MissingHello,
+    /// A caller-supplied admission gate refused this dial (P1-4C split→single
+    /// Link handover). The Link reports offline and retries; it must not treat
+    /// this as a terminal auth/contract rejection.
+    AdmissionRefused(String),
     Transport(TransportError),
 }
 
@@ -492,6 +497,7 @@ pub fn feed_socket_event(
 
 /// Connect one production socket attempt with an explicit resolved proxy
 /// configuration (or direct connection when `proxy` is `None`).
+#[allow(clippy::too_many_arguments)]
 pub async fn connect_socket_attempt_with_proxy(
     edge_url: &str,
     application_protocol: &str,
@@ -500,6 +506,7 @@ pub async fn connect_socket_attempt_with_proxy(
     attempt_id: SocketAttemptId,
     config: SocketDriverConfig,
     proxy: Option<&ResolvedProxy>,
+    lifetime_guard: Option<Arc<dyn Send + Sync>>,
 ) -> Result<SocketAttemptHandle, SocketDriverError> {
     ensure_rustls_crypto_provider();
     let config = config.normalized();
@@ -543,8 +550,15 @@ pub async fn connect_socket_attempt_with_proxy(
         })
         .await
         .map_err(|_| SocketDriverError::CommandChannelClosed)?;
+    // Ownership is bundled *before* the spawn: fields drop in declaration order,
+    // so the socket is always released before the Link owner lock share -- even
+    // if the driver task is cancelled before its first poll.
+    let owned = OwnedSocket {
+        socket,
+        _ownership_guard: lifetime_guard,
+    };
     let task = tokio::spawn(run_connected_socket(
-        socket, attempt_id, command_rx, event_tx, config,
+        owned, attempt_id, command_rx, event_tx, config,
     ));
 
     Ok(SocketAttemptHandle {
@@ -578,6 +592,7 @@ pub async fn connect_socket_attempt(
         attempt_id,
         config,
         proxy.as_ref(),
+        None,
     )
     .await
 }
@@ -616,8 +631,16 @@ async fn emit_error_then_closed(
     .await;
 }
 
+/// A connected socket plus the ownership share it keeps alive. The socket is
+/// declared first so it is dropped first, in every path (normal exit, panic,
+/// cancellation before the first poll).
+struct OwnedSocket<S> {
+    socket: WebSocketStream<S>,
+    _ownership_guard: Option<Arc<dyn Send + Sync>>,
+}
+
 async fn run_connected_socket<S>(
-    mut socket: WebSocketStream<S>,
+    mut owned: OwnedSocket<S>,
     attempt_id: SocketAttemptId,
     mut command_rx: mpsc::Receiver<WebSocketCommand>,
     event_tx: mpsc::Sender<WebSocketEvent>,
@@ -625,6 +648,7 @@ async fn run_connected_socket<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let socket = &mut owned.socket;
     let close_sleep = sleep(Duration::from_secs(365 * 24 * 60 * 60));
     tokio::pin!(close_sleep);
     let mut close_armed = false;
@@ -773,6 +797,7 @@ async fn run_connected_socket<S>(
 mod tests {
     use futures_util::{SinkExt, StreamExt};
     use serde_json::Number;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::duplex;
     use tokio::sync::mpsc;
     use tokio_tungstenite::WebSocketStream;
@@ -780,6 +805,124 @@ mod tests {
 
     use super::*;
     use crate::link::backoff::ExponentialBackoff;
+
+    /// P1-4C D1: the socket must be released *before* the ownership share, in
+    /// every path. The guard's destructor checks that the transport is already
+    /// gone, so a wrong drop order fails here rather than being invisible.
+    #[tokio::test]
+    async fn cancelled_socket_driver_drops_the_transport_before_its_ownership_share() {
+        let config = SocketDriverConfig::default().normalized();
+        let (client_io, server_io) = duplex(16 * 1024);
+        let probe = Arc::new(TransportProbe {
+            transport_gone: AtomicBool::new(false),
+            order_ok: AtomicBool::new(false),
+            guard_dropped: AtomicBool::new(false),
+        });
+        let client = WebSocketStream::from_raw_socket(
+            DropProbeIo {
+                inner: client_io,
+                probe: Arc::clone(&probe),
+            },
+            Role::Client,
+            None,
+        )
+        .await;
+
+        // Normal exit first.
+        let (command_tx, command_rx) = mpsc::channel(config.command_capacity);
+        let (event_tx, _event_rx) = mpsc::channel(config.event_capacity);
+        let attempt_id = SocketAttemptId(21);
+        let task = tokio::spawn(run_connected_socket(
+            OwnedSocket {
+                socket: client,
+                _ownership_guard: Some(Arc::new(GuardProbe(Arc::clone(&probe)))),
+            },
+            attempt_id,
+            command_rx,
+            event_tx,
+            config,
+        ));
+        // Cancellation before the driver ever observes a command.
+        task.abort();
+        let _ = task.await;
+        assert!(
+            probe.guard_dropped.load(Ordering::SeqCst),
+            "cancelling the driver must release its ownership share"
+        );
+        assert!(
+            probe.order_ok.load(Ordering::SeqCst),
+            "the transport must be dropped before the ownership share is released"
+        );
+        drop(command_tx);
+        drop(server_io);
+    }
+
+    /// Records the socket teardown and verifies drop order from the guard side.
+    struct TransportProbe {
+        transport_gone: AtomicBool,
+        order_ok: AtomicBool,
+        guard_dropped: AtomicBool,
+    }
+
+    /// Transport wrapper that records its own destruction, so the guard can prove
+    /// the socket really went away first.
+    struct DropProbeIo<T> {
+        inner: T,
+        probe: Arc<TransportProbe>,
+    }
+
+    impl<T> Drop for DropProbeIo<T> {
+        fn drop(&mut self) {
+            self.probe.transport_gone.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl<T: AsyncRead + Unpin> AsyncRead for DropProbeIo<T> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<T: AsyncWrite + Unpin> AsyncWrite for DropProbeIo<T> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    struct GuardProbe(Arc<TransportProbe>);
+
+    impl Drop for GuardProbe {
+        fn drop(&mut self) {
+            self.0.order_ok.store(
+                self.0.transport_gone.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+            self.0.guard_dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
     use crate::link::lifecycle::ConnectionPhase;
     use crate::link::transport::TransportConfig;
     use crate::relay::protocol::RuntimeContractInfo;
@@ -1006,7 +1149,14 @@ mod tests {
         let (event_tx, mut event_rx) = mpsc::channel(config.event_capacity);
         let attempt_id = SocketAttemptId(7);
         let task = tokio::spawn(run_connected_socket(
-            client, attempt_id, command_rx, event_tx, config,
+            OwnedSocket {
+                socket: client,
+                _ownership_guard: None,
+            },
+            attempt_id,
+            command_rx,
+            event_tx,
+            config,
         ));
 
         command_tx
@@ -1082,7 +1232,14 @@ mod tests {
         let (event_tx, mut event_rx) = mpsc::channel(config.event_capacity);
         let attempt_id = SocketAttemptId(11);
         let task = tokio::spawn(run_connected_socket(
-            client, attempt_id, command_rx, event_tx, config,
+            OwnedSocket {
+                socket: client,
+                _ownership_guard: None,
+            },
+            attempt_id,
+            command_rx,
+            event_tx,
+            config,
         ));
 
         command_tx
@@ -1123,7 +1280,14 @@ mod tests {
         let (event_tx, mut event_rx) = mpsc::channel(config.event_capacity);
         let attempt_id = SocketAttemptId(13);
         let task = tokio::spawn(run_connected_socket(
-            client, attempt_id, command_rx, event_tx, config,
+            OwnedSocket {
+                socket: client,
+                _ownership_guard: None,
+            },
+            attempt_id,
+            command_rx,
+            event_tx,
+            config,
         ));
 
         command_tx
