@@ -1223,7 +1223,7 @@ mod tests {
             )
             .unwrap()
             .command,
-            Command::Candidate { port: 19874 }
+            Command::Candidate { port: Some(19874) }
         );
         assert_eq!(
             parse(["link", "run"].into_iter().map(str::to_owned))

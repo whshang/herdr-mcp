@@ -10,6 +10,15 @@ pub const DEFAULT_RUNTIME_PORT: u16 = 8772;
 pub const DEFAULT_TAILNET_PORT: u16 = 8773;
 pub const DEFAULT_DEV_PORT: u16 = 8872;
 
+/// Runtime loopback port shared by the managed runtime (`candidate`) and its
+/// Link (`link run`): an explicitly configured `runtime.port` wins, otherwise
+/// each entrypoint keeps its own historical fallback (`link run`: the instance
+/// default; `candidate`: its standalone `8873`). One function so the two can
+/// never drift onto different ports.
+pub fn resolve_runtime_port(configured: Option<u16>, fallback: u16) -> u16 {
+    configured.unwrap_or(fallback)
+}
+
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RuntimeBackend {
     #[default]
@@ -412,6 +421,25 @@ impl Config {
 
     pub fn load(path: &Path) -> Result<Self, String> {
         Self::load_for_instance(path, &InstanceId::default_instance())
+    }
+
+    /// `runtime.port` only when the instance config file spells it out, or
+    /// `None` when the file is absent (or omits the key). `load_for_instance`
+    /// always fills the instance default, so an entrypoint that must keep its
+    /// own fallback when the port was never configured (`candidate`: `8873`)
+    /// reads presence here instead of a fully defaulted value. A legacy
+    /// `config.toml` is not consulted: `load_for_instance` migrates it and the
+    /// migrated `config.json` states the port explicitly from then on.
+    pub fn explicit_runtime_port(path: &Path) -> Result<Option<u16>, String> {
+        let Some(content) = read_optional_config(path, "config")? else {
+            return Ok(None);
+        };
+        let input: JsonConfigInput = serde_json::from_str(&content)
+            .map_err(|error| format!("invalid config {}: invalid JSON: {error}", path.display()))?;
+        match input.runtime.port {
+            Some(0) => Err("runtime.port must be greater than zero".to_owned()),
+            port => Ok(port),
+        }
     }
 
     /// Read the same formats and defaults as `load_for_instance`, without migrating

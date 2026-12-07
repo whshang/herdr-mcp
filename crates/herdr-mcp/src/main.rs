@@ -383,6 +383,19 @@ fn run() -> Result<ExitCode, String> {
         cli::Command::Dev(command) => dev::run(command),
         cli::Command::ProfileCheck { file } => workstation_profile::check(&file),
         cli::Command::Candidate { port } => {
+            // An explicit `--port` wins. Otherwise only an explicit
+            // `runtime.port` in config.json moves the standalone default, so a
+            // bare `candidate` never lands on a live production runtime's port.
+            // `resolve_runtime_port` is the same resolution `link run` uses, so
+            // an isolated topology cannot split the two.
+            let port = match port {
+                Some(port) => port,
+                None => {
+                    let paths = paths::RuntimePaths::discover()?;
+                    let configured = config::Config::explicit_runtime_port(&paths.config_file)?;
+                    config::resolve_runtime_port(configured, cli::DEFAULT_CANDIDATE_PORT)
+                }
+            };
             #[cfg(target_os = "windows")]
             windows_service_manager::prepare_candidate_environment(port)?;
             let selection = runtime_adapter::resolve_process_backend_selection();

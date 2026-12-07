@@ -2,6 +2,11 @@ mod webchat;
 
 pub use self::webchat::webchat_help;
 
+/// Standalone `candidate` port used when neither `--port` nor an explicit
+/// `runtime.port` in config.json names one. It is deliberately not the
+/// production runtime port so a candidate never collides with a live runtime.
+pub const DEFAULT_CANDIDATE_PORT: u16 = 8873;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelpSection {
     General,
@@ -62,7 +67,9 @@ pub enum Command {
     BrowserPage(BrowserPageCommand),
     Dev(DevCommand),
     Candidate {
-        port: u16,
+        /// `None` means "use the configured `runtime.port`" (`link run`'s
+        /// value), resolved at dispatch; an explicit `--port` always wins.
+        port: Option<u16>,
     },
     /// P1-1: explicit single-host candidate mode (MCP + supervisor + lazy Link
     /// + in-process read-only TCC in one process).
@@ -3188,8 +3195,10 @@ fn parse_dev(args: &[String]) -> Result<Command, String> {
     }))
 }
 
+// The default stays `None` so dispatch resolves the same `runtime.port`
+// `link run` targets; an explicit `--port` always wins.
 fn parse_candidate(args: &[String]) -> Result<Command, String> {
-    let mut port = 8873_u16;
+    let mut port = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -3197,11 +3206,13 @@ fn parse_candidate(args: &[String]) -> Result<Command, String> {
                 let value = args
                     .get(index + 1)
                     .ok_or_else(|| "candidate --port requires a value".to_owned())?;
-                port = value
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|value| *value > 0)
-                    .ok_or_else(|| "candidate --port must be 1..65535".to_owned())?;
+                port = Some(
+                    value
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|value| *value > 0)
+                        .ok_or_else(|| "candidate --port must be 1..65535".to_owned())?,
+                );
                 index += 2;
             }
             value => return Err(format!("unknown candidate argument '{value}'")),
@@ -3692,7 +3703,7 @@ Advanced / internal:\n\
   herdr-mcp dev [status]\n\
   herdr-mcp dev sync [--dry-run] [--allow-dirty]\n\
   herdr-mcp dev rollback\n\
-  herdr-mcp candidate [--port 8873]\n\n\
+  herdr-mcp candidate [--port PORT]  (default: 8873, or an explicit config.json runtime.port)\n\n\
 Prefer top-level install/status/doctor/permissions/scan/update for normal lifecycle on both\n\
 macOS and Linux. macOS also exposes product rollback/reinstall/uninstall; on Linux use install\n\
 for repair and service uninstall for explicit service removal. Use service ... otherwise only for\n\
@@ -5644,7 +5655,7 @@ mod tests {
             parse(args(&["candidate", "--port", "9000"]))
                 .unwrap()
                 .command,
-            Command::Candidate { port: 9000 }
+            Command::Candidate { port: Some(9000) }
         );
         assert_eq!(
             parse(args(&["tcc-broker", "install"])).unwrap().command,
