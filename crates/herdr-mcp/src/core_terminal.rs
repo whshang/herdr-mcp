@@ -4,7 +4,9 @@
 //!
 //! Security and contract invariants:
 //! - Built-in local endpoint alias `"core"` (G1): resolved from the process's Core socket
-//!   (`config.runtime.herdr_core_socket`, `HC_SOCKET`, or `<state>/herdr-core/<session>/<session>.sock`)
+//!   (`config.runtime.herdr_core_socket`, `HC_SOCKET`, then the same default `hc` uses:
+//!   `$XDG_RUNTIME_DIR/herdr-core/<session>.sock` on Unix, falling back to
+//!   `<state>/herdr-core/<session>/<session>.sock` when no runtime dir is available)
 //!   with zero new config registration and zero silent fallback to TUI/tmux/Rex.
 //! - Every Core connection enforces OS peer UID verification, pre-hello kernel peer PID
 //!   checks, listener `(dev, ino)` fingerprint checks, protocol generation-1 `hello`
