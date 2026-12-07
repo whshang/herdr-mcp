@@ -2527,13 +2527,31 @@ fn admitted_tool_output(
                 crate::runtime_adapter::PublicToolRoute::Tui(_) => native_tools::methods(query),
             }
         }
-        "herdr_inspect" => native_tools::inspect_with_selection(
-            context.client,
-            Some(context.cache),
-            Some(context.exec),
-            route.selection(),
-            herdr_core,
-        ),
+        "herdr_inspect" => {
+            let mut view = native_tools::inspect_with_selection(
+                context.client,
+                Some(context.cache),
+                Some(context.exec),
+                route.selection(),
+                herdr_core,
+            );
+            // MP4a: explicit opt-in and local caller only. Discovery runs here,
+            // after the normal response exists, so the default answer is
+            // unchanged and no remote/relay request can reach a candidate.
+            if !terminal_caller_is_remote_or_relay(context)
+                && arguments
+                    .get("terminal_candidates")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                && let Some(object) = view.as_object_mut()
+            {
+                object.insert(
+                    "terminal_candidates".to_owned(),
+                    crate::terminal_candidates::project(context.admitted_config),
+                );
+            }
+            view
+        }
         "herdr_since" => {
             let cursor = match arguments.get("cursor") {
                 None => 0,

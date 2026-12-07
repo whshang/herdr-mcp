@@ -1600,7 +1600,9 @@ pub(crate) fn terminal_readonly_call_with_access_and_deadline(
     }
 }
 
-fn load_config(admitted_config: Option<&AdmittedBackendConfig>) -> Result<Config, String> {
+pub(crate) fn load_config(
+    admitted_config: Option<&AdmittedBackendConfig>,
+) -> Result<Config, String> {
     if let Some(admitted) = admitted_config {
         return admitted.read_only_config();
     }

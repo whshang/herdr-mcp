@@ -88,6 +88,9 @@ pub const MAX_READ_BYTES: u64 = 256 * 1024;
 pub const SERVER_MAX_FORMAT_BYTES: u64 = 960 * 1024;
 
 const HELLO_MAX_BYTES: usize = 511;
+/// Discovery-only inbound ceiling for an unregistered candidate socket.
+#[cfg(unix)]
+const CANDIDATE_MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const TERMINAL_CREATOR: &str = "com.superlogical.terminal";
 pub(crate) const TERMINAL_SHELL_FLAVOR: &str = "com.superlogical.terminal.shell";
 pub(crate) const REX_CREATION_RECEIPT_KIND: &str = "terminal_rex_creation_receipt";
@@ -652,6 +655,9 @@ pub mod wire {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Welcome {
         pub api_revision: u64,
+        /// Whether the server actually reported `api_revision`, so discovery can
+        /// tell a malformed welcome from an explicitly supplied revision.
+        pub api_revision_reported: bool,
         pub api_server_revision: u64,
         pub api_min_revision: u64,
         pub client_id: String,
@@ -668,7 +674,9 @@ pub mod wire {
                 "first server frame is not a welcome",
             ));
         }
-        // Missing revision fields mean revision 0 per the protocol text.
+        // Missing revision fields mean revision 0 per the protocol text; the
+        // presence flag keeps "absent" distinguishable from an explicit 0.
+        let api_revision_reported = value.get("api_revision").is_some();
         let api_revision = value
             .get("api_revision")
             .and_then(Value::as_u64)
@@ -694,6 +702,7 @@ pub mod wire {
             .unwrap_or(64 * 1024);
         Ok(Welcome {
             api_revision,
+            api_revision_reported,
             api_server_revision,
             api_min_revision,
             client_id,
@@ -823,6 +832,29 @@ pub fn admit_socket(
     })
 }
 
+/// Discovery-only: a foreign-owned listener behind a same-uid socket file is
+/// refused before any protocol traffic.
+#[cfg(unix)]
+fn verify_peer_uid(stream: &tokio::net::UnixStream) -> Result<(), RexError> {
+    let credential = stream.peer_cred().map_err(|error| {
+        RexError::new(
+            "endpoint_unavailable",
+            format!("rex peer credentials unverified: {error}"),
+        )
+    })?;
+    let current_uid = unsafe { libc::geteuid() };
+    if credential.uid() != current_uid {
+        return Err(RexError::new(
+            "endpoint_unavailable",
+            format!(
+                "rex peer uid {} does not match the current uid {current_uid}; refusing to trust another user's server",
+                credential.uid()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Control connection
 // ---------------------------------------------------------------------------
@@ -858,16 +890,21 @@ impl ControlConnection {
             CLIENT_NAME,
             CLIENT_LABEL,
             CONNECT_TIMEOUT,
+            false,
         )
         .await
     }
 
+    /// `peer_uid_required` is set by discovery probes, which contact a socket
+    /// nobody registered; the registered-endpoint path keeps its existing
+    /// admission (file ownership checked by [`admit_socket`]) unchanged.
     async fn connect_with_fingerprint_and_client(
         endpoint: &RexEndpoint,
-        _fingerprint: SocketFingerprint,
+        fingerprint: SocketFingerprint,
         client_name: &str,
         client_label: &str,
         timeout: Duration,
+        peer_uid_required: bool,
     ) -> Result<Self, RexError> {
         let timeout = timeout.min(CONNECT_TIMEOUT);
         let stream = tokio::time::timeout(timeout, async {
@@ -888,6 +925,17 @@ impl ControlConnection {
             )
             .retryable()
         })?;
+        if peer_uid_required {
+            verify_peer_uid(&stream)?;
+            // Discovery only: the dial must reach the exact object the caller
+            // admitted, before any protocol traffic leaves this process.
+            if admit_socket(&endpoint.socket_path, &endpoint.alias)? != fingerprint {
+                return Err(RexError::new(
+                    "endpoint_mismatch",
+                    "rex candidate socket was replaced between admission and connect",
+                ));
+            }
+        }
 
         let request = tokio_tungstenite::tungstenite::http::Request::builder()
             .method("GET")
@@ -906,20 +954,28 @@ impl ControlConnection {
                 RexError::new("internal", format!("building control request: {error}"))
             })?;
 
-        let (mut ws, response) =
-            tokio::time::timeout(timeout, tokio_tungstenite::client_async(request, stream))
-                .await
-                .map_err(|_| {
-                    RexError::new("endpoint_unavailable", "websocket handshake timed out")
-                        .retryable()
-                })?
-                .map_err(|error| {
-                    RexError::new(
-                        "endpoint_unavailable",
-                        format!("websocket handshake failed: {error}"),
-                    )
-                    .retryable()
-                })?;
+        // Discovery talks to a socket nobody registered: bound what an unverified
+        // peer can make us buffer (registered endpoints keep library defaults).
+        let ws_config = peer_uid_required.then(|| {
+            tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                .max_message_size(Some(CANDIDATE_MAX_MESSAGE_BYTES))
+                .max_frame_size(Some(CANDIDATE_MAX_MESSAGE_BYTES))
+        });
+        let (mut ws, response) = tokio::time::timeout(
+            timeout,
+            tokio_tungstenite::client_async_with_config(request, stream, ws_config),
+        )
+        .await
+        .map_err(|_| {
+            RexError::new("endpoint_unavailable", "websocket handshake timed out").retryable()
+        })?
+        .map_err(|error| {
+            RexError::new(
+                "endpoint_unavailable",
+                format!("websocket handshake failed: {error}"),
+            )
+            .retryable()
+        })?;
 
         let negotiated = response
             .headers()
@@ -965,6 +1021,15 @@ impl ControlConnection {
             }
         };
 
+        // Discovery contacts a socket nobody registered: a welcome with no
+        // `api_revision` at all is unverifiable, while an explicitly supplied
+        // revision stays subject to the range check below.
+        if peer_uid_required && !welcome.api_revision_reported {
+            return Err(RexError::new(
+                "protocol_incomplete",
+                "rex candidate welcome reports no api_revision",
+            ));
+        }
         wire::check_revision_compatible(&welcome)?;
 
         Ok(Self {
@@ -1415,6 +1480,72 @@ pub async fn probe(endpoint: &RexEndpoint) -> Result<Probe, RexError> {
             socket: fingerprint,
         },
         negotiated_revision,
+    })
+}
+
+/// Discovery probe for an *unregistered* candidate socket (MP4a): peer-uid check,
+/// exactly `hello`/`welcome` and one `server.status`, one absolute deadline over
+/// dial/upgrade/status/teardown/fingerprint recheck, and the connection dropped on
+/// every path (including a silent peer). `server.status` must come from this exact
+/// unix listener with `peer_credentials` admission and carry an instance identity.
+/// Nothing is attached, enumerated or read and no token is retained.
+#[cfg(all(unix, target_os = "macos"))]
+pub fn probe_control_status(
+    socket_path: &Path,
+    deadline: Instant,
+    fingerprint: SocketFingerprint,
+) -> Result<u64, &'static str> {
+    let endpoint =
+        RexEndpoint::new("candidate", socket_path.to_path_buf()).map_err(|error| error.kind)?;
+    let path = socket_path.to_path_buf();
+    let budget = tokio::time::Instant::from_std(deadline);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "internal")?;
+    runtime.block_on(async move {
+        tokio::time::timeout_at(budget, async move {
+            if Instant::now() >= deadline {
+                return Err("request_timeout");
+            }
+            let mut connection = ControlConnection::connect_with_fingerprint_and_client(
+                &endpoint,
+                fingerprint,
+                CLIENT_NAME,
+                CLIENT_LABEL,
+                CONNECT_TIMEOUT,
+                true,
+            )
+            .await
+            .map_err(|error| error.kind)?;
+            let revision = connection.welcome.api_revision;
+            let status = connection
+                .call("server.status", json!({}))
+                .await
+                .map_err(|error| error.kind)?;
+            let instance_known = status
+                .get("instance_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty())
+                && status
+                    .get("started_at")
+                    .and_then(Value::as_str)
+                    .is_some_and(|at| !at.is_empty());
+            if !instance_known {
+                return Err("protocol_incomplete");
+            }
+            verify_primary_listener(&status, &endpoint).map_err(|error| error.kind)?;
+            // The socket must still be the same object that was admitted.
+            if admit_socket(&path, "candidate").map_err(|error| error.kind)? != fingerprint {
+                return Err("endpoint_mismatch");
+            }
+            if Instant::now() >= deadline {
+                return Err("request_timeout");
+            }
+            Ok(revision)
+        })
+        .await
+        .map_err(|_| "request_timeout")?
     })
 }
 
@@ -3725,6 +3856,7 @@ async fn open_write_session(
         WRITE_CLIENT_NAME,
         WRITE_CLIENT_LABEL,
         remaining,
+        false,
     )
     .await
     .map_err(RexWriteError::from_pre_write_rex_error)?;
@@ -4961,6 +5093,7 @@ mod tests {
         for revision in [0u64, 11, 25, 30] {
             let welcome = wire::Welcome {
                 api_revision: revision,
+                api_revision_reported: true,
                 api_server_revision: revision.max(24),
                 api_min_revision: 0,
                 client_id: "c".into(),

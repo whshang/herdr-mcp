@@ -447,3 +447,236 @@ fn selection_drift_uses_admitted_backend_and_socket() {
     b.finish();
     no_status.finish();
 }
+
+/// user sees the candidate diagnostic only on demand | Given an isolated
+/// runtime holding sockets at the documented default paths | When the public
+/// `herdr_inspect` entry runs with default, remote-opt-in and local-opt-in
+/// arguments | Then only the local opt-in returns the fixed projection, after
+/// exactly `hello` + `server.status`, and no candidate is ever routed.
+#[cfg(target_os = "macos")]
+#[test]
+fn terminal_candidate_diagnostic_is_opt_in_and_local_only() {
+    const CHILD: &str = "HERDR_CANDIDATE_DIAGNOSTIC_ROOT";
+    let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        // Same isolated-subprocess pattern as the drift test: HOME, TMPDIR,
+        // TMUX_TMPDIR, config and state are process-wide, so the child owns them.
+        // Rooted explicitly under `/tmp` so the alternate `/private/tmp` spelling
+        // exists regardless of the ambient TMPDIR.
+        let root = PathBuf::from("/tmp").join(format!("hrc-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mcp::inspect_route_tests::terminal_candidate_diagnostic_is_opt_in_and_local_only",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(CHILD, &root)
+            .env("HOME", &root)
+            .env("TMPDIR", &root)
+            .env("TMUX_TMPDIR", root.join("tmux"))
+            .env("PATH", &root)
+            .env("HERDR_MCP_CONFIG_DIR", root.join("config"))
+            .env("HERDR_MCP_DEV_STATE_DIR", root.join("state"))
+            .env("HERDR_SOCKET_PATH", root.join("t.sock"))
+            .env("XDG_CONFIG_HOME", root.join("xdg-config"))
+            .env("XDG_STATE_HOME", root.join("xdg-state"))
+            .env("HERDR_MCP_AGENT_ALLOW", "pi")
+            .output()
+            .unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "child failed:\n{}\n{}",
+            stdout,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("1 passed; 0 failed"),
+            "child test did not run: {stdout}"
+        );
+        print!("{stdout}");
+        return;
+    };
+
+    let config_path = root.join("config/config.json");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    write_config(&config_path, &config("tui", None));
+    let tui_path = root.join("t.sock");
+    let _sock_guard_tui_path = crate::test_env::TempUnixSocketGuard::file(&tui_path);
+    let tui = MockSocket::start(&tui_path, false, false);
+    let client = HerdrClient::new(&tui_path);
+    let cache = EventCache::from_snapshot_for_test(
+        json!({"workspaces": [], "tabs": [], "panes": [], "agents": []}),
+    );
+    let exec = ExecRegistry::new(root.join("exec")).unwrap();
+    let prompt = PromptRegistry::with_store(std::sync::Arc::new(std::sync::Mutex::new(
+        StateStore::open(":memory:").unwrap(),
+    )));
+    let skill = SkillService::new();
+    let state_store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+    let tui_backend = crate::test_env::tui_backend_selection();
+    let context = RuntimeContext {
+        client: &client,
+        cache: &cache,
+        exec: &exec,
+        prompt: &prompt,
+        skill: &skill,
+        state_store: &state_store,
+        caller_webchat_control_grants: &[],
+        caller_webchat_authorization: None,
+        caller_browser_session: None,
+        caller_page_assist_grants: &[],
+        caller_browser_on_other_device: false,
+        caller_relayed_source_turn: None,
+        caller_lease_holder_id: None,
+        caller_lease_epoch: None,
+        caller_lease_token: None,
+        local_device_id: None,
+        caller_tailnet_device_id: None,
+        browser_actuator: None,
+        browser_mutation_gate: None,
+        browser_mutation_admission: None,
+        runtime_backend: &tui_backend,
+        admitted_config: None,
+        trusted_local_ipc: true,
+        caller_transport_is_relay: false,
+        wire_request_id: None,
+    };
+
+    // Default-path candidates: a silent tmux socket and a full-behavior Rex mock.
+    let tmux_socket = root
+        .join("tmux")
+        .join(format!("tmux-{}", unsafe { libc::geteuid() }))
+        .join("default");
+    fs::create_dir_all(tmux_socket.parent().unwrap()).unwrap();
+    let _sock_guard_tmux_socket = crate::test_env::TempUnixSocketGuard::file(&tmux_socket);
+    let tmux_listener = UnixListener::bind(&tmux_socket).unwrap();
+    tmux_listener.set_nonblocking(true).unwrap();
+    let rex_socket = root.join("Library/Application Support/rex/server.sock");
+    let rex_socket_path = rex_socket.to_str().unwrap().to_owned();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let server = runtime.block_on(crate::rex_terminal::mock::MockServer::start_at(
+        rex_socket,
+        |socket| crate::rex_terminal::mock::full_behavior("")(socket),
+    ));
+
+    let inspect = |arguments: Value, context: &RuntimeContext<'_>| -> Value {
+        let request = json!({"params": {"name": "herdr_inspect", "arguments": arguments}});
+        let result = tool_call(&request, context).unwrap();
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let rex_frames = || {
+        server
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|frame| serde_json::from_str::<Value>(frame).ok())
+            .filter_map(|frame| {
+                frame["method"]
+                    .as_str()
+                    .or_else(|| frame["type"].as_str())
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+
+    // Default call: no field, no candidate traffic.
+    let default = inspect(json!({}), &context);
+    assert!(default.get("terminal_candidates").is_none(), "{default}");
+    assert_eq!(rex_frames(), "", "the default answer must not probe");
+    assert_eq!(default["ok"], true, "{default}");
+
+    // Remote caller asking for it: still no field, still no traffic.
+    let remote = RuntimeContext {
+        caller_transport_is_relay: true,
+        ..context
+    };
+    let relayed = inspect(json!({"terminal_candidates": true}), &remote);
+    assert!(relayed.get("terminal_candidates").is_none(), "{relayed}");
+    assert_eq!(rex_frames(), "", "a remote caller must not probe");
+
+    // Local opt-in: the fixed projection, after exactly hello + server.status.
+    let local = inspect(json!({"terminal_candidates": true}), &context);
+    assert_eq!(
+        local["terminal_candidates"],
+        json!([
+            {
+                "kind": "tmux",
+                "detected": true,
+                "registered": false,
+                "protocol": {"state": "unverified"},
+            },
+            {
+                "kind": "rex",
+                "detected": true,
+                "registered": false,
+                "protocol": {"state": "compatible", "revision": 24},
+            },
+        ]),
+        "{local}"
+    );
+    assert_eq!(rex_frames(), "hello,server.status", "{local}");
+
+    // A registered alias for the same sockets dedupes both candidates instead of
+    // probing again: rex is registered under a different spelling of the same
+    // socket object (`/tmp` vs `/private/tmp`), tmux under the exact spelling.
+    let rex_alias = rex_socket_path
+        .strip_prefix("/tmp")
+        .map(|rest| format!("/private/tmp{rest}"))
+        .expect("the fixture is rooted under /tmp");
+    assert_ne!(
+        rex_alias, rex_socket_path,
+        "the alias must differ in spelling"
+    );
+    write_config(
+        &config_path,
+        &json!({
+            "runtime": {"backend": "tui"},
+            "terminals": {
+                "tmux": {"tmux-alias": tmux_socket.to_str().unwrap()},
+                "rex": {"rex-alias": rex_alias},
+            },
+        }),
+    );
+    let deduped = inspect(json!({"terminal_candidates": true}), &context);
+    assert_eq!(deduped["terminal_candidates"], json!([]), "{deduped}");
+    assert_eq!(
+        rex_frames(),
+        "hello,server.status",
+        "a registered alias must not trigger another probe"
+    );
+
+    // Bare list/search keep their endpoint set and never touch a candidate.
+    let bare = crate::terminal_router::terminal_readonly_call_with_config(
+        &crate::config::TerminalsConfig::default(),
+        crate::progressive_skills::TERMINAL_LIST_METHOD,
+        &json!({}),
+    );
+    assert_eq!(bare["terminals"], json!([]), "{bare}");
+    let search = crate::terminal_router::terminal_readonly_call_with_config(
+        &crate::config::TerminalsConfig::default(),
+        crate::progressive_skills::TERMINAL_SEARCH_METHOD,
+        &json!({"query": "anything"}),
+    );
+    assert_eq!(search["matches"], json!([]), "{search}");
+    assert_eq!(rex_frames(), "hello,server.status", "list/search probed");
+    assert!(
+        matches!(
+            tmux_listener.accept(),
+            Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ),
+        "the tmux candidate must never be contacted"
+    );
+
+    drop(server);
+    tui.finish();
+    println!("validated the opt-in local candidate diagnostic through public dispatch");
+}
