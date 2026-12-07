@@ -65,13 +65,17 @@ fn core_protected_root_start_error(root: &Path, command: &str) -> Value {
     result
 }
 
-/// Pre-launch refusal when a `none`-backend `herdr_exec_start` request targets
-/// a macOS TCC-protected root. Never launches a session or touches TCC.
-pub fn none_protected_root_refusal(args: &Value) -> Option<Value> {
-    let root = args
-        .get("root")
-        .and_then(Value::as_str)
-        .map(str::trim)
+/// Pre-launch refusal when a `none`-backend exec request targets a macOS
+/// TCC-protected root. Never launches a session/command or touches TCC.
+pub(crate) fn none_protected_root_refusal_for(
+    operation: &str,
+    root_keys: &[&str],
+    include_workspace: bool,
+    args: &Value,
+) -> Option<Value> {
+    let root = root_keys
+        .iter()
+        .find_map(|key| args.get(*key).and_then(Value::as_str).map(str::trim))
         .filter(|path| !path.is_empty())?;
     if !crate::macos_permissions::project_path_needs_protected_transport(Path::new(root)) {
         return None;
@@ -81,23 +85,48 @@ pub fn none_protected_root_refusal(args: &Value) -> Option<Value> {
         .and_then(Value::as_str)
         .or_else(|| args.get("program").and_then(Value::as_str))
         .unwrap_or_default();
-    Some(none_protected_root_start_error(Path::new(root), command))
+    let workspace = include_workspace.then(|| {
+        args.get("workspace")
+            .and_then(Value::as_str)
+            .unwrap_or("none")
+    });
+    Some(none_protected_root_error(
+        operation,
+        workspace,
+        Path::new(root),
+        command,
+    ))
 }
 
-fn none_protected_root_start_error(root: &Path, command: &str) -> Value {
+pub(crate) fn none_protected_root_error(
+    operation: &str,
+    workspace: Option<&str>,
+    root: &Path,
+    command: &str,
+) -> Value {
+    let message = if workspace.is_some() {
+        "protected (macOS TCC) root execution is refused under runtime.backend=none; no command was started"
+    } else {
+        "protected (macOS TCC) root exec sessions are refused under runtime.backend=none; no session was started"
+    };
     let mut result = json!({
         "ok": false,
         "code": "none_protected_root_exec_unsupported",
-        "operation": "herdr_exec_start",
+        "operation": operation,
         "runtime_backend": "none",
-        "root": root.to_string_lossy(),
         "command": command,
         "delivery_state": "not_delivered",
         "fallback_allowed": false,
         "retryable": false,
-        "message": "protected (macOS TCC) root exec sessions are refused under runtime.backend=none; no session was started",
+        "message": message,
     });
     if let Some(object) = result.as_object_mut() {
+        if let Some(workspace) = workspace {
+            object.insert("workspace".to_owned(), json!(workspace));
+            object.insert("project_root".to_owned(), json!(root.to_string_lossy()));
+        } else {
+            object.insert("root".to_owned(), json!(root.to_string_lossy()));
+        }
         crate::exec_evidence::insert_control_plane_rejection(object);
     }
     result
@@ -177,7 +206,9 @@ fn protected_start_error_for_backend(
 ) -> Value {
     match backend {
         crate::config::RuntimeBackend::HerdrCore => core_protected_root_start_error(root, command),
-        crate::config::RuntimeBackend::None => none_protected_root_start_error(root, command),
+        crate::config::RuntimeBackend::None => {
+            none_protected_root_error("herdr_exec_start", None, root, command)
+        }
         crate::config::RuntimeBackend::Tui => single_host_protected_root_start_error(root, command),
     }
 }

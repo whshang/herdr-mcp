@@ -523,48 +523,6 @@ fn single_host_protected_root_exec_error(workspace: &str, root: &Path, command: 
     }))
 }
 
-/// Pre-launch refusal when a `none`-backend `herdr_exec` request targets a
-/// macOS TCC-protected root. Never launches a command or touches TCC.
-pub fn none_protected_root_refusal(args: &Value) -> Option<Value> {
-    let requested_root = ["project_root", "root", "cwd"]
-        .iter()
-        .find_map(|key| args.get(*key).and_then(Value::as_str).map(str::trim))
-        .filter(|path| !path.is_empty())?;
-    if !crate::macos_permissions::project_path_needs_protected_transport(Path::new(requested_root))
-    {
-        return None;
-    }
-    let workspace = args
-        .get("workspace")
-        .and_then(Value::as_str)
-        .unwrap_or("none");
-    let command = args
-        .get("command")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    Some(none_protected_root_exec_error(
-        workspace,
-        Path::new(requested_root),
-        command,
-    ))
-}
-
-fn none_protected_root_exec_error(workspace: &str, root: &Path, command: &str) -> Value {
-    pre_start_rejection(json!({
-        "ok": false,
-        "code": "none_protected_root_exec_unsupported",
-        "operation": "herdr_exec",
-        "runtime_backend": "none",
-        "workspace": workspace,
-        "project_root": root.to_string_lossy(),
-        "command": command,
-        "delivery_state": "not_delivered",
-        "fallback_allowed": false,
-        "retryable": false,
-        "message": "protected (macOS TCC) root execution is refused under runtime.backend=none; no command was started",
-    }))
-}
-
 pub fn run_durable(
     client: &HerdrClient,
     snapshot: &Value,
@@ -624,8 +582,9 @@ pub fn run_durable_for_none(
             requested_root,
         ))
     {
-        return none_protected_root_exec_error(
-            workspace_label,
+        return crate::exec_tools::none_protected_root_error(
+            "herdr_exec",
+            Some(workspace_label),
             Path::new(requested_root),
             &command,
         );
@@ -667,47 +626,25 @@ pub fn run_durable_for_none(
         }
     };
     if crate::macos_permissions::project_path_needs_protected_transport(&effective_root) {
-        return none_protected_root_exec_error(workspace_label, &effective_root, &command);
-    }
-
-    let mut reservation: Option<(&str, String)> = None;
-    if let Some(key) = request.key {
-        let fingerprint = exec_request_fingerprint(
-            workspace_label,
+        return crate::exec_tools::none_protected_root_error(
+            "herdr_exec",
+            Some(workspace_label),
             &effective_root,
-            &invocation,
-            request.intent,
-            confirm_busy,
-            timeout_ms,
+            &command,
         );
-        match reserve_durable_exec(store, key, &fingerprint, request.intent) {
-            Ok(Some(replay)) => return replay,
-            Ok(None) => reservation = Some((key, fingerprint)),
-            Err(error) => return error,
-        }
     }
 
     let empty_snapshot = json!({});
-    let working = match mutation::check_with_topology(
-        &empty_snapshot,
-        topology,
-        &effective_root,
-        confirm_busy,
+    let (reservation, working) = match reserve_and_check_mutation(
+        store,
+        (&empty_snapshot, topology),
+        (workspace_label, &effective_root),
+        &request,
+        &invocation,
+        (confirm_busy, timeout_ms),
     ) {
-        Ok(working) => working,
-        Err(error) => {
-            if let Some((key, fingerprint)) = reservation.as_ref()
-                && let Err(release_error) = release_durable_exec(store, key, fingerprint)
-            {
-                return idempotency_error(
-                    "idempotency_store_unavailable",
-                    format!(
-                        "the pre-delivery mutation gate rejected the request and its pending reservation could not be released ({release_error}); the command was not delivered"
-                    ),
-                );
-            }
-            return pre_start_rejection(error);
-        }
+        Ok(value) => value,
+        Err(error) => return error,
     };
 
     let run = run_native_durable(
@@ -720,6 +657,64 @@ pub fn run_durable_for_none(
     );
     projects::invalidate_git_status_cache_for_path(&effective_root);
     finish_durable(store, reservation, request.intent, run)
+}
+
+type ReservedMutation<'a> = (Option<(&'a str, String)>, Vec<Value>);
+
+fn reserve_and_check_mutation<'a>(
+    store: &Arc<Mutex<StateStore>>,
+    context: (&Value, &projects::ProjectTopology),
+    target: (&str, &Path),
+    request: &ExecRequest<'a>,
+    invocation: &ExecInvocation,
+    options: (bool, u64),
+) -> Result<ReservedMutation<'a>, Value> {
+    let (snapshot, topology) = context;
+    let (workspace_id, effective_root) = target;
+    let (confirm_busy, timeout_ms) = options;
+    let mut reservation: Option<(&str, String)> = None;
+    if let Some(key) = request.key {
+        let fingerprint = exec_request_fingerprint(
+            workspace_id,
+            effective_root,
+            invocation,
+            request.intent,
+            confirm_busy,
+            timeout_ms,
+        );
+        match reserve_durable_exec(store, key, &fingerprint, request.intent) {
+            Ok(Some(replay)) => return Err(replay),
+            Ok(None) => reservation = Some((key, fingerprint)),
+            Err(error) => return Err(error),
+        }
+    }
+
+    let working = match mutation::check_with_topology(
+        snapshot,
+        topology,
+        effective_root,
+        confirm_busy,
+    ) {
+        Ok(working) => working,
+        Err(error) => {
+            // A newly inserted reservation never delivered anything, so it
+            // must be released rather than left pending to block a later
+            // identical request. A failed release is reported as an
+            // explicit fail-closed outcome, not a misleading busy response.
+            if let Some((key, fingerprint)) = reservation.as_ref()
+                && let Err(release_error) = release_durable_exec(store, key, fingerprint)
+            {
+                return Err(idempotency_error(
+                    "idempotency_store_unavailable",
+                    format!(
+                        "the pre-delivery mutation gate rejected the request and its pending reservation could not be released ({release_error}); the command was not delivered"
+                    ),
+                ));
+            }
+            return Err(pre_start_rejection(error));
+        }
+    };
+    Ok((reservation, working))
 }
 
 fn run_durable_inner(
@@ -836,47 +831,16 @@ fn run_durable_inner(
     // gate below before anything is delivered. A declared intent with no key
     // (`read_only`) reserves nothing and is served as an ordinary request that
     // merely reports its intent.
-    let mut reservation: Option<(&str, String)> = None;
-    if let Some(key) = request.key {
-        let fingerprint = exec_request_fingerprint(
-            &workspace.id,
-            &effective_root,
-            &invocation,
-            request.intent,
-            confirm_busy,
-            timeout_ms,
-        );
-        match reserve_durable_exec(store, key, &fingerprint, request.intent) {
-            Ok(Some(replay)) => return replay,
-            Ok(None) => reservation = Some((key, fingerprint)),
-            Err(error) => return error,
-        }
-    }
-
-    let working = match mutation::check_with_topology(
-        snapshot,
-        &topology,
-        &effective_root,
-        confirm_busy,
+    let (reservation, working) = match reserve_and_check_mutation(
+        store,
+        (snapshot, &topology),
+        (&workspace.id, &effective_root),
+        &request,
+        &invocation,
+        (confirm_busy, timeout_ms),
     ) {
-        Ok(working) => working,
-        Err(error) => {
-            // A newly inserted reservation never delivered anything, so it
-            // must be released rather than left pending to block a later
-            // identical request. A failed release is reported as an
-            // explicit fail-closed outcome, not a misleading busy response.
-            if let Some((key, fingerprint)) = reservation.as_ref()
-                && let Err(release_error) = release_durable_exec(store, key, fingerprint)
-            {
-                return idempotency_error(
-                    "idempotency_store_unavailable",
-                    format!(
-                        "the pre-delivery mutation gate rejected the request and its pending reservation could not be released ({release_error}); the command was not delivered"
-                    ),
-                );
-            }
-            return pre_start_rejection(error);
-        }
+        Ok(value) => value,
+        Err(error) => return error,
     };
 
     // Ordinary, non-interactive execution reuses the durable native

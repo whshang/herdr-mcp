@@ -463,7 +463,7 @@ pub fn validate_existing_in_root(project_root: &Path, input: &str) -> Result<Man
 
 fn validate_existing_with_roots(roots: &[PathBuf], input: &str) -> Result<ManagedPath, Value> {
     let resolved = resolve_input(input)?;
-    let Some(root) = containing_root_canonical(roots, &resolved, false).cloned() else {
+    let Some(root) = containing_root(roots, &resolved).cloned() else {
         return Err(json!({
             "ok": false,
             "reason": "outside_managed_roots",
@@ -526,7 +526,7 @@ pub fn validate_target_in_root(project_root: &Path, input: &str) -> Result<Manag
 
 fn validate_target_with_roots(roots: &[PathBuf], input: &str) -> Result<ManagedPath, Value> {
     let resolved = resolve_input(input)?;
-    let Some(root) = containing_root_canonical(roots, &resolved, true).cloned() else {
+    let Some(root) = containing_root(roots, &resolved).cloned() else {
         return Err(json!({
             "ok": false,
             "reason": "outside_managed_roots",
@@ -696,42 +696,6 @@ pub fn path_within(root: &Path, path: &Path) -> bool {
 
 fn containing_root<'a>(roots: &'a [PathBuf], path: &Path) -> Option<&'a PathBuf> {
     roots.iter().find(|root| path_within(root, path))
-}
-
-fn containing_root_canonical<'a>(
-    roots: &'a [PathBuf],
-    resolved: &Path,
-    allow_missing_leaf: bool,
-) -> Option<&'a PathBuf> {
-    if let Some(root) = containing_root(roots, resolved) {
-        return Some(root);
-    }
-    if crate::macos_permissions::runtime_must_not_probe(resolved) {
-        return None;
-    }
-    let real = match std::fs::canonicalize(resolved) {
-        Ok(real) => real,
-        Err(_) if allow_missing_leaf => {
-            let parent = resolved.parent()?;
-            if crate::macos_permissions::runtime_must_not_probe(parent) {
-                return None;
-            }
-            let parent_real = std::fs::canonicalize(parent).ok()?;
-            let name = resolved.file_name()?;
-            parent_real.join(name)
-        }
-        Err(_) => return None,
-    };
-    if crate::macos_permissions::runtime_must_not_probe(&real) {
-        return None;
-    }
-    roots.iter().find(|root| {
-        path_within(root, &real)
-            || (!crate::macos_permissions::runtime_must_not_probe(root)
-                && std::fs::canonicalize(root)
-                    .ok()
-                    .is_some_and(|root_real| path_within(&root_real, &real)))
-    })
 }
 
 fn resolve_input(input: &str) -> Result<PathBuf, Value> {
@@ -1558,6 +1522,43 @@ mod tests {
         assert!(hint.contains("Herdr workspace/pane"));
         assert!(hint.contains("keep it available"));
         let _ = fs::remove_file(outside);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outside_root_symlink_pointing_into_tui_root_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let root = repo();
+        let inside = root.join("inside.txt");
+        fs::write(&inside, "secret-inside\n").unwrap();
+
+        let outside = plain_parent("outside-symlink", &[]);
+        let link_file = outside.join("link-to-inside.txt");
+        let link_dir = outside.join("link-to-root");
+        symlink(&inside, &link_file).unwrap();
+        symlink(&root, &link_dir).unwrap();
+
+        let snap = snapshot(&root);
+        let topology = projects::derive_routing(&snap);
+
+        let err_existing = validate_existing(&snap, link_file.to_str().unwrap()).unwrap_err();
+        assert_eq!(err_existing["reason"], "outside_managed_roots");
+
+        let err_validated =
+            validate_existing_validated_with_topology(&topology, link_file.to_str().unwrap())
+                .unwrap_err();
+        assert_eq!(err_validated["reason"], "outside_managed_roots");
+
+        let err_target = validate_target_validated_with_topology(
+            &topology,
+            link_dir.join("new.txt").to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err_target["reason"], "outside_managed_roots");
+
+        fs::remove_dir_all(outside).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 }

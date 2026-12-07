@@ -3047,13 +3047,16 @@ fn admitted_tool_output(
                         });
                     }
                 };
-                if let Some(refusal) =
-                    crate::tcc_auth::check_protected_root_fs_request("fs_image", &arguments)
-                {
+                let normalized =
+                    canonicalize_none_request_arg(&arguments, "path", &topology, false);
+                if let Some(refusal) = crate::tcc_auth::check_protected_root_fs_request(
+                    "fs_image",
+                    normalized.as_ref(),
+                ) {
                     return Ok(AdmittedToolResult::Envelope(tool_result(refusal, true)));
                 }
                 return Ok(AdmittedToolResult::Envelope(
-                    match fs_tools::image_with_topology(&topology, &arguments) {
+                    match fs_tools::image_with_topology(&topology, normalized.as_ref()) {
                         Ok(image) => image_tool_result(image),
                         Err(error) => {
                             tool_result(crate::macos_permissions::map_fs_git_result(error), false)
@@ -3202,11 +3205,20 @@ fn admitted_tool_output(
             } else {
                 let clean = strip_lease_credential_fields(&arguments);
                 if is_none_backend {
-                    if let Some(refusal) = exec_tools::none_protected_root_refusal(&clean) {
+                    if let Some(refusal) = exec_tools::none_protected_root_refusal_for(
+                        "herdr_exec_start",
+                        &["root"],
+                        false,
+                        &clean,
+                    ) {
                         refusal
                     } else {
                         match none_topology_for_context(context, "herdr_exec_start") {
-                            Ok(topology) => exec_tools::start_none(&topology, context.exec, &clean),
+                            Ok(topology) => {
+                                let normalized =
+                                    canonicalize_none_request_arg(&clean, "root", &topology, false);
+                                exec_tools::start_none(&topology, context.exec, normalized.as_ref())
+                            }
                             Err(error) => {
                                 return Ok(AdmittedToolResult::Raw {
                                     output: error,
@@ -3268,7 +3280,12 @@ fn admitted_tool_output(
         "herdr_exec" => {
             let clean = strip_lease_credential_fields(&arguments);
             if is_none_backend {
-                if let Some(refusal) = utility_exec::none_protected_root_refusal(&clean) {
+                if let Some(refusal) = exec_tools::none_protected_root_refusal_for(
+                    "herdr_exec",
+                    &["project_root", "root", "cwd"],
+                    true,
+                    &clean,
+                ) {
                     refusal
                 } else if let Some(conflict) = check_mutating_tool_root_lease_with_snapshot(
                     context,
@@ -17197,6 +17214,18 @@ fn none_topology_for_context(
     context: &RuntimeContext<'_>,
     operation: &str,
 ) -> Result<crate::projects::ProjectTopology, Value> {
+    let invalid_roots = |message: String| {
+        json!({
+            "ok": false,
+            "code": "invalid_workspace_roots",
+            "operation": operation,
+            "runtime_backend": crate::config::RuntimeBackend::None.as_str(),
+            "delivery_state": "not_delivered",
+            "fallback_allowed": false,
+            "retryable": false,
+            "message": message,
+        })
+    };
     let config_result = match context.admitted_config {
         Some(admitted) => admitted.read_only_config(),
         None => crate::paths::RuntimePaths::discover().and_then(|paths| {
@@ -17204,35 +17233,68 @@ fn none_topology_for_context(
                 .map(|(config, _)| config)
         }),
     };
-    let config = config_result.map_err(|error| {
-        json!({
-            "ok": false,
-            "code": "invalid_workspace_roots",
-            "operation": operation,
-            "runtime_backend": crate::config::RuntimeBackend::None.as_str(),
-            "delivery_state": "not_delivered",
-            "fallback_allowed": false,
-            "retryable": false,
-            "message": error,
-        })
-    })?;
+    let config = config_result.map_err(&invalid_roots)?;
     crate::projects::derive_routing_for_backend(
         crate::config::RuntimeBackend::None,
         None,
         &config.workspace_roots,
     )
-    .map_err(|error| {
-        json!({
-            "ok": false,
-            "code": "invalid_workspace_roots",
-            "operation": operation,
-            "runtime_backend": crate::config::RuntimeBackend::None.as_str(),
-            "delivery_state": "not_delivered",
-            "fallback_allowed": false,
-            "retryable": false,
-            "message": error,
-        })
-    })
+    .map_err(invalid_roots)
+}
+
+fn canonicalize_none_request_arg<'a>(
+    arguments: &'a Value,
+    field: &str,
+    topology: &crate::projects::ProjectTopology,
+    allow_missing_leaf: bool,
+) -> std::borrow::Cow<'a, Value> {
+    let Some(raw) = arguments.get(field).and_then(Value::as_str) else {
+        return std::borrow::Cow::Borrowed(arguments);
+    };
+    let path = std::path::Path::new(raw);
+    if !path.is_absolute()
+        || crate::fs_security::denied_secret_path(path)
+        || crate::macos_permissions::runtime_must_not_probe(path)
+    {
+        return std::borrow::Cow::Borrowed(arguments);
+    }
+    if topology
+        .projects
+        .keys()
+        .any(|root| crate::fs_security::path_within(root, path))
+    {
+        return std::borrow::Cow::Borrowed(arguments);
+    }
+    let canonical = match std::fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(_) if allow_missing_leaf => {
+            let Some(parent) = path.parent() else {
+                return std::borrow::Cow::Borrowed(arguments);
+            };
+            if crate::macos_permissions::runtime_must_not_probe(parent) {
+                return std::borrow::Cow::Borrowed(arguments);
+            }
+            let Ok(parent_real) = std::fs::canonicalize(parent) else {
+                return std::borrow::Cow::Borrowed(arguments);
+            };
+            let Some(name) = path.file_name() else {
+                return std::borrow::Cow::Borrowed(arguments);
+            };
+            parent_real.join(name)
+        }
+        Err(_) => return std::borrow::Cow::Borrowed(arguments),
+    };
+    if crate::macos_permissions::runtime_must_not_probe(&canonical) {
+        return std::borrow::Cow::Borrowed(arguments);
+    }
+    let mut updated = arguments.clone();
+    if let Some(object) = updated.as_object_mut() {
+        object.insert(
+            field.to_owned(),
+            Value::String(canonical.to_string_lossy().into_owned()),
+        );
+    }
+    std::borrow::Cow::Owned(updated)
 }
 
 fn route_fs_git_with_topology(
@@ -17243,15 +17305,28 @@ fn route_fs_git_with_topology(
     if let Some(refusal) = crate::tcc_auth::check_protected_root_fs_request(op, arguments) {
         return refusal;
     }
+    let (field, allow_missing_leaf) = match op {
+        "fs_read" | "fs_list" | "fs_edit" => (Some("path"), false),
+        "fs_write" => (Some("path"), true),
+        "fs_grep" | "fs_patch" | "git" => (Some("root"), false),
+        _ => (None, false),
+    };
+    let normalized = match field {
+        Some(field) => {
+            canonicalize_none_request_arg(arguments, field, topology, allow_missing_leaf)
+        }
+        None => std::borrow::Cow::Borrowed(arguments),
+    };
+    let args = normalized.as_ref();
     let empty_snapshot = json!({});
     let value = match op {
-        "fs_read" => fs_tools::read_with_topology(topology, arguments),
-        "fs_list" => fs_tools::list_with_topology(topology, arguments),
-        "fs_grep" => fs_tools::grep_with_topology(topology, arguments),
-        "fs_edit" => fs_mutation::edit_with_topology(&empty_snapshot, topology, arguments),
-        "fs_write" => fs_mutation::write_with_topology(&empty_snapshot, topology, arguments),
-        "fs_patch" => fs_patch::apply_with_topology(&empty_snapshot, topology, arguments),
-        "git" => git_tools::run_with_topology(topology, arguments),
+        "fs_read" => fs_tools::read_with_topology(topology, args),
+        "fs_list" => fs_tools::list_with_topology(topology, args),
+        "fs_grep" => fs_tools::grep_with_topology(topology, args),
+        "fs_edit" => fs_mutation::edit_with_topology(&empty_snapshot, topology, args),
+        "fs_write" => fs_mutation::write_with_topology(&empty_snapshot, topology, args),
+        "fs_patch" => fs_patch::apply_with_topology(&empty_snapshot, topology, args),
+        "git" => git_tools::run_with_topology(topology, args),
         _ => json!({"ok": false, "code": "unknown_operation", "op": op}),
     };
     crate::macos_permissions::map_fs_git_result(value)
@@ -39460,21 +39535,6 @@ mod durable_client_request_tests {
 
     #[test]
     fn none_backend_workspace_roots_enforces_security_gates_and_terminal_refusals() {
-        struct WriteRootsEnvGuard(Option<std::ffi::OsString>);
-        impl Drop for WriteRootsEnvGuard {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(previous) => unsafe {
-                        std::env::set_var("HERDR_MCP_WRITE_ROOTS", previous);
-                    },
-                    None => unsafe {
-                        std::env::remove_var("HERDR_MCP_WRITE_ROOTS");
-                    },
-                }
-            }
-        }
-
-        let _env_guard = crate::test_env::lock();
         let root = temp_dir("none-work-fail");
         let git_root = root.join("repo");
         let plain_root = root.join("plain");
@@ -39590,10 +39650,7 @@ mod durable_client_request_tests {
 
         // 3. Outside HERDR_MCP_WRITE_ROOTS -> root_not_whitelisted.
         {
-            let _guard = WriteRootsEnvGuard(std::env::var_os("HERDR_MCP_WRITE_ROOTS"));
-            unsafe {
-                std::env::set_var("HERDR_MCP_WRITE_ROOTS", plain_root.as_os_str());
-            }
+            let _write_roots = crate::test_env::write_roots(vec![plain_root.clone()]);
             let blocked_write = call(
                 "herdr_fs_write",
                 json!({"path": git_root.join("wl.txt").to_string_lossy(), "content": "x"}),
