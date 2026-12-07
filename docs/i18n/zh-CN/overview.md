@@ -1,56 +1,63 @@
 # 总览
 
-herdr-mcp 把 **Web AI 的推理能力** 接到一台**持续存在、可观察、可人工接管的本地开发机**。
+herdr-mcp 是一套**独立运行的通用本地开发服务**：它把 **Web AI 的推理与规划能力**接到你自己的开发机，无需绑定任何特定终端即可读写项目文件、操作 Git、运行本地命令，并按需兼容多个现代终端渠道。
 
-最短的产品模型只有三层：
+> **版本说明：** 当前 Cargo 包版本为 `1.4.1`，`1.5` 是 `main` 分支上即将发布的版本。
+
+## 它是什么：独立核心 + 可插拔终端渠道
+
+最短的系统模型只有三层：
 
 ```text
-ChatGPT / Web AI
-      │ MCP + OAuth
+ChatGPT / Claude / Grok / MCP Client
+      │ MCP + OAuth (HTTPS)
       ▼
 Cloudflare Edge
-      │ authenticated workstation link
+      │ authenticated outbound WSS link
       ▼
-herdr-mcp + Herdr workstation
-      ├─ files / Git / shell / images
-      ├─ workspace / pane / agent state
-      └─ optional local workers
+herdr-mcp（独立本地服务）
+      ├─ workspace_roots：文件 / Git / 命令执行（零终端依赖）
+      ├─ herdr_mcp.terminal.*：可选接入 herdr-core (hc) / TUI / Rex / tmux
+      └─ 可选浏览器扩展：Control Center / Continuity / WebChat 编排
 ```
 
-浏览器扩展是可选的第四层：它负责把本机进度重新接回正确的网页会话，并提供 Chrome Side Panel 控制中心；标准 MCP 本身并不依赖它。
+与早期版本不同，**herdr-mcp 不再与 Herdr TUI 绑定**：
 
-## 你真正得到什么
+- **零终端即可独立使用**：本机不装任何终端运行时时，全新安装自动选用 `runtime.backend` = `none`；配合 `config.json` 的 `workspace_roots`，18 个公共工具中的 15 个直接在本机执行。
+- **终端渠道完全可选**：需要实时窗格、交互式终端或本地 Coding Agent 派发时，可显式选择 Herdr App（`herdr-core` / `hc`）、传统 Herdr TUI、Superlogical Rex 或 tmux（`3.3`+），绝不在不同渠道间静默回退。
+- **多机无入站端口**：工作站主动向你自己的 Cloudflare Worker 发起出站加密 WSS 连接，无需暴露公网端口，用不可变 `device_id` 显式路由多台电脑。
 
-- Web AI 可以直接读取和修改真实 Git 项目，而不是只生成代码片段；
-- workspace、PTY、进程和 Agent 生命周期属于 Herdr，不属于某一次聊天；
-- 确定性小任务由 Web planner 直接做，复杂或并行任务再委派可替换的本地 worker；
-- 工作站主动连向公网 Edge，不需要给开发机开放入站端口；
-- mutation、managed root、OAuth、Native Messaging 和浏览器连续工作都有明确边界。
+## 一次请求如何流转、事实存放在哪里
 
-这不是“再做一个 Coding Agent”。Herdr 是持久工作现场，herdr-mcp 是 Web planner 面向这个现场的远程控制面。
+1. **规划与调用**：ChatGPT 或本地 MCP 客户端发起一次工具调用（例如 `herdr_inspect`、`herdr_fs_read`、`herdr_exec_start` 或 `herdr_call`）。
+2. **公网入口与路由**：Cloudflare Worker 完成 OAuth 校验，根据显式 `device_id` 将请求转发给在线的工作站出站 Link。
+3. **本地执行与边界检查**：`herdr-mcp` 校验项目根目录（`workspace_roots` 或已验证的活动工作区）、`HERDR_MCP_READONLY`、macOS TCC broker 与请求幂等账本后执行操作。
+4. **终端路由（可选）**：若调用 `herdr_mcp.terminal.*`，路由器按显式前缀（`core:`、`tui:`、`rex:`、`tmux:`）和代际引用精确分发到对应终端渠道。
 
-## Herdr 与 herdr-mcp 的职责
+事实分布清晰且不互相伪造：
 
-**Herdr** 负责 workspace / tab / pane / agent / session、PTY、原生 CLI、Socket API 和本地 Agent 生命周期。相关行为以 [Herdr 官方文档](https://herdr.dev/tui/docs/) 为准。
+| 层次 | 存放的事实 | 说明 |
+| --- | --- | --- |
+| **代码仓库** | 文件、diff、分支与提交 | 唯一真实的代码状态来源 |
+| **herdr-mcp 状态目录** | 设备身份、`config.json`、exec 日志、幂等账本与连续性链 | 位于 `~/.config/herdr-mcp`（及系统凭据库） |
+| **可选终端渠道** | 实时窗格输出、PTY 与运行中进程 | 仅在启用对应终端渠道时存在，与聊天会话解耦 |
+| **Cloudflare Edge** | OAuth 授权、设备登记表、在线 Link 路由 | 不保存你的本地源码仓库 |
 
-在 herdr-mcp 中，“Herdr” 始终指 **Herdr TUI**（`herdr` CLI 与 `herdr server`）。新的 Herdr app 及其 herdr-core 运行时（`hc`）是独立的运行时，与 TUI 不共享 Agent；herdr-mcp v1.1 不支持它们。详见[平台支持矩阵](platform-support-matrix.md)。
+## 谁负责什么
 
-**herdr-mcp** 负责：
+- **Web AI（规划层）**：理解目标、拆解步骤、直接调用确定性文件/Git/命令工具，并在需要独立推理时调度本地 Agent。
+- **herdr-mcp（本地服务层）**：提供 `18` 个公共 MCP 工具与 `herdr_mcp.terminal.*` 统一路由、执行安全闸门、管理出站 WSS Link 与多设备配对、以及验签自更新。
+- **可选终端渠道（工作现场层）**：详见[终端渠道与独立模式](terminal-channels.md)。
+- **浏览器扩展（可选返回回路）**：提供 Chrome Side Panel 控制中心、无 ID 跨会话接力与多平台 WebChat 编排；标准 MCP 本身不依赖它。
 
-- 面向 ChatGPT / Web AI 的 MCP 工具契约；
-- Cloudflare Edge、OAuth 与 workstation link；
-- managed Git root 内的文件、Git、Shell 和图片能力，以及对被 live workspace/pane cwd 精确证明的 non-Git operational root 的读/执行能力；
-- 面向 Web planner 的状态摘要、mutation 语义和 Agent 调度；
-- 可选的浏览器 Continuity、Control Center 与实验性 JSON → MCP bridge。
-
-为什么选择这种分工、而不是 tmux/cmux/ACP 或其它 coding MCP，见 [生态与架构比较](herdr-vs-ecosystem.md)。更深入的设计原则见 [设计思路](design-philosophy.md)，完整技术链路见 [架构](architecture.md)。
+深入设计原理与调度边界见[架构](architecture.md)，与同类工具的取舍见[生态对比](herdr-vs-ecosystem.md)。
 
 ## 从哪里开始
 
-- **让 Agent 直接完成安装**：[Agent 安装](agent-install.md)
-- **人工理解安装与运维阶段**：[安装](install.md)
+- **让 Coding Agent 自动安装**：[Agent 安装](agent-install.md)
+- **手动安装与独立配置**：[手动安装](install.md)
 - **安装后跑第一次真实任务**：[快速开始](quick-start.md)
-- **连接 ChatGPT**：[ChatGPT Connector](chatgpt-connector.md)
-- **学习日常工作方式**：[最佳实践](best-practices.md)
-- **需要长时间 Web 连续工作**：[浏览器扩展](extension.md)
-- **出现异常**：[故障排查](troubleshooting.md)
+- **了解独立模式与四大终端渠道**：[终端渠道与独立模式](terminal-channels.md)
+- **连接 ChatGPT / 多台电脑**：[ChatGPT Connector](chatgpt-connector.md) · [多设备群控](existing-worker-connect.md)
+- **启用浏览器扩展**：[浏览器扩展](extension.md)
+- **遇到异常**：[故障排查](troubleshooting.md)

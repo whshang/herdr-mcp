@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md) · [日本語](README.ja.md)
 
-让 ChatGPT、Claude、Grok 等 Web AI 在你自己的电脑上持续开发：读写文件、使用 Git、运行命令和测试、并发调度本地 Coding Agent，并通过浏览器连续性与受控页面适配器在多台电脑之间闭环协作。
+独立运行的通用本地开发服务：无需绑定单一终端，即可让 ChatGPT、Claude、Grok 等 Web AI 在你自己的电脑上读写文件、使用 Git、运行命令和测试，并按需兼容 Herdr App（`herdr-core`）、Herdr TUI、Rex、tmux 等现代终端渠道与多机浏览器闭环。
 
 **[文档站](https://whshang.github.io/herdr-mcp/zh-CN/)**
 

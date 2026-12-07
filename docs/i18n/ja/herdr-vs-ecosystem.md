@@ -1,10 +1,10 @@
 # エコシステム比較
 
-*なぜ Herdr + herdr-mcp なのか、アーキテクチャはどう違うのか、どんなときに他の選択肢が適するのか。*
+*なぜ herdr-mcp を選ぶのか、マルチチャネル構成はどう違うのか、どんなときに他の選択肢が適するのか。*
 
-ローカル開発マシンを本当に制御したい Web AI には、多くの形があります。この記事では、Herdr + herdr-mcp がそのエコシステムの中でどこに位置するのか、なぜこのアーキテクチャが存在するのか、そしてどんなときに別のツールのほうが本当に適するのかを説明します。これは境界の判断であり、機能数の競争ではありません。
+ローカル開発マシンを本当に制御したい Web AI には、多くの形があります。この記事では、herdr-mcp がエコシステムの中でどこに位置するのか、なぜ「単体コア＋選択可能な端末チャネル」アーキテクチャなのか、そしてどんなときに別のツールを選ぶほうが適しているのかを説明します。これは境界の判断であり、機能数の競争ではありません。
 
-短く答えると：**Web AI が planner に留まり、ワークステーションが持続的で、観察可能で、人間がいつでも引き継げる開発環境であるとき、Herdr + herdr-mcp が最も役に立ちます。** Web モデルは決定的な小さな作業を直接こなし、より大きな作業は差し替え可能なローカル Agent に委譲し、作業現場を会話をまたいで生かし続けることで、ユーザーがいつでも離れ、戻り、引き継げるようにします。
+短く答えると：**Web AI が planner に留まり、ワークステーションが端末非依存で単体動作し、必要に応じて複数のモダン端末と閉ループのブラウザ連続性を接続できるローカル実行サービスであるとき、herdr-mcp が最も役に立ちます。** 端末未導入でも `workspace_roots` でファイル・Git・exec が動き、ライブペインや Agent が必要なときだけ `herdr-core`・Herdr TUI・Rex・tmux を明示接続できます。
 
 ## 何を比較するのか
 
@@ -75,9 +75,9 @@ codex-with-chatgpt は planning と実行を意図的に分離し、planner に�
 | ACP | client ↔ coding-agent プロトコル | 構造化された session、prompt、permission、イベント | ワークステーション、PTY、Git/プロセス状態、ブラウザ continuity を所有しない |
 | Herdr | 永続的な workspace / pane / agent / event runtime | 長命な状態、Agent ステータス、人間による引き継ぎ、Socket API | 公開 MCP/OAuth と Web 向けツールには herdr-mcp が必要 |
 
-- **tmux** は優れた基盤ですが抽象度が低すぎます。長時間動く Web planner には、プロジェクト/workspace の identity、セマンティックな Agent 状態、増分イベント、人間の引き継ぎ後の安全な再観察、ブラウザ binding も必要です。それらを tmux 上で作り直すと、徐々に Agent を理解する runtime になっていきます——それは Herdr がすでに所有しているものです。
+- **tmux** や **Rex** は優れた端末基盤ですが、単体では Web OAuth 入口、ファイル／Git の安全ゲート、セッション横断のブラウザ連続性を持ちません。herdr-mcp は別の端末マルチプレクサを再実装せず、プロバイダ中立の `herdr_mcp.terminal.*` ルータへ統合します。
 - **cmux** は強力なローカル macOS フロントエンドですが、herdr-mcp が狙うのは、ユーザーが別のデバイスにいても開発マシンが数時間にわたり到達可能で、観察可能で、復旧可能でなければならない場合です。runtime の identity とイベントのセマンティクスが、デスクトップでの見せ方より先に来ます。
-- **ACP** は client↔agent 間通信の自然な将来の互換層ですが、制御プレーンには依然として workspace、リポジトリ/worktree、PTY、プロセス、Git 状態、長い exec、runtime 世代、handoff が必要です。よりクリーンな境界は、Herdr が環境を所有し、任意の Agent アダプタの背後で ACP を使うことです。
+- **ACP** は client↔agent 間通信の自然な将来の互換層ですが、制御プレーンには依然として workspace、リポジトリ/worktree、PTY、プロセス、Git 状態、長い exec、runtime 世代、handoff が必要です。よりクリーンな境界は、任意の端末チャネルがライブペインを持ち、herdr-mcp が汎用制御プレーンを持つ形です。
 
 ## なぜ Web-planner モデルは作業を軽量に保つのか
 
@@ -132,32 +132,30 @@ Herdr-MCP は workspace/pane/PTY、Agent のライフサイクルと状態、イ
                       │
                outbound WSS
                       │
-              Rust herdr-mcp
-             /        │        \
-            /         │         \
-       files/Git     exec       Herdr
-                                │
-                         workspace / pane
-                         agent / event / PTY
-                                │
-                       Native Messaging
-                                │
-                        Browser continuity
+              Rust herdr-mcp (none | herdr-core | tui)
+             /          │          \
+            /           │           \
+       files/Git   native exec   optional channels
+                               (hc / TUI / Rex / tmux)
+                                        │
+                               Native Messaging
+                                        │
+                                Browser continuity
 ```
 
-責務は狭いままです。Web AI は planner、herdr-mcp は安全な遠隔操作と continuity の層、Herdr は runtime の真実の永続的な源、ローカル Agent は差し替え可能な worker、ブラウザ拡張は推論システムではなく戻りチャネルです。transport（Secure MCP Tunnel、Cloudflare Edge、あるいは別のもの）は差し替え可能なままで、canonical なワークステーション状態を所有しません。
+責務は狭いままです。Web AI は planner、herdr-mcp は単体で動作可能なローカル安全制御プレーン兼 continuity 層、選択した端末チャネルは自身の PTY とペインを持ち、ローカル Agent は差し替え可能な worker、ブラウザ拡張は推論システムではなく戻りチャネルです。transport（Secure MCP Tunnel、Cloudflare Edge、あるいは別のもの）は差し替え可能なままで、canonical なワークステーション状態を所有しません。
 
 ## 別の選択肢が適する場合
 
-- ローカルのターミナル多重化だけが必要 → tmux を使う。
+- ローカルのターミナル多重化だけが必要 → tmux や Rex を使う。
 - 洗練された macOS のデスクトップターミナル体験が欲しい → cmux を優先。
 - client↔coding-agent の相互運用が必要 → ACP を優先。
-- 独立した安全な file/Git/exec MCP が欲しい → coding-tools-mcp のほうが単純。
+- Edge マルチマシンやブラウザ連続性なしの単体 file/Git/exec MCP が欲しい → coding-tools-mcp のほうが単純。
 - Linux のリモート worker/Hub 配備が欲しい → AgenticGPT を評価。
 - パッケージ化された Windows の ChatGPT コーディングデスクトップ製品が欲しい → gpt-webcodex。
 - Web モデルの推論を使いつつ Codex をインターフェースとして好む → codex-chatgpt-web を見る。
 
-Herdr + herdr-mcp が最も強いのは、**強い Web モデルを主要な思考者として保ちつつ、実際の開発ワークステーションに対する持続的で信頼でき、観察可能な制御を与え、ユーザーがいつでも離れ、戻り、引き継げるようにする**ことが目的のときです。
+herdr-mcp が最も強いのは、**強い Web モデルを主要な思考者として保ちつつ、特定の端末に縛られずローカル開発マシンを制御し、好みのモダン端末チャネルや任意のブラウザ連続性を自由に組み合わせたい**ときです。
 
 ## 参考
 

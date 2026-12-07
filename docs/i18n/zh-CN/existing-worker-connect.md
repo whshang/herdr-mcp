@@ -1,10 +1,13 @@
 # 多设备群控
 
-*用一个 Herdr Worker 和一个 ChatGPT 连接管理多台已加入的电脑。*
+*用一个 Worker 和一个 ChatGPT 连接管理多台已加入的电脑。*
 
-Herdr 的多设备模型是：一个公网 Worker/Connector，后面连接多台拥有独立身份的电脑。ChatGPT 可以查看设备列表、为任务选择目标设备，并让后续操作继续绑定到同一台设备。新电脑通过短期配对加入现有 Worker，不会重新部署 Worker，也不会获得一份全局共享密钥。
+herdr-mcp 的多设备模型是：一个公网 Worker/Connector，后面连接多台拥有独立身份的电脑。ChatGPT 可以查看设备列表、为任务选择目标设备，并让后续操作继续绑定到同一台设备。新电脑通过短期配对加入现有 Worker，不会重新部署 Worker，也不会获得一份全局共享密钥。
 
-Herdr 0.9.1 还提供独立的 SSH saved machine 多机器 TUI，以及原生 `herdr --machine <label-or-id> <command>` forwarding。这一层可以与 Herdr-MCP Edge 设备同时存在，甚至同时指向同一台物理机，但它不会替代 `device_id` 路由。身份、路由和故障切换规则见 [Herdr 0.9.1 多机器与双线控制](multi-machine-control.md)。
+如果你同时使用了 **Herdr TUI 0.9.1+** 的 saved SSH machine 与 `herdr --machine <label-or-id> <command>` 原生远端转发，请注意两套控制面互相独立：
+
+- **命名空间分离**：Herdr saved machine 的 `id` / `target` / `session`（以及 SSH 凭据）归 OpenSSH 与 Herdr 管理；Edge 工作站使用不可变的 `dev_<26-char ULID>` `device_id` 与独立设备凭据，绝不通过主机名或裸 `w1:p1` 猜等同；
+- **路由与回退边界**：Web AI 默认走 Edge `device_id` 路由；Herdr `--machine` 仅在显式维护或已证实 Edge 未交付/未应用后使用，远端命令失败保持失败，绝不静默回退到本机。
 
 > 当前 1.0 代码支持 macOS、原生 Linux 与 Windows 的安全新设备配对。macOS 最终凭据进入 Keychain；Linux 使用用户私有 credential store，目录权限为 `0700`、常规凭据文件为 `0600`；Windows 使用当前用户的 Windows Credential Manager。Windows 在平台支持矩阵中的实体机资格完成前仍属于 Candidate。
 

@@ -1,8 +1,8 @@
 # 手動インストール
 
-*1 台の Herdr ワークステーションから、使える Web AI 開発環境へ。*
+*ローカルワークステーションに単体動作の herdr-mcp を導入し、必要に応じて端末チャネルを接続する。*
 
-> **位置づけ：手動 / operator 向けリファレンス。** herdr-mcp の主要なインストールプロトコルは、実行する Agent に向けて直接書かれています。詳しくは [Agent install](agent-install.md) と [Agent installation](agent-install.md) を参照してください。このページは、手動での確認、トラブルシューティング、各段階の理解のために使用します。特定の coding agent にコピーする製品固有のプロンプトは、もう提供していません。
+> **位置づけ：手動 / operator 向けリファレンス。** herdr-mcp の主要なインストールプロトコルは、実行する Agent に向けて直接書かれています。詳しくは [Agent install](agent-install.md) を参照してください。このページは、手動での確認、単体設定、各段階の理解のために使用します。
 
 目的は、ソースコードと実際の実行をワークステーションに置いたまま、ローカルのワークステーションを ChatGPT / Web AI に接続することです。
 
@@ -17,9 +17,13 @@ herdr --version
 herdr api schema >/dev/null
 ```
 
-ただし、これは初回インストールの前提条件ではありません。`herdr-mcp install` はターミナルランタイムの取得・導入・更新・起動を一切行わず、herdr-mcp 本体だけを導入して起動します。Herdr TUI（`herdr`）、herdr-core（`hc`）、Rex、tmux はすべて任意で、導入するかはユーザーが決めます。新しい設定を書き出す際、ローカルに `herdr` 実行ファイルがあれば `runtime.backend` = `tui`、なければ `none` を記録します。`none` でも runtime は WebChat、memory、continuity、Edge/デバイス、ローカル MCP を提供し、ペイン・workspace・agent・PTY 系ツールは `terminal_runtime_not_configured` を返します。
+ただし、これは初回インストールの前提条件ではありません。`herdr-mcp install` はターミナルランタイムの取得・導入・更新・起動を一切行わず、herdr-mcp 本体だけを導入して起動します。Herdr App（`herdr-core` / `hc`）、Herdr TUI（`herdr`）、Superlogical Rex、tmux はすべて任意で、導入するかはユーザーが決めます。新しい設定を書き出す際、ローカルに `herdr` 実行ファイルが見つかった場合のみ `runtime.backend` = `tui`、そうでなければ `none` を記録します。`none` モードでは、`config.json` に `workspace_roots` を設定するだけで 18 個の公開ツールのうち 15 個がローカルで動作します（ファイル読み書き・編集・パッチ、Git、ネイティブ `herdr_exec*`、WebChat、continuity、Edge/デバイスツール）。従来型ペイン／Agent 向けの `herdr_prompt`、`herdr_since`、`herdr_skill` のみが `terminal_runtime_not_configured` を返し、登録済み `tmux` / `rex` エンドポイントは `herdr_call`（`herdr_mcp.terminal.*`）経由で読み取り可能です。
 
-ペインを使いたい場合は、Herdr 公式チャネルから Herdr TUI を自分で導入してください。
+単体モードに加えてライブペインや端末チャネルを使いたい場合は、次から選択できます：
+
+- **Herdr App（`herdr-core` / `hc`）**：`runtime.backend` を `herdr-core` に設定し、`core:` ターゲットを明示指定します；
+- **Superlogical Rex / tmux**：`~/.config/herdr-mcp/config.json` の `terminals.rex` または `terminals.tmux` にローカルソケットを登録し、`herdr_mcp.terminal.*` でルーティングします；
+- **Herdr TUI**：従来の TUI ワークスペースを使う場合は公式チャネルから導入し、`runtime.backend` を `tui` に設定して再起動します：
 
 ```bash
 # macOS / Linux
@@ -31,7 +35,7 @@ curl -fsSL https://herdr.dev/install.sh | sh
 powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"
 ```
 
-これらは Herdr TUI の installer です。Herdr TUI を導入したら、herdr-mcp 設定の `runtime.backend` を `tui` にして runtime を再起動します。herdr-core を明示設定する場合は backend を `herdr-core` にします。Rex と tmux はユーザーが自分で導入する独立した読み取り専用エンドポイントで、`runtime.backend` がこれらへ暗黙にフォールバックすることはありません。[プラットフォームサポートマトリクス](platform-support-matrix.md) を参照してください。
+これらは任意の Herdr TUI 用のインストーラです。`runtime.backend` や端末チャネル間で暗黙フォールバックは一切起きません。機能マトリクスと設定例は[端末チャネルと単体動作モード](terminal-channels.md)と[プラットフォームサポートマトリクス](platform-support-matrix.md)を参照してください。
 
 ### 2. 必要なクライアント経路を決める
 
@@ -41,7 +45,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"
 
 ## サポート対象プラットフォームの境界
 
-<https://github.com/whshang/herdr-mcp/releases> の GitHub `Latest` stable Release を使用してください。初回デバイスの `worker bootstrap` と既存 fleet の `worker connect` は、Apple Silicon macOS と、x86_64・ARM64 双方の native Debian 系 Linux で production-qualified です。Herdr-MCP 1.0 では native Windows でも初回デバイスの `worker bootstrap` が有効になり、canonical device enrollment、Windows Credential Manager への資格情報保存、managed runtime の activation、Link reconcile まで含まれます。Windows x86_64 と Windows ARM64 は引き続き 1.0 Candidate として公開され、Production 扱いではありません。Windows x86_64 は実機で install/recovery と実際の Connector 会話まで確認済みですが、正確な最終 1.0 candidate では fresh first-device bootstrap の実機記録と #394 の残りの昇格証拠が必要です。Windows ARM64 は現在も hosted runner の qualification のみです。Windows は Herdr named pipe、Windows Credential Manager、カレントユーザーの Startup フォルダー ショートカットによる autostart、デタッチされたユーザープロセスを使用します。明示的な `herdr-mcp install` も Windows で Herdr を導入・起動しません。`herdr` 実行ファイルがない場合、新しい設定は `runtime.backend` = `none` を記録し、ユーザーが公式チャネルから Herdr TUI を導入して backend を切り替えるまで、ペイン系ツールは `terminal_runtime_not_configured` を返します。Herdr の導入とアンインストールは独立したままです。Browser Native Messaging と製品レベルの reinstall / uninstall は、Windows 実機 UAT の主張には含まれません。テスト済み / 未テストの正確な境界は [platform support matrix](platform-support-matrix.md) を参照してください。
+<https://github.com/whshang/herdr-mcp/releases> の GitHub `Latest` stable Release を使用してください。初回デバイスの `worker bootstrap` と既存 fleet の `worker connect` は、Apple Silicon macOS と、x86_64・ARM64 双方の native Debian 系 Linux で production-qualified です。Herdr-MCP 1.0 では native Windows でも初回デバイスの `worker bootstrap` が有効になり、canonical device enrollment、Windows Credential Manager への資格情報保存、managed runtime の activation、Link reconcile まで含まれます。Windows x86_64 と Windows ARM64 は引き続き 1.0 Candidate として公開され、Production 扱いではありません。Windows x86_64 は実機で install/recovery と実際の Connector 会話まで確認済みですが、正確な最終 1.0 candidate では fresh first-device bootstrap の実機記録と #394 の残りの昇格証拠が必要です。Windows ARM64 は現在も hosted runner の qualification のみです。Windows は Herdr named pipe、Windows Credential Manager、カレントユーザーの Startup フォルダー ショートカットによる autostart、デタッチされたユーザープロセスを使用します。明示的な `herdr-mcp install` も Windows で端末ソフトを導入・起動しません。`herdr` 実行ファイルがない場合、新しい設定は `runtime.backend` = `none` を記録し、`workspace_roots` 経由でファイル・Git・コマンド実行が使えます。`herdr_prompt`・`herdr_since`・`herdr_skill` だけが `terminal_runtime_not_configured` を返し、必要に応じて後から任意の端末チャネルを設定できます。Browser Native Messaging と製品レベルの reinstall / uninstall は、Windows 実機 UAT の主張には含まれません。テスト済み / 未テストの正確な境界は [platform support matrix](platform-support-matrix.md) を参照してください。
 
 古いインストールについては [Runtime self-upgrade](runtime-self-upgrade.md) に従ってください。runtime はその場でアップグレードします。現在の Release に移行するためだけに、健全な Worker、デバイス関係、ChatGPT Connector を作り直さないでください。
 

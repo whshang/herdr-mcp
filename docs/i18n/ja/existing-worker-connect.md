@@ -1,10 +1,13 @@
 # マルチデバイス制御
 
-*一つの Herdr Worker と一つの ChatGPT 接続で、enrollment 済みの複数のコンピュータを制御する。*
+*一つの Worker と一つの ChatGPT 接続で、enrollment 済みの複数のコンピュータを制御する。*
 
-Herdr の fleet は、一つの公開 Worker/Connector と、その背後にある独立した identity を持つ複数のコンピュータで構成されます。ChatGPT は fleet を検出し、タスクのためにデバイスを選び、後続の操作をそのデバイスに結び付けたままにできます。新しいコンピュータは短命な pairing を通じて既存の Worker に参加します。別の Worker をデプロイしたり、共有のグローバル秘密を受け取ったりはしません。
+herdr-mcp の fleet は、一つの公開 Worker/Connector と、その背後にある独立した identity を持つ複数のコンピュータで構成されます。ChatGPT は fleet を検出し、タスクのためにデバイスを選び、後続の操作をそのデバイスに結び付けたままにできます。新しいコンピュータは短命な pairing を通じて既存の Worker に参加します。別の Worker をデプロイしたり、共有のグローバル秘密を受け取ったりはしません。
 
-Herdr 0.9.1 には、マルチマシン TUI 用の独自の保存済み SSH マシン層と、ネイティブの `herdr --machine <label-or-id> <command>` 転送もあります。この層は、同じ物理コンピュータ上であってもこの Edge fleet と共存できますが、`device_id` ルーティングを置き換えるものではありません。identity、ルーティング、フェイルオーバーの規則は [Herdr 0.9.1 のマルチマシンとデュアルパス制御](multi-machine-control.md)を参照してください。
+**Herdr TUI 0.9.1+** の保存済み SSH マシン層とネイティブ `herdr --machine <label-or-id> <command>` 転送を併用する場合も、2 つの制御プレーンを厳格に分離してください：
+
+- **名前空間の分離**：Herdr 保存済みマシンの `id` / `target` / `session`（および OpenSSH 鍵）は Herdr 側に属し、Edge ワークステーションは不変の `dev_<26-char ULID>` `device_id` とデバイス資格情報を使います。ホスト名や裸の `w1:p1` から同一性を推測しないでください。
+- **ルーティングとフォールバック規則**：Web AI は既定で Edge の `device_id` 経路を使い、`--machine` は明示的な保守・復旧時（Edge 未配信／未適用を証明した後）にのみ使用します。失敗したリモートコマンドはローカルへ暗黙フォールバックしません。
 
 > 現在の 1.0 コードは macOS、ネイティブ Linux、Windows で安全な新規デバイス pairing をサポートします。macOS は最終的なデバイス資格情報を Keychain に保持し、Linux は `0700` のディレクトリと `0600` の通常ファイルを使うユーザー専用 credential store を使用し、Windows は current-user の Windows Credential Manager を使用します。Windows はプラットフォーム対応表の実機 qualification が完了するまで Candidate のままです。
 

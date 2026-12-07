@@ -10,7 +10,7 @@ herdr-mcp 浏览器扩展是已经可用的 MCP Connector 之上的**可选浏�
 | --- | --- | --- |
 | Continuity | 本地工作完成后，如何让正确的网页会话恢复、继续或接力 | [浏览器连续工作](browser-continuity.md) |
 | Control Center | 如何在 Chrome Side Panel 观察 workspace / pane / Agent，并管理 binding / pinned target | [浏览器控制中心](browser-control-center.md) |
-| JSON → MCP bridge | 没有原生 MCP Connector 的 Web AI 如何通过有界 JSON 协议使用本机工具 | [JSON → MCP 桥](browser-json-mcp-bridge.md) |
+| JSON → MCP bridge | 没有原生 MCP Connector 的 Web AI 如何通过有界 JSON 协议使用本机工具 | 实验性选项：默认关闭，在扩展设置中显式开启 |
 
 ChatGPT composer 旁的“排队”属于浏览器交互：它等待当前回复结束，再把明确的下一轮用户意图发出去，不会中断正在生成的回复。
 

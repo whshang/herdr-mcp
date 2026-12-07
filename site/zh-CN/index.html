@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="description" content="herdr-mcp 通过 MCP、Cloudflare Edge、本机出站 Link 与可选的 1.1 浏览器连续性回路，把 ChatGPT、Claude、Grok 等 Web AI 接到持久存在的本地 Herdr 开发现场。">
+  <meta name="description" content="herdr-mcp 是独立运行的通用本地开发服务，通过 MCP 与 Cloudflare Edge 把 ChatGPT、Claude、Grok 等 Web AI 接到本机文件、Git、命令执行以及可选的多终端渠道（herdr-core、Herdr TUI、Rex、tmux）。">
   <meta name="color-scheme" content="light dark">
   <link rel="icon" type="image/png" href="../favicon.png">
-  <title>herdr-mcp · 把 Web AI 接到持久存在的本地开发现场</title>
+  <title>herdr-mcp · 独立运行、兼容多终端渠道的 Web AI 本地开发服务</title>
   <link rel="canonical" href="https://whshang.github.io/herdr-mcp/zh-CN/index.html">
   <link rel="alternate" hreflang="en" href="https://whshang.github.io/herdr-mcp/">
   <link rel="alternate" hreflang="zh-CN" href="https://whshang.github.io/herdr-mcp/zh-CN/index.html">
@@ -17,7 +17,7 @@
 <body>
   <header class="topbar">
     <div class="brand-cell"><a class="brand" href="../" aria-label="herdr-mcp 首页">herdr-mcp</a><!--HERDR_VERSION_BADGE--></div>
-    <nav class="topnav" aria-label="Primary"><a href="../docs/zh-CN/">文档</a><a href="https://chromewebstore.google.com/detail/kpcengcaammanfnbclapecdgahdmhanp">Chrome Store</a><a href="https://github.com/whshang/herdr-mcp">GitHub</a></nav>
+    <nav class="topnav" aria-label="Primary"><a href="../docs/zh-CN/">文档</a><a href="../docs/zh-CN/terminal-channels.html">终端渠道</a><a href="https://chromewebstore.google.com/detail/kpcengcaammanfnbclapecdgahdmhanp">Chrome Store</a><a href="https://github.com/whshang/herdr-mcp">GitHub</a></nav>
     <div class="topbar-actions">
       <nav class="lang-switcher" data-lang-switch aria-label="切换语言"><a href="../" hreflang="en" data-locale="en">English</a><a href="../zh-CN/index.html" hreflang="zh-CN" data-locale="zh-CN" aria-current="true">简体中文</a><a href="../ja/index.html" hreflang="ja" data-locale="ja">日本語</a></nav>
       <!--HERDR_SEARCH_TRIGGER-->
@@ -28,13 +28,13 @@
   <main class="landing-shell">
     <section class="landing-hero-split">
       <header class="hero landing-hero">
-        <div class="eyebrow">v1.1 · Web AI 规划入口 × 本地持久开发现场</div>
-        <h1>思考留在浏览器里，真实工程留在你的电脑上。</h1>
-        <p class="lead">Herdr-MCP 让 ChatGPT、Claude、Grok 等 Web AI 安全调用真实文件、Git、终端与本地 Coding Agent；Herdr 让开发现场跨对话、跨设备、跨长任务持续在线。</p>
+        <div class="eyebrow">独立通用服务 · 面向 1.5</div>
+        <h1>一个通用本地服务，不再绑定单一终端。</h1>
+        <p class="lead">herdr-mcp 无需依赖任何终端即可安装运行：通过 <code>workspace_roots</code> 为 Web AI 提供受控的文件、Git 与命令执行；如需持久终端与本地 Agent，可按需接入 Herdr App（<code>herdr-core</code>）、Herdr TUI、Rex 或 tmux。</p>
         <div class="actions">
           <a class="primary" href="../docs/zh-CN/agent-install.html">一句话交给 Agent 安装</a>
           <a href="../docs/zh-CN/">浏览文档中心</a>
-          <a href="https://chromewebstore.google.com/detail/kpcengcaammanfnbclapecdgahdmhanp">Chrome 扩展</a>
+          <a href="../docs/zh-CN/terminal-channels.html">终端渠道矩阵</a>
         </div>
       </header>
 
@@ -44,8 +44,8 @@
           <span class="terminal-card-title">一句话 Agent 自动部署</span>
         </div>
         <div class="terminal-card-body">
-          <p>复制给任意本机 Coding Agent——仅在 Cloudflare 与 ChatGPT 授权边界暂停由你确认：</p>
-          <pre class="agent-prompt" tabindex="0"><!--HERDR_COPY_BUTTON--><code>请帮我安装并配置 Herdr 和 herdr-mcp，请先完整阅读并严格按照这个指引执行：https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/zh-CN/agent-install.md 。herdr-mcp 本机 runtime 使用 GitHub Releases，不用 git clone。只在 Cloudflare 登录/创建 API Token，以及 ChatGPT 添加 herdr Connector/应用这两类需要我本人操作的步骤暂停并指导我，其余步骤请自动完成并验证。</code></pre>
+          <p>复制给任意本机 Coding Agent——独立安装 herdr-mcp，仅在 Cloudflare 与 ChatGPT 授权边界暂停：</p>
+          <pre class="agent-prompt" tabindex="0"><!--HERDR_COPY_BUTTON--><code>请帮我安装并配置 herdr-mcp（是否另外安装终端运行时由我自己决定），请先完整阅读并严格按照这个指引执行：https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/zh-CN/agent-install.md 。herdr-mcp 本机 runtime 使用 GitHub Releases，不用 git clone。只在 Cloudflare 登录/创建 API Token，以及 ChatGPT 添加 herdr Connector/应用这两类需要我本人操作的步骤暂停并指导我，其余步骤请自动完成并验证。</code></pre>
           <div class="terminal-card-foot">
             <a href="../docs/zh-CN/agent-install.html">Agent 安装协议 →</a>
             <a href="../docs/zh-CN/install.html">手动安装指南 →</a>
@@ -55,30 +55,47 @@
       </aside>
     </section>
 
-    <section class="landing-architecture" aria-label="herdr-mcp 1.1 双平面系统架构">
+    <section class="channels-strip" aria-label="支持的终端渠道">
+      <div class="channels-strip-head">
+        <div>
+          <span class="eyebrow">可插拔终端渠道</span>
+          <h2>开箱即用的独立服务——按需接入你喜欢的现代终端</h2>
+        </div>
+        <a class="channels-strip-link" href="../docs/zh-CN/terminal-channels.html">查看能力矩阵 →</a>
+      </div>
+      <div class="channels-pills">
+        <article class="channel-pill"><strong>独立模式（<code>none</code>）</strong><span>未检测到 <code>herdr</code> 时新装默认启用；凭 <code>workspace_roots</code> 直接读写文件、Git 与执行命令。</span></article>
+        <article class="channel-pill"><strong>Herdr App / <code>herdr-core</code></strong><span>显式 <code>core:</code> 目标支持 <code>list</code>/<code>read</code>/<code>search</code> 与带回执 <code>run</code>/<code>send</code>/<code>keys</code>/<code>kill</code>。</span></article>
+        <article class="channel-pill"><strong>Herdr TUI</strong><span>可选的传统 TUI 后端（<code>tui:</code>），支持持久工作区、窗格与 Agent 派发。</span></article>
+        <article class="channel-pill"><strong>Superlogical Rex</strong><span>通过已登记 <code>rex:</code> 端点支持 <code>list</code>/<code>read</code>/<code>search</code> 及 <code>run</code>/<code>send</code>。</span></article>
+        <article class="channel-pill"><strong>tmux（≥ 3.3）</strong><span>通过已登记 <code>tmux:</code> socket 支持读/搜，并对受管新建窗格开放带回执写入。</span></article>
+      </div>
+    </section>
+
+    <section class="landing-architecture" aria-label="herdr-mcp 1.5 系统架构">
       <div class="landing-section-header">
         <span class="eyebrow">系统拓扑</span>
-        <h2>本机零公网入站端口，按需闭合浏览器双向回路</h2>
+        <h2>本机零入站端口，多终端按需接入，浏览器扩展可选闭环</h2>
         <p>所有开发机主动向你自己的 Cloudflare Worker 发起出站加密连接，无需公网 IP 或端口映射。</p>
       </div>
       <figure class="architecture-figure">
         <!--HERDR_ARCH_SVG-->
       </figure>
-      <p class="architecture-note">职责边界清晰：Web AI 负责规划；Cloudflare 提供稳定公网 OAuth / MCP 入口与多设备路由；herdr-mcp 执行确定性访问边界；Herdr TUI 持久保有现场；扩展按需提供浏览器控制中心（Browser Control Center）、排队下一轮与跨会话接力。</p>
+      <p class="architecture-note">职责边界清晰：Web AI 负责规划；Cloudflare 提供公网 OAuth / MCP 入口与多设备路由；herdr-mcp 独立执行受控文件/Git/命令工具并通过 <code>herdr_mcp.terminal.*</code> 显式路由多终端（绝不静默回退）；扩展按需提供浏览器控制中心（Browser Control Center）、排队下一轮与跨会话接力。</p>
     </section>
 
     <section aria-labelledby="bento-heading">
-      <div class="landing-section-header" style="margin-bottom:18px">
-        <span class="eyebrow">v1.1 核心能力</span>
+      <div class="landing-section-header">
+        <span class="eyebrow">核心架构</span>
         <h2 id="bento-heading">面向长期真实开发的六项工程底座</h2>
       </div>
       <div class="grid landing-bento-grid">
-        <article><span class="eyebrow">持久现场</span><h3>对话关闭，现场不停</h3><p>Herdr TUI 的 workspace、终端 PTY、后台服务与运行中 Agent 跨对话留存，随时从新对话或另一台电脑接回。</p></article>
-        <article><span class="eyebrow">多机群控</span><h3>一套入口调度多台电脑</h3><p>单个免费 Cloudflare Worker 可登记多台 macOS、Linux、Windows 工作站，显式指定目标设备，绝不盲猜。</p></article>
-        <article><span class="eyebrow">多 Agent 协同</span><h3>18 个直接工具 + 任意本地 Agent</h3><p>读写、Patch、Git、测试直接执行；复杂任务并行派发给 Codex、Claude Code、Pi、Cline、OpenCode 等可用 Agent。</p></article>
-        <article><span class="eyebrow">WebChat 1.1</span><h3>多平台 WebChat 编排与接力</h3><p>支持 ChatGPT、Claude、Grok 会话创建/续写/停止/归档与接力，以及豆包生图工作流，按账号与连接器强隔离。</p></article>
-        <article><span class="eyebrow">适配器 1.1</span><h3>浏览器控制中心与受控页面</h3><p>侧边栏 Browser Control Center、排队下一轮、无 ID 接力、带代数围栏的 BrowserPage 操作与可复用项目浏览器技能。</p></article>
-        <article><span class="eyebrow">交付安全</span><h3>不盲目重放 + Sigstore 验签自更新</h3><p>明确区分 applied / uncertain 交付态防止重复副作用；一键校验构建证明完成可回滚原地升级。</p></article>
+        <article><span class="eyebrow">独立运行</span><h3>零终端依赖即可工作</h3><p>全新安装未发现 Herdr CLI 时自动进入 <code>none</code> 模式；18 个公共工具中的 15 个通过 <code>workspace_roots</code> 直接可用。</p></article>
+        <article><span class="eyebrow">统一路由</span><h3>提供商中立 <code>terminal.*</code></h3><p>用显式 <code>core:</code>、<code>tui:</code>、<code>rex:</code>、<code>tmux:</code> 前缀与代际引用操作不同终端，按能力与回执严格把关。</p></article>
+        <article><span class="eyebrow">多机群控</span><h3>一套入口调度多台电脑</h3><p>单个免费 Cloudflare Worker 可登记多台 macOS、Linux、Windows 工作站，显式指定 <code>device_id</code> 路由。</p></article>
+        <article><span class="eyebrow">WebChat</span><h3>多平台 WebChat 编排与接力</h3><p>支持 ChatGPT、Claude、Grok 会话创建/续写/停止/归档与接力，以及豆包生图工作流，按账号强隔离。</p></article>
+        <article><span class="eyebrow">浏览器</span><h3>浏览器控制中心与受控页面</h3><p>侧边栏 Browser Control Center、排队下一轮、无 ID 接力、带代数围栏的 BrowserPage 操作与可复用技能。</p></article>
+        <article><span class="eyebrow">交付安全</span><h3>不盲目重放 + Sigstore 验签自更新</h3><p>明确区分交付状态防止重复副作用；内置 Sigstore 构建证明校验，支持可回滚原地升级。</p></article>
       </div>
     </section>
 
@@ -91,8 +108,8 @@
     <section class="landing-research">
       <div>
         <span class="eyebrow">架构定位</span>
-        <h2>已有各类 Coding MCP、云端沙盒与 Codex 桥接器，为什么还需要 Herdr-MCP？</h2>
-        <p>不同方案优化的控制平面不同。Herdr-MCP 专注解决「Web 对话作规划大脑 + 本机持久可接管真实开发现场」这一组合。</p>
+        <h2>已有各类 Coding MCP、云端沙盒与 Codex 桥接器，为什么还需要 herdr-mcp？</h2>
+        <p>不同方案优化的控制平面不同。herdr-mcp 专注「Web 规划大脑 + 独立可运行且兼容多终端的本机开发服务」这一组合。</p>
       </div>
       <a class="button" href="../docs/zh-CN/herdr-vs-ecosystem.html">查看生态对比 →</a>
     </section>
@@ -100,6 +117,7 @@
     <footer class="landing-footer">
       <span>herdr-mcp · MIT</span>
       <a href="../docs/zh-CN/">文档</a>
+      <a href="../docs/zh-CN/terminal-channels.html">终端渠道</a>
       <a href="https://chromewebstore.google.com/detail/kpcengcaammanfnbclapecdgahdmhanp">Chrome Store</a>
       <a href="../docs/zh-CN/troubleshooting.html">故障排查</a>
       <a href="../docs/zh-CN/privacy.html">隐私说明</a>

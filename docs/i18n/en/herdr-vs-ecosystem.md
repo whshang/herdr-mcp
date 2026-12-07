@@ -1,10 +1,10 @@
 # Ecosystem comparison
 
-*Why Herdr + herdr-mcp, how the architecture differs, and when alternatives fit better.*
+*Why choose herdr-mcp, how multi-channel architecture differs, and when alternatives fit better.*
 
-A Web AI that wants real control over a local development machine has many shapes to choose from. This article explains where Herdr + herdr-mcp sits in that ecosystem, why this architecture exists, and when another tool is genuinely a better fit. It is a boundary decision, not a feature-count contest.
+A Web AI that wants real control over a local development machine has many shapes to choose from. This article explains where herdr-mcp sits in that ecosystem, why it uses a "standalone core + pluggable terminal channels" architecture, and when another tool is genuinely a better fit. It is a boundary decision, not a feature-count contest.
 
-The short answer: **Herdr + herdr-mcp is most useful when the Web AI stays the planner and the workstation stays a persistent, observable, human-takeover-friendly development environment.** The Web model performs deterministic small work directly, delegates larger work to replaceable local agents, and keeps the worksite alive across conversations so the user can leave, return, and take over at any time.
+The short answer: **herdr-mcp is most useful when the Web AI stays the planner and the workstation runs a standalone local execution service that optionally plugs into multiple modern terminal channels and closed-loop browser continuity.** With no terminal installed, `workspace_roots` enables files, Git, and native commands; when you want live panes or agents, you explicitly plug in `herdr-core`, Herdr TUI, Rex, or tmux.
 
 ## What is being compared
 
@@ -75,9 +75,9 @@ These three are often proposed as simpler replacements for the Herdr layer. They
 | ACP | client ↔ coding-agent protocol | structured session, prompt, permission, events | does not own workstation, PTY, Git/process state, or browser continuity |
 | Herdr | persistent workspace / pane / agent / event runtime | long-lived state, agent status, human takeover, Socket API | needs herdr-mcp for public MCP/OAuth and Web-facing tools |
 
-- **tmux** is an excellent substrate but too low-level: a long-running Web planner also needs project/workspace identity, semantic agent state, incremental events, safe re-observation after human takeover, and browser binding. Rebuilding those on tmux gradually becomes an agent-aware runtime — which Herdr already owns.
+- **tmux** and **Rex** are great terminal substrates, yet by themselves they lack public Web OAuth entry, file/Git safety gates, and cross-session browser continuity. herdr-mcp plugs them into the provider-neutral `herdr_mcp.terminal.*` router instead of reimplementing another terminal multiplexer.
 - **cmux** is a strong local macOS frontend, but herdr-mcp targets the case where the user may be on another device and the development machine must stay reachable, observable, and recoverable for hours. Runtime identity and event semantics come before desktop presentation.
-- **ACP** is a natural future compatibility layer for client↔agent communication, but the control plane still needs workspace, repository/worktree, PTY, process, Git state, long exec, runtime generations, and handoff. A cleaner boundary lets Herdr own the environment and use ACP behind an optional agent adapter.
+- **ACP** is a natural future compatibility layer for client↔agent communication, but the control plane still needs workspace, repository/worktree, PTY, process, Git state, long exec, runtime generations, and handoff. A cleaner boundary lets optional terminal channels own live panes while herdr-mcp owns the general control plane.
 
 ## Why the Web-planner model keeps work lightweight
 
@@ -132,32 +132,30 @@ Herdr-MCP reuses Herdr for workspace/pane/PTY, agent lifecycle and status, event
                       │
                outbound WSS
                       │
-              Rust herdr-mcp
-             /        │        \
-            /         │         \
-       files/Git     exec       Herdr
-                                │
-                         workspace / pane
-                         agent / event / PTY
-                                │
-                       Native Messaging
-                                │
-                        Browser continuity
+              Rust herdr-mcp (none | herdr-core | tui)
+             /          │          \
+            /           │           \
+       files/Git   native exec   optional channels
+                               (hc / TUI / Rex / tmux)
+                                        │
+                               Native Messaging
+                                        │
+                                Browser continuity
 ```
 
-Responsibilities stay narrow: Web AI is the planner; herdr-mcp is the secure remote-control and continuity layer; Herdr is the persistent source of runtime truth; local agents are replaceable workers; the browser extension is a return channel, not a reasoning system. Transport (Secure MCP Tunnel, Cloudflare Edge, or another) stays replaceable and never owns canonical workstation state.
+Responsibilities stay narrow: Web AI is the planner; herdr-mcp is the standalone local control plane and continuity layer (runnable with zero terminals); chosen terminal channels own their own PTYs and panes; local agents are replaceable workers; the browser extension is a return channel, not a reasoning system. Transport (Secure MCP Tunnel, Cloudflare Edge, or another) stays replaceable and never owns canonical workstation state.
 
 ## When another option is better
 
-- Need only local terminal multiplexing → use tmux.
+- Need only local terminal multiplexing → use tmux or Rex.
 - Want a polished macOS desktop-terminal experience → prefer cmux.
 - Need client↔coding-agent interoperability → prefer ACP.
-- Want standalone safe file/Git/exec MCP → coding-tools-mcp is simpler.
+- Want standalone safe file/Git/exec MCP without Edge multi-machine routing or browser continuity → coding-tools-mcp is simpler.
 - Want a Linux remote-worker/Hub deployment → evaluate AgenticGPT.
 - Want a packaged Windows ChatGPT coding desktop product → gpt-webcodex.
 - Prefer Codex as the interface while using Web-model inference → look at codex-chatgpt-web.
 
-Herdr + herdr-mcp is strongest when the goal is to **keep a strong Web model as the primary thinker while giving it durable, reliable, and observable control over a real development workstation, with the user free to leave, return, and take over at any time.**
+herdr-mcp is strongest when the goal is to **keep a strong Web model as the primary thinker while giving it reliable control over a local machine with zero single-terminal lock-in and optional multi-channel and browser continuity.**
 
 ## References
 

@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="description" content="herdr-mcp connects ChatGPT, Claude, Grok, and other Web AI to a persistent local Herdr development worksite via MCP, Cloudflare Edge, an outbound Link, and an optional 1.1 browser continuity loop.">
+  <meta name="description" content="herdr-mcp is a standalone local execution service connecting ChatGPT, Claude, and Grok to files, Git, commands, and optional modern terminal channels (herdr-core, Herdr TUI, Rex, tmux) via Cloudflare Edge.">
   <meta name="color-scheme" content="light dark">
   <link rel="icon" type="image/png" href="./favicon.png">
-  <title>herdr-mcp · Web AI connected to a persistent local development worksite</title>
+  <title>herdr-mcp · Standalone local execution &amp; multi-terminal service for Web AI</title>
   <link rel="canonical" href="https://whshang.github.io/herdr-mcp/">
   <link rel="alternate" hreflang="en" href="https://whshang.github.io/herdr-mcp/">
   <link rel="alternate" hreflang="zh-CN" href="https://whshang.github.io/herdr-mcp/zh-CN/index.html">
@@ -33,7 +33,7 @@
 <body>
   <header class="topbar">
     <div class="brand-cell"><a class="brand" href="./" aria-label="herdr-mcp home">herdr-mcp</a><!--HERDR_VERSION_BADGE--></div>
-    <nav class="topnav" aria-label="Primary"><a href="./docs/en/">Docs</a><a href="https://chromewebstore.google.com/detail/kpcengcaammanfnbclapecdgahdmhanp">Chrome Store</a><a href="https://github.com/whshang/herdr-mcp">GitHub</a></nav>
+    <nav class="topnav" aria-label="Primary"><a href="./docs/en/">Docs</a><a href="./docs/en/terminal-channels.html">Channels</a><a href="https://chromewebstore.google.com/detail/kpcengcaammanfnbclapecdgahdmhanp">Chrome Store</a><a href="https://github.com/whshang/herdr-mcp">GitHub</a></nav>
     <div class="topbar-actions">
       <nav class="lang-switcher" data-lang-switch aria-label="Language"><a href="./" hreflang="en" data-locale="en" aria-current="true">English</a><a href="./zh-CN/index.html" hreflang="zh-CN" data-locale="zh-CN">简体中文</a><a href="./ja/index.html" hreflang="ja" data-locale="ja">日本語</a></nav>
       <!--HERDR_SEARCH_TRIGGER-->
@@ -44,13 +44,13 @@
   <main class="landing-shell">
     <section class="landing-hero-split">
       <header class="hero landing-hero">
-        <div class="eyebrow">v1.1 · Web AI Planner × Persistent Local Worksite</div>
-        <h1>Keep the brain in the browser. Run the real work on your machines.</h1>
-        <p class="lead">Herdr-MCP gives ChatGPT, Claude, and Grok bounded access to real files, Git, terminals, and local coding agents—while Herdr keeps your development worksite alive across chats, workstations, and long-running jobs.</p>
+        <div class="eyebrow">Standalone Service · Heading toward 1.5</div>
+        <h1>One local service for Web AI—no single terminal required.</h1>
+        <p class="lead">herdr-mcp runs on your computers with zero terminal dependencies: configure <code>workspace_roots</code> for bounded files, Git, and commands, then plug in Herdr App (<code>herdr-core</code>), legacy Herdr TUI, Rex, or tmux only if you want live terminal channels.</p>
         <div class="actions">
           <a class="primary" href="./docs/en/agent-install.html">Install with one prompt</a>
           <a href="./docs/en/">Explore docs</a>
-          <a href="https://chromewebstore.google.com/detail/kpcengcaammanfnbclapecdgahdmhanp">Chrome extension</a>
+          <a href="./docs/en/terminal-channels.html">Terminal channels</a>
         </div>
       </header>
 
@@ -60,8 +60,8 @@
           <span class="terminal-card-title">One-Sentence Agent Bootstrap</span>
         </div>
         <div class="terminal-card-body">
-          <p>Paste into any local coding agent—pauses only at Cloudflare & ChatGPT auth boundaries:</p>
-          <pre class="agent-prompt" tabindex="0"><!--HERDR_COPY_BUTTON--><code>Install and configure Herdr and herdr-mcp for me. Read and follow https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/en/agent-install.md end to end. Use GitHub Releases for the local herdr-mcp runtime. Pause only for Cloudflare sign-in/API-token steps and ChatGPT herdr app/Connector authorization; automate and verify everything else.</code></pre>
+          <p>Paste into any local coding agent—installs herdr-mcp standalone and pauses only at Cloudflare &amp; ChatGPT auth boundaries:</p>
+          <pre class="agent-prompt" tabindex="0"><!--HERDR_COPY_BUTTON--><code>Install and configure herdr-mcp for me (whether to add an optional terminal runtime is my own decision). Read and follow https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/en/agent-install.md end to end. Use GitHub Releases for the local herdr-mcp runtime, not a git clone. Pause only for Cloudflare sign-in/API-token steps and ChatGPT herdr app/Connector authorization; automate and verify everything else.</code></pre>
           <div class="terminal-card-foot">
             <a href="./docs/en/agent-install.html">Agent protocol →</a>
             <a href="./docs/en/install.html">Manual install →</a>
@@ -71,35 +71,52 @@
       </aside>
     </section>
 
-    <section class="landing-architecture" aria-label="herdr-mcp 1.1 two-plane architecture">
+    <section class="channels-strip" aria-label="Supported terminal backends">
+      <div class="channels-strip-head">
+        <div>
+          <span class="eyebrow">Pluggable Channels</span>
+          <h2>Runs standalone out of the box—connect the terminal you already use</h2>
+        </div>
+        <a class="channels-strip-link" href="./docs/en/terminal-channels.html">Capability matrix →</a>
+      </div>
+      <div class="channels-pills">
+        <article class="channel-pill"><strong>Standalone (<code>none</code>)</strong><span>Default when no <code>herdr</code> CLI is found. Files, Git &amp; native exec via <code>workspace_roots</code>.</span></article>
+        <article class="channel-pill"><strong>Herdr App / <code>herdr-core</code></strong><span>Explicit <code>core:</code> targets for <code>list</code>/<code>read</code>/<code>search</code> and receipt-gated <code>run</code>/<code>send</code>/<code>keys</code>/<code>kill</code>.</span></article>
+        <article class="channel-pill"><strong>Herdr TUI</strong><span>Optional legacy backend (<code>tui:</code>) with workspaces, panes, and agent dispatch.</span></article>
+        <article class="channel-pill"><strong>Superlogical Rex</strong><span>Registered <code>rex:</code> endpoints for <code>list</code>/<code>read</code>/<code>search</code> and <code>run</code>/<code>send</code>.</span></article>
+        <article class="channel-pill"><strong>tmux (≥ 3.3)</strong><span>Registered <code>tmux:</code> sockets for read/search plus receipt-gated writes on created panes.</span></article>
+      </div>
+    </section>
+
+    <section class="landing-architecture" aria-label="herdr-mcp 1.5 architecture">
       <div class="landing-section-header">
         <span class="eyebrow">System Topology</span>
-        <h2>Inbound-closed core plane, optional two-way browser loop</h2>
+        <h2>Inbound-closed core plane, pluggable channels, optional browser loop</h2>
         <p>Your workstations never open inbound ports: each machine dials outbound WSS to your own Cloudflare Worker.</p>
       </div>
       <figure class="architecture-figure">
         <!--HERDR_ARCH_SVG-->
       </figure>
-      <p class="architecture-note">Explicit boundaries: Web AI plans, Cloudflare coordinates public OAuth & device routing, herdr-mcp enforces deterministic workstation tools, Herdr TUI preserves live state, and the extension closes the loop for Browser Control Center, queued turns, and handoff.</p>
+      <p class="architecture-note">Explicit boundaries: Web AI plans, Cloudflare handles public OAuth &amp; multi-machine routing, herdr-mcp executes bounded local file/Git/exec tools and provider-neutral <code>herdr_mcp.terminal.*</code> routing with zero silent fallback, and the optional extension adds Browser Control Center, queued turns, and handoff.</p>
     </section>
 
     <section aria-labelledby="bento-heading">
-      <div class="landing-section-header" style="margin-bottom:18px">
-        <span class="eyebrow">What's in v1.1</span>
-        <h2 id="bento-heading">Six capabilities built for sustained engineering</h2>
+      <div class="landing-section-header">
+        <span class="eyebrow">Core Architecture</span>
+        <h2 id="bento-heading">Six capabilities built for sustained local engineering</h2>
       </div>
       <div class="grid landing-bento-grid">
-        <article><span class="eyebrow">Persistence</span><h3>Worksites survive the chat</h3><p>Herdr TUI workspaces, PTY terminals, servers, and background agents continue running even after a browser tab closes.</p></article>
-        <article><span class="eyebrow">Fleet</span><h3>One Worker, multiple machines</h3><p>Enroll macOS, Linux, and Windows workstations behind one Cloudflare Workers Free entry with explicit device routing.</p></article>
-        <article><span class="eyebrow">Agents</span><h3>18 direct tools + any local agent</h3><p>Execute fast file, patch, Git, and test steps directly, or fan out larger tasks to Codex, Claude Code, Pi, Cline, or OpenCode.</p></article>
-        <article><span class="eyebrow">WebChat 1.1</span><h3>Multi-provider WebChat control</h3><p>Create, continue, stop, archive, and hand off across ChatGPT, Claude, Grok, and Doubao image workflows with strict account isolation.</p></article>
-        <article><span class="eyebrow">Adapters 1.1</span><h3>Browser Control Center & BrowserPage</h3><p>Side Panel HUD, queued turns, ID-free continuity, generation-fenced tab actuation, and reusable project browser Skills.</p></article>
-        <article><span class="eyebrow">Safety</span><h3>Explicit delivery & attested updates</h3><p>Mutations distinguish applied vs uncertain without blind replay; updates verify Sigstore provenance before rollback-safe activation.</p></article>
+        <article><span class="eyebrow">Standalone</span><h3>Zero terminal prerequisite</h3><p>Fresh installs automatically choose <code>none</code> when no Herdr CLI is installed; 15 of 18 tools work immediately over <code>workspace_roots</code>.</p></article>
+        <article><span class="eyebrow">Channels</span><h3>Provider-neutral <code>terminal.*</code></h3><p>Address <code>core:</code>, <code>tui:</code>, <code>rex:</code>, or <code>tmux:</code> explicitly with generation-bound references and strict per-verb receipts.</p></article>
+        <article><span class="eyebrow">Fleet</span><h3>One Worker, multiple machines</h3><p>Enroll macOS, Linux, and Windows workstations behind one Cloudflare Workers Free entry with explicit <code>device_id</code> routing.</p></article>
+        <article><span class="eyebrow">WebChat</span><h3>Multi-provider WebChat &amp; handoff</h3><p>Create, continue, stop, archive, and hand off across ChatGPT, Claude, Grok, and Doubao workflows with strict account isolation.</p></article>
+        <article><span class="eyebrow">Browser</span><h3>Browser Control Center &amp; BrowserPage</h3><p>Side Panel HUD, queued turns, ID-free continuity, generation-fenced tab actuation, and reusable project browser Skills.</p></article>
+        <article><span class="eyebrow">Safety</span><h3>Explicit delivery &amp; attested updates</h3><p>Mutations distinguish applied vs uncertain without blind replay; updates verify Sigstore provenance before rollback-safe activation.</p></article>
       </div>
     </section>
 
     <section class="grid landing-links-grid">
-      <article><h2>ChatGPT Apps & Connectors</h2><p>Enable Developer Mode in ChatGPT Settings → Apps & Connectors, add your /mcp endpoint, and work inside Projects.</p><p><a href="./docs/en/chatgpt-connector.html">ChatGPT setup →</a></p></article>
+      <article><h2>ChatGPT Apps &amp; Connectors</h2><p>Enable Developer Mode in ChatGPT Settings → Apps &amp; Connectors, add your /mcp endpoint, and work inside Projects.</p><p><a href="./docs/en/chatgpt-connector.html">ChatGPT setup →</a></p></article>
       <article><h2>Cloudflare Edge</h2><p>Runs on Cloudflare Workers Free with no credit card required—keep workers.dev or bind a custom domain.</p><p><a href="./docs/en/cloudflare-edge-deployment.html">Cloudflare setup →</a></p></article>
       <article><h2>Browser Continuity (Optional)</h2><p>Add Browser Control Center, queued turns, multi-provider handoff, and transparent privacy boundaries.</p><p><a href="./docs/en/extension.html">Extension guide →</a></p></article>
     </section>
@@ -107,8 +124,8 @@
     <section class="landing-research">
       <div>
         <span class="eyebrow">Architecture Landscape</span>
-        <h2>Why Herdr-MCP alongside standalone MCPs, cloud sandboxes, and Codex bridges?</h2>
-        <p>Different tools optimize for different control planes. Herdr-MCP is purpose-built for Web-first planning paired with a persistent, observable, human-takeover-ready local workstation.</p>
+        <h2>Why herdr-mcp alongside standalone MCPs, cloud sandboxes, and Codex bridges?</h2>
+        <p>Different tools optimize for different control planes. herdr-mcp pairs Web-first planning with a standalone, multi-terminal, human-takeover-ready local workstation.</p>
       </div>
       <a class="button" href="./docs/en/herdr-vs-ecosystem.html">Compare the ecosystem →</a>
     </section>
@@ -116,6 +133,7 @@
     <footer class="landing-footer">
       <span>herdr-mcp · MIT</span>
       <a href="./docs/en/">Docs</a>
+      <a href="./docs/en/terminal-channels.html">Channels</a>
       <a href="https://chromewebstore.google.com/detail/kpcengcaammanfnbclapecdgahdmhanp">Chrome Store</a>
       <a href="./docs/en/troubleshooting.html">Troubleshooting</a>
       <a href="./docs/en/privacy.html">Privacy</a>

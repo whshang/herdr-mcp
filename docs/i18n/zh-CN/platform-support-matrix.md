@@ -18,15 +18,17 @@ Herdr-MCP 有多层彼此独立的协议，它们不会共用一个版本号。
 
 当前 ChatGPT 路径按无状态 Streamable HTTP 客户端验证：`openai-mcp` 的 `initialize` 与 `tools/list` 使用所需 SSE framing，`notifications/initialized` 可正常处理，Connector 重连不依赖保留过期的 `Mcp-Session-Id`。Workstation reconnect、Durable Object rehydration、heartbeat hibernation 与 reconnect grace 分别有回归测试，因此浏览器重新连上并不等于 workstation mutation 可以安全重放。
 
-## Herdr 运行时与终端后端支持
+## 独立运行与终端渠道支持
 
-默认主后端仍为 **Herdr TUI**；自 `v1.3.0` / `v1.4.0` 起已增加对 **Herdr app / `herdr-core`** 的显式跨运行时支持与本机只读 `tmux`/`Rex` 聚合。下表核对于 `v1.4.0`（2026-12-03）。
+`herdr-mcp`（Cargo 包当前版本 `1.4.1`，`1.5` 为 `main` 分支上即将发布的版本）已脱离对单一终端的强制绑定：全新安装仅在检测到本地 `herdr` 时默认选择 `tui`，否则默认使用独立 `none` 模式；各渠道间绝不静默回退。详见[终端渠道与独立模式](terminal-channels.md)。
 
-| 运行时 / 后端 | herdr-mcp v1.4.0 状态 | 说明 |
+| 运行时 / 终端渠道 | 当前 `main`（面向 1.5）状态 | 说明 |
 | --- | --- | --- |
-| Herdr TUI（`herdr` CLI + `herdr server`） | **默认全能力支持** | 主后端：通过 Herdr TUI socket API 操作 workspace、tab、pane 和 agent，并支持 `tui:<pane>` + `--machine=<label>` 远端读取/派发。CI 与 release gate 固定使用 Herdr TUI `0.9.5`。文档：[Herdr TUI 文档](https://herdr.dev/tui/docs/)。 |
-| Herdr app 与 herdr-core（`hc`） | **显式跨运行时支持（部分）** | 独立运行时，与 TUI 不共享 Agent；通过显式 `core:<t>` / `core:<machine>/<t>` 与 `herdr_mcp.core.*` 支持观测、派发、OSC 7501 结构化完结、父终端空闲重投及 `--spawn-kind core:<template>` 拉起/回收（不静默回退 TUI）。纯 Core 模式下的 `herdr_fs_*`/`herdr_exec*` 完整隔离仍由 `#768`/`#935` 跟踪。 |
-| 本机 `tmux` / `Rex` 终端 | **本机只读聚合** | 通过 `config.json` 可选 `terminals` 段登记，支持本机 `terminal.list` / `terminal.read` / `terminal.search`；不含终端写操作与跨机聚合（由 `#1120` / `#1122` 跟踪）。 |
+| 独立模式（`runtime.backend = "none"`） | **默认可用（无 `herdr` 时）** | 通过 `workspace_roots` 本地提供 `15` / `18` 个公共工具（文件读写编辑、Git、原生 `herdr_exec*`、`herdr_inspect`、`herdr_methods`、`herdr_call`）；仅 `herdr_prompt`/`herdr_since`/`herdr_skill` 返回 `terminal_runtime_not_configured`；仍可通过 `herdr_call` 只读查询已登记的 `tmux`/`rex`。 |
+| Herdr App / `herdr-core`（`hc`） | **显式主后端与完整 `terminal.*` 渠道** | 设为 `runtime.backend = "herdr-core"` 或使用显式 `core:<t>` / `core:<machine>/<t>`。在 `herdr_mcp.terminal.*` 中支持 `list` / `read` / `search`，以及带创建回执门禁的 `run` / `send`（需 `if` 条件）/ `keys`（需 `allow_submit: true`）/ `kill`（仅本机回环）。 |
+| Herdr TUI（`herdr` CLI + `herdr server`） | **可选传统全能力后端；`terminal.*` 只读** | 设为 `runtime.backend = "tui"` 时保留传统 TUI workspace、tab、pane、agent 与 `--machine=<label>`；在 `herdr_mcp.terminal.*` 中开放 `list` / `read` / `search`，写动词一律 `write_refused`。CI 固定使用 Herdr TUI `0.9.5`（[Herdr TUI 文档](https://herdr.dev/tui/docs/)）。 |
+| Superlogical Rex（`terminals.rex`） | **显式登记渠道（读/搜 + 受限 `run`/`send`）** | 通过 `rex.control.v1` 连接 `/api/control`（API revision `12`–`24`）。支持 `list` / `read` / `search`、shell flavor `run`（写创建回执）与需显式 `backend_instance` 的无条件 `send`；`keys` 与 `kill` 返回 `write_refused`。 |
+| tmux（`terminals.tmux`，`3.3`+） | **显式登记渠道（读/搜 + 受管窗格读写）** | 仅连接已登记的本地 socket（`-N -S <socket>`，发现 `after-*` hook 以 `tmux_hooks_present` 拒绝）。支持 `list` / `read` / `search`，以及对受管新建窗格开放带创建回执门禁的 `run` / `send` / `keys` / `kill`。 |
 
 ## N、N-1 与 N+1 规则
 

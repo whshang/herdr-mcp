@@ -1,8 +1,8 @@
 # 手动安装
 
-*从一台 Herdr 工作站到可用的 Web AI 开发环境。*
+*在本地工作站安装独立运行的 herdr-mcp，并按需接入终端渠道。*
 
-> **定位：人工/运维参考。** herdr-mcp 的主安装协议直接写给执行 Agent，见 [Agent 安装](agent-install.md) 和 [Agent 安装合同](agent-install.md)。本页用于人工检查、排障或需要理解每个阶段时查阅，不再提供“复制一段提示词给某个 Coding Agent”的入口。
+> **定位：人工/运维参考。** herdr-mcp 的主安装协议直接写给执行 Agent，见 [Agent 安装](agent-install.md)。本页用于人工检查、独立配置或理解每个安装阶段。
 
 目标是把一台本地工作站接到 ChatGPT / Web AI，同时保持代码和真实执行环境留在自己的机器上。
 
@@ -17,9 +17,13 @@ herdr --version
 herdr api schema >/dev/null
 ```
 
-但这不再属于首次安装的前置条件。`herdr-mcp install` 不会下载、安装、升级或启动任何终端运行时，只安装并启动 herdr-mcp。Herdr TUI（`herdr`）、herdr-core（`hc`）、Rex 与 tmux 都是可选能力，由用户自行决定是否安装。写入新配置时，本机已有 `herdr` 可执行文件则记为 `runtime.backend` = `tui`，否则记为 `none`；`none` 下 runtime 仍提供 WebChat、memory、continuity、Edge/设备与本地 MCP，而 pane、workspace、agent 和 PTY 类工具返回 `terminal_runtime_not_configured`。
+但这不再属于首次安装的前置条件。`herdr-mcp install` 不会下载、安装、升级或启动任何终端运行时，只安装并启动 herdr-mcp。Herdr App（`herdr-core` / `hc`）、Herdr TUI（`herdr`）、Superlogical Rex 与 tmux 都是可选渠道，由用户自行决定是否接入。写入新配置时，只有本机已存在 `herdr` 可执行文件才会记为 `runtime.backend` = `tui`，否则默认记为 `none`。在 `none` 模式下，只需在 `config.json` 配置 `workspace_roots` 即可直接本地使用 18 个公共工具中的 15 个（文件读写编辑、Git、原生 `herdr_exec*`、WebChat、continuity 与 Edge/设备管理）；仅面向旧式终端代理生命周期的 `herdr_prompt`、`herdr_since`、`herdr_skill` 会返回 `terminal_runtime_not_configured`，而已登记的 `tmux` / `rex` 端点仍可通过 `herdr_call` 走 `herdr_mcp.terminal.*` 只读查询。
 
-需要窗格能力时，自己从 Herdr 官方渠道安装 Herdr TUI：
+需要独立模式之外的实时窗格或终端能力时，可按需选择终端渠道：
+
+- **Herdr App（`herdr-core` / `hc`）**：将 `runtime.backend` 设为 `herdr-core`，使用 `core:` 显式目标；
+- **Superlogical Rex / tmux**：在 `~/.config/herdr-mcp/config.json` 的 `terminals.rex` 或 `terminals.tmux` 登记本地 socket，通过 `herdr_mcp.terminal.*` 路由；
+- **Herdr TUI**：如果希望使用传统 TUI 工作区，从官方渠道安装后再将 `runtime.backend` 设为 `tui` 并重启 runtime：
 
 ```bash
 # macOS / Linux
@@ -31,7 +35,7 @@ curl -fsSL https://herdr.dev/install.sh | sh
 powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"
 ```
 
-以上是 Herdr TUI 的安装器。装好 Herdr TUI 后，把 herdr-mcp 配置里的 `runtime.backend` 设为 `tui` 并重启 runtime；显式配置 herdr-core 时则把 backend 设为 `herdr-core`。Rex 与 tmux 是用户自行安装的独立只读端点，`runtime.backend` 永远不会静默回退到它们。详见[平台支持矩阵](platform-support-matrix.md)。
+以上脚本只用于可选安装 Herdr TUI。`runtime.backend` 与各终端渠道之间绝不静默回退。各渠道能力差异与完整配置示例见[终端渠道与独立模式](terminal-channels.md)与[平台支持矩阵](platform-support-matrix.md)。
 
 ### 2. 明确要连接的客户端
 
@@ -41,7 +45,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"
 
 ## 支持平台
 
-当前 stable runtime 以 <https://github.com/whshang/herdr-mcp/releases> 的 `Latest` stable Release 为准。首台设备 `worker bootstrap` 和已有 fleet 的 `worker connect` 已在 Apple Silicon macOS、原生 Debian x86_64 与 ARM64 上完成生产级验证。Herdr-MCP 1.0 也已经在原生 Windows 上启用首台设备 `worker bootstrap`，包含 canonical device enrollment、Windows Credential Manager 凭据持久化、受管 runtime 激活和 Link reconcile。Windows x86_64 与 Windows ARM64 仍按 1.0 Candidate 发布，而不是生产支持平台：Windows x86_64 已在实体机上实际跑过安装/恢复与真实 Connector 对话，但最终精确 1.0 candidate 还需要补一条“全新 Windows → first-device bootstrap”实体机记录，并完成 #394 的其余晋级证据；Windows ARM64 目前仍只有 hosted runner 资格验证。Windows 使用 Herdr named pipe、Windows Credential Manager、当前用户 Startup 文件夹快捷方式登录自启动和独立用户进程。显式 `herdr-mcp install` 在 Windows 上也不会安装或启动 Herdr：本机没有 `herdr` 可执行文件时，新配置记为 `runtime.backend` = `none`，在用户自己从官方渠道安装 Herdr TUI 并切换 backend 之前，pane 类工具返回 `terminal_runtime_not_configured`；Herdr 的安装与卸载保持独立。Browser Native Messaging 与产品级 reinstall/uninstall 仍不属于 Windows 实体机支持声明。精确的“已测试/尚未测试”边界见[平台支持矩阵](platform-support-matrix.md)。
+当前 stable runtime 以 <https://github.com/whshang/herdr-mcp/releases> 的 `Latest` stable Release 为准。首台设备 `worker bootstrap` 和已有 fleet 的 `worker connect` 已在 Apple Silicon macOS、原生 Debian x86_64 与 ARM64 上完成生产级验证。Herdr-MCP 1.0 也已经在原生 Windows 上启用首台设备 `worker bootstrap`，包含 canonical device enrollment、Windows Credential Manager 凭据持久化、受管 runtime 激活和 Link reconcile。Windows x86_64 与 Windows ARM64 仍按 1.0 Candidate 发布，而不是生产支持平台：Windows x86_64 已在实体机上实际跑过安装/恢复与真实 Connector 对话，但最终精确 1.0 candidate 还需要补一条“全新 Windows → first-device bootstrap”实体机记录，并完成 #394 的其余晋级证据；Windows ARM64 目前仍只有 hosted runner 资格验证。Windows 使用 Herdr named pipe、Windows Credential Manager、当前用户 Startup 文件夹快捷方式登录自启动和独立用户进程。显式 `herdr-mcp install` 在 Windows 上也不会安装或启动任何终端软件：本机没有 `herdr` 可执行文件时，新配置记为 `runtime.backend` = `none`，配置 `workspace_roots` 即可直接执行文件、Git 与命令；仅 `herdr_prompt`、`herdr_since`、`herdr_skill` 返回 `terminal_runtime_not_configured`，用户可随时按需接入其它终端渠道。Browser Native Messaging 与产品级 reinstall/uninstall 仍不属于 Windows 实体机支持声明。精确的“已测试/尚未测试”边界见[平台支持矩阵](platform-support-matrix.md)。
 
 旧版本安装按[Runtime 自升级](runtime-self-upgrade.md)原地升级。已有 Worker、设备关系和健康的 ChatGPT Connector 不需要为了升级当前 runtime 重新创建。
 

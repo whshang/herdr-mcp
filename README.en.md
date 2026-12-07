@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English** · [日本語](README.ja.md)
 
-Let ChatGPT, Claude, Grok, and other Web AI work on your own computers: files, Git, commands, tests, local coding agents, multi-workstation routing, and closed-loop browser continuity.
+A standalone general-purpose local service for Web AI: let ChatGPT, Claude, Grok, and other Web AI read/write files, use Git, and run commands on your own computers without tying your setup to any single terminal, while optionally connecting Herdr App (`herdr-core`), Herdr TUI, Rex, or tmux across your fleet.
 
 **[Documentation](https://whshang.github.io/herdr-mcp/)**
 

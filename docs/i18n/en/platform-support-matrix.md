@@ -18,15 +18,17 @@ Herdr-MCP has several independent protocol layers. They intentionally do not sha
 
 The current ChatGPT path is tested as a stateless Streamable HTTP client: `openai-mcp` `initialize` and `tools/list` responses use the required SSE framing, `notifications/initialized` is accepted, and Connector reconnect does not depend on preserving an obsolete `Mcp-Session-Id`. Workstation reconnect, Durable Object rehydration, heartbeat hibernation, and reconnect grace are covered independently so a browser reconnect is not treated as proof that a workstation mutation is safe to replay.
 
-## Herdr runtime and terminal backend support
+## Standalone runtime and terminal channel support
 
-The default primary backend remains **Herdr TUI**; starting in `v1.3.0` / `v1.4.0`, explicit cross-runtime support for **Herdr app / `herdr-core`** and local read-only `tmux`/`Rex` aggregation are available. Verified for `v1.4.0` (2026-12-03).
+`herdr-mcp` (current Cargo version `1.4.1`; `1.5` is the upcoming release on `main`) is decoupled from any single terminal: a fresh install defaults to `tui` only when a local `herdr` executable is present, and otherwise selects standalone `none` mode, with zero silent fallback between channels. See [Terminal channels & standalone mode](terminal-channels.md).
 
-| Runtime / backend | herdr-mcp v1.4.0 status | Notes |
+| Runtime / terminal channel | Current `main` (heading toward 1.5) | Notes |
 | --- | --- | --- |
-| Herdr TUI (`herdr` CLI + `herdr server`) | **Default full support** | Primary backend: workspaces, tabs, panes, and agents through the Herdr TUI socket API, plus remote `tui:<pane>` + `--machine=<label>` read/dispatch. CI and the release gate pin Herdr TUI `0.9.5`. Documentation: [Herdr TUI docs](https://herdr.dev/tui/docs/). |
-| Herdr app on herdr-core (`hc`) | **Explicit cross-runtime (partial)** | Separate runtime that does not share agents with TUI; explicit `core:<t>` / `core:<machine>/<t>` and `herdr_mcp.core.*` support observation, dispatch, OSC 7501 structured completion, parent idle delivery, and `--spawn-kind core:<template>` spawn/reclaim (no silent fallback to TUI). Full `herdr_fs_*`/`herdr_exec*` isolation in pure Core mode remains tracked under `#768`/`#935`. |
-| Local `tmux` / `Rex` terminals | **Local read-only aggregation** | Configured via optional `terminals` section in `config.json` for local `terminal.list` / `terminal.read` / `terminal.search`; no terminal writes or cross-machine aggregation yet (tracked under `#1120` / `#1122`). |
+| Standalone mode (`runtime.backend = "none"`) | **Default when `herdr` is absent** | Serves `15` / `18` public tools locally via `workspace_roots` (files, Git, native `herdr_exec*`, `herdr_inspect`, `herdr_methods`, `herdr_call`); only `herdr_prompt`/`herdr_since`/`herdr_skill` return `terminal_runtime_not_configured`; registered `tmux`/`rex` endpoints stay readable via `herdr_call`. |
+| Herdr App / `herdr-core` (`hc`) | **Explicit primary backend & full `terminal.*` channel** | Use `runtime.backend = "herdr-core"` or explicit `core:<t>` / `core:<machine>/<t>`. In `herdr_mcp.terminal.*`, supports `list` / `read` / `search` plus receipt-gated `run` / `send` (requires `if`) / `keys` (requires `allow_submit: true`) / `kill` (local loopback only). |
+| Herdr TUI (`herdr` CLI + `herdr server`) | **Optional legacy backend; read-only in `terminal.*`** | With `runtime.backend = "tui"`, preserves legacy TUI workspaces, tabs, panes, agents, and `--machine=<label>`. Inside `herdr_mcp.terminal.*`, exposes `list` / `read` / `search` while write verbs fail closed with `write_refused`. CI pins Herdr TUI `0.9.5` ([Herdr TUI docs](https://herdr.dev/tui/docs/)). |
+| Superlogical Rex (`terminals.rex`) | **Explicit registered channel (`read`/`search` + bounded `run`/`send`)** | Connects via `rex.control.v1` at `/api/control` (API revisions `12`–`24`). Supports `list` / `read` / `search`, shell-flavor `run` with creation receipts, and unconditional `send` requiring explicit `backend_instance`; `keys` and `kill` return `write_refused`. |
+| tmux (`terminals.tmux`, `3.3`+) | **Explicit registered channel (`read`/`search` + managed pane writes)** | Touches registered local sockets only (`-N -S <socket>`, refusing endpoints with `after-*` hooks via `tmux_hooks_present`). Supports `list` / `read` / `search` plus receipt-gated `run` / `send` / `keys` / `kill` on runtime-created panes. |
 
 ## N, N-1 and N+1 policy
 

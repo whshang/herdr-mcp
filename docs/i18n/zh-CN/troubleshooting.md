@@ -45,7 +45,7 @@ codesign -dv --verbose=4 "$(command -v herdr)" 2>&1
 codesign -dr - "$(command -v herdr)" 2>&1
 ```
 
-升级可能改变该身份，授权是否失效或重新提示须实测；结果取决于签名、请求宿主和 TCC 判定，并非每次 herdr-mcp 升级都会触发。未来可研究由稳定 Developer ID 签名的 Herdr.app 作为请求宿主，但这只是待验证的架构方向：只有该 app 真正发起请求，或系统认可其身份时才有意义，签名也不保证不再提示。herdr-mcp v1.1 当前支持的是 Herdr TUI，不支持独立的 Herdr app runtime。
+升级可能改变该身份，授权是否失效或重新提示须实测；结果取决于签名、请求宿主和 TCC 判定，并非每次 herdr-mcp 升级都会触发。对于 **Herdr App / `herdr-core`（`hc`）**、`Rex`、`tmux` 或独立 `none` 模式，各自遵循其自身宿主的系统授权边界（见[终端渠道与独立模式](terminal-channels.md)）。
 
 ## 30 秒快速定位
 
@@ -361,7 +361,8 @@ journal 显示首台 device 凭据已保存、失败发生在之后的步骤时�
 如果只是同一 contract epoch 内的新 runtime implementation：
 
 ```bash
-bin/herdr-runtime-generation status
+herdr-mcp update status
+herdr-mcp rollback
 ```
 
 确认 active/previous generation，再按 [Runtime A/B](runtime-self-upgrade.md) 回滚。
@@ -371,6 +372,16 @@ bin/herdr-runtime-generation status
 ## 症状：更新失败并报 `github_rate_limited`
 
 updater 匿名读取 `api.github.com` 的 release 元数据与 attestation，共享或已用尽的出口 IP 会撞上 GitHub 未认证配额，此时失败会以 `github_rate_limited` 报告并给出配额重置时间。设置 `GH_TOKEN` 或 `GITHUB_TOKEN` 可提升上限；该 token 只发送给 `api.github.com`，且不会被写进日志。
+
+## 症状：独立模式或 `herdr_mcp.terminal.*` 报错
+
+| 错误码 | 原因 | 处理方式 |
+| --- | --- | --- |
+| `terminal_runtime_not_configured` | 当前 `runtime.backend` 为 `none` 时调用了 `herdr_prompt`/`herdr_since`/`herdr_skill` 或 `terminal.{run,send,keys,kill}` | 若只需文件/Git/命令，在 `config.json` 配置 `workspace_roots` 即可；需要窗格写入时再切换 `runtime.backend` 为 `herdr-core` 或 `tui` |
+| `local_loopback_required` | 远程/Edge 调用方尝试只读 `terminal.{list,read,search}` 但未配置 `remote_read_allowlist`，或远程调用了仅限回环的 `terminal.kill` | 只读开放请在 `config.json` 配置 `terminals.remote_read_allowlist`；`kill` 保持本机回环专用 |
+| `write_refused` | 目标渠道不支持该写入动词（如 TUI 写入或 Rex 的 `keys`/`kill`），或未满足前置回执 | 对照[终端渠道与独立模式](terminal-channels.md)的能力矩阵，绝不静默切换后端 |
+| `tmux_hooks_present` | 已登记的 `tmux` 端点存在 `after-*` hook | 在受信任前先清理对应 `after-*` hook，避免探测命令触发意外副作用 |
+| `cross_machine_unsupported` | 在 `herdr_mcp.terminal.*` 中传入了非空 `machine` 参数 | 多机路由应在 Edge 层通过 `device_id` 选择目标工作站，不要传 `machine` |
 
 ## 日志和 Issue 最有用的信息
 

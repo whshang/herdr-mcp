@@ -45,7 +45,7 @@ codesign -dv --verbose=4 "$(command -v herdr)" 2>&1
 codesign -dr - "$(command -v herdr)" 2>&1
 ```
 
-更新によって identity が変わる可能性がありますが、許可が無効になるか再確認が表示されるかは実測が必要です。結果は署名、要求元ホスト、TCC の判定に依存し、すべての herdr-mcp 更新で起きるわけではありません。安定した Developer ID 署名の Herdr.app を要求元にする案は今後検証するアーキテクチャであり、実装済みの解決策ではありません。app が実際に要求するか、macOS がその identity を認識する場合に意味があり、署名によって確認がなくなる保証もありません。herdr-mcp v1.1 が現在サポートするのは Herdr TUI であり、独立した Herdr app runtime ではありません。
+更新によって identity が変わる可能性がありますが、許可が無効になるか再確認が表示されるかは実測が必要です。結果は署名、要求元ホスト、TCC の判定に依存し、すべての herdr-mcp 更新で起きるわけではありません。**Herdr App / `herdr-core`（`hc`）**、`Rex`、`tmux`、単体 `none` モードはそれぞれ自身の実行ホストの権限境界に従います（[端末チャネルと単体動作モード](terminal-channels.md)を参照）。
 
 ## 30 秒トリアージ
 
@@ -375,7 +375,8 @@ journal が最初のデバイス資格情報の保存後に失敗したことを
 同じ contract epoch 内の実装変更の場合：
 
 ```bash
-bin/herdr-runtime-generation status
+herdr-mcp update status
+herdr-mcp rollback
 ```
 
 active/previous の generation を inspect し、適切な場合は Runtime A/B の rollback 経路を使ってください。
@@ -387,6 +388,16 @@ tool catalog/schema が変わった場合、それは contract migration であ�
 ## 症状：update が `github_rate_limited` で失敗する
 
 updater は `api.github.com` から release メタデータと attestation を匿名で取得するため、共有または枯渇した外向け IP は GitHub の未認証 quota に当たり、その失敗は quota の reset 時刻付きで `github_rate_limited` として報告されます。`GH_TOKEN` または `GITHUB_TOKEN` を設定すると上限が上がります。その token は `api.github.com` にだけ送信され、ログには残りません。
+
+## 症状：単体モードまたは `herdr_mcp.terminal.*` がエラーを返す
+
+| エラーコード | 原因 | 対処法 |
+| --- | --- | --- |
+| `terminal_runtime_not_configured` | `runtime.backend` が `none` の状態で `herdr_prompt`/`herdr_since`/`herdr_skill` または `terminal.{run,send,keys,kill}` を呼んだ | ファイル／Git／exec だけなら `config.json` に `workspace_roots` を設定し、ペイン書き込みが必要な場合は `runtime.backend` を `herdr-core` または `tui` に切り替えます |
+| `local_loopback_required` | 非ループバック／Edge 呼び出しが `remote_read_allowlist` 未設定で `terminal.{list,read,search}` を呼んだか、ループバック限定の `terminal.kill` を呼んだ | リモート読み取りには `terminals.remote_read_allowlist` を明示設定してください。`kill` は常にループバック限定です |
+| `write_refused` | 対象チャネルがその書き込み動詞に未対応（例：TUI 書き込みや Rex の `keys`/`kill`）、または作成受領証が不足している | [端末チャネルと単体動作モード](terminal-channels.md)の機能マトリクスを確認してください。暗黙フォールバックは行われません |
+| `tmux_hooks_present` | 登録済み `tmux` エンドポイントに禁止された `after-*` hook が設定されている | 対象 tmux サーバーの `after-*` hook を除去してから再試行してください |
+| `cross_machine_unsupported` | `herdr_mcp.terminal.*` に空でない `machine` パラメータを渡した | マシン間のルーティングには `machine` ではなく Edge 層の `device_id` を使用してください |
 
 ## issue に有用な evidence
 

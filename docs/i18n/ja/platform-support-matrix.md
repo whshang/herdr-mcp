@@ -18,15 +18,17 @@ Herdr-MCP には互いに独立した複数のプロトコル層があります�
 
 現在の ChatGPT 経路はステートレスな Streamable HTTP クライアントとしてテストされています。`openai-mcp` の `initialize` と `tools/list` の応答は必須の SSE framing を使用し、`notifications/initialized` が受け入れられ、Connector の再接続は古い `Mcp-Session-Id` の保持に依存しません。ワークステーションの再接続、Durable Object の rehydration、heartbeat hibernation、reconnect grace はそれぞれ独立にカバーされているため、ブラウザが再接続できたことはワークステーションの mutation を安全に再生してよい証明とは扱われません。
 
-## Herdr runtime と端末バックエンドのサポート
+## 単体動作と端末チャネルのサポート
 
-デフォルトの主バックエンドは引き続き **Herdr TUI** です。`v1.3.0` / `v1.4.0` から **Herdr app / `herdr-core`** の明示的なクロスランタイム対応およびローカル読み取り専用の `tmux` / `Rex` 集約に対応しています。以下は `v1.4.0`（2026-12-03）時点の確認結果です。
+`herdr-mcp`（現在の Cargo バージョン `1.4.1`、`1.5` は `main` 上の次期リリース）は特定の端末から切り離されています。新規インストールはローカル `herdr` 実行ファイルが見つかった場合のみ既定で `tui` を選び、それ以外は単体 `none` モードを選択し、チャネル間の暗黙フォールバックを行いません。詳細は[端末チャネルと単体動作モード](terminal-channels.md)を参照してください。
 
-| runtime / バックエンド | herdr-mcp v1.4.0 での状態 | 備考 |
+| ランタイム / 端末チャネル | 現在の `main`（1.5 向け）の状態 | 備考 |
 | --- | --- | --- |
-| Herdr TUI（`herdr` CLI + `herdr server`） | **デフォルトでフルサポート** | 主バックエンド。Herdr TUI socket API を通じて workspace、tab、pane、agent を扱い、`tui:<pane>` + `--machine=<label>` のリモート読み取り/派発にも対応します。CI と release gate は Herdr TUI `0.9.5` に固定しています。ドキュメント: [Herdr TUI docs](https://herdr.dev/tui/docs/)。 |
-| Herdr app と herdr-core（`hc`） | **明示クロスランタイム対応（一部）** | TUI と Agent を共有しない別 runtime。明示的な `core:<t>` / `core:<machine>/<t>` と `herdr_mcp.core.*` により観測、派発、OSC 7501 構造化完了判定、親端末アイドル再送、`--spawn-kind core:<template>` 起動/回収に対応します（TUI への暗黙フォールバックなし）。純粋 Core モードでの `herdr_fs_*`/`herdr_exec*` 完全分離は `#768`/`#935` で追跡中。 |
-| ローカル `tmux` / `Rex` 端末 | **ローカル読み取り専用集約** | `config.json` の任意 `terminals` セクションで登録し、ローカルの `terminal.list` / `terminal.read` / `terminal.search` に対応。端末書き込みやクロスホスト集約は未実装（`#1120` / `#1122` で追跡）。 |
+| 単体モード（`runtime.backend = "none"`） | **`herdr` 未導入時の既定** | `workspace_roots` 経由で `15` / `18` 個の公開ツールをローカル提供（ファイル操作・Git・ネイティブ `herdr_exec*`・`herdr_inspect`・`herdr_methods`・`herdr_call`）。`herdr_prompt`/`herdr_since`/`herdr_skill` のみ `terminal_runtime_not_configured` を返し、登録済み `tmux`/`rex` は `herdr_call` で読み取り可能です。 |
+| Herdr App / `herdr-core`（`hc`） | **明示的主バックエンド & 完全な `terminal.*` チャネル** | `runtime.backend = "herdr-core"` または明示 `core:<t>` / `core:<machine>/<t>` を使用。`herdr_mcp.terminal.*` で `list` / `read` / `search` に加え、受領証ゲート付きの `run` / `send`（`if` 必須）/ `keys`（`allow_submit: true` 必須）/ `kill`（ループバック限定）に対応します。 |
+| Herdr TUI（`herdr` CLI + `herdr server`） | **任意の従来型バックエンド；`terminal.*` は読み取り専用** | `runtime.backend = "tui"` のとき従来の TUI ワークスペース・タブ・ペイン・Agent と `--machine=<label>` を維持します。`herdr_mcp.terminal.*` では `list` / `read` / `search` のみ提供し、書き込み動詞は `write_refused` になります。CI は Herdr TUI `0.9.5` に固定しています（[Herdr TUI docs](https://herdr.dev/tui/docs/)）。 |
+| Superlogical Rex（`terminals.rex`） | **明示登録チャネル（読み取り/検索 + 制限付き `run`/`send`）** | `rex.control.v1` で `/api/control` に接続します（API リビジョン `12`〜`24`）。`list` / `read` / `search`、作成受領証付き shell flavor `run`、および明示的 `backend_instance` 必須の無条件 `send` に対応し、`keys` と `kill` は `write_refused` になります。 |
+| tmux（`terminals.tmux`、`3.3`+） | **明示登録チャネル（読み取り/検索 + 管理ペイン書き込み）** | 登録済みローカルソケットのみに接続します（`-N -S <socket>`、`after-*` hook 検出時は `tmux_hooks_present` で拒否）。`list` / `read` / `search` に加え、ランタイム作成ペインへの受領証付き `run` / `send` / `keys` / `kill` に対応します。 |
 
 ## N、N-1、N+1 ポリシー
 
