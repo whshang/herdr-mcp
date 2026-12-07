@@ -56,5 +56,8 @@ lnks = { version = "0.2.0", default-features = false }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Threading"] }
 
 [dev-dependencies]
+# `test-util` gives the handover lock-wait tests a virtual clock (`start_paused`,
+# `tokio::time::advance`) instead of wall-clock sleeps. Test builds only.
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }

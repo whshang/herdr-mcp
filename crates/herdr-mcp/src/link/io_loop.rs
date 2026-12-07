@@ -54,6 +54,10 @@ pub(crate) struct LinkIoConfig {
     /// (used by P1-1 single-host mode to project live Link health without
     /// polling disk).
     pub on_transport_state: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
+    /// Ownership token held by this loop, every in-flight dial and every socket
+    /// driver, so a Link owner lock is released only after the last transport of
+    /// this loop is gone (`None` for an unmanaged `link run`).
+    pub lifetime_guard: Option<Arc<dyn Send + Sync>>,
 }
 
 impl LinkIoConfig {
@@ -71,6 +75,7 @@ impl LinkIoConfig {
             ladder: None,
             telemetry_path: None,
             on_transport_state: None,
+            lifetime_guard: None,
         }
     }
 }
@@ -110,6 +115,8 @@ pub(crate) struct SocketConnectRequest {
     pub(crate) attempt_id: SocketAttemptId,
     pub(crate) config: SocketDriverConfig,
     pub(crate) proxy: Option<ResolvedProxy>,
+    /// Ownership token that must outlive the socket this dial produces.
+    pub(crate) lifetime_guard: Option<Arc<dyn Send + Sync>>,
 }
 
 pub(crate) trait LoopSocketHandle: Send + 'static {
@@ -170,6 +177,7 @@ impl LoopSocketConnector for ProductionSocketConnector {
             request.attempt_id,
             request.config,
             request.proxy.as_ref(),
+            request.lifetime_guard.clone(),
         )
         .await
     }
@@ -814,11 +822,16 @@ where
             attempt_id,
             config: self.config.socket,
             proxy: current_route.proxy,
+            lifetime_guard: self.config.lifetime_guard.clone(),
         };
         let connector = Arc::clone(&self.connector);
         let event_tx = self.event_tx.clone();
         self.connect_attempt = Some(attempt_id);
+        // The dial itself holds the ownership token: an in-flight handshake must
+        // keep the owner lock taken even if this loop is cancelled meanwhile.
+        let dial_guard = self.config.lifetime_guard.clone();
         self.connect_task = Some(tokio::spawn(async move {
+            let _dial_guard = dial_guard;
             let result = connector.connect(request).await;
             let _ = event_tx.send(LoopEvent::ConnectCompleted { attempt_id, result });
         }));
@@ -1441,8 +1454,10 @@ mod tests {
             ladder: None,
             telemetry_path: None,
             on_transport_state: None,
+            lifetime_guard: None,
         }
     }
+
     /// Bounded wait for the daemon-published telemetry document. The loop
     /// publishes synchronously inside its action handler, so this only bridges
     /// the scheduler hand-off; it never depends on a fixed long sleep.
@@ -2855,6 +2870,7 @@ mod tests {
             attempt_id: SocketAttemptId(1),
             config: SocketDriverConfig::default(),
             proxy: None,
+            lifetime_guard: None,
         };
 
         let error = match connector.connect(request()).await {

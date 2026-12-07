@@ -260,6 +260,9 @@ pub(crate) struct HostLinkMode {
     /// re-derives from `runtime/current` or `runtime-control`.
     pub(crate) generation: String,
     pub(crate) dial_admission: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// Single-owner lock shared with every socket this Link opens: the lock is
+    /// released only after the last in-flight dial or socket driver is gone.
+    pub(crate) owner_lock: Arc<super::ownership::LinkOwnerLock>,
 }
 
 /// Process exit status mirroring Node daemon deliberate-stop handling.
@@ -349,6 +352,11 @@ async fn run_link_daemon_with_options(
         Some(mode) => mode.generation.clone(),
         None => resolve_daemon_base_generation(&config)?,
     };
+    // Ownership token shared with the transport layer (P1-4C): a cancelled Link
+    // can never release the owner lock while one of its sockets still exists.
+    let lifetime_guard: Option<Arc<dyn Send + Sync>> = host_mode
+        .as_ref()
+        .map(|mode| Arc::clone(&mode.owner_lock) as Arc<dyn Send + Sync>);
 
     let base = RuntimeGenerationSpec {
         generation,
@@ -493,6 +501,7 @@ async fn run_link_daemon_with_options(
         ladder: Some(ladder),
         telemetry_path,
         on_transport_state,
+        lifetime_guard,
     };
     let io = LinkIoLoop::with_connector(
         io_config,
@@ -835,12 +844,21 @@ fn new_boot_id() -> String {
 ///
 /// Managed generations are immutable directories at
 /// `runtime/generations/rust-<content-id>/` holding the installed `herdr-mcp`
-/// image. A path is accepted only when the executable really is that directory's
-/// regular `herdr-mcp` file (not a link to somewhere else) and the directory name
-/// and parent match the managed layout. Anything else — development or test
+/// image. A path is accepted only when the resolved executable really is that
+/// directory's regular `herdr-mcp` file and the directory name and parent match
+/// the managed layout (the invoked path itself may be the managed
+/// `runtime/current/herdr-mcp` link). Anything else — development or test
 /// build — keeps the `local-mcp-active` placeholder identity so an unmanaged
 /// binary never claims a release generation.
 pub(crate) fn managed_host_generation(executable: &Path) -> String {
+    // `current_exe()` reports the *invoked* path, and every managed service/Link
+    // starts through the `runtime/current/herdr-mcp` symlink, which is not itself
+    // inside a generation directory. Resolve links first so what gets validated
+    // is the real installed image.
+    let Ok(executable) = std::fs::canonicalize(executable) else {
+        return DEFAULT_RUNTIME_GENERATION.to_owned();
+    };
+    let executable = executable.as_path();
     let Some(generation_dir) = executable.parent() else {
         return DEFAULT_RUNTIME_GENERATION.to_owned();
     };
@@ -1285,6 +1303,7 @@ mod tests {
                 ladder: None,
                 telemetry_path: None,
                 on_transport_state: None,
+                lifetime_guard: None,
             },
             transport,
             runner,
@@ -2089,6 +2108,18 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&root).unwrap();
+        // The host-mode Link shares the single-owner lock with its sockets.
+        let owner_lock = match crate::link::ownership::LinkOwnerLock::try_acquire(
+            &root,
+            "single_host",
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            None,
+        )
+        .expect("lock probe must not error")
+        {
+            crate::link::ownership::LinkOwnerLockStatus::Acquired(lock) => Arc::new(lock),
+            other => panic!("test must own the Link lock, got {other:?}"),
+        };
         let control_path = root.join("runtime-control.json");
         let status_path = root.join("runtime-status.json");
 
@@ -2251,6 +2282,7 @@ mod tests {
             Some(HostLinkMode {
                 generation: DEFAULT_RUNTIME_GENERATION.to_owned(),
                 dial_admission: None,
+                owner_lock: Arc::clone(&owner_lock),
             }),
         ));
 
@@ -2298,6 +2330,20 @@ mod tests {
 
         assert_eq!(managed_host_generation(&installed), "rust-abc123");
 
+        // Production start path: the service/Link executes the
+        // `runtime/current/herdr-mcp` symlink, so `current_exe()` is not itself
+        // inside a generation directory. The resolved image still is.
+        #[cfg(unix)]
+        {
+            let current_link = root.join("runtime").join("current");
+            std::os::unix::fs::symlink(&generation_dir, &current_link).unwrap();
+            assert_eq!(
+                managed_host_generation(&current_link.join("herdr-mcp")),
+                "rust-abc123"
+            );
+            std::fs::remove_file(&current_link).unwrap();
+        }
+
         // An unmanaged or misnamed image never claims a release generation.
         let elsewhere = root.join("elsewhere").join("herdr-mcp");
         std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
@@ -2315,5 +2361,67 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// P1-4C D2: `runtime/current/herdr-mcp` is the only production start path.
+    /// Launch a real process through such a link and assert the generation that
+    /// process captures for itself.
+    #[cfg(unix)]
+    #[test]
+    fn managed_host_generation_is_captured_when_launched_through_runtime_current() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let root = std::env::temp_dir().join(format!(
+            "herdr-generation-launch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let generation_dir = root.join("runtime").join("generations").join("rust-launch");
+        std::fs::create_dir_all(&generation_dir).unwrap();
+        // A real copy: the managed layout check validates the resolved image, so
+        // an image that only links back out of the generation directory must not
+        // claim the generation.
+        std::fs::copy(&exe, generation_dir.join("herdr-mcp")).unwrap();
+        let current_link = root.join("runtime").join("current");
+        std::os::unix::fs::symlink(&generation_dir, &current_link).unwrap();
+
+        let output = std::process::Command::new(current_link.join("herdr-mcp"))
+            .args([
+                "--exact",
+                "link::daemon::tests::managed_host_generation_child_probe",
+                "--nocapture",
+            ])
+            .env("HERDR_EXPECT_GENERATION", "rust-launch")
+            .output()
+            .expect("launch the runtime/current symlink");
+        assert!(
+            output.status.success(),
+            "the launched probe must pass; stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "the launched probe must actually run; stdout={}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Child half of the symbolic-launch test: runs inside a process that was
+    /// started through `runtime/current/herdr-mcp`.
+    #[test]
+    fn managed_host_generation_child_probe() {
+        let Ok(expected) = std::env::var("HERDR_EXPECT_GENERATION") else {
+            return; // Not launched by the parent test.
+        };
+        let captured =
+            managed_host_generation(&std::env::current_exe().expect("child executable path"));
+        assert_eq!(
+            captured, expected,
+            "a launch through runtime/current must capture the real generation"
+        );
     }
 }
