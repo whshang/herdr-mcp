@@ -6404,7 +6404,17 @@ mod tests {
         let root = test_root("core-preflight-failclosed");
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
-        let missing_socket = root.join("no-such-core.sock");
+        // Unix socket paths must stay under SUN_LEN, so this intentionally
+        // absent endpoint lives directly in /tmp instead of the deep per-test
+        // root (whose label+PID+nanos name alone spends most of the budget).
+        let missing_socket = PathBuf::from(format!(
+            "/tmp/hc-preflight-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let _sock_guard_missing_socket =
             crate::test_env::TempUnixSocketGuard::file(&missing_socket);
         std::fs::write(
@@ -17026,7 +17036,15 @@ mod tests {
 
         let root = test_root("core-s2a-routes");
         std::fs::create_dir_all(&root).unwrap();
-        let core_socket = root.join("core.sock");
+        // `SUN_LEN` budget: keep the socket path out of the deep test root.
+        let core_socket = PathBuf::from(format!(
+            "/tmp/hc-s2a-core-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let _sock_guard_core_socket = crate::test_env::TempUnixSocketGuard::file(&core_socket);
         let core_config_file = root.join("config.json");
         std::fs::write(
@@ -17207,7 +17225,15 @@ mod tests {
 
         let root = test_root("core-stream-admission");
         std::fs::create_dir_all(&root).unwrap();
-        let core_socket = root.join("core.sock");
+        // `SUN_LEN` budget: keep the socket path out of the deep test root.
+        let core_socket = PathBuf::from(format!(
+            "/tmp/hc-stream-core-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let _sock_guard_core_socket = crate::test_env::TempUnixSocketGuard::file(&core_socket);
         let core_config_file = root.join("config.json");
         std::fs::write(
