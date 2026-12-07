@@ -10,6 +10,7 @@ use crate::local_agent_cli;
 use crate::macos_permissions::PermissionState;
 use crate::macos_permissions::{self, PermissionReport};
 use crate::mcp;
+use crate::mcp_http::TAILNET_WAIT_CLAMP_MS;
 use crate::progressive_skills::TERMINAL_KILL_METHOD;
 use crate::prompt;
 use crate::request_ledger;
@@ -22,8 +23,7 @@ use std::io::Read;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const HM_FILE_WRITE_MAX_BYTES: usize = 4 * 1024 * 1024;
-const HM_AGENT_WAIT_MAX_TIMEOUT_MS: u64 = 20_000;
-const HM_WAIT_MAX_TIMEOUT_MS: u64 = 20_000;
+const HM_AGENT_WAIT_MAX_TIMEOUT_MS: u64 = TAILNET_WAIT_CLAMP_MS;
 const HM_WAIT_POLL_BACKOFF_MS: [u64; 5] = [10, 20, 50, 100, 200];
 const HM_EVENTS_DEFAULT_LIMIT: usize = 50;
 const HM_EVENTS_MAX_LIMIT: usize = 200;
@@ -36,6 +36,8 @@ pub(super) struct HmDailyOverrides {
     pub(super) permissions_override: Option<Result<PermissionReport, String>>,
     pub(super) doctor_admission_override: Option<RuntimeProcessAdmissionObservation>,
     pub(super) test_isolated: bool,
+    #[cfg(test)]
+    pub(super) wait_virtual_step_ms: Option<u64>,
 }
 
 impl HmDailyOverrides {
@@ -1528,9 +1530,9 @@ fn run_wait(
             )
         })?;
 
-    let requested_timeout_ms = timeout_ms.unwrap_or(HM_WAIT_MAX_TIMEOUT_MS);
-    let effective_timeout_ms = requested_timeout_ms.min(HM_WAIT_MAX_TIMEOUT_MS);
-    let clamped = requested_timeout_ms > HM_WAIT_MAX_TIMEOUT_MS;
+    let requested_timeout_ms = timeout_ms.unwrap_or(TAILNET_WAIT_CLAMP_MS);
+    let effective_timeout_ms = requested_timeout_ms.min(TAILNET_WAIT_CLAMP_MS);
+    let clamped = requested_timeout_ms > TAILNET_WAIT_CLAMP_MS;
     let source = if history {
         ReadSource::History
     } else {
@@ -1546,74 +1548,44 @@ fn run_wait(
         fmt,
     )?;
 
-    match dispatch {
+    let mut params = Map::new();
+    if let Some(expected) = expected_gen.as_deref() {
+        params.insert("expected_generation".to_owned(), json!(expected));
+    }
+    params.insert("source".to_owned(), json!(source.as_str()));
+    params.insert(
+        "lines".to_owned(),
+        json!(HC_TERMINAL_READ_DEFAULT_LINES as usize),
+    );
+    params.insert(
+        "max_bytes".to_owned(),
+        json!(HC_TERMINAL_READ_DEFAULT_MAX_BYTES),
+    );
+
+    enum WaitReadSource<'a> {
+        Local {
+            target_label: String,
+            params: Value,
+        },
+        Remote {
+            target_label: String,
+            cfg: &'a CrossDeviceClientConfig,
+            selector: ResolvedDeviceSelector,
+            target_device: Box<ResolvedInventoryDevice>,
+            args: Map<String, Value>,
+        },
+    }
+
+    let read_source = match dispatch {
         SingleTargetDispatch::Local(target) => {
             ensure_local_config_loaded("wait", Some(target.raw()), ctx, fmt)?;
-            let mut params = Map::new();
             target.insert_into_params(&mut params);
             if let Some(ep) = endpoint_flag.as_deref() {
                 params.insert("backend_instance".to_owned(), json!(ep));
             }
-            if let Some(expected) = expected_gen.as_deref() {
-                params.insert("expected_generation".to_owned(), json!(expected));
-            }
-            params.insert("source".to_owned(), json!(source.as_str()));
-            params.insert(
-                "lines".to_owned(),
-                json!(HC_TERMINAL_READ_DEFAULT_LINES as usize),
-            );
-            params.insert(
-                "max_bytes".to_owned(),
-                json!(HC_TERMINAL_READ_DEFAULT_MAX_BYTES),
-            );
-
-            let started = Instant::now();
-            let wait_deadline = started + Duration::from_millis(effective_timeout_ms);
-            let mut polls: u64 = 0;
-            loop {
-                polls += 1;
-                let read_deadline = wait_deadline
-                    .max(Instant::now() + Duration::from_millis(500))
-                    .min(started + TERMINAL_OVERALL_DEADLINE);
-                let mut raw = terminal_router::terminal_readonly_read_for_cli(
-                    &ctx.terminals,
-                    &ctx.core_config,
-                    &ctx.tui_config,
-                    &Value::Object(params.clone()),
-                    read_deadline,
-                    ctx.tmux_bin_override.as_deref(),
-                );
-                if raw.get("ok").and_then(Value::as_bool) != Some(true) {
-                    return Ok(project_tool_response(
-                        "wait",
-                        Some(target.raw()),
-                        sanitize_context_sockets(raw, ctx),
-                        fmt,
-                    ));
-                }
-                let matched = raw
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .is_some_and(|text| text.contains(&pattern));
-                if matched || Instant::now() >= wait_deadline {
-                    stamp_wait_outcome(
-                        &mut raw,
-                        matched,
-                        &pattern,
-                        polls,
-                        started.elapsed(),
-                        requested_timeout_ms,
-                        effective_timeout_ms,
-                        clamped,
-                    );
-                    return Ok(project_tool_response(
-                        "wait",
-                        Some(target.raw()),
-                        sanitize_context_sockets(raw, ctx),
-                        fmt,
-                    ));
-                }
-                sleep_wait_backoff(polls, wait_deadline);
+            WaitReadSource::Local {
+                target_label: target.raw().to_owned(),
+                params: Value::Object(params),
             }
         }
         SingleTargetDispatch::Remote(remote) => {
@@ -1639,7 +1611,6 @@ fn run_wait(
 
             // Always use read-classified `herdr_mcp.terminal.read` so both Edge
             // (`READ_HERDR_CALL_METHODS`) and tailnet direct admit the request.
-            let mut params = Map::new();
             match resolved_target {
                 ResolvedRemoteTarget::Core { address, .. } => {
                     if remote.local_target.starts_with(CORE_REF_PREFIX) {
@@ -1665,85 +1636,113 @@ fn run_wait(
                     }
                 }
             }
-            if let Some(expected) = expected_gen.as_deref() {
-                params.insert("expected_generation".to_owned(), json!(expected));
-            }
-            params.insert("source".to_owned(), json!(source.as_str()));
-            params.insert(
-                "lines".to_owned(),
-                json!(HC_TERMINAL_READ_DEFAULT_LINES as usize),
-            );
-            params.insert(
-                "max_bytes".to_owned(),
-                json!(HC_TERMINAL_READ_DEFAULT_MAX_BYTES),
-            );
 
             let mut args = Map::new();
             args.insert("method".to_owned(), json!(TERMINAL_READ_METHOD));
             args.insert("params".to_owned(), Value::Object(params));
+            WaitReadSource::Remote {
+                target_label: audited_target,
+                cfg,
+                selector: remote.device,
+                target_device: Box::new(target_device),
+                args,
+            }
+        }
+    };
 
-            let started = Instant::now();
-            let wait_deadline = started + Duration::from_millis(effective_timeout_ms);
-            let mut polls: u64 = 0;
-            loop {
-                polls += 1;
+    let target_label = match &read_source {
+        WaitReadSource::Local { target_label, .. }
+        | WaitReadSource::Remote { target_label, .. } => target_label.as_str(),
+    };
+    let effective_wait = Duration::from_millis(effective_timeout_ms);
+    let started = Instant::now();
+    #[cfg(test)]
+    let mut virtual_elapsed = Duration::ZERO;
+    let mut polls: u64 = 0;
+    loop {
+        polls += 1;
+        let mut raw = match &read_source {
+            WaitReadSource::Local { params, .. } => {
+                // Each read gets its own per-call budget independent of the
+                // overall wait duration so waits >15s never trip core's 15s
+                // single-call deadline before reaching the 20s checkpoint.
+                let read_deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+                let raw = terminal_router::terminal_readonly_read_for_cli(
+                    &ctx.terminals,
+                    &ctx.core_config,
+                    &ctx.tui_config,
+                    params,
+                    read_deadline,
+                    ctx.tmux_bin_override.as_deref(),
+                );
+                sanitize_context_sockets(raw, ctx)
+            }
+            WaitReadSource::Remote {
+                target_label,
+                cfg,
+                selector,
+                target_device,
+                args,
+            } => {
                 let (mut raw, route) = execute_remote_readonly_tool_call(
                     "wait",
-                    &audited_target,
+                    target_label,
                     cfg,
-                    &remote.device,
-                    &target_device,
+                    selector,
+                    target_device,
                     "herdr_call",
                     args.clone(),
                     fmt,
                     ctx,
                 )?;
-                if raw.get("ok").and_then(Value::as_bool) != Some(true) {
-                    attach_remote_audit_metadata(
-                        &mut raw,
-                        cfg,
-                        &remote.device,
-                        &target_device,
-                        &route,
-                    );
-                    return Ok(project_tool_response(
-                        "wait",
-                        Some(&audited_target),
-                        raw,
-                        fmt,
-                    ));
-                }
-                let matched = raw
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .is_some_and(|text| text.contains(&pattern));
-                if matched || Instant::now() >= wait_deadline {
-                    stamp_wait_outcome(
-                        &mut raw,
-                        matched,
-                        &pattern,
-                        polls,
-                        started.elapsed(),
-                        requested_timeout_ms,
-                        effective_timeout_ms,
-                        clamped,
-                    );
-                    attach_remote_audit_metadata(
-                        &mut raw,
-                        cfg,
-                        &remote.device,
-                        &target_device,
-                        &route,
-                    );
-                    return Ok(project_tool_response(
-                        "wait",
-                        Some(&audited_target),
-                        raw,
-                        fmt,
-                    ));
-                }
-                sleep_wait_backoff(polls, wait_deadline);
+                attach_remote_audit_metadata(&mut raw, cfg, selector, target_device, &route);
+                raw
             }
+        };
+        if raw.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Ok(project_tool_response("wait", Some(target_label), raw, fmt));
+        }
+        let matched = raw
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.contains(&pattern));
+        let elapsed = {
+            #[cfg(test)]
+            {
+                if ctx.daily.wait_virtual_step_ms.is_some() {
+                    virtual_elapsed
+                } else {
+                    started.elapsed()
+                }
+            }
+            #[cfg(not(test))]
+            {
+                started.elapsed()
+            }
+        };
+        if matched || elapsed >= effective_wait {
+            stamp_wait_outcome(
+                &mut raw,
+                matched,
+                &pattern,
+                polls,
+                elapsed,
+                requested_timeout_ms,
+                effective_timeout_ms,
+                clamped,
+            );
+            return Ok(project_tool_response("wait", Some(target_label), raw, fmt));
+        }
+        let remaining = effective_wait.saturating_sub(elapsed);
+        #[cfg(test)]
+        if let Some(step_ms) = ctx.daily.wait_virtual_step_ms {
+            let step = Duration::from_millis(step_ms.max(1)).min(remaining);
+            virtual_elapsed = virtual_elapsed.saturating_add(step);
+            continue;
+        }
+        let step = wait_backoff_step(polls, remaining);
+        if !step.is_zero() {
+            std::thread::sleep(step);
         }
     }
 }
@@ -1795,15 +1794,11 @@ fn stamp_wait_outcome(
     }
 }
 
-fn sleep_wait_backoff(polls: u64, deadline: Instant) {
+fn wait_backoff_step(polls: u64, remaining: Duration) -> Duration {
     let idx = usize::try_from(polls.saturating_sub(1))
         .unwrap_or(usize::MAX)
         .min(HM_WAIT_POLL_BACKOFF_MS.len() - 1);
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let step = Duration::from_millis(HM_WAIT_POLL_BACKOFF_MS[idx]).min(remaining);
-    if !step.is_zero() {
-        std::thread::sleep(step);
-    }
+    Duration::from_millis(HM_WAIT_POLL_BACKOFF_MS[idx]).min(remaining)
 }
 
 /// `hm events [--since <cursor>] [--limit <n>]`
@@ -1894,10 +1889,13 @@ fn run_events(
         .is_some_and(|sel| sel.backend == RuntimeBackend::HerdrCore)
         && ctx.daily.local_mcp_override.is_none()
     {
-        let raw = runtime_adapter::unsupported_capability_error(
+        let mut raw = runtime_adapter::unsupported_capability_error(
             RuntimeBackend::HerdrCore,
             "herdr_since",
             "events_subscribe",
+        );
+        raw["next_step"] = json!(
+            "Local herdr-core does not expose 'herdr_since' events; use 'hm wait <target> --for <text>' or 'hm read <target>' locally, or pass '--on <device>' for a remote TUI/MCP host."
         );
         return Ok(project_tool_response("events", None, raw, fmt));
     }
@@ -2172,10 +2170,12 @@ fn read_validated_put_file(real_path: &Path) -> Result<Vec<u8>, (&'static str, S
     Ok(bytes)
 }
 
-/// `hm kill <terminal> [--confirm]`
+/// `hm kill <terminal> --confirm`
 /// Ends only herdr-mcp-created terminals carrying a durable creation receipt
-/// (B4 Core / B7 tmux). Any unreceipted terminal fails closed with
-/// `creation_receipt_missing`. Cross-device is refused (`unsupported`).
+/// (B4 Core / B7 tmux). Missing `--confirm` fails closed with
+/// `confirmation_required` before any RPC; any unreceipted terminal fails
+/// closed with `creation_receipt_missing`. Cross-device is refused
+/// (`unsupported`).
 pub(super) fn handle_kill(
     rest: &[String],
     on_device: Option<&str>,
@@ -2192,7 +2192,7 @@ fn run_kill(
     ctx: &HmLocalCoreContext,
 ) -> Result<HmResponse, HmResponse> {
     const USAGE: &str =
-        "Usage: hm kill <target> [--confirm] [--endpoint <alias>] [--expected-generation <gen>]";
+        "Usage: hm kill <target> --confirm [--endpoint <alias>] [--expected-generation <gen>]";
     let mut s = FlagScanner::new("kill", rest, on_device, USAGE, fmt);
     let (mut endpoint_flag, mut expected_gen) = (None, None);
     let (mut confirm, mut pos) = (false, Vec::new());
@@ -2261,8 +2261,32 @@ fn run_kill(
         }
     };
 
+    let runtime_label = if is_core_local_target(&target) {
+        "core"
+    } else if local_target_namespace(&target) == "tmux" {
+        "tmux"
+    } else {
+        return Ok(local_write_unsupported_response(
+            "kill",
+            Some(target.raw()),
+            local_target_namespace(&target),
+            fmt,
+        ));
+    };
+
+    if !confirm {
+        return Ok(err_resp(
+            "kill",
+            Some(target.raw()),
+            "confirmation_required",
+            runtime_label,
+            "'hm kill' is a high-risk write and requires '--confirm'",
+            fmt,
+        ));
+    }
+
     let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
-    if is_core_local_target(&target) {
+    if runtime_label == "core" {
         check_readonly_for_hm(
             "kill",
             Some(target.raw()),
@@ -2289,51 +2313,42 @@ fn run_kill(
         ));
     }
 
-    if local_target_namespace(&target) == "tmux" {
-        check_readonly_for_hm(
-            "kill",
-            Some(target.raw()),
-            TERMINAL_KILL_METHOD,
-            "tmux",
-            fmt,
-        )?;
-        ensure_local_config_loaded("kill", Some(target.raw()), ctx, fmt)?;
-        let tmux_bin = match ctx.tmux_bin_override.clone() {
-            Some(bin) => bin,
-            None => tmux_terminal::resolve_tmux_binary().map_err(|err| {
-                project_tool_response(
-                    "kill",
-                    Some(target.raw()),
-                    err.into_json(TERMINAL_KILL_METHOD),
-                    fmt,
-                )
-            })?,
-        };
-        let mut store = ctx.open_state_store().map_err(|e| {
-            state_store_unavailable_response("kill", Some(target.raw()), "tmux", &e, fmt)
-        })?;
-        let mut params = Map::new();
-        target.insert_into_params(&mut params);
-        if let Some(ep) = endpoint_flag {
-            params.insert("backend_instance".to_owned(), json!(ep));
-        }
-        if let Some(expected) = expected_gen {
-            params.insert("expected_generation".to_owned(), json!(expected));
-        }
-        let raw =
-            tmux_terminal::handle_kill(&ctx.terminals, &tmux_bin, &mut store, &params, deadline);
-        return Ok(project_tool_response(
-            "kill",
-            Some(target.raw()),
-            sanitize_context_sockets(raw, ctx),
-            fmt,
-        ));
-    }
-
-    Ok(local_write_unsupported_response(
+    // `runtime_label == "tmux"`
+    check_readonly_for_hm(
         "kill",
         Some(target.raw()),
-        local_target_namespace(&target),
+        TERMINAL_KILL_METHOD,
+        "tmux",
+        fmt,
+    )?;
+    ensure_local_config_loaded("kill", Some(target.raw()), ctx, fmt)?;
+    let tmux_bin = match ctx.tmux_bin_override.clone() {
+        Some(bin) => bin,
+        None => tmux_terminal::resolve_tmux_binary().map_err(|err| {
+            project_tool_response(
+                "kill",
+                Some(target.raw()),
+                err.into_json(TERMINAL_KILL_METHOD),
+                fmt,
+            )
+        })?,
+    };
+    let mut store = ctx.open_state_store().map_err(|e| {
+        state_store_unavailable_response("kill", Some(target.raw()), "tmux", &e, fmt)
+    })?;
+    let mut params = Map::new();
+    target.insert_into_params(&mut params);
+    if let Some(ep) = endpoint_flag {
+        params.insert("backend_instance".to_owned(), json!(ep));
+    }
+    if let Some(expected) = expected_gen {
+        params.insert("expected_generation".to_owned(), json!(expected));
+    }
+    let raw = tmux_terminal::handle_kill(&ctx.terminals, &tmux_bin, &mut store, &params, deadline);
+    Ok(project_tool_response(
+        "kill",
+        Some(target.raw()),
+        sanitize_context_sockets(raw, ctx),
         fmt,
     ))
 }

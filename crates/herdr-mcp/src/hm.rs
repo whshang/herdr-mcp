@@ -269,7 +269,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         group: CommandGroupId::Terminals,
         name: "kill",
         alias: Some("terminal kill"),
-        usage: "kill <target> [--confirm]",
+        usage: "kill <target> --confirm",
         summary: "end a receipt-owned terminal created by hm/herdr-mcp",
         status: CommandStatus::Implemented,
         mutating: true,
@@ -403,7 +403,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         name: "events",
         alias: None,
         usage: "events [--since <cursor>] [--limit <n>]",
-        summary: "read a bounded page of runtime events with next cursor",
+        summary: "read bounded events with next cursor (not supported on local Core)",
         status: CommandStatus::Implemented,
         mutating: false,
         allows_on_device: true,
@@ -9540,6 +9540,7 @@ mod tests {
             pub layout_doc: Value,
             pub next_seq: u64,
             pub drop_on_method: Option<String>,
+            pub read_replies: std::collections::VecDeque<String>,
             pub recorded_sends: Vec<Value>,
             pub recorded_keys: Vec<Value>,
             pub recorded_puts: Vec<Value>,
@@ -9754,11 +9755,15 @@ mod tests {
                                             .get("terminal")
                                             .and_then(Value::as_str)
                                             .unwrap_or_default();
-                                        if let Some((_, body)) = snapshot
-                                            .screen_by_addr
-                                            .iter()
-                                            .find(|(addr, _)| addr == target)
-                                        {
+                                        let queued =
+                                            write_bg.lock().unwrap().read_replies.pop_front();
+                                        if let Some(body) = queued.or_else(|| {
+                                            snapshot
+                                                .screen_by_addr
+                                                .iter()
+                                                .find(|(addr, _)| addr == target)
+                                                .map(|(_, body)| body.clone())
+                                        }) {
                                             json!({
                                                 "jsonrpc": "2.0",
                                                 "id": id,
@@ -14408,7 +14413,8 @@ for cmd in cmds:
             CrossDeviceTailnetRouter::new_unavailable_for_test(),
         );
 
-        // 1. `hm wait` local match + 20s clamp, and timeout checkpoint (ok=true, exit 0).
+        // 1. `hm wait` local match + 20s clamp, virtual-time clamp->checkpoint (past 15s),
+        //    and late match (>15s, <20s) without sleeping 20 real seconds.
         let wait_hit = execute_with_context(
             &args(&["wait", "core:t1", "--for", "READY", "--timeout-ms", "60000"]),
             false,
@@ -14426,6 +14432,8 @@ for cmd in cmds:
             json!(20_000)
         );
 
+        let mut vclock_ctx = core_ctx.clone();
+        vclock_ctx.daily.wait_virtual_step_ms = Some(4_000);
         let wait_ckpt = execute_with_context(
             &args(&[
                 "wait",
@@ -14433,10 +14441,10 @@ for cmd in cmds:
                 "--for",
                 "NEVER_SEEN",
                 "--timeout-ms",
-                "40",
+                "60000",
             ]),
             false,
-            &core_ctx,
+            &vclock_ctx,
         );
         assert_eq!(wait_ckpt.exit_code, exit_code::OK, "{}", wait_ckpt.payload);
         assert_eq!(wait_ckpt.payload["ok"], json!(true));
@@ -14449,6 +14457,39 @@ for cmd in cmds:
             json!("timeout")
         );
         assert_eq!(wait_ckpt.payload["data"]["wait"]["matched"], json!(false));
+        assert_eq!(wait_ckpt.payload["data"]["wait"]["clamped"], json!(true));
+        assert_eq!(
+            wait_ckpt.payload["data"]["wait"]["effective_timeout_ms"],
+            json!(20_000)
+        );
+        assert_eq!(
+            wait_ckpt.payload["data"]["wait"]["elapsed_ms"],
+            json!(20_000)
+        );
+
+        {
+            let mut w = core_server.write.lock().unwrap();
+            for _ in 0..4 {
+                w.read_replies.push_back("booting...\n".to_owned());
+            }
+            w.read_replies.push_back("booting...\nLATE_OK\n".to_owned());
+        }
+        let wait_late = execute_with_context(
+            &args(&["wait", "core:t1", "--for", "LATE_OK"]),
+            false,
+            &vclock_ctx,
+        );
+        assert_eq!(wait_late.exit_code, exit_code::OK, "{}", wait_late.payload);
+        assert_eq!(wait_late.payload["ok"], json!(true));
+        assert_eq!(
+            wait_late.payload["data"]["wait"]["outcome"],
+            json!("matched")
+        );
+        assert_eq!(wait_late.payload["data"]["wait"]["matched"], json!(true));
+        assert_eq!(
+            wait_late.payload["data"]["wait"]["elapsed_ms"],
+            json!(16_000)
+        );
 
         let wait_remote = execute_with_context(
             &args(&[
@@ -14556,7 +14597,11 @@ for cmd in cmds:
         );
         assert_eq!(run_resp.exit_code, exit_code::OK, "{}", run_resp.payload);
         let created_target = run_resp.payload["target"].as_str().unwrap().to_owned();
-        let kill_resp = execute_with_context(&args(&["kill", &created_target]), false, &core_ctx);
+        let kill_resp = execute_with_context(
+            &args(&["kill", &created_target, "--confirm"]),
+            false,
+            &core_ctx,
+        );
         assert_eq!(kill_resp.exit_code, exit_code::OK, "{}", kill_resp.payload);
         assert_eq!(kill_resp.payload["ok"], json!(true));
         assert_eq!(kill_resp.payload["data"]["killed"], json!(true));
@@ -14644,7 +14689,8 @@ for cmd in cmds:
         assert_eq!(wait_missing.exit_code, exit_code::FAILED);
         assert_eq!(wait_missing.payload["ok"], json!(false));
 
-        // 2. `hm events` refusal: Core backend has no `herdr_since` route -> unsupported (exit 3).
+        // 2. `hm events` refusal: Core backend has no `herdr_since` route -> unsupported (exit 3)
+        //    with an actionable next_step.
         let ev_core = execute_with_context(&args(&["events"]), false, &ctx);
         assert_eq!(ev_core.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
         assert_eq!(
@@ -14652,6 +14698,11 @@ for cmd in cmds:
             json!("runtime_capability_unsupported")
         );
         assert_eq!(ev_core.payload["fallback_allowed"], json!(false));
+        let ev_next = ev_core.payload["next_step"].as_str().unwrap_or("");
+        assert!(
+            ev_next.contains("herdr-core") && ev_next.contains("hm wait"),
+            "unexpected events next_step: {ev_next}"
+        );
 
         // 3. `hm put` refusal: outside allowed roots + cross-device -> refused with ZERO terminal.put RPCs.
         let put_outside = execute_with_context(
@@ -14681,15 +14732,44 @@ for cmd in cmds:
         assert_eq!(put_remote.payload["code"], json!("unsupported"));
         assert_eq!(core_server.write.lock().unwrap().recorded_puts.len(), 0);
 
-        // 4. `hm kill` refusal: unreceipted user terminal -> `creation_receipt_missing`, ZERO terminal.kill RPCs;
-        //    cross-device -> `unsupported`.
-        let kill_user = execute_with_context(&args(&["kill", "core:t1"]), false, &ctx);
+        // 4. `hm kill` refusals:
+        //    - missing `--confirm` -> `confirmation_required`, `not_delivered`, ZERO RPCs;
+        //    - unreceipted user terminal with `--confirm` -> `creation_receipt_missing`, ZERO terminal.kill RPCs;
+        //    - cross-device -> `unsupported`.
+        let rpcs_before_kill = core_server
+            .business_rpcs
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let kill_no_confirm = execute_with_context(&args(&["kill", "core:t1"]), false, &ctx);
+        assert_eq!(
+            kill_no_confirm.exit_code,
+            exit_code::PERMISSION_OR_UNSUPPORTED
+        );
+        assert_eq!(
+            kill_no_confirm.payload["code"],
+            json!("confirmation_required")
+        );
+        assert_eq!(
+            kill_no_confirm.payload["delivery_state"],
+            json!("not_delivered")
+        );
+        assert_eq!(
+            core_server
+                .business_rpcs
+                .load(std::sync::atomic::Ordering::SeqCst),
+            rpcs_before_kill,
+            "kill without --confirm must emit zero RPCs"
+        );
+
+        let kill_user = execute_with_context(&args(&["kill", "core:t1", "--confirm"]), false, &ctx);
         assert_eq!(kill_user.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
         assert_eq!(kill_user.payload["code"], json!("creation_receipt_missing"));
         assert_eq!(kill_user.payload["delivery_state"], json!("not_delivered"));
 
-        let kill_remote =
-            execute_with_context(&args(&["--on", "peer-box", "kill", "core:t1"]), false, &ctx);
+        let kill_remote = execute_with_context(
+            &args(&["--on", "peer-box", "kill", "core:t1", "--confirm"]),
+            false,
+            &ctx,
+        );
         assert_eq!(kill_remote.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
         assert_eq!(kill_remote.payload["code"], json!("unsupported"));
         assert_eq!(core_server.write.lock().unwrap().recorded_kills.len(), 0);
