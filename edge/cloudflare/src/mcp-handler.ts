@@ -535,14 +535,35 @@ type CrossDeviceGrantOutcome =
   | { kind: "deny"; response: McpResponse };
 
 /**
- * Single Edge decision point for same-registry cross-device read grants.
+ * Terminal write `herdr_call` methods used by `hm run|send|keys --on <device>`.
+ * Kept as `"mutating"` in `classifyRequestOp` (no ambiguity retry, dedupe gate
+ * preserved) and admitted cross-device only here under `CROSS_DEVICE_GRANT_ENABLED`.
+ * Edge does not judge creation receipts; the target runtime's write gates decide.
+ */
+const CROSS_DEVICE_TERMINAL_WRITE_METHODS: ReadonlySet<string> = new Set([
+  "herdr_mcp.terminal.run",
+  "herdr_mcp.terminal.send",
+  "herdr_mcp.terminal.keys",
+]);
+
+function isCrossDeviceTerminalWriteOp(tool: string, args: Record<string, unknown>): boolean {
+  if (tool !== "herdr_call") return false;
+  const method = args.method;
+  return typeof method === "string" && CROSS_DEVICE_TERMINAL_WRITE_METHODS.has(method);
+}
+
+/**
+ * Single Edge decision point for same-registry cross-device grants.
  *
  * A bound device-credential principal may target another enrolled device in
  * the same DeviceRegistryDO only when:
  *   1. caller authenticated with an enrolled `device_credential` (never legacy
  *      shared secret, OAuth client, fleet-admin, or unknown principal);
- *   2. `classifyRequestOp(...) === "read"` (mutations keep the existing scope
- *      violation rejection);
+ *   2. `classifyRequestOp(...) === "read"` OR `tool === "herdr_call"` for one
+ *      of `CROSS_DEVICE_TERMINAL_WRITE_METHODS` (`herdr_mcp.terminal.run`,
+ *      `herdr_mcp.terminal.send`, `herdr_mcp.terminal.keys`); all other
+ *      mutations (fs write/edit/patch, exec, prompt, unknown) keep the existing
+ *      scope violation rejection;
  *   3. `CROSS_DEVICE_GRANT_ENABLED` is explicitly `"true"` (missing/invalid
  *      fails closed with `cross_device_grant_disabled`, zero business frames);
  *   4. the target resolves authoritatively in the same `DeviceRegistryDO` on
@@ -609,8 +630,8 @@ async function evaluateCrossDeviceGrant(params: {
     };
   }
 
-  if (opClass !== "read") {
-    audit("deny", "op_not_read", requestedCanonicalTargetId, null);
+  if (opClass !== "read" && !isCrossDeviceTerminalWriteOp(tool, args)) {
+    audit("deny", "op_not_allowed", requestedCanonicalTargetId, null);
     return {
       kind: "deny",
       response: automationScopeViolationResponse(id, boundDeviceId, targetsOtherBySelector),
@@ -624,7 +645,7 @@ async function evaluateCrossDeviceGrant(params: {
       response: rpcResult(id, callToolResult({
         ok: false,
         code: "cross_device_grant_disabled",
-        message: "Cross-device read grants are disabled on this Edge deployment.",
+        message: "Cross-device grants are disabled on this Edge deployment.",
         retryable: false,
         delivery_state: "not_delivered",
         failure_layer: "edge_routing",

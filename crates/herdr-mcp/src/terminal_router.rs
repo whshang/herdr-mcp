@@ -915,9 +915,13 @@ fn terminal_readonly_call_for_caller(
 /// receipt-based ownership admission, while other backends and write-shaped or
 /// unknown verbs fail closed with `write_refused` before any backend interaction.
 ///
-/// For non-loopback/remote callers, only read methods admitted by
-/// `config.terminals.remote_read_allowlist` execute; writes always fail closed
-/// with `local_loopback_required`.
+/// For non-loopback/remote callers:
+/// - Read methods admitted by `config.terminals.remote_read_allowlist` execute
+///   under the remote allowlist scope;
+/// - `terminal.{run,send,keys}` (H1-6 Option A, gated upstream to relay callers)
+///   enter B4 receipt-gated `terminal_write_call`;
+/// - `terminal.kill`, other writes, and unknown verbs fail closed with
+///   `local_loopback_required`.
 pub fn terminal_namespace_call_for_caller(
     admitted_config: Option<&AdmittedBackendConfig>,
     method: &str,
@@ -925,10 +929,13 @@ pub fn terminal_namespace_call_for_caller(
     is_remote_caller: bool,
 ) -> Value {
     if is_remote_caller {
-        if !crate::progressive_skills::is_terminal_readonly_method(method) {
-            return terminal_remote_caller_refusal(method);
+        if crate::progressive_skills::is_terminal_readonly_method(method) {
+            return terminal_readonly_call_for_caller(admitted_config, method, params, true);
         }
-        return terminal_readonly_call_for_caller(admitted_config, method, params, true);
+        if crate::progressive_skills::is_terminal_relay_write_method(method) {
+            return terminal_write_call(admitted_config, method, params);
+        }
+        return terminal_remote_caller_refusal(method);
     }
     if crate::progressive_skills::is_terminal_readonly_method(method) {
         return terminal_readonly_call_for_caller(admitted_config, method, params, false);

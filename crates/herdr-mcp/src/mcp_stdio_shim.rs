@@ -3004,6 +3004,53 @@ pub(crate) fn call_cross_device_readonly_rpc(
     }
 }
 
+/// Send one cross-device JSON-RPC MCP request directly over Edge `/mcp` with
+/// the source device credential (no tailnet attempt, no retry on unknown
+/// delivery, no local fallback).
+pub(crate) fn call_cross_device_edge_rpc(
+    cfg: &CrossDeviceClientConfig,
+    request: &Value,
+    request_id: &Value,
+) -> Result<RemoteCallOutcome, RemoteTransportFailure> {
+    let shim = cfg.to_shim_config();
+    let Some(headers) = edge_headers(&shim) else {
+        return Err(RemoteTransportFailure {
+            code: "edge_credential_unsupported",
+            message: "the enrolled device credential is unavailable; cross-device calls require Edge authorization".to_owned(),
+            delivery_state: "not_delivered",
+            retryable: false,
+        });
+    };
+    let client = build_edge_client().map_err(|message| RemoteTransportFailure {
+        code: "transport_error",
+        message,
+        delivery_state: "not_delivered",
+        retryable: false,
+    })?;
+    match forward_edge_mcp(&client, &shim, &headers, request, false, request_id) {
+        Ok(ResponseBody::JsonRpc(response)) => Ok(RemoteCallOutcome {
+            response,
+            route: RemoteRouteEvidence::edge(false),
+        }),
+        Ok(ResponseBody::ToolResult(_)) => Err(RemoteTransportFailure {
+            code: "invalid_runtime_response",
+            message: "Edge /mcp returned unexpected tool wrapper".to_owned(),
+            delivery_state: "unknown",
+            retryable: false,
+        }),
+        Err(err) => Err(RemoteTransportFailure {
+            code: if err.delivery_state == DeliveryState::Unknown {
+                "delivery_unknown"
+            } else {
+                "transport_error"
+            },
+            message: err.message,
+            delivery_state: err.delivery_state.as_str(),
+            retryable: false,
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
