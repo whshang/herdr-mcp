@@ -9314,7 +9314,7 @@ fn format_remote_device_text_line(payload: &Value) -> Option<String> {
 mod daily;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn args(values: &[&str]) -> Vec<String> {
@@ -9499,7 +9499,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    mod fake_core {
+    pub(crate) mod fake_core {
         use super::*;
         use std::ffi::OsString;
         use std::io::{BufRead, BufReader, ErrorKind, Write};
@@ -10568,7 +10568,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    mod fake_endpoints {
+    pub(crate) mod fake_endpoints {
         use super::*;
         use std::io::{BufRead, BufReader, ErrorKind, Write};
         use std::os::unix::fs::PermissionsExt;
