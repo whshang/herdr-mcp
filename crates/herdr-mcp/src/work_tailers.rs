@@ -1270,7 +1270,10 @@ fn file_inode(_metadata: &Metadata) -> u64 {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::UNIX_EPOCH;
+
+    static NEXT_BASE: AtomicU64 = AtomicU64::new(0);
 
     struct Fixture {
         base: PathBuf,
@@ -1281,8 +1284,9 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let unique = UNIX_EPOCH.elapsed().unwrap().as_nanos();
+            let sequence = NEXT_BASE.fetch_add(1, Ordering::Relaxed);
             let base = env::temp_dir().join(format!(
-                "herdr-work-tailers-{}-{unique}",
+                "herdr-work-tailers-{}-{unique}-{sequence}",
                 std::process::id()
             ));
             let project = base.join("project");

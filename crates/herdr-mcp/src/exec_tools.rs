@@ -585,13 +585,18 @@ mod tests {
     use crate::herdr::HerdrClient;
     use serde_json::json;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn unique_suffix() -> u128 {
-        SystemTime::now()
+    static NEXT_SUFFIX: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_suffix() -> String {
+        let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos();
+        let sequence = NEXT_SUFFIX.fetch_add(1, Ordering::Relaxed);
+        format!("{unique}-{sequence}")
     }
 
     fn registry(name: &str) -> ExecRegistry {

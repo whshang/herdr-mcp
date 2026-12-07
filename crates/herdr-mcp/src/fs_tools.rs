@@ -1386,16 +1386,28 @@ fn fail(reason: &str, path: &Path, message: Option<String>) -> Value {
 mod tests {
     use super::*;
 
-    /// A vcs-less directory whose cwd is proven exactly by the live snapshot.
-    fn operational_root() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_ROOT: AtomicU64 = AtomicU64::new(0);
+
+    /// A fresh directory per call. `SystemTime::now()` resolves to microseconds
+    /// on macOS, so parallel test threads can read the same tick and land on the
+    /// same name; the process-wide sequence keeps their roots apart.
+    fn test_root(label: &str) -> PathBuf {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "herdr-mcp-fs-operational-{}-{unique}",
+        let sequence = NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "herdr-mcp-{label}-{}-{unique}-{sequence}",
             std::process::id()
-        ));
+        ))
+    }
+
+    /// A vcs-less directory whose cwd is proven exactly by the live snapshot.
+    fn operational_root() -> PathBuf {
+        let root = test_root("fs-operational");
         fs::create_dir_all(root.join("nested")).unwrap();
         root
     }
@@ -1482,19 +1494,7 @@ mod tests {
     #[test]
     fn rg_timeout_reaps_the_exact_child() {
         use std::os::unix::fs::PermissionsExt;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-        static NEXT_FAKE_RG: AtomicU64 = AtomicU64::new(0);
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let sequence = NEXT_FAKE_RG.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "herdr-mcp-rg-timeout-{}-{unique}-{sequence}",
-            std::process::id()
-        ));
+        let root = test_root("rg-timeout");
         fs::create_dir_all(&root).unwrap();
         let fake_rg = root.join("rg");
         // `wait_bounded` starts its window at spawn, so the window covers the
@@ -1568,16 +1568,7 @@ mod tests {
     #[test]
     fn rg_counts_each_oversized_file_once_and_reports_it_on_success() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "herdr-mcp-rg-skip-dedup-{}-{unique}",
-            std::process::id()
-        ));
+        let root = test_root("rg-skip-dedup");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("big.rs"), "needle\n".repeat(512)).unwrap();
         fs::write(root.join("small.rs"), "needle\n").unwrap();
@@ -1642,16 +1633,7 @@ mod tests {
     /// files were skipped for size so the caller can raise `max_bytes`.
     #[test]
     fn oversized_file_skip_is_counted_in_grep_incomplete() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "herdr-mcp-grep-large-{}-{unique}",
-            std::process::id()
-        ));
+        let root = test_root("grep-large");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("big.rs"), "needle\n".repeat(2048)).unwrap();
 
@@ -1690,16 +1672,7 @@ mod tests {
     #[test]
     fn linked_worktree_uses_restricted_rg_without_git_discovery() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "herdr-mcp-linked-worktree-grep-{}-{unique}",
-            std::process::id()
-        ));
+        let root = test_root("linked-worktree-grep");
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(
             root.join(".git"),
@@ -1935,15 +1908,7 @@ mod tests {
     #[test]
     fn read_list_and_grep_share_managed_root_and_secret_gate() {
         use std::process::Command;
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "herdr-mcp-fs-tools-{}-{unique}",
-            std::process::id()
-        ));
+        let root = test_root("fs-tools");
         fs::create_dir_all(root.join("src")).unwrap();
         fs::create_dir_all(root.join("extension/content")).unwrap();
         assert!(
@@ -2065,10 +2030,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
-            let outside = std::env::temp_dir().join(format!(
-                "herdr-mcp-fs-tools-outside-{}-{unique}",
-                std::process::id()
-            ));
+            let outside = test_root("fs-tools-outside");
             fs::create_dir_all(&outside).unwrap();
             fs::write(outside.join("escaped.js"), "scroll\n").unwrap();
             symlink(&outside, root.join("escape")).unwrap();
@@ -2133,15 +2095,7 @@ mod tests {
     #[test]
     fn grep_compacts_matches_when_many_hits_across_dirs() {
         use std::process::Command;
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "herdr-mcp-fs-grep-compact-{}-{unique}",
-            std::process::id()
-        ));
+        let root = test_root("fs-grep-compact");
         fs::create_dir_all(root.join("src")).unwrap();
         fs::create_dir_all(root.join("docs")).unwrap();
         assert!(

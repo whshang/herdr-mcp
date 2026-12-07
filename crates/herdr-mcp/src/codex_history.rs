@@ -549,6 +549,9 @@ fn invalid_params(message: impl Into<String>) -> Value {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_HOME: AtomicU64 = AtomicU64::new(0);
 
     /// One rollout body with `{id}`, `{cwd}`, and `{title}` placeholders.
     const ROLLOUT: &str = concat!(
@@ -563,7 +566,11 @@ mod tests {
     /// A temp Codex home plus the managed project directory inside it.
     fn history() -> (PathBuf, PathBuf) {
         let unique = UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let home = env::temp_dir().join(format!("herdr-codex-{}-{unique}", std::process::id()));
+        let sequence = NEXT_HOME.fetch_add(1, Ordering::Relaxed);
+        let home = env::temp_dir().join(format!(
+            "herdr-codex-{}-{unique}-{sequence}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&home);
         let project = home.join("project");
         fs::create_dir_all(&project).unwrap();
