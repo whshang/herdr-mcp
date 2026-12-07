@@ -16,6 +16,7 @@ use super::tailnet::{
     extract_and_validate_tailnet_bearer, maybe_reverify_peer,
 };
 use crate::core_terminal::CoreEndpointConfig;
+#[cfg(unix)]
 use crate::hm_attach::{
     AttachError, CoreAttachTarget, FRAME_KIND_AUTOMATIC_INPUT, FRAME_KIND_CLOSE, FRAME_KIND_CREDIT,
     FRAME_KIND_DATA, FRAME_KIND_FACTS, FRAME_KIND_FOCUS, FRAME_KIND_RESIZE, FrameDecoder,
@@ -41,9 +42,13 @@ pub(crate) const TAILNET_ATTACH_IDLE_TIMEOUT: Duration = Duration::from_secs(5 *
 pub(crate) const TAILNET_ATTACH_MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
 pub(crate) const ATTACH_DEFAULT_CREDIT_WINDOW: u32 = 128 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
 const MAX_BODY_BYTES: usize = 16 * 1024;
+#[cfg(unix)]
 const MAX_FRAME_PAYLOAD: usize = 64 * 1024;
+#[cfg(unix)]
 const MAX_PENDING_BUFFER: usize = 256 * 1024;
+#[cfg(unix)]
 const MAX_CREDIT_WINDOW: u32 = 256 * 1024;
 const MAX_AUDIT_EVENTS: usize = 256;
 
@@ -110,6 +115,7 @@ fn rej<T>(st: SC, code: &str, msg: &str) -> HRes<T> {
     Err(herr(st, code, msg))
 }
 
+#[cfg(unix)]
 fn from_attach_err(err: AttachError) -> HttpErr {
     let i = *err.0;
     let st = match i.code.as_str() {
@@ -137,6 +143,7 @@ fn from_attach_err(err: AttachError) -> HttpErr {
     he
 }
 
+#[cfg(unix)]
 fn epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -152,6 +159,7 @@ pub(super) fn is_tailnet_attach_request_prefix(prefix: &[u8]) -> bool {
     (p.next(), p.next()) == (Some(b"POST"), Some(b"/attach/stream"))
 }
 
+#[cfg(unix)]
 fn has_token(h: &HeaderMap, name: &str, want: &str) -> bool {
     h.get_all(name).iter().any(|v| {
         v.to_str()
@@ -182,6 +190,7 @@ async fn write_http_err(s: &mut TailnetStream, err: &HttpErr, rt_gen: Option<&st
     .await;
 }
 
+#[cfg(unix)]
 fn resolve_core_socket(st: &TailnetAppState) -> HRes<PathBuf> {
     #[cfg(test)]
     if let Some(p) = st.core_socket_override.as_ref() {
@@ -205,6 +214,7 @@ fn resolve_core_socket(st: &TailnetAppState) -> HRes<PathBuf> {
     }
 }
 
+#[cfg(unix)]
 async fn read_upgrade_req(s: &mut TailnetStream) -> HRes<(HeaderMap, Vec<u8>, Vec<u8>)> {
     let (mut buf, mut tmp) = (Vec::with_capacity(2048), [0u8; 2048]);
     let (end, sep) = loop {

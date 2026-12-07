@@ -374,7 +374,10 @@ impl AttachError {
         self
     }
 
-    fn into_response(self, target: Option<&str>, format: OutputFormat) -> HmResponse {
+    /// Crate-visible (not `pub`) so the cross-device tailnet attach front end can
+    /// reuse the same error shape on every target, including non-Unix ones that
+    /// only ever produce `unsupported_platform`.
+    pub(crate) fn into_response(self, target: Option<&str>, format: OutputFormat) -> HmResponse {
         let inner = *self.0;
         let mut raw = json!({
             "ok": false,
@@ -599,9 +602,15 @@ pub(crate) fn handle_attach(
     }
 }
 
-#[cfg(unix)]
+/// Attach I/O handles passed in by the caller (stdin/tty fds or test fakes).
+///
+/// The descriptor slots only exist on Unix: `hm attach` itself is Unix-only, and
+/// non-Unix targets only reach the `unsupported_platform` path, which still takes
+/// this value so the cross-device call chain keeps one signature on every target.
 pub(crate) struct AttachIo<'a> {
+    #[cfg(unix)]
     pub(crate) stdin_fd: Option<RawFd>,
+    #[cfg(unix)]
     pub(crate) tty_fd: Option<RawFd>,
     pub(crate) output: &'a mut dyn Write,
     pub(crate) install_signals: bool,
