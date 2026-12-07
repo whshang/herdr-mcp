@@ -99,6 +99,19 @@ const REX_RUN_MAX_ARGV_ITEMS: usize = 64;
 const REX_RUN_MAX_ARG_BYTES: usize = 4096;
 const REX_RUN_MAX_TOTAL_ARGV_BYTES: usize = 64 * 1024;
 
+/// Only blocks created by the terminal creator carry terminal methods such as
+/// `format`; other blocks in the same session (e.g. the Onboarding block,
+/// creator `com.superlogical.onboarding`) must never be driven as terminals.
+fn ensure_terminal_block(block_id: &str, block: &Value) -> Result<(), RexError> {
+    if block.get("creator_name").and_then(Value::as_str) == Some(TERMINAL_CREATOR) {
+        return Ok(());
+    }
+    Err(RexError::new(
+        "invalid_target",
+        format!("block {block_id} is not a '{TERMINAL_CREATOR}' terminal block"),
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Error surface
 // ---------------------------------------------------------------------------
@@ -2422,6 +2435,9 @@ pub(crate) async fn rex_terminal_call_result_with_scope(
 pub(crate) struct ResolvedRexTarget {
     pub session_id: String,
     pub block_id: Option<String>,
+    /// The live `session.list_blocks` entry for `block_id`, carried from
+    /// resolution so block targets are validated without a second roundtrip.
+    pub block: Option<Value>,
     pub revision: u64,
 }
 
@@ -2500,29 +2516,38 @@ async fn resolve_session_id(
     }
 }
 
-/// Resolve one block id or label inside `session_id`. Labels must match
-/// exactly one block; canonical ids must exist in the session.
+/// Canonical id of a resolved `session.list_blocks` entry. A block selector
+/// always yields `Some(..)` — only session-only selectors leave `block_id`
+/// `None`, which search reads as session-wide scope.
 #[cfg(unix)]
-async fn resolve_block_id(
+fn block_id_of(block: &Value) -> String {
+    block
+        .get("block_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Resolve one block id or label inside `session_id`, returning its live block
+/// entry. Labels must match exactly one block; canonical ids must exist in the
+/// session.
+#[cfg(unix)]
+async fn resolve_block(
     session: &mut ReadSession,
     session_id: &str,
     selector: &RexLabelOrId,
-) -> Result<String, RexError> {
+) -> Result<Value, RexError> {
     let blocks = session.list_blocks(session_id).await?;
     match selector {
-        RexLabelOrId::Id(block_id) => {
-            if blocks
-                .iter()
-                .any(|b| b.get("block_id").and_then(Value::as_str) == Some(block_id.as_str()))
-            {
-                Ok(block_id.clone())
-            } else {
-                Err(RexError::new(
+        RexLabelOrId::Id(block_id) => blocks
+            .into_iter()
+            .find(|b| b.get("block_id").and_then(Value::as_str) == Some(block_id.as_str()))
+            .ok_or_else(|| {
+                RexError::new(
                     "target_not_found",
                     format!("block {block_id} is not in session {session_id}"),
-                ))
-            }
-        }
+                )
+            }),
         RexLabelOrId::Label(label) => {
             let matched: Vec<&Value> = blocks
                 .iter()
@@ -2533,11 +2558,7 @@ async fn resolve_block_id(
                     "target_not_found",
                     format!("no block with label {label:?} in session {session_id}"),
                 )),
-                1 => Ok(matched[0]
-                    .get("block_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string()),
+                1 => Ok(matched[0].clone()),
                 _ => Err(RexError::new(
                     "ambiguous_target",
                     format!(
@@ -2596,7 +2617,7 @@ pub(crate) async fn resolve_rex_target(
                 "rex server generation changed since terminal_ref was issued (server restarted or recreated)",
             ));
         }
-        let block = resolve_block_id(
+        let block = resolve_block(
             session,
             &parsed.session_id,
             &RexLabelOrId::Id(parsed.block_id.clone()),
@@ -2630,7 +2651,8 @@ pub(crate) async fn resolve_rex_target(
         let revision = view.get("revision").and_then(Value::as_u64).unwrap_or(0);
         return Ok(ResolvedRexTarget {
             session_id: parsed.session_id,
-            block_id: Some(block),
+            block_id: Some(block_id_of(&block)),
+            block: Some(block),
             revision,
         });
     }
@@ -2650,6 +2672,7 @@ pub(crate) async fn resolve_rex_target(
             Ok(ResolvedRexTarget {
                 session_id,
                 block_id: None,
+                block: None,
                 revision,
             })
         }
@@ -2658,13 +2681,13 @@ pub(crate) async fn resolve_rex_target(
             block_id,
         } => {
             let session_id = resolve_session_id(session, &RexLabelOrId::Id(session_id)).await?;
-            let resolved_block =
-                resolve_block_id(session, &session_id, &RexLabelOrId::Id(block_id)).await?;
+            let block = resolve_block(session, &session_id, &RexLabelOrId::Id(block_id)).await?;
             let view = session.session_view(&session_id).await?;
             let revision = view.get("revision").and_then(Value::as_u64).unwrap_or(0);
             Ok(ResolvedRexTarget {
                 session_id,
-                block_id: Some(resolved_block),
+                block_id: Some(block_id_of(&block)),
+                block: Some(block),
                 revision,
             })
         }
@@ -2694,6 +2717,7 @@ pub(crate) async fn resolve_rex_target(
             Ok(ResolvedRexTarget {
                 session_id,
                 block_id: None,
+                block: None,
                 revision,
             })
         }
@@ -2712,12 +2736,13 @@ pub(crate) async fn resolve_rex_target(
                 ));
             }
             let session_id = resolve_session_id(session, &session_selector).await?;
-            let block_id = resolve_block_id(session, &session_id, &block_selector).await?;
+            let block = resolve_block(session, &session_id, &block_selector).await?;
             let view = session.session_view(&session_id).await?;
             let revision = view.get("revision").and_then(Value::as_u64).unwrap_or(0);
             Ok(ResolvedRexTarget {
                 session_id,
-                block_id: Some(block_id),
+                block_id: Some(block_id_of(&block)),
+                block: Some(block),
                 revision,
             })
         }
@@ -2749,12 +2774,15 @@ async fn op_read_with_scope(
     let mut session = open_read_session(endpoint).await?;
     let result = async {
         let target = resolve_rex_target(endpoint, &mut session, &object, true).await?;
-        let block_id = target.block_id.clone().ok_or_else(|| {
-            RexError::new(
-                "invalid_target",
-                "read requires a block component: rex:session:<uuid>/block:<uuid>",
-            )
-        })?;
+        let (block_id, block) = match (target.block_id.clone(), target.block) {
+            (Some(block_id), Some(block)) => (block_id, block),
+            _ => {
+                return Err(RexError::new(
+                    "invalid_target",
+                    "read requires a block component: rex:session:<uuid>/block:<uuid>",
+                ));
+            }
+        };
         if !rex_block_is_allowed(allowed_objects, &target.session_id, &block_id) {
             return Err(RexError::new(
                 "remote_object_not_allowed",
@@ -2770,6 +2798,11 @@ async fn op_read_with_scope(
             Some(&target.session_id),
             Some(&block_id),
         )?;
+        // A non-terminal block (e.g. the Onboarding block) has no `format`
+        // method: calling it there only answers a misleading "method not
+        // found". Refuse it exactly like the write path, before any
+        // block.method roundtrip.
+        ensure_terminal_block(&block_id, &block)?;
         let read = read_block_bounded(
             &mut session,
             &target.session_id,
@@ -4766,12 +4799,7 @@ pub(crate) async fn op_send(
                 )
             })?;
 
-        if block.get("creator_name").and_then(Value::as_str) != Some(TERMINAL_CREATOR) {
-            return Err(RexWriteError::not_sent(
-                "invalid_target",
-                format!("block {block_id} is not a '{TERMINAL_CREATOR}' terminal block"),
-            ));
-        }
+        ensure_terminal_block(&block_id, block).map_err(RexWriteError::from_pre_write_rex_error)?;
         if let Some(live_flavor) = block.get("flavor").and_then(Value::as_str)
             && live_flavor != receipt.flavor
         {
