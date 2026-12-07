@@ -5100,6 +5100,16 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(completed, "the native command must finish before restart");
+        // `read` reports `completed` as soon as the monitor thread publishes the
+        // in-memory close, which happens before `persist_closed_evidence`
+        // commits the spool on that same thread. Removing the fixture while the
+        // writer still runs races `remove_dir_all` against the spool directory
+        // being re-created (DirectoryNotEmpty). Wait for the durable evidence
+        // instead of retrying the cleanup.
+        assert!(
+            registry.wait_for_writes_quiescent_for_test(Duration::from_secs(5)),
+            "the native session must finish committing its spool before cleanup"
+        );
         let native_pid = registry
             .inner
             .state_store
