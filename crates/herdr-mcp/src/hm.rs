@@ -480,40 +480,25 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
     },
 ];
 
-/// Operational/internal commands intentionally retained on `herdr-mcp` only.
-const HERDR_MCP_ONLY_COMMANDS: &[&str] = &[
-    "server",
-    "update",
-    "install",
-    "reinstall",
-    "uninstall",
-    "rollback",
-    "service",
-    "herdr-supervisor",
-    "link",
-    "tcc-broker",
-    "native-host",
-    "extension-host",
-    "worker",
-    "connector",
-    "automation",
-    "candidate",
-    "dev",
-    "artifact",
-    "browser-page",
-    "semantic",
-    "continuity",
-    "qualification",
-    "instance",
-    "config",
-    "scan",
-    "network",
-    "webchat",
-    "memory",
-    "mcp-stdio",
-    "lang",
-    "profile",
-];
+/// Operational/internal commands intentionally retained on `herdr-mcp` only,
+/// mapped to the exact invocation `hm` suggests for them. Verified against the
+/// built binary with `--help`: `server` is not a verb at all, bare `update`
+/// applies an update, and every other reserved name rejects a missing action,
+/// so those settle for the `herdr-mcp --help` inventory instead of a guessed or
+/// mutating bare command. Names outside this table are not reserved.
+fn herdr_mcp_only_next_step(name: &str) -> Option<&'static str> {
+    match name {
+        "server" | "service" => Some("service status"),
+        "update" => Some("update status"),
+        "link" => Some("link status"),
+        "install" | "reinstall" | "uninstall" | "rollback" | "herdr-supervisor" | "tcc-broker"
+        | "native-host" | "extension-host" | "worker" | "connector" | "automation"
+        | "candidate" | "dev" | "artifact" | "browser-page" | "semantic" | "continuity"
+        | "qualification" | "instance" | "config" | "scan" | "network" | "webchat" | "memory"
+        | "mcp-stdio" | "lang" | "profile" => Some("--help"),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceSelectorSource {
@@ -1756,19 +1741,17 @@ fn planned_unsupported_response(
 
 fn unknown_command_response(name: &str, format: OutputFormat) -> HmResponse {
     let sanitized = sanitize_for_message(name);
-    let is_herdr_mcp_only = HERDR_MCP_ONLY_COMMANDS.contains(&name);
-    let (message, next_step) = if is_herdr_mcp_only {
-        (
+    let (message, next_step) = match herdr_mcp_only_next_step(name) {
+        Some(invocation) => (
             format!(
                 "command '{sanitized}' is not part of the hm surface; lifecycle and administrative commands stay on 'herdr-mcp'"
             ),
-            format!("Run 'herdr-mcp {sanitized}' instead, or run 'hm --help' to see hm commands."),
-        )
-    } else {
-        (
+            format!("Run 'herdr-mcp {invocation}' instead, or run 'hm --help' to see hm commands."),
+        ),
+        None => (
             format!("unknown hm command '{sanitized}'"),
             "Run 'hm --help' to see available and planned commands.".to_owned(),
-        )
+        ),
     };
     let raw = json!({
         "ok": false,
@@ -14792,7 +14775,7 @@ for cmd in cmds:
         assert_eq!(kill_remote.payload["code"], json!("unsupported"));
         assert_eq!(core_server.write.lock().unwrap().recorded_kills.len(), 0);
 
-        // 5. Surface bounds: no rm/label/keep implemented; server/update/service/link never in hm.
+        // 5. Surface bounds: no rm/label/keep implemented; lifecycle/admin names never in hm.
         for unimpl in [
             &["rm", "core:t1"][..],
             &["label", "core:t1", "k=v"][..],
@@ -14803,7 +14786,29 @@ for cmd in cmds:
             assert_eq!(r.payload["code"], json!("unsupported"));
         }
         let help = execute(&args(&["--help"]), true);
-        for forbidden in ["server", "update", "service", "link"] {
+        let forbidden = [
+            (
+                "server",
+                "Run 'herdr-mcp service status' instead, or run 'hm --help' to see hm commands.",
+            ),
+            (
+                "service",
+                "Run 'herdr-mcp service status' instead, or run 'hm --help' to see hm commands.",
+            ),
+            (
+                "update",
+                "Run 'herdr-mcp update status' instead, or run 'hm --help' to see hm commands.",
+            ),
+            (
+                "link",
+                "Run 'herdr-mcp link status' instead, or run 'hm --help' to see hm commands.",
+            ),
+            (
+                "worker",
+                "Run 'herdr-mcp --help' instead, or run 'hm --help' to see hm commands.",
+            ),
+        ];
+        for (forbidden, expected_next) in forbidden {
             assert!(
                 find_spec(forbidden).is_none(),
                 "{forbidden} must never be in hm COMMAND_CATALOG"
@@ -14811,6 +14816,8 @@ for cmd in cmds:
             let r = execute(&args(&[forbidden]), false);
             assert_eq!(r.exit_code, exit_code::USAGE);
             assert_eq!(r.payload["code"], json!("unknown_command"));
+            assert_eq!(r.payload["delivery_state"], json!("not_delivered"));
+            assert_eq!(r.payload["next_step"], json!(expected_next));
             assert!(
                 !help.stdout.contains(&format!("  {forbidden} ")),
                 "hm --help must not list {forbidden}"
