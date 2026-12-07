@@ -341,6 +341,15 @@ fn in_flight_response(record: &ClientRequestRecord, client_request_id: &str) -> 
     })
 }
 
+fn is_accepted_unknown_slot(record: &ClientRequestRecord) -> bool {
+    if record.state.as_deref() != Some("unknown") {
+        return false;
+    }
+    let result = record.result();
+    result.get("delivery_state").and_then(Value::as_str) == Some("accepted")
+        || result.get("outcome").and_then(Value::as_str) == Some("accepted")
+}
+
 fn delivery_unknown_response(record: &ClientRequestRecord, client_request_id: &str) -> Value {
     json!({
         "ok": false,
@@ -354,6 +363,31 @@ fn delivery_unknown_response(record: &ClientRequestRecord, client_request_id: &s
         "op_id": record.op_id,
         "state": "unknown",
         "message": "the first attempt may have been delivered before the runtime restarted; inspect the target state and retry only with a new client_request_id",
+        "status_hint": {"method": "herdr_mcp.request.status", "params": {"client_request_id": client_request_id}},
+    })
+}
+
+fn delivery_accepted_replay_response(
+    record: &ClientRequestRecord,
+    client_request_id: &str,
+) -> Value {
+    let result = record.result();
+    let summary = result.get("result_summary").cloned().unwrap_or(Value::Null);
+    json!({
+        "ok": false,
+        "code": "delivery_accepted",
+        "retryable": false,
+        "retry_safe": false,
+        "delivery_state": "accepted",
+        "safe_retry_mode": "inspect_before_retry",
+        "idempotency_persisted": true,
+        "deduplicated": true,
+        "request_id": record_request_id(record),
+        "client_request_id": client_request_id,
+        "op_id": record.op_id,
+        "state": "accepted",
+        "result_summary": summary,
+        "message": "the first attempt was acknowledged by the backend with unverified effect (delivery_state=accepted); inspect the target state instead of resending",
         "status_hint": {"method": "herdr_mcp.request.status", "params": {"client_request_id": client_request_id}},
     })
 }
@@ -514,6 +548,11 @@ pub fn durable_begin_or_replay(
                         }
                     }
                     Some("unknown") => {
+                        if is_accepted_unknown_slot(&record) {
+                            return ClientRequestOutcome::Respond(
+                                delivery_accepted_replay_response(&record, client_request_id),
+                            );
+                        }
                         return ClientRequestOutcome::Respond(delivery_unknown_response(
                             &record,
                             client_request_id,
@@ -557,8 +596,12 @@ pub enum DurableSettle {
     /// no terminal record exists, so a later same-key resubmission reserves
     /// fresh after its resource checks pass again.
     Released,
-    /// `settled/unknown` tombstone with `inspect_before_retry`.
+    /// `settled/unknown` tombstone with `inspect_before_retry` (also used as
+    /// the non-evictable slot for `accepted`, distinguished by `result_json`).
     RecordedUnknown,
+    /// `settled/unknown` non-evictable slot storing `outcome:accepted` +
+    /// `delivery_state:accepted` (`inspect_before_retry`, never re-sent).
+    RecordedAccepted,
     /// The terminal write itself failed (e.g. the SQLite commit errored):
     /// the outcome may be committed while the row still reads as pending,
     /// so a same-key resubmission pins as in-flight until restart decays it.
@@ -652,6 +695,30 @@ pub fn durable_settle_result(
                 return DurableSettle::PersistFailed;
             }
             DurableSettle::Completed
+        }
+        crate::request_ledger::RequestLedgerState::Accepted => {
+            let payload = settled_result_json(
+                read_only,
+                "accepted",
+                "accepted",
+                "inspect_before_retry",
+                &ids.request_id,
+                result,
+                now_ms,
+            );
+            if store
+                .complete_client_request_unknown(
+                    &ids.kind,
+                    &ids.key_digest,
+                    &ids.request_hash,
+                    &payload,
+                    now_ms,
+                )
+                .is_err()
+            {
+                return DurableSettle::PersistFailed;
+            }
+            DurableSettle::RecordedAccepted
         }
         crate::request_ledger::RequestLedgerState::Unknown => {
             let payload = settled_result_json(
@@ -772,7 +839,11 @@ pub fn durable_client_request_status(
                     "tool": kind.strip_suffix(".client_request.v1").unwrap_or(kind),
                     "op_id": record.op_id,
                     "request_id": record_request_id(record),
-                    "state": record.state,
+                    "state": if is_accepted_unknown_slot(record) {
+                        json!("accepted")
+                    } else {
+                        json!(record.state)
+                    },
                     "created_ms": record.created_at,
                     "updated_ms": record.updated_at,
                 })
@@ -788,7 +859,11 @@ pub fn durable_client_request_status(
         "durable": true,
         "op_id": record.op_id,
         "request_id": record_request_id(&record),
-        "state": record.state,
+        "state": if is_accepted_unknown_slot(&record) {
+            json!("accepted")
+        } else {
+            json!(record.state)
+        },
         "phase": record.phase,
         "safe_retry_mode": result.get("safe_retry_mode").cloned().unwrap_or_else(|| {
             json!(if record.state.as_deref() == Some("complete") { "none" } else { "inspect_before_retry" })

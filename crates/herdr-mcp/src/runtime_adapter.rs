@@ -2118,9 +2118,10 @@ pub fn none_backend_methods(
                     !method_requires_terminal_runtime(method)
                         || none_terminal_method_servable(method, terminals)
                         || crate::pty_terminal::SUPPORTED
-                            && (crate::progressive_skills::is_terminal_readonly_method(method)
-                                || crate::progressive_skills::is_terminal_write_method(method)
-                                || method == crate::progressive_skills::TERMINAL_GET_METHOD)
+                            && crate::terminal_router::provider_methods(
+                                crate::config::TerminalBackendKind::Pty,
+                            )
+                            .contains(&method)
                 });
             if let Some(object) = schema.as_object_mut() {
                 object.insert("route".to_owned(), json!("workstation_local"));

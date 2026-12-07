@@ -82,6 +82,7 @@ pub fn validate_client_request_id(value: &Value) -> Result<String, Value> {
 pub enum RequestLedgerState {
     Pending,
     Applied,
+    Accepted,
     Rejected,
     NotDelivered,
     Unknown,
@@ -92,6 +93,7 @@ impl RequestLedgerState {
         match self {
             Self::Pending => "pending",
             Self::Applied => "applied",
+            Self::Accepted => "accepted",
             Self::Rejected => "rejected",
             Self::NotDelivered => "not_delivered",
             Self::Unknown => "unknown",
@@ -115,44 +117,48 @@ fn result_spawn_resource_marks(result: &Value) -> bool {
 
 /// Map an execution result to a ledger state.
 ///
+/// Delivery uncertainty and upstream-only ACK (`accepted`) settle BEFORE
+/// `ok:true` -> `applied` so a misframed ACK or unknown result never enters
+/// the ledger as `applied`.
+/// - `delivery_uncertain:true` or `delivery_state` in `["delivery_unknown", "unknown"]` -> `unknown`.
+/// - `delivery_state == "accepted"` or `code == "delivery_accepted"` -> `accepted`.
 /// - `ok:true` -> `applied`.
-/// - `ok:false` with `delivery_state == "not_delivered"` -> `not_delivered`,
-///   unless the result already created external spawn resources (-> `unknown`,
-///   keeping a terminal record of what was left behind).
-/// - `ok:false` with `delivery_state == "delivery_unknown"`, or a retryable
-///   timeout-shaped failure -> `unknown` (the write may have been applied).
-/// - every other `ok:false` -> `rejected` (admission/schema/policy failure;
-///   the underlying call never performed its mutation).
+/// - `submitted:true` or spawn resource marks -> `unknown`.
+/// - `delivery_state == "not_delivered"` -> `not_delivered`.
+/// - retryable timeout-shaped failure or rollback failure -> `unknown`.
+/// - every other `ok:false` -> `rejected`.
 pub fn classify_result_state(result: &Value) -> RequestLedgerState {
+    if result.get("delivery_uncertain").and_then(Value::as_bool) == Some(true)
+        || matches!(
+            result.get("delivery_state").and_then(Value::as_str),
+            Some("delivery_unknown") | Some("unknown")
+        )
+    {
+        return RequestLedgerState::Unknown;
+    }
+    if result.get("delivery_state").and_then(Value::as_str) == Some("accepted")
+        || result.get("code").and_then(Value::as_str) == Some("delivery_accepted")
+    {
+        return RequestLedgerState::Accepted;
+    }
     if result.get("ok").and_then(Value::as_bool) == Some(true) {
         return RequestLedgerState::Applied;
     }
-    // Anything that already left evidence of delivery or external resources
-    // is the "maybe applied" class regardless of how the failure was framed:
-    // `delivery_uncertain` is a boolean field (not a `code`), `submitted`
-    // claims the request reached the agent, and spawn resource marks outlive
-    // the key — including on `resumable` checkpoints, where created
-    // resources stay bound to the owning scope instead of being released
-    // for a foreign scope to inherit (a resource-free resumable checkpoint
-    // still releases so the same-key retry resumes it). Releasing any of
-    // these would let a blind same-key retry re-execute, so they keep a
-    // terminal `unknown` record.
-    if result.get("delivery_uncertain").and_then(Value::as_bool) == Some(true)
-        || result.get("submitted").and_then(Value::as_bool) == Some(true)
+    // Anything that already left evidence of external resources is the
+    // "maybe applied" class regardless of how the failure was framed:
+    // `submitted` claims the request reached the agent, and spawn resource
+    // marks outlive the key — including on `resumable` checkpoints, where
+    // created resources stay bound to the owning scope instead of being
+    // released for a foreign scope to inherit (a resource-free resumable
+    // checkpoint still releases so the same-key retry resumes it).
+    if result.get("submitted").and_then(Value::as_bool) == Some(true)
         || result_spawn_resource_marks(result)
     {
         return RequestLedgerState::Unknown;
     }
-    match result.get("delivery_state").and_then(Value::as_str) {
-        // `not_delivered` releases the key. Anything that already claims a
-        // submission or carries spawn resource marks was hoisted to `Unknown`
-        // above, so this arm only ever sees provable non-delivery; a same-key
-        // retry then re-executes, and a resumable checkpoint reaches the
-        // `DispatchReservation::Known` path that resumes the pane/agent the
-        // first attempt created.
-        Some("not_delivered") => return RequestLedgerState::NotDelivered,
-        Some("delivery_unknown") | Some("unknown") => return RequestLedgerState::Unknown,
-        _ => {}
+    if result.get("delivery_state").and_then(Value::as_str) == Some("not_delivered") {
+        // `not_delivered` releases the key (spawn resource marks were hoisted above).
+        return RequestLedgerState::NotDelivered;
     }
     // A timeout/cancel mid-flight is exactly the "maybe applied" class; the
     // code names are the ones the link and local transport already emit.
@@ -190,6 +196,7 @@ enum StoredResult {
     Summarized {
         code: Option<String>,
         ok: bool,
+        delivery_state: Option<String>,
         digest_hex: String,
         result_bytes: usize,
     },
@@ -203,6 +210,10 @@ fn store_result(result: &Value) -> StoredResult {
             .and_then(Value::as_str)
             .map(str::to_owned),
         ok: result.get("ok").and_then(Value::as_bool).unwrap_or(false),
+        delivery_state: result
+            .get("delivery_state")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         digest_hex: digest_hex(&serialized),
         result_bytes: serialized.len(),
     }
@@ -266,16 +277,25 @@ impl RequestLedgerRecord {
             StoredResult::Summarized {
                 code,
                 ok,
+                delivery_state,
                 digest_hex,
                 result_bytes,
-            } => json!({
-                "ok": ok,
-                "code": code.clone().unwrap_or_else(|| "result_recorded".to_owned()),
-                "result_digest": digest_hex,
-                "result_bytes": result_bytes,
-                "result_summary": true,
-                "message": "the ledger stores a digest-only projection; it never retains the response body",
-            }),
+            } => {
+                let mut obj = json!({
+                    "ok": ok,
+                    "code": code.clone().unwrap_or_else(|| "result_recorded".to_owned()),
+                    "result_digest": digest_hex,
+                    "result_bytes": result_bytes,
+                    "result_summary": true,
+                    "message": "the ledger stores a digest-only projection; it never retains the response body",
+                });
+                if let Some(ds) = delivery_state
+                    && let Some(map) = obj.as_object_mut()
+                {
+                    map.insert("delivery_state".to_owned(), json!(ds));
+                }
+                obj
+            }
         }
     }
     fn status_json(&self) -> Value {
@@ -531,6 +551,9 @@ pub fn replay_response(record: &RequestLedgerRecord) -> Value {
             json!(record.client_request_id),
         );
         object.insert("deduplicated".to_owned(), json!(true));
+        if record.state == RequestLedgerState::Accepted {
+            object.insert("retryable".to_owned(), json!(false));
+        }
     }
     result
 }

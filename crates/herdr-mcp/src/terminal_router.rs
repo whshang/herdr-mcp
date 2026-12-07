@@ -97,34 +97,287 @@ fn provider_kind_str(kind: TerminalBackendKind) -> &'static str {
     }
 }
 
-fn provider_capabilities_json(kind: TerminalBackendKind, available: bool) -> Value {
-    let raw = match kind {
-        TerminalBackendKind::Core => core_terminal::capabilities_json(),
-        TerminalBackendKind::Tui => tui_terminal::capabilities_json(),
-        TerminalBackendKind::Tmux => tmux_terminal::capabilities_json(),
-        TerminalBackendKind::Rex => rex_terminal::capabilities_json(),
-        TerminalBackendKind::Pty => {
-            json!({"run":"supported", "list":"supported", "get":"supported", "read":"supported", "search":"supported", "send":"supported", "keys":"supported", "kill":"supported"})
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VerbSupport {
+    /// The verb is absent from this provider's declared capability surface, so
+    /// `terminal.list` does not mention it for that provider at all (unlike
+    /// `Unsupported`, which is reported as `"unsupported"`).
+    Undeclared,
+    Unsupported,
+    Read,
+    Write(&'static str),
+}
+
+struct TerminalVerbDescriptor {
+    verb: &'static str,
+    method: &'static str,
+    core: VerbSupport,
+    tui: VerbSupport,
+    tmux: VerbSupport,
+    rex: VerbSupport,
+    pty: VerbSupport,
+}
+
+impl TerminalVerbDescriptor {
+    const fn support(&self, kind: TerminalBackendKind) -> VerbSupport {
+        match kind {
+            TerminalBackendKind::Core => self.core,
+            TerminalBackendKind::Tui => self.tui,
+            TerminalBackendKind::Tmux => self.tmux,
+            TerminalBackendKind::Rex => self.rex,
+            TerminalBackendKind::Pty => self.pty,
         }
-    };
-    let verbs = ["list", "read", "search", "run", "send", "keys", "kill"];
-    let map: Map<String, Value> = verbs
-        .into_iter()
-        .chain((kind == TerminalBackendKind::Pty).then_some("get"))
-        .map(|v| {
-            let state = match raw.get(v).and_then(Value::as_str) {
-                Some("supported") if available => "supported",
-                Some("supported") => "unavailable",
-                _ => "unsupported",
+    }
+
+    const fn is_supported(&self, kind: TerminalBackendKind) -> bool {
+        matches!(
+            self.support(kind),
+            VerbSupport::Read | VerbSupport::Write(_)
+        )
+    }
+
+    const fn delivery_max(&self, kind: TerminalBackendKind) -> Option<&'static str> {
+        match self.support(kind) {
+            VerbSupport::Write(max) => Some(max),
+            VerbSupport::Undeclared | VerbSupport::Unsupported | VerbSupport::Read => None,
+        }
+    }
+}
+
+/// Single authoritative static verb matrix shared by `terminal.list`
+/// (`providers[].capabilities` & `delivery_state_max`), `herdr_methods`
+/// (`delivery_state_max`), and `herdr_inspect` (`terminal_providers`).
+///
+/// `get` is declared only by the built-in PTY provider, so every other provider
+/// uses `Undeclared` to keep its capability surface byte-identical to before.
+const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
+    TerminalVerbDescriptor {
+        verb: "list",
+        method: TERMINAL_LIST_METHOD,
+        core: VerbSupport::Read,
+        tui: VerbSupport::Read,
+        tmux: VerbSupport::Read,
+        rex: VerbSupport::Read,
+        pty: VerbSupport::Read,
+    },
+    TerminalVerbDescriptor {
+        verb: "read",
+        method: TERMINAL_READ_METHOD,
+        core: VerbSupport::Read,
+        tui: VerbSupport::Read,
+        tmux: VerbSupport::Read,
+        rex: VerbSupport::Read,
+        pty: VerbSupport::Read,
+    },
+    TerminalVerbDescriptor {
+        verb: "search",
+        method: TERMINAL_SEARCH_METHOD,
+        core: VerbSupport::Read,
+        tui: VerbSupport::Read,
+        tmux: VerbSupport::Read,
+        rex: VerbSupport::Read,
+        pty: VerbSupport::Read,
+    },
+    TerminalVerbDescriptor {
+        verb: "run",
+        method: TERMINAL_RUN_METHOD,
+        core: VerbSupport::Write("delivered"),
+        tui: VerbSupport::Unsupported,
+        tmux: VerbSupport::Write("delivered"),
+        rex: VerbSupport::Write("delivered"),
+        pty: VerbSupport::Write("delivered"),
+    },
+    TerminalVerbDescriptor {
+        verb: "send",
+        method: TERMINAL_SEND_METHOD,
+        core: VerbSupport::Write("delivered"),
+        tui: VerbSupport::Unsupported,
+        tmux: VerbSupport::Write("delivered"),
+        rex: VerbSupport::Write("delivered"),
+        pty: VerbSupport::Write("delivered"),
+    },
+    TerminalVerbDescriptor {
+        verb: "keys",
+        method: TERMINAL_KEYS_METHOD,
+        core: VerbSupport::Write("delivered"),
+        tui: VerbSupport::Unsupported,
+        tmux: VerbSupport::Write("delivered"),
+        rex: VerbSupport::Write("accepted"),
+        pty: VerbSupport::Write("delivered"),
+    },
+    TerminalVerbDescriptor {
+        verb: "kill",
+        method: TERMINAL_KILL_METHOD,
+        core: VerbSupport::Write("delivered"),
+        tui: VerbSupport::Unsupported,
+        tmux: VerbSupport::Write("delivered"),
+        rex: VerbSupport::Unsupported,
+        pty: VerbSupport::Write("delivered"),
+    },
+    TerminalVerbDescriptor {
+        verb: "get",
+        method: TERMINAL_GET_METHOD,
+        core: VerbSupport::Undeclared,
+        tui: VerbSupport::Undeclared,
+        tmux: VerbSupport::Undeclared,
+        rex: VerbSupport::Undeclared,
+        pty: VerbSupport::Read,
+    },
+];
+
+fn provider_capabilities_json(kind: TerminalBackendKind, available: bool) -> Value {
+    let map: Map<String, Value> = TERMINAL_VERB_DESCRIPTORS
+        .iter()
+        .filter(|desc| desc.support(kind) != VerbSupport::Undeclared)
+        .map(|desc| {
+            let state = if desc.is_supported(kind) {
+                if available {
+                    "supported"
+                } else {
+                    "unavailable"
+                }
+            } else {
+                "unsupported"
             };
-            (v.to_owned(), json!(state))
+            (desc.verb.to_owned(), json!(state))
         })
         .collect();
     Value::Object(map)
 }
 
+fn provider_delivery_state_max_json(kind: TerminalBackendKind) -> Value {
+    let map: Map<String, Value> = TERMINAL_VERB_DESCRIPTORS
+        .iter()
+        .filter_map(|desc| {
+            desc.delivery_max(kind)
+                .map(|max| (desc.verb.to_owned(), json!(max)))
+        })
+        .collect();
+    Value::Object(map)
+}
+
+pub(crate) fn method_delivery_state_max_json(method: &str) -> Option<Value> {
+    let desc = TERMINAL_VERB_DESCRIPTORS
+        .iter()
+        .find(|desc| desc.method == method)?;
+    let map: Map<String, Value> = [
+        TerminalBackendKind::Core,
+        TerminalBackendKind::Tui,
+        TerminalBackendKind::Tmux,
+        TerminalBackendKind::Rex,
+        TerminalBackendKind::Pty,
+    ]
+    .into_iter()
+    .filter(|kind| *kind != TerminalBackendKind::Pty || pty_terminal::SUPPORTED)
+    .filter_map(|kind| {
+        desc.delivery_max(kind)
+            .map(|max| (provider_kind_str(kind).to_owned(), json!(max)))
+    })
+    .collect();
+    (!map.is_empty()).then_some(Value::Object(map))
+}
+
+/// Non-intrusive provider capability and `delivery_state_max` summary for
+/// `herdr_inspect` (`terminal_providers: true`), derived from the same
+/// `TERMINAL_VERB_DESCRIPTORS` table as `terminal.list` and `herdr_methods`.
+pub(crate) fn project_terminal_providers_summary(
+    admitted_config: Option<&AdmittedBackendConfig>,
+    backend: crate::config::RuntimeBackend,
+) -> Value {
+    // The built-in PTY row carries live endpoint identity/generation, so it is
+    // collected from the inventory rather than the registered-provider config
+    // and stays visible even when that config cannot be loaded.
+    let mut providers = pty_provider_rows();
+    let Ok(config) = load_config(admitted_config) else {
+        return Value::Array(providers);
+    };
+    let builtin_enabled = backend != crate::config::RuntimeBackend::None;
+    let mut rows: Vec<(TerminalBackendKind, String, bool)> = vec![
+        (
+            TerminalBackendKind::Core,
+            CORE_BUILTIN_ALIAS.to_owned(),
+            builtin_enabled,
+        ),
+        (
+            TerminalBackendKind::Tui,
+            TUI_BUILTIN_ALIAS.to_owned(),
+            builtin_enabled,
+        ),
+    ];
+    for alias in config.terminals.tmux.keys() {
+        rows.push((TerminalBackendKind::Tmux, alias.clone(), true));
+    }
+    for alias in config.terminals.rex.keys() {
+        rows.push((TerminalBackendKind::Rex, alias.clone(), true));
+    }
+    rows.sort_by(|a, b| {
+        provider_kind_str(a.0)
+            .cmp(provider_kind_str(b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    providers.extend(rows.into_iter().map(|(kind, instance, enabled)| {
+        json!({
+            "kind": provider_kind_str(kind),
+            "instance": instance,
+            "enabled": enabled,
+            "capabilities": provider_capabilities_json(kind, enabled),
+            "delivery_state_max": provider_delivery_state_max_json(kind),
+        })
+    }));
+    providers.sort_by(|a, b| {
+        a["kind"]
+            .as_str()
+            .cmp(&b["kind"].as_str())
+            .then_with(|| a["instance"].as_str().cmp(&b["instance"].as_str()))
+    });
+    Value::Array(providers)
+}
+
+fn pty_provider_rows() -> Vec<Value> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut inventory = ProviderInventory::new(1);
+        match pty_terminal::endpoint() {
+            Ok((identity, generation)) => inventory.ok(
+                TerminalBackendKind::Pty,
+                pty_terminal::ALIAS,
+                Some(identity),
+                Some(generation),
+            ),
+            Err(err) => inventory.err(
+                TerminalBackendKind::Pty,
+                pty_terminal::ALIAS,
+                None,
+                None,
+                err.code,
+            ),
+        }
+        inventory.into_json(
+            &CoreEndpointConfig::Disabled,
+            &TuiEndpointConfig::Disabled,
+            TerminalReadAccess::LoopbackUnrestricted,
+            Some(pty_terminal::ALIAS),
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    Vec::new()
+}
+
+/// The `herdr_mcp.terminal.*` methods this provider serves, derived from the
+/// same `TERMINAL_VERB_DESCRIPTORS` table as the capability projections.
+pub(crate) fn provider_methods(kind: TerminalBackendKind) -> Vec<&'static str> {
+    TERMINAL_VERB_DESCRIPTORS
+        .iter()
+        .filter(|desc| desc.is_supported(kind))
+        .map(|desc| desc.method)
+        .collect()
+}
+
 pub(crate) fn provider_supports(kind: TerminalBackendKind, capability: &str) -> bool {
-    provider_capabilities_json(kind, true).get(capability) == Some(&json!("supported"))
+    TERMINAL_VERB_DESCRIPTORS
+        .iter()
+        .find(|desc| desc.verb == capability)
+        .is_some_and(|desc| desc.is_supported(kind))
 }
 
 struct ProviderEntry {
@@ -234,46 +487,18 @@ impl ProviderInventory {
                     "generation": e.generation,
                     "capabilities": provider_capabilities_json(e.kind, available),
                 });
+                // A PTY row reports its delivery limits only while the provider is
+                // actually available; every other provider always reports them.
+                if e.kind != TerminalBackendKind::Pty || available {
+                    obj["delivery_state_max"] = provider_delivery_state_max_json(e.kind);
+                }
                 if let Some(detected) = e.detected {
                     obj["detected"] = json!(detected);
-                }
-                if e.kind == TerminalBackendKind::Pty && available {
-                    obj["delivery_state_max"] = json!({"run":"delivered", "send":"delivered", "keys":"delivered", "kill":"delivered"});
                 }
                 obj
             })
             .collect()
     }
-}
-
-pub(crate) fn pty_provider_summary() -> Value {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let mut inventory = ProviderInventory::new(1);
-        match pty_terminal::endpoint() {
-            Ok((identity, generation)) => inventory.ok(
-                TerminalBackendKind::Pty,
-                pty_terminal::ALIAS,
-                Some(identity),
-                Some(generation),
-            ),
-            Err(err) => inventory.err(
-                TerminalBackendKind::Pty,
-                pty_terminal::ALIAS,
-                None,
-                None,
-                err.code,
-            ),
-        }
-        json!(inventory.into_json(
-            &CoreEndpointConfig::Disabled,
-            &TuiEndpointConfig::Disabled,
-            TerminalReadAccess::LoopbackUnrestricted,
-            Some(pty_terminal::ALIAS)
-        ))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    json!([])
 }
 
 /// Runtime tag for a routed response: the backend that actually answered, or
@@ -1243,7 +1468,7 @@ pub fn terminal_namespace_call_for_caller_with_backend(
             );
         }
         if crate::progressive_skills::is_terminal_relay_write_method(method) {
-            return terminal_write_call(admitted_config, backend, method, params);
+            return terminal_write_call(admitted_config, backend, method, params, true);
         }
         return terminal_remote_caller_refusal(method);
     }
@@ -1251,7 +1476,7 @@ pub fn terminal_namespace_call_for_caller_with_backend(
         return terminal_readonly_call_for_caller(admitted_config, backend, method, params, false);
     }
     if crate::progressive_skills::is_terminal_write_method(method) {
-        return terminal_write_call(admitted_config, backend, method, params);
+        return terminal_write_call(admitted_config, backend, method, params, false);
     }
     terminal_write_refusal(method)
 }
@@ -1279,8 +1504,37 @@ fn resolve_tmux_binary_for_write() -> Result<std::path::PathBuf, TmuxError> {
     resolve_tmux_binary()
 }
 
+/// Server-side unified delivery settlement applied once at the write router exit.
+/// Ensures `accepted` never reports `ok: true` or `retryable: true`, and
+/// `unknown` / `not_delivered` never report `ok: true`.
+fn settle_write_outcome(method: &str, mut response: Value) -> Value {
+    let Some(obj) = response.as_object_mut() else {
+        return response;
+    };
+    obj.entry("method".to_owned())
+        .or_insert_with(|| json!(method));
+    match obj.get("delivery_state").and_then(Value::as_str) {
+        Some("accepted") => {
+            obj.insert("ok".to_owned(), json!(false));
+            obj.insert("code".to_owned(), json!("delivery_accepted"));
+            obj.insert("retryable".to_owned(), json!(false));
+            obj.insert("fallback_allowed".to_owned(), json!(false));
+        }
+        Some("unknown") | Some("delivery_unknown") => {
+            obj.insert("ok".to_owned(), json!(false));
+            obj.insert("retryable".to_owned(), json!(false));
+            obj.insert("fallback_allowed".to_owned(), json!(false));
+        }
+        Some("not_delivered") => {
+            obj.insert("ok".to_owned(), json!(false));
+        }
+        _ => {}
+    }
+    response
+}
+
 /// Receipt-gated write entrypoint for `herdr_mcp.terminal.{run,send,keys,kill}`
-/// (Core in B4, Rex `run`/`send` in B5, tmux `run`/`send`/`keys`/`kill` in B7).
+/// (Core in B4, Rex `run`/`send`/`keys` in B5/PAR2, tmux `run`/`send`/`keys`/`kill` in B7).
 /// Other backends and bare calls without an explicit selector fail closed with
 /// `write_refused` before touching any backend or state store.
 fn terminal_write_call(
@@ -1288,6 +1542,18 @@ fn terminal_write_call(
     backend: Option<crate::config::RuntimeBackend>,
     method: &str,
     params: &Value,
+    is_remote_caller: bool,
+) -> Value {
+    let raw = terminal_write_call_inner(admitted_config, backend, method, params, is_remote_caller);
+    settle_write_outcome(method, raw)
+}
+
+fn terminal_write_call_inner(
+    admitted_config: Option<&AdmittedBackendConfig>,
+    backend: Option<crate::config::RuntimeBackend>,
+    method: &str,
+    params: &Value,
+    is_remote_caller: bool,
 ) -> Value {
     let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
     let Some(object) = params.as_object() else {
@@ -1418,20 +1684,24 @@ fn terminal_write_call(
             }
         }
         Ok(SingleRoute::Rex(_)) => {
-            if method != TERMINAL_SEND_METHOD {
+            if !matches!(method, TERMINAL_SEND_METHOD | TERMINAL_KEYS_METHOD) {
                 return terminal_write_refusal(method);
             }
-            // Rex has no `if` conditional-send primitive: require an explicit
-            // `backend_instance` selector so unconditional writes are never
-            // routed implicitly.
+            if is_remote_caller && method == TERMINAL_KEYS_METHOD {
+                return terminal_remote_caller_refusal(method);
+            }
+            // Rex writes require an explicit `backend_instance` selector so
+            // unconditional writes are never routed implicitly across endpoints.
             let explicit_alias = match optional_endpoint_alias(object, "backend_instance") {
                 Ok(Some(alias)) => alias,
                 Ok(None) => {
-                    return rex_terminal::RexWriteError::not_sent(
-                        "invalid_params",
-                        "herdr_mcp.terminal.send on Rex is unconditional (no 'if' equivalent) and requires an explicit 'backend_instance' selector",
-                    )
-                    .into_json(method);
+                    let msg = if method == TERMINAL_SEND_METHOD {
+                        "herdr_mcp.terminal.send on Rex is unconditional (no 'if' equivalent) and requires an explicit 'backend_instance' selector"
+                    } else {
+                        "herdr_mcp.terminal.keys on Rex requires an explicit 'backend_instance' selector"
+                    };
+                    return rex_terminal::RexWriteError::not_sent("invalid_params", msg)
+                        .into_json(method);
                 }
                 Err(err) => return router_error_json(method, err.code, err.message),
             };
@@ -1448,7 +1718,11 @@ fn terminal_write_call(
                 Ok(endpoint) => endpoint,
                 Err(err) => return router_error_json(method, err.code, err.message),
             };
-            rex_terminal::handle_send(&endpoint, object, deadline)
+            match method {
+                TERMINAL_SEND_METHOD => rex_terminal::handle_send(&endpoint, object, deadline),
+                TERMINAL_KEYS_METHOD => rex_terminal::handle_keys(&endpoint, object, deadline),
+                _ => terminal_write_refusal(method),
+            }
         }
         Ok(SingleRoute::Tmux) => {
             let tmux_bin = match resolve_tmux_binary_for_write() {
@@ -1522,7 +1796,7 @@ fn terminal_write_call(
             err.into_json(method)
         }
         Err(err)
-            if method == TERMINAL_SEND_METHOD
+            if matches!(method, TERMINAL_SEND_METHOD | TERMINAL_KEYS_METHOD)
                 && err.code == "ambiguous_endpoint"
                 && object.get("backend_instance").is_none_or(Value::is_null)
                 && (object
@@ -1534,11 +1808,12 @@ fn terminal_write_call(
                         .and_then(Value::as_str)
                         .is_some_and(|r| r.starts_with("rex_ref_v1|"))) =>
         {
-            rex_terminal::RexWriteError::not_sent(
-                "invalid_params",
-                "herdr_mcp.terminal.send on Rex is unconditional (no 'if' equivalent) and requires an explicit 'backend_instance' selector",
-            )
-            .into_json(method)
+            let msg = if method == TERMINAL_SEND_METHOD {
+                "herdr_mcp.terminal.send on Rex is unconditional (no 'if' equivalent) and requires an explicit 'backend_instance' selector"
+            } else {
+                "herdr_mcp.terminal.keys on Rex requires an explicit 'backend_instance' selector"
+            };
+            rex_terminal::RexWriteError::not_sent("invalid_params", msg).into_json(method)
         }
         Err(_) => terminal_write_refusal(method),
     }
@@ -1563,7 +1838,7 @@ pub fn terminal_write_refusal(method: &str) -> Value {
         "fallback_allowed": false,
         "delivery_state": "not_delivered",
         "retryable": false,
-        "message": format!("terminal writes are open only for runtime-created Core terminals (terminal.run/send/keys), Rex blocks (terminal.run/send), and tmux panes (terminal.run/send/keys/kill) bound to a durable creation receipt; refusing '{sanitized}'. Other backends and write verbs (keys on Rex, kill on non-tmux, input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
+        "message": format!("terminal writes are open only for runtime-created Core terminals (terminal.run/send/keys/kill), Rex blocks (terminal.run/send/keys), and tmux panes (terminal.run/send/keys/kill) bound to a durable creation receipt; refusing '{sanitized}'. Other backends and write verbs (kill on Rex/TUI, input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
         "incomplete": false,
         "deadline_exceeded": false,
         "capabilities": capabilities_json(),
@@ -9060,10 +9335,14 @@ mod tests {
         drop_on_create: bool,
         drop_on_write: bool,
         bad_request_on_write: bool,
+        drop_on_key_frame: Option<usize>,
+        not_found_on_key_frame: Option<usize>,
         write_calls: usize,
         paste_calls: usize,
+        key_calls: usize,
         last_written_text: Option<String>,
         last_pasted_text: Option<String>,
+        recorded_key_events: Vec<Value>,
         last_create_payload: Option<Value>,
     }
 
@@ -9083,10 +9362,14 @@ mod tests {
                 drop_on_create: false,
                 drop_on_write: false,
                 bad_request_on_write: false,
+                drop_on_key_frame: None,
+                not_found_on_key_frame: None,
                 write_calls: 0,
                 paste_calls: 0,
+                key_calls: 0,
                 last_written_text: None,
                 last_pasted_text: None,
+                recorded_key_events: Vec::new(),
                 last_create_payload: None,
             }
         }
@@ -9279,6 +9562,21 @@ mod tests {
                                     .and_then(Value::as_str)
                                     .unwrap_or_default();
                                 st.last_pasted_text = Some(text.to_owned());
+                                Responder::payload(json!({}))
+                            } else if event_type == "key" {
+                                let idx = st.key_calls;
+                                st.key_calls += 1;
+                                st.recorded_key_events.push(payload.clone());
+                                if st.drop_on_key_frame == Some(idx) {
+                                    return Responder::DropConnection;
+                                }
+                                if st.not_found_on_key_frame == Some(idx) {
+                                    return Responder::error(
+                                        "not_found",
+                                        404,
+                                        "simulated key target gone",
+                                    );
+                                }
                                 Responder::payload(json!({}))
                             } else {
                                 Responder::error("bad_request", 400, "unexpected event type")
@@ -9548,6 +9846,7 @@ mod tests {
             TERMINAL_SEARCH_METHOD,
             TERMINAL_RUN_METHOD,
             TERMINAL_SEND_METHOD,
+            TERMINAL_KEYS_METHOD,
         ] {
             let row = method_row(servable_method);
             assert_eq!(row["servable"], json!(true), "{servable_method}: {row}");
@@ -9557,20 +9856,23 @@ mod tests {
                 "{servable_method}: {row}"
             );
         }
-        for unsupported_method in [TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD] {
-            let row = method_row(unsupported_method);
-            // Rex alone never supports keys/kill; the built-in PTY provider does.
-            assert_eq!(
-                row["servable"],
-                json!(crate::pty_terminal::SUPPORTED),
-                "{unsupported_method}: {row}"
-            );
-            assert_eq!(
-                row["blocked_on_backend"],
-                json!(!crate::pty_terminal::SUPPORTED),
-                "{unsupported_method}: {row}"
-            );
-        }
+        // `keys` settles at `accepted` on the registered Rex endpoint (PAR2).
+        assert_eq!(
+            method_row(TERMINAL_KEYS_METHOD)["delivery_state_max"]["rex"],
+            json!("accepted")
+        );
+        // Rex alone never serves `kill`; only the built-in PTY provider does.
+        let kill_row = method_row(TERMINAL_KILL_METHOD);
+        assert_eq!(
+            kill_row["servable"],
+            json!(crate::pty_terminal::SUPPORTED),
+            "{kill_row}"
+        );
+        assert_eq!(
+            kill_row["blocked_on_backend"],
+            json!(!crate::pty_terminal::SUPPORTED),
+            "{kill_row}"
+        );
 
         // 4. Legacy pane tools stay on the `none` refusal through the public tool.
         let legacy = call(6, "herdr_prompt", json!({"target": "pi", "text": "hi"}));
@@ -9617,8 +9919,12 @@ mod tests {
             TERMINAL_SEND_METHOD,
             Some(&rex_only)
         ));
-        assert!(!crate::runtime_adapter::none_terminal_method_servable(
+        assert!(crate::runtime_adapter::none_terminal_method_servable(
             TERMINAL_KEYS_METHOD,
+            Some(&rex_only)
+        ));
+        assert!(!crate::runtime_adapter::none_terminal_method_servable(
+            TERMINAL_KILL_METHOD,
             Some(&rex_only)
         ));
         rex_only
@@ -9847,7 +10153,7 @@ mod tests {
             "verification and write must happen on ONE single attach connection"
         );
 
-        // 3. Paste mode (`block.event` paste) on the same attach connection -> `sent`.
+        // 3. Paste mode (`block.event` paste) on the same attach connection -> `accepted`.
         let before_paste = server.received.lock().unwrap().len();
         let pasted = terminal_namespace_call(
             Some(&admitted),
@@ -9859,9 +10165,12 @@ mod tests {
                 "mode": "paste",
             }),
         );
-        assert_eq!(pasted["ok"], json!(true), "{pasted}");
-        assert_eq!(pasted["delivery_state"], json!("delivered"));
-        assert_eq!(pasted["receipt_state"], json!("sent"));
+        assert_eq!(pasted["ok"], json!(false), "{pasted}");
+        assert_eq!(pasted["code"], json!("delivery_accepted"), "{pasted}");
+        assert_eq!(pasted["retryable"], json!(false), "{pasted}");
+        assert_eq!(pasted["delivery_state"], json!("accepted"));
+        assert_eq!(pasted["receipt_state"], json!("accepted"));
+        assert_eq!(pasted["bytes_written"], json!(null));
         assert_eq!(pasted["mode"], json!("paste"));
         let paste_frames = b5_frame_kinds(&server.received.lock().unwrap()[before_paste..]);
         assert_eq!(
@@ -9922,18 +10231,17 @@ mod tests {
         assert_eq!(esc_text["code"], json!("invalid_params"));
         assert_eq!(esc_text["receipt_state"], json!("not_sent"));
 
-        let rex_keys = terminal_namespace_call(
+        let rex_kill = terminal_namespace_call(
             Some(&admitted),
-            TERMINAL_KEYS_METHOD,
+            TERMINAL_KILL_METHOD,
             &json!({
                 "backend_instance": "rex-work",
                 "terminal_ref": terminal_ref,
-                "keys": ["a"],
             }),
         );
-        assert_eq!(rex_keys["ok"], json!(false), "{rex_keys}");
-        assert_eq!(rex_keys["code"], json!("write_refused"));
-        assert_eq!(rex_keys["delivery_state"], json!("not_delivered"));
+        assert_eq!(rex_kill["ok"], json!(false), "{rex_kill}");
+        assert_eq!(rex_kill["code"], json!("write_refused"));
+        assert_eq!(rex_kill["delivery_state"], json!("not_delivered"));
 
         {
             let _ro_on = crate::test_env::readonly(true);
@@ -11820,7 +12128,7 @@ mod tests {
         );
         assert_eq!(
             providers[1]["capabilities"],
-            json!({"list": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "unsupported", "kill": "unsupported"})
+            json!({"list": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "unsupported"})
         );
         assert_eq!(
             providers[2]["capabilities"],
@@ -11976,7 +12284,7 @@ mod tests {
         assert!(dead_provider["generation"].is_null());
         assert_eq!(
             dead_provider["capabilities"],
-            json!({"list": "unavailable", "read": "unavailable", "search": "unavailable", "run": "unavailable", "send": "unavailable", "keys": "unsupported", "kill": "unsupported"})
+            json!({"list": "unavailable", "read": "unavailable", "search": "unavailable", "run": "unavailable", "send": "unavailable", "keys": "unavailable", "kill": "unsupported"})
         );
 
         let disabled_list = terminal_readonly_list_for_cli(
@@ -13597,6 +13905,549 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let _ = core_srv.join();
         let _ = rex_srv.join();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r15_par2_rex_keys_main_path_ack_accepted_and_projections_consistent() {
+        use std::sync::{Arc, Mutex};
+
+        let _env_guard = crate::test_env::lock();
+        let state = Arc::new(Mutex::new(B5MockRexState::new()));
+        let server = b5_start_stateful_mock_rex(Arc::clone(&state)).await;
+        let (root, admitted, state_dir, work_dir) = b5_setup_env(
+            "par2-main",
+            "rex-work",
+            &server.socket_path,
+            crate::config::RuntimeBackend::Tui,
+        );
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        let store = Arc::new(Mutex::new(
+            crate::state_store::StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        let client = crate::herdr::HerdrClient::detached();
+        let cache = crate::state_cache::EventCache::detached();
+        let exec = crate::exec_sessions::ExecRegistry::new(root.join("exec")).unwrap();
+        let prompt = crate::prompt::PromptRegistry::with_store_only(Arc::clone(&store));
+        let skill = crate::skill::SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let ctx = mp3a_make_context(
+            &admitted,
+            &store,
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &backend,
+            "dev_par2_main",
+        );
+
+        let created = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_RUN_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "argv": ["/bin/sh", "-c", "sleep 5"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            Some("par2-run-1"),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(created["delivery_state"], json!("delivered"), "{created}");
+        let terminal_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+
+        // 1. Rex `terminal.keys` full ACK -> `accepted`, ok=false, retryable=false, durable ledger settled as `accepted`.
+        let before_keys = server.received.lock().unwrap().len();
+        let keys_resp = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KEYS_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+                "keys": ["a", "enter"],
+                "allow_submit": true,
+            }),
+            Some("par2-keys-1"),
+        );
+        assert_eq!(keys_resp["ok"], json!(false), "{keys_resp}");
+        assert_eq!(keys_resp["code"], json!("delivery_accepted"), "{keys_resp}");
+        assert_eq!(
+            keys_resp["delivery_state"],
+            json!("accepted"),
+            "{keys_resp}"
+        );
+        assert_eq!(keys_resp["receipt_state"], json!("accepted"), "{keys_resp}");
+        assert_eq!(keys_resp["retryable"], json!(false), "{keys_resp}");
+        assert_eq!(keys_resp["fallback_allowed"], json!(false), "{keys_resp}");
+        assert_eq!(keys_resp["keys_sent"], json!(2), "{keys_resp}");
+        assert_eq!(keys_resp["frames_acked"], json!(4), "{keys_resp}");
+        assert_eq!(
+            keys_resp["safe_retry_mode"],
+            json!("inspect_before_retry"),
+            "{keys_resp}"
+        );
+        assert_eq!(
+            b5_frame_kinds(&server.received.lock().unwrap()[before_keys..]),
+            vec![
+                "hello",
+                "server.status",
+                "session.attach_all",
+                "session.list_blocks",
+                "block.event",
+                "block.event",
+                "block.event",
+                "block.event",
+            ]
+        );
+        let recorded = state.lock().unwrap().recorded_key_events.clone();
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded[0]["event"]["payload"]["key"], json!("key_a"));
+        assert_eq!(recorded[0]["event"]["payload"]["action"], json!("press"));
+        assert_eq!(recorded[1]["event"]["payload"]["action"], json!("release"));
+        assert_eq!(recorded[2]["event"]["payload"]["key"], json!("enter"));
+        assert_eq!(recorded[2]["event"]["payload"]["action"], json!("press"));
+        assert_eq!(recorded[3]["event"]["payload"]["action"], json!("release"));
+
+        // 2. Same-key replay sends zero network frames and preserves `accepted` (distinct from `unknown`).
+        let frames_before_replay = server.received.lock().unwrap().len();
+        let replay = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KEYS_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+                "keys": ["a", "enter"],
+                "allow_submit": true,
+            }),
+            Some("par2-keys-1"),
+        );
+        assert_eq!(server.received.lock().unwrap().len(), frames_before_replay);
+        assert_eq!(replay["ok"], json!(false), "{replay}");
+        assert_eq!(replay["code"], json!("delivery_accepted"), "{replay}");
+        assert_eq!(replay["delivery_state"], json!("accepted"), "{replay}");
+        assert_eq!(replay["state"], json!("accepted"), "{replay}");
+        assert_eq!(replay["deduplicated"], json!(true), "{replay}");
+        assert_eq!(replay["retryable"], json!(false), "{replay}");
+
+        // 3. `request.status` preserves `accepted` vs `unknown`.
+        let status = mp3a_herdr_call(
+            &ctx,
+            crate::progressive_skills::REQUEST_STATUS_METHOD,
+            json!({ "client_request_id": "par2-keys-1" }),
+            None,
+        );
+        assert_eq!(status["ok"], json!(true), "{status}");
+        assert_eq!(status["found"], json!(true), "{status}");
+        assert_eq!(status["durable"], json!(true), "{status}");
+        assert_eq!(status["state"], json!("accepted"), "{status}");
+        assert_eq!(status["delivery_state"], json!("accepted"), "{status}");
+        assert_eq!(
+            status["result"]["code"],
+            json!("delivery_accepted"),
+            "{status}"
+        );
+
+        // 4. Ledger classifier settles `accepted` and `unknown` BEFORE `ok:true -> applied`.
+        assert_eq!(
+            crate::request_ledger::classify_result_state(&json!({
+                "ok": true,
+                "delivery_state": "accepted",
+            })),
+            crate::request_ledger::RequestLedgerState::Accepted
+        );
+        assert_eq!(
+            crate::request_ledger::classify_result_state(&json!({
+                "ok": true,
+                "delivery_state": "unknown",
+            })),
+            crate::request_ledger::RequestLedgerState::Unknown
+        );
+
+        // 5. All three projections (`terminal.list`, `herdr_methods`, `herdr_inspect`) match.
+        let listed = mp3a_herdr_call(&ctx, TERMINAL_LIST_METHOD, json!({}), None);
+        let rex_provider = listed["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["instance"] == json!("rex-work"))
+            .unwrap();
+        assert_eq!(rex_provider["capabilities"]["keys"], json!("supported"));
+        assert_eq!(
+            rex_provider["delivery_state_max"]["keys"],
+            json!("accepted")
+        );
+
+        let call_tool =
+            |tool: &str, args: Value, caller: &crate::mcp::RuntimeContext<'_>| -> Value {
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                });
+                let resp = crate::mcp::handle(&req, caller).unwrap();
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap()
+            };
+        let methods = call_tool("herdr_methods", json!({ "query": "terminal.keys" }), &ctx);
+        let keys_schema = methods["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["method"] == json!(TERMINAL_KEYS_METHOD))
+            .unwrap();
+        assert_eq!(keys_schema["delivery_state_max"]["rex"], json!("accepted"));
+        assert_eq!(
+            keys_schema["delivery_state_max"]["herdr-core"],
+            json!("delivered")
+        );
+        assert_eq!(
+            keys_schema["delivery_state_max"]["tmux"],
+            json!("delivered")
+        );
+
+        let inspect_default = call_tool("herdr_inspect", json!({}), &ctx);
+        assert!(inspect_default.get("terminal_providers").is_none());
+        let remote_ctx = crate::mcp::RuntimeContext {
+            caller_transport_is_relay: true,
+            ..ctx
+        };
+        let inspect_remote = call_tool(
+            "herdr_inspect",
+            json!({ "terminal_providers": true }),
+            &remote_ctx,
+        );
+        assert!(inspect_remote.get("terminal_providers").is_none());
+
+        let inspect_local = call_tool("herdr_inspect", json!({ "terminal_providers": true }), &ctx);
+        let inspect_rex = inspect_local["terminal_providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["instance"] == json!("rex-work"))
+            .unwrap();
+        assert_eq!(inspect_rex["capabilities"]["keys"], json!("supported"));
+        assert_eq!(inspect_rex["delivery_state_max"]["keys"], json!("accepted"));
+
+        // 6. The built-in PTY provider comes from the same table as every other
+        //    provider: `get` exists only for PTY, and its write limits are the
+        //    table's `delivered`. This test is `#[cfg(unix)]`, so the platform
+        //    gate is asserted explicitly rather than assumed.
+        let pty_row = |rows: &Value| -> Option<Value> {
+            rows.as_array()
+                .expect("provider rows")
+                .iter()
+                .find(|p| p["instance"] == json!(crate::pty_terminal::ALIAS))
+                .cloned()
+        };
+        if crate::pty_terminal::SUPPORTED {
+            let listed_pty = pty_row(&listed["providers"]).expect("pty row in terminal.list");
+            let inspect_pty =
+                pty_row(&inspect_local["terminal_providers"]).expect("pty row in herdr_inspect");
+            for row in [&listed_pty, &inspect_pty] {
+                assert_eq!(row["kind"], json!("pty"), "{row}");
+                for verb in ["get", "keys", "kill", "run", "send"] {
+                    assert_eq!(
+                        row["capabilities"][verb],
+                        json!("supported"),
+                        "{verb}: {row}"
+                    );
+                }
+                for verb in ["run", "send", "keys", "kill"] {
+                    assert_eq!(
+                        row["delivery_state_max"][verb],
+                        json!("delivered"),
+                        "{verb}: {row}"
+                    );
+                }
+                assert!(
+                    row["delivery_state_max"].get("get").is_none(),
+                    "read verb must not carry a delivery limit: {row}"
+                );
+            }
+            // Both projections describe the same live PTY endpoint.
+            assert_eq!(
+                listed_pty["endpoint_identity"],
+                inspect_pty["endpoint_identity"]
+            );
+            assert_eq!(listed_pty["generation"], inspect_pty["generation"]);
+            // `herdr_methods` carries the PTY limit for the same verb.
+            assert_eq!(keys_schema["delivery_state_max"]["pty"], json!("delivered"));
+            let get_schema = crate::progressive_skills::local_method_schemas("terminal.get")
+                .into_iter()
+                .find(|s| s["method"] == json!(crate::progressive_skills::TERMINAL_GET_METHOD))
+                .expect("terminal.get schema on supported platforms");
+            assert!(
+                get_schema.get("delivery_state_max").is_none(),
+                "{get_schema}"
+            );
+        } else {
+            // Unsupported platforms expose neither the PTY row nor the schema.
+            assert!(pty_row(&listed["providers"]).is_none(), "{listed}");
+            assert!(
+                pty_row(&inspect_local["terminal_providers"]).is_none(),
+                "{inspect_local}"
+            );
+            assert!(
+                crate::progressive_skills::local_method_schemas("terminal.get").is_empty(),
+                "terminal.get must not be advertised without the PTY provider"
+            );
+        }
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r15_par2_rex_keys_failure_path_dropped_response_unknown_no_next_frame_or_replay() {
+        use std::sync::{Arc, Mutex};
+
+        let _env_guard = crate::test_env::lock();
+        let state = Arc::new(Mutex::new(B5MockRexState::new()));
+        let server = b5_start_stateful_mock_rex(Arc::clone(&state)).await;
+        let (root, admitted, state_dir, work_dir) = b5_setup_env(
+            "par2-fail",
+            "rex-work",
+            &server.socket_path,
+            crate::config::RuntimeBackend::Tui,
+        );
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        let store = Arc::new(Mutex::new(
+            crate::state_store::StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        let client = crate::herdr::HerdrClient::detached();
+        let cache = crate::state_cache::EventCache::detached();
+        let exec = crate::exec_sessions::ExecRegistry::new(root.join("exec")).unwrap();
+        let prompt = crate::prompt::PromptRegistry::with_store_only(Arc::clone(&store));
+        let skill = crate::skill::SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let ctx = mp3a_make_context(
+            &admitted,
+            &store,
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &backend,
+            "dev_par2_fail",
+        );
+
+        let created = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_RUN_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "argv": ["/bin/sh", "-c", "sleep 5"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            Some("par2-fail-run-1"),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let terminal_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+
+        // 1. Pre-send refusals touch zero network frames: missing client_request_id,
+        //    missing allow_submit/allow_interrupt, missing backend_instance, and
+        //    remote/relay caller targeting Rex `terminal.keys`.
+        let frames_before_pre_refusals = server.received.lock().unwrap().len();
+        let missing_key = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KEYS_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+                "keys": ["a"],
+            }),
+            None,
+        );
+        assert_eq!(missing_key["code"], json!("invalid_params"));
+        assert_eq!(missing_key["delivery_state"], json!("not_delivered"));
+
+        let missing_submit = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KEYS_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+                "keys": ["enter"],
+            }),
+            Some("par2-no-submit"),
+        );
+        assert_eq!(
+            missing_submit["code"],
+            json!("submit_key_authorization_required")
+        );
+
+        let missing_interrupt = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KEYS_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+                "keys": ["ctrl+c"],
+            }),
+            Some("par2-no-int"),
+        );
+        assert_eq!(
+            missing_interrupt["code"],
+            json!("interrupt_key_authorization_required")
+        );
+
+        let missing_instance = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KEYS_METHOD,
+            json!({
+                "terminal_ref": terminal_ref,
+                "keys": ["a"],
+            }),
+            Some("par2-no-inst"),
+        );
+        assert_eq!(missing_instance["code"], json!("invalid_params"));
+
+        let relay_ctx = crate::mcp::RuntimeContext {
+            caller_transport_is_relay: true,
+            ..ctx
+        };
+        let relay_refused = mp3a_herdr_call(
+            &relay_ctx,
+            TERMINAL_KEYS_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+                "keys": ["a"],
+            }),
+            Some("par2-relay-keys"),
+        );
+        assert_eq!(relay_refused["code"], json!("local_loopback_required"));
+        assert_eq!(
+            server.received.lock().unwrap().len(),
+            frames_before_pre_refusals
+        );
+
+        // 2. Dropped response on frame 0 -> `unknown`, stops before sending next frame,
+        //    and same-key replay sends zero bytes with `delivery_unknown`.
+        state.lock().unwrap().drop_on_key_frame = Some(0);
+        let dropped = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KEYS_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+                "keys": ["a", "b"],
+            }),
+            Some("par2-keys-drop-1"),
+        );
+        assert_eq!(dropped["ok"], json!(false), "{dropped}");
+        assert_eq!(dropped["delivery_state"], json!("unknown"), "{dropped}");
+        assert_eq!(dropped["retryable"], json!(false), "{dropped}");
+        assert_eq!(
+            dropped["safe_retry_mode"],
+            json!("inspect_before_retry"),
+            "{dropped}"
+        );
+        assert_eq!(
+            state.lock().unwrap().recorded_key_events.len(),
+            1,
+            "must stop immediately after dropped frame 0 without sending release or key 'b'"
+        );
+
+        let frames_before_replay = server.received.lock().unwrap().len();
+        let drop_replay = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KEYS_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+                "keys": ["a", "b"],
+            }),
+            Some("par2-keys-drop-1"),
+        );
+        assert_eq!(server.received.lock().unwrap().len(), frames_before_replay);
+        assert_eq!(drop_replay["ok"], json!(false), "{drop_replay}");
+        assert_eq!(
+            drop_replay["code"],
+            json!("delivery_unknown"),
+            "{drop_replay}"
+        );
+        assert_eq!(drop_replay["state"], json!("unknown"), "{drop_replay}");
+
+        let drop_status = mp3a_herdr_call(
+            &ctx,
+            crate::progressive_skills::REQUEST_STATUS_METHOD,
+            json!({ "client_request_id": "par2-keys-drop-1" }),
+            None,
+        );
+        assert_eq!(drop_status["state"], json!("unknown"), "{drop_status}");
+        assert_eq!(
+            drop_status["delivery_state"],
+            json!("delivery_unknown"),
+            "{drop_status}"
+        );
+
+        // 3. Partial batch (frame 0 ACKed, frame 1 returns 404 not_found) -> `unknown`,
+        //    never sends frame 2+, and same-key replay sends zero bytes.
+        {
+            let mut st = state.lock().unwrap();
+            st.drop_on_key_frame = None;
+            st.key_calls = 0;
+            st.recorded_key_events.clear();
+            st.not_found_on_key_frame = Some(1);
+        }
+        let partial = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KEYS_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+                "keys": ["a", "b"],
+            }),
+            Some("par2-keys-partial-1"),
+        );
+        assert_eq!(partial["ok"], json!(false), "{partial}");
+        assert_eq!(partial["delivery_state"], json!("unknown"), "{partial}");
+        assert_eq!(partial["retryable"], json!(false), "{partial}");
+        assert_eq!(
+            state.lock().unwrap().recorded_key_events.len(),
+            2,
+            "must stop after frame 1 error without sending key 'b' frames"
+        );
+        let frames_before_partial_replay = server.received.lock().unwrap().len();
+        let partial_replay = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KEYS_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+                "keys": ["a", "b"],
+            }),
+            Some("par2-keys-partial-1"),
+        );
+        assert_eq!(
+            server.received.lock().unwrap().len(),
+            frames_before_partial_replay
+        );
+        assert_eq!(
+            partial_replay["code"],
+            json!("delivery_unknown"),
+            "{partial_replay}"
+        );
+
+        drop(server);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
