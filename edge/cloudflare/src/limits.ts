@@ -223,8 +223,17 @@ export function classifyOp(op: string): OpClass {
  * ambiguity. All terminal write/mutation verbs (`run`, `send`, `keys`, etc.)
  * and unknown `herdr_call` methods stay conservatively classified as
  * `mutating`.
+ *
+ * The `herdr_mcp.core.*` entries are the explicit observation namespace used by
+ * remote `hm status|ls|get|read`; the runtime classifies exactly these four as
+ * read-only (`mcp::is_read_only_client_request_method`). `core.terminals.send`
+ * and every other `core.*` verb stay `mutating`.
  */
 const READ_HERDR_CALL_METHODS: ReadonlySet<string> = new Set([
+  "herdr_mcp.core.status",
+  "herdr_mcp.core.terminals.list",
+  "herdr_mcp.core.terminals.get",
+  "herdr_mcp.core.terminals.read",
   "herdr_mcp.exec.wait",
   "pane.wait_for_output",
   "herdr_mcp.terminal.list",
