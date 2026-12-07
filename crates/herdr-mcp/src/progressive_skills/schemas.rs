@@ -1498,13 +1498,13 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Kill (clean up) a runtime-created tmux pane verified by durable creation receipt ({endpoint_identity, endpoint_generation, pane_id, pane_pid, op_id}). Verifies endpoint generation and pane identity atomically via 'if-shell -F' before 'kill-pane', refuses user panes (creation_receipt_missing), never touches other panes on the same socket, and marks the receipt reclaimed. Bare calls and other backends fail closed with write_refused. Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
+            "description": "Kill (clean up) a runtime-created Herdr Core terminal or tmux pane verified by durable creation receipt. Core verifies endpoint generation, requires a stable top-level 'client_request_id', confirms explicit state=finished for the exact address/created_ms without synthesizing success, reports already-finished targets without claiming a kill, and surfaces post-send I/O/EOF/timeout as unknown (retryable=false, never re-sent). tmux verifies endpoint generation and pane identity atomically via 'if-shell -F' before 'kill-pane'. Refuses user objects (creation_receipt_missing), bare calls, and other backends (write_refused). Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
                     "backend_instance": {"type": ["string", "null"], "maxLength": 64},
-                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'tmux:%<digits>' (human selectors are refused)."},
-                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Fresh generation-bound 'tmux_ref_v1|...' reference."},
+                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'core:<address>' or 'tmux:%<digits>' (human selectors are refused)."},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Fresh generation-bound 'core_ref_v1|...' or 'tmux_ref_v1|...' reference."},
                     "expected_generation": {"type": ["string", "null"], "maxLength": 256}
                 },
                 "required": [],

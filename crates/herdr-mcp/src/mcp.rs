@@ -1403,6 +1403,18 @@ fn herdr_call_accepts_expected_core_target(arguments: &Value) -> bool {
     false
 }
 
+fn is_core_terminal_kill_target(params: &Value) -> bool {
+    let Some(obj) = params.as_object() else {
+        return false;
+    };
+    let field = |k| obj.get(k).and_then(Value::as_str).map(str::trim);
+    field("backend_instance") == Some(crate::core_terminal::CORE_BUILTIN_ALIAS)
+        || field("target").is_some_and(|s| s.starts_with("core:"))
+        || field("terminal_ref")
+            .is_some_and(|s| s.starts_with(crate::core_terminal::CORE_REF_PREFIX))
+        || field("expected_generation").is_some_and(|s| s.starts_with("unix:"))
+}
+
 fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, String> {
     let raw_name = request
         .pointer("/params/name")
@@ -1684,6 +1696,25 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
                 );
             }
         }
+    }
+    if name == "herdr_call"
+        && arguments.get("method").and_then(Value::as_str)
+            == Some(crate::progressive_skills::TERMINAL_KILL_METHOD)
+        && is_core_terminal_kill_target(herdr_call_params.as_ref().unwrap_or(&Value::Null))
+    {
+        return Ok(tool_result(
+            json!({
+                "ok": false,
+                "code": "invalid_params",
+                "method": crate::progressive_skills::TERMINAL_KILL_METHOD,
+                "runtime": "core",
+                "retryable": false,
+                "delivery_state": "not_delivered",
+                "fallback_allowed": false,
+                "message": "herdr_mcp.terminal.kill on Core requires a stable top-level 'client_request_id' for request-ledger deduplication",
+            }),
+            true,
+        ));
     }
     // #1094 P0-a: the same durable `client_request_id` ledger guards the
     // first-class write tools — the contracts do not declare the field, so it

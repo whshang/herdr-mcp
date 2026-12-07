@@ -2192,6 +2192,32 @@ impl StateStore {
             .map_err(|error| format!("cannot commit operation ledger update: {error}"))
     }
 
+    pub fn transition_operation_ledger_phase(
+        &mut self,
+        op_id: &str,
+        kind: &str,
+        from_phase: &str,
+        to_phase: &str,
+        to_state: &str,
+        now_ms: i64,
+    ) -> Result<bool, String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot begin operation ledger phase transition: {error}"))?;
+        let changed = tx
+            .execute(
+                "UPDATE operations
+                 SET phase = ?4, state = ?5, updated_at = ?6
+                 WHERE op_id = ?1 AND kind = ?2 AND phase = ?3",
+                params![op_id, kind, from_phase, to_phase, to_state, now_ms],
+            )
+            .map_err(|error| format!("cannot transition operation ledger phase: {error}"))?;
+        tx.commit()
+            .map_err(|error| format!("cannot commit operation ledger phase transition: {error}"))?;
+        Ok(changed == 1)
+    }
+
     /// Write several ledger rows in **one** `IMMEDIATE` transaction.
     ///
     /// #332 B-1: a new steering record and the supersede updates of the records

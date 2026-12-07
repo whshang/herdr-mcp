@@ -159,6 +159,7 @@ pub(crate) fn capabilities_json() -> Value {
         "run": "supported",
         "send": "supported",
         "keys": "supported",
+        "kill": "supported",
         "send_keys": "unsupported",
         "send_text": "unsupported",
         "exec": "unsupported",
@@ -181,6 +182,7 @@ pub(crate) struct CoreTerminalRecord {
     pub(crate) name: Option<String>,
     pub(crate) title: String,
     pub(crate) state: String,
+    pub(crate) reason: Option<String>,
     pub(crate) cwd: Option<String>,
     pub(crate) pid: Option<u64>,
     pub(crate) rows: Option<u64>,
@@ -588,6 +590,7 @@ fn parse_terminal_record(raw: &Value) -> Result<CoreTerminalRecord, CoreError> {
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_owned(),
+        reason: obj.get("reason").and_then(Value::as_str).map(str::to_owned),
         cwd: obj.get("cwd").and_then(Value::as_str).map(str::to_owned),
         pid: obj.get("pid").and_then(Value::as_u64),
         rows: obj.get("rows").and_then(Value::as_u64),
@@ -1530,6 +1533,53 @@ pub(crate) fn mark_creation_receipt_reclaimed(
     })
 }
 
+fn set_receipt_phase(
+    store: &mut StateStore,
+    receipt: &CoreCreationReceipt,
+    from: &str,
+    to: &str,
+) -> Result<bool, String> {
+    let state = if to == "active" { "created" } else { to };
+    store.transition_operation_ledger_phase(
+        &receipt_row_id(&receipt.op_id),
+        CORE_CREATION_RECEIPT_KIND,
+        from,
+        to,
+        state,
+        now_epoch_ms_i64(),
+    )
+}
+
+fn find_creation_receipt_in_phases(
+    store: &StateStore,
+    core_id: &str,
+    address: &str,
+    created_ms: u64,
+    phases: &[&str],
+) -> Result<Option<(CoreCreationReceipt, String)>, String> {
+    for phase in phases {
+        for row in store.operation_ledgers_by_phase(CORE_CREATION_RECEIPT_KIND, phase)? {
+            let Some(receipt) = row
+                .result_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<CoreCreationReceipt>(raw).ok())
+            else {
+                continue;
+            };
+            if receipt.core_id == core_id
+                && receipt.address == address
+                && receipt.created_ms == created_ms
+            {
+                return Ok(Some((
+                    receipt,
+                    row.phase.unwrap_or_else(|| (*phase).to_owned()),
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Finds an active runtime creation receipt matching the exact live identity
 /// `(core_id, address, created_ms)`. Labels are never consulted.
 pub(crate) fn find_matching_creation_receipt(
@@ -1538,22 +1588,10 @@ pub(crate) fn find_matching_creation_receipt(
     address: &str,
     created_ms: u64,
 ) -> Result<Option<CoreCreationReceipt>, String> {
-    let rows = store.operation_ledgers_by_phase(CORE_CREATION_RECEIPT_KIND, "active")?;
-    for row in rows {
-        let Some(raw) = row.result_json.as_deref() else {
-            continue;
-        };
-        let Ok(receipt) = serde_json::from_str::<CoreCreationReceipt>(raw) else {
-            continue;
-        };
-        if receipt.core_id == core_id
-            && receipt.address == address
-            && receipt.created_ms == created_ms
-        {
-            return Ok(Some(receipt));
-        }
-    }
-    Ok(None)
+    Ok(
+        find_creation_receipt_in_phases(store, core_id, address, created_ms, &["active"])?
+            .map(|(receipt, _)| receipt),
+    )
 }
 
 /// Finds an active creation receipt linked to a `prompt.rs` task id and address.
@@ -1584,12 +1622,14 @@ pub(crate) fn list_runtime_core_ownership(
 ) -> Result<(BTreeSet<String>, Vec<crate::core_topology::SpawnGap>), String> {
     let mut addresses = BTreeSet::new();
     let mut gaps = Vec::new();
-    for row in store.operation_ledgers_by_phase(CORE_CREATION_RECEIPT_KIND, "active")? {
-        let Some(raw) = row.result_json.as_deref() else {
-            continue;
-        };
-        if let Ok(receipt) = serde_json::from_str::<CoreCreationReceipt>(raw) {
-            addresses.insert(receipt.address);
+    for phase in ["active", "kill_in_flight", "kill_unknown"] {
+        for row in store.operation_ledgers_by_phase(CORE_CREATION_RECEIPT_KIND, phase)? {
+            let Some(raw) = row.result_json.as_deref() else {
+                continue;
+            };
+            if let Ok(receipt) = serde_json::from_str::<CoreCreationReceipt>(raw) {
+                addresses.insert(receipt.address);
+            }
         }
     }
     for row in store.operation_ledgers_by_phase(CORE_SPAWN_GAP_KIND, "pending")? {
@@ -3157,9 +3197,73 @@ pub(crate) fn handle_keys(
 
 pub(crate) const CORE_TERMINAL_PUT_MAX_BYTES: usize = 8 * 1024 * 1024;
 
-/// Handles `hm kill` on a runtime-created Core terminal (B4 durable receipt
-/// required; user terminals and unreceipted terminals fail closed with
-/// `creation_receipt_missing` before any `terminal.kill` RPC).
+fn finish_kill_payload(
+    store: &mut StateStore,
+    resolved: &ResolvedCoreTarget,
+    receipt: &CoreCreationReceipt,
+    killed: bool,
+    already_reclaimed: bool,
+    raw: Option<&Value>,
+    message: Option<String>,
+) -> Value {
+    let reclaim = if already_reclaimed {
+        Ok(())
+    } else {
+        mark_creation_receipt_reclaimed(store, receipt)
+    };
+    let target = format!("core:{}", resolved.record.address);
+    let terminal_ref = resolved.record.terminal_ref(&resolved.info);
+    let object_generation = resolved
+        .record
+        .object_generation(&resolved.info.endpoint_identity);
+    let state = if raw.is_some() {
+        "finished"
+    } else {
+        resolved.record.state.as_str()
+    };
+    let reason = raw
+        .and_then(|v| v.get("reason"))
+        .and_then(Value::as_str)
+        .or(resolved.record.reason.as_deref());
+    let mut obj = json!({
+        "ok": killed, "method": TERMINAL_KILL_METHOD, "runtime": "core", "backend_kind": "core",
+        "backend_instance": CORE_BUILTIN_ALIAS,
+        "delivery_state": if killed { "delivered" } else { "not_delivered" },
+        "fallback_allowed": false, "retryable": false, "killed": killed, "already_finished": !killed,
+        "receipt_reclaimed": reclaim.is_ok(),
+        "endpoint_identity": resolved.info.endpoint_identity, "endpoint_generation": resolved.info.endpoint_generation,
+        "pane_id": resolved.record.address, "address": resolved.record.address,
+        "created_ms": resolved.record.created_ms, "target": target, "terminal_ref": terminal_ref,
+        "identity": {
+            "backend_kind": "core", "backend_instance": CORE_BUILTIN_ALIAS,
+            "endpoint_identity": resolved.info.endpoint_identity,
+            "endpoint_generation": resolved.info.endpoint_generation,
+            "object_id": resolved.record.address, "object_generation": object_generation,
+        },
+        "state": state, "reason": reason,
+        "exit_code": raw.and_then(|v| v.get("exit_code")).and_then(Value::as_i64),
+        "signal": raw.and_then(|v| v.get("signal")).and_then(Value::as_i64),
+        "finished_ms": raw.and_then(|v| v.get("finished_ms")).and_then(Value::as_u64),
+        "creation_receipt_op_id": receipt.op_id, "capabilities": capabilities_json(),
+    });
+    if let Some(map) = obj.as_object_mut() {
+        if !killed {
+            map.insert("code".to_owned(), json!("finished"));
+        }
+        if let Err(err) = reclaim {
+            map.insert("receipt_update_error".to_owned(), json!(err));
+        }
+        if let Some(msg) = message {
+            map.insert("message".to_owned(), json!(msg));
+        }
+    }
+    obj
+}
+
+/// Handles `herdr_mcp.terminal.kill` / `hm kill --confirm` on a runtime-created
+/// Core terminal (B4 durable receipt required; user terminals and unreceipted
+/// terminals fail closed with `creation_receipt_missing` before any `terminal.kill`
+/// RPC).
 pub(crate) fn handle_kill(
     core_config: &CoreEndpointConfig,
     store: &mut StateStore,
@@ -3198,15 +3302,80 @@ pub(crate) fn handle_kill(
         }
     };
 
-    let resolved = match resolve_single_terminal_for_write(socket_path, object, deadline) {
+    let resolved = match resolve_single_terminal(socket_path, object, deadline) {
         Ok(resolved) => resolved,
         Err(err) => return err.into_json(method),
     };
-    let receipt = match verify_owned_terminal_receipt(store, &resolved) {
-        Ok(receipt) => receipt,
-        Err(err) => return err.into_json(method),
+    if resolved.endpoint_generation_changed {
+        return CoreError::new("stale_generation", "core terminal_ref endpoint_generation is stale after Core restart; re-resolve before killing").into_json(method);
+    }
+
+    let (receipt, phase) = match find_creation_receipt_in_phases(
+        store,
+        &resolved.info.endpoint_identity,
+        &resolved.record.address,
+        resolved.record.created_ms,
+        &["active", "kill_in_flight", "kill_unknown", "reclaimed"],
+    ) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return CoreError::new(
+                "creation_receipt_missing",
+                format!(
+                    "refusing kill on '{}': no runtime creation receipt",
+                    resolved.record.address
+                ),
+            )
+            .into_json(method);
+        }
+        Err(err) => {
+            return CoreError::new(
+                "state_store_unavailable",
+                format!("cannot verify runtime creation receipt: {err}"),
+            )
+            .into_json(method);
+        }
     };
 
+    match phase.as_str() {
+        "active" => {}
+        "reclaimed" => {
+            let msg = format!(
+                "core terminal '{}' receipt is already reclaimed; no kill sent",
+                resolved.record.address
+            );
+            return finish_kill_payload(store, &resolved, &receipt, false, true, None, Some(msg));
+        }
+        _ => {
+            return CoreError::new(
+                "kill_outcome_unknown",
+                format!(
+                    "core terminal '{}' has uncertain/in-flight kill outcome ({phase})",
+                    resolved.record.address
+                ),
+            )
+            .into_json(method);
+        }
+    }
+
+    if resolved.record.state != "live" {
+        if resolved.record.state == "finished" {
+            let msg = format!(
+                "core terminal '{}' already finished (reason={}) before this kill request; not killed by this request",
+                resolved.record.address,
+                resolved.record.reason.as_deref().unwrap_or("unknown")
+            );
+            return finish_kill_payload(store, &resolved, &receipt, false, false, None, Some(msg));
+        }
+        return CoreError::new(
+            "finished",
+            format!(
+                "core terminal '{}' is '{}' (not live)",
+                resolved.record.address, resolved.record.state
+            ),
+        )
+        .into_json(method);
+    }
     if Instant::now() >= deadline {
         return CoreError::deadline_exceeded(
             "overall deadline exceeded before killing core terminal",
@@ -3239,6 +3408,27 @@ pub(crate) fn handle_kill(
             return err.into_json(method);
         }
 
+        match set_receipt_phase(store, &receipt, "active", "kill_in_flight") {
+            Ok(true) => {}
+            Ok(false) => {
+                return CoreError::new(
+                    "kill_outcome_unknown",
+                    format!(
+                        "core terminal '{}' receipt changed state before kill dispatch",
+                        resolved.record.address
+                    ),
+                )
+                .into_json(method);
+            }
+            Err(err) => {
+                return CoreError::new(
+                    "state_store_unavailable",
+                    format!("cannot reserve kill on receipt before terminal.kill: {err}"),
+                )
+                .into_json(method);
+            }
+        }
+
         let call_timeout = deadline
             .saturating_duration_since(Instant::now())
             .min(CORE_WRITE_RPC_TIMEOUT);
@@ -3248,42 +3438,64 @@ pub(crate) fn handle_kill(
             call_timeout,
         ) {
             Ok(raw) => raw,
-            Err(err) => return err.into_json(method),
+            Err(mut err) => {
+                if err.delivery_state == "not_delivered" {
+                    let _ = set_receipt_phase(store, &receipt, "kill_in_flight", "active");
+                } else {
+                    let _ = set_receipt_phase(store, &receipt, "kill_in_flight", "kill_unknown");
+                    err.retryable = false;
+                }
+                return err.into_json(method);
+            }
         };
 
-        let receipt_reclaimed = mark_creation_receipt_reclaimed(store, &receipt).is_ok();
-        let target = format!("core:{}", resolved.record.address);
-        let terminal_ref = resolved.record.terminal_ref(&resolved.info);
-        let object_generation = resolved
-            .record
-            .object_generation(&resolved.info.endpoint_identity);
-        json!({
-            "ok": true,
-            "runtime": "core",
-            "backend_kind": "core",
-            "backend_instance": CORE_BUILTIN_ALIAS,
-            "delivery_state": "delivered",
-            "fallback_allowed": false,
-            "killed": true,
-            "receipt_reclaimed": receipt_reclaimed,
-            "endpoint_identity": resolved.info.endpoint_identity,
-            "endpoint_generation": resolved.info.endpoint_generation,
-            "pane_id": resolved.record.address,
-            "address": resolved.record.address,
-            "target": target,
-            "terminal_ref": terminal_ref,
-            "identity": {
-                "backend_kind": "core",
-                "backend_instance": CORE_BUILTIN_ALIAS,
-                "endpoint_identity": resolved.info.endpoint_identity,
-                "endpoint_generation": resolved.info.endpoint_generation,
-                "object_id": resolved.record.address,
-                "object_generation": object_generation,
-            },
-            "state": raw.get("state").cloned().unwrap_or_else(|| json!("finished")),
-            "creation_receipt_op_id": receipt.op_id,
-            "capabilities": capabilities_json(),
-        })
+        let explicit_state = raw.get("state").and_then(Value::as_str);
+        let identity_ok = parse_terminal_record(&raw).is_ok_and(|rec| {
+            rec.address == resolved.record.address && rec.created_ms == resolved.record.created_ms
+        });
+        if !identity_ok || explicit_state != Some("finished") {
+            let _ = set_receipt_phase(store, &receipt, "kill_in_flight", "kill_unknown");
+            return CoreError {
+                code: "kill_unconfirmed".to_owned(),
+                message: format!("herdr-core terminal.kill did not confirm finished state ({}, {}, state={explicit_state:?})", resolved.record.address, resolved.record.created_ms),
+                retryable: false,
+                delivery_state: "unknown",
+            }
+            .into_json(method);
+        }
+
+        let reason = raw.get("reason").and_then(Value::as_str);
+        if reason == Some("killed") {
+            return finish_kill_payload(store, &resolved, &receipt, true, false, Some(&raw), None);
+        }
+        if reason.is_some() || raw.get("exit_code").and_then(Value::as_i64).is_some() {
+            let msg = format!(
+                "core terminal '{}' had already exited naturally (reason={}) instead of being killed by this request",
+                resolved.record.address,
+                reason.unwrap_or("exited")
+            );
+            return finish_kill_payload(
+                store,
+                &resolved,
+                &receipt,
+                false,
+                false,
+                Some(&raw),
+                Some(msg),
+            );
+        }
+
+        let _ = set_receipt_phase(store, &receipt, "kill_in_flight", "kill_unknown");
+        CoreError {
+            code: "kill_unconfirmed".to_owned(),
+            message: format!(
+                "herdr-core terminal.kill returned state=finished without reason for '{}'",
+                resolved.record.address
+            ),
+            retryable: false,
+            delivery_state: "unknown",
+        }
+        .into_json(method)
     }
 }
 

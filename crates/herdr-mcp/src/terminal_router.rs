@@ -1263,7 +1263,7 @@ fn terminal_write_call(
     let tui_config = resolve_builtin_tui_config();
     match discriminate_single_route(&config.terminals, &core_config, &tui_config, object) {
         Ok(SingleRoute::Core) => {
-            let store = match core_terminal::open_default_state_store() {
+            let mut store = match core_terminal::open_default_state_store() {
                 Ok(store) => store,
                 Err(error) => return router_error_json(method, "state_store_unavailable", error),
             };
@@ -1273,6 +1273,9 @@ fn terminal_write_call(
                 }
                 TERMINAL_KEYS_METHOD => {
                     core_terminal::handle_keys(&core_config, &store, object, deadline)
+                }
+                TERMINAL_KILL_METHOD => {
+                    core_terminal::handle_kill(&core_config, &mut store, object, deadline)
                 }
                 _ => terminal_write_refusal(method),
             }
@@ -11100,7 +11103,7 @@ mod tests {
         }
         assert_eq!(
             providers[0]["capabilities"],
-            json!({"list": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "unsupported"})
+            json!({"list": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported"})
         );
         assert_eq!(
             providers[1]["capabilities"],
@@ -12125,5 +12128,762 @@ mod tests {
         assert_eq!(after.0, before.0, "core must stay untouched under none");
         assert_eq!(after.1, before.1, "tui must stay untouched under none");
         assert_eq!(after.2, before.2, "registered tmux must stay untouched");
+    }
+
+    #[cfg(unix)]
+    struct Mp3aIsolatedHcEnv {
+        hc_bin: std::path::PathBuf,
+        root: std::path::PathBuf,
+        home_dir: std::path::PathBuf,
+        xdg_state: std::path::PathBuf,
+        xdg_config: std::path::PathBuf,
+        xdg_cache: std::path::PathBuf,
+        tmp_dir: std::path::PathBuf,
+        session: String,
+        socket_path: std::path::PathBuf,
+        _sock_guard: crate::test_env::TempUnixSocketGuard,
+    }
+
+    #[cfg(unix)]
+    impl Mp3aIsolatedHcEnv {
+        fn launch_isolated_hc(hc_bin: std::path::PathBuf, tag: &str) -> Self {
+            use std::os::unix::fs::FileTypeExt;
+            let base = if std::path::Path::new("/private/tmp").is_dir() {
+                std::path::PathBuf::from("/private/tmp")
+            } else {
+                std::env::temp_dir()
+            };
+            let root = base.join(format!("hm-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let home_dir = root.join("home");
+            let xdg_state = root.join("xdg_state");
+            let xdg_config = root.join("xdg_config");
+            let xdg_cache = root.join("xdg_cache");
+            let tmp_dir = root.join("tmp");
+            for dir in [&home_dir, &xdg_state, &xdg_config, &xdg_cache, &tmp_dir] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            let session = format!("mp3a{tag}{}", std::process::id());
+            let socket_path = xdg_state
+                .join("herdr-core")
+                .join(&session)
+                .join(format!("{session}.sock"));
+            let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&socket_path);
+            let env = Self {
+                hc_bin,
+                root,
+                home_dir,
+                xdg_state,
+                xdg_config,
+                xdg_cache,
+                tmp_dir,
+                session,
+                socket_path,
+                _sock_guard,
+            };
+            let out = env.cmd(&["server", "start", "--json"]);
+            assert!(
+                out.status.success(),
+                "isolated hc server start failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let meta = std::fs::symlink_metadata(&env.socket_path)
+                .expect("private isolated hc socket must exist before use");
+            assert!(
+                meta.file_type().is_socket(),
+                "private hc socket path must be a Unix socket: {}",
+                env.socket_path.display()
+            );
+            env
+        }
+
+        fn cmd(&self, args: &[&str]) -> std::process::Output {
+            std::process::Command::new(&self.hc_bin)
+                .env_clear()
+                .env("HOME", &self.home_dir)
+                .env("XDG_STATE_HOME", &self.xdg_state)
+                .env("XDG_CONFIG_HOME", &self.xdg_config)
+                .env("XDG_CACHE_HOME", &self.xdg_cache)
+                .env("TMPDIR", &self.tmp_dir)
+                .env("PATH", "/usr/bin:/bin")
+                .env("HC_SESSION", &self.session)
+                .args(args)
+                .output()
+                .expect("spawn isolated hc with env -i")
+        }
+
+        fn stop(&self) {
+            let _ = self.cmd(&["server", "stop", "--json"]);
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Mp3aIsolatedHcEnv {
+        fn drop(&mut self) {
+            self.stop();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    fn mp3a_make_context<'a>(
+        admitted: &'a AdmittedBackendConfig,
+        state_store: &'a std::sync::Arc<std::sync::Mutex<crate::state_store::StateStore>>,
+        client: &'a crate::herdr::HerdrClient,
+        cache: &'a crate::state_cache::EventCache,
+        exec: &'a crate::exec_sessions::ExecRegistry,
+        prompt: &'a crate::prompt::PromptRegistry,
+        skill: &'a crate::skill::SkillService,
+        backend: &'a crate::runtime_adapter::RuntimeBackendSelection,
+        device_id: &'a str,
+    ) -> crate::mcp::RuntimeContext<'a> {
+        crate::mcp::RuntimeContext {
+            client,
+            cache,
+            exec,
+            prompt,
+            skill,
+            state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some(device_id),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: backend,
+            admitted_config: Some(admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn mp3a_herdr_call(
+        ctx: &crate::mcp::RuntimeContext<'_>,
+        method: &str,
+        params: Value,
+        client_request_id: Option<&str>,
+    ) -> Value {
+        let mut arguments = json!({ "method": method, "params": params });
+        if let Some(key) = client_request_id {
+            arguments
+                .as_object_mut()
+                .unwrap()
+                .insert("client_request_id".to_owned(), json!(key));
+        }
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "herdr_call", "arguments": arguments }
+        });
+        let resp = crate::mcp::handle(&req, ctx).unwrap();
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mp3a_core_controlled_kill_main_path_on_isolated_real_hc() {
+        use std::sync::{Arc, Mutex};
+        let Some(hc_bin) = resolve_hc_binary_for_test() else {
+            eprintln!("SKIPPED: hc binary not installed");
+            return;
+        };
+        let _env_guard = crate::test_env::lock();
+        let hc = Mp3aIsolatedHcEnv::launch_isolated_hc(hc_bin, "main");
+        let work_dir = hc.root.join("work");
+        let state_dir = hc.root.join("mcp-state");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let work_canon = std::fs::canonicalize(&work_dir).unwrap();
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_canon);
+
+        let config_path = hc.root.join("config.json");
+        let cfg = Config {
+            runtime_herdr_core_socket: Some(hc.socket_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        std::fs::write(&config_path, cfg.render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+        let state_store = Arc::new(Mutex::new(
+            crate::state_store::StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        let client = crate::herdr::HerdrClient::detached();
+        let cache = crate::state_cache::EventCache::detached();
+        let exec = crate::exec_sessions::ExecRegistry::new(hc.root.join("exec")).unwrap();
+        let prompt = crate::prompt::PromptRegistry::with_store_only(Arc::clone(&state_store));
+        let skill = crate::skill::SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: Some(hc.socket_path.clone()),
+        };
+        let ctx = mp3a_make_context(
+            &admitted,
+            &state_store,
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &backend,
+            "ws-mp3a-main",
+        );
+
+        // 1. MP1 capability projection and method catalog advertise Core kill.
+        let listed = mp3a_herdr_call(&ctx, TERMINAL_LIST_METHOD, json!({}), None);
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        let core_provider = listed["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["kind"] == json!("herdr-core"))
+            .expect("core provider in terminal.list");
+        assert_eq!(core_provider["capabilities"]["kill"], json!("supported"));
+        let kill_schema = crate::progressive_skills::local_method_schemas("terminal.kill")
+            .into_iter()
+            .find(|s| s["method"] == json!(TERMINAL_KILL_METHOD))
+            .expect("terminal.kill schema");
+        assert!(
+            kill_schema["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Core"),
+            "{kill_schema}"
+        );
+
+        // 2. Run a live terminal on isolated real Core, then kill with fresh ref + client_request_id.
+        let run_resp = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_RUN_METHOD,
+            json!({
+                "backend_instance": "core",
+                "argv": ["/bin/sh", "-c", "sleep 60"],
+                "cwd": work_canon.to_string_lossy(),
+            }),
+            Some("mp3a-run-main-0001"),
+        );
+        assert_eq!(run_resp["ok"], json!(true), "{run_resp}");
+        assert_eq!(run_resp["receipt_recorded"], json!(true), "{run_resp}");
+        let fresh_ref = run_resp["terminal_ref"].as_str().unwrap().to_owned();
+        let address = run_resp["address"].as_str().unwrap().to_owned();
+        let created_ms = run_resp["created_ms"].as_u64().unwrap();
+        let endpoint_id = run_resp["endpoint_identity"].as_str().unwrap().to_owned();
+        let op_id = run_resp["creation_receipt"]["op_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let kill_resp = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({ "terminal_ref": fresh_ref }),
+            Some("mp3a-kill-main-0001"),
+        );
+        assert_eq!(kill_resp["ok"], json!(true), "{kill_resp}");
+        assert_eq!(
+            kill_resp["delivery_state"],
+            json!("delivered"),
+            "{kill_resp}"
+        );
+        assert_eq!(kill_resp["killed"], json!(true), "{kill_resp}");
+        assert_eq!(kill_resp["already_finished"], json!(false), "{kill_resp}");
+        assert_eq!(kill_resp["state"], json!("finished"), "{kill_resp}");
+        assert_eq!(kill_resp["reason"], json!("killed"), "{kill_resp}");
+        assert_eq!(kill_resp["receipt_reclaimed"], json!(true), "{kill_resp}");
+        assert_eq!(kill_resp["address"], json!(address));
+        assert_eq!(kill_resp["created_ms"], json!(created_ms));
+
+        // 3. `terminal.get` confirms the same object is finished/killed; receipt is reclaimed.
+        let get_resp = mp3a_herdr_call(
+            &ctx,
+            crate::progressive_skills::CORE_TERMINALS_GET_METHOD,
+            json!({ "terminal": address }),
+            None,
+        );
+        assert_eq!(get_resp["ok"], json!(true), "{get_resp}");
+        assert_eq!(get_resp["terminal"]["address"], json!(address));
+        assert_eq!(get_resp["terminal"]["created_ms"], json!(created_ms));
+        assert_eq!(get_resp["terminal"]["state"], json!("finished"));
+        assert_eq!(get_resp["terminal"]["reason"], json!("killed"));
+        {
+            let store = state_store.lock().unwrap();
+            let row = store
+                .operation_ledger(&format!("core_receipt:{op_id}"))
+                .unwrap()
+                .expect("receipt row");
+            assert_eq!(row.phase.as_deref(), Some("reclaimed"));
+            assert_eq!(row.state.as_deref(), Some("reclaimed"));
+            assert!(
+                core_terminal::find_matching_creation_receipt(
+                    &store,
+                    &endpoint_id,
+                    &address,
+                    created_ms
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+
+        // 4. Natural-exit target is reported as already finished, not killed by this request.
+        let nat_run = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_RUN_METHOD,
+            json!({
+                "backend_instance": "core",
+                "argv": ["/bin/sh", "-c", "exit 0"],
+                "cwd": work_canon.to_string_lossy(),
+            }),
+            Some("mp3a-run-nat-0001"),
+        );
+        assert_eq!(nat_run["ok"], json!(true), "{nat_run}");
+        let nat_ref = nat_run["terminal_ref"].as_str().unwrap().to_owned();
+        let nat_addr = nat_run["address"].as_str().unwrap().to_owned();
+        let nat_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < nat_deadline {
+            let g = mp3a_herdr_call(
+                &ctx,
+                crate::progressive_skills::CORE_TERMINALS_GET_METHOD,
+                json!({ "terminal": nat_addr }),
+                None,
+            );
+            if g["terminal"]["state"] == json!("finished") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let nat_kill = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({ "terminal_ref": nat_ref }),
+            Some("mp3a-kill-nat-0001"),
+        );
+        assert_eq!(nat_kill["ok"], json!(false), "{nat_kill}");
+        assert_eq!(nat_kill["code"], json!("finished"), "{nat_kill}");
+        assert_eq!(nat_kill["killed"], json!(false), "{nat_kill}");
+        assert_eq!(nat_kill["already_finished"], json!(true), "{nat_kill}");
+        assert_eq!(nat_kill["reason"], json!("exited"), "{nat_kill}");
+        assert_eq!(
+            nat_kill["delivery_state"],
+            json!("not_delivered"),
+            "{nat_kill}"
+        );
+
+        // 5. Stop the isolated server so any second RPC would fail, and prove same-key replay succeeds locally.
+        hc.stop();
+        assert!(
+            !hc.socket_path.exists(),
+            "isolated hc socket must disappear after server stop"
+        );
+        let replay = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({ "terminal_ref": fresh_ref }),
+            Some("mp3a-kill-main-0001"),
+        );
+        assert_eq!(replay["ok"], json!(true), "{replay}");
+        assert_eq!(replay["deduplicated"], json!(true), "{replay}");
+        assert_eq!(replay["idempotency_persisted"], json!(true), "{replay}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mp3a_core_controlled_kill_failure_paths_unknown_refusals_and_isolation() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let _env_guard = crate::test_env::lock();
+        let base = if std::path::Path::new("/private/tmp").is_dir() {
+            std::path::PathBuf::from("/private/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base.join(format!("hm-mp3a-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+
+        let core_sock = root.join("fake-core.sock");
+        let rex_sock = root.join("fake-rex.sock");
+        let _core_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let _rex_guard = crate::test_env::TempUnixSocketGuard::file(&rex_sock);
+        let core_listener = UnixListener::bind(&core_sock).unwrap();
+        let rex_listener = UnixListener::bind(&rex_sock).unwrap();
+        core_listener.set_nonblocking(true).unwrap();
+        rex_listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let kill_calls = Arc::new(AtomicUsize::new(0));
+        let other_provider_calls = Arc::new(AtomicUsize::new(0));
+        let created_ms = 1_796_800_000_000u64;
+
+        let stop_rex = Arc::clone(&stop);
+        let other_bg = Arc::clone(&other_provider_calls);
+        let rex_srv = std::thread::spawn(move || {
+            while !stop_rex.load(Ordering::SeqCst) {
+                match rex_listener.accept() {
+                    Ok((stream, _)) => {
+                        other_bg.fetch_add(1, Ordering::SeqCst);
+                        drop(stream);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let stop_core = Arc::clone(&stop);
+        let kill_bg = Arc::clone(&kill_calls);
+        let root_str = root.to_string_lossy().into_owned();
+        let core_srv = std::thread::spawn(move || {
+            while !stop_core.load(Ordering::SeqCst) {
+                let (mut stream, _) = match core_listener.accept() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap();
+                    let id = req["id"].clone();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let params = &req["params"];
+                    let reply = match method {
+                        "hello" => json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": {
+                                "generation": 1,
+                                "core": { "id": "core_mp3a_fail", "name": "mp3a" },
+                                "version": "0.1.23",
+                                "methods": ["server.status", "terminal.list", "terminal.get", "terminal.read", "terminal.kill"]
+                            }
+                        }),
+                        "terminal.get" => {
+                            let addr = params["terminal"].as_str().unwrap_or("t_drop");
+                            json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "result": {
+                                    "address": addr, "created_ms": created_ms, "state": "live",
+                                    "cwd": root_str, "title": "live", "reported": true,
+                                    "keep": false, "labels": {}, "argv": ["sh"],
+                                    "screen": "exact", "cols": 80, "rows": 24
+                                }
+                            })
+                        }
+                        "terminal.kill" => {
+                            kill_bg.fetch_add(1, Ordering::SeqCst);
+                            let addr = params["terminal"].as_str().unwrap_or("");
+                            match addr {
+                                "t_drop" => break,
+                                "t_race_exit" => json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": {
+                                        "address": "t_race_exit", "created_ms": created_ms,
+                                        "state": "finished", "reason": "exited", "exit_code": 0,
+                                        "finished_ms": created_ms + 500, "labels": {},
+                                        "argv": ["sh"], "cwd": root_str, "screen": "exact", "cols": 80, "rows": 24
+                                    }
+                                }),
+                                "t_bad_resp" => json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": {
+                                        "address": "t_bad_resp", "created_ms": created_ms,
+                                        "labels": {}, "argv": ["sh"], "cwd": root_str,
+                                        "screen": "exact", "cols": 80, "rows": 24
+                                    }
+                                }),
+                                "t_reclaim_fail" => json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": {
+                                        "address": "t_reclaim_fail", "created_ms": created_ms,
+                                        "state": "finished", "reason": "killed", "signal": 1,
+                                        "finished_ms": created_ms + 600, "labels": {},
+                                        "argv": ["sh"], "cwd": root_str, "screen": "exact", "cols": 80, "rows": 24
+                                    }
+                                }),
+                                _ => {
+                                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32004, "message": "not found", "data": {"kind": "not_found"}}})
+                                }
+                            }
+                        }
+                        _ => {
+                            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "unsupported"}})
+                        }
+                    };
+                    if writeln!(stream, "{reply}").is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let state_store = Arc::new(Mutex::new(
+            crate::state_store::StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        {
+            let mut store = state_store.lock().unwrap();
+            for (op_id, addr) in [
+                ("op_mp3a_drop", "t_drop"),
+                ("op_mp3a_race_exit", "t_race_exit"),
+                ("op_mp3a_bad_resp", "t_bad_resp"),
+                ("op_mp3a_reclaim_fail", "t_reclaim_fail"),
+            ] {
+                core_terminal::record_creation_receipt(
+                    &mut store,
+                    &core_terminal::CoreCreationReceipt {
+                        schema_version: 1,
+                        op_id: op_id.to_owned(),
+                        source: "terminal_run".to_owned(),
+                        task_id: None,
+                        core_id: "core_mp3a_fail".to_owned(),
+                        address: addr.to_owned(),
+                        created_ms,
+                        cwd: root.to_string_lossy().into_owned(),
+                        recorded_at_ms: created_ms + 10,
+                    },
+                )
+                .unwrap();
+            }
+        }
+
+        let config_path = root.join("config.json");
+        let mut cfg = Config {
+            runtime_herdr_core_socket: Some(core_sock.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        cfg.terminals.rex.insert(
+            "peer_rex".to_owned(),
+            rex_sock.to_string_lossy().into_owned(),
+        );
+        std::fs::write(&config_path, cfg.render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+        let client = crate::herdr::HerdrClient::detached();
+        let cache = crate::state_cache::EventCache::detached();
+        let exec = crate::exec_sessions::ExecRegistry::new(root.join("exec")).unwrap();
+        let prompt = crate::prompt::PromptRegistry::with_store_only(Arc::clone(&state_store));
+        let skill = crate::skill::SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: Some(core_sock.clone()),
+        };
+        let ctx = mp3a_make_context(
+            &admitted,
+            &state_store,
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &backend,
+            "ws-mp3a-fail",
+        );
+
+        // 1. Missing client_request_id, no-receipt user terminal, and stale ref -> refused with ZERO kills.
+        let missing_key = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({ "target": "core:t_drop" }),
+            None,
+        );
+        assert_eq!(missing_key["ok"], json!(false));
+        assert_eq!(missing_key["code"], json!("invalid_params"));
+        assert_eq!(missing_key["delivery_state"], json!("not_delivered"));
+
+        let no_receipt = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({ "target": "core:t_user" }),
+            Some("mp3a-fail-noreceipt"),
+        );
+        assert_eq!(no_receipt["ok"], json!(false));
+        assert_eq!(no_receipt["code"], json!("creation_receipt_missing"));
+        assert_eq!(no_receipt["delivery_state"], json!("not_delivered"));
+
+        let stale_ref = format!(
+            "core_ref_v1|core|core_mp3a_fail|unix:999999:1:1:core_mp3a_fail|t_drop|{created_ms}"
+        );
+        let stale = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({ "terminal_ref": stale_ref }),
+            Some("mp3a-fail-stale"),
+        );
+        assert_eq!(stale["ok"], json!(false));
+        assert_eq!(stale["code"], json!("stale_generation"));
+        assert_eq!(stale["delivery_state"], json!("not_delivered"));
+        assert_eq!(kill_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Dropped response after send -> unknown, retryable=false; replay AND new-key send ZERO extra kill.
+        let drop_resp = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({ "target": "core:t_drop" }),
+            Some("mp3a-fail-drop-1"),
+        );
+        assert_eq!(drop_resp["ok"], json!(false), "{drop_resp}");
+        assert_eq!(drop_resp["delivery_state"], json!("unknown"), "{drop_resp}");
+        assert_eq!(drop_resp["retryable"], json!(false), "{drop_resp}");
+        assert_eq!(drop_resp["fallback_allowed"], json!(false), "{drop_resp}");
+        assert_eq!(kill_calls.load(Ordering::SeqCst), 1);
+        {
+            let store = state_store.lock().unwrap();
+            let row = store
+                .operation_ledger("core_receipt:op_mp3a_drop")
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.phase.as_deref(), Some("kill_unknown"));
+        }
+
+        let drop_replay = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({ "target": "core:t_drop" }),
+            Some("mp3a-fail-drop-1"),
+        );
+        assert_eq!(drop_replay["ok"], json!(false), "{drop_replay}");
+        assert_eq!(
+            drop_replay["code"],
+            json!("delivery_unknown"),
+            "{drop_replay}"
+        );
+        assert_eq!(drop_replay["retryable"], json!(false));
+        assert_eq!(kill_calls.load(Ordering::SeqCst), 1);
+
+        let drop_new_key = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({ "target": "core:t_drop" }),
+            Some("mp3a-fail-drop-2"),
+        );
+        assert_eq!(drop_new_key["ok"], json!(false), "{drop_new_key}");
+        assert_eq!(
+            drop_new_key["code"],
+            json!("kill_outcome_unknown"),
+            "{drop_new_key}"
+        );
+        assert_eq!(drop_new_key["delivery_state"], json!("not_delivered"));
+        assert_eq!(kill_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Natural exit in RPC window -> reported as finished, not killed.
+        let race_exit = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({ "target": "core:t_race_exit" }),
+            Some("mp3a-fail-race-exit"),
+        );
+        assert_eq!(race_exit["ok"], json!(false), "{race_exit}");
+        assert_eq!(race_exit["code"], json!("finished"), "{race_exit}");
+        assert_eq!(race_exit["killed"], json!(false), "{race_exit}");
+        assert_eq!(race_exit["already_finished"], json!(true), "{race_exit}");
+        assert_eq!(race_exit["reason"], json!("exited"), "{race_exit}");
+        assert_eq!(race_exit["exit_code"], json!(0), "{race_exit}");
+        assert_eq!(kill_calls.load(Ordering::SeqCst), 2);
+
+        // 4. Response missing explicit `state` -> kill_unconfirmed (unknown), never synthesized/reclaimed, no second kill.
+        let bad_resp = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({ "target": "core:t_bad_resp" }),
+            Some("mp3a-fail-bad-resp-1"),
+        );
+        assert_eq!(bad_resp["ok"], json!(false), "{bad_resp}");
+        assert_eq!(bad_resp["code"], json!("kill_unconfirmed"), "{bad_resp}");
+        assert_eq!(bad_resp["delivery_state"], json!("unknown"), "{bad_resp}");
+        assert_eq!(bad_resp["retryable"], json!(false));
+        assert_eq!(kill_calls.load(Ordering::SeqCst), 3);
+        let bad_resp_2 = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({ "target": "core:t_bad_resp" }),
+            Some("mp3a-fail-bad-resp-2"),
+        );
+        assert_eq!(bad_resp_2["code"], json!("kill_outcome_unknown"));
+        assert_eq!(kill_calls.load(Ordering::SeqCst), 3);
+
+        // 5. Receipt-update failure reported truthfully (`receipt_reclaimed: false`, `receipt_update_error`)
+        //    and NEVER triggers a second kill on replay or new key.
+        {
+            let conn = rusqlite::Connection::open(state_dir.join("state.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER mp3a_block_reclaim BEFORE UPDATE ON operations
+                 WHEN NEW.op_id = 'core_receipt:op_mp3a_reclaim_fail' AND NEW.phase = 'reclaimed'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected_reclaim_failure');
+                 END;",
+            )
+            .unwrap();
+        }
+        let reclaim_fail = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({ "target": "core:t_reclaim_fail" }),
+            Some("mp3a-fail-reclaim-1"),
+        );
+        assert_eq!(reclaim_fail["ok"], json!(true), "{reclaim_fail}");
+        assert_eq!(reclaim_fail["killed"], json!(true), "{reclaim_fail}");
+        assert_eq!(
+            reclaim_fail["receipt_reclaimed"],
+            json!(false),
+            "{reclaim_fail}"
+        );
+        assert!(
+            reclaim_fail["receipt_update_error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("injected_reclaim_failure"),
+            "{reclaim_fail}"
+        );
+        assert_eq!(kill_calls.load(Ordering::SeqCst), 4);
+        let reclaim_new_key = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({ "target": "core:t_reclaim_fail" }),
+            Some("mp3a-fail-reclaim-2"),
+        );
+        assert_eq!(reclaim_new_key["ok"], json!(false), "{reclaim_new_key}");
+        assert_eq!(reclaim_new_key["code"], json!("kill_outcome_unknown"));
+        assert_eq!(kill_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(other_provider_calls.load(Ordering::SeqCst), 0);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = core_srv.join();
+        let _ = rex_srv.join();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
