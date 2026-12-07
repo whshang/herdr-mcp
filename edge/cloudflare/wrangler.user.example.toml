@@ -18,6 +18,10 @@ EDGE_VERSION = "0.1.0"
 DEFAULT_WORKSTATION_ID = "my-workstation"
 # For workers.dev, set this to the exact stable Worker origin:
 OAUTH_ISSUER = "https://herdr-edge.YOUR_ACCOUNT_SUBDOMAIN.workers.dev"
+# Optional global kill switch for same-registry cross-device read grants by
+# enrolled device credentials. Omitted or any value other than "true" keeps
+# cross-device grants disabled (fail closed).
+# CROSS_DEVICE_GRANT_ENABLED = "true"
 
 [durable_objects]
 bindings = [

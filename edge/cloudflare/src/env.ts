@@ -77,4 +77,10 @@ export interface Env {
    * or JSON array of `{ kid, public_key }` / JWK entries).
    */
   DIRECT_TOKEN_VERIFY_PUBLIC_KEYS?: string;
+  /**
+   * Global kill switch for same-registry cross-device read grants by enrolled
+   * device-credential principals. Only the exact string "true" enables grants;
+   * missing, empty, or any other value fails closed (disabled).
+   */
+  CROSS_DEVICE_GRANT_ENABLED?: string;
 }
