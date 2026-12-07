@@ -10915,7 +10915,10 @@ mod tests {
 
     #[cfg(unix)]
     impl Mp1Providers {
-        async fn launch_mp1() -> Self {
+        /// `tag` must be unique per test: the fake socket directory is removed
+        /// and recreated on launch, so two concurrent fixtures sharing a tag
+        /// can delete each other's sockets.
+        async fn launch_mp1(tag: &str) -> Self {
             use crate::hm::tests::fake_core::{
                 FakeCoreServer, FakeCoreState, full_readonly_methods, sample_t7_terminal,
                 temp_socket_dir,
@@ -10925,7 +10928,7 @@ mod tests {
             };
             use std::os::unix::fs::PermissionsExt;
 
-            let root = temp_socket_dir("mp1");
+            let root = temp_socket_dir(tag);
             let core_sock = root.join("core.sock");
             let tui_sock = root.join("tui.sock");
             let tmux_sock = root.join("tmux.sock");
@@ -11022,7 +11025,7 @@ mod tests {
     #[cfg(all(test, unix))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn mp1_provider_inventory_projection_and_isolated_four_provider_routing() {
-        let fx = Mp1Providers::launch_mp1().await;
+        let fx = Mp1Providers::launch_mp1("mp1-inventory").await;
         let terminals = fx.terminals();
 
         // 1. Bare terminal.list aggregates all four providers and projects provider inventory.
@@ -11212,7 +11215,7 @@ mod tests {
     #[cfg(all(test, unix))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn mp1_missing_unavailable_and_stale_provider_errors_never_fallback_or_touch_peers() {
-        let fx = Mp1Providers::launch_mp1().await;
+        let fx = Mp1Providers::launch_mp1("mp1-errors").await;
         let dead_rex = fx.root.join("missing-rex.sock");
 
         let mut terminals = fx.terminals();
@@ -11459,5 +11462,588 @@ mod tests {
         assert_eq!(after_core_stale.1, before.1, "tui must not be touched");
         assert_eq!(after_core_stale.2, before.2, "tmux must not be touched");
         assert_eq!(after_core_stale.3, before.3, "rex must not be touched");
+    }
+
+    // ------------------------------------------------------------------
+    // MP2: `runtime.backend` stays the single legacy primary provider.
+    // Legacy tools never pick a registered tmux/rex endpoint or the sibling
+    // built-in runtime; explicit `herdr_mcp.terminal.*` targets still do.
+    // ------------------------------------------------------------------
+
+    /// Writes an isolated runtime config and returns the matching admitted
+    /// selection, so legacy routing is asserted against a real pinned config.
+    #[cfg(unix)]
+    fn mp2_config(
+        root: &std::path::Path,
+        backend: crate::config::RuntimeBackend,
+        core_socket: Option<&std::path::Path>,
+        terminals: &TerminalsConfig,
+    ) -> (
+        crate::runtime_adapter::RuntimeBackendSelection,
+        crate::runtime_adapter::AdmittedBackendConfig,
+    ) {
+        let config = crate::config::Config {
+            runtime_backend: backend,
+            runtime_herdr_core_socket: core_socket.map(|path| path.to_string_lossy().into_owned()),
+            terminals: terminals.clone(),
+            ..Default::default()
+        };
+        let path = root.join(format!("mp2-config-{}.json", backend.as_str()));
+        std::fs::write(&path, config.render()).unwrap();
+        (
+            crate::runtime_adapter::RuntimeBackendSelection {
+                backend,
+                source: "test",
+                herdr_core_socket: core_socket.map(std::path::Path::to_path_buf),
+            },
+            crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+                path,
+                crate::instance::InstanceId::default_instance(),
+                crate::runtime_adapter::EnvOverrides::default(),
+            ),
+        )
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    fn mp2_context<'a>(
+        client: &'a crate::herdr::HerdrClient,
+        cache: &'a crate::state_cache::EventCache,
+        exec: &'a crate::exec_sessions::ExecRegistry,
+        prompt: &'a crate::prompt::PromptRegistry,
+        skill: &'a crate::skill::SkillService,
+        state_store: &'a std::sync::Arc<std::sync::Mutex<crate::state_store::StateStore>>,
+        selection: &'a crate::runtime_adapter::RuntimeBackendSelection,
+        admitted: &'a crate::runtime_adapter::AdmittedBackendConfig,
+    ) -> crate::mcp::RuntimeContext<'a> {
+        crate::mcp::RuntimeContext {
+            client,
+            cache,
+            exec,
+            prompt,
+            skill,
+            state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: None,
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: selection,
+            admitted_config: Some(admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    fn mp2_call_body(
+        context: &crate::mcp::RuntimeContext<'_>,
+        tool: &str,
+        arguments: &Value,
+    ) -> Value {
+        let response = crate::mcp::handle(
+            &json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments}
+            }),
+            context,
+        )
+        .expect("tools/call response");
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+            .expect("tool result body")
+    }
+
+    /// Runs inside an isolated child process: `terminal.read tui:...` resolves
+    /// the TUI endpoint from `HERDR_SOCKET_PATH`, so the scenario needs a
+    /// process with only fixture endpoints visible. All fixtures are created in
+    /// the child, which then points `HERDR_SOCKET_PATH` at the fake TUI socket.
+    #[cfg(all(test, unix))]
+    #[test]
+    fn mp2_legacy_tools_follow_only_runtime_backend_while_explicit_terminal_read_crosses() {
+        const CHILD_ROOT: &str = "HERDR_MP2_CHILD_ROOT";
+        const TEST_NAME: &str = "terminal_router::tests::mp2_legacy_tools_follow_only_runtime_backend_while_explicit_terminal_read_crosses";
+
+        let Some(root) = std::env::var_os(CHILD_ROOT).map(std::path::PathBuf::from) else {
+            let root = std::env::temp_dir().join(format!("mp2-child-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env_clear()
+                .env(CHILD_ROOT, &root)
+                .env("HOME", &root)
+                .env("TMPDIR", &root)
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("HERDR_MCP_DEV_STATE_DIR", root.join("state"))
+                .env("XDG_CONFIG_HOME", root.join("xdg-config"))
+                .env("XDG_STATE_HOME", root.join("xdg-state"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(output.status.success(), "child failed:\n{stdout}\n{stderr}");
+            assert!(
+                stdout.contains("mp2 child ok"),
+                "child test did not run: {stdout}"
+            );
+            return;
+        };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            use crate::config::RuntimeBackend;
+
+            let fx = Mp1Providers::launch_mp1("mp2-legacy").await;
+            let terminals = fx.terminals();
+            let core_socket = match &fx.core_cfg {
+                CoreEndpointConfig::Configured(path) => path.clone(),
+                other => panic!("unexpected core fixture: {other:?}"),
+            };
+            let tui_socket = match &fx.tui_cfg {
+                TuiEndpointConfig::Configured(path) => path.clone(),
+                other => panic!("unexpected tui fixture: {other:?}"),
+            };
+            // The router resolves the built-in TUI endpoint from the process
+            // environment; this child owns its process, so point it at the
+            // fixture instead of any host runtime.
+            unsafe { std::env::set_var("HERDR_SOCKET_PATH", &tui_socket) };
+            // `herdr_prompt`/`herdr_exec` are admitted on Core only when the
+            // selected listener advertises their capability; advertise it so
+            // this test asserts routing, not capability negotiation.
+            {
+                let mut state = fx.core.state.lock().expect("core state");
+                for method in ["terminal.send", "doc.get"] {
+                    if !state.methods.iter().any(|known| known == method) {
+                        state.methods.push(method.to_owned());
+                    }
+                }
+            }
+
+            let client = crate::herdr::HerdrClient::new(&tui_socket);
+            let cache = crate::state_cache::EventCache::from_snapshot_for_test(json!({
+                "workspaces": [{"workspace_id": "w1"}],
+                "tabs": [{"tab_id": "tab1", "workspace_id": "w1"}],
+                "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "tab1"}],
+                "agents": [{"name": "pi-1", "agent": "pi", "pane_id": "w1:p1"}],
+            }));
+            let exec = crate::exec_sessions::ExecRegistry::new(root.join("mp2-exec")).unwrap();
+            let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+                crate::state_store::StateStore::open(":memory:").unwrap(),
+            ));
+            // Pin the prompt registry's Core endpoint to the fixture; without
+            // this override `core:` prompt paths resolve an ambient Core socket.
+            let prompt = crate::prompt::PromptRegistry::with_store_only_and_core_socket(
+                state_store.clone(),
+                Some(core_socket.clone()),
+            );
+            let skill = crate::skill::SkillService::new();
+
+            let rex_target = terminal_readonly_list_for_cli(
+                &terminals,
+                &fx.core_cfg,
+                &fx.tui_cfg,
+                &json!({"backend_instance": "rx1"}),
+                None,
+                Instant::now() + TERMINAL_OVERALL_DEADLINE,
+                Some(&fx.tmux_wrapper),
+            )["terminals"]
+                .as_array()
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|entry| entry["is_terminal"] == json!(true))
+                })
+                .and_then(|entry| entry["target"].as_str())
+                .expect("rex canonical target")
+                .to_owned();
+
+            for backend in [RuntimeBackend::Tui, RuntimeBackend::HerdrCore] {
+                let label = backend.as_str();
+                let (selection, admitted) =
+                    mp2_config(&root, backend, Some(&core_socket), &terminals);
+                let context = mp2_context(
+                    &client,
+                    &cache,
+                    &exec,
+                    &prompt,
+                    &skill,
+                    &state_store,
+                    &selection,
+                    &admitted,
+                );
+
+                // herdr_inspect: served by the selected primary, never the sibling.
+                let before = fx.counts();
+                let inspected = mp2_call_body(&context, "herdr_inspect", &json!({}));
+                let after = fx.counts();
+                assert_eq!(inspected["ok"], json!(true), "{label}: {inspected}");
+                assert_eq!(
+                    inspected["runtime_backend"]["selected"],
+                    json!(label),
+                    "{label}: {inspected}"
+                );
+                match backend {
+                    RuntimeBackend::Tui => {
+                        assert!(
+                            after.1 > before.1,
+                            "{label}: herdr_inspect must serve from the TUI primary"
+                        );
+                        assert_eq!(after.0, before.0, "{label}: Core sibling contacted");
+                    }
+                    _ => {
+                        assert!(
+                            after.0 > before.0,
+                            "{label}: herdr_inspect must serve from the Core primary"
+                        );
+                        assert!(inspected["herdr_core"].is_object(), "{label}: {inspected}");
+                        assert_eq!(after.1, before.1, "{label}: TUI sibling contacted");
+                    }
+                }
+                assert_eq!(after.2, before.2, "{label}: herdr_inspect leaked to tmux");
+                assert_eq!(after.3, before.3, "{label}: herdr_inspect leaked to rex");
+
+                // herdr_prompt with a bare TUI target: the primary decides. TUI
+                // submits through the TUI socket; Core refuses without a TUI
+                // fallback, before touching the TUI socket.
+                let before = fx.counts();
+                let prompted = mp2_call_body(
+                    &context,
+                    "herdr_prompt",
+                    &json!({"target": "tui:w1:p1", "text": "mp2 probe"}),
+                );
+                let after = fx.counts();
+                match backend {
+                    RuntimeBackend::Tui => {
+                        assert_eq!(prompted["target"], json!("w1:p1"), "{prompted}");
+                        assert!(
+                            after.1 > before.1,
+                            "{label}: herdr_prompt must submit through the TUI primary: {prompted}"
+                        );
+                        assert_eq!(after.0, before.0, "{label}: herdr_prompt touched Core");
+                    }
+                    _ => {
+                        assert_eq!(prompted["code"], json!("invalid_params"), "{prompted}");
+                        assert!(
+                            prompted["message"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .contains("no TUI fallback"),
+                            "{prompted}"
+                        );
+                        assert_eq!(after.1, before.1, "{label}: herdr_prompt fell back to TUI");
+                    }
+                }
+                assert_eq!(after.2, before.2, "{label}: herdr_prompt touched tmux");
+                assert_eq!(after.3, before.3, "{label}: herdr_prompt touched rex");
+
+                // herdr_exec: TUI answers from its own project-root model, Core
+                // reads its own topology. Neither may borrow the other provider.
+                let before = fx.counts();
+                let executed = mp2_call_body(
+                    &context,
+                    "herdr_exec",
+                    &json!({"command": "echo mp2", "workspace": "w1"}),
+                );
+                let after = fx.counts();
+                match backend {
+                    RuntimeBackend::Tui => {
+                        assert_eq!(
+                            executed["reason"],
+                            json!("project_root_required"),
+                            "{executed}"
+                        );
+                        assert_eq!(after.0, before.0, "{label}: herdr_exec touched Core");
+                    }
+                    _ => {
+                        assert_eq!(
+                            executed["code"],
+                            json!("core_workspace_layout_unavailable"),
+                            "{executed}"
+                        );
+                        assert!(
+                            after.0 > before.0,
+                            "{label}: herdr_exec must read Core topology: {executed}"
+                        );
+                        assert_eq!(after.1, before.1, "{label}: herdr_exec fell back to TUI");
+                    }
+                }
+                assert_eq!(after.2, before.2, "{label}: herdr_exec touched tmux");
+                assert_eq!(after.3, before.3, "{label}: herdr_exec touched rex");
+
+                // Wrapped `agent.task.dispatch` reaches the same decision: TUI
+                // runs it, Core refuses it as TUI-bound instead of dispatching
+                // elsewhere.
+                let before = fx.counts();
+                let dispatched = mp2_call_body(
+                    &context,
+                    "herdr_call",
+                    &json!({
+                        "method": "herdr_mcp.agent.task.dispatch",
+                        "params": {
+                            "target": "tui:w1:p1",
+                            "text": "mp2 probe",
+                            "idempotency_key": format!("mp2-dispatch-{label}")
+                        }
+                    }),
+                );
+                let after = fx.counts();
+                match backend {
+                    RuntimeBackend::Tui => {
+                        assert!(
+                            after.1 > before.1,
+                            "{label}: agent.task.dispatch must run on the TUI primary: {dispatched}"
+                        );
+                        assert_eq!(after.0, before.0, "{label}: dispatch touched Core");
+                    }
+                    _ => {
+                        assert_eq!(
+                            dispatched["code"],
+                            json!("runtime_capability_unsupported"),
+                            "{dispatched}"
+                        );
+                        assert_eq!(
+                            dispatched["required_capability"],
+                            json!("tui_backend_isolation"),
+                            "{dispatched}"
+                        );
+                        assert_eq!(after.1, before.1, "{label}: dispatch fell back to TUI");
+                    }
+                }
+                assert_eq!(after.2, before.2, "{label}: dispatch touched tmux");
+                assert_eq!(after.3, before.3, "{label}: dispatch touched rex");
+
+                // An explicit `terminal.read` target still reaches another
+                // enabled provider: `runtime.backend` is never a target override.
+                // TUI primary reads the Core sibling; Core primary reads the TUI
+                // sibling and a registered Rex endpoint.
+                let reads: &[(&str, &str)] = match backend {
+                    RuntimeBackend::Tui => &[("core:t7", "CORE_MP1_NEEDLE")],
+                    _ => &[
+                        ("tui:w1:p1", "TUI_MP1_NEEDLE"),
+                        (rex_target.as_str(), "REX_MP1_NEEDLE"),
+                    ],
+                };
+                for (target, needle) in reads {
+                    let before = fx.counts();
+                    let read = mp2_call_body(
+                        &context,
+                        "herdr_call",
+                        &json!({"method": "herdr_mcp.terminal.read", "params": {"target": target}}),
+                    );
+                    let after = fx.counts();
+                    assert_eq!(read["ok"], json!(true), "{label} {target}: {read}");
+                    assert!(
+                        read["text"]
+                            .as_str()
+                            .or_else(|| read["content"].as_str())
+                            .unwrap_or_default()
+                            .contains(needle),
+                        "{label} {target}: {read}"
+                    );
+                    assert_eq!(
+                        read["fallback_allowed"],
+                        json!(false),
+                        "{label} {target}: {read}"
+                    );
+                    if target.starts_with("core:") {
+                        assert!(
+                            after.0 > before.0,
+                            "{label}: explicit Core read missed Core"
+                        );
+                        assert_eq!(after.1, before.1, "{label}: explicit Core read touched TUI");
+                        assert_eq!(after.3, before.3, "{label}: explicit Core read touched rex");
+                    } else if target.starts_with("tui:") {
+                        assert!(
+                            after.1 > before.1,
+                            "{label}: explicit TUI read missed the TUI endpoint"
+                        );
+                        assert_eq!(after.0, before.0, "{label}: explicit TUI read touched Core");
+                        assert_eq!(after.3, before.3, "{label}: explicit TUI read touched rex");
+                    } else {
+                        assert!(
+                            after.3 > before.3,
+                            "{label}: explicit rex read missed the registered endpoint"
+                        );
+                        assert_eq!(after.0, before.0, "{label}: explicit rex read touched Core");
+                        assert_eq!(after.1, before.1, "{label}: explicit rex read touched TUI");
+                    }
+                    assert_eq!(
+                        after.2, before.2,
+                        "{label} {target}: explicit read touched tmux"
+                    );
+                }
+            }
+
+            println!("mp2 child ok");
+        });
+    }
+
+    #[cfg(all(test, unix))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mp2_none_backend_refuses_legacy_pane_tools_without_switching_to_registered_endpoints()
+    {
+        use crate::config::RuntimeBackend;
+
+        let fx = Mp1Providers::launch_mp1("mp2-none").await;
+        let terminals = fx.terminals();
+        let (selection, admitted) = mp2_config(&fx.root, RuntimeBackend::None, None, &terminals);
+        let client = crate::herdr::HerdrClient::new("/nonexistent/mp2-tui.sock");
+        let cache = crate::state_cache::EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "tabs": [{"tab_id": "tab1", "workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "tab1"}],
+            "agents": [{"name": "pi-1", "agent": "pi", "pane_id": "w1:p1"}],
+        }));
+        let exec = crate::exec_sessions::ExecRegistry::new(fx.root.join("mp2-none-exec")).unwrap();
+        let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::state_store::StateStore::open(":memory:").unwrap(),
+        ));
+        let prompt = crate::prompt::PromptRegistry::with_store_only_and_core_socket(
+            state_store.clone(),
+            Some(match &fx.core_cfg {
+                CoreEndpointConfig::Configured(path) => path.clone(),
+                other => panic!("unexpected core fixture: {other:?}"),
+            }),
+        );
+        let skill = crate::skill::SkillService::new();
+        let context = mp2_context(
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &state_store,
+            &selection,
+            &admitted,
+        );
+
+        let rex_target = terminal_readonly_list_for_cli(
+            &terminals,
+            &fx.core_cfg,
+            &fx.tui_cfg,
+            &json!({"backend_instance": "rx1"}),
+            None,
+            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+            Some(&fx.tmux_wrapper),
+        )["terminals"]
+            .as_array()
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| entry["is_terminal"] == json!(true))
+            })
+            .and_then(|entry| entry["target"].as_str())
+            .expect("rex canonical target")
+            .to_owned();
+
+        let before = fx.counts();
+        // `herdr_inspect` keeps its own `none` runtime summary; it is not a
+        // pane tool and must not borrow a registered endpoint either.
+        let inspected = mp2_call_body(&context, "herdr_inspect", &json!({}));
+        assert_eq!(inspected["ok"], json!(true), "{inspected}");
+        assert_eq!(inspected["runtime_backend"]["selected"], json!("none"));
+        assert_eq!(
+            inspected["terminal"],
+            json!("not_configured"),
+            "{inspected}"
+        );
+        assert_eq!(inspected["fallback_allowed"], Value::Null, "{inspected}");
+
+        let refusal_code = crate::runtime_adapter::TERMINAL_RUNTIME_NOT_CONFIGURED_CODE;
+        for (tool, arguments) in [
+            (
+                "herdr_prompt",
+                json!({"target": "tui:w1:p1", "text": "mp2 probe"}),
+            ),
+            (
+                "herdr_exec",
+                json!({"command": "echo mp2", "workspace": "w1"}),
+            ),
+            (
+                "herdr_exec_start",
+                json!({"command": "echo mp2", "workspace": "w1"}),
+            ),
+            ("herdr_exec_read", json!({"session_id": "mp2-session"})),
+            ("herdr_exec_kill", json!({"session_id": "mp2-session"})),
+            (
+                "herdr_call",
+                json!({
+                    "method": "herdr_mcp.agent.task.dispatch",
+                    "params": {
+                        "target": "tui:w1:p1",
+                        "text": "mp2 probe",
+                        "idempotency_key": "mp2-none"
+                    }
+                }),
+            ),
+            (
+                "herdr_call",
+                json!({"method": "herdr_mcp.terminal.read", "params": {"target": "core:t7"}}),
+            ),
+            (
+                "herdr_call",
+                json!({"method": "herdr_mcp.terminal.read", "params": {}}),
+            ),
+        ] {
+            let body = mp2_call_body(&context, tool, &arguments);
+            assert_eq!(body["ok"], json!(false), "{tool} {arguments}: {body}");
+            assert_eq!(
+                body["code"],
+                json!(refusal_code),
+                "{tool} {arguments}: {body}"
+            );
+            assert_eq!(body["fallback_allowed"], json!(false), "{tool}: {body}");
+            assert_eq!(
+                body["delivery_state"],
+                json!("not_delivered"),
+                "{tool}: {body}"
+            );
+        }
+        // Every refusal was decided before touching any provider, so no silent
+        // switch to a registered or built-in endpoint happened.
+        assert_eq!(
+            fx.counts(),
+            before,
+            "a refused legacy call touched a provider under none"
+        );
+
+        // Explicit terminal.read of the registered endpoint still works under
+        // `none`, and reaches only that endpoint.
+        let read = mp2_call_body(
+            &context,
+            "herdr_call",
+            &json!({"method": "herdr_mcp.terminal.read", "params": {"target": rex_target}}),
+        );
+        assert_eq!(read["ok"], json!(true), "{read}");
+        assert!(
+            read["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("REX_MP1_NEEDLE"),
+            "{read}"
+        );
+        let after = fx.counts();
+        assert!(
+            after.3 > before.3,
+            "explicit rex read must reach the registered endpoint"
+        );
+        assert_eq!(after.0, before.0, "core must stay untouched under none");
+        assert_eq!(after.1, before.1, "tui must stay untouched under none");
+        assert_eq!(after.2, before.2, "registered tmux must stay untouched");
     }
 }
