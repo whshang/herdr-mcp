@@ -12040,16 +12040,6 @@ mod tests {
                 json!({"target": "tui:w1:p1", "text": "mp2 probe"}),
             ),
             (
-                "herdr_exec",
-                json!({"command": "echo mp2", "workspace": "w1"}),
-            ),
-            (
-                "herdr_exec_start",
-                json!({"command": "echo mp2", "workspace": "w1"}),
-            ),
-            ("herdr_exec_read", json!({"session_id": "mp2-session"})),
-            ("herdr_exec_kill", json!({"session_id": "mp2-session"})),
-            (
                 "herdr_call",
                 json!({
                     "method": "herdr_mcp.agent.task.dispatch",
@@ -12083,6 +12073,27 @@ mod tests {
                 "{tool}: {body}"
             );
         }
+        // `herdr_exec` is workspace-local under `none`, not pane-class: it is
+        // no longer refused by the terminal-runtime gate. With no
+        // `workspace_roots` configured it still fails closed before launch,
+        // without borrowing any terminal provider.
+        let executed = mp2_call_body(
+            &context,
+            "herdr_exec",
+            &json!({"command": "echo mp2", "workspace": "w1"}),
+        );
+        assert_eq!(executed["ok"], json!(false), "{executed}");
+        assert_eq!(
+            executed["reason"],
+            json!("project_root_required"),
+            "{executed}"
+        );
+        assert_eq!(
+            executed["delivery_state"],
+            json!("not_delivered"),
+            "{executed}"
+        );
+
         // Every refusal was decided before touching any provider, so no silent
         // switch to a registered or built-in endpoint happened.
         assert_eq!(
