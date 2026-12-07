@@ -39743,3 +39743,603 @@ mod durable_client_request_tests {
         std::fs::remove_dir_all(&root).ok();
     }
 }
+
+/// DG-MP2-1 acceptance on a real isolated `hc` Core.
+///
+/// `runtime.backend=tui` candidates treat an explicit `core:<terminal>` target
+/// as an explicit Core endpoint choice: the legacy `herdr_prompt` and the
+/// wrapped `herdr_mcp.agent.task.dispatch` both deliver to that Core terminal
+/// and never fall back to TUI/tmux/Rex. The target reports no OSC 7501, so the
+/// shared `terminal.send` RPC must stay unconditional (`report_only`); a
+/// changed listener generation is `not_delivered`. The RPC omitting `if` is
+/// inferred from the shared serializer plus this real Core's refusal of a
+/// conditional send to a silent terminal, not captured off the wire.
+#[cfg(all(test, unix))]
+mod mp3b_legacy_core_acceptance_tests {
+    use super::*;
+    use std::os::unix::fs::FileTypeExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Output;
+    use std::sync::{Arc, Mutex};
+
+    const CHILD_ROOT: &str = "HERDR_MP3B_CHILD_ROOT";
+    const HC_BIN: &str = "HERDR_MP3B_HC_BIN";
+    const TEST_NAME: &str = "mcp::mp3b_legacy_core_acceptance_tests::user_core_target_delivers_through_legacy_tools_on_real_isolated_core";
+
+    /// The shell only prints the marker when the text is actually executed:
+    /// the echoed input keeps `$((40+2))` literally.
+    const ARITHMETIC: &str = "$((40+2))";
+
+    /// Fresh per-run suffix so no earlier run's Core, session or child root can
+    /// be reused.
+    fn fresh_suffix() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            % 1_000_000
+    }
+
+    fn hc_binary() -> Option<PathBuf> {
+        if let Ok(path_env) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                let candidate = dir.join("hc");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(".local/bin/hc"))
+            .filter(|candidate| candidate.is_file())
+    }
+
+    /// A private Core: `env -i`-style empty environment, own HOME/XDG state,
+    /// unique `HC_SESSION`, so it can never attach to the user's live Core.
+    struct IsolatedHc {
+        hc: PathBuf,
+        root: PathBuf,
+        session: String,
+        /// The kept terminal this fixture created, ended before Core stops so a
+        /// parked shell never outlives a failed assertion.
+        terminal: Option<String>,
+    }
+
+    impl IsolatedHc {
+        fn start(hc: PathBuf, tag: &str) -> Self {
+            let suffix = fresh_suffix();
+            let root =
+                Path::new("/tmp").join(format!("mp3b-hc-{}-{suffix}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            for dir in ["home", "state", "config", "tmp"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            let server = Self {
+                hc,
+                root,
+                session: format!("mp3b{tag}{suffix}"),
+                terminal: None,
+            };
+            let started = server.run(&["server", "start", "--json"]);
+            assert!(
+                started.status.success(),
+                "isolated hc server start failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&started.stdout),
+                String::from_utf8_lossy(&started.stderr)
+            );
+            server
+        }
+
+        fn run(&self, args: &[&str]) -> Output {
+            std::process::Command::new(&self.hc)
+                .env_clear()
+                .env("HOME", self.root.join("home"))
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("TMPDIR", self.root.join("tmp"))
+                .env("XDG_STATE_HOME", self.root.join("state"))
+                .env("XDG_CONFIG_HOME", self.root.join("config"))
+                .env("HC_SESSION", &self.session)
+                .current_dir(&self.root)
+                .args(args)
+                .output()
+                .expect("spawn isolated hc")
+        }
+
+        /// The socket `hc` derives from the private state dir + session.
+        fn socket(&self) -> PathBuf {
+            self.root
+                .join("state")
+                .join("herdr-core")
+                .join(&self.session)
+                .join(format!("{}.sock", self.session))
+        }
+
+        fn screen(&self, terminal: &str) -> String {
+            let out = self.run(&["read", terminal]);
+            assert!(
+                out.status.success(),
+                "hc read {terminal} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+
+        fn wait_for(&self, terminal: &str, marker: &str) -> String {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut screen = self.screen(terminal);
+            while !screen.contains(marker) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                screen = self.screen(terminal);
+            }
+            screen
+        }
+
+        fn live_addresses(&self) -> Vec<String> {
+            let out = self.run(&["ls", "--json"]);
+            assert!(
+                out.status.success(),
+                "hc ls failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let listed: Value = serde_json::from_slice(&out.stdout).expect("hc ls json");
+            listed["terminals"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry["state"] == json!("live"))
+                .filter_map(|entry| entry["address"].as_str().map(str::to_owned))
+                .collect()
+        }
+
+        fn adopt_terminal(&mut self, address: String) {
+            self.terminal = Some(address);
+        }
+
+        fn stop(&self) -> bool {
+            let out = self.run(&["server", "stop", "--json"]);
+            String::from_utf8_lossy(&out.stdout).contains("\"stopped\":true")
+        }
+    }
+
+    impl Drop for IsolatedHc {
+        fn drop(&mut self) {
+            if let Some(terminal) = self.terminal.take() {
+                let _ = self.run(&["kill", &terminal]);
+            }
+            let _ = self.run(&["server", "stop"]);
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn body(response: &Value) -> Value {
+        serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).expect("tool body")
+    }
+
+    fn call(context: &RuntimeContext<'_>, name: &str, arguments: Value) -> Value {
+        let response = crate::mcp::handle(
+            &json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments}}),
+            context,
+        )
+        .expect("JSON-RPC response");
+        body(&response["result"])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn context<'a>(
+        client: &'a HerdrClient,
+        cache: &'a EventCache,
+        exec: &'a ExecRegistry,
+        prompt: &'a PromptRegistry,
+        skill: &'a SkillService,
+        state_store: &'a Arc<Mutex<StateStore>>,
+        selection: &'a crate::runtime_adapter::RuntimeBackendSelection,
+        admitted: &'a crate::runtime_adapter::AdmittedBackendConfig,
+    ) -> RuntimeContext<'a> {
+        RuntimeContext {
+            client,
+            cache,
+            exec,
+            prompt,
+            skill,
+            state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: None,
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: selection,
+            admitted_config: Some(admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        }
+    }
+
+    fn no_connection(listener: &std::os::unix::net::UnixListener, label: &str) {
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "{label}: legacy dispatch contacted an unrelated provider"
+        );
+    }
+
+    /// user operator | Given a TUI-backend candidate and a real isolated Core |
+    /// When `herdr_prompt` and wrapped `agent.task.dispatch` carry an explicit
+    /// `core:<terminal>` target | Then the text executes on that Core terminal
+    /// with unconditional send, the TUI/tmux/Rex endpoints stay untouched, and
+    /// a stale endpoint generation is refused `not_delivered` with no fallback.
+    ///
+    /// The scenario runs in an environment-cleared child so no ambient Core/TUI
+    /// socket, config path or PATH fallback can stand in for the fixtures.
+    #[test]
+    fn user_core_target_delivers_through_legacy_tools_on_real_isolated_core() {
+        let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) else {
+            let Some(hc_bin) = hc_binary() else {
+                eprintln!("SKIPPED: hc binary not installed");
+                return;
+            };
+            let root = Path::new("/tmp").join(format!(
+                "mp3b-child-{}-{}",
+                std::process::id(),
+                fresh_suffix()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            for dir in ["home", "tmp", "xdg-state", "xdg-config", "bin"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            // Any tmux call would reach this recorder instead of a real tmux.
+            let tmux_shim = root.join("bin").join("tmux");
+            std::fs::write(
+                &tmux_shim,
+                format!(
+                    "#!/bin/sh\nprintf 'invoked\\n' >> '{}'\nexit 1\n",
+                    root.join("tmux-invocations").display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                &tmux_shim,
+                <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+            )
+            .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env_clear()
+                .env(CHILD_ROOT, &root)
+                .env(HC_BIN, &hc_bin)
+                .env("HOME", root.join("home"))
+                .env("TMPDIR", root.join("tmp"))
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:/usr/bin:/bin:/usr/sbin:/sbin",
+                        root.join("bin").display()
+                    ),
+                )
+                .env("XDG_STATE_HOME", root.join("xdg-state"))
+                .env("XDG_CONFIG_HOME", root.join("xdg-config"))
+                .env("HERDR_MCP_DEV_STATE_DIR", root.join("dev-state"))
+                // The built-in TUI endpoint resolves from this variable at
+                // request time; point it at the same guarded sentinel.
+                .env("HERDR_SOCKET_PATH", root.join("tui.sock"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(output.status.success(), "child failed:\n{stdout}\n{stderr}");
+            assert!(
+                stdout.contains("mp3b child ok"),
+                "child test did not run: {stdout}"
+            );
+            return;
+        };
+        let hc_bin = std::env::var_os(HC_BIN)
+            .map(PathBuf::from)
+            .expect("parent exports the hc binary");
+
+        let mut hc = IsolatedHc::start(hc_bin, "dg");
+        let socket = hc.socket();
+        let metadata = std::fs::metadata(&socket).unwrap_or_else(|error| {
+            panic!(
+                "isolated Core socket {} must exist: {error}",
+                socket.display()
+            )
+        });
+        assert!(
+            metadata.file_type().is_socket(),
+            "isolated Core must listen on a Unix socket: {}",
+            socket.display()
+        );
+        // The target never reports OSC 7501 (`reported:false`), so the legacy
+        // path must keep its unconditional `report_only` send.
+        let created = hc.run(&["run", "--bg", "--keep", "--json", "--", "sh"]);
+        assert!(
+            created.status.success(),
+            "isolated hc run failed: {}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+        let created_json: Value = serde_json::from_slice(&created.stdout).expect("hc run json");
+        let address = created_json["address"]
+            .as_str()
+            .expect("core terminal address")
+            .to_owned();
+        hc.adopt_terminal(address.clone());
+        let target = format!("core:{address}");
+
+        // A TUI and a Rex endpoint that answer nothing: a legacy fallback would
+        // show up as an accepted connection on one of them.
+        let tui_sock = root.join("tui.sock");
+        // The parent exported this sentinel path to the child, so both the
+        // injected client and environment-based routing share one endpoint.
+        assert_eq!(
+            std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
+            Some(tui_sock.clone())
+        );
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let tui_listener = std::os::unix::net::UnixListener::bind(&tui_sock).unwrap();
+        tui_listener.set_nonblocking(true).unwrap();
+        let rex_sock = root.join("rex.sock");
+        let _rex_guard = crate::test_env::TempUnixSocketGuard::file(&rex_sock);
+        let rex_listener = std::os::unix::net::UnixListener::bind(&rex_sock).unwrap();
+        rex_listener.set_nonblocking(true).unwrap();
+        // tmux gets a real socket path too, so an endpoint-existence check
+        // cannot skip the provider before the recording binary is consulted.
+        let tmux_sock = root.join("tmux.sock");
+        let _tmux_guard = crate::test_env::TempUnixSocketGuard::file(&tmux_sock);
+        let tmux_listener = std::os::unix::net::UnixListener::bind(&tmux_sock).unwrap();
+        tmux_listener.set_nonblocking(true).unwrap();
+        let mut terminals = crate::config::TerminalsConfig::default();
+        terminals.tmux.insert(
+            "unreachable".to_owned(),
+            tmux_sock.to_string_lossy().into_owned(),
+        );
+        terminals.rex.insert(
+            "unreachable-rex".to_owned(),
+            rex_sock.to_string_lossy().into_owned(),
+        );
+        let config = crate::config::Config {
+            runtime_backend: crate::config::RuntimeBackend::Tui,
+            runtime_herdr_core_socket: Some(socket.to_string_lossy().into_owned()),
+            terminals,
+            ..Default::default()
+        };
+        let config_path = root.join("runtime-config.json");
+        std::fs::write(&config_path, config.render()).unwrap();
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let selection = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::config::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: Some(socket.clone()),
+        };
+
+        // The recorder on this child's PATH is what any tmux call would resolve.
+        assert_eq!(
+            crate::tmux_terminal::resolve_tmux_binary().expect("tmux shim on PATH"),
+            root.join("bin").join("tmux")
+        );
+
+        let client = HerdrClient::new(&tui_sock);
+        let cache = EventCache::from_snapshot_for_test(json!({
+            "workspaces": [], "tabs": [], "panes": [], "agents": []
+        }));
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let state_store = Arc::new(Mutex::new(
+            StateStore::open_in_dir(root.join("state-db"), "state").unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only_and_core_socket(
+            state_store.clone(),
+            Some(socket.clone()),
+        );
+        let skill = SkillService::new();
+        let context = context(
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &state_store,
+            &selection,
+            &admitted,
+        );
+
+        // Main path 1: first-class `herdr_prompt` with an explicit Core target.
+        let prompted = call(
+            &context,
+            "herdr_prompt",
+            json!({"target": target, "text": format!("echo MP3B-PROMPT-{ARITHMETIC}")}),
+        );
+        assert_eq!(prompted["ok"], json!(true), "{prompted}");
+        assert_eq!(prompted["runtime"], json!("herdr-core"), "{prompted}");
+        assert_eq!(prompted["terminal"], json!(address), "{prompted}");
+        assert_eq!(prompted["submitted"], json!(true), "{prompted}");
+        assert_eq!(prompted["delivery_state"], json!("delivered"), "{prompted}");
+        assert_eq!(prompted["fallback_allowed"], json!(false), "{prompted}");
+        assert_eq!(
+            prompted["task"]["status_source"],
+            json!("report_only"),
+            "a non-OSC Core target keeps report_only semantics: {prompted}"
+        );
+        assert!(
+            hc.wait_for(&address, "MP3B-PROMPT-42")
+                .contains("MP3B-PROMPT-42"),
+            "the prompted text must execute on the Core terminal"
+        );
+        no_connection(&tui_listener, "herdr_prompt");
+        no_connection(&rex_listener, "herdr_prompt");
+
+        // `report_only` means the shared serializer sent no `if` (inferred, not
+        // wire-captured): this Core refuses a conditional send to a silent
+        // terminal with `status_mismatch` and types nothing, so the delivered
+        // marker above cannot come from a conditional RPC.
+        let conditional = crate::core_terminal::send_core_terminal_rpc(
+            &selection,
+            &address,
+            &format!("echo MP3B-IF-{ARITHMETIC}"),
+            None,
+            Some("idle"),
+        );
+        assert_eq!(conditional["ok"], json!(false), "{conditional}");
+        assert_eq!(
+            conditional["code"],
+            json!("herdr_core_status_mismatch"),
+            "{conditional}"
+        );
+        assert_eq!(
+            conditional["delivery_state"],
+            json!("not_delivered"),
+            "{conditional}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(
+            !hc.screen(&address).contains("MP3B-IF-42"),
+            "a conditional send to a non-OSC terminal must type nothing"
+        );
+
+        // Main path 2: the wrapped `agent.task.dispatch` uses the same routing.
+        let dispatched = call(
+            &context,
+            "herdr_call",
+            json!({
+                "method": crate::prompt::AGENT_TASK_DISPATCH_METHOD,
+                "params": {
+                    "target": target,
+                    "text": format!("echo MP3B-DISPATCH-{ARITHMETIC}"),
+                    "idempotency_key": "mp3b-dispatch-1",
+                }
+            }),
+        );
+        assert_eq!(dispatched["ok"], json!(true), "{dispatched}");
+        assert_eq!(dispatched["runtime"], json!("herdr-core"), "{dispatched}");
+        assert_eq!(dispatched["submitted"], json!(true), "{dispatched}");
+        assert_eq!(
+            dispatched["delivery_state"],
+            json!("delivered"),
+            "{dispatched}"
+        );
+        assert_eq!(dispatched["fallback_allowed"], json!(false), "{dispatched}");
+        assert_eq!(
+            dispatched["task"]["status_source"],
+            json!("report_only"),
+            "the wrapped dispatch keeps report_only semantics: {dispatched}"
+        );
+        assert!(
+            hc.wait_for(&address, "MP3B-DISPATCH-42")
+                .contains("MP3B-DISPATCH-42"),
+            "the wrapped dispatch must execute on the Core terminal"
+        );
+        no_connection(&tui_listener, "agent.task.dispatch");
+        no_connection(&rex_listener, "agent.task.dispatch");
+        no_connection(&tmux_listener, "agent.task.dispatch");
+        assert!(
+            !root.join("tmux-invocations").exists(),
+            "no legacy dispatch may invoke tmux"
+        );
+
+        // Key failure path: restart Core (the kept terminal survives with its
+        // object generation) and pin the previous listener generation.
+        let before_restart = crate::runtime_adapter::herdr_core_explicit_readonly_call(
+            &selection,
+            None,
+            crate::progressive_skills::CORE_TERMINALS_GET_METHOD,
+            &json!({"terminal": address}),
+        );
+        assert_eq!(before_restart["ok"], json!(true), "{before_restart}");
+        let old_generation = before_restart["core"]["target_ref"]
+            .as_str()
+            .expect("listener target ref")
+            .to_owned();
+        let restarted = hc.run(&["server", "restart", "--json"]);
+        assert!(
+            restarted.status.success(),
+            "isolated hc restart failed: {}",
+            String::from_utf8_lossy(&restarted.stderr)
+        );
+        let live_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !hc.live_addresses().iter().any(|live| live == &address)
+            && std::time::Instant::now() < live_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(
+            hc.live_addresses().iter().any(|live| live == &address),
+            "the kept Core terminal must survive the restart"
+        );
+        let after_restart = crate::runtime_adapter::herdr_core_explicit_readonly_call(
+            &selection,
+            None,
+            crate::progressive_skills::CORE_TERMINALS_GET_METHOD,
+            &json!({"terminal": address}),
+        );
+        assert_eq!(after_restart["ok"], json!(true), "{after_restart}");
+        assert_ne!(
+            after_restart["core"]["target_ref"], before_restart["core"]["target_ref"],
+            "a Core restart must change the listener generation: {after_restart}"
+        );
+        assert_eq!(
+            after_restart["terminal"]["created_ms"].as_u64(),
+            Some(
+                before_restart["terminal"]["created_ms"]
+                    .as_u64()
+                    .expect("object generation created_ms")
+            ),
+            "the kept terminal must keep its object generation: {after_restart}"
+        );
+        let stale = call(
+            &context,
+            "herdr_prompt",
+            json!({
+                "target": target,
+                "text": format!("echo MP3B-STALE-{ARITHMETIC}"),
+                "expected_core_target": old_generation,
+            }),
+        );
+        assert_eq!(stale["ok"], json!(false), "{stale}");
+        assert_eq!(stale["code"], json!("herdr_core_target_changed"), "{stale}");
+        assert_eq!(stale["submitted"], json!(false), "{stale}");
+        assert_eq!(stale["delivery_state"], json!("not_delivered"), "{stale}");
+        assert_eq!(stale["fallback_allowed"], json!(false), "{stale}");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(
+            !hc.screen(&address).contains("MP3B-STALE-42"),
+            "a stale endpoint generation must not deliver, even though the terminal is live"
+        );
+        no_connection(&tui_listener, "stale endpoint generation");
+        no_connection(&rex_listener, "stale endpoint generation");
+        no_connection(&tmux_listener, "stale endpoint generation");
+        assert!(
+            !root.join("tmux-invocations").exists(),
+            "no legacy dispatch may invoke tmux"
+        );
+
+        // Explicitly end the kept terminal, then stop the isolated Core.
+        let killed = hc.run(&["kill", &address]);
+        assert!(
+            killed.status.success(),
+            "isolated hc kill failed: {}",
+            String::from_utf8_lossy(&killed.stderr)
+        );
+        assert!(hc.stop(), "isolated hc server must stop");
+        assert!(
+            !hc.socket().exists(),
+            "a stopped isolated Core must remove its private socket"
+        );
+        // Teardown already ran; Drop only keeps the unwind path.
+        hc.terminal = None;
+        println!("mp3b child ok");
+    }
+}
