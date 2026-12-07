@@ -21,6 +21,24 @@ printf 'HC_TERMINAL_ID=%s HERDR_ENV=%s HERDR_PANE_ID=%s\n' \
   - Calling across runtimes **with an explicit target ID** is allowed when needed for mixed-mode collaboration (for example `hc read <t>` / `hc send <t>` targeting a known Core terminal `<t>`, or `herdr agent list` / `herdr agent read <pane_id>` targeting a known TUI pane).
   - **Strictly forbidden**: guessing bare IDs across runtimes (never pass a Core `<t>` to `herdr` or a TUI `w1:p1` to `hc`), or silently falling back to the other runtime after a failure.
 
+## Start child agents in yolo mode
+
+When you start a child agent — `hc run --bg ...` in Herdr app, or `herdr agent start <name> --kind <kind> -- <agent-args...>` in the TUI — pass that agent's own auto-approve flag so ordinary permission prompts do not stall the pane:
+
+| kind | agent args |
+| --- | --- |
+| `claude` | `--dangerously-skip-permissions` |
+| `codex` | `--dangerously-bypass-approvals-and-sandbox` |
+| `agy` | `--dangerously-skip-permissions` |
+| `pi` | `--approve` |
+| `omp` | `--auto-approve` |
+| `devin` | `--permission-mode dangerous --respect-workspace-trust false` |
+| `grok` | `--always-approve` |
+
+Flags change between agent versions; confirm with `<agent> --help` when a start fails. `pi --approve` answers project trust only (Pi has no per-tool approval prompt). `agy` still asks folder trust for a directory it has not seen: add the working directory to `trustedWorkspaces` in its settings before starting it.
+
+Yolo mode removes only the agent's own permission prompts. It never relaxes the task brief or the project rules (no production service/update/install/release actions, pushes, or secrets access unless the brief explicitly allows them). A dialog that still appears is unexpected: inspect the blocked UI and ask the user before answering it.
+
 ## Herdr app + `hc` (`HC_TERMINAL_ID` set)
 
 Herdr app splits responsibilities across two CLIs whose installed binaries are the authoritative manuals:
@@ -166,7 +184,7 @@ Submit work through the agent surface:
 herdr agent prompt reviewer "Review the current diff and report only actionable findings." --wait --timeout 120000
 ```
 
-`agent prompt` honors the pane's live bracketed-paste mode and sends text followed by encoded Enter as one ordered submission. It reports successful submission only after both have been written; that alone does not prove the agent started a turn. For Codex on Windows, Herdr sends a paste boundary before Enter so submission does not depend on prompt size. It rejects an agent already waiting at an approval or question dialog with `agent_blocked` before sending any input. Inspect the blocked UI and ask the user before answering it. For normal agent work, `--wait` is enough: it waits for the first settled `idle`, `done`, or `blocked` state. Do not repeat those defaults with `--until`.
+`agent prompt` honors the pane's live bracketed-paste mode and sends text followed by encoded Enter as one ordered submission. It reports successful submission only after both have been written; that alone does not prove the agent started a turn. For Codex on Windows, Herdr sends a paste boundary before Enter so submission does not depend on prompt size. It rejects an agent already waiting at an approval or question dialog with `agent_blocked` before sending any input. An agent started in the yolo mode above should not raise a routine approval, so inspect the remaining blocked UI and ask the user before answering it. For normal agent work, `--wait` is enough: it waits for the first settled `idle`, `done`, or `blocked` state. Do not repeat those defaults with `--until`.
 
 With `--wait`, a prompt sent from a non-working state must produce observed `working` or `blocked` activity. After submission, Herdr waits up to five seconds for that activity; unrelated `idle`, `done`, or session changes do not satisfy this gate. It returns `agent_prompt_stalled` if no activity is observed, or `timeout` if the caller's timeout expires first. The caller timeout includes submission time. Without a timeout, the settled-state wait is indefinite after activity is observed. This wait tracks lifecycle state, not an individual turn; if the agent is already working, completion of the active turn may satisfy it.
 
