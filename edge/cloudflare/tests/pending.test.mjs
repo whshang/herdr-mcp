@@ -397,9 +397,10 @@ test("limits: classifyOp only marks known-read ops retryable", () => {
   assert.equal(classifyRequestOp("herdr_call", { method: "workspace.list" }), "mutating");
 });
 
-test("user sees terminal reads classified as read and writes kept mutating | Given Edge classifyRequestOp for herdr_call terminal methods | When classifying terminal list/read/search versus write and unknown verbs | Then only the three read methods return read and all writes stay mutating", () => {
+test("user sees terminal reads classified as read and writes kept mutating | Given Edge classifyRequestOp for herdr_call terminal methods | When classifying list/get/read/search versus write and unknown verbs | Then only the four read methods return read and all writes stay mutating", () => {
   for (const readMethod of [
     "herdr_mcp.terminal.list",
+    "herdr_mcp.terminal.get",
     "herdr_mcp.terminal.read",
     "herdr_mcp.terminal.search",
   ]) {

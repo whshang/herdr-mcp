@@ -82,6 +82,7 @@ mod product_lifecycle;
 mod progressive_skills;
 mod projects;
 mod prompt;
+mod pty_terminal;
 mod qualification;
 use herdr_relay as relay;
 mod release_trust;

@@ -589,7 +589,11 @@ where
             .app
             .into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown)
+    .with_graceful_shutdown(async move {
+        shutdown.await;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        crate::pty_terminal::shutdown();
+    })
     .await;
 
     if let Some(supervisor) = prepared.tailnet_supervisor {

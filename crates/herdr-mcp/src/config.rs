@@ -186,6 +186,7 @@ pub(crate) enum TerminalBackendKind {
     Tui,
     Tmux,
     Rex,
+    Pty,
 }
 
 #[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -996,6 +997,7 @@ pub(crate) fn normalize_remote_allowlist_object_id(
                 )),
             }
         }
+        TerminalBackendKind::Pty => Err("built-in PTY is local only".to_owned()),
     }
 }
 

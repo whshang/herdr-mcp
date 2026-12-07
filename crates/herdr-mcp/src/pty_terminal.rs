@@ -1,0 +1,974 @@
+use serde_json::Value;
+
+pub(crate) const ALIAS: &str = "pty";
+pub(crate) const REF_PREFIX: &str = "pty_ref_v1|";
+pub(crate) const GENERATION_PREFIX: &str = "ptygen_";
+pub(crate) const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
+pub(crate) fn selected(params: &Value) -> bool {
+    [
+        ("target", "pty:"),
+        ("terminal_ref", REF_PREFIX),
+        ("expected_generation", GENERATION_PREFIX),
+    ]
+    .into_iter()
+    .any(|(key, prefix)| {
+        params[key]
+            .as_str()
+            .is_some_and(|value| value.trim().starts_with(prefix))
+    }) || params["backend_instance"]
+        .as_str()
+        .is_some_and(|alias| alias.trim() == ALIAS)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix {
+    use super::*;
+    use crate::progressive_skills::*;
+    use crate::tmux_terminal::{
+        ReadSource, TmuxError, optional_bool, search_literal_lines, truncate_utf8_prefix,
+        validate_params_object,
+    };
+    use serde_json::{Map, json};
+    use std::collections::BTreeMap;
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    const MAX_TERMINALS: usize = 32;
+    const MAX_BYTES: usize = 256 * 1024;
+    const MAX_LINES: usize = 2000;
+    const POLL: Duration = Duration::from_millis(10);
+    const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+    type Error = TmuxError;
+
+    #[derive(Default)]
+    struct History {
+        text: String,
+        removed_lines: usize,
+        discarded: bool,
+        sequence: u64,
+    }
+
+    impl vte::Perform for History {
+        fn print(&mut self, character: char) {
+            if !character.is_control() {
+                self.text.push(character);
+            }
+        }
+
+        fn execute(&mut self, byte: u8) {
+            if matches!(byte, b'\n' | b'\t') {
+                self.text.push(char::from(byte));
+            }
+        }
+    }
+
+    impl History {
+        fn bound(&mut self) {
+            let line_start = self
+                .text
+                .match_indices('\n')
+                .rev()
+                .nth(MAX_LINES.saturating_sub(1))
+                .map_or(0, |(index, _)| index + 1);
+            let mut start = line_start.max(self.text.len().saturating_sub(MAX_BYTES));
+            while !self.text.is_char_boundary(start) {
+                start += 1;
+            }
+            if start != 0 {
+                self.discarded = true;
+                self.removed_lines += self.text[..start]
+                    .bytes()
+                    .filter(|byte| *byte == b'\n')
+                    .count();
+                self.text.drain(..start);
+            }
+        }
+    }
+
+    struct Session {
+        master: Option<File>,
+        child: Child,
+        exit: Option<ExitStatus>,
+        stopping: bool,
+        killed: bool,
+        observation_gap: bool,
+        history: History,
+    }
+
+    impl Session {
+        fn refresh_exit(&mut self) -> io::Result<()> {
+            if self.exit.is_none() {
+                self.exit = self.child.try_wait()?;
+            }
+            Ok(())
+        }
+
+        fn stop(&mut self) -> io::Result<()> {
+            self.stopping = true;
+            if self.exit.is_some() {
+                self.master.take();
+                return Ok(());
+            }
+            let result = unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
+            let signal_error = (result != 0).then(io::Error::last_os_error);
+            self.master.take();
+            if let Some(error) = signal_error {
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error);
+                }
+            } else {
+                self.killed = true;
+            }
+            Ok(())
+        }
+    }
+
+    struct Terminal {
+        session: Arc<Mutex<Session>>,
+        reader: JoinHandle<()>,
+    }
+
+    struct Host {
+        identity: String,
+        generation: String,
+        closing: bool,
+        terminals: BTreeMap<String, Terminal>,
+    }
+
+    static HOST: Mutex<Option<Host>> = Mutex::new(None);
+
+    fn nonce() -> Result<String, Error> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| Error::new("pty_unavailable", "cannot generate PTY identity"))?;
+        Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    pub(crate) fn local_scope() -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let paths = crate::paths::RuntimePaths::discover().ok()?;
+        let directory = paths.config_dir.canonicalize().unwrap_or(paths.config_dir);
+        let digest = Sha256::digest(directory.as_os_str().as_encoded_bytes());
+        Some(format!(
+            "local-pty:{}:{digest:x}",
+            rustix::process::geteuid().as_raw()
+        ))
+    }
+
+    fn host(slot: &mut Option<Host>) -> Result<&mut Host, Error> {
+        if slot.is_none() {
+            *slot = Some(Host {
+                identity: local_scope().ok_or_else(|| {
+                    Error::new("pty_unavailable", "local instance identity unavailable")
+                })?,
+                generation: format!("{GENERATION_PREFIX}{}", nonce()?),
+                closing: false,
+                terminals: BTreeMap::new(),
+            });
+        }
+        Ok(slot.as_mut().expect("initialized above"))
+    }
+
+    fn spawn(argv: &[&str], cwd: &std::path::Path) -> io::Result<Session> {
+        use rustix::fs::{Mode, OFlags, open};
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+
+        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY;
+        #[cfg(target_os = "linux")]
+        let flags = flags | OpenptFlags::CLOEXEC;
+        let master = openpt(flags)?;
+        rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC)?;
+        rustix::fs::fcntl_setfl(&master, OFlags::NONBLOCK)?;
+        grantpt(&master)?;
+        unlockpt(&master)?;
+        let slave = File::from(open(
+            ptsname(&master, Vec::new())?,
+            OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let mut command = Command::new(argv[0]);
+        command
+            .args(&argv[1..])
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("TERM", "dumb")
+            .envs(
+                ["HOME", "LANG"]
+                    .into_iter()
+                    .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
+            )
+            .stdin(Stdio::from(slave.try_clone()?))
+            .stdout(Stdio::from(slave.try_clone()?))
+            .stderr(Stdio::from(slave));
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1
+                    || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn()?;
+        Ok(Session {
+            master: Some(File::from(master)),
+            child,
+            exit: None,
+            stopping: false,
+            killed: false,
+            observation_gap: false,
+            history: History::default(),
+        })
+    }
+
+    fn consume(session: &Mutex<Session>) {
+        let mut parser = vte::Parser::new();
+        let mut buffer = [0; 8192];
+        loop {
+            let mut state = session.lock().unwrap();
+            let mut more = false;
+            if let Some(master) = &mut state.master {
+                match master.read(&mut buffer) {
+                    Ok(0) => {
+                        state.master.take();
+                    }
+                    Ok(size) => {
+                        parser.advance(&mut state.history, &buffer[..size]);
+                        state.history.sequence += 1;
+                        state.history.bound();
+                        more = true;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => more = true,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => {
+                        state.observation_gap |= error.raw_os_error() != Some(libc::EIO);
+                        state.master.take();
+                    }
+                }
+            }
+            if state.refresh_exit().is_err() {
+                state.observation_gap = true;
+                break;
+            }
+            if state.exit.is_some() && !more {
+                state.master.take();
+                break;
+            }
+            drop(state);
+            if !more {
+                thread::sleep(POLL);
+            }
+        }
+    }
+
+    pub(crate) fn shutdown() {
+        let mut slot = HOST.lock().unwrap();
+        let Some(host) = slot.as_mut() else {
+            return;
+        };
+        host.closing = true;
+        let terminals = std::mem::take(&mut host.terminals);
+        for terminal in terminals.values() {
+            let _ = terminal.session.lock().unwrap().stop();
+        }
+        drop(slot);
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        for terminal in terminals.into_values() {
+            while !terminal.reader.is_finished() && Instant::now() < deadline {
+                thread::sleep(POLL);
+            }
+            if terminal.reader.is_finished() {
+                let _ = terminal.reader.join();
+            }
+        }
+    }
+
+    fn metadata(host: &Host, id: &str, state: &Session) -> Value {
+        let reference = format!(
+            "{REF_PREFIX}{ALIAS}|{}|{}|{id}|{id}",
+            host.identity, host.generation
+        );
+        json!({"ok": true, "runtime": ALIAS, "backend_kind": ALIAS, "backend_instance": ALIAS,
+            "endpoint_identity": host.identity, "endpoint_generation": host.generation, "object_generation": id,
+            "target": format!("pty:{id}"), "terminal_ref": reference, "pane_id": id, "is_terminal": true,
+            "status": if state.exit.is_some() { "exited" } else { "running" },
+            "exit_code": state.exit.and_then(|status| status.code()), "fallback_allowed": false})
+    }
+
+    pub(crate) fn list() -> Result<(String, String, Vec<Value>), Error> {
+        let mut slot = HOST.lock().unwrap();
+        let host = host(&mut slot)?;
+        let entries = host
+            .terminals
+            .iter()
+            .map(|(id, terminal)| metadata(host, id, &terminal.session.lock().unwrap()))
+            .collect();
+        Ok((host.identity.clone(), host.generation.clone(), entries))
+    }
+
+    pub(crate) fn endpoint() -> Result<(String, String), Error> {
+        let mut slot = HOST.lock().unwrap();
+        let host = host(&mut slot)?;
+        Ok((host.identity.clone(), host.generation.clone()))
+    }
+
+    fn resolve<'a>(
+        host: &'a Host,
+        object: &Map<String, Value>,
+        write: bool,
+    ) -> Result<(&'a str, &'a Terminal), Error> {
+        let target = crate::tmux_terminal::optional_non_empty_string(object, "target", 256)?;
+        let reference =
+            crate::tmux_terminal::optional_non_empty_string(object, "terminal_ref", 512)?;
+        let expected =
+            crate::tmux_terminal::optional_non_empty_string(object, "expected_generation", 256)?;
+        if write && reference.is_none() {
+            return Err(Error::new(
+                "invalid_params",
+                "PTY writes require a generation-bound terminal_ref",
+            ));
+        }
+        let mut id = target
+            .as_deref()
+            .map(|target| {
+                target
+                    .strip_prefix("pty:")
+                    .ok_or_else(|| Error::new("invalid_target", "expected pty:<id>"))
+            })
+            .transpose()?;
+        if let Some(reference) = reference.as_deref() {
+            let parts: Vec<_> = reference.split('|').collect();
+            let [
+                "pty_ref_v1",
+                ALIAS,
+                identity,
+                generation,
+                object_id,
+                object_generation,
+            ] = parts.as_slice()
+            else {
+                return Err(Error::new("invalid_target", "malformed PTY terminal_ref"));
+            };
+            if *identity != host.identity
+                || *generation != host.generation
+                || object_id != object_generation
+            {
+                return Err(Error::new(
+                    "stale_target",
+                    "PTY terminal_ref does not belong to this host generation",
+                ));
+            }
+            if id.is_some_and(|id| id != *object_id) {
+                return Err(Error::new(
+                    "invalid_target",
+                    "target conflicts with terminal_ref",
+                ));
+            }
+            id = Some(object_id);
+        }
+        let id = id.ok_or_else(|| {
+            Error::new("invalid_params", "PTY target or terminal_ref is required")
+        })?;
+        if expected.is_some_and(|expected| expected != id && expected != host.generation) {
+            return Err(Error::new("stale_target", "PTY generation does not match"));
+        }
+        host.terminals
+            .get_key_value(id)
+            .map(|(id, terminal)| (id.as_str(), terminal))
+            .ok_or_else(|| {
+                Error::new(
+                    "stale_target",
+                    "PTY terminal is not in this host generation",
+                )
+            })
+    }
+
+    fn error(method: &str, error: Error) -> Value {
+        let mut result = error.into_json(method);
+        result["runtime"] = json!(ALIAS);
+        if !is_terminal_write_method(method) {
+            result.as_object_mut().unwrap().remove("delivery_state");
+        }
+        result
+    }
+
+    fn unknown(method: &str, message: &str) -> Value {
+        json!({"ok": false, "code": "delivery_unknown", "delivery_state": "unknown", "runtime": ALIAS,
+            "method": method, "retryable": false, "fallback_allowed": false, "message": message})
+    }
+
+    pub(crate) fn run(params: &Value) -> Value {
+        let method = TERMINAL_RUN_METHOD;
+        let result = (|| -> Result<Value, Error> {
+            let object =
+                validate_params_object(params, &["machine", "backend_instance", "argv", "cwd"])?;
+            crate::tmux_terminal::reject_cross_machine(object)?;
+            let argv = object
+                .get("argv")
+                .and_then(Value::as_array)
+                .filter(|items| !items.is_empty() && items.len() <= 64)
+                .and_then(|items| items.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+                .filter(|args| {
+                    !args[0].trim().is_empty()
+                        && args.iter().all(|arg| !arg.contains('\0'))
+                        && args.iter().map(|arg| arg.len()).sum::<usize>() <= 32 * 1024
+                })
+                .ok_or_else(|| {
+                    Error::new(
+                        "invalid_params",
+                        "argv must contain 1–64 strings without NUL bytes, up to 32 KiB total",
+                    )
+                })?;
+            let cwd = object
+                .get("cwd")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::new("invalid_params", "cwd is required"))?;
+            let cwd = crate::runtime_adapter::validate_core_spawn_cwd(cwd).map_err(|value| {
+                Error::new(
+                    if value["code"] == "root_not_whitelisted" {
+                        "root_not_whitelisted"
+                    } else {
+                        "invalid_params"
+                    },
+                    value["message"].as_str().unwrap_or("cwd is not authorized"),
+                )
+            })?;
+            let mut slot = HOST.lock().unwrap();
+            let host = host(&mut slot)?;
+            if host.closing || host.terminals.len() == MAX_TERMINALS {
+                return Err(Error::new(
+                    "pty_unavailable",
+                    "PTY host is closing or at capacity",
+                ));
+            }
+            let id = nonce()?;
+            if host.terminals.contains_key(&id) {
+                return Err(Error::new("pty_unavailable", "PTY identity collision"));
+            }
+            let mut store = crate::core_terminal::open_default_state_store()
+                .map_err(|error| Error::new("state_store_unavailable", error))?;
+            let session =
+                Arc::new(Mutex::new(spawn(&argv, &cwd).map_err(|error| {
+                    Error::new("spawn_failed", error.to_string())
+                })?));
+            let reader = {
+                let session = Arc::clone(&session);
+                thread::Builder::new()
+                    .name("builtin-pty".into())
+                    .spawn(move || consume(&session))
+            };
+            let mut response = metadata(host, &id, &session.lock().unwrap());
+            let durable = reader.as_ref().ok().is_some_and(|_| {
+                store
+                    .put_operation_ledger(crate::state_store::OperationLedgerInput {
+                        op_id: &format!("pty_receipt:{id}"),
+                        kind: "pty_creation_receipt",
+                        idempotency_key: None,
+                        request_hash: None,
+                        phase: "active",
+                        state: "created",
+                        result_json: &response.to_string(),
+                        now_ms: crate::mcp::mutation_lease_now_ms(),
+                        expires_at: None,
+                    })
+                    .is_ok()
+            });
+            if !durable {
+                let mut state = session.lock().unwrap();
+                let _ = state.stop();
+                let deadline = Instant::now() + STOP_TIMEOUT;
+                while state.exit.is_none() && Instant::now() < deadline {
+                    let _ = state.refresh_exit();
+                    if state.exit.is_none() {
+                        thread::sleep(POLL);
+                    }
+                }
+                return Ok(unknown(
+                    method,
+                    "child started but creation could not be committed",
+                ));
+            }
+            host.terminals.insert(
+                id,
+                Terminal {
+                    session,
+                    reader: reader.expect("receipt requires reader"),
+                },
+            );
+            response["delivery_state"] = json!("delivered");
+            Ok(response)
+        })();
+        result.unwrap_or_else(|err| error(method, err))
+    }
+
+    pub(crate) fn get(method: &str, object: &Map<String, Value>) -> Value {
+        let result = (|| {
+            let mut slot = HOST.lock().unwrap();
+            let host = host(&mut slot)?;
+            let (id, terminal) = resolve(host, object, false)?;
+            Ok(metadata(host, id, &terminal.session.lock().unwrap()))
+        })();
+        result.unwrap_or_else(|err| error(method, err))
+    }
+
+    pub(crate) fn admit_target(method: &str, params: &Value) -> Result<(), Value> {
+        let Some(object) = params.as_object() else {
+            return Ok(());
+        };
+        crate::tmux_terminal::reject_cross_machine(object).map_err(|err| error(method, err))?;
+        let mut slot = HOST.lock().unwrap();
+        let host = host(&mut slot).map_err(|err| error(method, err))?;
+        resolve(host, object, is_terminal_write_method(method))
+            .map(|_| ())
+            .map_err(|err| error(method, err))
+    }
+
+    pub(crate) fn read(
+        object: &Map<String, Value>,
+        source: ReadSource,
+        lines: usize,
+        max_bytes: usize,
+    ) -> Value {
+        let result = (|| {
+            let mut slot = HOST.lock().unwrap();
+            let host = host(&mut slot)?;
+            let (id, terminal) = resolve(host, object, false)?;
+            let state = terminal.session.lock().unwrap();
+            let history = &state.history;
+            let line_start = history
+                .text
+                .trim_end_matches('\n')
+                .match_indices('\n')
+                .rev()
+                .nth(lines - 1)
+                .map_or(0, |(index, _)| index + 1);
+            let mut start = line_start.max(history.text.len().saturating_sub(max_bytes));
+            while !history.text.is_char_boundary(start) {
+                start += 1;
+            }
+            let text = &history.text[start..];
+            let truncated = history.discarded || start != 0;
+            let complete = !truncated && !state.observation_gap;
+            let omitted = history.removed_lines
+                + history.text[..start]
+                    .bytes()
+                    .filter(|byte| *byte == b'\n')
+                    .count();
+            let mut result = metadata(host, id, &state);
+            result.as_object_mut().unwrap().extend(json!({
+                "text": text, "plain_text": true, "requested_source": source.as_str(), "captured_source": "history",
+                "lines_returned": text.lines().count(), "bytes_returned": text.len(), "omitted_history_lines": omitted,
+                "complete": complete, "truncated": truncated, "observation_gap": state.observation_gap,
+                "snapshot_id": format!("{id}:{}:{start}", history.sequence),
+            }).as_object().unwrap().clone());
+            Ok(result)
+        })();
+        result.unwrap_or_else(|err| error(TERMINAL_READ_METHOD, err))
+    }
+
+    pub(crate) fn search(
+        snapshot: Value,
+        query: &str,
+        case_sensitive: bool,
+        max_matches: usize,
+    ) -> Value {
+        let Some(text) = snapshot["text"].as_str() else {
+            let mut snapshot = snapshot;
+            snapshot["method"] = json!(TERMINAL_SEARCH_METHOD);
+            return snapshot;
+        };
+        let hits = search_literal_lines(text, query, case_sensitive);
+        let matches: Vec<_> = hits.iter().take(max_matches).map(|hit| json!({
+            "target": snapshot["target"], "terminal_ref": snapshot["terminal_ref"], "pane_id": snapshot["pane_id"],
+            "backend_instance": ALIAS, "snapshot_id": snapshot["snapshot_id"],
+            "line_number": snapshot["omitted_history_lines"].as_u64().unwrap_or(0) + hit.line_number as u64,
+            "column": hit.column, "line": truncate_utf8_prefix(&hit.line, 512),
+        })).collect();
+        json!({"ok": true, "runtime": ALIAS, "backend_instance": ALIAS, "fallback_allowed": false,
+            "matches": matches, "match_count": matches.len(), "matches_truncated": hits.len() > max_matches,
+            "searched_panes": 1, "incomplete": hits.len() > max_matches || snapshot["complete"] != true,
+            "query": query, "case_sensitive": case_sensitive, "deadline_exceeded": false, "errors": []})
+    }
+
+    pub(crate) fn write(method: &str, params: &Value, deadline: Instant) -> Value {
+        let result = (|| -> Result<Value, Error> {
+            let mut keys = vec![
+                "machine",
+                "backend_instance",
+                "target",
+                "terminal_ref",
+                "expected_generation",
+            ];
+            keys.extend(match method {
+                TERMINAL_SEND_METHOD => &["text"][..],
+                TERMINAL_KEYS_METHOD => &["keys", "allow_submit", "allow_interrupt"][..],
+                _ => &[],
+            });
+            let object = validate_params_object(params, &keys)?;
+            crate::tmux_terminal::reject_cross_machine(object)?;
+            let bytes = match method {
+                TERMINAL_SEND_METHOD => object.get("text").and_then(Value::as_str)
+                    .filter(|text| !text.is_empty() && text.len() <= crate::runtime_adapter::HC_TERMINAL_SEND_MAX_BYTES && !text.chars().any(char::is_control))
+                    .ok_or_else(|| Error::new("invalid_params", "text must be bounded and contain no control characters; use keys for submit or interrupt"))?.as_bytes().to_vec(),
+                TERMINAL_KEYS_METHOD => key_bytes(object)?,
+                _ => Vec::new(),
+            };
+            let mut slot = HOST.lock().unwrap();
+            let host = host(&mut slot)?;
+            if host.closing {
+                return Err(Error::new("pty_unavailable", "PTY host is closing"));
+            }
+            let (id, terminal) = resolve(host, object, true)?;
+            let mut state = terminal.session.lock().unwrap();
+            state
+                .refresh_exit()
+                .map_err(|err| Error::new("pty_unavailable", err.to_string()))?;
+            if state.stopping || state.exit.is_some() {
+                return Err(Error::new(
+                    "terminal_not_running",
+                    "PTY terminal is stopping or has exited",
+                ));
+            }
+            if method == TERMINAL_KILL_METHOD {
+                if state.stop().is_err() {
+                    return Ok(unknown(method, "PTY termination could not be verified"));
+                }
+                if !state.killed {
+                    return Err(Error::new(
+                        "terminal_not_running",
+                        "PTY child exited before it could be signalled",
+                    ));
+                }
+                let until = deadline.min(Instant::now() + STOP_TIMEOUT);
+                while state.exit.is_none() && Instant::now() < until {
+                    if state.refresh_exit().is_err() {
+                        break;
+                    }
+                    if state.exit.is_none() {
+                        thread::sleep(POLL);
+                    }
+                }
+                use std::os::unix::process::ExitStatusExt;
+                if state.exit.and_then(|status| status.signal()) != Some(libc::SIGKILL) {
+                    return Ok(unknown(
+                        method,
+                        "PTY child termination was not confirmed by wait",
+                    ));
+                }
+            } else {
+                let master = state
+                    .master
+                    .as_mut()
+                    .ok_or_else(|| Error::new("terminal_not_running", "PTY master is closed"))?;
+                let mut written = 0;
+                while written < bytes.len() && Instant::now() < deadline {
+                    match master.write(&bytes[written..]) {
+                        Ok(0) => break,
+                        Ok(count) => written += count,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                if written == 0 {
+                    return Err(Error::new(
+                        "pty_write_failed",
+                        "no bytes were written to the PTY",
+                    ));
+                }
+                if written != bytes.len() {
+                    state.stopping = true;
+                    return Ok(unknown(method, "only part of the input reached the PTY"));
+                }
+            }
+            let mut result = metadata(host, id, &state);
+            result["delivery_state"] = json!("delivered");
+            if method != TERMINAL_KILL_METHOD {
+                result["bytes_written"] = json!(bytes.len());
+            }
+            Ok(result)
+        })();
+        result.unwrap_or_else(|err| error(method, err))
+    }
+
+    fn key_bytes(object: &Map<String, Value>) -> Result<Vec<u8>, Error> {
+        let submit = optional_bool(object, "allow_submit", false)?;
+        let interrupt = optional_bool(object, "allow_interrupt", false)?;
+        let keys = object
+            .get("keys")
+            .and_then(Value::as_array)
+            .filter(|keys| !keys.is_empty() && keys.len() <= 32)
+            .ok_or_else(|| Error::new("invalid_params", "keys must contain 1–32 key names"))?;
+        let mut bytes = Vec::new();
+        for key in keys {
+            match key.as_str() {
+                Some("Enter") if submit => bytes.push(b'\r'),
+                Some("Enter") => {
+                    return Err(Error::new(
+                        "submit_key_authorization_required",
+                        "Enter requires allow_submit=true",
+                    ));
+                }
+                Some("C-c" | "Ctrl+C") if interrupt => bytes.push(3),
+                Some("C-c" | "Ctrl+C") => {
+                    return Err(Error::new(
+                        "interrupt_key_authorization_required",
+                        "Ctrl+C requires allow_interrupt=true",
+                    ));
+                }
+                Some("Tab") => bytes.push(b'\t'),
+                Some("Backspace") => bytes.push(127),
+                Some("Escape") => bytes.push(27),
+                Some("Up") => bytes.extend_from_slice(b"\x1b[A"),
+                Some("Down") => bytes.extend_from_slice(b"\x1b[B"),
+                Some("Right") => bytes.extend_from_slice(b"\x1b[C"),
+                Some("Left") => bytes.extend_from_slice(b"\x1b[D"),
+                Some(key) if key.len() == 1 && !key.as_bytes()[0].is_ascii_control() => {
+                    bytes.extend_from_slice(key.as_bytes())
+                }
+                _ => return Err(Error::new("invalid_params", "unsupported PTY key")),
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use unix::*;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io;
+    use std::net::TcpListener;
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const FIXTURE_TOKEN: &str = "isolated-pty-fixture-token";
+
+    struct Candidate {
+        child: Child,
+        url: String,
+    }
+
+    impl Candidate {
+        fn start(root: &Path) -> Self {
+            let binary = std::env::var_os("CARGO_TARGET_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+                .join("debug/herdr-mcp");
+            let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            let child = Command::new(binary)
+                .args(["host", "run", "--port", &port.to_string()])
+                .env_clear()
+                .env("HOME", root)
+                .env("PATH", "/usr/bin:/bin")
+                .env("TMPDIR", root)
+                .env("HERDR_MCP_CONFIG_DIR", root.join("config"))
+                .env("HERDR_MCP_TOKEN", FIXTURE_TOKEN)
+                .env("HERDR_MCP_STATE_DIR", root.join("state"))
+                .env("HERDR_MCP_WRITE_ROOTS", root)
+                .env("NO_PROXY", "127.0.0.1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut candidate = Self {
+                child,
+                url: format!("http://127.0.0.1:{port}"),
+            };
+            let client = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(400))
+                .build()
+                .unwrap();
+            wait_until(|| {
+                assert!(
+                    candidate.child.try_wait().unwrap().is_none(),
+                    "isolated host exited during startup"
+                );
+                client
+                    .get(format!("{}/health", candidate.url))
+                    .send()
+                    .is_ok_and(|response| response.status().is_success())
+            });
+            candidate
+        }
+
+        fn call(&self, verb: &str, params: Value, request: Option<&str>, remote: bool) -> Value {
+            let client = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let mut arguments =
+                json!({"method":format!("herdr_mcp.terminal.{verb}"), "params":params});
+            if let Some(request) = request {
+                arguments["client_request_id"] = json!(request);
+            }
+            let mut call = client.post(format!("{}/mcp", self.url)).bearer_auth(FIXTURE_TOKEN).header("content-type", "application/json")
+                .body(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"herdr_call","arguments":arguments}}).to_string());
+            if remote {
+                call = call.header("x-herdr-transport", "relay");
+            }
+            let response: Value =
+                serde_json::from_str(&call.send().unwrap().text().unwrap()).unwrap();
+            serde_json::from_str(
+                response["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{response}")),
+            )
+            .unwrap()
+        }
+
+        fn stop(&mut self) {
+            if self.child.try_wait().unwrap().is_some() {
+                return;
+            }
+            assert_eq!(
+                unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) },
+                0
+            );
+            wait_until(|| self.child.try_wait().unwrap().is_some());
+            assert!(self.child.wait().unwrap().success());
+        }
+    }
+
+    impl Drop for Candidate {
+        fn drop(&mut self) {
+            if self.child.try_wait().ok().flatten().is_none() {
+                unsafe {
+                    libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+                }
+                let limit = Instant::now() + Duration::from_secs(4);
+                while Instant::now() < limit {
+                    if self.child.try_wait().ok().flatten().is_some() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+    }
+
+    fn wait_until(mut predicate: impl FnMut() -> bool) {
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !predicate() {
+            assert!(Instant::now() < limit, "PTY observation deadline exceeded");
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    #[test]
+    fn builtin_pty_isolated_host_observes_input_and_fences_restart() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("par5-{}", std::process::id()));
+        let _root_guard = crate::test_env::TempUnixSocketGuard::dir(&root);
+        std::fs::create_dir_all(root.join("config"))?;
+        std::fs::write(
+            root.join("config/config.json"),
+            r#"{"runtime":{"backend":"none"}}"#,
+        )?;
+        let mut host = Candidate::start(&root);
+        let request = json!({"backend_instance":"pty", "cwd":root, "argv":["/bin/sh", "-c",
+            "printf '%s\\n' \"$$\" > fixture.pid; printf '\\033]0;not-output\\007ready\\n'; IFS= read -r line; printf 'received:%s\\n' \"$line\"; exec /bin/sleep 60"]});
+        let created = host.call("run", request.clone(), Some("pty-create"), false);
+        assert_eq!(created["delivery_state"], "delivered", "{created}");
+        let target = json!({"terminal_ref":created["terminal_ref"]});
+        let observed_metadata = host.call("get", target.clone(), Some("pty-observe"), false);
+        assert_eq!(
+            observed_metadata["status"], "running",
+            "{observed_metadata}"
+        );
+        let listed = host.call("list", json!({}), None, false);
+        assert_eq!(
+            listed["terminals"][0]["terminal_ref"], target["terminal_ref"],
+            "{listed}"
+        );
+        assert_eq!(
+            host.call("get", target.clone(), None, false)["status"],
+            "running"
+        );
+        let denied = host.call(
+            "keys",
+            json!({"terminal_ref":target["terminal_ref"], "keys":["Enter"]}),
+            Some("no-submit"),
+            false,
+        );
+        assert_eq!(
+            denied["code"], "submit_key_authorization_required",
+            "{denied}"
+        );
+        let send = json!({"terminal_ref":target["terminal_ref"], "text":"hello"});
+        let remote = host.call("send", send.clone(), Some("pty-input"), true);
+        assert_eq!(remote["code"], "local_loopback_required", "{remote}");
+        let sent = host.call("send", send.clone(), Some("pty-input"), false);
+        assert_eq!(sent["bytes_written"], 5, "{sent}");
+        let duplicate = host.call("send", send.clone(), Some("pty-input"), false);
+        assert_eq!(duplicate["deduplicated"], true, "{duplicate}");
+        let submit = host.call(
+            "keys",
+            json!({"terminal_ref":target["terminal_ref"], "keys":["Enter"], "allow_submit":true}),
+            Some("pty-submit"),
+            false,
+        );
+        assert_eq!(submit["delivery_state"], "delivered", "{submit}");
+        wait_until(|| {
+            let result = host.call("read", target.clone(), None, false);
+            let text = result["text"].as_str().unwrap_or_default();
+            assert!(!text.contains("not-output"), "{result}");
+            text.contains("received:hello\n")
+        });
+        let found = host.call("search", json!({"terminal_ref":target["terminal_ref"], "query":"RECEIVED:HELLO", "case_sensitive":false}), None, false);
+        assert_eq!(found["match_count"], 1, "{found}");
+        let killed = host.call("kill", target.clone(), Some("pty-kill"), false);
+        assert_eq!(killed["delivery_state"], "delivered", "{killed}");
+        assert_eq!(killed["status"], "exited", "{killed}");
+        let cleanup_request = json!({"backend_instance":"pty", "cwd":root, "argv":["/bin/sh", "-c", "printf '%s\\n' \"$$\" > cleanup.pid; exec /bin/sleep 60"]});
+        let cleanup = host.call("run", cleanup_request, Some("pty-cleanup"), false);
+        assert_eq!(cleanup["delivery_state"], "delivered", "{cleanup}");
+        wait_until(|| {
+            std::fs::read_to_string(root.join("cleanup.pid"))
+                .is_ok_and(|pid| pid.trim().parse::<libc::pid_t>().is_ok())
+        });
+        let pid: libc::pid_t = std::fs::read_to_string(root.join("cleanup.pid"))?
+            .trim()
+            .parse()
+            .unwrap();
+        host.stop();
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "PTY fixture survived host shutdown"
+        );
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        let mut restarted = Candidate::start(&root);
+        let stale_read = restarted.call("get", target.clone(), Some("pty-observe"), false);
+        assert_eq!(stale_read["code"], "stale_target", "{stale_read}");
+        let stale = restarted.call("send", send, Some("pty-input"), false);
+        assert_eq!(stale["code"], "stale_target", "{stale}");
+        let replay = restarted.call("run", request, Some("pty-create"), false);
+        assert_eq!(replay["deduplicated"], true, "{replay}");
+        assert_eq!(replay["result_summary"]["ok"], true, "{replay}");
+        assert_eq!(
+            restarted.call("list", json!({"backend_instance":"pty"}), None, false)["total_count"],
+            0
+        );
+        restarted.stop();
+        Ok(())
+    }
+}
