@@ -20,9 +20,9 @@ use super::{
     GITHUB_STATUS_METHOD, LOCAL_DESCRIBE_METHOD, LOCAL_LIST_METHOD, LOCAL_LOAD_METHOD,
     ORCHESTRATION_LEASE_ACQUIRE_METHOD, ORCHESTRATION_LEASE_LIST_METHOD,
     ORCHESTRATION_LEASE_RELEASE_METHOD, ORCHESTRATION_LEASE_RENEW_METHOD, PLANNING_ADVISE_METHOD,
-    REQUEST_STATUS_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LIST_METHOD,
-    TERMINAL_READ_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
-    TEXT_READ_METHOD, TEXT_WRITE_METHOD, VALIDATION_ADVISE_METHOD,
+    REQUEST_STATUS_METHOD, TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD,
+    TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD,
+    TERMINAL_SEND_METHOD, TEXT_READ_METHOD, TEXT_WRITE_METHOD, VALIDATION_ADVISE_METHOD,
     WORK_MEMORY_APPEND_EVIDENCE_METHOD, WORK_MEMORY_APPEND_TURN_METHOD, WORK_MEMORY_BIND_METHOD,
     WORK_MEMORY_CHECKPOINT_PUT_METHOD, WORK_MEMORY_RESUME_METHOD, WORK_MEMORY_SEARCH_METHOD,
     WORK_PICKUP_METHOD, WORKSTATION_PREFLIGHT_METHOD, X_SEARCH_POSTS_METHOD, X_THREAD_READ_METHOD,
@@ -34,7 +34,7 @@ use crate::prompt::{
 use serde_json::{Value, json};
 
 pub fn local_method_schemas(query: &str) -> Vec<Value> {
-    let schemas = vec![
+    let mut schemas = vec![
         json!({
             "method": LOCAL_LIST_METHOD,
             "source": "herdr_mcp_local",
@@ -1512,6 +1512,44 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             }
         }),
     ];
+    if crate::pty_terminal::SUPPORTED {
+        for schema in &mut schemas {
+            let description = match schema["method"].as_str().unwrap_or_default() {
+                TERMINAL_LIST_METHOD => {
+                    "List terminal metadata; local calls also include built-in macOS/Linux PTYs. Use backend_instance=pty to select only PTY."
+                }
+                TERMINAL_READ_METHOD => {
+                    "Read a bounded terminal snapshot. Built-in PTY returns normalized output history, with no screen emulation or stdout/stderr separation."
+                }
+                TERMINAL_SEARCH_METHOD => {
+                    "Search bounded snapshots. Built-in PTY requires a target or terminal_ref; bare search does not read PTY output."
+                }
+                TERMINAL_RUN_METHOD => {
+                    "For built-in PTY, pass backend_instance=pty, argv and authorized cwd. Requires a top-level client_request_id. No keep or recovery across restarts."
+                }
+                TERMINAL_SEND_METHOD => {
+                    "For built-in PTY, send literal text without control characters or implicit Enter. Requires a fresh terminal_ref and top-level client_request_id."
+                }
+                TERMINAL_KEYS_METHOD => {
+                    "For built-in PTY, send printable ASCII or named keys; Enter and Ctrl+C need separate authorization. Requires a fresh terminal_ref and top-level client_request_id."
+                }
+                TERMINAL_KILL_METHOD => {
+                    "For built-in PTY, terminate the owned process group and verify the child exit. Requires a fresh terminal_ref and top-level client_request_id."
+                }
+                _ => continue,
+            };
+            if schema["access"] == "write" {
+                schema["pty_delivery_state_max"] = json!("delivered");
+            }
+            schema["pty_description"] = json!(description);
+        }
+        schemas.push(json!({
+            "method": TERMINAL_GET_METHOD, "source":"herdr_mcp_local", "schema_version":1, "access":"read_only",
+            "description":"Read metadata for an explicit local built-in PTY without reading output.",
+            "params":{"properties":{"target":{"type":"string"},"terminal_ref":{"type":"string"},
+                "backend_instance":{"type":"string"},"expected_generation":{"type":"string"}},"required":[],"empty":false}
+        }));
+    }
     let query = query.trim().to_ascii_lowercase();
     if query.is_empty() {
         return schemas;

@@ -237,6 +237,7 @@ const READ_HERDR_CALL_METHODS: ReadonlySet<string> = new Set([
   "herdr_mcp.exec.wait",
   "pane.wait_for_output",
   "herdr_mcp.terminal.list",
+  "herdr_mcp.terminal.get",
   "herdr_mcp.terminal.read",
   "herdr_mcp.terminal.search",
 ]);

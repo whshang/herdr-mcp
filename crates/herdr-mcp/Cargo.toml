@@ -48,7 +48,8 @@ security-framework = { version = "3.7", default-features = false }
 # Descriptor-relative filesystem primitives for the text-transfer commit path.
 # `rustix` is already resolved in the workspace graph; this only promotes it to
 # a direct Unix-only dependency.
-rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
+rustix = { version = "1.1", default-features = false, features = ["fs", "process", "pty", "std"] }
+vte = { version = "0.15", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 interprocess = "2.4.2"

@@ -2039,6 +2039,14 @@ pub fn check_none_herdr_call_method(
     params: &Value,
     terminals: Option<&crate::config::TerminalsConfig>,
 ) -> Result<(), Value> {
+    if crate::pty_terminal::SUPPORTED
+        && ((crate::progressive_skills::is_terminal_namespace_method(method)
+            && crate::pty_terminal::selected(params))
+            || method == crate::progressive_skills::TERMINAL_LIST_METHOD
+                && params["backend_instance"].is_null())
+    {
+        return Ok(());
+    }
     if !method_requires_terminal_runtime(method) {
         return Ok(());
     }
@@ -2109,6 +2117,10 @@ pub fn none_backend_methods(
                 .is_some_and(|method| {
                     !method_requires_terminal_runtime(method)
                         || none_terminal_method_servable(method, terminals)
+                        || crate::pty_terminal::SUPPORTED
+                            && (crate::progressive_skills::is_terminal_readonly_method(method)
+                                || crate::progressive_skills::is_terminal_write_method(method)
+                                || method == crate::progressive_skills::TERMINAL_GET_METHOD)
                 });
             if let Some(object) = schema.as_object_mut() {
                 object.insert("route".to_owned(), json!("workstation_local"));
@@ -5284,7 +5296,6 @@ mod tests {
             }
         }
         for blocked_method in [
-            "herdr_mcp.terminal.list",
             "herdr_mcp.agent.task.dispatch",
             "herdr_mcp.exec.wait",
             "herdr_mcp.core.status",
@@ -5300,6 +5311,11 @@ mod tests {
                 "{blocked_method}: {row}"
             );
         }
+        let list = none_rows
+            .iter()
+            .find(|entry| entry["method"] == "herdr_mcp.terminal.list")
+            .unwrap();
+        assert_eq!(list["servable"], crate::pty_terminal::SUPPORTED, "{list}");
         for servable_method in [
             "herdr_mcp.skill.list",
             "herdr_mcp.skill.describe",

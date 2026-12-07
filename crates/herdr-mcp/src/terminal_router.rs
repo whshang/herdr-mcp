@@ -40,9 +40,10 @@ use crate::config::{
 use crate::core_terminal::{self, CORE_BUILTIN_ALIAS, CORE_REF_PREFIX, CoreEndpointConfig};
 use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
-    TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD,
-    TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
+    TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LIST_METHOD,
+    TERMINAL_READ_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
 };
+use crate::pty_terminal;
 use crate::rex_terminal::{self, RexEndpoint};
 use crate::runtime_adapter::{AdmittedBackendConfig, EnvOverrides, resolve_herdr_core_socket_path};
 use crate::tmux_terminal::{
@@ -92,6 +93,7 @@ fn provider_kind_str(kind: TerminalBackendKind) -> &'static str {
         TerminalBackendKind::Core => "herdr-core",
         TerminalBackendKind::Tmux => "tmux",
         TerminalBackendKind::Rex => "rex",
+        TerminalBackendKind::Pty => "pty",
     }
 }
 
@@ -101,9 +103,14 @@ fn provider_capabilities_json(kind: TerminalBackendKind, available: bool) -> Val
         TerminalBackendKind::Tui => tui_terminal::capabilities_json(),
         TerminalBackendKind::Tmux => tmux_terminal::capabilities_json(),
         TerminalBackendKind::Rex => rex_terminal::capabilities_json(),
+        TerminalBackendKind::Pty => {
+            json!({"run":"supported", "list":"supported", "get":"supported", "read":"supported", "search":"supported", "send":"supported", "keys":"supported", "kill":"supported"})
+        }
     };
-    let map: Map<String, Value> = ["list", "read", "search", "run", "send", "keys", "kill"]
+    let verbs = ["list", "read", "search", "run", "send", "keys", "kill"];
+    let map: Map<String, Value> = verbs
         .into_iter()
+        .chain((kind == TerminalBackendKind::Pty).then_some("get"))
         .map(|v| {
             let state = match raw.get(v).and_then(Value::as_str) {
                 Some("supported") if available => "supported",
@@ -230,10 +237,43 @@ impl ProviderInventory {
                 if let Some(detected) = e.detected {
                     obj["detected"] = json!(detected);
                 }
+                if e.kind == TerminalBackendKind::Pty && available {
+                    obj["delivery_state_max"] = json!({"run":"delivered", "send":"delivered", "keys":"delivered", "kill":"delivered"});
+                }
                 obj
             })
             .collect()
     }
+}
+
+pub(crate) fn pty_provider_summary() -> Value {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut inventory = ProviderInventory::new(1);
+        match pty_terminal::endpoint() {
+            Ok((identity, generation)) => inventory.ok(
+                TerminalBackendKind::Pty,
+                pty_terminal::ALIAS,
+                Some(identity),
+                Some(generation),
+            ),
+            Err(err) => inventory.err(
+                TerminalBackendKind::Pty,
+                pty_terminal::ALIAS,
+                None,
+                None,
+                err.code,
+            ),
+        }
+        json!(inventory.into_json(
+            &CoreEndpointConfig::Disabled,
+            &TuiEndpointConfig::Disabled,
+            TerminalReadAccess::LoopbackUnrestricted,
+            Some(pty_terminal::ALIAS)
+        ))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    json!([])
 }
 
 /// Runtime tag for a routed response: the backend that actually answered, or
@@ -253,6 +293,9 @@ fn list_runtime_tag(
     tui_config: &TuiEndpointConfig,
     backend_instance: Option<&str>,
 ) -> &'static str {
+    if backend_instance == Some(pty_terminal::ALIAS) && pty_terminal::SUPPORTED {
+        return pty_terminal::ALIAS;
+    }
     if !core_config.is_enabled() && !tui_config.is_enabled() {
         return runtime_tag(terminals);
     }
@@ -1050,7 +1093,16 @@ fn terminal_readonly_call_for_caller(
     };
     let effective_backend = backend.unwrap_or(config.runtime_backend);
     let (core_config, tui_config) = if effective_backend == crate::config::RuntimeBackend::None {
-        if let Some(refusal) = none_terminal_refusal(&config.terminals, method, params) {
+        // Two independent admissions share this chokepoint: RexNone admits an
+        // explicitly registered tmux/Rex endpoint, and the built-in PTY provider
+        // admits its own selector or a bare local list.
+        let pty_admitted = !is_remote_caller
+            && pty_terminal::SUPPORTED
+            && (pty_terminal::selected(params)
+                || method == TERMINAL_LIST_METHOD && params["backend_instance"].is_null());
+        if let Some(refusal) = none_terminal_refusal(&config.terminals, method, params)
+            && !pty_admitted
+        {
             return refusal;
         }
         (CoreEndpointConfig::Disabled, TuiEndpointConfig::Disabled)
@@ -1121,6 +1173,65 @@ pub fn terminal_namespace_call_for_caller_with_backend(
     params: &Value,
     is_remote_caller: bool,
 ) -> Value {
+    if pty_terminal::selected(params) {
+        if is_remote_caller {
+            return terminal_remote_caller_refusal(method);
+        }
+        if !pty_terminal::SUPPORTED {
+            return router_error_json(
+                method,
+                "pty_unsupported_platform",
+                "built-in PTY is supported on macOS and Linux",
+            );
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            if method == TERMINAL_RUN_METHOD
+                || crate::progressive_skills::is_terminal_write_method(method)
+            {
+                if let Err(refusal) = crate::mutation::check_global(method) {
+                    return refusal;
+                }
+                let config = match load_config(admitted_config) {
+                    Ok(config) => config,
+                    Err(error) => return router_error_json(method, "config_load_failed", error),
+                };
+                let Some(object) = params.as_object() else {
+                    return router_error_json(method, "invalid_params", "params must be an object");
+                };
+                let alias = match optional_endpoint_alias(object, "backend_instance") {
+                    Ok(alias) => alias,
+                    Err(err) => return err.into_json(method),
+                };
+                if alias
+                    .as_deref()
+                    .is_some_and(|alias| alias != pty_terminal::ALIAS)
+                    || config.terminals.tmux.contains_key(pty_terminal::ALIAS)
+                    || config.terminals.rex.contains_key(pty_terminal::ALIAS)
+                {
+                    return router_error_json(
+                        method,
+                        "ambiguous_endpoint",
+                        "PTY selector conflicts with an existing endpoint",
+                    );
+                }
+                if method == TERMINAL_RUN_METHOD && alias.as_deref() == Some(pty_terminal::ALIAS) {
+                    return pty_terminal::run(params);
+                }
+                if method != TERMINAL_RUN_METHOD {
+                    return pty_terminal::write(
+                        method,
+                        params,
+                        Instant::now() + TERMINAL_OVERALL_DEADLINE,
+                    );
+                }
+                return terminal_write_refusal(method);
+            }
+            if method == TERMINAL_GET_METHOD {
+                return pty_get(method, params);
+            }
+        }
+    }
     if is_remote_caller {
         if crate::progressive_skills::is_terminal_readonly_method(method) {
             return terminal_readonly_call_for_caller(
@@ -1287,6 +1398,7 @@ fn terminal_write_call(
         )
     };
     match discriminate_single_route(&config.terminals, &core_config, &tui_config, object) {
+        Ok(SingleRoute::Pty) => terminal_write_refusal(method),
         Ok(SingleRoute::Core) => {
             let mut store = match core_terminal::open_default_state_store() {
                 Ok(store) => store,
@@ -1690,6 +1802,7 @@ pub(crate) fn terminal_readonly_list_for_cli(
         deadline,
         resolve_tmux_binary,
         tmux_bin_override,
+        false,
     )
 }
 
@@ -1770,6 +1883,7 @@ pub(crate) fn terminal_readonly_get_for_cli(
             }
             projected
         }
+        SingleRoute::Pty => pty_get(method, params),
         SingleRoute::Tui => {
             let socket_path = match tui_config {
                 TuiEndpointConfig::Configured(path) => path.as_path(),
@@ -1862,6 +1976,64 @@ pub(crate) fn terminal_readonly_get_for_cli(
     }
 }
 
+fn pty_get(method: &str, params: &Value) -> Value {
+    let object = match validate_params_object(
+        params,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+        ],
+    ) {
+        Ok(object) => object,
+        Err(err) => return err.into_json(method),
+    };
+    if let Err(err) = reject_cross_machine(object) {
+        return err.into_json(method);
+    }
+    if let Err(err) = discriminate_single_route(
+        &TerminalsConfig::default(),
+        &CoreEndpointConfig::Disabled,
+        &TuiEndpointConfig::Disabled,
+        object,
+    ) {
+        return err.into_json(method);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return pty_terminal::get(method, object);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    router_error_json(
+        method,
+        "pty_unsupported_platform",
+        "built-in PTY is supported on macOS and Linux",
+    )
+}
+
+fn pty_read(
+    object: &Map<String, Value>,
+    source: tmux_terminal::ReadSource,
+    lines: usize,
+    max_bytes: usize,
+    access: TerminalReadAccess<'_>,
+) -> Value {
+    if access != TerminalReadAccess::LoopbackUnrestricted {
+        return terminal_remote_caller_refusal(TERMINAL_READ_METHOD);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return pty_terminal::read(object, source, lines, max_bytes);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (object, source, lines, max_bytes);
+        router_error_json(
+            TERMINAL_READ_METHOD,
+            "pty_unsupported_platform",
+            "built-in PTY is supported on macOS and Linux",
+        )
+    }
+}
+
 /// CLI read-only `terminal.read` entrypoint for `hm read` (H1-2).
 pub(crate) fn terminal_readonly_read_for_cli(
     terminals: &TerminalsConfig,
@@ -1914,6 +2086,7 @@ enum SelectedEndpoint<'a> {
     Rex(&'a str, &'a str),
     Core,
     Tui,
+    Pty,
 }
 
 /// Unified endpoint selection across registries plus the built-in Core and TUI
@@ -1932,8 +2105,12 @@ fn select_endpoints<'a>(
         let in_rex = terminals.rex.contains_key(alias);
         let in_core = core_config.is_enabled() && alias == CORE_BUILTIN_ALIAS;
         let in_tui = tui_config.is_enabled() && alias == TUI_BUILTIN_ALIAS;
-        let matches =
-            usize::from(in_tmux) + usize::from(in_rex) + usize::from(in_core) + usize::from(in_tui);
+        let in_pty = alias == pty_terminal::ALIAS && pty_terminal::SUPPORTED;
+        let matches = usize::from(in_tmux)
+            + usize::from(in_rex)
+            + usize::from(in_core)
+            + usize::from(in_tui)
+            + usize::from(in_pty);
         if matches > 1 {
             return Err(TmuxError::new(
                 "ambiguous_endpoint",
@@ -1953,6 +2130,9 @@ fn select_endpoints<'a>(
         }
         if in_tui {
             return Ok(vec![SelectedEndpoint::Tui]);
+        }
+        if in_pty {
+            return Ok(vec![SelectedEndpoint::Pty]);
         }
         return Err(TmuxError::new(
             "endpoint_not_registered",
@@ -1985,6 +2165,7 @@ enum SingleRoute {
     Rex(String),
     Core,
     Tui,
+    Pty,
 }
 
 /// Discriminates the backend for a single-target read/search before touching
@@ -2024,6 +2205,8 @@ fn discriminate_single_route(
             votes.push(Backend::Core);
         } else if target.starts_with("tui:") {
             votes.push(Backend::Tui);
+        } else if target.starts_with("pty:") {
+            votes.push(Backend::Pty);
         } else {
             return Err(invalid_target_error(format!(
                 "target '{target}' is not a canonical terminal target ('core:...', 'tui:...', 'tmux:...', or 'rex:...')"
@@ -2039,6 +2222,8 @@ fn discriminate_single_route(
             votes.push(Backend::Core);
         } else if reference.starts_with(TUI_REF_PREFIX) {
             votes.push(Backend::Tui);
+        } else if reference.starts_with(pty_terminal::REF_PREFIX) {
+            votes.push(Backend::Pty);
         }
         // Unknown opaque refs do not vote: the backend parser rejects them itself.
     }
@@ -2078,6 +2263,8 @@ fn discriminate_single_route(
             votes.push(Backend::Core);
         } else if generation.starts_with(TUI_GENERATION_PREFIX) {
             votes.push(Backend::Tui);
+        } else if generation.starts_with(pty_terminal::GENERATION_PREFIX) {
+            votes.push(Backend::Pty);
         }
     }
 
@@ -2153,6 +2340,18 @@ fn discriminate_single_route(
         }
         return Ok(SingleRoute::Tui);
     }
+    if backend == Backend::Pty {
+        if explicit_alias
+            .as_deref()
+            .is_some_and(|alias| alias != "pty")
+        {
+            return Err(TmuxError::new(
+                "endpoint_not_registered",
+                "pty endpoint alias is 'pty'",
+            ));
+        }
+        return Ok(SingleRoute::Pty);
+    }
 
     let alias = match explicit_alias.as_deref() {
         Some(alias) => Some(alias.to_owned()),
@@ -2160,7 +2359,7 @@ fn discriminate_single_route(
             let registry = match backend {
                 Backend::Tmux => &terminals.tmux,
                 Backend::Rex => &terminals.rex,
-                Backend::Core | Backend::Tui => unreachable!("handled above"),
+                Backend::Core | Backend::Tui | Backend::Pty => unreachable!("handled above"),
             };
             match registry.len() {
                 0 => {
@@ -2203,7 +2402,7 @@ fn discriminate_single_route(
     Ok(match backend {
         Backend::Tmux => SingleRoute::Tmux,
         Backend::Rex => SingleRoute::Rex(alias.unwrap_or_default()),
-        Backend::Core | Backend::Tui => unreachable!("handled above"),
+        Backend::Core | Backend::Tui | Backend::Pty => unreachable!("handled above"),
     })
 }
 
@@ -2607,6 +2806,7 @@ fn handle_list_with_builtins_and_resolver(
         deadline,
         tmux_bin_resolver,
         None,
+        true,
     )
 }
 
@@ -2621,6 +2821,7 @@ fn handle_list_with_builtins_and_options(
     deadline: Instant,
     tmux_bin_resolver: fn() -> Result<std::path::PathBuf, TmuxError>,
     tmux_bin_override: Option<&std::path::Path>,
+    include_pty: bool,
 ) -> Value {
     use TerminalBackendKind as K;
     let method = TERMINAL_LIST_METHOD;
@@ -2647,7 +2848,7 @@ fn handle_list_with_builtins_and_options(
         tui_config,
         backend_instance.as_deref(),
     );
-    let selected_endpoints = match select_endpoints(
+    let mut selected_endpoints = match select_endpoints(
         terminals,
         core_config,
         tui_config,
@@ -2657,6 +2858,13 @@ fn handle_list_with_builtins_and_options(
         Ok(endpoints) => endpoints,
         Err(err) => return err.into_json(method),
     };
+    if include_pty
+        && pty_terminal::SUPPORTED
+        && backend_instance.is_none()
+        && access == TerminalReadAccess::LoopbackUnrestricted
+    {
+        selected_endpoints.push(SelectedEndpoint::Pty);
+    }
     if selected_endpoints.is_empty() {
         let providers = ProviderInventory::new(2).into_json(
             core_config,
@@ -2687,7 +2895,7 @@ fn handle_list_with_builtins_and_options(
         .any(|ep| matches!(ep, SelectedEndpoint::Tmux(_, _)));
     let other_backend_selected = selected_endpoints
         .iter()
-        .any(|ep| !matches!(ep, SelectedEndpoint::Tmux(_, _)));
+        .any(|ep| !matches!(ep, SelectedEndpoint::Tmux(_, _) | SelectedEndpoint::Pty));
     // A missing tmux executable must not starve rex or core endpoints: when other
     // backends are selected the tmux failure degrades into per-endpoint failure
     // summaries instead of a whole-answer error. With tmux-only selection the
@@ -3025,6 +3233,29 @@ fn handle_list_with_builtins_and_options(
                     TuiEndpointConfig::Disabled => {}
                 }
             }
+            SelectedEndpoint::Pty =>
+            {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                match pty_terminal::list() {
+                    Ok((identity, generation, entries)) => {
+                        pv.ok(
+                            K::Pty,
+                            pty_terminal::ALIAS,
+                            Some(identity.clone()),
+                            Some(generation.clone()),
+                        );
+                        endpoint_summaries.push(json!({"ok": true, "backend_kind":"pty", "backend_instance":"pty",
+                            "endpoint_identity":identity, "endpoint_generation":generation, "terminal_count":entries.len(),
+                            "capabilities":provider_capabilities_json(K::Pty, true)}));
+                        all_panes.extend(entries);
+                    }
+                    Err(err) => {
+                        partial_failures += 1;
+                        pv.err(K::Pty, pty_terminal::ALIAS, None, None, err.code);
+                        endpoint_summaries.push(json!({"ok":false,"backend_kind":"pty","backend_instance":"pty","code":err.code,"message":err.message}));
+                    }
+                }
+            }
         }
     }
 
@@ -3292,6 +3523,7 @@ fn handle_read_with_tmux_override(
         SingleRoute::Tui => {
             tui_terminal::handle_read(tui_config, object, source, lines, max_bytes, deadline)
         }
+        SingleRoute::Pty => pty_read(object, source, lines, max_bytes, access),
         SingleRoute::Tmux => {
             let tmux_bin = match tmux_bin_override {
                 Some(path) => path.to_path_buf(),
@@ -3579,6 +3811,17 @@ fn handle_search_with_tmux_override(
             tmux_bin_override,
         );
     }
+    if object
+        .get("backend_instance")
+        .and_then(Value::as_str)
+        .is_some_and(|alias| alias.trim() == pty_terminal::ALIAS)
+    {
+        return router_error_json(
+            method,
+            "invalid_params",
+            "PTY search requires a target or terminal_ref",
+        );
+    }
 
     if object
         .get("expected_generation")
@@ -3654,6 +3897,13 @@ fn handle_search_single(
             max_matches,
             deadline,
         ),
+        SingleRoute::Pty => {
+            let snapshot = pty_read(object, source, lines, max_bytes, access);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            return pty_terminal::search(snapshot, query, case_sensitive, max_matches);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            snapshot
+        }
         SingleRoute::Tmux => {
             let tmux_bin = match tmux_bin_override {
                 Some(path) => path.to_path_buf(),
@@ -4066,7 +4316,7 @@ fn handle_search_aggregate_with_builtins_and_options(
                     socket_path: (*socket_path).to_owned(),
                 });
             }
-            SelectedEndpoint::Core | SelectedEndpoint::Tui => {
+            SelectedEndpoint::Core | SelectedEndpoint::Tui | SelectedEndpoint::Pty => {
                 unreachable!("builtin-only search handled above; bare search excludes builtins")
             }
         }
@@ -5324,7 +5574,11 @@ mod tests {
         );
         // Endpoint summary carries backend_kind.
         let endpoints = result["endpoints"].as_array().expect("endpoints");
-        assert_eq!(endpoints[0]["backend_kind"], json!("rex"));
+        assert!(
+            endpoints
+                .iter()
+                .any(|endpoint| endpoint["backend_kind"] == "rex")
+        );
         drop(server);
     }
 
@@ -9197,17 +9451,36 @@ mod tests {
         assert_eq!(listed["runtime"], json!("rex"), "{listed}");
         assert_eq!(listed["partial_failures"], json!(0), "{listed}");
         let entries = listed["terminals"].as_array().expect("terminals array");
-        assert!(!entries.is_empty(), "{listed}");
         assert!(
             entries
                 .iter()
-                .all(|entry| entry["backend_kind"] == json!("rex")),
-            "no built-in entries under none: {listed}"
+                .any(|entry| entry["backend_kind"] == json!("rex")),
+            "registered rex entries must list: {listed}"
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|entry| matches!(entry["backend_kind"].as_str(), Some("rex") | Some("pty"))),
+            "no built-in core/tui entries under none: {listed}"
         );
         let endpoints = listed["endpoints"].as_array().expect("endpoints array");
-        assert_eq!(endpoints.len(), 1, "{listed}");
-        assert_eq!(endpoints[0]["backend_instance"], json!("rex-work"));
-        assert_eq!(endpoints[0]["ok"], json!(true), "{listed}");
+        let endpoint_of = |instance: &str| -> Value {
+            endpoints
+                .iter()
+                .find(|endpoint| endpoint["backend_instance"] == json!(instance))
+                .unwrap_or_else(|| panic!("missing {instance} endpoint: {listed}"))
+                .clone()
+        };
+        assert_eq!(endpoint_of("rex-work")["ok"], json!(true), "{listed}");
+        // The built-in PTY provider is local-only and joins a bare local list on
+        // supported platforms; it never replaces the registered endpoints.
+        assert_eq!(
+            endpoints
+                .iter()
+                .any(|endpoint| endpoint["backend_kind"] == json!("pty")),
+            crate::pty_terminal::SUPPORTED,
+            "{listed}"
+        );
 
         let searched = call_terminal(
             2,
@@ -9254,8 +9527,10 @@ mod tests {
         assert_eq!(sent["write_receipt"]["state"], json!("sent"), "{sent}");
 
         // 3. The capability catalog reports exactly what routing serves: the same
-        //    admission decision with the same registered inventory. A Rex-only
-        //    registry serves list/read/search/run/send but never keys/kill.
+        //    admission decision with the same registered inventory. `servable` is
+        //    true when either provider can serve the verb: the registered Rex
+        //    endpoint covers list/read/search/run/send, the built-in PTY provider
+        //    additionally covers keys/kill on supported platforms.
         let methods_catalog = call(5, "herdr_methods", json!({"query": "terminal."}));
         assert_eq!(methods_catalog["ok"], json!(true), "{methods_catalog}");
         let method_row = |method: &str| -> Value {
@@ -9284,10 +9559,15 @@ mod tests {
         }
         for unsupported_method in [TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD] {
             let row = method_row(unsupported_method);
-            assert_eq!(row["servable"], json!(false), "{unsupported_method}: {row}");
+            // Rex alone never supports keys/kill; the built-in PTY provider does.
+            assert_eq!(
+                row["servable"],
+                json!(crate::pty_terminal::SUPPORTED),
+                "{unsupported_method}: {row}"
+            );
             assert_eq!(
                 row["blocked_on_backend"],
-                json!(true),
+                json!(!crate::pty_terminal::SUPPORTED),
                 "{unsupported_method}: {row}"
             );
         }
@@ -9377,10 +9657,16 @@ mod tests {
             );
         }
         assert_eq!(
-            colliding_row(TERMINAL_RUN_METHOD)["servable"],
-            json!(false),
+            colliding_row(TERMINAL_LIST_METHOD)["servable"],
+            json!(true),
             "{colliding_catalog}"
         );
+        // A colliding alias stays unroutable for the registered endpoints, so the
+        // Rex/Tmux admission helper keeps reporting `run` as unservable there.
+        assert!(!crate::runtime_adapter::none_terminal_method_servable(
+            TERMINAL_RUN_METHOD,
+            Some(&colliding)
+        ));
 
         let mut reserved_only = crate::config::TerminalsConfig::default();
         reserved_only

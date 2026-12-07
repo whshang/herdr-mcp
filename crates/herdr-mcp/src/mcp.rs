@@ -329,6 +329,13 @@ fn terminal_caller_admission_check(
     if !terminal_caller_is_remote_or_relay(context) {
         return Ok(None);
     }
+    if crate::pty_terminal::selected(params)
+        || method == crate::progressive_skills::TERMINAL_GET_METHOD
+    {
+        return Err(crate::terminal_router::terminal_remote_caller_refusal(
+            method,
+        ));
+    }
     if terminal_caller_is_relay_write_eligible(context)
         && crate::progressive_skills::is_terminal_relay_write_method(method)
     {
@@ -1665,6 +1672,41 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
     // Validation mirrors `idempotency_key` hygiene; an invalid key is rejected
     // before any backend work and is never recorded.
     if name == "herdr_call"
+        && let Some(method) = arguments.get("method").and_then(Value::as_str)
+        && crate::progressive_skills::is_terminal_write_method(method)
+        && crate::pty_terminal::selected(herdr_call_params.as_ref().unwrap_or(&Value::Null))
+    {
+        if arguments.get("client_request_id").is_none() {
+            return Ok(tool_result(
+                json!({"ok":false,"code":"invalid_params","retryable":false,
+                "delivery_state":"not_delivered","message":"PTY writes require client_request_id"}),
+                true,
+            ));
+        }
+        if let Err(refusal) = crate::mutation::check_global(method) {
+            return Ok(tool_result(refusal, true));
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if name == "herdr_call"
+        && let Some(method) = arguments.get("method").and_then(Value::as_str)
+        && matches!(
+            method,
+            crate::progressive_skills::TERMINAL_GET_METHOD
+                | crate::progressive_skills::TERMINAL_READ_METHOD
+                | crate::progressive_skills::TERMINAL_SEARCH_METHOD
+                | crate::progressive_skills::TERMINAL_SEND_METHOD
+                | crate::progressive_skills::TERMINAL_KEYS_METHOD
+                | crate::progressive_skills::TERMINAL_KILL_METHOD
+        )
+        && let Some(params) = herdr_call_params
+            .as_ref()
+            .filter(|params| crate::pty_terminal::selected(params))
+        && let Err(refusal) = crate::pty_terminal::admit_target(method, params)
+    {
+        return Ok(tool_result(refusal, true));
+    }
+    if name == "herdr_call"
         && let Some(client_request_id) = arguments.get("client_request_id")
     {
         match crate::request_ledger::validate_client_request_id(client_request_id) {
@@ -2082,6 +2124,7 @@ pub(crate) fn is_read_only_client_request_method(method: &str) -> bool {
             | skills::CORE_TERMINALS_GET_METHOD
             | skills::CORE_TERMINALS_READ_METHOD
             | skills::TERMINAL_LIST_METHOD
+            | skills::TERMINAL_GET_METHOD
             | skills::TERMINAL_READ_METHOD
             | skills::TERMINAL_SEARCH_METHOD
     )
@@ -2124,7 +2167,16 @@ fn herdr_call_with_request_ledger(
         .state_store
         .lock()
         .map_err(|_| "state store lock is poisoned".to_owned())?;
-    let Some(base_scope) = durable_caller_scope(context, &store) else {
+    let base_scope = durable_caller_scope(context, &store);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let base_scope = base_scope.or_else(|| {
+        (!terminal_caller_is_remote_or_relay(context)
+            && crate::progressive_skills::is_terminal_namespace_method(&method)
+            && crate::pty_terminal::selected(&params))
+        .then(crate::pty_terminal::local_scope)
+        .flatten()
+    });
+    let Some(base_scope) = base_scope else {
         if read_only {
             return herdr_call_memory_request_ledger(
                 store,
@@ -2387,7 +2439,14 @@ fn request_status_call(context: &RuntimeContext<'_>, params: &Value) -> Value {
             // Durable ledger first: a record only answers for the caller
             // scope embedded in its request_hash; foreign scopes get the same
             // miss as an unknown key, then fall through to the memory ledger.
-            if let Some(scope) = durable_caller_scope(context, &store)
+            let scope = durable_caller_scope(context, &store);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let scope = scope.or_else(|| {
+                (!terminal_caller_is_remote_or_relay(context))
+                    .then(crate::pty_terminal::local_scope)
+                    .flatten()
+            });
+            if let Some(scope) = scope
                 && let Some(status) = crate::durable_request_ledger::durable_client_request_status(
                     &store,
                     key,
@@ -2534,6 +2593,15 @@ fn admitted_tool_output(
                 object.insert(
                     "terminal_candidates".to_owned(),
                     crate::terminal_candidates::project(context.admitted_config),
+                );
+            }
+            if !terminal_caller_is_remote_or_relay(context)
+                && arguments["terminal_providers"] == true
+                && let Some(object) = view.as_object_mut()
+            {
+                object.insert(
+                    "terminal_providers".to_owned(),
+                    crate::terminal_router::pty_provider_summary(),
                 );
             }
             view
@@ -37980,6 +38048,7 @@ mod durable_client_request_tests {
             "herdr_mcp.x.search.posts",
             "herdr_mcp.x.thread.read",
             "herdr_mcp.terminal.list",
+            "herdr_mcp.terminal.get",
             "herdr_mcp.terminal.read",
             "herdr_mcp.terminal.search",
         ] {
@@ -39719,7 +39788,7 @@ mod durable_client_request_tests {
             ("herdr_since", json!({})),
             (
                 "herdr_call",
-                json!({"method": "herdr_mcp.terminal.list", "params": {}}),
+                json!({"method": "herdr_mcp.terminal.list", "params": {"backend_instance":"unregistered"}}),
             ),
             (
                 "herdr_call",
