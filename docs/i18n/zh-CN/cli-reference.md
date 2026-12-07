@@ -344,6 +344,19 @@ herdr-mcp update apply
 
 生产 Link 由 Rust runtime 负责，并通过 active installed runtime generation 的系统服务管理。已退役的 Node `bin/herdr-link` 入口不再发布。
 
+## `config.json` 核心配置（1.5 独立模式与多终端）
+
+`~/.config/herdr-mcp/config.json` 控制独立运行、项目根目录与可选终端渠道（详见[终端渠道与独立模式](terminal-channels.md)）：
+
+| 字段 | 说明 |
+| --- | --- |
+| `runtime.backend` | `none`（无 `herdr` 时新装默认）\| `herdr-core` \| `tui`（检测到 `herdr` 时新装默认），绝不静默回退 |
+| `runtime.herdr_core_socket` | 可选：显式指定 `herdr-core` socket 路径 |
+| `workspace_roots` | `none` 模式下允许访问的绝对规范目录数组（排除 `$HOME` 根目录、敏感路径与 macOS TCC 受保护目录） |
+| `terminals.tmux` | `alias -> socket_path` 映射，显式登记本地 `tmux`（`3.3`+）端点 |
+| `terminals.rex` | `alias -> socket_path` 映射，显式登记本地 Superlogical `Rex` socket |
+| `terminals.remote_read_allowlist` | 非回环 / Edge 只读 `herdr_mcp.terminal.{list,read,search}` 授权表（默认空，未授权一律 `local_loopback_required`） |
+
 ## 常用环境变量
 
 | 变量 | 默认 | 用途 |

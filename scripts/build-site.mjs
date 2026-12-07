@@ -106,7 +106,11 @@ function headingSlug(text) {
 }
 
 function plainHeading(text) {
-  return String(text).replace(/[`*_~]/g, "").replace(/<[^>]*>/g, "").trim();
+  return String(text)
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/<[^>]*>/g, "")
+    .replace(/(^|\s)[*_~]+|[*_~]+(?=\s|$)/g, "$1")
+    .trim();
 }
 
 function renderMarkdown(source) {
@@ -126,7 +130,8 @@ function renderMarkdown(source) {
     return `<h${token.depth} id="${esc(id)}">${inline}<a class="heading-anchor" href="#${esc(id)}" aria-label="Link to ${esc(plainHeading(token.text))}">#</a></h${token.depth}>\n`;
   };
   const html = marked.parse(source, { gfm: true, renderer });
-  return { html: rewriteDocLinks(html), toc };
+  const wrappedTables = html.replace(/<table>([\s\S]*?)<\/table>/g, '<div class="table-wrap"><table>$1</table></div>');
+  return { html: rewriteDocLinks(wrappedTables), toc };
 }
 
 function headMeta({ pre, locale, canonicalHref, alternates, xDefault, description, title }) {
@@ -372,9 +377,10 @@ function localeEntryShell({ locale, docsBySlug, searchIndex, version }) {
 
         <section class="home-section" id="paths">
           <div class="index-group-heading"><span class="eyebrow">03</span><h2>${esc(ui.homePathsTitle)}</h2></div>
-          <div class="docs-grid home-three">
+          <div class="docs-grid">
             <article class="doc-card"><h2><a href="./agent-install.html">${esc(ui.homeAgentPathTitle)}</a></h2><p>${esc(ui.homeAgentPathBody)}</p></article>
             <article class="doc-card"><h2><a href="./install.html">${esc(ui.homeManualPathTitle)}</a></h2><p>${esc(ui.homeManualPathBody)}</p></article>
+            <article class="doc-card"><h2><a href="./terminal-channels.html">${esc(ui.homeChannelsTitle)}</a></h2><p>${esc(ui.homeChannelsBody)}</p></article>
             <article class="doc-card"><h2><a href="./extension.html">${esc(ui.homeBrowserPathTitle)}</a></h2><p>${esc(ui.homeBrowserPathBody)}</p></article>
           </div>
         </section>

@@ -1,10 +1,10 @@
 # 生态对比
 
-*为什么选择 Herdr + herdr-mcp、架构差异，以及哪些场景更适合其它方案。*
+*为什么选择 herdr-mcp、多终端渠道架构差异，以及哪些场景更适合其它方案。*
 
-当 Web AI 需要真正控制本机开发机器时，现有方案有很多种形态。这篇文章解释 Herdr + herdr-mcp 在生态中的位置、为什么采用这套架构，以及什么时候选用其它工具才是更好的选择。这是一个系统边界决策，不是功能数量比拼。
+当 Web AI 需要真正控制本机开发机器时，现有方案有很多种形态。这篇文章解释 herdr-mcp 在生态中的位置、为什么采用“独立核心 + 可插拔终端渠道”架构，以及什么时候选用其它工具才是更好的选择。这是一个系统边界决策，不是功能数量比拼。
 
-结论先行：**Herdr + herdr-mcp 最适合“Web AI 是 planner，本机是可持续、可观察、可人工接管的真实开发现场”这一目标。** Web 模型直接完成确定性小任务，把更大的工作委派给可替换的本地 Agent，并让工作现场跨会话持续存在，从而用户可以随时离开、回来并接管。
+结论先行：**herdr-mcp 最适合“Web AI 是 planner，本机是独立可用、可按需接入多种终端并支持浏览器闭环的真实开发环境”这一目标。** 它不绑定单一终端软件：无终端时凭 `workspace_roots` 即可完成文件、Git 与原生命令；需要持久窗格或本地 Agent 时，再显式接入 `herdr-core`、Herdr TUI、Rex 或 tmux。
 
 ## 比较的维度
 
@@ -75,9 +75,9 @@ codex-with-chatgpt 把规划与执行明确分离：planner 走只读 MCP bridge
 | ACP | client ↔ coding agent 协议 | session、prompt、permission、事件 | 不负责 workstation、PTY、Git/进程状态和浏览器连续性 |
 | Herdr | 持久 workspace / pane / agent / event runtime | 长期现场、Agent 状态、人工接管、Socket API | 需要 herdr-mcp 提供公网 MCP/OAuth 与 Web 工具 |
 
-- **tmux** 是优秀的最低层但抽象太低：长期 Web planner 还需要项目/workspace 身份、语义化 Agent 状态、增量事件、人工接管后的安全重观察，以及浏览器绑定。在 tmux 上重建这些会逐渐得到一个 Agent-aware runtime——Herdr 已经承担了这层。
+- **tmux** 与 **Rex** 是极好的轻量或现代终端底座，但单靠它们缺乏 Web OAuth 入口、文件/Git 安全闸门与跨会话浏览器连续性。herdr-mcp 选择把它们接进提供商中立的 `herdr_mcp.terminal.*` 路由，而不是另造一个 terminal multiplexer。
 - **cmux** 是出色的本地 macOS 前端，但 herdr-mcp 针对的是“用户可能不在开发机前”，机器要数小时保持可达、可观察、可恢复。Runtime 身份和事件语义优先于桌面呈现。
-- **ACP** 是未来 client↔agent 通信的自然兼容层，但控制面仍然需要 workspace、repo/worktree、PTY、process、Git state、long exec、runtime generation 与 handoff。更清晰的边界是让 Herdr 管现场，未来通过可选 Agent adapter 使用 ACP。
+- **ACP** 是未来 client↔agent 通信的自然兼容层，但控制面仍然需要 workspace、repo/worktree、PTY、process、Git state、long exec、runtime generation 与 handoff。更清晰的边界是让可选终端渠道管现场，herdr-mcp 管通用控制面。
 
 ## 为什么 Web-planner 模型让工作保持轻量
 
@@ -132,32 +132,30 @@ Herdr-MCP 复用 Herdr 处理 workspace/pane/PTY、Agent 生命周期与状态�
                       │
                outbound WSS
                       │
-              Rust herdr-mcp
-             /        │        \
-            /         │         \
-       files/Git     exec       Herdr
-                                │
-                         workspace / pane
-                         agent / event / PTY
-                                │
-                       Native Messaging
-                                │
-                        Browser continuity
+              Rust herdr-mcp (none | herdr-core | tui)
+             /          │          \
+            /           │           \
+       files/Git   native exec   optional channels
+                               (hc / TUI / Rex / tmux)
+                                        │
+                               Native Messaging
+                                        │
+                                Browser continuity
 ```
 
-职责保持单一：Web AI 是 planner；herdr-mcp 是安全远程控制面和连续性层；Herdr 是持久运行事实源；本地 Agent 是可替换 worker；浏览器扩展是返回通道而非推理系统。传输层（Secure MCP Tunnel、Cloudflare Edge 或其它）保持可替换，不拥有 canonical workstation state。
+职责保持单一：Web AI 是 planner；herdr-mcp 是独立的本地安全控制面与连续性层（默认可无终端运行）；选用的终端渠道各自负责自己的 PTY 与窗格；本地 Agent 是可替换 worker；浏览器扩展是返回通道而非推理系统。传输层（Secure MCP Tunnel、Cloudflare Edge 或其它）保持可替换，不拥有 canonical workstation state。
 
 ## 什么时候选择其它方案
 
-- 只需要本地终端复用 → 直接用 tmux；
+- 只需要本地终端复用 → 直接用 tmux 或 Rex；
 - 追求 Mac 桌面终端体验 → 优先 cmux；
 - 需要 client↔coding-agent 互通 → 优先 ACP；
-- 只需要独立的 file/Git/exec MCP → coding-tools-mcp 更简单；
+- 只需要单机临时 file/Git/exec MCP、无需 Edge 多机群控与浏览器连续性 → coding-tools-mcp 更简单；
 - 需要 Linux 远程 Worker/Hub → 评估 AgenticGPT；
 - 需要 Windows 开箱即用的 ChatGPT 桌面产品 → gpt-webcodex；
 - 已经喜欢 Codex 界面、只换 Web 模型推理 → 看 codex-chatgpt-web。
 
-Herdr + herdr-mcp 最适合的场景是：**继续使用最强 Web 模型作为主要思考者，同时让它长期、可靠、可观察地操作真实本机开发现场，并且人可以随时离开、回来和接管。**
+herdr-mcp 最适合的场景是：**继续使用最强 Web 模型作为主要思考者，让它无需绑定单一终端即可操作真实开发机，同时自由接入你习惯的现代终端渠道与可选浏览器连续性。**
 
 ## 参考项目
 

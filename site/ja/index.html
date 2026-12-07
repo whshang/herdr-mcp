@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="description" content="herdr-mcp は MCP、Cloudflare Edge、本機からの outbound Link、任意の 1.1 ブラウザ連続性ループを通じて、ChatGPT・Claude・Grok などの Web AI を永続するローカル開発現場へ接続します。">
+  <meta name="description" content="herdr-mcp は特定の端末に依存せず単体で動作する汎用ローカル実行サービスです。MCP と Cloudflare Edge 経由で Web AI とファイル・Git・コマンド実行、および任意の端末チャネル（herdr-core、Herdr TUI、Rex、tmux）を接続します。">
   <meta name="color-scheme" content="light dark">
   <link rel="icon" type="image/png" href="../favicon.png">
-  <title>herdr-mcp · Web AI を、永続するローカル開発現場へ</title>
+  <title>herdr-mcp · 単体動作・マルチ端末対応の Web AI ローカル実行サービス</title>
   <link rel="canonical" href="https://whshang.github.io/herdr-mcp/ja/index.html">
   <link rel="alternate" hreflang="en" href="https://whshang.github.io/herdr-mcp/">
   <link rel="alternate" hreflang="zh-CN" href="https://whshang.github.io/herdr-mcp/zh-CN/index.html">
@@ -17,7 +17,7 @@
 <body>
   <header class="topbar">
     <div class="brand-cell"><a class="brand" href="../" aria-label="herdr-mcp ホーム">herdr-mcp</a><!--HERDR_VERSION_BADGE--></div>
-    <nav class="topnav" aria-label="Primary"><a href="../docs/ja/">ドキュメント</a><a href="https://chromewebstore.google.com/detail/kpcengcaammanfnbclapecdgahdmhanp">Chrome Store</a><a href="https://github.com/whshang/herdr-mcp">GitHub</a></nav>
+    <nav class="topnav" aria-label="Primary"><a href="../docs/ja/">ドキュメント</a><a href="../docs/ja/terminal-channels.html">端末チャネル</a><a href="https://chromewebstore.google.com/detail/kpcengcaammanfnbclapecdgahdmhanp">Chrome Store</a><a href="https://github.com/whshang/herdr-mcp">GitHub</a></nav>
     <div class="topbar-actions">
       <nav class="lang-switcher" data-lang-switch aria-label="言語を切り替える"><a href="../" hreflang="en" data-locale="en">English</a><a href="../zh-CN/index.html" hreflang="zh-CN" data-locale="zh-CN">简体中文</a><a href="../ja/index.html" hreflang="ja" data-locale="ja" aria-current="true">日本語</a></nav>
       <!--HERDR_SEARCH_TRIGGER-->
@@ -28,13 +28,13 @@
   <main class="landing-shell">
     <section class="landing-hero-split">
       <header class="hero landing-hero">
-        <div class="eyebrow">v1.1 · Web AI プランナー × 永続ローカル作業現場</div>
-        <h1>思考はブラウザのまま、実作業はあなたのマシン上で。</h1>
-        <p class="lead">Herdr-MCP は ChatGPT・Claude・Grok などの Web AI に実ファイル、Git、端末、ローカル Coding Agent への安全なアクセスを提供し、Herdr が会話やデバイスを跨いで開発現場を維持します。</p>
+        <div class="eyebrow">単体汎用サービス · 1.5 に向けて</div>
+        <h1>ひとつの汎用ローカルサービス。単一の端末には縛られません。</h1>
+        <p class="lead">herdr-mcp は端末ランタイム未導入でも導入・実行でき、<code>workspace_roots</code> でファイル・Git・コマンド実行を提供します。必要に応じて Herdr App（<code>herdr-core</code>）、Herdr TUI、Rex、tmux などの端末チャネルを接続できます。</p>
         <div class="actions">
           <a class="primary" href="../docs/ja/agent-install.html">一文で Agent インストール</a>
           <a href="../docs/ja/">ドキュメントを見る</a>
-          <a href="https://chromewebstore.google.com/detail/kpcengcaammanfnbclapecdgahdmhanp">Chrome 拡張</a>
+          <a href="../docs/ja/terminal-channels.html">端末チャネル一覧</a>
         </div>
       </header>
 
@@ -45,7 +45,7 @@
         </div>
         <div class="terminal-card-body">
           <p>ローカルの Coding Agent に貼り付けるだけ（Cloudflare と ChatGPT の認可時のみ一時停止）：</p>
-          <pre class="agent-prompt" tabindex="0"><!--HERDR_COPY_BUTTON--><code>Herdr と herdr-mcp をインストールして設定してください。まず https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/ja/agent-install.md を最初から最後まで読み、そのとおりに実行してください。ローカルの herdr-mcp runtime は GitHub Releases からインストールし、git clone は使いません。私自身が Cloudflare へサインインして API Token を作成する場面と、ChatGPT に herdr Connector/アプリを追加する場面だけ停止してください。それ以外はすべて自動化して検証してください。</code></pre>
+          <pre class="agent-prompt" tabindex="0"><!--HERDR_COPY_BUTTON--><code>herdr-mcp をインストールして設定してください（別途ターミナルランタイムを入れるかは自分で決めます）。まず https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/ja/agent-install.md を最初から最後まで読み、そのとおりに実行してください。ローカルの herdr-mcp runtime は GitHub Releases からインストールし、git clone は使いません。私自身が Cloudflare へサインインして API Token を作成する場面と、ChatGPT に herdr Connector/アプリを追加する場面だけ停止してください。それ以外はすべて自動化して検証してください。</code></pre>
           <div class="terminal-card-foot">
             <a href="../docs/ja/agent-install.html">Agent 導入規約 →</a>
             <a href="../docs/ja/install.html">手動インストール →</a>
@@ -55,35 +55,52 @@
       </aside>
     </section>
 
-    <section class="landing-architecture" aria-label="herdr-mcp 1.1 2プレーン構成">
+    <section class="channels-strip" aria-label="対応端末チャネル">
+      <div class="channels-strip-head">
+        <div>
+          <span class="eyebrow">選択可能な端末チャネル</span>
+          <h2>単体で即稼働——お使いのモダン端末をあとから接続</h2>
+        </div>
+        <a class="channels-strip-link" href="../docs/ja/terminal-channels.html">機能マトリクス →</a>
+      </div>
+      <div class="channels-pills">
+        <article class="channel-pill"><strong>単体モード（<code>none</code>）</strong><span><code>herdr</code> 未検出時の初回既定。<code>workspace_roots</code> 上でファイル・Git・exec を実行。</span></article>
+        <article class="channel-pill"><strong>Herdr App / <code>herdr-core</code></strong><span>明示的 <code>core:</code> で <code>list</code>/<code>read</code>/<code>search</code>、<code>run</code>、および作成受領証付き端末への <code>send</code>/<code>keys</code>/<code>kill</code> に対応。</span></article>
+        <article class="channel-pill"><strong>Herdr TUI</strong><span>任意の従来型 TUI（<code>tui:</code>）。ワークスペース・ペイン・Agent 委譲に対応（<code>terminal.*</code> は読み取り専用）。</span></article>
+        <article class="channel-pill"><strong>Superlogical Rex</strong><span>登録済み <code>rex:</code> で <code>list</code>/<code>read</code>/<code>search</code>、<code>run</code>、および作成受領証付きブロック限定の <code>send</code>（<code>keys</code>/<code>kill</code> 不可）。</span></article>
+        <article class="channel-pill"><strong>tmux（≥ 3.3）</strong><span>登録済み <code>tmux:</code> ソケットで <code>list</code>/<code>read</code>/<code>search</code>、<code>run</code>、および作成受領証付きペインへの <code>send</code>/<code>keys</code>/<code>kill</code>。</span></article>
+      </div>
+    </section>
+
+    <section class="landing-architecture" aria-label="herdr-mcp 1.5 アーキテクチャ">
       <div class="landing-section-header">
         <span class="eyebrow">システム構成</span>
-        <h2>受信ポート非公開の中核経路と、任意のブラウザ双方向ループ</h2>
+        <h2>受信ポート非公開の中核経路、選択可能な端末、任意のブラウザループ</h2>
         <p>各ワークステーションから自分の Cloudflare Worker へ外向き WSS 接続を張るため、ポート開放は不要です。</p>
       </div>
       <figure class="architecture-figure">
         <!--HERDR_ARCH_SVG-->
       </figure>
-      <p class="architecture-note">明確な責務分離：Web AI が計画し、Cloudflare が公開 OAuth / MCP とデバイスルーティングを担い、herdr-mcp が境界を強制し、Herdr TUI が現場を保持し、拡張が Browser Control Center・次ターン予約・引き継ぎを追加します。</p>
+      <p class="architecture-note">明確な責務分離：Web AI が計画し、Cloudflare が公開 OAuth / MCP とデバイスルーティングを担い、herdr-mcp が境界付きファイル・Git・exec とプロバイダ中立の <code>herdr_mcp.terminal.*</code> ルーティング（暗黙フォールバックなし）を実行します。拡張は任意で Browser Control Center・次ターン予約・引き継ぎを追加します。</p>
     </section>
 
     <section aria-labelledby="bento-heading">
-      <div class="landing-section-header" style="margin-bottom:18px">
-        <span class="eyebrow">v1.1 の主な機能</span>
-        <h2 id="bento-heading">継続的な開発を支える 6 つの基盤</h2>
+      <div class="landing-section-header">
+        <span class="eyebrow">コア設計</span>
+        <h2 id="bento-heading">継続的なローカル開発を支える 6 つの基盤</h2>
       </div>
       <div class="grid landing-bento-grid">
-        <article><span class="eyebrow">永続性</span><h3>会話を閉じても現場は続く</h3><p>Herdr TUI の workspace、PTY 端末、サーバー、Agent はタブを閉じても動き続け、別の会話やマシンから再開できます。</p></article>
-        <article><span class="eyebrow">マルチマシン</span><h3>1 つの Worker で複数台を制御</h3><p>無料の Cloudflare Workers Free に macOS・Linux・Windows を登録し、明示的な device_id でルーティングします。</p></article>
-        <article><span class="eyebrow">並列 Agent</span><h3>18 個の直接ツール + 任意の Agent</h3><p>小さな変更は直接実行し、大きなタスクは Codex・Claude Code・Pi・Cline・OpenCode 等へ並列委譲します。</p></article>
-        <article><span class="eyebrow">WebChat 1.1</span><h3>マルチ WebChat 制御と引き継ぎ</h3><p>ChatGPT・Claude・Grok セッションの作成・継続・停止・引き継ぎと Doubao 画像生成をアカウント分離付きで制御します。</p></article>
-        <article><span class="eyebrow">アダプター 1.1</span><h3>Browser Control Center と BrowserPage</h3><p>サイドパネル制御、次ターン予約、ID 不要の引き継ぎ、世代フェンス付きタブ操作、再利用可能なブラウザスキル。</p></article>
+        <article><span class="eyebrow">単体動作</span><h3>端末未導入でもすぐ使える</h3><p>新規環境で Herdr CLI が見つからない場合は <code>none</code> を選択。18 ツールのうち 15 個が <code>workspace_roots</code> で即稼働します。</p></article>
+        <article><span class="eyebrow">統一ルータ</span><h3>プロバイダ中立 <code>terminal.*</code></h3><p><code>core:</code>・<code>tui:</code>・<code>rex:</code>・<code>tmux:</code> を明示指定し、世代バインド参照と操作別受領証で安全に制御します。</p></article>
+        <article><span class="eyebrow">マルチマシン</span><h3>1 つの Worker で複数台を制御</h3><p>無料の Cloudflare Workers Free に macOS・Linux・Windows を登録し、明示的な <code>device_id</code> でルーティングします。</p></article>
+        <article><span class="eyebrow">WebChat</span><h3>マルチ WebChat 制御と引き継ぎ</h3><p>ChatGPT・Claude・Grok セッションの作成・継続・停止・引き継ぎと Doubao 画像生成をアカウント分離付きで制御します。</p></article>
+        <article><span class="eyebrow">ブラウザ</span><h3>Browser Control Center と BrowserPage</h3><p>サイドパネル制御、次ターン予約、ID 不要の引き継ぎ、世代フェンス付きタブ操作、再利用可能なブラウザスキル。</p></article>
         <article><span class="eyebrow">安全性</span><h3>明示的配信状態と署名検証更新</h3><p>applied / uncertain を区別して盲目的な再実行を防止。Sigstore 証明を検証してロールバック可能な更新を適用します。</p></article>
       </div>
     </section>
 
     <section class="grid landing-links-grid">
-      <article><h2>ChatGPT Apps & Connectors</h2><p>ChatGPT の設定 → Apps & Connectors で Developer Mode を有効化し、/mcp エンドポイントを登録します。</p><p><a href="../docs/ja/chatgpt-connector.html">ChatGPT 設定 →</a></p></article>
+      <article><h2>ChatGPT Apps &amp; Connectors</h2><p>ChatGPT の設定 → Apps &amp; Connectors で Developer Mode を有効化し、/mcp エンドポイントを登録します。</p><p><a href="../docs/ja/chatgpt-connector.html">ChatGPT 設定 →</a></p></article>
       <article><h2>Cloudflare Edge</h2><p>カード登録不要の Cloudflare Workers Free で動作。workers.dev でも独自ドメインでも利用可能です。</p><p><a href="../docs/ja/cloudflare-edge-deployment.html">Cloudflare 設定 →</a></p></article>
       <article><h2>ブラウザ連続性（任意）</h2><p>Browser Control Center、次ターン予約、引き継ぎ、明確なプライバシー境界を必要に応じて追加します。</p><p><a href="../docs/ja/extension.html">拡張ガイド →</a></p></article>
     </section>
@@ -92,7 +109,7 @@
       <div>
         <span class="eyebrow">アーキテクチャ比較</span>
         <h2>既存の Coding MCP、クラウドサンドボックス、Codex ブリッジとの違いは？</h2>
-        <p>それぞれ最適化する制御プレーンが異なります。Herdr-MCP は Web 主導の計画と、永続・観測可能・人間がすぐ引き継げるローカル現場の統合に集中します。</p>
+        <p>それぞれ最適化する制御プレーンが異なります。herdr-mcp は Web 主導の計画と、端末非依存でマルチチャネル対応のローカル作業基盤を統合します。</p>
       </div>
       <a class="button" href="../docs/ja/herdr-vs-ecosystem.html">エコシステムを比較する →</a>
     </section>
@@ -100,6 +117,7 @@
     <footer class="landing-footer">
       <span>herdr-mcp · MIT</span>
       <a href="../docs/ja/">ドキュメント</a>
+      <a href="../docs/ja/terminal-channels.html">端末チャネル</a>
       <a href="https://chromewebstore.google.com/detail/kpcengcaammanfnbclapecdgahdmhanp">Chrome Store</a>
       <a href="../docs/ja/troubleshooting.html">トラブルシューティング</a>
       <a href="../docs/ja/privacy.html">プライバシー</a>

@@ -10,7 +10,7 @@ It owns three browser-side problems:
 | --- | --- | --- |
 | Continuity | How local completion returns to, recovers, or hands off the correct Web conversation | [Browser Continuity](browser-continuity.md) |
 | Control Center | How Chrome Side Panel observes workspaces, panes, and agents and manages binding / pinned target | [Browser Control Center](browser-control-center.md) |
-| JSON → MCP bridge | How a Web AI without a native MCP Connector can use local tools through a bounded JSON protocol | [JSON → MCP bridge](browser-json-mcp-bridge.md) |
+| JSON → MCP bridge | How a Web AI without a native MCP Connector can use local tools through a bounded JSON protocol | Experimental opt-in: disabled by default in extension Settings |
 
 Queue beside the ChatGPT composer is a browser interaction primitive: it waits for the current reply to finish, then sends an explicit next-turn user instruction. It does not interrupt generation.
 

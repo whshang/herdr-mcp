@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · [English](README.en.md) · **日本語**
 
-ChatGPT・Claude・Grok などの Web AI を自分の開発マシン上で継続的に動かすためのブリッジ：ファイル操作、Git、コマンド・テスト実行、ローカル Coding Agent の並列委譲、複数ワークステーション制御、ブラウザ連続性を一つのループに統合します。
+特定の端末に依存せず単体で動作する汎用ローカル実行サービス：ChatGPT・Claude・Grok などの Web AI を自分の開発マシンに接続し、端末未導入のままファイル操作・Git・コマンド実行を提供し、必要に応じて Herdr App（`herdr-core`）・Herdr TUI・Rex・tmux などの端末チャネルや複数マシン連携を追加できます。
 
 **[ドキュメント](https://whshang.github.io/herdr-mcp/ja/)**
 

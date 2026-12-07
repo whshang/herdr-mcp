@@ -317,6 +317,19 @@ Rust runtime 内の監視付き updater は generation の activation を再利�
 
 Production Link は Rust runtime が担当し、active installed runtime generation のシステムサービスから管理されます。退役した Node `bin/herdr-link` エントリポイントは出荷されません。
 
+## `config.json` 主要設定（1.5 単体モードと端末チャネル）
+
+`~/.config/herdr-mcp/config.json` で単体動作、プロジェクトルート、任意の端末チャネルを設定します（[端末チャネルと単体動作モード](terminal-channels.md)を参照）：
+
+| フィールド | 説明 |
+| --- | --- |
+| `runtime.backend` | `none`（`herdr` 未検出時の既定）\| `herdr-core` \| `tui`（`herdr` 検出時の既定）。暗黙フォールバックなし |
+| `runtime.herdr_core_socket` | 任意：明示的な `herdr-core` ソケットパス |
+| `workspace_roots` | `none` モード用の既存正規絶対ディレクトリ配列（`$HOME` ルート、機密パス、macOS TCC 保護フォルダを除外） |
+| `terminals.tmux` | `alias -> socket_path` 形式のローカル `tmux`（`3.3`+）登録マップ |
+| `terminals.rex` | `alias -> socket_path` 形式のローカル Superlogical `Rex` ソケット登録マップ |
+| `terminals.remote_read_allowlist` | 非ループバック／Edge 読み取り `herdr_mcp.terminal.{list,read,search}` 許可リスト（既定は空で `local_loopback_required`） |
+
 ## 共通の環境変数
 
 | 変数 | デフォルト | 目的 |

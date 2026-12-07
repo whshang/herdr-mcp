@@ -45,7 +45,7 @@ codesign -dv --verbose=4 "$(command -v herdr)" 2>&1
 codesign -dr - "$(command -v herdr)" 2>&1
 ```
 
-An update may change that identity, but whether a grant stops applying or prompts recur must be tested. The outcome depends on signing, the requesting host and TCC's decision; not every herdr-mcp update causes this. A Herdr.app with stable Developer ID signing as the requesting host is a future architecture to validate, not an implemented solution. It only matters if the app actually makes the request or macOS recognizes its identity, and signing does not guarantee that prompts disappear. herdr-mcp v1.1 currently supports Herdr TUI, not the separate Herdr app runtime.
+An update may change that identity, but whether a grant stops applying or prompts recur must be tested. The outcome depends on signing, the requesting host and TCC's decision; not every herdr-mcp update causes this. **Herdr App / `herdr-core` (`hc`)**, `Rex`, `tmux`, and standalone `none` mode each keep their own host permission boundaries (see [Terminal channels & standalone mode](terminal-channels.md)).
 
 ## 30-second triage
 
@@ -375,7 +375,8 @@ When the journal shows first-device credentials were saved before the failed ste
 For an implementation change inside the same contract epoch:
 
 ```bash
-bin/herdr-runtime-generation status
+herdr-mcp update status
+herdr-mcp rollback
 ```
 
 Inspect active/previous generations and use the Runtime A/B rollback path when appropriate.
@@ -387,6 +388,16 @@ See [Runtime A/B](runtime-self-upgrade.md).
 ## Symptom: update fails with `github_rate_limited`
 
 The updater reads release metadata and attestations from `api.github.com` anonymously, so a shared or exhausted egress IP hits GitHub's unauthenticated quota; that failure is reported as `github_rate_limited` with the quota reset time. Export `GH_TOKEN` or `GITHUB_TOKEN` to raise the limit — that token is sent only to `api.github.com` and is never logged.
+
+## Symptom: standalone mode or `herdr_mcp.terminal.*` returns an error
+
+| Error code | Cause | What to do |
+| --- | --- | --- |
+| `terminal_runtime_not_configured` | Calling `herdr_prompt`/`herdr_since`/`herdr_skill` or `terminal.{run,send,keys,kill}` while `runtime.backend` is `none` | For files/Git/exec, configure `workspace_roots` in `config.json`; for pane writes, switch `runtime.backend` to `herdr-core` or `tui` |
+| `local_loopback_required` | Non-loopback/Edge caller invoked `terminal.{list,read,search}` without `remote_read_allowlist`, or invoked loopback-only `terminal.kill` | Add explicit entries in `terminals.remote_read_allowlist` for remote reads; `kill` stays loopback-only |
+| `write_refused` | The chosen channel does not support that write verb (e.g. TUI writes or Rex `keys`/`kill`) or lacks a creation receipt | Check the capability matrix in [Terminal channels & standalone mode](terminal-channels.md); channels never fall back silently |
+| `tmux_hooks_present` | A registered `tmux` endpoint defines forbidden `after-*` hooks | Remove the `after-*` hook on that trusted tmux server before probing |
+| `cross_machine_unsupported` | A non-empty `machine` parameter was passed to `herdr_mcp.terminal.*` | Route across machines at the Edge layer via `device_id` instead of passing `machine` |
 
 ## Useful evidence for an issue
 

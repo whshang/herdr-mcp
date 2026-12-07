@@ -1,10 +1,13 @@
 # Multi-device control
 
-*Use one Herdr Worker and one ChatGPT connection to control multiple enrolled computers.*
+*Use one Worker and one ChatGPT connection to control multiple enrolled computers.*
 
-A Herdr fleet has one public Worker/Connector and multiple independently identified computers behind it. ChatGPT can discover the fleet, choose a device for a task, and keep follow-up operations attached to that device. New computers join the existing Worker through short-lived pairing; they do not deploy another Worker or receive a shared global secret.
+A herdr-mcp fleet has one public Worker/Connector and multiple independently identified computers behind it. ChatGPT can discover the fleet, choose a device for a task, and keep follow-up operations attached to that device. New computers join the existing Worker through short-lived pairing; they do not deploy another Worker or receive a shared global secret.
 
-Herdr 0.9.1 also has its own saved SSH-machine layer for a multi-machine TUI and native `herdr --machine <label-or-id> <command>` forwarding. That layer can coexist with this Edge fleet, including on the same physical computer, but it does not replace `device_id` routing. See [Herdr 0.9.1 multi-machine and dual-path control](multi-machine-control.md) for the identity, routing, and failover rules.
+If you also use **Herdr TUI 0.9.1+** saved SSH machines with `herdr --machine <label-or-id> <command>` native forwarding, keep the two control planes strictly separate:
+
+- **Separate namespaces**: Herdr saved machine `id` / `target` / `session` (and OpenSSH keys) belong to Herdr; Edge workstations use immutable `dev_<26-char ULID>` `device_id` values and device credentials—never infer equivalence from a hostname or bare `w1:p1`.
+- **Routing & fallback rules**: Web AI stays on the Edge `device_id` route; `--machine` is an explicit maintenance or recovery path only after proven Edge non-delivery/non-application, and failed remote commands never fall back silently to local.
 
 > Current 1.0 code supports secure new-device pairing on macOS, native Linux, and Windows. macOS keeps the final device credential in Keychain; Linux uses a private per-user credential store with a `0700` directory and `0600` regular credential files; Windows uses the current-user Windows Credential Manager. Windows remains a Candidate platform until the physical qualification in the platform support matrix is complete.
 

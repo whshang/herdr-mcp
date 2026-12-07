@@ -317,6 +317,19 @@ The supervised updater in the Rust runtime reuses generation activation and must
 
 Production Link is owned by the Rust runtime and is service-managed through the active installed runtime generation. The retired Node `bin/herdr-link` entrypoint is no longer shipped.
 
+## Core `config.json` fields (1.5 standalone & terminal channels)
+
+`~/.config/herdr-mcp/config.json` controls standalone operation, project roots, and optional terminal channels (see [Terminal channels & standalone mode](terminal-channels.md)):
+
+| Field | Description |
+| --- | --- |
+| `runtime.backend` | `none` (fresh-install default when `herdr` is absent) \| `herdr-core` \| `tui` (fresh-install default when `herdr` is found); zero silent fallback |
+| `runtime.herdr_core_socket` | Optional explicit `herdr-core` socket path |
+| `workspace_roots` | Array of existing canonical absolute directories for `none` mode (excludes `$HOME` root, secret paths, and macOS TCC folders) |
+| `terminals.tmux` | `alias -> socket_path` map registering local `tmux` (`3.3`+) endpoints |
+| `terminals.rex` | `alias -> socket_path` map registering local Superlogical `Rex` sockets |
+| `terminals.remote_read_allowlist` | Allowlist for non-loopback / Edge read-only `herdr_mcp.terminal.{list,read,search}` (empty by default; fails closed with `local_loopback_required`) |
+
 ## Common environment variables
 
 | Variable | Default | Purpose |

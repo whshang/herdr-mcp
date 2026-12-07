@@ -10,7 +10,7 @@ herdr-mcp のブラウザ拡張は、動作している MCP Connector の上に�
 | --- | --- | --- |
 | Continuity | ローカルでの完了を、正しい Web 会話へどう戻し、復帰させ、引き継ぐか | [ブラウザ Continuity](browser-continuity.md) |
 | Control Center | Chrome Side Panel が workspace、ペイン、Agent をどう観測し、binding / Pinned Target を管理するか | [ブラウザ Control Center](browser-control-center.md) |
-| JSON → MCP bridge | ネイティブ MCP Connector を持たない Web AI が、境界付き JSON プロトコル経由でローカルツールを使う方法 | [JSON → MCP ブリッジ](browser-json-mcp-bridge.md) |
+| JSON → MCP bridge | ネイティブ MCP Connector を持たない Web AI が、境界付き JSON プロトコル経由でローカルツールを使う方法 | 実験的オプション：既定オフ、拡張設定から明示的に有効化 |
 
 ChatGPT の composer 横の Queue はブラウザ操作のプリミティブです。現在の返信が終わるのを待ってから、明示的な次ターンのユーザー指示を送ります。生成を中断しません。
 

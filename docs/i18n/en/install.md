@@ -1,8 +1,8 @@
 # Manual install
 
-*From one Herdr workstation to usable Web AI development.*
+*Install standalone herdr-mcp on a local workstation and connect optional terminal channels on demand.*
 
-> **Role: manual/operator reference.** The primary herdr-mcp installation protocol is written directly for the executing Agent; see [Agent install](agent-install.md) and [Agent installation](agent-install.md). Use this page for manual inspection, troubleshooting, or understanding each stage. It no longer provides a product-specific prompt to copy into a named coding agent.
+> **Role: manual/operator reference.** The primary herdr-mcp installation protocol is written directly for the executing Agent; see [Agent install](agent-install.md). Use this page for manual inspection, standalone setup, or understanding each stage.
 
 The goal is to connect a local workstation to ChatGPT / Web AI while keeping source code and real execution on the workstation.
 
@@ -17,9 +17,13 @@ herdr --version
 herdr api schema >/dev/null
 ```
 
-but those commands are diagnostic, not a first-install prerequisite. `herdr-mcp install` never downloads, installs, updates or starts a terminal runtime: it installs and starts only herdr-mcp. Herdr TUI (`herdr`), herdr-core (`hc`), Rex and tmux are optional and user-chosen. When a fresh config is written, herdr-mcp records `runtime.backend` = `tui` if a local `herdr` executable already exists and `none` otherwise; under `none` the runtime still serves WebChat, memory, continuity, Edge/device and loopback MCP, while pane, workspace, agent and PTY tools return `terminal_runtime_not_configured`.
+but those commands are diagnostic, not a first-install prerequisite. `herdr-mcp install` never downloads, installs, updates or starts a terminal runtime: it installs and starts only herdr-mcp. Herdr App (`herdr-core` / `hc`), Herdr TUI (`herdr`), Superlogical Rex, and tmux are optional channels chosen by you. When a fresh config is written, herdr-mcp records `runtime.backend` = `tui` only if a local `herdr` executable already exists, and `none` otherwise. Under `none`, setting `workspace_roots` in `config.json` enables 15 of 18 public tools locally (file read/write/edit/patch, Git, native `herdr_exec*`, WebChat, continuity, and Edge/device tools); only the 3 legacy pane/agent lifecycle tools (`herdr_prompt`, `herdr_since`, `herdr_skill`) return `terminal_runtime_not_configured`, while registered `tmux` / `rex` endpoints remain readable via `herdr_call` (`herdr_mcp.terminal.*`).
 
-When you want pane capabilities, install Herdr TUI yourself from its official channel:
+When you want live panes or terminal channels beyond standalone mode:
+
+- **Herdr App (`herdr-core` / `hc`)**: set `runtime.backend` to `herdr-core` and target `core:` endpoints explicitly;
+- **Superlogical Rex / tmux**: register local sockets under `terminals.rex` or `terminals.tmux` in `~/.config/herdr-mcp/config.json` and route via `herdr_mcp.terminal.*`;
+- **Herdr TUI**: if you want legacy TUI workspaces, install it from its official channel, then set `runtime.backend` to `tui` and restart the runtime:
 
 ```bash
 # macOS / Linux
@@ -31,7 +35,7 @@ curl -fsSL https://herdr.dev/install.sh | sh
 powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"
 ```
 
-These are the Herdr TUI installers. After installing Herdr TUI, set `runtime.backend` to `tui` in the herdr-mcp config and restart the runtime; an explicit herdr-core configuration is the equivalent alternative for `herdr-core`. Rex and tmux are separate user-installed read-only endpoints that `runtime.backend` never falls back to. See the [platform support matrix](platform-support-matrix.md).
+These installers are only for the optional Herdr TUI. `runtime.backend` and terminal channels never fall back silently between each other. See [Terminal channels & standalone mode](terminal-channels.md) and the [platform support matrix](platform-support-matrix.md) for the full capability matrix and config examples.
 
 ### 2. Decide which client path you need
 
@@ -41,7 +45,7 @@ These are the Herdr TUI installers. After installing Herdr TUI, set `runtime.bac
 
 ## Supported platform boundary
 
-Use the GitHub `Latest` stable Release at <https://github.com/whshang/herdr-mcp/releases>. First-device `worker bootstrap` and existing-fleet `worker connect` are production-qualified on Apple Silicon macOS and native Debian-class Linux on both x86_64 and ARM64. Herdr-MCP 1.0 also enables first-device `worker bootstrap` on native Windows, including canonical device enrollment, Windows Credential Manager persistence, managed runtime activation, and Link reconciliation. Windows x86_64 and Windows ARM64 remain published 1.0 candidates rather than Production platforms: Windows x86_64 has been exercised on physical hardware for install/recovery and a real Connector conversation, while the exact final 1.0 candidate still requires a fresh first-device bootstrap record plus the remaining #394 promotion evidence. Windows ARM64 still has hosted-runner qualification only. Windows uses Herdr named pipes, Windows Credential Manager, current-user Startup-folder shortcut autostart, and detached user processes. The explicit `herdr-mcp install` path does not install or start Herdr on Windows either: with no `herdr` executable present, a fresh config records `runtime.backend` = `none` and pane tools answer `terminal_runtime_not_configured` until the user installs Herdr TUI from its official channel and switches the backend. Herdr install and uninstall remain independent. Browser Native Messaging and product-level reinstall/uninstall remain outside the Windows physical-UAT claim. See the [platform support matrix](platform-support-matrix.md) for the exact tested/not-yet-tested boundary.
+Use the GitHub `Latest` stable Release at <https://github.com/whshang/herdr-mcp/releases>. First-device `worker bootstrap` and existing-fleet `worker connect` are production-qualified on Apple Silicon macOS and native Debian-class Linux on both x86_64 and ARM64. Herdr-MCP 1.0 also enables first-device `worker bootstrap` on native Windows, including canonical device enrollment, Windows Credential Manager persistence, managed runtime activation, and Link reconciliation. Windows x86_64 and Windows ARM64 remain published 1.0 candidates rather than Production platforms: Windows x86_64 has been exercised on physical hardware for install/recovery and a real Connector conversation, while the exact final 1.0 candidate still requires a fresh first-device bootstrap record plus the remaining #394 promotion evidence. Windows ARM64 still has hosted-runner qualification only. Windows uses Herdr named pipes, Windows Credential Manager, current-user Startup-folder shortcut autostart, and detached user processes. The explicit `herdr-mcp install` path does not install or start any terminal software on Windows either: with no `herdr` executable present, a fresh config records `runtime.backend` = `none`, allowing file, Git, and command tools via `workspace_roots` while only `herdr_prompt`, `herdr_since`, and `herdr_skill` return `terminal_runtime_not_configured` unless you configure an optional terminal channel. Browser Native Messaging and product-level reinstall/uninstall remain outside the Windows physical-UAT claim. See the [platform support matrix](platform-support-matrix.md) for the exact tested/not-yet-tested boundary.
 
 For an older installation, follow [Runtime self-upgrade](runtime-self-upgrade.md). Upgrade the runtime in place; do not recreate a healthy Worker, device relationship, or ChatGPT Connector just to move to the current release.
 

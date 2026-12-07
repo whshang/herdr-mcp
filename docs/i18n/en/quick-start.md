@@ -1,75 +1,68 @@
-# Quick start
+# Quick Start
 
-*Prove the first real task after installation.*
+*Your first real task after installation and daily working habits.*
 
-> **Role:** this page starts after herdr-mcp is installed and connected. For the executable install contract, use [Agent install](agent-install.md). For manual installation and operations, use [Installation](install.md).
+> **Scope:** This page starts after `herdr-mcp` is installed and connected, verifying the real workstation path and core daily habits. For installation protocols see [Agent install](agent-install.md) and [Manual install](install.md).
 
-Do not redeploy Edge, reinstall the runtime, or add the browser extension just to follow this page. The goal is simpler: prove that Web AI actually reaches your workstation and can complete one verifiable task in a real repository.
+The first run requires neither a terminal runtime nor the browser extension. The goal is to confirm that Web AI reaches your workstation through public MCP and performs verifiable work inside `workspace_roots` or any optional terminal channel.
 
 ## 1. Start with a read-only check
 
-Open a new ChatGPT conversation and ask:
+In a new ChatGPT conversation, ask:
 
 ```text
-Show the current Herdr workspace and whether its managed project has uncommitted changes. Use one read-only baseline and do not modify anything.
+Run a read-only check showing my current workstation status, configured project roots (or optional terminal channels), and whether any repository has uncommitted changes. Do not modify anything.
 ```
 
-A healthy path looks like:
+The healthy path is:
 
 ```text
 herdr_inspect
   ↓
-answer from workstation facts
+answer grounded in live local facts
 ```
 
-This proves more than a green Connector badge: the public MCP path, workstation Link, runtime, and Herdr workplace are actually connected.
+In standalone `none` mode, `herdr_inspect` surfaces your validated `workspace_roots` topology; if `herdr-core`, `tui`, or registered `tmux` / `rex` endpoints are enabled, `herdr_call` with `herdr_mcp.terminal.list` lists available channels. If you hit `workstation_offline`, 0 tools, an OAuth loop, or `terminal_runtime_not_configured`, check [Troubleshooting](troubleshooting.md) first.
 
-If this step reports `workstation_offline`, zero tools, an OAuth loop, or a managed-root denial, stop before testing mutations and use [Troubleshooting](troubleshooting.md) to locate the failing layer.
+## 2. Make a deterministic small edit
 
-## 2. Make one deterministic change
-
-Choose a safe, easy-to-verify change such as a documentation correction, a test fixture, or a narrowly scoped configuration edit. Ask the Web planner to:
+Pick a small, safe change (such as a doc typo or test fixture) and ask the Web planner to perform it directly:
 
 ```text
-Reuse the current workspace. Read only the Git/file state needed for this change, make one small edit, and combine the relevant verification and final diff where safe. Do not delegate to a local agent.
+Read only the Git and file state needed for this small edit, apply the change, run the relevant check, and show the final diff. Do not dispatch a local agent.
 ```
 
-The desired shape is:
+Recommended flow:
 
 ```text
-reuse baseline → focused read → patch → verification + diff
+herdr_inspect → targeted read → herdr_fs_patch → herdr_exec + herdr_git diff
 ```
 
-This proves the Web planner can perform deterministic work directly instead of turning every edit into another Coding Agent task.
+Reading files, checking `git status`, applying small patches, and running unit tests should stay direct—calling deterministic tools directly is faster and easier to verify than delegating every step to another agent.
 
-## 3. Then try a task that deserves delegation
+## 3. Use optional terminal channels or local agents when needed
 
-Delegate only when independent reasoning, parallel investigation, or a longer execution really helps. For example:
+Only reach for optional terminal channels when a task needs live interactive panes, parallel investigation, or long-running background execution (see [Terminal channels & standalone mode](terminal-channels.md)):
 
-```text
-Investigate the root cause of this failing test and implement the narrowest fix. Keep unrelated files unchanged, then re-check the Git diff and tests yourself.
-```
+- Use `herdr_mcp.terminal.read` / `search` across `core:`, `tui:`, `rex:`, or `tmux:`, or receipt-gated `run` / `send` where that channel supports writes;
+- Use `herdr_prompt` to dispatch independent local coding agents when a `tui` or `herdr-core` backend is active, isolating parallel work in separate Git worktrees.
 
-The worker's final prose is not the source of truth. The Web planner should re-read repository state, tests, and runtime facts before accepting the result. Agent selection, timeout, and alternate-worker rules live in [Agent delegation](worker-fallbacks.md).
+A worker's summary text is never the source of truth—the Web planner should always re-verify repository state via `herdr_git` and test results before accepting work.
 
-## 4. Add the browser extension only for long-running Web work
+## 4. Daily habits
 
-Standard MCP already covers files, Git, shell, agents, and multiple workspaces. Add the extension when you specifically need:
+- **Observe before editing**: confirm repo, branch, and workspace state at the start of a session;
+- **Check live state before retrying mutations**: after a timeout or disconnect, inspect state before re-running any write;
+- **Treat Git as truth**: rely on real diffs and test outputs rather than conversational summaries;
+- **Add the browser extension when leaving the tab**: the extension adds Chrome Side Panel observation, queued turns, and cross-session handoff ([Browser extension](extension.md), [Browser Control Center](browser-control-center.md)), while routine MCP tasks work without it.
 
-- local `working / progress / settled` events to return to the correct Web conversation;
-- page recovery and long-conversation handoff;
-- Chrome Side Panel visibility into workspaces, panes, and agents;
-- Queue, which sends an explicit next-turn user instruction after the current reply ends.
+## 5. What counts as a successful first run
 
-Keep Auto off on first use and verify binding and live state manually. See [Browser extension](extension.md) for the product overview, [Browser Continuity](browser-continuity.md) for the return path, and [Browser Control Center](browser-control-center.md) for Side Panel operations.
+Your setup is ready when:
 
-## 5. What counts as a successful first experience
+1. Web AI reports real local project state via `herdr_inspect`;
+2. One small edit passes checks and shows a clean `git diff`;
+3. If an optional terminal channel is enabled, `herdr_mcp.terminal.list` / `read` (or optional agent dispatch) returns accurate channel state;
+4. If the browser extension is enabled, long tasks return cleanly to the right chat without replaying prior mutations.
 
-The minimum acceptance requires all four:
-
-1. Web AI can read the real Herdr workplace and repository;
-2. a small deterministic edit is verified and visible in the real Git diff;
-3. when delegation is useful, the Web planner independently verifies the worker's result;
-4. if the extension is enabled, a long task can safely return to the correct conversation without replaying the original mutation.
-
-At that point installation is over. Continue with [Best practices](best-practices.md) for daily workflow and [Architecture](architecture.md) for the system model.
+See [Architecture](architecture.md) for the full system model and delegation rules.
