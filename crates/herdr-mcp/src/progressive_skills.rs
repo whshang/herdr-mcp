@@ -119,6 +119,20 @@ pub fn is_terminal_relay_write_method(method: &str) -> bool {
     )
 }
 
+/// The explicit `herdr_mcp.core.*` observation reads that remote
+/// `hm status|ls|get|read` send (H1-6 Option B). Exactly these four are
+/// read-only; `herdr_mcp.core.terminals.send` and every other `core.*` verb
+/// stay outside this set.
+pub fn is_core_observation_read_method(method: &str) -> bool {
+    matches!(
+        method,
+        CORE_STATUS_METHOD
+            | CORE_TERMINALS_LIST_METHOD
+            | CORE_TERMINALS_GET_METHOD
+            | CORE_TERMINALS_READ_METHOD
+    )
+}
+
 /// Any method inside the `herdr_mcp.terminal.*` namespace, including write
 /// verbs and unknown verbs. The loopback admission gate covers the whole
 /// namespace identically before any ledger lookup or backend interaction.
