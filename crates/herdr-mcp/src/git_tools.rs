@@ -38,6 +38,27 @@ pub fn run(snapshot: &Value, args: &Value) -> Value {
         Ok(value) => value,
         Err(error) => return error,
     };
+    run_validated(managed, action, args)
+}
+
+pub fn run_with_topology(topology: &crate::projects::ProjectTopology, args: &Value) -> Value {
+    let root_input = match required_str(args, "root") {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let action = match required_str(args, "action") {
+        Ok(value @ ("status" | "diff" | "log" | "identity")) => value,
+        Ok(_) => return invalid("action must be one of status, diff, log, identity"),
+        Err(error) => return error,
+    };
+    let managed = match fs_security::validate_existing_with_topology(topology, root_input) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    run_validated(managed, action, args)
+}
+
+fn run_validated(managed: fs_security::ManagedPath, action: &str, args: &Value) -> Value {
     if !managed.root.is_dir() {
         return json!({"ok": false, "reason": "not_a_git_repo", "root": managed.root.to_string_lossy()});
     }

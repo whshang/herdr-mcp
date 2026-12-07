@@ -1546,13 +1546,14 @@ fn public_tool_route_for_selection(
 ) -> Result<PublicToolRoute, Value> {
     match selection.backend {
         RuntimeBackend::Tui => Ok(PublicToolRoute::Tui(selection.clone())),
-        RuntimeBackend::None => {
-            if matches!(tool_name, "herdr_inspect" | "herdr_methods" | "herdr_call") {
+        RuntimeBackend::None => match none_public_tool_route(tool_name) {
+            Some(NonePublicToolRoute::WorkstationLocal) => {
                 Ok(PublicToolRoute::None(selection.clone()))
-            } else {
+            }
+            Some(NonePublicToolRoute::BlockedOnBackend) | None => {
                 Err(terminal_runtime_not_configured_error(tool_name))
             }
-        }
+        },
         RuntimeBackend::HerdrCore => {
             let Some(socket_path) = selection.herdr_core_socket.as_deref() else {
                 return Err(json!({
@@ -1968,19 +1969,60 @@ pub fn check_none_herdr_call_method(
     Err(terminal_runtime_not_configured_error(method))
 }
 
-/// `herdr_methods` under `none`: local non-pane registry only, never invoking
-/// Herdr CLI or Core socket.
+const NONE_PUBLIC_TOOLS: [&str; 18] = [
+    "herdr_methods",
+    "herdr_inspect",
+    "herdr_call",
+    "herdr_since",
+    "herdr_fs_read",
+    "herdr_fs_list",
+    "herdr_fs_grep",
+    "herdr_fs_image",
+    "herdr_fs_edit",
+    "herdr_fs_write",
+    "herdr_fs_patch",
+    "herdr_git",
+    "herdr_exec_start",
+    "herdr_exec_read",
+    "herdr_exec_kill",
+    "herdr_exec",
+    "herdr_prompt",
+    "herdr_skill",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonePublicToolRoute {
+    WorkstationLocal,
+    BlockedOnBackend,
+}
+
+/// Shared public-tool classifier for `RuntimeBackend::None`, used by both
+/// request routing (`public_tool_route_for_selection`) and capability
+/// discovery (`none_backend_methods`).
+pub fn none_public_tool_route(tool_name: &str) -> Option<NonePublicToolRoute> {
+    match tool_name {
+        "herdr_methods" | "herdr_inspect" | "herdr_call" | "herdr_fs_read" | "herdr_fs_list"
+        | "herdr_fs_grep" | "herdr_fs_image" | "herdr_fs_write" | "herdr_fs_edit"
+        | "herdr_fs_patch" | "herdr_git" | "herdr_exec" | "herdr_exec_start"
+        | "herdr_exec_read" | "herdr_exec_kill" => Some(NonePublicToolRoute::WorkstationLocal),
+        "herdr_prompt" | "herdr_since" | "herdr_skill" => {
+            Some(NonePublicToolRoute::BlockedOnBackend)
+        }
+        _ => None,
+    }
+}
+
+/// `herdr_methods` under `none`: local non-pane registry + public-tool
+/// capability catalog, never invoking Herdr CLI or Core socket.
 pub fn none_backend_methods(query: &str) -> Value {
+    let needle = query.trim().to_ascii_lowercase();
     let methods: Vec<Value> = crate::progressive_skills::local_method_schemas(query)
         .into_iter()
         .map(|mut schema| {
             let servable = schema
                 .get("method")
                 .and_then(Value::as_str)
-                .is_some_and(|method| {
-                    !method_requires_terminal_runtime(method)
-                        || crate::progressive_skills::is_terminal_readonly_method(method)
-                });
+                .is_some_and(|method| !method_requires_terminal_runtime(method));
             if let Some(object) = schema.as_object_mut() {
                 object.insert("route".to_owned(), json!("workstation_local"));
                 object.insert("servable".to_owned(), json!(servable));
@@ -1995,10 +2037,39 @@ pub fn none_backend_methods(query: &str) -> Value {
             schema
         })
         .collect();
+    let public_tools: Vec<Value> = NONE_PUBLIC_TOOLS
+        .iter()
+        .copied()
+        .filter(|tool| needle.is_empty() || tool.to_ascii_lowercase().contains(&needle))
+        .map(|tool| {
+            let servable =
+                none_public_tool_route(tool) == Some(NonePublicToolRoute::WorkstationLocal);
+            let mut row = serde_json::Map::new();
+            row.insert("tool".to_owned(), json!(tool));
+            row.insert(
+                "route".to_owned(),
+                json!(if servable {
+                    "workstation_local"
+                } else {
+                    "terminal_runtime"
+                }),
+            );
+            row.insert("servable".to_owned(), json!(servable));
+            row.insert("blocked_on_backend".to_owned(), json!(!servable));
+            if !servable {
+                row.insert(
+                    "required_capability".to_owned(),
+                    json!(TERMINAL_RUNTIME_NOT_CONFIGURED_CODE),
+                );
+            }
+            Value::Object(row)
+        })
+        .collect();
     json!({
         "ok": true,
         "count": methods.len(),
         "methods": methods,
+        "public_tools": public_tools,
         "source": "herdr_mcp_local_registry",
         "local_method_source": "herdr_mcp_local_registry",
         "runtime_backend": RuntimeBackend::None.as_str(),
@@ -4983,7 +5054,7 @@ mod tests {
         assert_eq!(selection.source, "config");
         assert_eq!(selection.herdr_core_socket, None);
 
-        for pane_tool in ["herdr_prompt", "herdr_exec", "herdr_fs_read", "herdr_since"] {
+        for pane_tool in ["herdr_prompt", "herdr_since", "herdr_skill"] {
             let err = match public_tool_route_for_selection(pane_tool, &selection, None) {
                 Err(err) => err,
                 Ok(_) => panic!("{pane_tool} must fail closed under none"),
@@ -4998,14 +5069,31 @@ mod tests {
             assert!(msg.contains("tui") && msg.contains("herdr-core"), "{msg}");
         }
 
-        assert!(matches!(
-            public_tool_route_for_selection("herdr_inspect", &selection, None),
-            Ok(PublicToolRoute::None(_))
-        ));
-        assert!(matches!(
-            public_tool_route_for_selection("herdr_call", &selection, None),
-            Ok(PublicToolRoute::None(_))
-        ));
+        for local_tool in [
+            "herdr_methods",
+            "herdr_inspect",
+            "herdr_call",
+            "herdr_fs_read",
+            "herdr_fs_list",
+            "herdr_fs_grep",
+            "herdr_fs_image",
+            "herdr_fs_write",
+            "herdr_fs_edit",
+            "herdr_fs_patch",
+            "herdr_git",
+            "herdr_exec",
+            "herdr_exec_start",
+            "herdr_exec_read",
+            "herdr_exec_kill",
+        ] {
+            assert!(
+                matches!(
+                    public_tool_route_for_selection(local_tool, &selection, None),
+                    Ok(PublicToolRoute::None(_))
+                ),
+                "expected {local_tool} to route locally under none"
+            );
+        }
 
         let mut terminals = crate::config::TerminalsConfig::default();
         terminals
@@ -5070,6 +5158,38 @@ mod tests {
 
         let none_methods = none_backend_methods("");
         let none_rows = none_methods["methods"].as_array().unwrap();
+        let public_tool_rows = none_methods["public_tools"].as_array().unwrap();
+        assert_eq!(public_tool_rows.len(), NONE_PUBLIC_TOOLS.len());
+        for row in public_tool_rows {
+            let tool = row["tool"].as_str().unwrap();
+            let servable = row["servable"].as_bool().unwrap();
+            let route_ok = public_tool_route_for_selection(tool, &selection, None).is_ok();
+            assert_eq!(servable, route_ok, "{tool}: {row}");
+            assert_eq!(row["blocked_on_backend"], !servable, "{tool}: {row}");
+            if !servable {
+                assert_eq!(
+                    row["required_capability"], TERMINAL_RUNTIME_NOT_CONFIGURED_CODE,
+                    "{tool}: {row}"
+                );
+            }
+        }
+        for blocked_method in [
+            "herdr_mcp.terminal.list",
+            "herdr_mcp.agent.task.dispatch",
+            "herdr_mcp.exec.wait",
+            "herdr_mcp.core.status",
+        ] {
+            let row = none_rows
+                .iter()
+                .find(|entry| entry["method"] == blocked_method)
+                .unwrap_or_else(|| panic!("missing {blocked_method} in none_backend_methods"));
+            assert_eq!(row["servable"], false, "{blocked_method}: {row}");
+            assert_eq!(row["blocked_on_backend"], true, "{blocked_method}: {row}");
+            assert_eq!(
+                row["required_capability"], TERMINAL_RUNTIME_NOT_CONFIGURED_CODE,
+                "{blocked_method}: {row}"
+            );
+        }
         for servable_method in [
             "herdr_mcp.skill.list",
             "herdr_mcp.skill.describe",

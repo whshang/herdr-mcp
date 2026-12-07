@@ -354,6 +354,66 @@ pub(crate) fn adopt_readonly(readonly: Option<bool>) -> Option<AdoptedReadonly> 
     Some(AdoptedReadonly { previous })
 }
 
+static WRITE_ROOTS_DECLARATION: OnceLock<Mutex<Option<WriteRootsDeclaration>>> = OnceLock::new();
+
+#[derive(Clone)]
+struct WriteRootsDeclaration {
+    roots: Vec<std::path::PathBuf>,
+    owner: u64,
+}
+
+/// Declares `HERDR_MCP_WRITE_ROOTS` for the calling test only, avoiding process-env races.
+pub(crate) struct WriteRootsGuard {
+    previous: Option<Option<WriteRootsDeclaration>>,
+    previous_thread: Option<Vec<std::path::PathBuf>>,
+}
+
+impl Drop for WriteRootsGuard {
+    fn drop(&mut self) {
+        THREAD_WRITE_ROOTS.with(|slot| {
+            *slot.borrow_mut() = self.previous_thread.take();
+        });
+        if let Some(previous) = self.previous.take() {
+            *write_roots_slot() = previous;
+        }
+    }
+}
+
+std::thread_local! {
+    static THREAD_WRITE_ROOTS: std::cell::RefCell<Option<Vec<std::path::PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn write_roots(roots: Vec<std::path::PathBuf>) -> WriteRootsGuard {
+    let previous = lock_token_if_owned().map(|token| {
+        write_roots_slot().replace(WriteRootsDeclaration {
+            roots: roots.clone(),
+            owner: token.guard,
+        })
+    });
+    let previous_thread = THREAD_WRITE_ROOTS.with(|slot| slot.borrow_mut().replace(roots));
+    WriteRootsGuard {
+        previous,
+        previous_thread,
+    }
+}
+
+pub(crate) fn write_roots_declaration() -> Option<Vec<std::path::PathBuf>> {
+    if let Some(roots) = THREAD_WRITE_ROOTS.with(|slot| slot.borrow().clone()) {
+        return Some(roots);
+    }
+    let declared = write_roots_slot().clone()?;
+    let token = lock_token_if_owned()?;
+    (token.guard == declared.owner).then_some(declared.roots)
+}
+
+fn write_roots_slot() -> MutexGuard<'static, Option<WriteRootsDeclaration>> {
+    WRITE_ROOTS_DECLARATION
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// #1007: cleanup guard for Unix socket files that tests bind under
 /// `env::temp_dir()` or `/tmp` to stay below `SUN_LEN`.
 ///

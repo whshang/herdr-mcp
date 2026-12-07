@@ -51,16 +51,39 @@ fn readonly_from_env_value(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+fn parse_write_roots(raw: &str) -> Vec<PathBuf> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn write_roots_from_env() -> Vec<PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(declared) = crate::test_env::write_roots_declaration() {
+            return declared;
+        }
+        if !crate::test_env::lock_is_owned_by_current_test() {
+            return Vec::new();
+        }
+        env::var("HERDR_MCP_WRITE_ROOTS")
+            .map(|raw| parse_write_roots(&raw))
+            .unwrap_or_default()
+    }
+    #[cfg(not(test))]
+    {
+        env::var("HERDR_MCP_WRITE_ROOTS")
+            .map(|raw| parse_write_roots(&raw))
+            .unwrap_or_default()
+    }
+}
+
 impl MutationPolicy {
     pub fn from_env() -> Self {
         let readonly = readonly_mode();
-        let write_roots = env::var("HERDR_MCP_WRITE_ROOTS")
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .collect();
+        let write_roots = write_roots_from_env();
         Self {
             readonly,
             write_roots,

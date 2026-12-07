@@ -94,6 +94,7 @@ pub struct Config {
     pub semantic: SemanticConfig,
     pub terminals: TerminalsConfig,
     pub tailnet: TailnetConfig,
+    pub workspace_roots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -260,6 +261,7 @@ struct JsonConfigInput {
     semantic: SemanticConfig,
     terminals: TerminalsConfig,
     tailnet: JsonTailnetInput,
+    workspace_roots: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -310,6 +312,12 @@ struct JsonConfigOutput<'a> {
     terminals: &'a TerminalsConfig,
     #[serde(skip_serializing_if = "TailnetConfig::is_default")]
     tailnet: &'a TailnetConfig,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    workspace_roots: &'a [String],
+}
+
+fn slice_is_empty(values: &[String]) -> bool {
+    values.is_empty()
 }
 
 #[derive(Serialize)]
@@ -370,6 +378,7 @@ impl Default for Config {
             semantic: SemanticConfig::default(),
             terminals: TerminalsConfig::default(),
             tailnet: TailnetConfig::default(),
+            workspace_roots: Vec::new(),
         }
     }
 }
@@ -560,6 +569,7 @@ impl Config {
             semantic: &self.semantic,
             terminals: &self.terminals,
             tailnet: &self.tailnet,
+            workspace_roots: &self.workspace_roots,
         };
         let mut rendered = serde_json::to_string_pretty(&output)
             .expect("serializing herdr-mcp config cannot fail");
@@ -680,6 +690,7 @@ fn parse_json(content: &str, instance: &InstanceId) -> Result<Config, String> {
     }
     config.semantic = input.semantic;
     config.terminals = input.terminals;
+    config.workspace_roots = input.workspace_roots;
     if let Some(enabled) = input.tailnet.enabled {
         config.tailnet.enabled = enabled;
     }
@@ -885,6 +896,9 @@ fn validate_config(config: &Config) -> Result<(), String> {
     config
         .tailnet
         .validate_for_runtime(config.runtime_port, config.runtime_backend)?;
+    if !config.workspace_roots.is_empty() {
+        crate::projects::validate_workspace_roots(&config.workspace_roots)?;
+    }
     Ok(())
 }
 
@@ -1399,6 +1413,7 @@ mod tests {
             },
             terminals: TerminalsConfig::default(),
             tailnet: TailnetConfig::default(),
+            workspace_roots: Vec::new(),
         };
         assert_eq!(
             parse_json(&config.render(), &InstanceId::default_instance()).unwrap(),
@@ -1943,5 +1958,69 @@ device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
         let parsed = parse_json(disabled, &InstanceId::default_instance()).unwrap();
         assert_eq!(parsed.runtime_backend, RuntimeBackend::None);
         assert!(!parsed.tailnet.enabled);
+    }
+
+    #[test]
+    fn workspace_roots_defaults_empty_omitted_and_round_trips() {
+        let default_cfg = Config::default();
+        assert!(default_cfg.workspace_roots.is_empty());
+        assert!(!default_cfg.render().contains("\"workspace_roots\""));
+
+        let root = unique_save_root("workspace-roots-rt");
+        let dir = root.join("proj");
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = Config {
+            runtime_backend: RuntimeBackend::None,
+            workspace_roots: vec![dir.to_string_lossy().to_string()],
+            ..Config::default()
+        };
+        let rendered = cfg.render();
+        assert!(rendered.contains("\"workspace_roots\""));
+        assert_eq!(
+            parse_json(&rendered, &InstanceId::default_instance()).unwrap(),
+            cfg
+        );
+        cfg.workspace_roots.clear();
+        assert!(!cfg.render().contains("\"workspace_roots\""));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_roots_rejects_relative_missing_home_secret_and_tcc() {
+        let root = unique_save_root("workspace-roots-reject");
+        let missing = root.join("does-not-exist");
+        let ssh_dir = root.join(".ssh");
+        fs::create_dir_all(&ssh_dir).unwrap();
+
+        let mut invalid_inputs = vec![
+            r#"{"workspace_roots":[""]}"#.to_owned(),
+            r#"{"workspace_roots":["relative/dir"]}"#.to_owned(),
+            r#"{"workspace_roots":["/tmp/../etc"]}"#.to_owned(),
+            serde_json::json!({"workspace_roots": [missing.to_string_lossy()]}).to_string(),
+            r#"{"workspace_roots":["/"]}"#.to_owned(),
+            serde_json::json!({"workspace_roots": [ssh_dir.to_string_lossy()]}).to_string(),
+        ];
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            invalid_inputs
+                .push(serde_json::json!({"workspace_roots": [home.to_string_lossy()]}).to_string());
+            #[cfg(target_os = "macos")]
+            invalid_inputs.push(
+                serde_json::json!({
+                    "workspace_roots": [home.join("Documents/nw1-nonexistent-probe-test").to_string_lossy()]
+                })
+                .to_string(),
+            );
+        }
+
+        for raw in invalid_inputs {
+            assert!(
+                parse_json(&raw, &InstanceId::default_instance()).is_err(),
+                "expected invalid workspace_roots config to fail closed: {raw}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

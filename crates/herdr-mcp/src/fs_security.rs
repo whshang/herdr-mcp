@@ -286,6 +286,15 @@ pub fn validate_existing(snapshot: &Value, input: &str) -> Result<ManagedPath, V
     )
 }
 
+/// Validate an existing path against managed Git roots from an already-derived
+/// routing topology.
+pub fn validate_existing_with_topology(
+    topology: &ProjectTopology,
+    input: &str,
+) -> Result<ManagedPath, Value> {
+    validate_existing_with_roots(&managed_roots_from(topology), input)
+}
+
 /// Shared entry point behind both the Git-only and the validated fs surface.
 ///
 /// The target-scoped Herdr worktree special case (`~/.herdr/worktrees/<repo>
@@ -1513,6 +1522,43 @@ mod tests {
         assert!(hint.contains("Herdr workspace/pane"));
         assert!(hint.contains("keep it available"));
         let _ = fs::remove_file(outside);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outside_root_symlink_pointing_into_tui_root_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let root = repo();
+        let inside = root.join("inside.txt");
+        fs::write(&inside, "secret-inside\n").unwrap();
+
+        let outside = plain_parent("outside-symlink", &[]);
+        let link_file = outside.join("link-to-inside.txt");
+        let link_dir = outside.join("link-to-root");
+        symlink(&inside, &link_file).unwrap();
+        symlink(&root, &link_dir).unwrap();
+
+        let snap = snapshot(&root);
+        let topology = projects::derive_routing(&snap);
+
+        let err_existing = validate_existing(&snap, link_file.to_str().unwrap()).unwrap_err();
+        assert_eq!(err_existing["reason"], "outside_managed_roots");
+
+        let err_validated =
+            validate_existing_validated_with_topology(&topology, link_file.to_str().unwrap())
+                .unwrap_err();
+        assert_eq!(err_validated["reason"], "outside_managed_roots");
+
+        let err_target = validate_target_validated_with_topology(
+            &topology,
+            link_dir.join("new.txt").to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err_target["reason"], "outside_managed_roots");
+
+        fs::remove_dir_all(outside).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -17,6 +17,15 @@ struct Staged {
 }
 
 pub fn apply(snapshot: &Value, args: &Value) -> Value {
+    let topology = projects::derive_routing(snapshot);
+    apply_with_topology(snapshot, &topology, args)
+}
+
+pub fn apply_with_topology(
+    snapshot: &Value,
+    topology: &projects::ProjectTopology,
+    args: &Value,
+) -> Value {
     let root_input = match required_str(args, "root") {
         Ok(value) => value,
         Err(error) => return error,
@@ -38,13 +47,12 @@ pub fn apply(snapshot: &Value, args: &Value) -> Value {
         Err(error) => return error,
     };
 
-    let topology = projects::derive_routing(snapshot);
     let root_path =
-        match fs_security::validate_existing_validated_with_topology(&topology, root_input) {
+        match fs_security::validate_existing_validated_with_topology(topology, root_input) {
             Ok(value) => value,
             Err(error) => return error,
         };
-    if let Some(error) = fs_security::reject_operational_root_mutation(&topology, &root_path.root) {
+    if let Some(error) = fs_security::reject_operational_root_mutation(topology, &root_path.root) {
         return error;
     }
     if !root_path.real.is_dir() {
@@ -74,9 +82,9 @@ pub fn apply(snapshot: &Value, args: &Value) -> Value {
     };
 
     let working = if dry_run {
-        mutation::working_agents_from(&topology, snapshot, &root_path.root)
+        mutation::working_agents_from(topology, snapshot, &root_path.root)
     } else {
-        match mutation::check_with_topology(snapshot, &topology, &root_path.root, confirm_busy) {
+        match mutation::check_with_topology(snapshot, topology, &root_path.root, confirm_busy) {
             Ok(value) => value,
             Err(error) => return error,
         }

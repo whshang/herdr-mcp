@@ -6,6 +6,15 @@ use serde_json::{Value, json};
 use std::fs;
 
 pub fn edit(snapshot: &Value, args: &Value) -> Value {
+    let topology = projects::derive_routing(snapshot);
+    edit_with_topology(snapshot, &topology, args)
+}
+
+pub fn edit_with_topology(
+    snapshot: &Value,
+    topology: &projects::ProjectTopology,
+    args: &Value,
+) -> Value {
     let path = match required_str(args, "path") {
         Ok(value) => value,
         Err(error) => return error,
@@ -27,16 +36,15 @@ pub fn edit(snapshot: &Value, args: &Value) -> Value {
         Ok(value) => value.unwrap_or(false),
         Err(error) => return error,
     };
-    let topology = projects::derive_routing(snapshot);
-    let target = match fs_security::validate_existing_validated_with_topology(&topology, path) {
+    let target = match fs_security::validate_existing_validated_with_topology(topology, path) {
         Ok(value) => value,
         Err(error) => return error,
     };
-    if let Some(error) = fs_security::reject_operational_root_mutation(&topology, &target.root) {
+    if let Some(error) = fs_security::reject_operational_root_mutation(topology, &target.root) {
         return error;
     }
     let working =
-        match mutation::check_with_topology(snapshot, &topology, &target.root, confirm_busy) {
+        match mutation::check_with_topology(snapshot, topology, &target.root, confirm_busy) {
             Ok(value) => value,
             Err(error) => return error,
         };
@@ -111,6 +119,15 @@ pub fn edit(snapshot: &Value, args: &Value) -> Value {
 }
 
 pub fn write(snapshot: &Value, args: &Value) -> Value {
+    let topology = projects::derive_routing(snapshot);
+    write_with_topology(snapshot, &topology, args)
+}
+
+pub fn write_with_topology(
+    snapshot: &Value,
+    topology: &projects::ProjectTopology,
+    args: &Value,
+) -> Value {
     let path = match required_str(args, "path") {
         Ok(value) => value,
         Err(error) => return error,
@@ -131,8 +148,9 @@ pub fn write(snapshot: &Value, args: &Value) -> Value {
         Ok(value) => value.unwrap_or(false),
         Err(error) => return error,
     };
-    write_bytes(
+    write_bytes_with_topology(
         snapshot,
+        topology,
         path,
         content.as_bytes(),
         overwrite,
@@ -150,15 +168,35 @@ pub(crate) fn write_bytes(
     confirm_busy: bool,
 ) -> Value {
     let topology = projects::derive_routing(snapshot);
-    let target = match fs_security::validate_target_validated_with_topology(&topology, path) {
+    write_bytes_with_topology(
+        snapshot,
+        &topology,
+        path,
+        content,
+        overwrite,
+        confirm_dirty,
+        confirm_busy,
+    )
+}
+
+fn write_bytes_with_topology(
+    snapshot: &Value,
+    topology: &projects::ProjectTopology,
+    path: &str,
+    content: &[u8],
+    overwrite: bool,
+    confirm_dirty: bool,
+    confirm_busy: bool,
+) -> Value {
+    let target = match fs_security::validate_target_validated_with_topology(topology, path) {
         Ok(value) => value,
         Err(error) => return error,
     };
-    if let Some(error) = fs_security::reject_operational_root_mutation(&topology, &target.root) {
+    if let Some(error) = fs_security::reject_operational_root_mutation(topology, &target.root) {
         return error;
     }
     let working =
-        match mutation::check_with_topology(snapshot, &topology, &target.root, confirm_busy) {
+        match mutation::check_with_topology(snapshot, topology, &target.root, confirm_busy) {
             Ok(value) => value,
             Err(error) => return error,
         };
