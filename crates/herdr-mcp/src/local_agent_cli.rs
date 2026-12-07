@@ -1253,6 +1253,134 @@ pub(crate) fn dispatch_agent_task_for_hm(
     }
 }
 
+/// Structured local MCP public-tool dispatch helper for `hm` read-only verbs
+/// such as `hm events` -> `herdr_since` (H1-7), reusing `LocalMcpTransport`.
+pub(crate) fn dispatch_local_public_tool_for_hm(
+    operation: &str,
+    arguments: Map<String, Value>,
+    endpoint_override: Option<(&str, &str)>,
+) -> Value {
+    let err_json = |code: &str, delivery_state: &str, message: String, details: Option<Value>| {
+        let mut payload = json!({
+            "ok": false,
+            "code": code,
+            "runtime": "tui",
+            "delivery_state": delivery_state,
+            "retryable": false,
+            "fallback_allowed": false,
+            "message": message,
+        });
+        if let (Some(obj), Some(det)) = (payload.as_object_mut(), details) {
+            obj.insert("details".to_owned(), det);
+        }
+        payload
+    };
+    let contract = match crate::contract::identity() {
+        Ok(contract) => contract,
+        Err(error) => return err_json("runtime_unavailable", "not_delivered", error, None),
+    };
+    let (endpoint, token, runtime_generation) = match endpoint_override {
+        Some((ep, tok)) => (ep.to_owned(), tok.to_owned(), None),
+        None => {
+            let paths = match RuntimePaths::discover() {
+                Ok(paths) => paths,
+                Err(error) => return err_json("config_unavailable", "not_delivered", error, None),
+            };
+            let token = match crate::service_manager::doctor_runtime_token() {
+                Ok(Some(token)) => token,
+                Ok(None) => {
+                    return err_json(
+                        "runtime_unavailable",
+                        "not_delivered",
+                        "local Herdr-MCP runtime credential is unavailable".to_owned(),
+                        None,
+                    );
+                }
+                Err(error) => return err_json("runtime_unavailable", "not_delivered", error, None),
+            };
+            let cfg_file =
+                match crate::config::Config::load_for_instance(&paths.config_file, &paths.instance)
+                {
+                    Ok(cfg) => cfg,
+                    Err(error) => {
+                        return err_json("config_unavailable", "not_delivered", error, None);
+                    }
+                };
+            let gen_id = match active_runtime_generation(&paths.config_dir) {
+                Ok(gen_id) => gen_id,
+                Err(error) => {
+                    return err_json("active_runtime_unavailable", "not_delivered", error, None);
+                }
+            };
+            (
+                format!("http://127.0.0.1:{}/mcp", cfg_file.runtime_port),
+                token,
+                gen_id,
+            )
+        }
+    };
+    let mut config = LocalMcpConfig::new(token, contract.hash.clone());
+    config.endpoint = endpoint;
+    config.contract_epoch = u64::from(contract.epoch);
+    config.runtime_generation = runtime_generation;
+    let transport = match LocalMcpTransport::new(config) {
+        Ok(transport) => transport,
+        Err(error) => {
+            return err_json(
+                "runtime_unavailable",
+                "not_delivered",
+                format!("cannot initialize local MCP transport: {error:?}"),
+                None,
+            );
+        }
+    };
+    let request = RuntimeRequest {
+        workstation_id: "hm-local".to_owned(),
+        request_id: local_request_id(),
+        operation: operation.to_owned(),
+        arguments: Some(arguments),
+        timeout_ms: Some(20_000u64.into()),
+        contract_epoch: Some(u64::from(contract.epoch).into()),
+        contract_hash: Some(contract.hash),
+        idempotency_key: None,
+        trace: None,
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            return err_json(
+                "runtime_unavailable",
+                "not_delivered",
+                format!("cannot create local CLI runtime: {error}"),
+                None,
+            );
+        }
+    };
+    match runtime.block_on(transport.dispatch_request(request)) {
+        RuntimeToolResult::Success { result } => match decode_tool_result(result) {
+            Ok(mut value) => {
+                if let Some(obj) = value.as_object_mut() {
+                    obj.entry("runtime".to_owned())
+                        .or_insert_with(|| json!("tui"));
+                    obj.entry("fallback_allowed".to_owned())
+                        .or_insert_with(|| json!(false));
+                }
+                value
+            }
+            Err(error) => err_json("invalid_runtime_response", "unknown", error, None),
+        },
+        RuntimeToolResult::Failure {
+            code,
+            retryable: _,
+            message,
+            details,
+        } => err_json(&code, "not_delivered", message, details),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

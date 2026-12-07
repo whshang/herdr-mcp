@@ -1,5 +1,6 @@
 mod actuation;
 mod tailnet;
+pub(crate) use tailnet::TAILNET_WAIT_CLAMP_MS;
 pub(crate) mod tailnet_attach;
 
 use crate::browser_control;
