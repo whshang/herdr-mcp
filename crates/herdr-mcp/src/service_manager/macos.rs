@@ -4436,7 +4436,7 @@ mod tests {
             encode_service_plist_for_layout(&paths, &env, ServiceLayout::SingleHostV1).unwrap();
         fs::create_dir_all(paths.plist.parent().unwrap()).unwrap();
         fs::write(&paths.plist, &host).unwrap();
-        let lock = ServiceMutationLock::acquire(&paths).unwrap();
+        let lock = ServiceMutationLease::acquire(&paths.config_dir).unwrap();
         let error = install_with_noop_checks(&paths, false, &lock, || false, || false).unwrap_err();
         assert!(error.contains("single-host layout"));
         assert_eq!(fs::read(&paths.plist).unwrap(), host);

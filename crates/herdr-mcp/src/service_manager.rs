@@ -40,6 +40,10 @@ pub fn run(command: ServiceCommand) -> Result<ExitCode, String> {
     }
 }
 
+/// Only the macOS lifecycle and the (currently test-covered) migration
+/// journal executor acquire this lease; other platforms use their own managed
+/// service artifacts.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MUTATION_LOCK_FILE: &str = "service-mutation.lock";
 
 /// Exclusive file-backed lease on `<config_dir>/service-mutation.lock`.
@@ -59,6 +63,7 @@ pub(crate) struct ServiceMutationLease {
 
 #[cfg_attr(not(unix), allow(dead_code))]
 impl ServiceMutationLease {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn acquire(config_dir: &std::path::Path) -> Result<Self, String> {
         #[cfg(unix)]
         {
@@ -114,6 +119,7 @@ impl ServiceMutationLease {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn canonical_config_dir(config_dir: &std::path::Path) -> std::path::PathBuf {
     std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf())
 }

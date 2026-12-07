@@ -17,11 +17,11 @@ use crate::config::Config;
 use crate::herdr_supervisor;
 use crate::instance::InstanceId;
 use crate::link::ownership::{self as link_ownership, LINK_LABEL, LINK_PROD_LABEL};
-use crate::service_manager::{self, ServiceMutationLease};
+use crate::service_manager::{self, ServiceLayout, ServiceMutationLease};
 use crate::single_host::{
     self, HostOwnerMode, MIGRATION_JOURNAL_SCHEMA_VERSION, MigrationJournal, MigrationJournalState,
     MigrationStepKind, MigrationStepRecord, MigrationStepStatus, RollbackMarkers,
-    SINGLE_HOST_OWNER_MARKER, SingleHostLiveProbes, TccInventory,
+    SingleHostLiveProbes, TccInventory,
 };
 use crate::tcc_broker;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -669,7 +669,12 @@ pub(crate) mod preflight {
         pub(crate) loaded: Option<bool>,
         pub(crate) implementation: Option<String>,
         pub(crate) owned: Option<bool>,
-        pub(crate) host_owner_marker: Option<String>,
+        /// Versioned managed-service layout recorded in the plist
+        /// (`split_candidate_v1` / `single_host_v1`), as classified by the
+        /// service manager from the validated `ProgramArguments` shape plus any
+        /// declared marker; absent when the plist is missing, unparsable,
+        /// unowned, or otherwise unclassifiable.
+        pub(crate) service_layout: Option<String>,
         pub(crate) device_id: Option<String>,
         pub(crate) plist_generation: Option<String>,
         pub(crate) error: Option<String>,
@@ -739,7 +744,9 @@ pub(crate) mod preflight {
         );
         server_plist.implementation = Some(service.implementation.to_owned());
         server_plist.owned = single_host.subsystems.mcp.owned;
-        server_plist.host_owner_marker = service.host_owner_marker.clone();
+        server_plist.service_layout = service
+            .service_layout
+            .map(|layout| layout.as_str().to_owned());
         server_plist.plist_generation = service.plist_generation.clone();
         server_plist.error = service
             .plist_error
@@ -1106,7 +1113,7 @@ pub(crate) mod preflight {
             issues.push("server_plist_missing".to_owned());
         } else if server.owned != Some(true) || server.implementation.as_deref() != Some("rust") {
             issues.push("server_plist_not_owned_by_rust".to_owned());
-        } else if server.host_owner_marker.as_deref() == Some(SINGLE_HOST_OWNER_MARKER) {
+        } else if server.service_layout.as_deref() == Some(ServiceLayout::SingleHostV1.as_str()) {
             issues.push("server_plist_already_single_host".to_owned());
         }
 
