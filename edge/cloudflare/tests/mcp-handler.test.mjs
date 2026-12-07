@@ -3397,7 +3397,29 @@ test("user cross-device grant audit records bounded fields without params or cre
   assert.equal(grantEntries().at(-1).fields.targetDeviceId, null);
   assert.equal(rawSelectorDeps.calls.length, 0);
 
-  // 5. Cross-device mutation logs op_not_read with opClass="mutating" and zero forward.
+  // 5. Cross-device allowed terminal write logs opClass="mutating" + allow, while disallowed mutation logs op_not_allowed with zero forward.
+  const termWriteDeps = deps({
+    crossDeviceGrantEnabled: "true",
+    logger: realLogger,
+    client: { authSource: "device_credential", automationDeviceId: DEVICE_A },
+    resolveDevice: async () => activeRouteB(),
+  });
+  const termWriteRes = await handleMcp(req("cd-term-write", "tools/call", {
+    name: "herdr_call",
+    arguments: {
+      device: DEVICE_B,
+      method: "herdr_mcp.terminal.send",
+      params: JSON.stringify({ target: "core:t7", text: "PAYLOAD_SENTINEL_CMD_4", if: "idle" }),
+    },
+  }), "legacy", termWriteDeps.value);
+  assert.equal(termWriteRes.body.result.isError, undefined);
+  assert.equal(termWriteDeps.calls.length, 1);
+  const termWriteAudit = grantEntries().at(-1);
+  assert.equal(termWriteAudit.fields.tool, "herdr_call");
+  assert.equal(termWriteAudit.fields.opClass, "mutating");
+  assert.equal(termWriteAudit.fields.decision, "allow");
+  assert.equal(termWriteAudit.fields.reason, "granted");
+
   const mutDeps = deps({
     crossDeviceGrantEnabled: "true",
     logger: realLogger,
@@ -3405,21 +3427,21 @@ test("user cross-device grant audit records bounded fields without params or cre
     resolveDevice: async () => activeRouteB(),
   });
   const mutRes = await handleMcp(req("cd-mut", "tools/call", {
-    name: "herdr_call",
+    name: "herdr_fs_write",
     arguments: {
       device: DEVICE_B,
-      method: "herdr_mcp.terminal.run",
-      params: JSON.stringify({ argv: ["echo", "PAYLOAD_SENTINEL_CMD_4"], cwd: "/tmp" }),
+      path: "/tmp/x",
+      content: "PAYLOAD_SENTINEL_CMD_4",
     },
   }), "legacy", mutDeps.value);
   assert.equal(mutRes.body.result.isError, true);
   assert.equal(mutRes.body.result.structuredContent.code, "automation_device_scope_violation");
   assert.equal(mutDeps.calls.length, 0);
   const mutAudit = grantEntries().at(-1);
-  assert.equal(mutAudit.fields.tool, "herdr_call");
+  assert.equal(mutAudit.fields.tool, "herdr_fs_write");
   assert.equal(mutAudit.fields.opClass, "mutating");
   assert.equal(mutAudit.fields.decision, "deny");
-  assert.equal(mutAudit.fields.reason, "op_not_read");
+  assert.equal(mutAudit.fields.reason, "op_not_allowed");
 
   // 6. Non-device bound principals (legacy_secret, oauth_edge automation, bound fleet-admin, unknown) stay rejected.
   for (const client of [

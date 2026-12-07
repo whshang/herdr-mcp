@@ -285,18 +285,24 @@ fn terminal_caller_is_remote_or_relay(context: &RuntimeContext<'_>) -> bool {
         || context.caller_relayed_source_turn.is_some()
 }
 
-/// Admission gate for `herdr_mcp.terminal.*` (#1121 A1 + #1122 / B6).
+fn terminal_caller_is_relay_write_eligible(context: &RuntimeContext<'_>) -> bool {
+    context.caller_transport_is_relay && context.caller_tailnet_device_id.is_none()
+}
+
+/// Admission gate for `herdr_mcp.terminal.*` (#1121 A1 + #1122 / B6 + H1-6).
 ///
 /// Applied twice on purpose — once in `tool_call` *before* `public_tool_route`
 /// and *before* any `client_request_id` ledger lookup, reservation, or replay,
 /// and once at the dispatch site.
 ///
 /// - Local loopback callers are unrestricted (`Ok(None)`).
-/// - Non-loopback/Edge/relay callers are checked purely locally (zero backend
-///   I/O) against `config.terminals.remote_read_allowlist`. Writes and empty
-///   allowlists fail closed with `local_loopback_required`; unlisted endpoints
-///   and objects fail closed before touching any backend or replaying any
-///   settled ledger record.
+/// - Edge/relay callers (`caller_transport_is_relay` and not tailnet) calling
+///   `herdr_mcp.terminal.{run,send,keys}` enter B4 receipt-gated
+///   `terminal_write_call` with an isolated ledger scope (`Ok(Some("relay_write"))`);
+///   `terminal.kill`, other writes, and unknown verbs stay refused with
+///   `local_loopback_required`.
+/// - Non-loopback/Edge/relay callers for read methods are checked purely locally
+///   (zero backend I/O) against `config.terminals.remote_read_allowlist`.
 /// - Admitted remote reads return `Ok(Some(allowlist_fingerprint))` so the
 ///   request ledger isolates their scope from loopback and from prior
 ///   allowlist revisions.
@@ -310,6 +316,11 @@ fn terminal_caller_admission_check(
     }
     if !terminal_caller_is_remote_or_relay(context) {
         return Ok(None);
+    }
+    if terminal_caller_is_relay_write_eligible(context)
+        && crate::progressive_skills::is_terminal_relay_write_method(method)
+    {
+        return Ok(Some("relay_write".to_owned()));
     }
     crate::terminal_router::terminal_remote_read_admission_check(
         context.admitted_config,
@@ -31626,32 +31637,269 @@ mod tests {
         }
         assert_eq!(connections.load(Ordering::SeqCst), conns_before_ep);
 
-        // ⑦ Non-goal guard: writes stay loopback-only even when targeting an
-        // allowlisted endpoint/object.
+        // ⑦ Non-goal guard: `terminal.kill`, other write verbs, and unknown
+        // verbs stay loopback-only even when targeting an allowlisted endpoint/object
+        // (`run`/`send`/`keys` from relay callers enter B4 receipt-gated writes per H1-6).
         let conns_before_write = connections.load(Ordering::SeqCst);
         for (verb, params) in [
             (
-                crate::progressive_skills::TERMINAL_RUN_METHOD,
-                json!({"backend_instance": "core", "argv": ["echo", "hi"], "cwd": "/tmp"}),
+                crate::progressive_skills::TERMINAL_KILL_METHOD,
+                json!({"target": "core:t1"}),
             ),
             (
-                crate::progressive_skills::TERMINAL_SEND_METHOD,
-                json!({"target": "core:t1", "text": "hi", "if": "idle"}),
+                "herdr_mcp.terminal.write",
+                json!({"target": "core:t1", "text": "hi"}),
             ),
-            (
-                crate::progressive_skills::TERMINAL_KEYS_METHOD,
-                json!({"target": "core:t1", "keys": ["a"]}),
-            ),
+            ("herdr_mcp.terminal.unknown", json!({"target": "core:t1"})),
         ] {
             let refused = invoke(&relay_ctx, verb, params, None);
             assert_eq!(refused["ok"], json!(false), "{verb}: {refused}");
             assert_eq!(
                 refused["code"],
                 json!("local_loopback_required"),
-                "remote writes must stay loopback-only: {verb}: {refused}"
+                "non-run/send/keys remote writes must stay loopback-only: {verb}: {refused}"
             );
         }
         assert_eq!(connections.load(Ordering::SeqCst), conns_before_write);
+
+        stop.store(true, Ordering::SeqCst);
+        server_thread.thread().unpark();
+        let _ = server_thread.join();
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_relay_write_non_receipt_returns_creation_receipt_missing_and_blocks_kill() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let _env_guard = crate::test_env::lock();
+        let base = if std::path::Path::new("/private/tmp").is_dir() {
+            std::path::PathBuf::from("/private/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let temp_root = base.join(format!("hm-h16a-relay-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let cfg_dir = temp_root.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        let previous_cfg_dir = std::env::var_os("HERDR_MCP_CONFIG_DIR");
+        unsafe {
+            std::env::set_var("HERDR_MCP_CONFIG_DIR", &cfg_dir);
+        }
+        struct RestoreCfgDir(Option<std::ffi::OsString>);
+        impl Drop for RestoreCfgDir {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var("HERDR_MCP_CONFIG_DIR", v),
+                        None => std::env::remove_var("HERDR_MCP_CONFIG_DIR"),
+                    }
+                }
+            }
+        }
+        let _restore_cfg_dir = RestoreCfgDir(previous_cfg_dir);
+
+        let core_sock = temp_root.join("mock-core.sock");
+        let _core_sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let listener = UnixListener::bind(&core_sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let send_calls = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let t_send_calls = Arc::clone(&send_calls);
+        let t_stop = Arc::clone(&stop);
+        let core_id = "abcdef0123456789abcdef0123456789";
+
+        let server_thread = std::thread::spawn(move || {
+            let term_t1 = json!({
+                "address": "t1",
+                "created_ms": 1700000000101_u64,
+                "cwd": "/tmp",
+                "pid": 5201,
+                "rows": 40,
+                "cols": 120,
+                "state": "live",
+                "title": "user-shell-no-receipt",
+                "turn": 0,
+                "reported": true,
+                "keep": false
+            });
+            while !t_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                            .unwrap();
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        loop {
+                            let mut line = String::new();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                                        break;
+                                    };
+                                    let id = req["id"].clone();
+                                    let method = req["method"].as_str().unwrap_or_default();
+                                    let reply = match method {
+                                        "hello" => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "generation": 1,
+                                                "version": "0.1.23-mock",
+                                                "core": {"id": core_id, "name": "mock-core"},
+                                                "framed": false,
+                                                "methods": ["hello", "terminal.get", "terminal.run", "terminal.send", "terminal.keys"],
+                                                "features": []
+                                            }
+                                        }),
+                                        "terminal.get" => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": term_t1
+                                        }),
+                                        "terminal.send" => {
+                                            t_send_calls.fetch_add(1, Ordering::SeqCst);
+                                            json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}})
+                                        }
+                                        _ => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": {"code": -32601, "message": "method not found"}
+                                        }),
+                                    };
+                                    let _ = writeln!(stream, "{reply}");
+                                    let _ = stream.flush();
+                                }
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let config_path = cfg_dir.join("config.json");
+        std::fs::write(
+            &config_path,
+            serde_json::to_string_pretty(&json!({
+                "runtime": { "herdr_core_socket": core_sock }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(temp_root.join("exec")).unwrap();
+        let state_store = Arc::new(std::sync::Mutex::new(
+            StateStore::open(cfg_dir.join("state.sqlite")).unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only(state_store.clone());
+        let skill = SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let relay_ctx = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("ws-h16a-local"),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: true,
+            wire_request_id: None,
+        };
+
+        let invoke = |method: &str, params: Value| -> Value {
+            let resp = handle(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1601,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "herdr_call",
+                        "arguments": {"method": method, "params": params}
+                    }
+                }),
+                &relay_ctx,
+            )
+            .unwrap();
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // Relay send to a non-receipt terminal enters B4 and fails closed with creation_receipt_missing.
+        let send_refused = invoke(
+            crate::progressive_skills::TERMINAL_SEND_METHOD,
+            json!({"backend_instance": "core", "target": "core:t1", "text": "echo hi", "if": "idle"}),
+        );
+        assert_eq!(send_refused["ok"], json!(false), "{send_refused}");
+        assert_eq!(
+            send_refused["code"],
+            json!("creation_receipt_missing"),
+            "{send_refused}"
+        );
+        assert_eq!(
+            send_refused["delivery_state"],
+            json!("not_delivered"),
+            "{send_refused}"
+        );
+        assert_eq!(send_calls.load(Ordering::SeqCst), 0);
+
+        // `terminal.kill` and other/unknown writes keep `local_loopback_required`.
+        for (verb, params) in [
+            (
+                crate::progressive_skills::TERMINAL_KILL_METHOD,
+                json!({"target": "core:t1"}),
+            ),
+            (
+                "herdr_mcp.terminal.write",
+                json!({"target": "core:t1", "text": "hi"}),
+            ),
+        ] {
+            let refused = invoke(verb, params);
+            assert_eq!(refused["ok"], json!(false), "{verb}: {refused}");
+            assert_eq!(
+                refused["code"],
+                json!("local_loopback_required"),
+                "{verb}: {refused}"
+            );
+            assert_eq!(refused["delivery_state"], json!("not_delivered"));
+        }
 
         stop.store(true, Ordering::SeqCst);
         server_thread.thread().unpark();

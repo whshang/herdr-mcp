@@ -109,6 +109,16 @@ pub fn is_terminal_write_method(method: &str) -> bool {
     )
 }
 
+/// Subset of `herdr_mcp.terminal.*` write verbs admitted from Edge/relay
+/// callers into B4 receipt-gated `terminal_write_call` (H1-6 Option A).
+/// `terminal.kill`, other writes, and unknown verbs stay loopback-only.
+pub fn is_terminal_relay_write_method(method: &str) -> bool {
+    matches!(
+        method,
+        TERMINAL_RUN_METHOD | TERMINAL_SEND_METHOD | TERMINAL_KEYS_METHOD
+    )
+}
+
 /// Any method inside the `herdr_mcp.terminal.*` namespace, including write
 /// verbs and unknown verbs. The loopback admission gate covers the whole
 /// namespace identically before any ledger lookup or backend interaction.

@@ -366,15 +366,17 @@ test("user cannot execute cross-device mutations or widen non-device principals 
   const deviceA = await enrollDevice(h.registry);
   const deviceB = await enrollDevice(h.registry);
 
-  // Every mutation tool / herdr_call mutation verb is refused cross-device.
+  // Every non-terminal-write mutation tool / herdr_call mutation verb stays refused cross-device.
   const mutationCalls = [
     ["herdr_exec", { device: deviceB.device_id, command: "echo nope" }],
+    ["herdr_exec_start", { device: deviceB.device_id, command: "echo nope" }],
+    ["herdr_exec_kill", { device: deviceB.device_id, session_id: "sess_1" }],
     ["herdr_prompt", { device: deviceB.device_id, prompt: "do not deliver" }],
     ["herdr_fs_write", { device: deviceB.device_id, path: "/tmp/x", content: "nope" }],
     ["herdr_fs_edit", { device: deviceB.device_id, path: "/tmp/x", old_string: "a", new_string: "b" }],
-    ["herdr_call", { device: deviceB.device_id, method: "herdr_mcp.terminal.run", params: "{}" }],
-    ["herdr_call", { device: deviceB.device_id, method: "herdr_mcp.terminal.send", params: "{}" }],
-    ["herdr_call", { device: deviceB.device_id, method: "herdr_mcp.terminal.keys", params: "{}" }],
+    ["herdr_fs_patch", { device: deviceB.device_id, patch: "--- a\n+++ b\n" }],
+    ["herdr_call", { device: deviceB.device_id, method: "herdr_mcp.terminal.kill", params: "{}" }],
+    ["herdr_call", { device: deviceB.device_id, method: "herdr_mcp.core.terminals.send", params: "{}" }],
     ["herdr_call", { device: deviceB.device_id, method: "pane.send_text", params: "{}" }],
     ["herdr_call", { device: deviceB.device_id, method: "agent.prompt", params: "{}" }],
     ["herdr_call", { device: deviceB.device_id, method: "herdr_mcp.agent.task.dispatch", params: "{}" }],
@@ -470,4 +472,52 @@ test("user cannot execute cross-device mutations or widen non-device principals 
   assert.equal(operatorRead.result.isError, undefined);
   assert.equal(h.forwarded.length, 1);
   assert.equal(h.forwarded[0].workstationId, deviceB.workstation_id);
+});
+
+test("user sends cross-device terminal writes through Edge only for run, send, and keys when enabled | Given two enrolled active devices | When device A calls herdr_mcp.terminal.{run,send,keys} with switch on versus fs_write/exec or switch off | Then only the three terminal write methods forward to device B while other mutations and switch-off calls fail closed with zero forwarded frames", async () => {
+  const h = makeHarness({ CROSS_DEVICE_GRANT_ENABLED: "true" });
+  const deviceA = await enrollDevice(h.registry);
+  const deviceB = await enrollDevice(h.registry);
+
+  for (const method of ["herdr_mcp.terminal.run", "herdr_mcp.terminal.send", "herdr_mcp.terminal.keys"]) {
+    const before = h.forwarded.length;
+    const res = await deviceCallJson(h.env, deviceA, 501, "herdr_call", {
+      device: deviceB.device_id,
+      method,
+      params: "{}",
+    });
+    assert.equal(res.body.result.isError, undefined, method);
+    assert.equal(h.forwarded.length, before + 1, method);
+    assert.equal(h.forwarded[before].workstationId, deviceB.workstation_id, method);
+    assert.equal(h.forwarded[before].payload.routeDeviceId, deviceB.device_id, method);
+    assert.equal(h.forwarded[before].payload.op, "herdr_call", method);
+    assert.equal(h.forwarded[before].payload.args.method, method, method);
+  }
+
+  // Non-terminal mutations stay refused even with switch enabled.
+  const beforeDisallowed = h.forwarded.length;
+  for (const [tool, args] of [
+    ["herdr_fs_write", { device: deviceB.device_id, path: "/tmp/x", content: "nope" }],
+    ["herdr_exec", { device: deviceB.device_id, command: "echo nope" }],
+  ]) {
+    const res = await deviceCallJson(h.env, deviceA, 502, tool, args);
+    assert.equal(res.body.result.isError, true, tool);
+    assert.equal(res.result.code, "automation_device_scope_violation", tool);
+    assert.equal(res.result.delivery_state, "not_delivered", tool);
+  }
+  assert.equal(h.forwarded.length, beforeDisallowed);
+
+  // Switch off refuses all cross-device terminal writes with zero forwarded frames.
+  const disabledEnv = { ...h.env, CROSS_DEVICE_GRANT_ENABLED: "false" };
+  for (const method of ["herdr_mcp.terminal.run", "herdr_mcp.terminal.send", "herdr_mcp.terminal.keys"]) {
+    const res = await deviceCallJson(disabledEnv, deviceA, 503, "herdr_call", {
+      device: deviceB.device_id,
+      method,
+      params: "{}",
+    });
+    assert.equal(res.body.result.isError, true, method);
+    assert.equal(res.result.code, "cross_device_grant_disabled", method);
+    assert.equal(res.result.delivery_state, "not_delivered", method);
+  }
+  assert.equal(h.forwarded.length, beforeDisallowed);
 });
