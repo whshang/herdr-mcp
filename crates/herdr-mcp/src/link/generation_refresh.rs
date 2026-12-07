@@ -111,6 +111,17 @@ pub(crate) fn reconcile_after_service_generation_change(
     {
         let home = home_dir()
             .ok_or_else(|| "HOME is required for Link generation reconcile".to_owned())?;
+        // A single-host managed service owns Link inside the host process. Never
+        // recreate or restart the separate `link-prod` owner for that layout.
+        if !crate::service_manager::layout_needs_separate_sidecars(
+            crate::service_manager::installed_service_layout(
+                &home,
+                &paths.config_dir,
+                &paths.instance,
+            ),
+        ) {
+            return Ok(());
+        }
         let launchd = RealLaunchd;
         let Some(prod) = ensure_enrolled_rust_prod_link(&home, paths, &launchd)? else {
             return Ok(());
