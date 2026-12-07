@@ -16,9 +16,44 @@ pub struct MutationPolicy {
     write_roots: Vec<PathBuf>,
 }
 
+/// The global readonly gate.
+///
+/// `HERDR_MCP_READONLY` is process-wide state, so a unit test must never rely on
+/// it: Rust runs test modules concurrently in one process, and any window in
+/// which one test sets the variable turns an unrelated test's write into
+/// `readonly_mode` (CI:
+/// `hm::tests::hm_cross_device_edge_write_main_path_run_send_keys_delivered`).
+/// A test therefore declares the gate for itself with `test_env::readonly`, and
+/// the process environment is read only by the test that holds the crate-wide
+/// env guard. Every real process keeps reading the operator's environment.
+pub(crate) fn readonly_mode() -> bool {
+    #[cfg(test)]
+    {
+        if let Some(declared) = crate::test_env::readonly_declaration() {
+            return declared;
+        }
+        // Only the test that holds the crate-wide env guard may read the
+        // process environment; every other test sees an open gate, so no
+        // concurrent test's env window can turn a write into `readonly_mode`.
+        if !crate::test_env::lock_is_owned_by_current_test() {
+            return false;
+        }
+        readonly_from_env_value(env::var("HERDR_MCP_READONLY").ok().as_deref())
+    }
+    #[cfg(not(test))]
+    {
+        readonly_from_env_value(env::var("HERDR_MCP_READONLY").ok().as_deref())
+    }
+}
+
+/// The operator contract: exactly `HERDR_MCP_READONLY=1` closes the gate.
+fn readonly_from_env_value(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 impl MutationPolicy {
     pub fn from_env() -> Self {
-        let readonly = env::var("HERDR_MCP_READONLY").ok().as_deref() == Some("1");
+        let readonly = readonly_mode();
         let write_roots = env::var("HERDR_MCP_WRITE_ROOTS")
             .unwrap_or_default()
             .split(',')
@@ -544,6 +579,19 @@ mod tests {
                 vec![]
             }
         })
+    }
+
+    /// user operator | Given the operator's environment | When the readonly
+    /// gate parses `HERDR_MCP_READONLY` | Then only the literal `1` closes it.
+    #[test]
+    fn user_only_the_literal_one_env_value_closes_the_readonly_gate() {
+        assert!(super::readonly_from_env_value(Some("1")));
+        for open in [None, Some(""), Some("0"), Some("true"), Some("yes")] {
+            assert!(
+                !super::readonly_from_env_value(open),
+                "{open:?} must not close the readonly gate"
+            );
+        }
     }
 
     #[test]

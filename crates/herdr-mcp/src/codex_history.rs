@@ -696,7 +696,6 @@ mod tests {
                 "name": "codex-resume",
             })
         };
-        let previous = env::var_os("HERDR_MCP_READONLY");
         with_codex_home(&home, || {
             let snapshot = snapshot(&project);
             let root = json!({"project_root": project.to_string_lossy()});
@@ -713,7 +712,7 @@ mod tests {
             assert_eq!(unmanaged.unwrap_err()["code"], "project_root_not_managed");
             // Path-only selection resolves the same-project session before the
             // global gate, and readonly mode still blocks the socket mutation.
-            unsafe { env::set_var("HERDR_MCP_READONLY", "1") };
+            let _ro = crate::test_env::readonly(true);
             let blocked = resume(
                 &client,
                 &json!({
@@ -725,9 +724,5 @@ mod tests {
             );
             assert_eq!(blocked.unwrap_err()["reason"], "readonly_mode");
         });
-        match previous {
-            Some(previous) => unsafe { env::set_var("HERDR_MCP_READONLY", previous) },
-            None => unsafe { env::remove_var("HERDR_MCP_READONLY") },
-        }
     }
 }

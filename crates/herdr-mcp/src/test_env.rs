@@ -260,6 +260,100 @@ impl Drop for TuiConfigGuard {
     }
 }
 
+static READONLY_DECLARATION: OnceLock<Mutex<Option<ReadonlyDeclaration>>> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+struct ReadonlyDeclaration {
+    readonly: bool,
+    owner: u64,
+}
+
+/// Declares `HERDR_MCP_READONLY` for the calling test only.
+///
+/// The variable is process-wide state, so a test that sets it also turns every
+/// test running beside it into `readonly_mode` (CI:
+/// `hm::tests::hm_cross_device_edge_write_main_path_run_send_keys_delivered`
+/// failed with `code: "readonly_mode"`). Declare the gate here instead:
+/// `mutation::readonly_mode` honours a declaration only on the declaring test's
+/// own threads. Hold [`lock`] across the guard so the declaration also reaches
+/// workers that adopted the owner's token.
+pub(crate) struct ReadonlyGuard {
+    previous: Option<Option<ReadonlyDeclaration>>,
+    previous_thread: Option<bool>,
+}
+
+impl Drop for ReadonlyGuard {
+    fn drop(&mut self) {
+        THREAD_READONLY.with(|slot| slot.set(self.previous_thread));
+        if let Some(previous) = self.previous {
+            *declaration_slot() = previous;
+        }
+    }
+}
+
+std::thread_local! {
+    /// A declaration that stays readable on the declaring thread even when a
+    /// multi-threaded test runtime polls the work on another worker.
+    static THREAD_READONLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn readonly(readonly: bool) -> ReadonlyGuard {
+    // A declaration is always readable on the declaring thread. Owning the
+    // crate-wide env guard additionally reaches workers that adopted the owner's
+    // token; a multi-threaded test runtime may poll the declaring code on a
+    // worker that never became the owner, so ownership stays optional.
+    let previous = lock_token_if_owned().map(|token| {
+        declaration_slot().replace(ReadonlyDeclaration {
+            readonly,
+            owner: token.guard,
+        })
+    });
+    let previous_thread = THREAD_READONLY.with(|slot| slot.replace(Some(readonly)));
+    ReadonlyGuard {
+        previous,
+        previous_thread,
+    }
+}
+
+/// The declaration the calling test made, if any.
+///
+/// A concurrent test's declaration is invisible: a declaration is readable on
+/// the declaring thread, on the recorded owner of [`lock`], and on a worker that
+/// adopted that owner's token — never on a stranger's thread.
+pub(crate) fn readonly_declaration() -> Option<bool> {
+    if let Some(readonly) = THREAD_READONLY.with(|slot| slot.get()) {
+        return Some(readonly);
+    }
+    let declared = (*declaration_slot())?;
+    let token = lock_token_if_owned()?;
+    (token.guard == declared.owner).then_some(declared.readonly)
+}
+
+fn declaration_slot() -> MutexGuard<'static, Option<ReadonlyDeclaration>> {
+    READONLY_DECLARATION
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Carries a declaration onto a thread the declaring test started, so a
+/// fixture that moves its work off-thread still observes its own gate.
+pub(crate) struct AdoptedReadonly {
+    previous: Option<bool>,
+}
+
+impl Drop for AdoptedReadonly {
+    fn drop(&mut self) {
+        THREAD_READONLY.with(|slot| slot.set(self.previous));
+    }
+}
+
+pub(crate) fn adopt_readonly(readonly: Option<bool>) -> Option<AdoptedReadonly> {
+    let readonly = readonly?;
+    let previous = THREAD_READONLY.with(|slot| slot.replace(Some(readonly)));
+    Some(AdoptedReadonly { previous })
+}
+
 /// #1007: cleanup guard for Unix socket files that tests bind under
 /// `env::temp_dir()` or `/tmp` to stay below `SUN_LEN`.
 ///
@@ -417,6 +511,57 @@ mod tests {
         // into an unowned clear either.
         let guard = super::lock();
         assert!(super::lock_is_owned_by_current_thread());
+        drop(guard);
+    }
+
+    /// user another test's env window | Given a sibling test holds the env
+    /// guard and sets `HERDR_MCP_READONLY=1` | When this test reads the mutation
+    /// gate | Then the gate stays open, and only a declaration this test made
+    /// itself can close it.
+    ///
+    /// This is the CI flake: one test's env window turned a concurrent write
+    /// test into `code: "readonly_mode"`.
+    #[test]
+    fn user_readonly_gate_ignores_another_tests_process_env_window() {
+        let (window_open, window_ready) = std::sync::mpsc::channel();
+        let (check_done, checked) = std::sync::mpsc::channel();
+        let sibling = std::thread::spawn(move || {
+            let guard = super::lock();
+            let previous = std::env::var_os("HERDR_MCP_READONLY");
+            unsafe { std::env::set_var("HERDR_MCP_READONLY", "1") };
+            window_open.send(()).unwrap();
+            checked.recv().unwrap();
+            unsafe {
+                match previous {
+                    Some(value) => std::env::set_var("HERDR_MCP_READONLY", value),
+                    None => std::env::remove_var("HERDR_MCP_READONLY"),
+                }
+            }
+            drop(guard);
+        });
+        window_ready.recv().unwrap();
+        let observed = crate::mutation::readonly_mode();
+        check_done.send(()).unwrap();
+        sibling.join().unwrap();
+        assert!(
+            !observed,
+            "another test's env window must not close this test's gate"
+        );
+
+        let guard = super::lock();
+        let declared = super::readonly(true);
+        assert!(
+            crate::mutation::readonly_mode(),
+            "a test's own declaration must close its gate"
+        );
+        assert!(
+            !std::thread::spawn(crate::mutation::readonly_mode)
+                .join()
+                .unwrap(),
+            "a stranger thread must not observe this test's declaration"
+        );
+        drop(declared);
+        assert!(!crate::mutation::readonly_mode());
         drop(guard);
     }
 

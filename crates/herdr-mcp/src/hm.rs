@@ -11560,7 +11560,6 @@ for cmd in cmds:
         };
 
         let _env_guard = crate::test_env::lock();
-        let _ro = EnvVarGuard::remove("HERDR_MCP_READONLY");
 
         let root = temp_socket_dir("h13-main");
         let state_dir = root.join("state");
@@ -11823,7 +11822,6 @@ for cmd in cmds:
         };
 
         let _env_guard = crate::test_env::lock();
-        let _ro = EnvVarGuard::remove("HERDR_MCP_READONLY");
 
         let root = temp_socket_dir("h13-refuse");
         let state_dir = root.join("state");
@@ -12135,7 +12133,7 @@ for cmd in cmds:
 
         // 6. Readonly mode (`HERDR_MCP_READONLY=1`) refuses ALL FOUR verbs with zero business RPCs.
         server.state.lock().unwrap().methods = full_write_and_exec_methods();
-        let _ro_on = EnvVarGuard::set("HERDR_MCP_READONLY", "1");
+        let _ro_on = crate::test_env::readonly(true);
         let rpcs_before_ro = server.business_rpc_count();
         for ro_args in [
             vec![
@@ -13451,7 +13449,6 @@ for cmd in cmds:
 
         let _env_guard = crate::test_env::lock();
         let _guards = (
-            EnvVarGuard::remove("HERDR_MCP_READONLY"),
             EnvVarGuard::remove("HERDR_MCP_WRITE_ROOTS"),
             EnvVarGuard::remove("HERDR_MCP_TCC_BROKER"),
         );
@@ -13663,7 +13660,6 @@ for cmd in cmds:
 
         let _env_guard = crate::test_env::lock();
         let _guards = (
-            EnvVarGuard::remove("HERDR_MCP_READONLY"),
             EnvVarGuard::remove("HERDR_MCP_WRITE_ROOTS"),
             EnvVarGuard::remove("HERDR_MCP_TCC_BROKER"),
         );

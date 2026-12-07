@@ -7523,13 +7523,11 @@ mod tests {
         let previous_config_dir = env::var_os("HERDR_MCP_CONFIG_DIR");
         let previous_backend = env::var_os("HERDR_MCP_RUNTIME_BACKEND");
         let previous_broker = env::var_os("HERDR_MCP_TCC_BROKER");
-        let previous_readonly = env::var_os("HERDR_MCP_READONLY");
         let previous_write_roots = env::var_os("HERDR_MCP_WRITE_ROOTS");
         unsafe {
             env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
             env::remove_var("HERDR_MCP_RUNTIME_BACKEND");
             env::remove_var("HERDR_MCP_TCC_BROKER");
-            env::remove_var("HERDR_MCP_READONLY");
             env::remove_var("HERDR_MCP_WRITE_ROOTS");
         }
         let mut state = test_state_with_snapshot(
@@ -7727,10 +7725,6 @@ mod tests {
                 Some(value) => env::set_var("HERDR_MCP_TCC_BROKER", value),
                 None => env::remove_var("HERDR_MCP_TCC_BROKER"),
             }
-            match previous_readonly {
-                Some(value) => env::set_var("HERDR_MCP_READONLY", value),
-                None => env::remove_var("HERDR_MCP_READONLY"),
-            }
             match previous_write_roots {
                 Some(value) => env::set_var("HERDR_MCP_WRITE_ROOTS", value),
                 None => env::remove_var("HERDR_MCP_WRITE_ROOTS"),
@@ -7825,13 +7819,11 @@ mod tests {
         let previous_config_dir = env::var_os("HERDR_MCP_CONFIG_DIR");
         let previous_backend = env::var_os("HERDR_MCP_RUNTIME_BACKEND");
         let previous_broker = env::var_os("HERDR_MCP_TCC_BROKER");
-        let previous_readonly = env::var_os("HERDR_MCP_READONLY");
         let previous_write_roots = env::var_os("HERDR_MCP_WRITE_ROOTS");
         unsafe {
             env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
             env::remove_var("HERDR_MCP_RUNTIME_BACKEND");
             env::remove_var("HERDR_MCP_TCC_BROKER");
-            env::remove_var("HERDR_MCP_READONLY");
             env::remove_var("HERDR_MCP_WRITE_ROOTS");
         }
         let mut state = test_state_with_snapshot(
@@ -7935,7 +7927,7 @@ mod tests {
                 .unwrap();
 
             // 2. Readonly mode refuses all three mutations without touching disk.
-            unsafe { env::set_var("HERDR_MCP_READONLY", "1") };
+            let _ro = crate::test_env::readonly(true);
             for (tool, args) in [
                 (
                     "herdr_fs_write",
@@ -7953,7 +7945,7 @@ mod tests {
                 let refused = call_public_tool(&app, tool, args).await;
                 assert_eq!(refused["reason"], "readonly_mode", "{tool}: {refused}");
             }
-            unsafe { env::remove_var("HERDR_MCP_READONLY") };
+            drop(_ro);
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "alpha\n");
             assert_eq!(std::fs::read_to_string(&member).unwrap(), "beta\n");
 
@@ -8170,10 +8162,6 @@ mod tests {
             match previous_broker {
                 Some(value) => env::set_var("HERDR_MCP_TCC_BROKER", value),
                 None => env::remove_var("HERDR_MCP_TCC_BROKER"),
-            }
-            match previous_readonly {
-                Some(value) => env::set_var("HERDR_MCP_READONLY", value),
-                None => env::remove_var("HERDR_MCP_READONLY"),
             }
             match previous_write_roots {
                 Some(value) => env::set_var("HERDR_MCP_WRITE_ROOTS", value),
