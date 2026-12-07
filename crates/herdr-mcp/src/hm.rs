@@ -9922,6 +9922,12 @@ pub(crate) mod tests {
                                         }) {
                                             if let Some(obj) = found.as_object_mut() {
                                                 obj.insert("state".to_owned(), json!("finished"));
+                                                obj.insert("reason".to_owned(), json!("killed"));
+                                                obj.insert("signal".to_owned(), json!(1));
+                                                obj.insert(
+                                                    "finished_ms".to_owned(),
+                                                    json!(1_796_700_000_100u64),
+                                                );
                                             }
                                             json!({
                                                 "jsonrpc": "2.0",
