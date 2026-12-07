@@ -334,7 +334,6 @@ pub struct ProjectTopology {
 ///   `cwd` or `HOME`).
 /// - `RuntimeBackend::Tui` / `RuntimeBackend::HerdrCore`: returns the exact
 ///   snapshot-derived topology (never merges `workspace_roots`).
-#[allow(dead_code)] // Wired into tools in NW2.
 pub fn derive_routing_for_backend(
     backend: crate::config::RuntimeBackend,
     snapshot: Option<&Value>,
@@ -505,7 +504,6 @@ fn canonicalize_workspace_root(path: &Path, raw: &str) -> Result<PathBuf, String
     }
 }
 
-#[allow(dead_code)] // Wired into tools in NW2 via derive_routing_for_backend.
 fn is_verified_git_toplevel(real: &Path) -> bool {
     if !real.join(".git").exists() {
         return false;

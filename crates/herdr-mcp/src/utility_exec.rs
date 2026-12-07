@@ -523,6 +523,48 @@ fn single_host_protected_root_exec_error(workspace: &str, root: &Path, command: 
     }))
 }
 
+/// Pre-launch refusal when a `none`-backend `herdr_exec` request targets a
+/// macOS TCC-protected root. Never launches a command or touches TCC.
+pub fn none_protected_root_refusal(args: &Value) -> Option<Value> {
+    let requested_root = ["project_root", "root", "cwd"]
+        .iter()
+        .find_map(|key| args.get(*key).and_then(Value::as_str).map(str::trim))
+        .filter(|path| !path.is_empty())?;
+    if !crate::macos_permissions::project_path_needs_protected_transport(Path::new(requested_root))
+    {
+        return None;
+    }
+    let workspace = args
+        .get("workspace")
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+    let command = args
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Some(none_protected_root_exec_error(
+        workspace,
+        Path::new(requested_root),
+        command,
+    ))
+}
+
+fn none_protected_root_exec_error(workspace: &str, root: &Path, command: &str) -> Value {
+    pre_start_rejection(json!({
+        "ok": false,
+        "code": "none_protected_root_exec_unsupported",
+        "operation": "herdr_exec",
+        "runtime_backend": "none",
+        "workspace": workspace,
+        "project_root": root.to_string_lossy(),
+        "command": command,
+        "delivery_state": "not_delivered",
+        "fallback_allowed": false,
+        "retryable": false,
+        "message": "protected (macOS TCC) root execution is refused under runtime.backend=none; no command was started",
+    }))
+}
+
 pub fn run_durable(
     client: &HerdrClient,
     snapshot: &Value,
@@ -544,6 +586,140 @@ pub fn run_durable_for_core(
     args: &Value,
 ) -> Value {
     run_durable_inner(None, snapshot, registry, store, args)
+}
+
+/// `none`-backend `herdr_exec`: validates `project_root` against configured
+/// `workspace_roots` topology and executes through `run_native_durable` with
+/// durable idempotency, readonly, `HERDR_MCP_WRITE_ROOTS`, and TCC guards.
+pub fn run_durable_for_none(
+    topology: &projects::ProjectTopology,
+    registry: &ExecRegistry,
+    store: &Arc<Mutex<StateStore>>,
+    args: &Value,
+) -> Value {
+    let request = match ExecRequest::parse(args) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let workspace_label = match optional_str(args, "workspace") {
+        Ok(Some(value)) if !value.trim().is_empty() => value.trim(),
+        Ok(_) => "none",
+        Err(error) => return error,
+    };
+    let invocation = match resolve_exec_invocation(args) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let command = invocation.rendered();
+    let project_root = match optional_str(args, "project_root") {
+        Ok(Some(value)) => Some(value),
+        Ok(None) => match optional_str(args, "root") {
+            Ok(value) => value,
+            Err(error) => return error,
+        },
+        Err(error) => return error,
+    };
+    if let Some(requested_root) = project_root
+        && crate::macos_permissions::project_path_needs_protected_transport(Path::new(
+            requested_root,
+        ))
+    {
+        return none_protected_root_exec_error(
+            workspace_label,
+            Path::new(requested_root),
+            &command,
+        );
+    }
+    let timeout_ms = match optional_u64(args, "timeout_ms", 1, MAX_TIMEOUT_MS) {
+        Ok(value) => value.unwrap_or(DEFAULT_TIMEOUT_MS),
+        Err(error) => return error,
+    };
+    let confirm_busy = match optional_bool(args, "confirm_busy") {
+        Ok(value) => value.unwrap_or(false),
+        Err(error) => return error,
+    };
+
+    let roots = crate::fs_security::validated_roots_from(topology);
+    let effective_root = match select_project_root(project_root, &roots) {
+        Ok(Some(root)) => root,
+        Ok(None) => {
+            return pre_start_rejection(json!({
+                "ok": false,
+                "reason": "project_root_required",
+                "workspace": workspace_label,
+                "candidates": roots.iter().map(|root| root.to_string_lossy()).collect::<Vec<_>>(),
+                "hint": if roots.is_empty() {
+                    "No workspace_roots are configured for runtime.backend=none; configure workspace_roots in config.json."
+                } else {
+                    "Multiple workspace_roots are configured; pass project_root matching one of the returned candidates."
+                },
+            }));
+        }
+        Err(wanted) => {
+            return pre_start_rejection(json!({
+                "ok": false,
+                "reason": "outside_managed_roots",
+                "workspace": workspace_label,
+                "project_root": wanted.to_string_lossy(),
+                "candidates": roots.iter().map(|root| root.to_string_lossy()).collect::<Vec<_>>(),
+                "hint": "project_root must match one of the configured workspace_roots.",
+            }));
+        }
+    };
+    if crate::macos_permissions::project_path_needs_protected_transport(&effective_root) {
+        return none_protected_root_exec_error(workspace_label, &effective_root, &command);
+    }
+
+    let mut reservation: Option<(&str, String)> = None;
+    if let Some(key) = request.key {
+        let fingerprint = exec_request_fingerprint(
+            workspace_label,
+            &effective_root,
+            &invocation,
+            request.intent,
+            confirm_busy,
+            timeout_ms,
+        );
+        match reserve_durable_exec(store, key, &fingerprint, request.intent) {
+            Ok(Some(replay)) => return replay,
+            Ok(None) => reservation = Some((key, fingerprint)),
+            Err(error) => return error,
+        }
+    }
+
+    let empty_snapshot = json!({});
+    let working = match mutation::check_with_topology(
+        &empty_snapshot,
+        topology,
+        &effective_root,
+        confirm_busy,
+    ) {
+        Ok(working) => working,
+        Err(error) => {
+            if let Some((key, fingerprint)) = reservation.as_ref()
+                && let Err(release_error) = release_durable_exec(store, key, fingerprint)
+            {
+                return idempotency_error(
+                    "idempotency_store_unavailable",
+                    format!(
+                        "the pre-delivery mutation gate rejected the request and its pending reservation could not be released ({release_error}); the command was not delivered"
+                    ),
+                );
+            }
+            return pre_start_rejection(error);
+        }
+    };
+
+    let run = run_native_durable(
+        registry,
+        (workspace_label, &effective_root),
+        &invocation,
+        &command,
+        timeout_ms,
+        &working,
+    );
+    projects::invalidate_git_status_cache_for_path(&effective_root);
+    finish_durable(store, reservation, request.intent, run)
 }
 
 fn run_durable_inner(

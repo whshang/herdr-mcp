@@ -47,6 +47,22 @@ pub fn read(snapshot: &Value, args: &Value) -> Value {
         Ok(value) => value,
         Err(error) => return error,
     };
+    read_validated(managed, args)
+}
+
+pub fn read_with_topology(topology: &crate::projects::ProjectTopology, args: &Value) -> Value {
+    let path = match required_str(args, "path") {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let managed = match fs_security::validate_existing_validated_with_topology(topology, path) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    read_validated(managed, args)
+}
+
+fn read_validated(managed: fs_security::ManagedPath, args: &Value) -> Value {
     let metadata = match fs::metadata(&managed.real) {
         Ok(value) if value.is_file() => value,
         Ok(_) => return fail("not_a_file", &managed.resolved, None),
@@ -152,6 +168,19 @@ struct PreparedImage {
 pub fn image(snapshot: &Value, args: &Value) -> Result<ImageData, Value> {
     let path = required_str(args, "path")?;
     let managed = fs_security::validate_existing_validated(snapshot, path)?;
+    image_validated(managed, args)
+}
+
+pub fn image_with_topology(
+    topology: &crate::projects::ProjectTopology,
+    args: &Value,
+) -> Result<ImageData, Value> {
+    let path = required_str(args, "path")?;
+    let managed = fs_security::validate_existing_validated_with_topology(topology, path)?;
+    image_validated(managed, args)
+}
+
+fn image_validated(managed: fs_security::ManagedPath, args: &Value) -> Result<ImageData, Value> {
     let max_bytes = optional_usize(args, "max_bytes", 1, 8_000_000)?.unwrap_or(2_097_152);
     let metadata = fs::metadata(&managed.real).map_err(|error| {
         crate::macos_permissions::io_error_to_fs_value("stat_failed", &managed.resolved, error)
@@ -357,6 +386,22 @@ pub fn list(snapshot: &Value, args: &Value) -> Value {
         Ok(value) => value,
         Err(error) => return error,
     };
+    list_validated(managed, args)
+}
+
+pub fn list_with_topology(topology: &crate::projects::ProjectTopology, args: &Value) -> Value {
+    let path = match required_str(args, "path") {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let managed = match fs_security::validate_existing_validated_with_topology(topology, path) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    list_validated(managed, args)
+}
+
+fn list_validated(managed: fs_security::ManagedPath, args: &Value) -> Value {
     if !managed.real.is_dir() {
         return fail("not_a_directory", &managed.resolved, None);
     }
@@ -402,6 +447,18 @@ pub fn grep(snapshot: &Value, args: &Value) -> Value {
     grep_with_backend(snapshot, args, discover_rg())
 }
 
+pub fn grep_with_topology(topology: &crate::projects::ProjectTopology, args: &Value) -> Value {
+    let root = match required_str(args, "root") {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let managed = match fs_security::validate_existing_validated_with_topology(topology, root) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    grep_validated(managed, args, discover_rg())
+}
+
 pub(crate) fn grep_prefers_in_process(args: &Value) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -431,17 +488,21 @@ pub(crate) fn grep_prefers_in_process(args: &Value) -> bool {
 }
 
 fn grep_with_backend(snapshot: &Value, args: &Value, rg: Option<PathBuf>) -> Value {
-    let started = Instant::now();
-    let started_at_ms = now_ms();
     let root = match required_str(args, "root") {
         Ok(value) => value,
         Err(error) => return error,
     };
-    let pattern = match required_str(args, "pattern") {
+    let managed = match fs_security::validate_existing_validated(snapshot, root) {
         Ok(value) => value,
         Err(error) => return error,
     };
-    let managed = match fs_security::validate_existing_validated(snapshot, root) {
+    grep_validated(managed, args, rg)
+}
+
+fn grep_validated(managed: fs_security::ManagedPath, args: &Value, rg: Option<PathBuf>) -> Value {
+    let started = Instant::now();
+    let started_at_ms = now_ms();
+    let pattern = match required_str(args, "pattern") {
         Ok(value) => value,
         Err(error) => return error,
     };

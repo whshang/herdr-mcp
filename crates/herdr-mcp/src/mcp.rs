@@ -3014,17 +3014,53 @@ fn admitted_tool_output(
                 "herdr_fs_list" => "fs_list",
                 _ => "fs_grep",
             };
-            match fs_snapshot_for_backend(herdr_core, snapshot.as_ref(), context.prompt) {
-                Ok(fs_snapshot) => route_fs_git(op, fs_snapshot.as_ref(), &arguments),
-                Err(error) => {
-                    return Ok(AdmittedToolResult::Raw {
-                        output: error,
-                        is_error: true,
-                    });
+            if is_none_backend {
+                match none_topology_for_context(context, name) {
+                    Ok(topology) => route_fs_git_with_topology(op, &topology, &arguments),
+                    Err(error) => {
+                        return Ok(AdmittedToolResult::Raw {
+                            output: error,
+                            is_error: true,
+                        });
+                    }
+                }
+            } else {
+                match fs_snapshot_for_backend(herdr_core, snapshot.as_ref(), context.prompt) {
+                    Ok(fs_snapshot) => route_fs_git(op, fs_snapshot.as_ref(), &arguments),
+                    Err(error) => {
+                        return Ok(AdmittedToolResult::Raw {
+                            output: error,
+                            is_error: true,
+                        });
+                    }
                 }
             }
         }
         "herdr_fs_image" => {
+            if is_none_backend {
+                let topology = match none_topology_for_context(context, name) {
+                    Ok(topology) => topology,
+                    Err(error) => {
+                        return Ok(AdmittedToolResult::Raw {
+                            output: error,
+                            is_error: true,
+                        });
+                    }
+                };
+                if let Some(refusal) =
+                    crate::tcc_auth::check_protected_root_fs_request("fs_image", &arguments)
+                {
+                    return Ok(AdmittedToolResult::Envelope(tool_result(refusal, true)));
+                }
+                return Ok(AdmittedToolResult::Envelope(
+                    match fs_tools::image_with_topology(&topology, &arguments) {
+                        Ok(image) => image_tool_result(image),
+                        Err(error) => {
+                            tool_result(crate::macos_permissions::map_fs_git_result(error), false)
+                        }
+                    },
+                ));
+            }
             let fs_snapshot =
                 match fs_snapshot_for_backend(herdr_core, snapshot.as_ref(), context.prompt) {
                     Ok(fs_snapshot) => fs_snapshot,
@@ -3087,6 +3123,19 @@ fn admitted_tool_output(
             if let Some(conflict) = check_mutating_tool_root_lease(context, name, &arguments, None)
             {
                 conflict
+            } else if is_none_backend {
+                match none_topology_for_context(context, name) {
+                    Ok(topology) => {
+                        let clean = strip_lease_credential_fields(&arguments);
+                        route_fs_git_with_topology(op, &topology, &clean)
+                    }
+                    Err(error) => {
+                        return Ok(AdmittedToolResult::Raw {
+                            output: error,
+                            is_error: true,
+                        });
+                    }
+                }
             } else {
                 let fs_snapshot =
                     match fs_snapshot_for_backend(herdr_core, snapshot.as_ref(), context.prompt) {
@@ -3117,6 +3166,19 @@ fn admitted_tool_output(
                 check_mutating_tool_root_lease(context, "herdr_git", &arguments, None)
             {
                 conflict
+            } else if is_none_backend {
+                match none_topology_for_context(context, "herdr_git") {
+                    Ok(topology) => {
+                        let clean = strip_lease_credential_fields(&arguments);
+                        route_fs_git_with_topology("git", &topology, &clean)
+                    }
+                    Err(error) => {
+                        return Ok(AdmittedToolResult::Raw {
+                            output: error,
+                            is_error: true,
+                        });
+                    }
+                }
             } else {
                 let fs_snapshot =
                     match fs_snapshot_for_backend(herdr_core, snapshot.as_ref(), context.prompt) {
@@ -3139,13 +3201,107 @@ fn admitted_tool_output(
                 conflict
             } else {
                 let clean = strip_lease_credential_fields(&arguments);
+                if is_none_backend {
+                    if let Some(refusal) = exec_tools::none_protected_root_refusal(&clean) {
+                        refusal
+                    } else {
+                        match none_topology_for_context(context, "herdr_exec_start") {
+                            Ok(topology) => exec_tools::start_none(&topology, context.exec, &clean),
+                            Err(error) => {
+                                return Ok(AdmittedToolResult::Raw {
+                                    output: error,
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    match herdr_core {
+                        Some(client) => {
+                            if let Some(refusal) = exec_tools::core_protected_root_refusal(&clean) {
+                                refusal
+                            } else {
+                                let core_snapshot =
+                                    match crate::core_topology::fs_snapshot(client, context.prompt)
+                                    {
+                                        Ok(core_snapshot) => core_snapshot,
+                                        Err(error) => {
+                                            return Ok(AdmittedToolResult::Raw {
+                                                output: error,
+                                                is_error: true,
+                                            });
+                                        }
+                                    };
+                                if let Some(conflict) = check_mutating_tool_root_lease(
+                                    context,
+                                    "herdr_exec_start",
+                                    &arguments,
+                                    None,
+                                ) {
+                                    conflict
+                                } else {
+                                    exec_tools::start_core(&core_snapshot, context.exec, &clean)
+                                }
+                            }
+                        }
+                        None => exec_tools::start(
+                            context.client,
+                            snapshot.as_ref(),
+                            context.exec,
+                            &clean,
+                        ),
+                    }
+                }
+            }
+        }
+        "herdr_exec_read" => exec_tools::read(context.exec, &arguments),
+        "herdr_exec_kill" => {
+            if is_none_backend
+                && let Some(conflict) =
+                    check_mutating_tool_root_lease(context, "herdr_exec_kill", &arguments, None)
+            {
+                conflict
+            } else {
+                exec_tools::kill(context.exec, &arguments)
+            }
+        }
+        "herdr_exec" => {
+            let clean = strip_lease_credential_fields(&arguments);
+            if is_none_backend {
+                if let Some(refusal) = utility_exec::none_protected_root_refusal(&clean) {
+                    refusal
+                } else if let Some(conflict) = check_mutating_tool_root_lease_with_snapshot(
+                    context,
+                    "herdr_exec",
+                    &arguments,
+                    None,
+                    Some(&json!({})),
+                ) {
+                    conflict
+                } else {
+                    match none_topology_for_context(context, "herdr_exec") {
+                        Ok(topology) => utility_exec::run_durable_for_none(
+                            &topology,
+                            context.exec,
+                            context.state_store,
+                            &clean,
+                        ),
+                        Err(error) => {
+                            return Ok(AdmittedToolResult::Raw {
+                                output: error,
+                                is_error: true,
+                            });
+                        }
+                    }
+                }
+            } else {
                 match herdr_core {
                     Some(client) => {
-                        if let Some(refusal) = exec_tools::core_protected_root_refusal(&clean) {
+                        if let Some(refusal) = utility_exec::core_protected_root_refusal(&clean) {
                             refusal
                         } else {
                             let core_snapshot =
-                                match crate::core_topology::fs_snapshot(client, context.prompt) {
+                                match crate::core_topology::exec_snapshot(client, context.prompt) {
                                     Ok(core_snapshot) => core_snapshot,
                                     Err(error) => {
                                         return Ok(AdmittedToolResult::Raw {
@@ -3154,74 +3310,38 @@ fn admitted_tool_output(
                                         });
                                     }
                                 };
-                            if let Some(conflict) = check_mutating_tool_root_lease(
+                            if let Some(conflict) = check_mutating_tool_root_lease_with_snapshot(
                                 context,
-                                "herdr_exec_start",
+                                "herdr_exec",
                                 &arguments,
                                 None,
+                                Some(&core_snapshot),
                             ) {
                                 conflict
                             } else {
-                                exec_tools::start_core(&core_snapshot, context.exec, &clean)
+                                utility_exec::run_durable_for_core(
+                                    &core_snapshot,
+                                    context.exec,
+                                    context.state_store,
+                                    &clean,
+                                )
                             }
                         }
                     }
                     None => {
-                        exec_tools::start(context.client, snapshot.as_ref(), context.exec, &clean)
-                    }
-                }
-            }
-        }
-        "herdr_exec_read" => exec_tools::read(context.exec, &arguments),
-        "herdr_exec_kill" => exec_tools::kill(context.exec, &arguments),
-        "herdr_exec" => {
-            let clean = strip_lease_credential_fields(&arguments);
-            match herdr_core {
-                Some(client) => {
-                    if let Some(refusal) = utility_exec::core_protected_root_refusal(&clean) {
-                        refusal
-                    } else {
-                        let core_snapshot =
-                            match crate::core_topology::exec_snapshot(client, context.prompt) {
-                                Ok(core_snapshot) => core_snapshot,
-                                Err(error) => {
-                                    return Ok(AdmittedToolResult::Raw {
-                                        output: error,
-                                        is_error: true,
-                                    });
-                                }
-                            };
-                        if let Some(conflict) = check_mutating_tool_root_lease_with_snapshot(
-                            context,
-                            "herdr_exec",
-                            &arguments,
-                            None,
-                            Some(&core_snapshot),
-                        ) {
+                        if let Some(conflict) =
+                            check_mutating_tool_root_lease(context, "herdr_exec", &arguments, None)
+                        {
                             conflict
                         } else {
-                            utility_exec::run_durable_for_core(
-                                &core_snapshot,
+                            utility_exec::run_durable(
+                                context.client,
+                                snapshot.as_ref(),
                                 context.exec,
                                 context.state_store,
                                 &clean,
                             )
                         }
-                    }
-                }
-                None => {
-                    if let Some(conflict) =
-                        check_mutating_tool_root_lease(context, "herdr_exec", &arguments, None)
-                    {
-                        conflict
-                    } else {
-                        utility_exec::run_durable(
-                            context.client,
-                            snapshot.as_ref(),
-                            context.exec,
-                            context.state_store,
-                            &clean,
-                        )
                     }
                 }
             }
@@ -17071,6 +17191,70 @@ fn fs_snapshot_for_backend<'a>(
         )?)),
         None => Ok(std::borrow::Cow::Borrowed(tui_snapshot)),
     }
+}
+
+fn none_topology_for_context(
+    context: &RuntimeContext<'_>,
+    operation: &str,
+) -> Result<crate::projects::ProjectTopology, Value> {
+    let config_result = match context.admitted_config {
+        Some(admitted) => admitted.read_only_config(),
+        None => crate::paths::RuntimePaths::discover().and_then(|paths| {
+            crate::config::Config::read_only_for_instance(&paths.config_file, &paths.instance)
+                .map(|(config, _)| config)
+        }),
+    };
+    let config = config_result.map_err(|error| {
+        json!({
+            "ok": false,
+            "code": "invalid_workspace_roots",
+            "operation": operation,
+            "runtime_backend": crate::config::RuntimeBackend::None.as_str(),
+            "delivery_state": "not_delivered",
+            "fallback_allowed": false,
+            "retryable": false,
+            "message": error,
+        })
+    })?;
+    crate::projects::derive_routing_for_backend(
+        crate::config::RuntimeBackend::None,
+        None,
+        &config.workspace_roots,
+    )
+    .map_err(|error| {
+        json!({
+            "ok": false,
+            "code": "invalid_workspace_roots",
+            "operation": operation,
+            "runtime_backend": crate::config::RuntimeBackend::None.as_str(),
+            "delivery_state": "not_delivered",
+            "fallback_allowed": false,
+            "retryable": false,
+            "message": error,
+        })
+    })
+}
+
+fn route_fs_git_with_topology(
+    op: &str,
+    topology: &crate::projects::ProjectTopology,
+    arguments: &Value,
+) -> Value {
+    if let Some(refusal) = crate::tcc_auth::check_protected_root_fs_request(op, arguments) {
+        return refusal;
+    }
+    let empty_snapshot = json!({});
+    let value = match op {
+        "fs_read" => fs_tools::read_with_topology(topology, arguments),
+        "fs_list" => fs_tools::list_with_topology(topology, arguments),
+        "fs_grep" => fs_tools::grep_with_topology(topology, arguments),
+        "fs_edit" => fs_mutation::edit_with_topology(&empty_snapshot, topology, arguments),
+        "fs_write" => fs_mutation::write_with_topology(&empty_snapshot, topology, arguments),
+        "fs_patch" => fs_patch::apply_with_topology(&empty_snapshot, topology, arguments),
+        "git" => git_tools::run_with_topology(topology, arguments),
+        _ => json!({"ok": false, "code": "unknown_operation", "op": op}),
+    };
+    crate::macos_permissions::map_fs_git_result(value)
 }
 
 /// Route a focused fs/git tool through the stable TCC broker when
@@ -39031,6 +39215,443 @@ mod durable_client_request_tests {
         );
 
         server.join().unwrap();
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn none_backend_workspace_roots_serves_fs_git_exec_and_matches_catalog() {
+        let root = temp_dir("none-work-main");
+        let git_root = root.join("repo");
+        let plain_root = root.join("plain");
+        std::fs::create_dir_all(&git_root).unwrap();
+        std::fs::create_dir_all(&plain_root).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&git_root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let readme = git_root.join("README.md");
+        std::fs::write(&readme, "hello nonework\n").unwrap();
+        let note = plain_root.join("note.txt");
+        std::fs::write(&note, "plain operational note\n").unwrap();
+
+        let config_path = root.join("config.json");
+        let cfg = crate::config::Config {
+            runtime_backend: crate::config::RuntimeBackend::None,
+            workspace_roots: vec![
+                git_root.to_string_lossy().into_owned(),
+                plain_root.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        };
+        std::fs::write(&config_path, cfg.render()).unwrap();
+
+        let client = HerdrClient::new(root.join("absent.sock"));
+        let cache = EventCache::from_snapshot_for_test(json!({
+            "workspaces": [], "tabs": [], "panes": [], "agents": []
+        }));
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(state_store.clone());
+        let skill = SkillService::new();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::None,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let context = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: None,
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        };
+
+        let call = |name: &str, arguments: Value| -> Value {
+            let response = tool_call(
+                &json!({"params": {"name": name, "arguments": arguments}}),
+                &context,
+            )
+            .unwrap();
+            call_body(&response)
+        };
+
+        // Git root: read/list/grep/write/edit/git status + exec_start -> exec_read + herdr_exec.
+        let read_git = call("herdr_fs_read", json!({"path": readme.to_string_lossy()}));
+        assert_eq!(read_git["ok"], true, "{read_git}");
+        assert!(
+            read_git["content"]
+                .as_str()
+                .unwrap()
+                .contains("hello nonework")
+        );
+
+        let list_git = call("herdr_fs_list", json!({"path": git_root.to_string_lossy()}));
+        assert_eq!(list_git["ok"], true, "{list_git}");
+
+        let grep_git = call(
+            "herdr_fs_grep",
+            json!({"root": git_root.to_string_lossy(), "pattern": "nonework"}),
+        );
+        assert_eq!(grep_git["ok"], true, "{grep_git}");
+        assert!(grep_git["count"].as_u64().unwrap_or(0) >= 1, "{grep_git}");
+
+        let written_path = git_root.join("created.txt");
+        let write_git = call(
+            "herdr_fs_write",
+            json!({"path": written_path.to_string_lossy(), "content": "line1\n"}),
+        );
+        assert_eq!(write_git["ok"], true, "{write_git}");
+        let edit_git = call(
+            "herdr_fs_edit",
+            json!({
+                "path": written_path.to_string_lossy(),
+                "old_string": "line1",
+                "new_string": "line2",
+                "confirm_dirty": true
+            }),
+        );
+        assert_eq!(edit_git["ok"], true, "{edit_git}");
+
+        let git_status = call(
+            "herdr_git",
+            json!({"root": git_root.to_string_lossy(), "action": "status"}),
+        );
+        assert_eq!(git_status["ok"], true, "{git_status}");
+
+        let started = call(
+            "herdr_exec_start",
+            json!({"root": git_root.to_string_lossy(), "command": "printf 'nw2-git-ok\\n'"}),
+        );
+        assert_eq!(started["ok"], true, "{started}");
+        let session_id = started["session_id"].as_str().unwrap().to_owned();
+        let mut collected = String::new();
+        for _ in 0..50 {
+            let chunk = call(
+                "herdr_exec_read",
+                json!({"session_id": session_id, "stream": "stdout", "offset": 0}),
+            );
+            assert_eq!(chunk["ok"], true, "{chunk}");
+            if let Some(text) = chunk["text"].as_str() {
+                collected.push_str(text);
+            }
+            if chunk["running"] == false {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(collected.contains("nw2-git-ok"), "{collected}");
+
+        let durable = call(
+            "herdr_exec",
+            json!({"project_root": git_root.to_string_lossy(), "command": "printf 'nw2-durable\\n'"}),
+        );
+        assert_eq!(durable["ok"], true, "{durable}");
+
+        // Plain dir: read/exec OK, git and fs_patch refused.
+        let read_plain = call("herdr_fs_read", json!({"path": note.to_string_lossy()}));
+        assert_eq!(read_plain["ok"], true, "{read_plain}");
+
+        let plain_exec = call(
+            "herdr_exec_start",
+            json!({"root": plain_root.to_string_lossy(), "command": "printf 'nw2-plain-ok\\n'"}),
+        );
+        assert_eq!(plain_exec["ok"], true, "{plain_exec}");
+        let plain_sid = plain_exec["session_id"].as_str().unwrap().to_owned();
+        let mut plain_out = String::new();
+        for _ in 0..50 {
+            let chunk = call(
+                "herdr_exec_read",
+                json!({"session_id": plain_sid, "stream": "stdout", "offset": 0}),
+            );
+            assert_eq!(chunk["ok"], true, "{chunk}");
+            if let Some(text) = chunk["text"].as_str() {
+                plain_out.push_str(text);
+            }
+            if chunk["running"] == false {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(plain_out.contains("nw2-plain-ok"), "{plain_out}");
+
+        let plain_git = call(
+            "herdr_git",
+            json!({"root": plain_root.to_string_lossy(), "action": "status"}),
+        );
+        assert_eq!(plain_git["ok"], false, "{plain_git}");
+        assert_eq!(plain_git["reason"], "outside_managed_roots", "{plain_git}");
+
+        let plain_patch = call(
+            "herdr_fs_patch",
+            json!({
+                "root": plain_root.to_string_lossy(),
+                "patch": "*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch"
+            }),
+        );
+        assert_eq!(plain_patch["ok"], false, "{plain_patch}");
+        assert_eq!(
+            plain_patch["reason"], "operational_root_mutation_unsupported",
+            "{plain_patch}"
+        );
+
+        // Capability catalog matches actual dispatch.
+        let catalog = call("herdr_methods", json!({}));
+        assert_eq!(catalog["ok"], true, "{catalog}");
+        let public_tools = catalog["public_tools"].as_array().unwrap();
+        for expected_servable in [
+            "herdr_fs_read",
+            "herdr_fs_write",
+            "herdr_git",
+            "herdr_exec",
+            "herdr_exec_start",
+            "herdr_exec_read",
+            "herdr_exec_kill",
+        ] {
+            let row = public_tools
+                .iter()
+                .find(|entry| entry["tool"] == expected_servable)
+                .unwrap();
+            assert_eq!(row["servable"], true, "{expected_servable}: {row}");
+        }
+        for expected_blocked in ["herdr_prompt", "herdr_since", "herdr_skill"] {
+            let row = public_tools
+                .iter()
+                .find(|entry| entry["tool"] == expected_blocked)
+                .unwrap();
+            assert_eq!(row["servable"], false, "{expected_blocked}: {row}");
+            assert_eq!(
+                row["required_capability"],
+                crate::runtime_adapter::TERMINAL_RUNTIME_NOT_CONFIGURED_CODE,
+                "{expected_blocked}: {row}"
+            );
+        }
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn none_backend_workspace_roots_enforces_security_gates_and_terminal_refusals() {
+        struct WriteRootsEnvGuard(Option<std::ffi::OsString>);
+        impl Drop for WriteRootsEnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(previous) => unsafe {
+                        std::env::set_var("HERDR_MCP_WRITE_ROOTS", previous);
+                    },
+                    None => unsafe {
+                        std::env::remove_var("HERDR_MCP_WRITE_ROOTS");
+                    },
+                }
+            }
+        }
+
+        let _env_guard = crate::test_env::lock();
+        let root = temp_dir("none-work-fail");
+        let git_root = root.join("repo");
+        let plain_root = root.join("plain");
+        let outside_root = root.join("outside");
+        std::fs::create_dir_all(&git_root).unwrap();
+        std::fs::create_dir_all(&plain_root).unwrap();
+        std::fs::create_dir_all(&outside_root).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&git_root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let outside_file = outside_root.join("secret.txt");
+        std::fs::write(&outside_file, "outside\n").unwrap();
+
+        let config_path = root.join("config.json");
+        let cfg = crate::config::Config {
+            runtime_backend: crate::config::RuntimeBackend::None,
+            workspace_roots: vec![
+                git_root.to_string_lossy().into_owned(),
+                plain_root.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        };
+        std::fs::write(&config_path, cfg.render()).unwrap();
+
+        let client = HerdrClient::new(root.join("absent.sock"));
+        let cache = EventCache::from_snapshot_for_test(json!({
+            "workspaces": [], "tabs": [], "panes": [], "agents": []
+        }));
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&root, "state").unwrap()));
+        let prompt = PromptRegistry::with_store(state_store.clone());
+        let skill = SkillService::new();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::None,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let context = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: None,
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+        };
+
+        let call = |name: &str, arguments: Value| -> Value {
+            let response = tool_call(
+                &json!({"params": {"name": name, "arguments": arguments}}),
+                &context,
+            )
+            .unwrap();
+            call_body(&response)
+        };
+
+        // 1. Outside configured roots -> outside_managed_roots.
+        let outside_read = call(
+            "herdr_fs_read",
+            json!({"path": outside_file.to_string_lossy()}),
+        );
+        assert_eq!(outside_read["ok"], false, "{outside_read}");
+        assert_eq!(
+            outside_read["reason"], "outside_managed_roots",
+            "{outside_read}"
+        );
+
+        // 2. HERDR_MCP_READONLY=1 -> readonly_mode.
+        {
+            let _ro = crate::test_env::readonly(true);
+            let ro_write = call(
+                "herdr_fs_write",
+                json!({"path": git_root.join("ro.txt").to_string_lossy(), "content": "x"}),
+            );
+            assert_eq!(ro_write["ok"], false, "{ro_write}");
+            assert_eq!(ro_write["reason"], "readonly_mode", "{ro_write}");
+
+            let ro_exec = call(
+                "herdr_exec_start",
+                json!({"root": git_root.to_string_lossy(), "command": "echo hi"}),
+            );
+            assert_eq!(ro_exec["ok"], false, "{ro_exec}");
+            assert_eq!(ro_exec["reason"], "readonly_mode", "{ro_exec}");
+        }
+
+        // 3. Outside HERDR_MCP_WRITE_ROOTS -> root_not_whitelisted.
+        {
+            let _guard = WriteRootsEnvGuard(std::env::var_os("HERDR_MCP_WRITE_ROOTS"));
+            unsafe {
+                std::env::set_var("HERDR_MCP_WRITE_ROOTS", plain_root.as_os_str());
+            }
+            let blocked_write = call(
+                "herdr_fs_write",
+                json!({"path": git_root.join("wl.txt").to_string_lossy(), "content": "x"}),
+            );
+            assert_eq!(blocked_write["ok"], false, "{blocked_write}");
+            assert_eq!(
+                blocked_write["reason"], "root_not_whitelisted",
+                "{blocked_write}"
+            );
+
+            let blocked_exec = call(
+                "herdr_exec_start",
+                json!({"root": git_root.to_string_lossy(), "command": "echo hi"}),
+            );
+            assert_eq!(blocked_exec["ok"], false, "{blocked_exec}");
+            assert_eq!(
+                blocked_exec["reason"], "root_not_whitelisted",
+                "{blocked_exec}"
+            );
+        }
+
+        // 4. Foreign / missing exec session fails closed.
+        let missing_read = call("herdr_exec_read", json!({"session_id": "foreign-sess-1"}));
+        assert_eq!(missing_read["ok"], false, "{missing_read}");
+        let missing_kill = call("herdr_exec_kill", json!({"session_id": "foreign-sess-1"}));
+        assert_eq!(missing_kill["ok"], false, "{missing_kill}");
+
+        // 5. Terminal / agent / exec.wait / unknown raw RPC stay terminal_runtime_not_configured.
+        for (tool, args) in [
+            ("herdr_prompt", json!({"target": "pi", "text": "hi"})),
+            ("herdr_since", json!({})),
+            (
+                "herdr_call",
+                json!({"method": "herdr_mcp.terminal.list", "params": {}}),
+            ),
+            (
+                "herdr_call",
+                json!({"method": "herdr_mcp.agent.task.dispatch", "params": {}}),
+            ),
+            (
+                "herdr_call",
+                json!({"method": "herdr_mcp.exec.wait", "params": {"session_id": "x"}}),
+            ),
+            (
+                "herdr_call",
+                json!({"method": "herdr_mcp.core.status", "params": {}}),
+            ),
+            ("herdr_call", json!({"method": "pane.read", "params": {}})),
+        ] {
+            let refused = call(tool, args);
+            assert_eq!(refused["ok"], false, "{tool}: {refused}");
+            assert_eq!(
+                refused["code"],
+                crate::runtime_adapter::TERMINAL_RUNTIME_NOT_CONFIGURED_CODE,
+                "{tool}: {refused}"
+            );
+        }
+
         std::fs::remove_dir_all(&root).ok();
     }
 }

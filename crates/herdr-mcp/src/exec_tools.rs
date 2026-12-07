@@ -65,6 +65,44 @@ fn core_protected_root_start_error(root: &Path, command: &str) -> Value {
     result
 }
 
+/// Pre-launch refusal when a `none`-backend `herdr_exec_start` request targets
+/// a macOS TCC-protected root. Never launches a session or touches TCC.
+pub fn none_protected_root_refusal(args: &Value) -> Option<Value> {
+    let root = args
+        .get("root")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())?;
+    if !crate::macos_permissions::project_path_needs_protected_transport(Path::new(root)) {
+        return None;
+    }
+    let command = args
+        .get("command")
+        .and_then(Value::as_str)
+        .or_else(|| args.get("program").and_then(Value::as_str))
+        .unwrap_or_default();
+    Some(none_protected_root_start_error(Path::new(root), command))
+}
+
+fn none_protected_root_start_error(root: &Path, command: &str) -> Value {
+    let mut result = json!({
+        "ok": false,
+        "code": "none_protected_root_exec_unsupported",
+        "operation": "herdr_exec_start",
+        "runtime_backend": "none",
+        "root": root.to_string_lossy(),
+        "command": command,
+        "delivery_state": "not_delivered",
+        "fallback_allowed": false,
+        "retryable": false,
+        "message": "protected (macOS TCC) root exec sessions are refused under runtime.backend=none; no session was started",
+    });
+    if let Some(object) = result.as_object_mut() {
+        crate::exec_evidence::insert_control_plane_rejection(object);
+    }
+    result
+}
+
 fn single_host_protected_root_start_error(root: &Path, command: &str) -> Value {
     let mut result = json!({
         "ok": false,
@@ -89,7 +127,14 @@ pub fn start(
     registry: &ExecRegistry,
     args: &Value,
 ) -> Value {
-    start_with_mode(Some(client), snapshot, registry, args)
+    start_with_mode_and_topology(
+        crate::config::RuntimeBackend::Tui,
+        Some(client),
+        snapshot,
+        None,
+        registry,
+        args,
+    )
 }
 
 /// Core-mode `herdr_exec_start`: validates the root against Core's proven
@@ -97,12 +142,51 @@ pub fn start(
 /// (macOS TCC) roots are refused pre-launch; TUI pane transport and `hc`
 /// `terminal.run` are never reachable.
 pub fn start_core(snapshot: &Value, registry: &ExecRegistry, args: &Value) -> Value {
-    start_with_mode(None, snapshot, registry, args)
+    start_with_mode_and_topology(
+        crate::config::RuntimeBackend::HerdrCore,
+        None,
+        snapshot,
+        None,
+        registry,
+        args,
+    )
 }
 
-fn start_with_mode(
+/// `none`-backend `herdr_exec_start`: validates the root against the configured
+/// `workspace_roots` topology and runs exclusively through native
+/// `ExecRegistry`. Protected (macOS TCC) roots are refused pre-launch.
+pub fn start_none(
+    topology: &projects::ProjectTopology,
+    registry: &ExecRegistry,
+    args: &Value,
+) -> Value {
+    start_with_mode_and_topology(
+        crate::config::RuntimeBackend::None,
+        None,
+        &json!({}),
+        Some(topology),
+        registry,
+        args,
+    )
+}
+
+fn protected_start_error_for_backend(
+    backend: crate::config::RuntimeBackend,
+    root: &Path,
+    command: &str,
+) -> Value {
+    match backend {
+        crate::config::RuntimeBackend::HerdrCore => core_protected_root_start_error(root, command),
+        crate::config::RuntimeBackend::None => none_protected_root_start_error(root, command),
+        crate::config::RuntimeBackend::Tui => single_host_protected_root_start_error(root, command),
+    }
+}
+
+fn start_with_mode_and_topology(
+    backend: crate::config::RuntimeBackend,
     client: Option<&HerdrClient>,
     snapshot: &Value,
+    topology_override: Option<&projects::ProjectTopology>,
     registry: &ExecRegistry,
     args: &Value,
 ) -> Value {
@@ -121,17 +205,21 @@ fn start_with_mode(
     let rendered = invocation.rendered();
     let protected_root =
         crate::macos_permissions::project_path_needs_protected_transport(Path::new(root));
-    if protected_root && client.is_none() {
-        return core_protected_root_start_error(Path::new(root), &rendered);
+    if protected_root && (client.is_none() || crate::tcc_broker::in_process_readonly_enabled()) {
+        return protected_start_error_for_backend(backend, Path::new(root), &rendered);
     }
-    if protected_root && crate::tcc_broker::in_process_readonly_enabled() {
-        return single_host_protected_root_start_error(Path::new(root), &rendered);
-    }
-    let topology = projects::derive_routing(snapshot);
+    let derived_topology;
+    let topology = match topology_override {
+        Some(topology) => topology,
+        None => {
+            derived_topology = projects::derive_routing(snapshot);
+            &derived_topology
+        }
+    };
     let managed = match if protected_root {
-        fs_security::validate_exact_validated_root_with_topology(&topology, root)
+        fs_security::validate_exact_validated_root_with_topology(topology, root)
     } else {
-        fs_security::validate_existing_validated_with_topology(&topology, root)
+        fs_security::validate_existing_validated_with_topology(topology, root)
     } {
         Ok(value) => value,
         Err(error) => return error,
@@ -153,24 +241,20 @@ fn start_with_mode(
             && (crate::macos_permissions::project_path_needs_protected_transport(&managed.real)
                 || crate::macos_permissions::project_path_needs_protected_transport(&managed.root))
         {
-            return if client.is_none() {
-                core_protected_root_start_error(&managed.root, &rendered)
-            } else {
-                single_host_protected_root_start_error(&managed.root, &rendered)
-            };
+            return protected_start_error_for_backend(backend, &managed.root, &rendered);
         }
     }
     let working =
-        match mutation::check_with_topology(snapshot, &topology, &managed.root, confirm_busy) {
+        match mutation::check_with_topology(snapshot, topology, &managed.root, confirm_busy) {
             Ok(value) => value,
             Err(error) => return error,
         };
-    let workspace_id = projects::workspaces_for_root(&topology, &managed.root)
+    let workspace_id = projects::workspaces_for_root(topology, &managed.root)
         .into_iter()
         .next();
     let mut result = if protected_root {
         let Some(client) = client else {
-            return core_protected_root_start_error(&managed.root, &rendered);
+            return protected_start_error_for_backend(backend, &managed.root, &rendered);
         };
         if crate::tcc_broker::in_process_readonly_enabled() {
             return single_host_protected_root_start_error(&managed.root, &rendered);
