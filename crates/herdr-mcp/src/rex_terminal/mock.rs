@@ -102,7 +102,19 @@ impl MockServer {
     pub async fn start(configure: impl FnOnce(&Path) -> MockBehavior) -> Self {
         let dir = fresh_mock_dir();
         std::fs::create_dir_all(&dir).expect("mock dir");
-        let socket_path = dir.join("sock");
+        Self::start_at(dir.join("sock"), configure).await
+    }
+
+    /// Bind at an explicit socket path (e.g. a documented default-path fixture).
+    pub async fn start_at(
+        socket_path: PathBuf,
+        configure: impl FnOnce(&Path) -> MockBehavior,
+    ) -> Self {
+        let dir = socket_path
+            .parent()
+            .expect("mock socket parent")
+            .to_path_buf();
+        std::fs::create_dir_all(&dir).expect("mock dir");
         let behavior = configure(&socket_path);
         let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind mock socket");
         let received = behavior.received.clone();
