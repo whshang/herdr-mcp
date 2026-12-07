@@ -16,9 +16,10 @@
 
 use super::{
     AppState, MAX_REQUEST_BYTES, McpActivityRecord, REQUEST_ID_HEADER, admitted_backend_gate,
-    admitted_backend_is_core, attach_runtime_generation_header, caller_mutation_lease_headers,
-    constant_time_eq, epoch_ms, expected_runtime_identity_fence, is_stateless_client,
-    json_response, json_response_with_session, session_id, sse_response, wants_sse,
+    admitted_backend_is_core, admitted_backend_is_none, attach_runtime_generation_header,
+    caller_mutation_lease_headers, constant_time_eq, epoch_ms, expected_runtime_identity_fence,
+    is_stateless_client, json_response, json_response_with_session, session_id, sse_response,
+    wants_sse,
 };
 use crate::config::{TailnetConfig, normalize_device_id};
 use crate::mcp::{self, RuntimeContext};
@@ -973,6 +974,15 @@ async fn delete_tailnet_mcp(
             Value::Null,
         );
     }
+    if admitted_backend_is_none(&state.app) {
+        return tailnet_error_response(
+            StatusCode::CONFLICT,
+            -32002,
+            "tailnet_none_backend_unsupported",
+            "tailnet direct listener supports TUI backend only",
+            Value::Null,
+        );
+    }
     let token = match extract_and_validate_tailnet_bearer(
         &headers,
         &state.expected_host,
@@ -1124,6 +1134,15 @@ async fn post_tailnet_mcp(
             StatusCode::CONFLICT,
             -32002,
             "tailnet_core_backend_unsupported",
+            "tailnet direct listener supports TUI backend only",
+            Value::Null,
+        );
+    }
+    if admitted_backend_is_none(&state.app) {
+        return tailnet_error_response(
+            StatusCode::CONFLICT,
+            -32002,
+            "tailnet_none_backend_unsupported",
             "tailnet direct listener supports TUI backend only",
             Value::Null,
         );

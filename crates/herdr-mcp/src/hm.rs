@@ -993,8 +993,17 @@ impl HmLocalCoreContext {
             || config.runtime_herdr_core_socket.is_some();
         let backend_selection =
             runtime_adapter::resolve_backend_selection_with_env(Some(&config), explicit, &env).ok();
-        let core_config = resolve_builtin_core_config(&config);
-        let tui_config = resolve_builtin_tui_config();
+        let (core_config, tui_config) = if backend_selection
+            .as_ref()
+            .is_some_and(|sel| sel.backend == RuntimeBackend::None)
+        {
+            (CoreEndpointConfig::Disabled, TuiEndpointConfig::Disabled)
+        } else {
+            (
+                resolve_builtin_core_config(&config),
+                resolve_builtin_tui_config(),
+            )
+        };
         let cross_device_config = CrossDeviceClientConfig::from_paths_and_config(&paths, &config);
         let cross_device_tailnet = cross_device_config
             .as_ref()
@@ -4043,6 +4052,13 @@ fn handle_status(
         .is_some_and(|sel| sel.backend == RuntimeBackend::Tui)
     {
         return daily::handle_local_tui_status(format, ctx);
+    }
+    if ctx
+        .backend_selection
+        .as_ref()
+        .is_some_and(|sel| sel.backend == RuntimeBackend::None)
+    {
+        return daily::handle_local_none_status(format, ctx);
     }
 
     let socket_path =

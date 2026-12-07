@@ -203,7 +203,7 @@ pub fn resolve_backend_selection_with_env(
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(format!(
-                "{RUNTIME_BACKEND_ENV} is empty; set 'tui' or 'herdr-core', or unset it"
+                "{RUNTIME_BACKEND_ENV} is empty; set 'tui', 'herdr-core', or 'none', or unset it"
             ));
         }
         (RuntimeBackend::parse_explicit(trimmed)?, "env")
@@ -220,6 +220,8 @@ pub fn resolve_backend_selection_with_env(
 
     let herdr_core_socket = if backend == RuntimeBackend::HerdrCore {
         Some(resolve_herdr_core_socket_path(config, env)?)
+    } else if backend == RuntimeBackend::None {
+        None
     } else {
         config
             .and_then(|cfg| cfg.runtime_herdr_core_socket.as_deref())
@@ -1192,19 +1194,22 @@ pub(crate) fn parse_hello_result(raw: &Value) -> Result<HerdrCoreHello, HerdrCor
 pub enum PublicToolRoute {
     Tui(RuntimeBackendSelection),
     HerdrCore(HerdrCoreClient, RuntimeBackendSelection),
+    None(RuntimeBackendSelection),
 }
 
 impl PublicToolRoute {
     pub fn herdr_core_client(&self) -> Option<&HerdrCoreClient> {
         match self {
-            Self::Tui(_) => None,
+            Self::Tui(_) | Self::None(_) => None,
             Self::HerdrCore(client, _) => Some(client),
         }
     }
 
     pub fn selection(&self) -> &RuntimeBackendSelection {
         match self {
-            Self::Tui(selection) | Self::HerdrCore(_, selection) => selection,
+            Self::Tui(selection) | Self::HerdrCore(_, selection) | Self::None(selection) => {
+                selection
+            }
         }
     }
 }
@@ -1541,6 +1546,13 @@ fn public_tool_route_for_selection(
 ) -> Result<PublicToolRoute, Value> {
     match selection.backend {
         RuntimeBackend::Tui => Ok(PublicToolRoute::Tui(selection.clone())),
+        RuntimeBackend::None => {
+            if matches!(tool_name, "herdr_inspect" | "herdr_methods" | "herdr_call") {
+                Ok(PublicToolRoute::None(selection.clone()))
+            } else {
+                Err(terminal_runtime_not_configured_error(tool_name))
+            }
+        }
         RuntimeBackend::HerdrCore => {
             let Some(socket_path) = selection.herdr_core_socket.as_deref() else {
                 return Err(json!({
@@ -1833,6 +1845,167 @@ pub fn herdr_core_unsupported(operation: &str, required_capability: &str, messag
     })
 }
 
+/// Stable refusal code when `runtime.backend` is `none` and a caller invokes a
+/// pane/workspace/agent/PTY operation.
+pub const TERMINAL_RUNTIME_NOT_CONFIGURED_CODE: &str = "terminal_runtime_not_configured";
+
+pub fn terminal_runtime_not_configured_error(operation: &str) -> Value {
+    json!({
+        "ok": false,
+        "code": TERMINAL_RUNTIME_NOT_CONFIGURED_CODE,
+        "operation": operation,
+        "runtime_backend": RuntimeBackend::None.as_str(),
+        "delivery_state": "not_delivered",
+        "fallback_allowed": false,
+        "retryable": false,
+        "message": "No terminal runtime is configured. Install Herdr and set runtime.backend=tui, or configure herdr-core explicitly.",
+    })
+}
+
+/// Local methods whose implementation genuinely depends on a live Herdr TUI
+/// runtime (pane/session/exec/snapshot topology).
+///
+/// Shared by `method_requires_terminal_runtime` (`none` backend refusal) and
+/// `herdr_core_local_method_refusal` (`herdr-core` `tui_backend_isolation`).
+pub fn method_requires_tui_runtime(normalized: &str) -> bool {
+    normalized.starts_with("herdr_mcp.agent.task.")
+        || matches!(
+            normalized,
+            crate::codex_history::RESUME_METHOD
+                | crate::codex_history::LIST_METHOD
+                | crate::codex_history::READ_METHOD
+                | crate::progressive_skills::EXEC_WAIT_METHOD
+                | crate::progressive_skills::WORK_PICKUP_METHOD
+                | "artifact.import"
+                | crate::progressive_skills::GITHUB_STATUS_METHOD
+                | crate::progressive_skills::CLEANUP_PREVIEW_METHOD
+        )
+}
+
+/// Positive classification: returns `true` iff `herdr_call` for `method`
+/// requires a configured terminal runtime (`tui` or `herdr-core`).
+///
+/// Non-local methods (outside `herdr_mcp.*`, `continuity.*`, `work_memory.*`,
+/// `artifact.*`) are raw Herdr TUI/Core RPCs and require a terminal runtime.
+/// Within local namespaces, TUI-dependent methods
+/// (`method_requires_tui_runtime`), `herdr_mcp.core.*`, and
+/// `herdr_mcp.terminal.*` require a terminal runtime.
+pub fn method_requires_terminal_runtime(method: &str) -> bool {
+    let normalized = method.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return true;
+    }
+    if method_requires_tui_runtime(&normalized)
+        || normalized.starts_with("herdr_mcp.core.")
+        || crate::progressive_skills::is_terminal_namespace_method(&normalized)
+    {
+        return true;
+    }
+    !(normalized.starts_with("herdr_mcp.")
+        || normalized.starts_with("continuity.")
+        || normalized.starts_with("work_memory.")
+        || normalized.starts_with("artifact."))
+}
+
+/// Returns true only when `terminals` has registered tmux/rex endpoints AND
+/// `params` explicitly points to one of them (never implicit/bare fallback).
+pub fn explicit_registered_tmux_or_rex_target(
+    terminals: &crate::config::TerminalsConfig,
+    params: &Value,
+) -> bool {
+    if terminals.tmux.is_empty() && terminals.rex.is_empty() {
+        return false;
+    }
+    let Some(object) = params.as_object() else {
+        return false;
+    };
+    if let Some(alias) = object
+        .get("backend_instance")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return terminals.tmux.contains_key(alias) || terminals.rex.contains_key(alias);
+    }
+    if let Some(target) = object.get("target").and_then(Value::as_str).map(str::trim) {
+        if target.starts_with("tmux:") {
+            return !terminals.tmux.is_empty();
+        }
+        if target.starts_with("rex:") {
+            return !terminals.rex.is_empty();
+        }
+    }
+    if let Some(terminal_ref) = object
+        .get("terminal_ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        if terminal_ref.starts_with("tmux_ref_v1|") {
+            return !terminals.tmux.is_empty();
+        }
+        if terminal_ref.starts_with("rex_ref_v1|") {
+            return !terminals.rex.is_empty();
+        }
+    }
+    false
+}
+
+/// Chokepoint for `herdr_call` methods under `RuntimeBackend::None`.
+pub fn check_none_herdr_call_method(
+    method: &str,
+    params: &Value,
+    terminals: Option<&crate::config::TerminalsConfig>,
+) -> Result<(), Value> {
+    if !method_requires_terminal_runtime(method) {
+        return Ok(());
+    }
+    if crate::progressive_skills::is_terminal_readonly_method(method)
+        && let Some(terminals) = terminals
+        && explicit_registered_tmux_or_rex_target(terminals, params)
+    {
+        return Ok(());
+    }
+    Err(terminal_runtime_not_configured_error(method))
+}
+
+/// `herdr_methods` under `none`: local non-pane registry only, never invoking
+/// Herdr CLI or Core socket.
+pub fn none_backend_methods(query: &str) -> Value {
+    let methods: Vec<Value> = crate::progressive_skills::local_method_schemas(query)
+        .into_iter()
+        .map(|mut schema| {
+            let servable = schema
+                .get("method")
+                .and_then(Value::as_str)
+                .is_some_and(|method| {
+                    !method_requires_terminal_runtime(method)
+                        || crate::progressive_skills::is_terminal_readonly_method(method)
+                });
+            if let Some(object) = schema.as_object_mut() {
+                object.insert("route".to_owned(), json!("workstation_local"));
+                object.insert("servable".to_owned(), json!(servable));
+                object.insert("blocked_on_backend".to_owned(), json!(!servable));
+                if !servable {
+                    object.insert(
+                        "required_capability".to_owned(),
+                        json!(TERMINAL_RUNTIME_NOT_CONFIGURED_CODE),
+                    );
+                }
+            }
+            schema
+        })
+        .collect();
+    json!({
+        "ok": true,
+        "count": methods.len(),
+        "methods": methods,
+        "source": "herdr_mcp_local_registry",
+        "local_method_source": "herdr_mcp_local_registry",
+        "runtime_backend": RuntimeBackend::None.as_str(),
+        "terminal": "not_configured",
+    })
+}
+
 /// Stable refusal code for a request that reached a runtime whose live backend
 /// selection no longer matches the selection it admitted at startup (#768).
 pub const INVALID_RUNTIME_BACKEND_CODE: &str = "invalid_runtime_backend";
@@ -1863,21 +2036,16 @@ pub fn herdr_core_local_method_refusal(method: &str) -> Option<(&'static str, &'
             "herdr_mcp.text.write cannot run locally while the herdr-core backend is selected",
         ));
     }
-    if normalized.starts_with("herdr_mcp.agent.task.")
+    // Shared TUI-runtime classifier plus the four snapshot-adjacent local
+    // helpers (`skill.*`, `planning.advise`) that `herdr-core` keeps fenced
+    // under `tui_backend_isolation` to preserve herdr-core observable behavior.
+    if method_requires_tui_runtime(&normalized)
         || matches!(
             normalized.as_str(),
-            crate::codex_history::RESUME_METHOD
-                | crate::codex_history::LIST_METHOD
-                | crate::codex_history::READ_METHOD
-                | crate::progressive_skills::EXEC_WAIT_METHOD
-                | crate::progressive_skills::WORK_PICKUP_METHOD
-                | "artifact.import"
-                | "herdr_mcp.skill.list"
-                | "herdr_mcp.skill.describe"
-                | "herdr_mcp.skill.load"
-                | "herdr_mcp.planning.advise"
-                | "herdr_mcp.github.status"
-                | "herdr_mcp.cleanup.preview"
+            crate::progressive_skills::LOCAL_LIST_METHOD
+                | crate::progressive_skills::LOCAL_DESCRIBE_METHOD
+                | crate::progressive_skills::LOCAL_LOAD_METHOD
+                | crate::progressive_skills::PLANNING_ADVISE_METHOD
         )
     {
         return Some((
@@ -3841,6 +4009,11 @@ pub fn doctor_report_json_with_admission(
                     object.insert("drift_message".to_owned(), json!(message));
                 }
             }
+            if selection.backend == RuntimeBackend::None
+                && let Some(obj) = base.as_object_mut()
+            {
+                obj.insert("terminal".to_owned(), json!("not_configured"));
+            }
             if selection.backend == RuntimeBackend::HerdrCore
                 && let Some(socket_path) = selection.herdr_core_socket.as_deref()
             {
@@ -4764,6 +4937,183 @@ mod tests {
         };
         let err = resolve_backend_selection_with_env(None, false, &bad_env).unwrap_err();
         assert!(err.contains("no fallback"));
+    }
+
+    #[test]
+    fn none_backend_round_trip_and_pane_calls_fail_closed_without_touching_backends() {
+        let instance = crate::instance::InstanceId::default_instance();
+        let fresh_no_herdr = Config::fresh_default_for_instance(&instance, false);
+        assert_eq!(fresh_no_herdr.runtime_backend, RuntimeBackend::None);
+        let rendered = fresh_no_herdr.render();
+        assert!(
+            rendered.contains("\"backend\": \"none\""),
+            "none must persist in config JSON: {rendered}"
+        );
+
+        let fresh_with_herdr = Config::fresh_default_for_instance(&instance, true);
+        assert_eq!(fresh_with_herdr.runtime_backend, RuntimeBackend::Tui);
+        assert_eq!(
+            RuntimeBackend::parse_explicit("none").unwrap(),
+            RuntimeBackend::None
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "herdr-none-roundtrip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg_path = root.join("config.json");
+        fresh_no_herdr.save(&cfg_path).unwrap();
+        let reloaded = Config::load_for_instance(&cfg_path, &instance).unwrap();
+        assert_eq!(reloaded.runtime_backend, RuntimeBackend::None);
+
+        let omitted_path = root.join("omitted.json");
+        std::fs::write(&omitted_path, r#"{"runtime":{"port":8772}}"#).unwrap();
+        let omitted = Config::load_for_instance(&omitted_path, &instance).unwrap();
+        assert_eq!(omitted.runtime_backend, RuntimeBackend::Tui);
+
+        let selection =
+            resolve_backend_selection_with_env(Some(&reloaded), true, &EnvOverrides::default())
+                .unwrap();
+        assert_eq!(selection.backend, RuntimeBackend::None);
+        assert_eq!(selection.source, "config");
+        assert_eq!(selection.herdr_core_socket, None);
+
+        for pane_tool in ["herdr_prompt", "herdr_exec", "herdr_fs_read", "herdr_since"] {
+            let err = match public_tool_route_for_selection(pane_tool, &selection, None) {
+                Err(err) => err,
+                Ok(_) => panic!("{pane_tool} must fail closed under none"),
+            };
+            assert_eq!(err["ok"], false);
+            assert_eq!(err["code"], TERMINAL_RUNTIME_NOT_CONFIGURED_CODE);
+            assert_eq!(err["runtime_backend"], "none");
+            assert_eq!(err["delivery_state"], "not_delivered");
+            assert_eq!(err["fallback_allowed"], false);
+            assert_eq!(err["retryable"], false);
+            let msg = err["message"].as_str().unwrap_or("");
+            assert!(msg.contains("tui") && msg.contains("herdr-core"), "{msg}");
+        }
+
+        assert!(matches!(
+            public_tool_route_for_selection("herdr_inspect", &selection, None),
+            Ok(PublicToolRoute::None(_))
+        ));
+        assert!(matches!(
+            public_tool_route_for_selection("herdr_call", &selection, None),
+            Ok(PublicToolRoute::None(_))
+        ));
+
+        let mut terminals = crate::config::TerminalsConfig::default();
+        terminals
+            .tmux
+            .insert("work".to_owned(), "/tmp/fake-tmux.sock".to_owned());
+        for allowed in [
+            "continuity.resume",
+            "work_memory.search",
+            "herdr_mcp.browser_session.inspect",
+            "herdr_mcp.skill.list",
+            "herdr_mcp.skill.describe",
+            "herdr_mcp.skill.load",
+            "herdr_mcp.planning.advise",
+            "herdr_mcp.agent.closeout.advise",
+            "herdr_mcp.agent.attention.advise",
+            "herdr_mcp.validation.advise",
+            "herdr_mcp.text.write",
+            "herdr_mcp.text.read",
+            "artifact.list",
+            "artifact.info",
+        ] {
+            assert!(
+                check_none_herdr_call_method(allowed, &json!({}), None).is_ok(),
+                "expected {allowed} to be allowed under none"
+            );
+        }
+        assert!(
+            check_none_herdr_call_method(
+                "herdr_mcp.terminal.list",
+                &json!({"backend_instance": "work"}),
+                Some(&terminals),
+            )
+            .is_ok()
+        );
+        for refused in [
+            ("pane.read", json!({})),
+            ("herdr_mcp.core.status", json!({})),
+            ("herdr_mcp.agent.task.dispatch", json!({})),
+            ("herdr_mcp.exec.wait", json!({})),
+            ("work.pickup", json!({})),
+            ("artifact.import", json!({})),
+            ("herdr_mcp.codex_session.list", json!({})),
+            ("herdr_mcp.github.status", json!({})),
+            ("herdr_mcp.cleanup.preview", json!({})),
+            ("herdr_mcp.terminal.list", json!({})),
+            (
+                "herdr_mcp.terminal.list",
+                json!({"backend_instance": "tui"}),
+            ),
+            (
+                "herdr_mcp.terminal.run",
+                json!({"backend_instance": "work"}),
+            ),
+        ] {
+            let err = check_none_herdr_call_method(refused.0, &refused.1, Some(&terminals))
+                .expect_err(&format!("expected refusal for {}", refused.0));
+            assert_eq!(err["code"], TERMINAL_RUNTIME_NOT_CONFIGURED_CODE);
+            assert_eq!(err["runtime_backend"], "none");
+            assert_eq!(err["delivery_state"], "not_delivered");
+            assert_eq!(err["fallback_allowed"], false);
+        }
+
+        let none_methods = none_backend_methods("");
+        let none_rows = none_methods["methods"].as_array().unwrap();
+        for servable_method in [
+            "herdr_mcp.skill.list",
+            "herdr_mcp.skill.describe",
+            "herdr_mcp.skill.load",
+            "herdr_mcp.planning.advise",
+            "herdr_mcp.agent.closeout.advise",
+            "herdr_mcp.agent.attention.advise",
+            "herdr_mcp.validation.advise",
+            "herdr_mcp.text.write",
+        ] {
+            let row = none_rows
+                .iter()
+                .find(|entry| entry["method"] == servable_method)
+                .unwrap_or_else(|| panic!("missing {servable_method} in none_backend_methods"));
+            assert_eq!(row["servable"], true, "{servable_method}: {row}");
+            assert_eq!(row["blocked_on_backend"], false, "{servable_method}: {row}");
+        }
+        assert_eq!(
+            herdr_core_local_method_refusal("herdr_mcp.text.write").map(|(cap, _)| cap),
+            Some("public_tool_policy_parity")
+        );
+        assert_eq!(
+            herdr_core_local_method_refusal("herdr_mcp.skill.list").map(|(cap, _)| cap),
+            Some("tui_backend_isolation")
+        );
+        assert_eq!(
+            herdr_core_local_method_refusal("herdr_mcp.agent.closeout.advise"),
+            None
+        );
+
+        let inspect = crate::inspect::inspect_core_with_selection(
+            &crate::herdr::HerdrClient::detached(),
+            None,
+            &selection,
+        );
+        assert_eq!(inspect["ok"], true);
+        assert_eq!(inspect["runtime_backend"]["selected"], "none");
+        assert_eq!(inspect["terminal"], "not_configured");
+        assert!(
+            !crate::mcp_http::CandidateWorkerPlan::for_backend(RuntimeBackend::None)
+                .starts_tui_workers()
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

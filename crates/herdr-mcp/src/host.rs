@@ -508,7 +508,7 @@ where
 }
 
 fn should_allow_supervisor_spawn_herdr(paths: &RuntimePaths, backend: RuntimeBackend) -> bool {
-    if backend == RuntimeBackend::HerdrCore {
+    if backend != RuntimeBackend::Tui {
         return false;
     }
     if paths.instance.is_named() {

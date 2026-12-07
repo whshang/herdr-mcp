@@ -60,6 +60,7 @@ pub(super) fn hm_unix_now_ms() -> i64 {
 fn backend_label(ctx: &HmLocalCoreContext) -> &'static str {
     match ctx.backend_selection.as_ref().map(|s| s.backend) {
         Some(RuntimeBackend::Tui) => "tui",
+        Some(RuntimeBackend::None) => "none",
         Some(RuntimeBackend::HerdrCore) | None => "herdr-core",
     }
 }
@@ -307,6 +308,18 @@ fn acquire_fs_snapshot(
     store: &StateStore,
     fmt: OutputFormat,
 ) -> Result<(Value, &'static str), HmResponse> {
+    if ctx
+        .backend_selection
+        .as_ref()
+        .is_some_and(|s| s.backend == RuntimeBackend::None)
+    {
+        return Err(project_tool_response(
+            cmd,
+            Some(path),
+            runtime_adapter::terminal_runtime_not_configured_error(cmd),
+            fmt,
+        ));
+    }
     if ctx
         .backend_selection
         .as_ref()
@@ -819,6 +832,21 @@ fn run_agent_dispatch(
         fmt,
     )?;
 
+    if ctx
+        .backend_selection
+        .as_ref()
+        .is_some_and(|sel| sel.backend == RuntimeBackend::None)
+    {
+        return Ok(project_tool_response(
+            "agent dispatch",
+            Some(&parsed.local),
+            runtime_adapter::terminal_runtime_not_configured_error(
+                prompt::AGENT_TASK_DISPATCH_METHOD,
+            ),
+            fmt,
+        ));
+    }
+
     // Core local-method refusal MUST happen before any business RPC (H1-design §4/§6).
     if ctx
         .backend_selection
@@ -1237,6 +1265,29 @@ pub(super) fn enrich_local_core_status_fields(raw: &mut Value, ctx: &HmLocalCore
     } else {
         raw["ready"] = json!(false);
     }
+}
+
+pub(super) fn handle_local_none_status(fmt: OutputFormat, ctx: &HmLocalCoreContext) -> HmResponse {
+    if let Err(resp) = ensure_local_config_loaded("status", None, ctx, fmt) {
+        return resp;
+    }
+    let ov = local_status_overlay(ctx);
+    let raw = json!({
+        "ok": true,
+        "runtime": "none",
+        "terminal": "not_configured",
+        "fallback_allowed": false,
+        "runtime_version": crate::runtime_meta::runtime_version(),
+        "runtime_channel": crate::runtime_meta::runtime_channel(),
+        "active_runtime_generation": ov.active_generation,
+        "backend_status_line": ov.backend_status_line,
+        "tcc_status": ov.tcc_status,
+        "tcc_verified": ov.tcc_verified,
+        "pending_authorizations": !ov.tcc_verified,
+        "link_health": ov.link_health,
+        "ready": ov.from_live && ov.tcc_verified && !ov.drifted && ov.link_health == "healthy",
+    });
+    project_tool_response("status", None, sanitize_context_sockets(raw, ctx), fmt)
 }
 
 pub(super) fn handle_local_tui_status(fmt: OutputFormat, ctx: &HmLocalCoreContext) -> HmResponse {
@@ -1879,6 +1930,20 @@ fn run_events(
             "events",
             Some(&target_device.device_id),
             raw,
+            fmt,
+        ));
+    }
+
+    if ctx
+        .backend_selection
+        .as_ref()
+        .is_some_and(|sel| sel.backend == RuntimeBackend::None)
+        && ctx.daily.local_mcp_override.is_none()
+    {
+        return Ok(project_tool_response(
+            "events",
+            None,
+            runtime_adapter::terminal_runtime_not_configured_error("herdr_since"),
             fmt,
         ));
     }
