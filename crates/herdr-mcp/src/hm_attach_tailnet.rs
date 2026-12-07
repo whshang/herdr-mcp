@@ -4,35 +4,47 @@
 
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
+#[cfg(unix)]
+use crate::hm::ResolvedInventoryDevice;
 use crate::hm::{
-    HmLocalCoreContext, HmResponse, OutputFormat, ResolvedDeviceSelector, ResolvedInventoryDevice,
+    HmLocalCoreContext, HmResponse, OutputFormat, ResolvedDeviceSelector,
     attach_remote_audit_metadata, project_tool_response, resolve_enrolled_target_device,
     route_evidence_json, source_device_json,
 };
+use crate::hm_attach::{AttachError, AttachIo, CoreAttachTarget};
+#[cfg(unix)]
 use crate::hm_attach::{
-    AttachError, AttachIo, AttachSessionOutcome, CoreAttachTarget, FrameDecoder,
-    build_attach_success_response,
+    AttachSessionOutcome, FrameDecoder, build_attach_success_response, query_tty_size,
+    run_attached_observe_tcp_stream,
 };
+#[cfg(unix)]
 use crate::mcp_http::tailnet_attach::{
     ATTACH_DEFAULT_CREDIT_WINDOW, ATTACH_HEADER_SESSION, ATTACH_STREAM_PATH,
     ATTACH_UPGRADE_PROTOCOL, find_http_head_end, parse_http_head,
 };
+#[cfg(unix)]
 use crate::mcp_stdio_shim::{
     self as shim, CrossDeviceClientConfig, CrossDeviceTailnetRouter, DirectAttachEndpoint,
     RemoteRouteEvidence, RemoteTransportRoute,
 };
+#[cfg(unix)]
 use base64::Engine as _;
+#[cfg(unix)]
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+#[cfg(unix)]
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::net::{TcpStream, ToSocketAddrs};
+#[cfg(unix)]
 use std::time::Duration;
 
 #[cfg(unix)]
-use crate::hm_attach::{query_tty_size, run_attached_observe_tcp_stream};
-
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
 const MAX_HDR_BYTES: usize = 32 * 1024;
+#[cfg(unix)]
 const MAX_ERR_BODY: usize = 64 * 1024;
 
 #[cfg(unix)]
