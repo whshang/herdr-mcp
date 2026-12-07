@@ -1622,6 +1622,54 @@ async fn snapshot_identity_is_generation_scoped_across_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_of_non_terminal_block_is_refused_before_format() {
+    // Real Rex sessions also carry non-terminal blocks (e.g. the Onboarding
+    // block, creator `com.superlogical.onboarding`). Reading one must be
+    // refused as `invalid_target` before any `block.method` roundtrip: calling
+    // `format` there only answers a misleading "method not found".
+    let server = MockServer::start(|socket_path| {
+        let mut behavior = full_behavior(CANNED_SCREEN)(socket_path);
+        let handler = behavior.handler.clone();
+        behavior.handler = Arc::new(move |method: &str, payload: &Value| {
+            if method == "session.list_blocks" {
+                return Responder::payload(json!({
+                    "blocks": [{
+                        "block_id": BLOCK_ID,
+                        "label": "Onboarding",
+                        "creator_name": "com.superlogical.onboarding",
+                        "host_id": "99999999-8888-4777-8666-555555555555",
+                        "placement": "placed",
+                        "window_id": "window:01a23511-92d6-7090-9d65-6ea2dc728588",
+                    }],
+                }));
+            }
+            // The exact wire answer Bug B1 surfaced: a non-terminal block has
+            // no `format`, and asking for it only yields a misleading
+            // "method not found".
+            if method == "block.method"
+                && payload.get("method").and_then(Value::as_str) == Some("format")
+            {
+                return Responder::error("method_not_found", 404, "method not found: \"format\"");
+            }
+            handler(method, payload)
+        });
+        behavior
+    })
+    .await;
+    let target = canonical_address(SESSION_ID, BLOCK_ID);
+    let result =
+        rex_terminal_readonly_call(&server.endpoint(), "read", json!({"target": target})).await;
+    assert_eq!(result["code"], json!("invalid_target"), "{result}");
+    assert_eq!(result["delivery_state"], json!("not_delivered"), "{result}");
+    assert_eq!(result["retryable"], json!(false), "{result}");
+    let frames = server.received.lock().expect("lock").clone();
+    assert!(
+        !frames.iter().any(|frame| frame.contains("format")),
+        "a non-terminal block has no format method to call: {frames:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn aggregate_search_flags_sessions_beyond_endpoint_cap_as_truncated() {
     use crate::rex_terminal::MAX_SESSIONS_PER_ENDPOINT;
     // 33 sessions of one terminal block each: the endpoint enumeration cap is
