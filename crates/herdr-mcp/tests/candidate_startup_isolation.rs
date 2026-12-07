@@ -935,3 +935,188 @@ fn core_terminal_send_post_write_eof_persists_unknown_tombstone_and_blocks_repla
     drop(child_guard);
     core_thread.join().unwrap();
 }
+
+/// Port resolution parity with `link run`:
+/// - A config that never spells `runtime.port` keeps the standalone candidate
+///   default 8873, so a bare `candidate` on a production machine cannot collide
+///   with the live runtime that upgrade qualification runs against.
+/// - An explicit `runtime.port` binds that port (the value `link run` targets),
+///   so an isolated topology cannot end up healthy on a port Link never polls.
+/// - An explicit `--port` still wins over the configured value.
+///
+/// The test hard-codes 8873 on purpose: it is the documented default this
+/// contract promises, and the failure message a collision produces names it.
+#[test]
+fn candidate_keeps_standalone_default_without_runtime_port_and_honors_explicit_ports() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let pid = std::process::id();
+    let root = std::env::temp_dir().join(format!("candport-{pid}-{nonce}"));
+    let _cleanup = FileCleanup(vec![root.clone()]);
+    for dir in ["home", "config", "state", "xdg", "runtime"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let config_file = root.join("config/config.json");
+    let core_socket = root.join("core.sock");
+    let token = "candport-runtime-token";
+    // The standalone default under test; `herdr-mcp candidate` must keep it
+    // when config.json never names a runtime port.
+    const DEFAULT_CANDIDATE_PORT_FOR_TESTS: u16 = 8873;
+    let write_config = |port: Option<u16>| {
+        let mut runtime = json!({
+            "backend": "herdr-core",
+            "herdr_core_socket": core_socket.to_string_lossy(),
+        });
+        if let Some(port) = port {
+            runtime["port"] = json!(port);
+        }
+        fs::write(&config_file, json!({ "runtime": runtime }).to_string()).unwrap();
+    };
+
+    let spawn_candidate = |extra_args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_herdr-mcp"))
+            .arg("candidate")
+            .args(extra_args)
+            .current_dir(root.join("home"))
+            .env_clear()
+            .env("HOME", root.join("home"))
+            .env("USERPROFILE", root.join("home"))
+            .env("XDG_CONFIG_HOME", root.join("xdg"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("XDG_RUNTIME_DIR", root.join("runtime"))
+            .env("TMPDIR", root.join("runtime"))
+            .env("HERDR_MCP_CONFIG_DIR", root.join("config"))
+            .env("HERDR_MCP_STATE_DIR", root.join("state"))
+            .env("HERDR_MCP_DEV_STATE_DIR", root.join("state"))
+            .env("HERDR_SOCKET_PATH", root.join("herdr-unused.sock"))
+            .env("HERDR_MCP_TOKEN", token)
+            .env("HERDR_MCP_CHILD_REGISTRY", "0")
+            .env("HERDR_MCP_LANG", "en")
+            .env("LANG", "C")
+            .env("PATH", "/usr/bin:/bin")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn herdr-mcp candidate")
+    };
+    let wait_for_health = |child_guard: &mut ChildGuard, port: u16| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let request =
+            format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        loop {
+            let mut stream = match TcpStream::connect(("127.0.0.1", port)) {
+                Ok(stream) => stream,
+                Err(_) => {
+                    if let Some(status) = child_guard.0.as_mut().unwrap().try_wait().unwrap() {
+                        let mut stderr = String::new();
+                        let _ = child_guard
+                            .0
+                            .as_mut()
+                            .unwrap()
+                            .stderr
+                            .as_mut()
+                            .unwrap()
+                            .read_to_string(&mut stderr);
+                        panic!("candidate exited early ({status}): {stderr}");
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for /health on port {port}"
+                    );
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            if stream.write_all(request.as_bytes()).is_ok() {
+                let mut raw = Vec::new();
+                if stream.read_to_end(&mut raw).is_ok() && !raw.is_empty() {
+                    let (status, body) = parse_http_response(&raw);
+                    assert_eq!(status, 200, "unexpected /health status on {port}: {body}");
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // Same wait, but an early exit returns its stderr instead of panicking.
+    let wait_for_health_or_early_exit = |child_guard: &mut ChildGuard,
+                                         port: u16|
+     -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let request =
+            format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        loop {
+            if let Some(status) = child_guard.0.as_mut().unwrap().try_wait().unwrap() {
+                let mut stderr = String::new();
+                let _ = child_guard
+                    .0
+                    .as_mut()
+                    .unwrap()
+                    .stderr
+                    .as_mut()
+                    .unwrap()
+                    .read_to_string(&mut stderr);
+                return Err(format!("candidate exited early ({status}): {stderr}"));
+            }
+            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                if stream.write_all(request.as_bytes()).is_ok() {
+                    let mut raw = Vec::new();
+                    if stream.read_to_end(&mut raw).is_ok() && !raw.is_empty() {
+                        let (status, body) = parse_http_response(&raw);
+                        assert_eq!(status, 200, "unexpected /health status on {port}: {body}");
+                        return Ok(());
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for /health on port {port}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // 1. No `runtime.port` in config and no `--port`: the standalone candidate
+    // default 8873 is unchanged, so a bare candidate never lands on a live
+    // production runtime's port. A machine that already runs a candidate on
+    // 8873 still proves the resolution: the child then reports that exact bind.
+    write_config(None);
+    let mut child_guard = ChildGuard(Some(spawn_candidate(&[])));
+    if let Err(stderr) =
+        wait_for_health_or_early_exit(&mut child_guard, DEFAULT_CANDIDATE_PORT_FOR_TESTS)
+    {
+        assert!(
+            stderr.contains(&format!(
+                "cannot bind candidate runtime to 127.0.0.1:{DEFAULT_CANDIDATE_PORT_FOR_TESTS}"
+            )),
+            "bare candidate must target the standalone default port \
+             {DEFAULT_CANDIDATE_PORT_FOR_TESTS}: {stderr}"
+        );
+    }
+    drop(child_guard);
+
+    // 2. An explicit `runtime.port` is the port candidate binds, matching what
+    // `link run` targets.
+    let configured_port = free_loopback_port();
+    assert_ne!(configured_port, 8873);
+    write_config(Some(configured_port));
+    let mut child_guard = ChildGuard(Some(spawn_candidate(&[])));
+    wait_for_health(&mut child_guard, configured_port);
+    drop(child_guard);
+
+    // 3. Explicit `--port` wins over the configured value.
+    let mut override_port = free_loopback_port();
+    while override_port == configured_port || override_port == 8873 {
+        override_port = free_loopback_port();
+    }
+    write_config(Some(configured_port));
+    let override_arg = override_port.to_string();
+    let mut child_guard = ChildGuard(Some(spawn_candidate(&["--port", override_arg.as_str()])));
+    wait_for_health(&mut child_guard, override_port);
+    drop(child_guard);
+}

@@ -12,7 +12,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use crate::config::Config;
+use crate::config::{Config, resolve_runtime_port};
 use crate::instance::{DEFAULT_RUNTIME_PORT, InstanceId};
 use crate::paths::RuntimePaths;
 
@@ -389,9 +389,13 @@ fn enrich_macos_credentials_for_instance(
     config_dir: Option<&Path>,
     configured: Option<&Config>,
 ) -> Result<(), DaemonConfigError> {
-    let runtime_port = configured
-        .map(|config| config.runtime_port)
-        .unwrap_or_else(|| instance.default_port());
+    // `link run` targets `runtime.port` from the loaded config, and falls back
+    // to the instance default when no config supplied one — the same shared
+    // resolution `candidate` uses, with each entrypoint's own fallback.
+    let runtime_port = resolve_runtime_port(
+        configured.map(|config| config.runtime_port),
+        instance.default_port(),
+    );
     if let Some(instance_name) = instance.name() {
         if runtime_port == DEFAULT_RUNTIME_PORT {
             return Err(DaemonConfigError::Message(format!(
