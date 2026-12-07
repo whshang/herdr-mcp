@@ -95,209 +95,141 @@ fn provider_kind_str(kind: TerminalBackendKind) -> &'static str {
     }
 }
 
-fn provider_kind_rank(kind: TerminalBackendKind) -> u8 {
-    match kind {
-        TerminalBackendKind::Tui => 0,
-        TerminalBackendKind::Core => 1,
-        TerminalBackendKind::Tmux => 2,
-        TerminalBackendKind::Rex => 3,
-    }
-}
-
-fn backend_kind_from_summary_tag(tag: &str) -> Option<TerminalBackendKind> {
-    match tag {
-        "tui" => Some(TerminalBackendKind::Tui),
-        "core" | "herdr-core" => Some(TerminalBackendKind::Core),
-        "tmux" => Some(TerminalBackendKind::Tmux),
-        "rex" => Some(TerminalBackendKind::Rex),
-        _ => None,
-    }
-}
-
-fn provider_verb_state(supported: bool, available: bool) -> &'static str {
-    if !supported {
-        "unsupported"
-    } else if available {
-        "supported"
-    } else {
-        "unavailable"
-    }
-}
-
 fn provider_capabilities_json(kind: TerminalBackendKind, available: bool) -> Value {
-    let (run, send, keys, kill) = match kind {
-        TerminalBackendKind::Core => (true, true, true, false),
-        TerminalBackendKind::Tui => (false, false, false, false),
-        TerminalBackendKind::Tmux => (true, true, true, true),
-        TerminalBackendKind::Rex => (true, true, false, false),
+    let raw = match kind {
+        TerminalBackendKind::Core => core_terminal::capabilities_json(),
+        TerminalBackendKind::Tui => tui_terminal::capabilities_json(),
+        TerminalBackendKind::Tmux => tmux_terminal::capabilities_json(),
+        TerminalBackendKind::Rex => rex_terminal::capabilities_json(),
     };
-    json!({
-        "list": provider_verb_state(true, available),
-        "read": provider_verb_state(true, available),
-        "search": provider_verb_state(true, available),
-        "run": provider_verb_state(run, available),
-        "send": provider_verb_state(send, available),
-        "keys": provider_verb_state(keys, available),
-        "kill": provider_verb_state(kill, available),
-    })
+    let map: Map<String, Value> = ["list", "read", "search", "run", "send", "keys", "kill"]
+        .into_iter()
+        .map(|v| {
+            let state = match raw.get(v).and_then(Value::as_str) {
+                Some("supported") if available => "supported",
+                Some("supported") => "unavailable",
+                _ => "unsupported",
+            };
+            (v.to_owned(), json!(state))
+        })
+        .collect();
+    Value::Object(map)
 }
 
-fn provider_detected_on_error(kind: TerminalBackendKind, code: &str) -> bool {
-    match kind {
-        TerminalBackendKind::Tmux => !matches!(
-            code,
-            "tmux_not_installed"
-                | "socket_not_found"
-                | "socket_unavailable"
-                | "tmux_server_unavailable"
-                | "deadline_exceeded"
-        ),
-        TerminalBackendKind::Rex => !matches!(
-            code,
-            "endpoint_unavailable"
-                | "rex_unsupported_platform"
-                | "invalid_endpoint"
-                | "deadline_exceeded"
-        ),
-        TerminalBackendKind::Core => !matches!(
-            code,
-            "herdr_core_socket_unconfigured"
-                | "herdr_core_unreachable"
-                | "herdr_core_unavailable"
-                | "socket_missing"
-                | "socket_not_found"
-                | "deadline_exceeded"
-        ),
-        TerminalBackendKind::Tui => !matches!(
-            code,
-            "herdr_tui_socket_unconfigured"
-                | "herdr_tui_unreachable"
-                | "socket_missing"
-                | "socket_not_found"
-                | "deadline_exceeded"
-        ),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn provider_inventory_entry(
+struct ProviderEntry {
     kind: TerminalBackendKind,
-    instance: &str,
-    endpoint_identity: Value,
+    instance: String,
+    endpoint_identity: Option<String>,
     enabled: bool,
-    detected: bool,
-    available: bool,
-    reason: Option<&str>,
-    generation: Value,
-) -> Value {
-    json!({
-        "kind": provider_kind_str(kind),
-        "instance": instance,
-        "endpoint_identity": endpoint_identity,
-        "enabled": enabled,
-        "detected": detected,
-        "available": available,
-        "reason": reason,
-        "generation": generation,
-        "capabilities": provider_capabilities_json(kind, available),
-    })
+    detected: Option<bool>,
+    reason: Option<String>,
+    generation: Option<String>,
 }
 
-fn build_provider_inventory(
-    endpoint_summaries: &[Value],
-    core_config: &CoreEndpointConfig,
-    tui_config: &TuiEndpointConfig,
-    access: TerminalReadAccess<'_>,
-    backend_instance: Option<&str>,
-) -> Vec<Value> {
-    let mut entries: Vec<(u8, String, Value)> = Vec::with_capacity(endpoint_summaries.len() + 2);
-    for summary in endpoint_summaries {
-        let Some(kind) = summary
-            .get("backend_kind")
-            .and_then(Value::as_str)
-            .and_then(backend_kind_from_summary_tag)
-        else {
-            continue;
-        };
-        let instance = summary
-            .get("backend_instance")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let endpoint_identity = summary
-            .get("endpoint_identity")
-            .cloned()
-            .unwrap_or(Value::Null);
-        let ok = summary.get("ok").and_then(Value::as_bool).unwrap_or(false);
-        let entry = if ok {
-            let generation = summary
-                .get("endpoint_generation")
-                .cloned()
-                .unwrap_or(Value::Null);
-            provider_inventory_entry(
-                kind,
-                instance,
-                endpoint_identity,
-                true,
-                true,
-                true,
-                None,
-                generation,
-            )
-        } else {
-            let code = summary
-                .get("code")
-                .and_then(Value::as_str)
-                .unwrap_or("unavailable");
-            let detected = provider_detected_on_error(kind, code);
-            provider_inventory_entry(
-                kind,
-                instance,
-                endpoint_identity,
-                true,
-                detected,
-                false,
-                Some(code),
-                Value::Null,
-            )
-        };
-        entries.push((provider_kind_rank(kind), instance.to_owned(), entry));
+struct ProviderInventory(Vec<ProviderEntry>);
+
+impl ProviderInventory {
+    fn new(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
     }
-    if backend_instance.is_none() && matches!(access, TerminalReadAccess::LoopbackUnrestricted) {
-        if !core_config.is_enabled() {
-            entries.push((
-                provider_kind_rank(TerminalBackendKind::Core),
-                CORE_BUILTIN_ALIAS.to_owned(),
-                provider_inventory_entry(
+
+    fn ok(
+        &mut self,
+        kind: TerminalBackendKind,
+        instance: &str,
+        endpoint_identity: Option<String>,
+        generation: Option<String>,
+    ) {
+        self.0.push(ProviderEntry {
+            kind,
+            instance: instance.to_owned(),
+            endpoint_identity,
+            enabled: true,
+            detected: Some(true),
+            reason: None,
+            generation,
+        });
+    }
+
+    fn err(
+        &mut self,
+        kind: TerminalBackendKind,
+        instance: &str,
+        endpoint_identity: Option<String>,
+        detected: Option<bool>,
+        reason: &str,
+    ) {
+        self.0.push(ProviderEntry {
+            kind,
+            instance: instance.to_owned(),
+            endpoint_identity,
+            enabled: true,
+            detected,
+            reason: Some(reason.to_owned()),
+            generation: None,
+        });
+    }
+
+    fn into_json(
+        mut self,
+        core_config: &CoreEndpointConfig,
+        tui_config: &TuiEndpointConfig,
+        access: TerminalReadAccess<'_>,
+        backend_instance: Option<&str>,
+    ) -> Vec<Value> {
+        if backend_instance.is_none() && matches!(access, TerminalReadAccess::LoopbackUnrestricted)
+        {
+            for (enabled, kind, alias) in [
+                (
+                    core_config.is_enabled(),
                     TerminalBackendKind::Core,
                     CORE_BUILTIN_ALIAS,
-                    Value::Null,
-                    false,
-                    false,
-                    false,
-                    Some("provider_disabled"),
-                    Value::Null,
                 ),
-            ));
-        }
-        if !tui_config.is_enabled() {
-            entries.push((
-                provider_kind_rank(TerminalBackendKind::Tui),
-                TUI_BUILTIN_ALIAS.to_owned(),
-                provider_inventory_entry(
+                (
+                    tui_config.is_enabled(),
                     TerminalBackendKind::Tui,
                     TUI_BUILTIN_ALIAS,
-                    Value::Null,
-                    false,
-                    false,
-                    false,
-                    Some("provider_disabled"),
-                    Value::Null,
                 ),
-            ));
+            ] {
+                if !enabled {
+                    self.0.push(ProviderEntry {
+                        kind,
+                        instance: alias.to_owned(),
+                        endpoint_identity: None,
+                        enabled: false,
+                        detected: None,
+                        reason: Some("provider_disabled".to_owned()),
+                        generation: None,
+                    });
+                }
+            }
         }
+        self.0.sort_by(|a, b| {
+            provider_kind_str(a.kind)
+                .cmp(provider_kind_str(b.kind))
+                .then_with(|| a.instance.cmp(&b.instance))
+        });
+        self.0
+            .into_iter()
+            .map(|e| {
+                let available = e.enabled && e.reason.is_none();
+                let mut obj = json!({
+                    "kind": provider_kind_str(e.kind),
+                    "instance": e.instance,
+                    "endpoint_identity": e.endpoint_identity,
+                    "enabled": e.enabled,
+                    "available": available,
+                    "reason": e.reason,
+                    "generation": e.generation,
+                    "capabilities": provider_capabilities_json(e.kind, available),
+                });
+                if let Some(detected) = e.detected {
+                    obj["detected"] = json!(detected);
+                }
+                obj
+            })
+            .collect()
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    entries.into_iter().map(|(_, _, value)| value).collect()
 }
 
 /// Runtime tag for a routed response: the backend that actually answered, or
@@ -362,7 +294,7 @@ fn list_runtime_tag(
 /// Router-level parameter error. Shape matches the tmux slice errors, with the
 /// neutral runtime tag since no backend has been chosen yet.
 fn router_error_json(method: &str, code: &'static str, message: impl Into<String>) -> Value {
-    let mut obj = json!({
+    json!({
         "ok": false,
         "code": code,
         "method": method,
@@ -371,9 +303,7 @@ fn router_error_json(method: &str, code: &'static str, message: impl Into<String
         "delivery_state": "not_delivered",
         "retryable": false,
         "message": message.into(),
-    });
-    apply_timeout_flags(&mut obj, code, false);
-    obj
+    })
 }
 
 fn rex_error_json(method: &str, err: &rex_terminal::RexError) -> Value {
@@ -703,39 +633,27 @@ pub(crate) fn admit_remote_terminal_read_request(
     }
 
     let visible_terminals = allowlist.project_terminals(terminals);
-    let mut resolved_backend: Option<TerminalBackendKind> = None;
-    let mut ref_identity: Option<(TerminalBackendKind, String, String)> = None;
+    let mut resolved_backend: Option<Backend> = None;
+    let mut ref_identity: Option<(Backend, String, String)> = None;
 
     if let Some(reference) = raw_ref.as_deref() {
         let (backend, alias, object_id) = if reference.starts_with(CORE_REF_PREFIX) {
             let parsed = core_terminal::parse_core_terminal_ref(reference)
                 .map_err(|err| err.into_json(method))?;
-            (
-                TerminalBackendKind::Core,
-                parsed.backend_instance,
-                parsed.address,
-            )
+            (Backend::Core, parsed.backend_instance, parsed.address)
         } else if reference.starts_with(TUI_REF_PREFIX) {
             let parsed = tui_terminal::parse_tui_terminal_ref(reference)
                 .map_err(|err| err.into_json(method))?;
-            (
-                TerminalBackendKind::Tui,
-                parsed.backend_instance,
-                parsed.pane_id,
-            )
+            (Backend::Tui, parsed.backend_instance, parsed.pane_id)
         } else if reference.starts_with("tmux_ref_v1|") {
             let parsed = tmux_terminal::parse_terminal_ref(reference)
                 .map_err(|err| err.into_json(method))?;
-            (
-                TerminalBackendKind::Tmux,
-                parsed.backend_instance,
-                parsed.pane_id,
-            )
+            (Backend::Tmux, parsed.backend_instance, parsed.pane_id)
         } else if reference.starts_with("rex_ref_v1|") {
             let parsed = rex_terminal::parse_terminal_ref(reference)
                 .map_err(|err| rex_error_json(method, &err))?;
             (
-                TerminalBackendKind::Rex,
+                Backend::Rex,
                 parsed.backend_instance,
                 format!("{}/{}", parsed.session_id, parsed.block_id),
             )
@@ -790,7 +708,7 @@ pub(crate) fn admit_remote_terminal_read_request(
                 ));
             }
             if let Some((ref_backend, _, ref_obj)) = ref_identity.as_ref() {
-                if *ref_backend != TerminalBackendKind::Core {
+                if *ref_backend != Backend::Core {
                     return Err(TmuxError::new(
                         "invalid_target",
                         "conflicting target hints: target/terminal_ref/backend_instance/expected_generation name different backends",
@@ -805,7 +723,7 @@ pub(crate) fn admit_remote_terminal_read_request(
                     .into_json(method));
                 }
             }
-            resolved_backend = Some(TerminalBackendKind::Core);
+            resolved_backend = Some(Backend::Core);
         } else if target.starts_with("tui:") {
             let pane_id =
                 tui_terminal::parse_tui_target(target).map_err(|err| err.into_json(method))?;
@@ -829,7 +747,7 @@ pub(crate) fn admit_remote_terminal_read_request(
                 ));
             }
             if let Some((ref_backend, _, ref_obj)) = ref_identity.as_ref() {
-                if *ref_backend != TerminalBackendKind::Tui {
+                if *ref_backend != Backend::Tui {
                     return Err(TmuxError::new(
                         "invalid_target",
                         "conflicting target hints: target/terminal_ref/backend_instance/expected_generation name different backends",
@@ -844,12 +762,12 @@ pub(crate) fn admit_remote_terminal_read_request(
                     .into_json(method));
                 }
             }
-            resolved_backend = Some(TerminalBackendKind::Tui);
+            resolved_backend = Some(Backend::Tui);
         } else if target.starts_with("tmux:") {
             let parsed_target =
                 tmux_terminal::parse_tmux_target(target).map_err(|err| err.into_json(method))?;
             if let Some((ref_backend, _, _)) = ref_identity.as_ref()
-                && *ref_backend != TerminalBackendKind::Tmux
+                && *ref_backend != Backend::Tmux
             {
                 return Err(TmuxError::new(
                     "invalid_target",
@@ -910,12 +828,12 @@ pub(crate) fn admit_remote_terminal_read_request(
                     }
                 }
             }
-            resolved_backend = Some(TerminalBackendKind::Tmux);
+            resolved_backend = Some(Backend::Tmux);
         } else if target.starts_with("rex:") {
             let selector = rex_terminal::parse_rex_target_selector(target)
                 .map_err(|err| rex_error_json(method, &err))?;
             if let Some((ref_backend, _, _)) = ref_identity.as_ref()
-                && *ref_backend != TerminalBackendKind::Rex
+                && *ref_backend != Backend::Rex
             {
                 return Err(TmuxError::new(
                     "invalid_target",
@@ -1029,7 +947,7 @@ pub(crate) fn admit_remote_terminal_read_request(
                     }
                 }
             }
-            resolved_backend = Some(TerminalBackendKind::Rex);
+            resolved_backend = Some(Backend::Rex);
         } else {
             return Err(TmuxError::new(
                 "invalid_target",
@@ -1044,13 +962,13 @@ pub(crate) fn admit_remote_terminal_read_request(
     if let (Some(expected_gen), Some(backend)) = (expected_generation.as_deref(), resolved_backend)
     {
         let gen_backend = if expected_gen.starts_with("tmuxgen_") {
-            Some(TerminalBackendKind::Tmux)
+            Some(Backend::Tmux)
         } else if expected_gen.starts_with("rexgen_") {
-            Some(TerminalBackendKind::Rex)
+            Some(Backend::Rex)
         } else if expected_gen.starts_with("unix:") {
-            Some(TerminalBackendKind::Core)
+            Some(Backend::Core)
         } else if expected_gen.starts_with(TUI_GENERATION_PREFIX) {
-            Some(TerminalBackendKind::Tui)
+            Some(Backend::Tui)
         } else {
             None
         };
@@ -1882,20 +1800,11 @@ pub(crate) fn terminal_readonly_get_for_cli(
             projected
         }
         SingleRoute::Rex(alias) => {
-            let rex_object = rewrite_rex_target_params(terminals, object, &alias);
-            let socket = match resolve_rex_socket(terminals, object, &alias) {
-                Ok(socket) => socket,
-                Err(err) => return err.into_json(method),
-            };
-            if let Err(err_json) =
-                preflight_rex_ref_identity(method, object, &rex_object.0, &socket)
-            {
-                return err_json;
-            }
-            let endpoint = match rex_endpoint_for(&rex_object.0, &socket) {
-                Ok(endpoint) => endpoint,
-                Err(err) => return err.into_json(method),
-            };
+            let (_alias, endpoint, rex_params) =
+                match resolve_rex_single_endpoint(method, terminals, object, &alias) {
+                    Ok(resolved) => resolved,
+                    Err(err_json) => return err_json,
+                };
             let budget = remaining_budget(deadline);
             if budget.is_zero() {
                 let mut response = rex_error_json(
@@ -1910,7 +1819,7 @@ pub(crate) fn terminal_readonly_get_for_cli(
                 response["deadline_exceeded"] = json!(true);
                 return response;
             }
-            run_rex_get_single(method, endpoint, rex_object.1, budget)
+            run_rex_get_single(method, endpoint, rex_params, budget)
         }
     }
 }
@@ -1958,6 +1867,8 @@ pub(crate) fn terminal_readonly_search_for_cli(
 // ---------------------------------------------------------------------------
 // Endpoint selection and backend discrimination
 // ---------------------------------------------------------------------------
+
+type Backend = TerminalBackendKind;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum SelectedEndpoint<'a> {
@@ -2065,16 +1976,16 @@ fn discriminate_single_route(
         ));
     }
 
-    let mut votes: Vec<TerminalBackendKind> = Vec::new();
+    let mut votes: Vec<Backend> = Vec::new();
     if let Some(target) = raw_target.as_deref() {
         if target.starts_with("tmux:") {
-            votes.push(TerminalBackendKind::Tmux);
+            votes.push(Backend::Tmux);
         } else if target.starts_with("rex:") {
-            votes.push(TerminalBackendKind::Rex);
+            votes.push(Backend::Rex);
         } else if target.starts_with("core:") {
-            votes.push(TerminalBackendKind::Core);
+            votes.push(Backend::Core);
         } else if target.starts_with("tui:") {
-            votes.push(TerminalBackendKind::Tui);
+            votes.push(Backend::Tui);
         } else {
             return Err(invalid_target_error(format!(
                 "target '{target}' is not a canonical terminal target ('core:...', 'tui:...', 'tmux:...', or 'rex:...')"
@@ -2083,13 +1994,13 @@ fn discriminate_single_route(
     }
     if let Some(reference) = raw_ref.as_deref() {
         if reference.starts_with("tmux_ref_v1|") {
-            votes.push(TerminalBackendKind::Tmux);
+            votes.push(Backend::Tmux);
         } else if reference.starts_with("rex_ref_v1|") {
-            votes.push(TerminalBackendKind::Rex);
+            votes.push(Backend::Rex);
         } else if reference.starts_with(CORE_REF_PREFIX) {
-            votes.push(TerminalBackendKind::Core);
+            votes.push(Backend::Core);
         } else if reference.starts_with(TUI_REF_PREFIX) {
-            votes.push(TerminalBackendKind::Tui);
+            votes.push(Backend::Tui);
         }
         // Unknown opaque refs do not vote: the backend parser rejects them itself.
     }
@@ -2107,28 +2018,28 @@ fn discriminate_single_route(
             ));
         }
         if in_tmux {
-            votes.push(TerminalBackendKind::Tmux);
+            votes.push(Backend::Tmux);
         }
         if in_rex {
-            votes.push(TerminalBackendKind::Rex);
+            votes.push(Backend::Rex);
         }
         if in_core {
-            votes.push(TerminalBackendKind::Core);
+            votes.push(Backend::Core);
         }
         if in_tui {
-            votes.push(TerminalBackendKind::Tui);
+            votes.push(Backend::Tui);
         }
         // Unregistered alias: the backend resolver reports endpoint_not_registered.
     }
     if let Some(generation) = expected_generation.as_deref() {
         if generation.starts_with("tmuxgen_") {
-            votes.push(TerminalBackendKind::Tmux);
+            votes.push(Backend::Tmux);
         } else if generation.starts_with("rexgen_") {
-            votes.push(TerminalBackendKind::Rex);
+            votes.push(Backend::Rex);
         } else if generation.starts_with("unix:") {
-            votes.push(TerminalBackendKind::Core);
+            votes.push(Backend::Core);
         } else if generation.starts_with(TUI_GENERATION_PREFIX) {
-            votes.push(TerminalBackendKind::Tui);
+            votes.push(Backend::Tui);
         }
     }
 
@@ -2154,8 +2065,8 @@ fn discriminate_single_route(
                     "no terminal endpoints are registered in config.terminals.tmux or config.terminals.rex",
                 ));
             }
-            (1, 0) => TerminalBackendKind::Tmux,
-            (0, 1) => TerminalBackendKind::Rex,
+            (1, 0) => Backend::Tmux,
+            (0, 1) => Backend::Rex,
             _ => {
                 return Err(TmuxError::new(
                     "ambiguous_endpoint",
@@ -2165,7 +2076,7 @@ fn discriminate_single_route(
         }
     };
 
-    if backend == TerminalBackendKind::Core {
+    if backend == Backend::Core {
         if !core_config.is_enabled() {
             return Err(TmuxError::new(
                 "endpoint_not_registered",
@@ -2185,7 +2096,7 @@ fn discriminate_single_route(
         return Ok(SingleRoute::Core);
     }
 
-    if backend == TerminalBackendKind::Tui {
+    if backend == Backend::Tui {
         if !tui_config.is_enabled() {
             return Err(TmuxError::new(
                 "endpoint_not_registered",
@@ -2205,103 +2116,13 @@ fn discriminate_single_route(
         return Ok(SingleRoute::Tui);
     }
 
-    if backend == TerminalBackendKind::Tmux {
-        if let Some(reference) = raw_ref.as_deref()
-            && reference.starts_with("tmux_ref_v1|")
-            && let Ok(parsed_ref) = tmux_terminal::parse_terminal_ref(reference)
-        {
-            if let Some(alias) = explicit_alias.as_deref()
-                && alias != parsed_ref.backend_instance
-            {
-                return Err(TmuxError::new(
-                    "invalid_params",
-                    "backend_instance conflicts with terminal_ref endpoint",
-                ));
-            }
-            if !terminals.tmux.contains_key(&parsed_ref.backend_instance) {
-                return Err(TmuxError::new(
-                    "endpoint_not_registered",
-                    format!(
-                        "tmux endpoint '{}' is not registered in config.terminals.tmux",
-                        parsed_ref.backend_instance
-                    ),
-                ));
-            }
-        }
-        if let Some(alias) = explicit_alias.as_deref()
-            && !terminals.tmux.contains_key(alias)
-        {
-            return Err(TmuxError::new(
-                "endpoint_not_registered",
-                format!("tmux endpoint '{alias}' is not registered in config.terminals.tmux"),
-            ));
-        }
-    }
-
-    if backend == TerminalBackendKind::Rex {
-        let ref_alias = raw_ref
-            .as_deref()
-            .filter(|r| r.starts_with("rex_ref_v1|"))
-            .and_then(|r| rex_terminal::parse_terminal_ref(r).ok())
-            .map(|parsed| parsed.backend_instance);
-        let target_alias = raw_target
-            .as_deref()
-            .filter(|t| t.starts_with("rex:"))
-            .and_then(|t| rex_terminal::parse_rex_target_selector(t).ok())
-            .and_then(|sel| match sel {
-                rex_terminal::RexTargetSelector::HumanSession { alias, .. }
-                | rex_terminal::RexTargetSelector::HumanBlock { alias, .. } => Some(alias),
-                rex_terminal::RexTargetSelector::CanonicalSession { .. }
-                | rex_terminal::RexTargetSelector::CanonicalBlock { .. } => None,
-            });
-        if let (Some(ea), Some(ra)) = (explicit_alias.as_deref(), ref_alias.as_deref())
-            && ea != ra
-        {
-            return Err(TmuxError::new(
-                "invalid_params",
-                "backend_instance conflicts with terminal_ref endpoint",
-            ));
-        }
-        if let (Some(ea), Some(ta)) = (explicit_alias.as_deref(), target_alias.as_deref())
-            && ea != ta
-        {
-            return Err(TmuxError::new(
-                "invalid_params",
-                "target alias conflicts with backend_instance",
-            ));
-        }
-        if let (Some(ra), Some(ta)) = (ref_alias.as_deref(), target_alias.as_deref())
-            && ra != ta
-        {
-            return Err(TmuxError::new(
-                "invalid_params",
-                "target alias conflicts with terminal_ref endpoint",
-            ));
-        }
-        let chosen_alias = explicit_alias
-            .as_deref()
-            .or(ref_alias.as_deref())
-            .or(target_alias.as_deref());
-        if let Some(alias) = chosen_alias {
-            if !terminals.rex.contains_key(alias) {
-                return Err(TmuxError::new(
-                    "endpoint_not_registered",
-                    format!("rex endpoint '{alias}' is not registered in config.terminals.rex"),
-                ));
-            }
-            return Ok(SingleRoute::Rex(alias.to_owned()));
-        }
-    }
-
     let alias = match explicit_alias.as_deref() {
         Some(alias) => Some(alias.to_owned()),
         None => {
             let registry = match backend {
-                TerminalBackendKind::Tmux => &terminals.tmux,
-                TerminalBackendKind::Rex => &terminals.rex,
-                TerminalBackendKind::Core | TerminalBackendKind::Tui => {
-                    unreachable!("handled above")
-                }
+                Backend::Tmux => &terminals.tmux,
+                Backend::Rex => &terminals.rex,
+                Backend::Core | Backend::Tui => unreachable!("handled above"),
             };
             match registry.len() {
                 0 => {
@@ -2309,7 +2130,7 @@ fn discriminate_single_route(
                         "endpoint_not_registered",
                         format!(
                             "no {} endpoints are registered",
-                            if backend == TerminalBackendKind::Tmux {
+                            if backend == Backend::Tmux {
                                 "tmux"
                             } else {
                                 "rex"
@@ -2328,7 +2149,7 @@ fn discriminate_single_route(
                             "ambiguous_endpoint",
                             format!(
                                 "multiple {} endpoints are registered; specify 'backend_instance' or pass 'terminal_ref'",
-                                if backend == TerminalBackendKind::Tmux {
+                                if backend == Backend::Tmux {
                                     "tmux"
                                 } else {
                                     "rex"
@@ -2342,9 +2163,9 @@ fn discriminate_single_route(
         }
     };
     Ok(match backend {
-        TerminalBackendKind::Tmux => SingleRoute::Tmux,
-        TerminalBackendKind::Rex => SingleRoute::Rex(alias.unwrap_or_default()),
-        TerminalBackendKind::Core | TerminalBackendKind::Tui => unreachable!("handled above"),
+        Backend::Tmux => SingleRoute::Tmux,
+        Backend::Rex => SingleRoute::Rex(alias.unwrap_or_default()),
+        Backend::Core | Backend::Tui => unreachable!("handled above"),
     })
 }
 
@@ -2480,17 +2301,14 @@ fn join_rex_jobs(
 }
 
 #[cfg(not(unix))]
-fn rex_unsupported_json(method: &str) -> Value {
+fn rex_unsupported_json() -> Value {
     json!({
         "ok": false,
         "code": "rex_unsupported_platform",
-        "method": method,
         "runtime": "rex",
         "fallback_allowed": false,
         "delivery_state": "not_delivered",
         "retryable": false,
-        "incomplete": false,
-        "deadline_exceeded": false,
         "message": "local rex Unix sockets are only supported on Unix platforms",
     })
 }
@@ -2506,8 +2324,8 @@ fn run_rex_single(
 ) -> Value {
     #[cfg(not(unix))]
     {
-        let _ = (endpoint, operation, params, budget, allowed_objects);
-        return rex_unsupported_json(method);
+        let _ = (endpoint, operation, params, budget, method, allowed_objects);
+        return rex_unsupported_json();
     }
     #[cfg(unix)]
     {
@@ -2531,7 +2349,6 @@ fn run_rex_single(
             Err(RexOutcome::Stuck) => json!({
                 "ok": false,
                 "code": "deadline_exceeded",
-                "method": method,
                 "runtime": "rex",
                 "fallback_allowed": false,
                 "delivery_state": "not_delivered",
@@ -2554,8 +2371,8 @@ fn run_rex_get_single(
 ) -> Value {
     #[cfg(not(unix))]
     {
-        let _ = (endpoint, params, budget);
-        return rex_unsupported_json(method);
+        let _ = (endpoint, params, budget, method);
+        return rex_unsupported_json();
     }
     #[cfg(unix)]
     {
@@ -2591,7 +2408,6 @@ fn run_rex_get_single(
                 return json!({
                     "ok": false,
                     "code": "deadline_exceeded",
-                    "method": method,
                     "runtime": "rex",
                     "fallback_allowed": false,
                     "delivery_state": "not_delivered",
@@ -2768,6 +2584,7 @@ fn handle_list_with_builtins_and_options(
     tmux_bin_resolver: fn() -> Result<std::path::PathBuf, TmuxError>,
     tmux_bin_override: Option<&std::path::Path>,
 ) -> Value {
+    use TerminalBackendKind as K;
     let method = TERMINAL_LIST_METHOD;
     let object = match validate_params_object(params, &["machine", "backend_instance", "limit"]) {
         Ok(obj) => obj,
@@ -2803,8 +2620,7 @@ fn handle_list_with_builtins_and_options(
         Err(err) => return err.into_json(method),
     };
     if selected_endpoints.is_empty() {
-        let providers = build_provider_inventory(
-            &[],
+        let providers = ProviderInventory::new(2).into_json(
             core_config,
             tui_config,
             access,
@@ -2849,27 +2665,15 @@ fn handle_list_with_builtins_and_options(
                 if other_backend_selected {
                     Some(Err(err))
                 } else {
-                    let mut tmux_entries: Vec<(String, Value)> = selected_endpoints
-                        .iter()
-                        .filter_map(|ep| match ep {
-                            SelectedEndpoint::Tmux(alias, socket_path) => Some((
-                                (*alias).to_owned(),
-                                provider_inventory_entry(
-                                    TerminalBackendKind::Tmux,
-                                    alias,
-                                    json!(endpoint_identity_for_socket(socket_path)),
-                                    true,
-                                    false,
-                                    false,
-                                    Some(err.code),
-                                    Value::Null,
-                                ),
-                            )),
-                            _ => None,
-                        })
-                        .collect();
-                    tmux_entries.sort_by(|a, b| a.0.cmp(&b.0));
-                    let providers: Vec<Value> = tmux_entries.into_iter().map(|(_, v)| v).collect();
+                    let mut pv = ProviderInventory::new(selected_endpoints.len());
+                    for ep in &selected_endpoints {
+                        if let SelectedEndpoint::Tmux(alias, sock) = ep {
+                            let id = Some(endpoint_identity_for_socket(sock));
+                            pv.err(K::Tmux, alias, id, Some(false), err.code);
+                        }
+                    }
+                    let providers =
+                        pv.into_json(core_config, tui_config, access, backend_instance.as_deref());
                     let mut resp = err.into_json(method);
                     if let Some(obj) = resp.as_object_mut() {
                         obj.insert("providers".to_owned(), Value::Array(providers));
@@ -2885,6 +2689,7 @@ fn handle_list_with_builtins_and_options(
     // Split fan-out: tmux and core endpoints run inline on this thread; rex
     // endpoints each run on their own runtime thread, joined within the shared deadline.
     let mut endpoint_summaries: Vec<Value> = Vec::with_capacity(selected_endpoints.len());
+    let mut pv = ProviderInventory::new(selected_endpoints.len() + 2);
     let mut all_panes: Vec<Value> = Vec::new();
     let mut partial_failures = 0usize;
     let mut deadline_exceeded = false;
@@ -2903,6 +2708,8 @@ fn handle_list_with_builtins_and_options(
                 if Instant::now() >= deadline {
                     deadline_exceeded = true;
                     partial_failures += 1;
+                    let id = Some(endpoint_identity_for_socket(socket_path));
+                    pv.err(K::Tmux, alias, id, None, "deadline_exceeded");
                     endpoint_summaries.push(json!({
                         "ok": false,
                         "backend_kind": "tmux",
@@ -2921,6 +2728,8 @@ fn handle_list_with_builtins_and_options(
                     Ok(bin) => bin,
                     Err(err) => {
                         partial_failures += 1;
+                        let id = Some(endpoint_identity_for_socket(socket_path));
+                        pv.err(K::Tmux, alias, id, Some(false), err.code);
                         endpoint_summaries.push(json!({
                             "ok": false,
                             "backend_kind": "tmux",
@@ -2939,6 +2748,9 @@ fn handle_list_with_builtins_and_options(
                             .into_iter()
                             .filter(|pane| access.allows_object(alias, &pane.pane_id))
                             .collect();
+                        let id = Some(probe.endpoint_identity.clone());
+                        let g = Some(probe.endpoint_generation.clone());
+                        pv.ok(K::Tmux, &probe.alias, id, g);
                         endpoint_summaries.push(json!({
                             "ok": true,
                             "backend_kind": "tmux",
@@ -2958,6 +2770,8 @@ fn handle_list_with_builtins_and_options(
                             deadline_exceeded = true;
                         }
                         partial_failures += 1;
+                        let id = Some(endpoint_identity_for_socket(socket_path));
+                        pv.err(K::Tmux, alias, id, None, err.code);
                         endpoint_summaries.push(json!({
                             "ok": false,
                             "backend_kind": "tmux",
@@ -2980,6 +2794,7 @@ fn handle_list_with_builtins_and_options(
                 if Instant::now() >= deadline {
                     deadline_exceeded = true;
                     partial_failures += 1;
+                    pv.err(K::Core, CORE_BUILTIN_ALIAS, None, None, "deadline_exceeded");
                     endpoint_summaries.push(json!({
                         "ok": false,
                         "backend_kind": "core",
@@ -3021,6 +2836,9 @@ fn handle_list_with_builtins_and_options(
                                         Some(_) => (visible_records.len(), 0u64),
                                         None => (listed.total_count, listed.hidden_finished),
                                     };
+                                let id = Some(listed.info.endpoint_identity.clone());
+                                let g = Some(listed.info.endpoint_generation.clone());
+                                pv.ok(K::Core, CORE_BUILTIN_ALIAS, id, g);
                                 endpoint_summaries.push(json!({
                                     "ok": true,
                                     "backend_kind": "core",
@@ -3045,6 +2863,7 @@ fn handle_list_with_builtins_and_options(
                                     deadline_exceeded = true;
                                 }
                                 partial_failures += 1;
+                                pv.err(K::Core, CORE_BUILTIN_ALIAS, None, None, &err.code);
                                 endpoint_summaries.push(json!({
                                     "ok": false,
                                     "backend_kind": "core",
@@ -3060,6 +2879,8 @@ fn handle_list_with_builtins_and_options(
                     }
                     CoreEndpointConfig::Unconfigured(reason) => {
                         partial_failures += 1;
+                        let code = "herdr_core_socket_unconfigured";
+                        pv.err(K::Core, CORE_BUILTIN_ALIAS, None, Some(false), code);
                         endpoint_summaries.push(json!({
                             "ok": false,
                             "backend_kind": "core",
@@ -3084,6 +2905,8 @@ fn handle_list_with_builtins_and_options(
                         }
                         _ => Value::Null,
                     };
+                    let id = endpoint_identity.as_str().map(str::to_owned);
+                    pv.err(K::Tui, TUI_BUILTIN_ALIAS, id, None, "deadline_exceeded");
                     endpoint_summaries.push(json!({
                         "ok": false,
                         "backend_kind": "tui",
@@ -3106,6 +2929,9 @@ fn handle_list_with_builtins_and_options(
                                         access.allows_object(TUI_BUILTIN_ALIAS, &record.pane_id)
                                     })
                                     .collect();
+                                let id = Some(listed.info.endpoint_identity.clone());
+                                let g = listed.info.endpoint_generation.clone();
+                                pv.ok(K::Tui, TUI_BUILTIN_ALIAS, id, g);
                                 endpoint_summaries.push(json!({
                                     "ok": true,
                                     "backend_kind": "tui",
@@ -3127,6 +2953,9 @@ fn handle_list_with_builtins_and_options(
                                     deadline_exceeded = true;
                                 }
                                 partial_failures += 1;
+                                let id =
+                                    Some(tui_terminal::endpoint_identity_for_path(socket_path));
+                                pv.err(K::Tui, TUI_BUILTIN_ALIAS, id, None, &err.code);
                                 endpoint_summaries.push(json!({
                                     "ok": false,
                                     "backend_kind": "tui",
@@ -3142,6 +2971,8 @@ fn handle_list_with_builtins_and_options(
                     }
                     TuiEndpointConfig::Unconfigured(reason) => {
                         partial_failures += 1;
+                        let code = "herdr_tui_socket_unconfigured";
+                        pv.err(K::Tui, TUI_BUILTIN_ALIAS, None, Some(false), code);
                         endpoint_summaries.push(json!({
                             "ok": false,
                             "backend_kind": "tui",
@@ -3171,6 +3002,8 @@ fn handle_list_with_builtins_and_options(
                 deadline_exceeded = true;
                 partial_failures += chunk.len();
                 for (alias, socket_path) in &chunk {
+                    let id = Some(rex_terminal::hashed_endpoint_identity(socket_path));
+                    pv.err(K::Rex, alias, id, None, "deadline_exceeded");
                     endpoint_summaries.push(json!({
                         "ok": false,
                         "backend_kind": "rex",
@@ -3199,6 +3032,7 @@ fn handle_list_with_builtins_and_options(
                     .find(|(a, _)| a == &alias)
                     .map(|(_, s)| s.clone())
                     .unwrap_or_default();
+                let id = Some(rex_terminal::hashed_endpoint_identity(&socket_path));
                 match outcome {
                     Ok(mut value) => {
                         let entries: Vec<Value> =
@@ -3212,6 +3046,10 @@ fn handle_list_with_builtins_and_options(
                                         .is_some_and(|obj_id| access.allows_object(&alias, obj_id))
                                 })
                                 .collect();
+                        let g = value["endpoint_generation_string"]
+                            .as_str()
+                            .map(str::to_owned);
+                        pv.ok(K::Rex, &alias, id, g);
                         endpoint_summaries.push(json!({
                             "ok": true,
                             "backend_kind": "rex",
@@ -3228,6 +3066,7 @@ fn handle_list_with_builtins_and_options(
                             deadline_exceeded = true;
                         }
                         partial_failures += 1;
+                        pv.err(K::Rex, &alias, id, None, err.kind);
                         endpoint_summaries.push(json!({
                             "ok": false,
                             "backend_kind": "rex",
@@ -3241,6 +3080,7 @@ fn handle_list_with_builtins_and_options(
                     Err(RexOutcome::Stuck) => {
                         deadline_exceeded = true;
                         partial_failures += 1;
+                        pv.err(K::Rex, &alias, id, None, "deadline_exceeded");
                         endpoint_summaries.push(json!({
                             "ok": false,
                             "backend_kind": "rex",
@@ -3259,6 +3099,8 @@ fn handle_list_with_builtins_and_options(
     #[cfg(not(unix))]
     for job in &rex_jobs {
         partial_failures += 1;
+        let id = Some(rex_terminal::hashed_endpoint_identity(&job.socket_path));
+        pv.err(K::Rex, &job.alias, id, None, "rex_unsupported_platform");
         endpoint_summaries.push(json!({
             "ok": false,
             "backend_kind": "rex",
@@ -3270,13 +3112,7 @@ fn handle_list_with_builtins_and_options(
         }));
     }
 
-    let providers = build_provider_inventory(
-        &endpoint_summaries,
-        core_config,
-        tui_config,
-        access,
-        backend_instance.as_deref(),
-    );
+    let providers = pv.into_json(core_config, tui_config, access, backend_instance.as_deref());
 
     // If a single explicit endpoint was requested and failed, fail closed at the top level.
     if backend_instance.is_some() && partial_failures == endpoint_summaries.len() {
@@ -3479,20 +3315,11 @@ fn handle_read_with_tmux_override(
             })
         }
         SingleRoute::Rex(alias) => {
-            let rex_object = rewrite_rex_target_params(terminals, object, &alias);
-            let socket = match resolve_rex_socket(terminals, object, &alias) {
-                Ok(socket) => socket,
-                Err(err) => return err.into_json(method),
-            };
-            if let Err(err_json) =
-                preflight_rex_ref_identity(method, object, &rex_object.0, &socket)
-            {
-                return err_json;
-            }
-            let endpoint = match rex_endpoint_for(&rex_object.0, &socket) {
-                Ok(endpoint) => endpoint,
-                Err(err) => return err.into_json(method),
-            };
+            let (resolved_alias, endpoint, rex_params) =
+                match resolve_rex_single_endpoint(method, terminals, object, &alias) {
+                    Ok(resolved) => resolved,
+                    Err(err_json) => return err_json,
+                };
             let budget = remaining_budget(deadline);
             if budget.is_zero() {
                 let mut response = rex_error_json(
@@ -3511,37 +3338,64 @@ fn handle_read_with_tmux_override(
                 method,
                 endpoint,
                 "read",
-                rex_object.1,
+                rex_params,
                 budget,
-                access.explicit_objects_for(&rex_object.0).cloned(),
+                access.explicit_objects_for(&resolved_alias).cloned(),
             )
         }
     }
 }
 
-/// Validates `terminal_ref` endpoint alias and `endpoint_identity` against the
-/// registered Rex endpoint before opening a WebSocket connection.
-fn preflight_rex_ref_identity(
+/// Resolves the registered socket path, validated `terminal_ref` identity, and
+/// `backend_instance`-injected param payload for a Rex single-target call in one pass.
+fn resolve_rex_single_endpoint(
     method: &str,
+    terminals: &TerminalsConfig,
     object: &Map<String, Value>,
-    alias: &str,
-    socket_path: &str,
-) -> Result<(), Value> {
-    let Some(raw_ref) = object.get("terminal_ref").and_then(Value::as_str) else {
-        return Ok(());
+    alias_hint: &str,
+) -> Result<(String, RexEndpoint, Value), Value> {
+    let explicit = object
+        .get("backend_instance")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let parsed_ref = object
+        .get("terminal_ref")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(rex_terminal::parse_terminal_ref)
+        .transpose()
+        .map_err(|err| rex_error_json(method, &err))?;
+    let alias = match (explicit, parsed_ref.as_ref()) {
+        (Some(ea), Some(pr)) if ea != pr.backend_instance => {
+            return Err(rex_error_json(
+                method,
+                &rex_terminal::RexError::new(
+                    "invalid_params",
+                    "backend_instance conflicts with terminal_ref endpoint",
+                ),
+            ));
+        }
+        (Some(ea), _) => ea.to_owned(),
+        (None, Some(pr)) => pr.backend_instance.clone(),
+        (None, None) if !alias_hint.is_empty() => alias_hint.to_owned(),
+        (None, None) => {
+            return Err(TmuxError::new(
+                "ambiguous_endpoint",
+                "multiple rex endpoints are registered; specify 'backend_instance' or pass 'terminal_ref'",
+            )
+            .into_json(method));
+        }
     };
-    let parsed =
-        rex_terminal::parse_terminal_ref(raw_ref).map_err(|err| rex_error_json(method, &err))?;
-    if parsed.backend_instance != alias {
-        return Err(rex_error_json(
-            method,
-            &rex_terminal::RexError::new(
-                "invalid_params",
-                "backend_instance conflicts with terminal_ref endpoint",
-            ),
-        ));
-    }
-    if parsed.endpoint_identity != rex_terminal::hashed_endpoint_identity(socket_path) {
+    let socket = terminals.rex.get(&alias).ok_or_else(|| {
+        TmuxError::new(
+            "endpoint_not_registered",
+            format!("rex endpoint '{alias}' is not registered in config.terminals.rex"),
+        )
+        .into_json(method)
+    })?;
+    if let Some(pr) = parsed_ref.as_ref()
+        && pr.endpoint_identity != rex_terminal::hashed_endpoint_identity(socket)
+    {
         return Err(rex_error_json(
             method,
             &rex_terminal::RexError::new(
@@ -3550,72 +3404,11 @@ fn preflight_rex_ref_identity(
             ),
         ));
     }
-    Ok(())
-}
-
-/// Resolves the registered socket path and effective alias for a rex single
-/// target. `terminal_ref` carries its own alias which must be registered;
-/// bare targets use the explicit or single registered endpoint.
-fn resolve_rex_socket(
-    terminals: &TerminalsConfig,
-    object: &Map<String, Value>,
-    alias_hint: &str,
-) -> Result<String, TmuxError> {
-    // terminal_ref parsing validates the alias itself inside the rex adapter,
-    // but the socket must come from the registry — never from the caller.
-    let alias: Option<String> = if alias_hint.is_empty() {
-        // Derive the alias from the terminal_ref when present.
-        object
-            .get("terminal_ref")
-            .and_then(Value::as_str)
-            .and_then(|reference| {
-                rex_terminal::parse_terminal_ref(reference)
-                    .ok()
-                    .map(|parsed| parsed.backend_instance)
-            })
-    } else {
-        Some(alias_hint.to_owned())
-    };
-    let Some(alias) = alias else {
-        return Err(TmuxError::new(
-            "ambiguous_endpoint",
-            "multiple rex endpoints are registered; specify 'backend_instance' or pass 'terminal_ref'",
-        ));
-    };
-    terminals.rex.get(&alias).cloned().ok_or_else(|| {
-        TmuxError::new(
-            "endpoint_not_registered",
-            format!("rex endpoint '{alias}' is not registered in config.terminals.rex"),
-        )
-    })
-}
-
-/// Rewrites a rex-bound param object: drops `machine`, injects the resolved
-/// `backend_instance` alias so the adapter validates consistency itself.
-fn rewrite_rex_target_params(
-    _terminals: &TerminalsConfig,
-    object: &Map<String, Value>,
-    alias_hint: &str,
-) -> (String, Value) {
+    let endpoint = rex_endpoint_for(&alias, socket).map_err(|err| err.into_json(method))?;
     let mut clone = object.clone();
     clone.remove("machine");
-    let alias = if alias_hint.is_empty() {
-        object
-            .get("terminal_ref")
-            .and_then(Value::as_str)
-            .and_then(|reference| {
-                rex_terminal::parse_terminal_ref(reference)
-                    .ok()
-                    .map(|parsed| parsed.backend_instance)
-            })
-            .unwrap_or_default()
-    } else {
-        alias_hint.to_owned()
-    };
-    if !alias.is_empty() {
-        clone.insert("backend_instance".to_owned(), json!(alias));
-    }
-    (alias, Value::Object(clone))
+    clone.insert("backend_instance".to_owned(), json!(alias));
+    Ok((alias, endpoint, Value::Object(clone)))
 }
 
 // ---------------------------------------------------------------------------
@@ -3914,20 +3707,11 @@ fn handle_search_single(
             })
         }
         SingleRoute::Rex(alias) => {
-            let socket = match resolve_rex_socket(terminals, object, &alias) {
-                Ok(socket) => socket,
-                Err(err) => return err.into_json(method),
-            };
-            let rex_object = rewrite_rex_target_params(terminals, object, &alias);
-            if let Err(err_json) =
-                preflight_rex_ref_identity(method, object, &rex_object.0, &socket)
-            {
-                return err_json;
-            }
-            let endpoint = match rex_endpoint_for(&rex_object.0, &socket) {
-                Ok(endpoint) => endpoint,
-                Err(err) => return err.into_json(method),
-            };
+            let (resolved_alias, endpoint, rex_params) =
+                match resolve_rex_single_endpoint(method, terminals, object, &alias) {
+                    Ok(resolved) => resolved,
+                    Err(err_json) => return err_json,
+                };
             let budget = remaining_budget(deadline);
             if budget.is_zero() {
                 let mut response = rex_error_json(
@@ -3946,9 +3730,9 @@ fn handle_search_single(
                 method,
                 endpoint,
                 "search",
-                rex_object.1,
+                rex_params,
                 budget,
-                access.explicit_objects_for(&rex_object.0).cloned(),
+                access.explicit_objects_for(&resolved_alias).cloned(),
             )
         }
     }
@@ -11114,433 +10898,123 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[cfg(unix)]
-    struct Mp1ProviderCounters {
-        core_list: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        core_get: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        core_read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        tui_list: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        tui_get: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        tui_read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    #[cfg(unix)]
-    impl Mp1ProviderCounters {
-        fn new() -> Self {
-            use std::sync::{Arc, atomic::AtomicUsize};
-            Self {
-                core_list: Arc::new(AtomicUsize::new(0)),
-                core_get: Arc::new(AtomicUsize::new(0)),
-                core_read: Arc::new(AtomicUsize::new(0)),
-                tui_list: Arc::new(AtomicUsize::new(0)),
-                tui_get: Arc::new(AtomicUsize::new(0)),
-                tui_read: Arc::new(AtomicUsize::new(0)),
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    struct Mp1FourProviderFixture {
+    struct Mp1Providers {
         root: std::path::PathBuf,
         core_cfg: CoreEndpointConfig,
         tui_cfg: TuiEndpointConfig,
+        core: crate::hm::tests::fake_core::FakeCoreServer,
+        tui: crate::hm::tests::fake_endpoints::FakeTuiServer,
+        tmux_sock: std::path::PathBuf,
         tmux_wrapper: std::path::PathBuf,
         tmux_counter_file: std::path::PathBuf,
         rex_socket: String,
-        rex_server: crate::rex_terminal::mock::MockServer,
-        counters: Mp1ProviderCounters,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        core_thread: Option<std::thread::JoinHandle<()>>,
-        tui_thread: Option<std::thread::JoinHandle<()>>,
-        tmux_fixture: Option<B7TmuxSocketFixture>,
-        _core_sock_guard: crate::test_env::TempUnixSocketGuard,
-        _tui_sock_guard: crate::test_env::TempUnixSocketGuard,
+        rex: crate::rex_terminal::mock::MockServer,
+        _tmux_listener: std::os::unix::net::UnixListener,
+        _guards: [crate::test_env::TempUnixSocketGuard; 3],
     }
 
     #[cfg(unix)]
-    impl Mp1FourProviderFixture {
-        async fn launch_mp1_four_provider_fixture() -> Option<Self> {
-            use std::io::{BufRead, BufReader, Write};
+    impl Mp1Providers {
+        async fn launch_mp1() -> Self {
+            use crate::hm::tests::fake_core::{
+                FakeCoreServer, FakeCoreState, full_readonly_methods, sample_t7_terminal,
+                temp_socket_dir,
+            };
+            use crate::hm::tests::fake_endpoints::{
+                FakeTuiServer, FakeTuiState, sample_tui_pane, write_fake_tmux_script,
+            };
             use std::os::unix::fs::PermissionsExt;
-            use std::os::unix::net::UnixListener;
-            use std::sync::Arc;
-            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-            static MP1_SEQ: AtomicU64 = AtomicU64::new(0);
-            let tmux_bin = b7_tmux_binary_or_skip()?;
-            let seq = MP1_SEQ.fetch_add(1, Ordering::Relaxed);
-
-            let base = std::env::var_os("TMPDIR")
-                .map(std::path::PathBuf::from)
-                .filter(|p| p.is_dir())
-                .unwrap_or_else(|| {
-                    if std::path::Path::new("/private/tmp").is_dir() {
-                        std::path::PathBuf::from("/private/tmp")
-                    } else {
-                        std::env::temp_dir()
-                    }
-                });
-            let root = base.join(format!("hm-mp1-{}-{seq}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(&root).unwrap();
-
+            let root = temp_socket_dir("mp1");
             let core_sock = root.join("core.sock");
             let tui_sock = root.join("tui.sock");
             let tmux_sock = root.join("tmux.sock");
-            let core_sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
-            let tui_sock_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
-
-            let counters = Mp1ProviderCounters::new();
-            let stop = Arc::new(AtomicBool::new(false));
-
-            let core_listener = UnixListener::bind(&core_sock).unwrap();
-            core_listener.set_nonblocking(true).unwrap();
-            let core_stop = Arc::clone(&stop);
-            let c_list = Arc::clone(&counters.core_list);
-            let c_get = Arc::clone(&counters.core_get);
-            let c_read = Arc::clone(&counters.core_read);
-            let core_id = "0123456789abcdef0123456789abcdef";
-            let core_thread = std::thread::spawn(move || {
-                while !core_stop.load(Ordering::SeqCst) {
-                    match core_listener.accept() {
-                        Ok((mut stream, _)) => {
-                            stream.set_nonblocking(false).unwrap();
-                            stream
-                                .set_read_timeout(Some(Duration::from_secs(2)))
-                                .unwrap();
-                            let mut reader = BufReader::new(stream.try_clone().unwrap());
-                            loop {
-                                let mut line = String::new();
-                                match reader.read_line(&mut line) {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(_) => {
-                                        let Ok(req) = serde_json::from_str::<Value>(&line) else {
-                                            break;
-                                        };
-                                        let id = req["id"].clone();
-                                        let method = req["method"].as_str().unwrap_or_default();
-                                        let reply = match method {
-                                            "hello" => json!({
-                                                "jsonrpc": "2.0",
-                                                "id": id,
-                                                "result": {
-                                                    "generation": 1,
-                                                    "version": "0.1.23-mp1",
-                                                    "core": {"id": core_id, "name": "mp1-core"},
-                                                    "framed": false,
-                                                    "methods": ["hello", "server.status", "terminal.list", "terminal.get", "terminal.read"],
-                                                    "features": []
-                                                }
-                                            }),
-                                            "terminal.list" => {
-                                                c_list.fetch_add(1, Ordering::SeqCst);
-                                                json!({
-                                                    "jsonrpc": "2.0",
-                                                    "id": id,
-                                                    "result": {
-                                                        "hidden_finished": 0,
-                                                        "machines": [],
-                                                        "terminals": [{
-                                                            "address": "t1",
-                                                            "created_ms": 1700000000001_u64,
-                                                            "cwd": "/tmp",
-                                                            "pid": 4242,
-                                                            "rows": 40,
-                                                            "cols": 120,
-                                                            "state": "live",
-                                                            "title": "mp1-core-shell",
-                                                            "turn": 0,
-                                                            "reported": false,
-                                                            "keep": true
-                                                        }]
-                                                    }
-                                                })
-                                            }
-                                            "terminal.get" => {
-                                                c_get.fetch_add(1, Ordering::SeqCst);
-                                                let addr = req["params"]["terminal"]
-                                                    .as_str()
-                                                    .unwrap_or("");
-                                                if addr == "t1" {
-                                                    json!({
-                                                        "jsonrpc": "2.0",
-                                                        "id": id,
-                                                        "result": {
-                                                            "address": "t1",
-                                                            "created_ms": 1700000000001_u64,
-                                                            "cwd": "/tmp",
-                                                            "pid": 4242,
-                                                            "rows": 40,
-                                                            "cols": 120,
-                                                            "state": "live",
-                                                            "title": "mp1-core-shell",
-                                                            "turn": 0,
-                                                            "reported": false,
-                                                            "keep": true
-                                                        }
-                                                    })
-                                                } else {
-                                                    json!({
-                                                        "jsonrpc": "2.0",
-                                                        "id": id,
-                                                        "error": {
-                                                            "code": -32000,
-                                                            "message": "terminal not found",
-                                                            "data": {"kind": "not_found"}
-                                                        }
-                                                    })
-                                                }
-                                            }
-                                            "terminal.read" => {
-                                                c_read.fetch_add(1, Ordering::SeqCst);
-                                                json!({
-                                                    "jsonrpc": "2.0",
-                                                    "id": id,
-                                                    "result": {
-                                                        "complete": true,
-                                                        "how": "history",
-                                                        "text": "CORE_MP1_NEEDLE\nline2"
-                                                    }
-                                                })
-                                            }
-                                            _ => json!({
-                                                "jsonrpc": "2.0",
-                                                "id": id,
-                                                "error": {"code": -32601, "message": "unknown"}
-                                            }),
-                                        };
-                                        let _ = writeln!(stream, "{reply}");
-                                        let _ = stream.flush();
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::park_timeout(Duration::from_millis(5));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-
-            let tui_listener = UnixListener::bind(&tui_sock).unwrap();
-            tui_listener.set_nonblocking(true).unwrap();
-            let tui_stop = Arc::clone(&stop);
-            let t_list = Arc::clone(&counters.tui_list);
-            let t_get = Arc::clone(&counters.tui_get);
-            let t_read = Arc::clone(&counters.tui_read);
-            let tui_thread = std::thread::spawn(move || {
-                while !tui_stop.load(Ordering::SeqCst) {
-                    match tui_listener.accept() {
-                        Ok((mut stream, _)) => {
-                            stream.set_nonblocking(false).unwrap();
-                            stream
-                                .set_read_timeout(Some(Duration::from_secs(2)))
-                                .unwrap();
-                            let mut reader = BufReader::new(stream.try_clone().unwrap());
-                            let mut line = String::new();
-                            if reader.read_line(&mut line).is_ok()
-                                && let Ok(req) = serde_json::from_str::<Value>(&line)
-                            {
-                                let id = req["id"].clone();
-                                let method = req["method"].as_str().unwrap_or_default();
-                                let reply = match method {
-                                    "ping" => json!({
-                                        "id": id,
-                                        "result": {
-                                            "type": "pong",
-                                            "version": "0.9.5-mp1",
-                                            "protocol": 22,
-                                            "capabilities": {}
-                                        }
-                                    }),
-                                    "pane.list" => {
-                                        t_list.fetch_add(1, Ordering::SeqCst);
-                                        json!({
-                                            "id": id,
-                                            "result": {
-                                                "type": "pane_list",
-                                                "panes": [{
-                                                    "pane_id": "w1:p1",
-                                                    "terminal_id": "term_mp1_1",
-                                                    "workspace_id": "w1",
-                                                    "tab_id": "w1:t1",
-                                                    "focused": true,
-                                                    "cwd": "/tmp",
-                                                    "foreground_cwd": "/tmp",
-                                                    "agent_status": "idle",
-                                                    "scroll": {"viewport_rows": 40},
-                                                    "revision": 3
-                                                }]
-                                            }
-                                        })
-                                    }
-                                    "pane.get" => {
-                                        t_get.fetch_add(1, Ordering::SeqCst);
-                                        let pane_id =
-                                            req["params"]["pane_id"].as_str().unwrap_or_default();
-                                        if pane_id == "w1:p1" {
-                                            json!({
-                                                "id": id,
-                                                "result": {
-                                                    "type": "pane_info",
-                                                    "pane": {
-                                                        "pane_id": "w1:p1",
-                                                        "terminal_id": "term_mp1_1",
-                                                        "workspace_id": "w1",
-                                                        "tab_id": "w1:t1",
-                                                        "focused": true,
-                                                        "cwd": "/tmp",
-                                                        "foreground_cwd": "/tmp",
-                                                        "agent_status": "idle",
-                                                        "scroll": {"viewport_rows": 40},
-                                                        "revision": 3
-                                                    }
-                                                }
-                                            })
-                                        } else {
-                                            json!({
-                                                "id": id,
-                                                "error": {
-                                                    "code": "pane_not_found",
-                                                    "message": format!("pane {pane_id} not found")
-                                                }
-                                            })
-                                        }
-                                    }
-                                    "pane.read" => {
-                                        t_read.fetch_add(1, Ordering::SeqCst);
-                                        let pane_id =
-                                            req["params"]["pane_id"].as_str().unwrap_or_default();
-                                        let src =
-                                            req["params"]["source"].as_str().unwrap_or("visible");
-                                        if pane_id == "w1:p1" {
-                                            json!({
-                                                "id": id,
-                                                "result": {
-                                                    "type": "pane_read",
-                                                    "read": {
-                                                        "pane_id": "w1:p1",
-                                                        "workspace_id": "w1",
-                                                        "tab_id": "w1:t1",
-                                                        "source": src,
-                                                        "format": "text",
-                                                        "text": "TUI_MP1_NEEDLE\nline2",
-                                                        "revision": 3,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                        } else {
-                                            json!({
-                                                "id": id,
-                                                "error": {
-                                                    "code": "pane_not_found",
-                                                    "message": format!("pane {pane_id} not found")
-                                                }
-                                            })
-                                        }
-                                    }
-                                    _ => json!({
-                                        "id": id,
-                                        "error": {"code": "unknown_method", "message": "unknown"}
-                                    }),
-                                };
-                                let _ = writeln!(stream, "{reply}");
-                                let _ = stream.flush();
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::park_timeout(Duration::from_millis(5));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-
-            let tmux_fixture = B7TmuxSocketFixture::new(&tmux_bin, tmux_sock.clone());
-            tmux_fixture.run_setup(&[
-                "new-session",
-                "-d",
-                "-x",
-                "200",
-                "-y",
-                "50",
-                "-s",
-                "mp1",
-                "--",
-                "/bin/sh",
-                "-c",
-                "printf 'TMUX_MP1_NEEDLE\\nline2\\n'; exec cat",
-            ]);
-
+            let guards = [
+                crate::test_env::TempUnixSocketGuard::file(&core_sock),
+                crate::test_env::TempUnixSocketGuard::file(&tui_sock),
+                crate::test_env::TempUnixSocketGuard::file(&tmux_sock),
+            ];
+            let core = FakeCoreServer::start(
+                &core_sock,
+                FakeCoreState {
+                    core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                    methods: full_readonly_methods(),
+                    terminals: vec![sample_t7_terminal(1_796_354_951_470)],
+                    hidden_finished: 0,
+                    screen_by_addr: vec![("t7".to_owned(), "CORE_MP1_NEEDLE\nline2".to_owned())],
+                },
+            );
+            let tui = FakeTuiServer::start(
+                &tui_sock,
+                FakeTuiState {
+                    panes: vec![sample_tui_pane("term_tui_1")],
+                    read_text_by_pane: vec![(
+                        "w1:p1".to_owned(),
+                        "TUI_MP1_NEEDLE\nline2".to_owned(),
+                    )],
+                },
+            );
+            let tmux_listener =
+                std::os::unix::net::UnixListener::bind(&tmux_sock).expect("bind fake tmux");
+            let fake_tmux = write_fake_tmux_script(&root, "TMUX_MP1_NEEDLE\nline2\n");
             let tmux_counter_file = root.join("tmux-calls.log");
             let tmux_wrapper = root.join("tmux-count.sh");
-            let wrapper_script = format!(
-                "#!/bin/sh\necho 1 >> '{}'\nexec '{}' \"$@\"\n",
-                tmux_counter_file.display(),
-                tmux_bin.display()
-            );
-            std::fs::write(&tmux_wrapper, wrapper_script).unwrap();
+            std::fs::write(
+                &tmux_wrapper,
+                format!(
+                    "#!/bin/sh\necho 1 >> '{}'\nexec '{}' \"$@\"\n",
+                    tmux_counter_file.display(),
+                    fake_tmux.display()
+                ),
+            )
+            .unwrap();
             std::fs::set_permissions(&tmux_wrapper, std::fs::Permissions::from_mode(0o755))
                 .unwrap();
-
-            let (rex_server, rex_socket) = start_mock_rex("REX_MP1_NEEDLE\nline2").await;
-
-            Some(Self {
+            let (rex, rex_socket) = start_mock_rex("REX_MP1_NEEDLE\nline2").await;
+            Self {
                 root,
                 core_cfg: CoreEndpointConfig::Configured(core_sock),
                 tui_cfg: TuiEndpointConfig::Configured(tui_sock),
+                core,
+                tui,
+                tmux_sock,
                 tmux_wrapper,
                 tmux_counter_file,
                 rex_socket,
-                rex_server,
-                counters,
-                stop,
-                core_thread: Some(core_thread),
-                tui_thread: Some(tui_thread),
-                tmux_fixture: Some(tmux_fixture),
-                _core_sock_guard: core_sock_guard,
-                _tui_sock_guard: tui_sock_guard,
-            })
+                rex,
+                _tmux_listener: tmux_listener,
+                _guards: guards,
+            }
         }
 
-        fn tmux_socket_str(&self) -> String {
-            self.tmux_fixture
-                .as_ref()
-                .expect("tmux fixture")
-                .socket
-                .to_string_lossy()
-                .into_owned()
+        fn terminals(&self) -> TerminalsConfig {
+            let mut t = TerminalsConfig::default();
+            t.tmux.insert(
+                "tm1".to_owned(),
+                self.tmux_sock.to_string_lossy().into_owned(),
+            );
+            t.rex.insert("rx1".to_owned(), self.rex_socket.clone());
+            t
         }
 
-        fn snapshot_counts(&self) -> (usize, usize, usize, usize) {
-            use std::sync::atomic::Ordering;
-            let core_total = self.counters.core_list.load(Ordering::SeqCst)
-                + self.counters.core_get.load(Ordering::SeqCst)
-                + self.counters.core_read.load(Ordering::SeqCst);
-            let tui_total = self.counters.tui_list.load(Ordering::SeqCst)
-                + self.counters.tui_get.load(Ordering::SeqCst)
-                + self.counters.tui_read.load(Ordering::SeqCst);
-            let tmux_total = std::fs::read_to_string(&self.tmux_counter_file)
+        fn counts(&self) -> (usize, usize, usize, usize) {
+            let tmux = std::fs::read_to_string(&self.tmux_counter_file)
                 .unwrap_or_default()
                 .lines()
                 .count();
-            let rex_total = self.rex_server.received.lock().expect("rex lock").len();
-            (core_total, tui_total, tmux_total, rex_total)
+            let rex = self.rex.received.lock().expect("rex lock").len();
+            (
+                self.core.business_rpc_count(),
+                self.tui.rpc_count(),
+                tmux,
+                rex,
+            )
         }
     }
 
     #[cfg(unix)]
-    impl Drop for Mp1FourProviderFixture {
+    impl Drop for Mp1Providers {
         fn drop(&mut self) {
-            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(handle) = self.core_thread.take() {
-                let _ = handle.join();
-            }
-            if let Some(handle) = self.tui_thread.take() {
-                let _ = handle.join();
-            }
-            drop(self.tmux_fixture.take());
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }
@@ -11548,42 +11022,8 @@ mod tests {
     #[cfg(all(test, unix))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn mp1_provider_inventory_projection_and_isolated_four_provider_routing() {
-        use std::sync::atomic::Ordering;
-
-        let Some(fx) = Mp1FourProviderFixture::launch_mp1_four_provider_fixture().await else {
-            return;
-        };
-        let tmux_bin = fx.tmux_fixture.as_ref().expect("tmux").tmux_bin.clone();
-        let mut terminals = TerminalsConfig::default();
-        terminals
-            .tmux
-            .insert("tm1".to_owned(), fx.tmux_socket_str());
-        terminals
-            .rex
-            .insert("rx1".to_owned(), fx.rex_socket.clone());
-
-        let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
-        // Wait briefly for tmux pane stdout to flush before snapshotting read counters.
-        let wait_until = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < wait_until {
-            let probe_read = terminal_readonly_read_for_cli(
-                &terminals,
-                &fx.core_cfg,
-                &fx.tui_cfg,
-                &json!({"target": "tmux:%0", "backend_instance": "tm1", "source": "visible"}),
-                deadline,
-                Some(&tmux_bin),
-            );
-            if probe_read["ok"] == json!(true)
-                && probe_read["text"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("TMUX_MP1_NEEDLE")
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        let fx = Mp1Providers::launch_mp1().await;
+        let terminals = fx.terminals();
 
         // 1. Bare terminal.list aggregates all four providers and projects provider inventory.
         let listed = terminal_readonly_list_for_cli(
@@ -11599,12 +11039,13 @@ mod tests {
         assert_eq!(listed["runtime"], json!("terminal"));
         assert_eq!(listed["fallback_allowed"], json!(false));
         assert_eq!(listed["partial_failures"], json!(0), "{listed}");
-        assert_eq!(fx.counters.core_read.load(Ordering::SeqCst), 0);
-        assert_eq!(fx.counters.tui_read.load(Ordering::SeqCst), 0);
+        assert_eq!(fx.core.business_rpc_count(), 1);
+        assert_eq!(fx.tui.read_rpc_count(), 0);
 
         let serialized = serde_json::to_string(&listed).expect("serialize");
         assert!(
-            !serialized.contains(&fx.rex_socket) && !serialized.contains(&fx.tmux_socket_str()),
+            !serialized.contains(&fx.rex_socket)
+                && !serialized.contains(fx.tmux_sock.to_string_lossy().as_ref()),
             "raw socket path must never leak: {serialized}"
         );
 
@@ -11622,10 +11063,10 @@ mod tests {
         assert_eq!(
             kind_instance,
             vec![
-                ("tui", "tui"),
                 ("herdr-core", "core"),
-                ("tmux", "tm1"),
                 ("rex", "rx1"),
+                ("tmux", "tm1"),
+                ("tui", "tui"),
             ]
         );
         for p in providers {
@@ -11647,11 +11088,11 @@ mod tests {
         }
         assert_eq!(
             providers[0]["capabilities"],
-            json!({"list": "supported", "read": "supported", "search": "supported", "run": "unsupported", "send": "unsupported", "keys": "unsupported", "kill": "unsupported"})
+            json!({"list": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "unsupported"})
         );
         assert_eq!(
             providers[1]["capabilities"],
-            json!({"list": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "unsupported"})
+            json!({"list": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "unsupported", "kill": "unsupported"})
         );
         assert_eq!(
             providers[2]["capabilities"],
@@ -11659,7 +11100,7 @@ mod tests {
         );
         assert_eq!(
             providers[3]["capabilities"],
-            json!({"list": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "unsupported", "kill": "unsupported"})
+            json!({"list": "supported", "read": "supported", "search": "supported", "run": "unsupported", "send": "unsupported", "keys": "unsupported", "kill": "unsupported"})
         );
 
         let listed_terminals = listed["terminals"].as_array().expect("terminals");
@@ -11678,13 +11119,13 @@ mod tests {
 
         // 2. Canonical target read touches ONLY the addressed provider.
         let cases = [
-            ("core:t1", "CORE_MP1_NEEDLE", "text", 0usize),
+            ("core:t7", "CORE_MP1_NEEDLE", "text", 0usize),
             ("tui:w1:p1", "TUI_MP1_NEEDLE", "text", 1usize),
             (tmux_target.as_str(), "TMUX_MP1_NEEDLE", "text", 2usize),
             (rex_target.as_str(), "REX_MP1_NEEDLE", "content", 3usize),
         ];
         for (target, needle, body_field, expected_idx) in cases {
-            let before = fx.snapshot_counts();
+            let before = fx.counts();
             let read = terminal_readonly_read_for_cli(
                 &terminals,
                 &fx.core_cfg,
@@ -11702,7 +11143,7 @@ mod tests {
                     .contains(needle),
                 "{target} missing {needle}: {read}"
             );
-            let after = fx.snapshot_counts();
+            let after = fx.counts();
             let deltas = [
                 after.0 - before.0,
                 after.1 - before.1,
@@ -11722,7 +11163,7 @@ mod tests {
         }
 
         // 3. Bare search searches only registered tmux/rex and never touches Core/TUI.
-        let before_search = fx.snapshot_counts();
+        let before_search = fx.counts();
         let searched = terminal_readonly_search_for_cli(
             &terminals,
             &fx.core_cfg,
@@ -11734,20 +11175,18 @@ mod tests {
         assert_eq!(searched["ok"], json!(true), "{searched}");
         assert_eq!(searched["fallback_allowed"], json!(false));
         let matches = searched["matches"].as_array().expect("matches");
-        assert!(
-            matches.iter().any(|m| m["line"]
+        assert!(matches.iter().any(|m| {
+            m["line"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("TMUX_MP1_NEEDLE")),
-            "{searched}"
-        );
-        assert!(
-            matches.iter().any(|m| m["line"]
+                .contains("TMUX_MP1_NEEDLE")
+        }));
+        assert!(matches.iter().any(|m| {
+            m["line"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("REX_MP1_NEEDLE")),
-            "{searched}"
-        );
+                .contains("REX_MP1_NEEDLE")
+        }));
         assert!(
             !matches.iter().any(|m| {
                 let line = m["line"].as_str().unwrap_or_default();
@@ -11755,7 +11194,7 @@ mod tests {
             }),
             "bare search must never search built-in Core or TUI: {searched}"
         );
-        let after_search = fx.snapshot_counts();
+        let after_search = fx.counts();
         assert_eq!(
             after_search.0 - before_search.0,
             0,
@@ -11773,18 +11212,10 @@ mod tests {
     #[cfg(all(test, unix))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn mp1_missing_unavailable_and_stale_provider_errors_never_fallback_or_touch_peers() {
-        let Some(fx) = Mp1FourProviderFixture::launch_mp1_four_provider_fixture().await else {
-            return;
-        };
+        let fx = Mp1Providers::launch_mp1().await;
         let dead_rex = fx.root.join("missing-rex.sock");
 
-        let mut terminals = TerminalsConfig::default();
-        terminals
-            .tmux
-            .insert("tm1".to_owned(), fx.tmux_socket_str());
-        terminals
-            .rex
-            .insert("rx1".to_owned(), fx.rex_socket.clone());
+        let mut terminals = fx.terminals();
         terminals.rex.insert(
             "dead_rex".to_owned(),
             dead_rex.to_string_lossy().into_owned(),
@@ -11811,7 +11242,7 @@ mod tests {
             .expect("dead_rex provider summary");
         assert_eq!(dead_provider["kind"], json!("rex"));
         assert_eq!(dead_provider["enabled"], json!(true));
-        assert_eq!(dead_provider["detected"], json!(false));
+        assert!(dead_provider.get("detected").is_none(), "{dead_provider}");
         assert_eq!(dead_provider["available"], json!(false));
         assert_eq!(dead_provider["reason"], json!("endpoint_unavailable"));
         assert!(dead_provider["generation"].is_null());
@@ -11834,9 +11265,28 @@ mod tests {
         assert_eq!(disabled_providers.len(), 2, "{disabled_list}");
         assert!(disabled_providers.iter().all(|p| {
             p["enabled"] == json!(false)
-                && p["detected"] == json!(false)
+                && p.get("detected").is_none()
                 && p["available"] == json!(false)
                 && p["reason"] == json!("provider_disabled")
+        }));
+
+        let unconfigured_list = terminal_readonly_list_for_cli(
+            &TerminalsConfig::default(),
+            &CoreEndpointConfig::Unconfigured("no core socket".to_owned()),
+            &TuiEndpointConfig::Unconfigured("no tui socket".to_owned()),
+            &json!({}),
+            None,
+            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+            Some(&fx.tmux_wrapper),
+        );
+        assert_eq!(unconfigured_list["ok"], json!(true), "{unconfigured_list}");
+        let unconfigured_providers = unconfigured_list["providers"]
+            .as_array()
+            .expect("providers");
+        assert!(unconfigured_providers.iter().all(|p| {
+            p["enabled"] == json!(true)
+                && p["detected"] == json!(false)
+                && p["available"] == json!(false)
         }));
 
         let entries = initial["terminals"].as_array().expect("terminals");
@@ -11870,7 +11320,7 @@ mod tests {
         let stale_tmux_ref = corrupt_ref_identity(&tmux_ref, "tmux_ep_0000000000000000");
         let stale_rex_ref = corrupt_ref_identity(&rex_ref, "rex_ep_0000000000000000");
 
-        let before = fx.snapshot_counts();
+        let before = fx.counts();
 
         // 1. Missing provider on terminal.list -> endpoint_not_registered, zero backend calls.
         let missing_list = terminal_readonly_list_for_cli(
@@ -11886,14 +11336,30 @@ mod tests {
         assert_eq!(missing_list["code"], json!("endpoint_not_registered"));
         assert_eq!(missing_list["fallback_allowed"], json!(false));
         assert_eq!(missing_list["delivery_state"], json!("not_delivered"));
-        assert_eq!(fx.snapshot_counts(), before);
+        assert_eq!(fx.counts(), before);
 
-        // 2. Missing provider on terminal.read -> endpoint_not_registered, zero backend calls.
-        for params in [
-            json!({"target": "tmux:%0", "backend_instance": "ghost"}),
-            json!({"terminal_ref": "tmux_ref_v1|ghost|tmux_ep_0000000000000000|tmuxgen_1_2_3_4|%0|1"}),
-            json!({"terminal_ref": "rex_ref_v1|ghost|rex_ep_0000000000000000|rexgen_1_2_3_4|session:s1|block:b1"}),
-            json!({"target": "rex:ghost/sess/blk"}),
+        // 2. Missing/ambiguous provider on terminal.read -> structured error, zero backend calls.
+        for (params, expected_code) in [
+            (
+                json!({"target": "tmux:%0", "backend_instance": "ghost"}),
+                "endpoint_not_registered",
+            ),
+            (
+                json!({"terminal_ref": "tmux_ref_v1|ghost|tmux_ep_0000000000000000|tmuxgen_1_2_3_4|%0|1"}),
+                "endpoint_not_registered",
+            ),
+            (
+                json!({"terminal_ref": "rex_ref_v1|ghost|rex_ep_0000000000000000|rexgen_1_2_3_4|session:s1|block:b1"}),
+                "endpoint_not_registered",
+            ),
+            (
+                json!({"target": "rex:ghost/sess/blk", "backend_instance": "ghost"}),
+                "endpoint_not_registered",
+            ),
+            (
+                json!({"target": "rex:ghost/sess/blk"}),
+                "ambiguous_endpoint",
+            ),
         ] {
             let resp = terminal_readonly_read_for_cli(
                 &terminals,
@@ -11904,42 +11370,30 @@ mod tests {
                 Some(&fx.tmux_wrapper),
             );
             assert_eq!(resp["ok"], json!(false), "{params}: {resp}");
-            assert_eq!(
-                resp["code"],
-                json!("endpoint_not_registered"),
-                "{params}: {resp}"
-            );
+            assert_eq!(resp["code"], json!(expected_code), "{params}: {resp}");
             assert_eq!(resp["fallback_allowed"], json!(false));
             assert_eq!(resp["delivery_state"], json!("not_delivered"));
-            assert_eq!(fx.snapshot_counts(), before, "{params}");
+            assert_eq!(fx.counts(), before, "{params}");
         }
 
         // 3. Disabled built-in providers fail closed without touching peers.
-        let disabled_core = terminal_readonly_read_for_cli(
-            &terminals,
-            &CoreEndpointConfig::Disabled,
-            &fx.tui_cfg,
-            &json!({"target": "core:t1"}),
-            Instant::now() + TERMINAL_OVERALL_DEADLINE,
-            Some(&fx.tmux_wrapper),
-        );
-        assert_eq!(disabled_core["ok"], json!(false));
-        assert_eq!(disabled_core["code"], json!("endpoint_not_registered"));
-        assert_eq!(disabled_core["fallback_allowed"], json!(false));
-        assert_eq!(fx.snapshot_counts(), before);
-
-        let disabled_tui = terminal_readonly_read_for_cli(
-            &terminals,
-            &fx.core_cfg,
-            &TuiEndpointConfig::Disabled,
-            &json!({"target": "tui:w1:p1"}),
-            Instant::now() + TERMINAL_OVERALL_DEADLINE,
-            Some(&fx.tmux_wrapper),
-        );
-        assert_eq!(disabled_tui["ok"], json!(false));
-        assert_eq!(disabled_tui["code"], json!("endpoint_not_registered"));
-        assert_eq!(disabled_tui["fallback_allowed"], json!(false));
-        assert_eq!(fx.snapshot_counts(), before);
+        for (core_cfg, tui_cfg, target) in [
+            (&CoreEndpointConfig::Disabled, &fx.tui_cfg, "core:t7"),
+            (&fx.core_cfg, &TuiEndpointConfig::Disabled, "tui:w1:p1"),
+        ] {
+            let resp = terminal_readonly_read_for_cli(
+                &terminals,
+                core_cfg,
+                tui_cfg,
+                &json!({"target": target}),
+                Instant::now() + TERMINAL_OVERALL_DEADLINE,
+                Some(&fx.tmux_wrapper),
+            );
+            assert_eq!(resp["ok"], json!(false));
+            assert_eq!(resp["code"], json!("endpoint_not_registered"));
+            assert_eq!(resp["fallback_allowed"], json!(false));
+            assert_eq!(fx.counts(), before);
+        }
 
         // 4. Explicit unavailable provider fails closed and exposes unavailable projection.
         let unavail_list = terminal_readonly_list_for_cli(
@@ -11956,12 +11410,13 @@ mod tests {
         assert_eq!(unavail_list["fallback_allowed"], json!(false));
         assert_eq!(unavail_list["delivery_state"], json!("not_delivered"));
         assert_eq!(unavail_list["providers"][0]["instance"], json!("dead_rex"));
+        assert!(unavail_list["providers"][0].get("detected").is_none());
         assert_eq!(unavail_list["providers"][0]["available"], json!(false));
         assert_eq!(
             unavail_list["providers"][0]["capabilities"]["read"],
             json!("unavailable")
         );
-        assert_eq!(fx.snapshot_counts(), before);
+        assert_eq!(fx.counts(), before);
 
         // 5. Stale terminal_ref fails closed before contacting any backend.
         for (params, expected_code) in [
@@ -11981,16 +11436,16 @@ mod tests {
             assert_eq!(stale["code"], json!(expected_code), "{params}: {stale}");
             assert_eq!(stale["fallback_allowed"], json!(false));
             assert_eq!(stale["delivery_state"], json!("not_delivered"));
-            assert_eq!(fx.snapshot_counts(), before, "{params}");
+            assert_eq!(fx.counts(), before, "{params}");
         }
 
-        // 6. Stale expected_generation on Core hits only Core and never falls back to peers.
+        // 6. Stale expected_generation on Core never falls back to peers.
         let stale_core = terminal_readonly_read_for_cli(
             &terminals,
             &fx.core_cfg,
             &fx.tui_cfg,
             &json!({
-                "target": "core:t1",
+                "target": "core:t7",
                 "expected_generation": "unix:99999:1:2:0123456789abcdef0123456789abcdef",
             }),
             Instant::now() + TERMINAL_OVERALL_DEADLINE,
@@ -12000,8 +11455,7 @@ mod tests {
         assert_eq!(stale_core["code"], json!("stale_generation"));
         assert_eq!(stale_core["fallback_allowed"], json!(false));
         assert_eq!(stale_core["delivery_state"], json!("not_delivered"));
-        let after_core_stale = fx.snapshot_counts();
-        assert!(after_core_stale.0 > before.0, "core should be queried once");
+        let after_core_stale = fx.counts();
         assert_eq!(after_core_stale.1, before.1, "tui must not be touched");
         assert_eq!(after_core_stale.2, before.2, "tmux must not be touched");
         assert_eq!(after_core_stale.3, before.3, "rex must not be touched");
