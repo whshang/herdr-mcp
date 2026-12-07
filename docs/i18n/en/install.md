@@ -8,7 +8,7 @@ The goal is to connect a local workstation to ChatGPT / Web AI while keeping sou
 
 ## Before installation
 
-### 1. Herdr dependency is self-repaired by `herdr-mcp install`
+### 1. Terminal runtime is optional; `herdr-mcp install` installs only herdr-mcp
 
 You may inspect Herdr manually with:
 
@@ -17,9 +17,9 @@ herdr --version
 herdr api schema >/dev/null
 ```
 
-but those commands are diagnostic, not a first-install prerequisite. The normal `herdr-mcp install` path now resolves Herdr from `HERDR_BIN`, the stable per-user location, Homebrew/`/usr/local`, or the current PATH. If Herdr is already installed, herdr-mcp verifies the CLI/API and attempts `herdr update` (using live handoff when a server is already running). If Herdr cannot be found, herdr-mcp downloads and runs the official installer from <https://herdr.dev/tui/>. After the herdr-mcp service is installed it also verifies that the local Herdr Server/API is reachable; macOS uses the owned Supervisor/TCC-broker path, while Linux/Windows start the current-user Herdr server when needed.
+but those commands are diagnostic, not a first-install prerequisite. `herdr-mcp install` never downloads, installs, updates or starts a terminal runtime: it installs and starts only herdr-mcp. Herdr TUI (`herdr`), herdr-core (`hc`), Rex and tmux are optional and user-chosen. When a fresh config is written, herdr-mcp records `runtime.backend` = `tui` if a local `herdr` executable already exists and `none` otherwise; under `none` the runtime still serves WebChat, memory, continuity, Edge/device and loopback MCP, while pane, workspace, agent and PTY tools return `terminal_runtime_not_configured`.
 
-The official installer remains the manual fallback for troubleshooting:
+When you want pane capabilities, install Herdr TUI yourself from its official channel:
 
 ```bash
 # macOS / Linux
@@ -31,7 +31,7 @@ curl -fsSL https://herdr.dev/install.sh | sh
 powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"
 ```
 
-These are the Herdr TUI installers. herdr-mcp supports only the Herdr TUI; do not install the Herdr app or herdr-core (`hc`) for herdr-mcp, because herdr-mcp v1.1 does not support that separate runtime. See the [platform support matrix](platform-support-matrix.md).
+These are the Herdr TUI installers. After installing Herdr TUI, set `runtime.backend` to `tui` in the herdr-mcp config and restart the runtime; an explicit herdr-core configuration is the equivalent alternative for `herdr-core`. Rex and tmux are separate user-installed read-only endpoints that `runtime.backend` never falls back to. See the [platform support matrix](platform-support-matrix.md).
 
 ### 2. Decide which client path you need
 
@@ -41,7 +41,7 @@ These are the Herdr TUI installers. herdr-mcp supports only the Herdr TUI; do no
 
 ## Supported platform boundary
 
-Use the GitHub `Latest` stable Release at <https://github.com/whshang/herdr-mcp/releases>. First-device `worker bootstrap` and existing-fleet `worker connect` are production-qualified on Apple Silicon macOS and native Debian-class Linux on both x86_64 and ARM64. Herdr-MCP 1.0 also enables first-device `worker bootstrap` on native Windows, including canonical device enrollment, Windows Credential Manager persistence, managed runtime activation, and Link reconciliation. Windows x86_64 and Windows ARM64 remain published 1.0 candidates rather than Production platforms: Windows x86_64 has been exercised on physical hardware for install/recovery and a real Connector conversation, while the exact final 1.0 candidate still requires a fresh first-device bootstrap record plus the remaining #394 promotion evidence. Windows ARM64 still has hosted-runner qualification only. Windows uses Herdr named pipes, Windows Credential Manager, current-user Startup-folder shortcut autostart, and detached user processes. The explicit `herdr-mcp install` path now owns Herdr dependency recovery on Windows too: it resolves or installs the official Herdr CLI, attempts the stable update, and verifies that the current-user `herdr server` is reachable. Herdr uninstall remains independent. Browser Native Messaging and product-level reinstall/uninstall remain outside the Windows physical-UAT claim. See the [platform support matrix](platform-support-matrix.md) for the exact tested/not-yet-tested boundary.
+Use the GitHub `Latest` stable Release at <https://github.com/whshang/herdr-mcp/releases>. First-device `worker bootstrap` and existing-fleet `worker connect` are production-qualified on Apple Silicon macOS and native Debian-class Linux on both x86_64 and ARM64. Herdr-MCP 1.0 also enables first-device `worker bootstrap` on native Windows, including canonical device enrollment, Windows Credential Manager persistence, managed runtime activation, and Link reconciliation. Windows x86_64 and Windows ARM64 remain published 1.0 candidates rather than Production platforms: Windows x86_64 has been exercised on physical hardware for install/recovery and a real Connector conversation, while the exact final 1.0 candidate still requires a fresh first-device bootstrap record plus the remaining #394 promotion evidence. Windows ARM64 still has hosted-runner qualification only. Windows uses Herdr named pipes, Windows Credential Manager, current-user Startup-folder shortcut autostart, and detached user processes. The explicit `herdr-mcp install` path does not install or start Herdr on Windows either: with no `herdr` executable present, a fresh config records `runtime.backend` = `none` and pane tools answer `terminal_runtime_not_configured` until the user installs Herdr TUI from its official channel and switches the backend. Herdr install and uninstall remain independent. Browser Native Messaging and product-level reinstall/uninstall remain outside the Windows physical-UAT claim. See the [platform support matrix](platform-support-matrix.md) for the exact tested/not-yet-tested boundary.
 
 For an older installation, follow [Runtime self-upgrade](runtime-self-upgrade.md). Upgrade the runtime in place; do not recreate a healthy Worker, device relationship, or ChatGPT Connector just to move to the current release.
 
@@ -59,7 +59,7 @@ herdr-mcp status
 
 On Debian, use the static musl release asset matching the machine architecture: `x86_64-unknown-linux-musl` for x86_64 or `aarch64-unknown-linux-musl` for ARM64. On Windows, use `x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc` to match the machine architecture. The Linux installer prefers `systemd --user`; when no user systemd manager exists it uses the managed user-process backend. On macOS, the service is a user LaunchAgent and Full Disk Access is granted only to the stable macOS-only broker at `~/.config/herdr-mcp/tcc-broker/herdr-mcp-broker`; Linux and Windows do not use that TCC/FDA path. `sudo` does not replace macOS privacy permission.
 
-On macOS, start with `herdr-mcp permissions status`. If it reports `needs_setup`, run `herdr-mcp permissions setup`, enable the exact stable broker in **System Settings → Privacy & Security → Full Disk Access**, then run `herdr-mcp permissions verify`. Do not probe `~/Documents` before setup just to trigger macOS prompts. The host-capable broker is the stable TCC client for MCP protected-folder file and Git tools: its request surface is a fixed allowlist of protected-folder file/Git operations (`fs_read`, `fs_list`, `fs_grep`, `fs_image`, `fs_edit`, `fs_write`, `fs_patch`, `git`), not an arbitrary shell/exec surface. Native Herdr panes and Agents are governed by the TCC identity of their execution host: the managed `herdr server` is started through this host-capable broker, so panes and Agents beneath it reuse the broker identity, while a Herdr host started outside that managed path keeps that host's own TCC boundary. A normal first install therefore needs one Full Disk Access approval instead of separate approvals per process. Ordinary runtime updates preserve this broker; use `permissions setup --upgrade-broker` only for an explicit compatibility migration. macOS may separately ask once for Keychain access by the stable `herdr-mcp-credential-helper`; approve that one-time prompt and keep the helper stable across updates. Platform details live in [CLI reference](cli-reference.md) and [Troubleshooting](troubleshooting.md). Do not add public Edge while the local doctor is unhealthy.
+On macOS, start with `herdr-mcp permissions status`. If it reports `needs_setup`, run `herdr-mcp permissions setup`, enable the exact stable broker in **System Settings → Privacy & Security → Full Disk Access**, then run `herdr-mcp permissions verify`. Do not probe `~/Documents` before setup just to trigger macOS prompts. The host-capable broker is the stable TCC client for MCP protected-folder file and Git tools: its request surface is a fixed allowlist of protected-folder file/Git operations (`fs_read`, `fs_list`, `fs_grep`, `fs_image`, `fs_edit`, `fs_write`, `fs_patch`, `git`), not an arbitrary shell/exec surface. Native Herdr panes and Agents are governed by the TCC identity of their execution host: with `runtime.backend` = `tui`, the managed `herdr server` is started through this host-capable broker, so panes and Agents beneath it reuse the broker identity, while a Herdr host started outside that managed path keeps that host's own TCC boundary. A normal first install therefore needs one Full Disk Access approval instead of separate approvals per process. Ordinary runtime updates preserve this broker; use `permissions setup --upgrade-broker` only for an explicit compatibility migration. macOS may separately ask once for Keychain access by the stable `herdr-mcp-credential-helper`; approve that one-time prompt and keep the helper stable across updates. Platform details live in [CLI reference](cli-reference.md) and [Troubleshooting](troubleshooting.md). Do not add public Edge while the local doctor is unhealthy.
 
 ### Optional: fast semantic decisions
 
@@ -197,7 +197,7 @@ See [Browser extension](extension.md) and [Browser Control Center](browser-contr
 
 At minimum:
 
-- `herdr --version` works;
+- `herdr-mcp --version` works on the active runtime (Herdr is optional, so `herdr --version` matters only when `runtime.backend` is `tui`);
 - `herdr-mcp doctor` is healthy;
 - Herdr Link is connected;
 - Edge `/health` is reachable;

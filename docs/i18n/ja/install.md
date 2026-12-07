@@ -8,7 +8,7 @@
 
 ## インストール前の確認
 
-### 1. `herdr-mcp install` が Herdr 依存関係を自動修復する
+### 1. ターミナルランタイムは任意。`herdr-mcp install` は herdr-mcp だけを導入する
 
 必要なら次で Herdr を手動確認できます。
 
@@ -17,9 +17,9 @@ herdr --version
 herdr api schema >/dev/null
 ```
 
-ただし、これは初回インストールの前提条件ではありません。通常の `herdr-mcp install` は `HERDR_BIN`、ユーザーの安定インストール先、Homebrew/`/usr/local`、現在の PATH の順で Herdr を解決します。既存 Herdr は CLI/API を検証してから自動更新を試み、Server が動作中なら live handoff を使います。Herdr が見つからない場合は <https://herdr.dev/tui/> の公式 installer を取得して実行します。herdr-mcp service のインストール後には Herdr Server/API が実際に到達可能かも確認します。macOS は管理対象 Supervisor/TCC broker、Linux/Windows は必要に応じて現在のユーザーの Herdr Server を起動します。
+ただし、これは初回インストールの前提条件ではありません。`herdr-mcp install` はターミナルランタイムの取得・導入・更新・起動を一切行わず、herdr-mcp 本体だけを導入して起動します。Herdr TUI（`herdr`）、herdr-core（`hc`）、Rex、tmux はすべて任意で、導入するかはユーザーが決めます。新しい設定を書き出す際、ローカルに `herdr` 実行ファイルがあれば `runtime.backend` = `tui`、なければ `none` を記録します。`none` でも runtime は WebChat、memory、continuity、Edge/デバイス、ローカル MCP を提供し、ペイン・workspace・agent・PTY 系ツールは `terminal_runtime_not_configured` を返します。
 
-公式 installer はトラブルシューティング用の手動フォールバックとして引き続き利用できます。
+ペインを使いたい場合は、Herdr 公式チャネルから Herdr TUI を自分で導入してください。
 
 ```bash
 # macOS / Linux
@@ -31,7 +31,7 @@ curl -fsSL https://herdr.dev/install.sh | sh
 powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"
 ```
 
-これらは Herdr TUI の installer です。herdr-mcp がサポートするのは Herdr TUI だけです。herdr-mcp のために Herdr app や herdr-core（`hc`）をインストールしないでください。herdr-mcp v1.1 はこの別 runtime をサポートしません。[プラットフォームサポートマトリクス](platform-support-matrix.md) を参照してください。
+これらは Herdr TUI の installer です。Herdr TUI を導入したら、herdr-mcp 設定の `runtime.backend` を `tui` にして runtime を再起動します。herdr-core を明示設定する場合は backend を `herdr-core` にします。Rex と tmux はユーザーが自分で導入する独立した読み取り専用エンドポイントで、`runtime.backend` がこれらへ暗黙にフォールバックすることはありません。[プラットフォームサポートマトリクス](platform-support-matrix.md) を参照してください。
 
 ### 2. 必要なクライアント経路を決める
 
@@ -41,7 +41,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"
 
 ## サポート対象プラットフォームの境界
 
-<https://github.com/whshang/herdr-mcp/releases> の GitHub `Latest` stable Release を使用してください。初回デバイスの `worker bootstrap` と既存 fleet の `worker connect` は、Apple Silicon macOS と、x86_64・ARM64 双方の native Debian 系 Linux で production-qualified です。Herdr-MCP 1.0 では native Windows でも初回デバイスの `worker bootstrap` が有効になり、canonical device enrollment、Windows Credential Manager への資格情報保存、managed runtime の activation、Link reconcile まで含まれます。Windows x86_64 と Windows ARM64 は引き続き 1.0 Candidate として公開され、Production 扱いではありません。Windows x86_64 は実機で install/recovery と実際の Connector 会話まで確認済みですが、正確な最終 1.0 candidate では fresh first-device bootstrap の実機記録と #394 の残りの昇格証拠が必要です。Windows ARM64 は現在も hosted runner の qualification のみです。Windows は Herdr named pipe、Windows Credential Manager、カレントユーザーの Startup フォルダー ショートカットによる autostart、デタッチされたユーザープロセスを使用します。明示的な `herdr-mcp install` は Windows でも Herdr 依存関係の復旧を担当し、公式 Herdr CLI を解決またはインストールし、stable 更新を試み、カレントユーザーの `herdr server` が到達可能であることを確認します。Herdr のアンインストールは独立したままです。Browser Native Messaging と製品レベルの reinstall / uninstall は、Windows 実機 UAT の主張には含まれません。テスト済み / 未テストの正確な境界は [platform support matrix](platform-support-matrix.md) を参照してください。
+<https://github.com/whshang/herdr-mcp/releases> の GitHub `Latest` stable Release を使用してください。初回デバイスの `worker bootstrap` と既存 fleet の `worker connect` は、Apple Silicon macOS と、x86_64・ARM64 双方の native Debian 系 Linux で production-qualified です。Herdr-MCP 1.0 では native Windows でも初回デバイスの `worker bootstrap` が有効になり、canonical device enrollment、Windows Credential Manager への資格情報保存、managed runtime の activation、Link reconcile まで含まれます。Windows x86_64 と Windows ARM64 は引き続き 1.0 Candidate として公開され、Production 扱いではありません。Windows x86_64 は実機で install/recovery と実際の Connector 会話まで確認済みですが、正確な最終 1.0 candidate では fresh first-device bootstrap の実機記録と #394 の残りの昇格証拠が必要です。Windows ARM64 は現在も hosted runner の qualification のみです。Windows は Herdr named pipe、Windows Credential Manager、カレントユーザーの Startup フォルダー ショートカットによる autostart、デタッチされたユーザープロセスを使用します。明示的な `herdr-mcp install` も Windows で Herdr を導入・起動しません。`herdr` 実行ファイルがない場合、新しい設定は `runtime.backend` = `none` を記録し、ユーザーが公式チャネルから Herdr TUI を導入して backend を切り替えるまで、ペイン系ツールは `terminal_runtime_not_configured` を返します。Herdr の導入とアンインストールは独立したままです。Browser Native Messaging と製品レベルの reinstall / uninstall は、Windows 実機 UAT の主張には含まれません。テスト済み / 未テストの正確な境界は [platform support matrix](platform-support-matrix.md) を参照してください。
 
 古いインストールについては [Runtime self-upgrade](runtime-self-upgrade.md) に従ってください。runtime はその場でアップグレードします。現在の Release に移行するためだけに、健全な Worker、デバイス関係、ChatGPT Connector を作り直さないでください。
 
@@ -59,7 +59,7 @@ herdr-mcp status
 
 Debian では、マシンのアーキテクチャに一致する静的 musl Release アセットを使用します。x86_64 なら `x86_64-unknown-linux-musl`、ARM64 なら `aarch64-unknown-linux-musl` です。Windows では、マシンのアーキテクチャに合わせて `x86_64-pc-windows-msvc` または `aarch64-pc-windows-msvc` を使用します。Linux のインストーラーは `systemd --user` を優先し、user systemd manager が存在しない場合は managed user-process backend を使用します。macOS のサービスはユーザー LaunchAgent であり、Full Disk Access は `~/.config/herdr-mcp/tcc-broker/herdr-mcp-broker` にある安定した macOS 専用 broker にのみ付与されます。Linux と Windows はこの TCC/FDA パスを使用しません。`sudo` は macOS のプライバシー権限の代わりにはなりません。
 
-macOS では `herdr-mcp permissions status` から始めます。`needs_setup` が返る場合は `herdr-mcp permissions setup` を実行し、**System Settings → Privacy & Security → Full Disk Access** で正確にその安定した broker を有効にしてから、`herdr-mcp permissions verify` を実行します。macOS のプロンプトを引き出すためだけに、setup の前に `~/Documents` を調べないでください。host-capable broker は、MCP の保護フォルダー向けファイル / Git ツールにおける安定した TCC クライアントです。そのリクエスト面は、保護フォルダー向けファイル / Git 操作の固定 allowlist（`fs_read`、`fs_list`、`fs_grep`、`fs_image`、`fs_edit`、`fs_write`、`fs_patch`、`git`）であり、任意の shell / exec 面ではありません。native Herdr の pane と Agent は、それぞれの実行ホストの TCC identity に従います。managed `herdr server` はこの host-capable broker を通して起動されるため、その配下の pane と Agent は broker の identity を再利用します。一方、この managed パスの外で起動された Herdr ホストは、そのホスト自身の TCC 境界を保ちます。したがって通常の初回インストールでは、プロセスごとに個別承認するのではなく、Full Disk Access の承認が 1 回必要です。通常の runtime 更新はこの broker を保持します。`permissions setup --upgrade-broker` は明示的な互換 migration にのみ使用してください。macOS は別途、安定した `herdr-mcp-credential-helper` による Keychain アクセスを 1 回だけ求めることがあります。この一度きりのプロンプトを承認し、更新をまたいで helper を安定させてください。プラットフォームの詳細は [CLI reference](cli-reference.md) と [Troubleshooting](troubleshooting.md) にあります。ローカルの doctor が不健全なうちは、公開 Edge を追加しないでください。
+macOS では `herdr-mcp permissions status` から始めます。`needs_setup` が返る場合は `herdr-mcp permissions setup` を実行し、**System Settings → Privacy & Security → Full Disk Access** で正確にその安定した broker を有効にしてから、`herdr-mcp permissions verify` を実行します。macOS のプロンプトを引き出すためだけに、setup の前に `~/Documents` を調べないでください。host-capable broker は、MCP の保護フォルダー向けファイル / Git ツールにおける安定した TCC クライアントです。そのリクエスト面は、保護フォルダー向けファイル / Git 操作の固定 allowlist（`fs_read`、`fs_list`、`fs_grep`、`fs_image`、`fs_edit`、`fs_write`、`fs_patch`、`git`）であり、任意の shell / exec 面ではありません。native Herdr の pane と Agent は、それぞれの実行ホストの TCC identity に従います。managed `herdr server` は、`runtime.backend` が `tui` の場合にこの host-capable broker を通して起動されるため、その配下の pane と Agent は broker の identity を再利用します。一方、この managed パスの外で起動された Herdr ホストは、そのホスト自身の TCC 境界を保ちます。したがって通常の初回インストールでは、プロセスごとに個別承認するのではなく、Full Disk Access の承認が 1 回必要です。通常の runtime 更新はこの broker を保持します。`permissions setup --upgrade-broker` は明示的な互換 migration にのみ使用してください。macOS は別途、安定した `herdr-mcp-credential-helper` による Keychain アクセスを 1 回だけ求めることがあります。この一度きりのプロンプトを承認し、更新をまたいで helper を安定させてください。プラットフォームの詳細は [CLI reference](cli-reference.md) と [Troubleshooting](troubleshooting.md) にあります。ローカルの doctor が不健全なうちは、公開 Edge を追加しないでください。
 
 ### 任意：高速セマンティック判断
 
@@ -197,7 +197,7 @@ active channel、extension identity、Native Host runtime generation が意図�
 
 最低限、次を満たすことです。
 
-- `herdr --version` が動作する;
+- アクティブ runtime の `herdr-mcp --version` が動作する（Herdr は任意なので、`herdr --version` は `runtime.backend` が `tui` の場合のみ必要）;
 - `herdr-mcp doctor` が健全である;
 - Herdr Link が接続されている;
 - Edge の `/health` に到達できる;
