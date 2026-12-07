@@ -53,6 +53,7 @@ mod linux_service_manager;
 mod local_agent_cli;
 mod local_agent_skill;
 mod local_diagnostics;
+mod local_signing_identity;
 mod local_skills;
 mod locale;
 mod macos_credential_helper;
