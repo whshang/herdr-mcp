@@ -167,40 +167,46 @@ pub fn probe_edge_contract_for_rust_link(
     }
 }
 
+/// Probe timeout for the pre-connection `/health` read; used for both connect
+/// and the whole request so a stalled Edge can never block Link startup.
+const HEALTH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Read Edge `/health` in-process. Shelling out to a hard-coded `/usr/bin/curl`
+/// failed on Windows (no such path), so the probe uses the crate's own HTTP
+/// client: no executable discovery, no platform-specific path.
 fn fetch_health_body(health_url: &str) -> Result<String, EdgeContractError> {
-    let output = std::process::Command::new("/usr/bin/curl")
-        .args([
-            "-fsS",
-            "--connect-timeout",
-            "8",
-            "--max-time",
-            "8",
-            "-H",
-            "accept: application/json",
-            health_url,
-        ])
-        .output()
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(HEALTH_PROBE_TIMEOUT)
+        .timeout(HEALTH_PROBE_TIMEOUT)
+        .build()
+        .map_err(|error| {
+            EdgeContractError::TransportUnavailable(format!(
+                "cannot build Edge /health probe client: {error}"
+            ))
+        })?;
+    let response = client
+        .get(health_url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
         .map_err(|error| {
             EdgeContractError::TransportUnavailable(format!("cannot probe Edge /health: {error}"))
         })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let message = format!(
-            "Edge /health probe failed for {health_url}: {}",
-            stderr.trim()
-        );
-        // curl exit 22 means the HTTP endpoint was reachable but --fail
-        // rejected the status. Reachable-but-unhealthy/protocol evidence must
-        // never be bypassed by Relay. DNS/connect/TLS/reset/timeout failures
-        // are transport-unavailable and may defer the final contract fence to
-        // the authenticated Edge hello when a signed Relay route exists.
-        return if output.status.code() == Some(22) {
-            Err(EdgeContractError::Message(message))
-        } else {
-            Err(EdgeContractError::TransportUnavailable(message))
-        };
+    // A non-2xx status means the HTTP endpoint was reachable but unhealthy or
+    // protocol-incompatible. That evidence must never be bypassed by Relay.
+    // DNS/connect/TLS/reset/timeout failures are transport-unavailable and may
+    // defer the final contract fence to the authenticated Edge hello when a
+    // signed Relay route exists.
+    if !response.status().is_success() {
+        return Err(EdgeContractError::Message(format!(
+            "Edge /health probe failed for {health_url}: HTTP {}",
+            response.status()
+        )));
     }
-    String::from_utf8(output.stdout)
+    let body = response.bytes().map_err(|error| {
+        EdgeContractError::TransportUnavailable(format!("cannot read Edge /health body: {error}"))
+    })?;
+    String::from_utf8(body.to_vec())
         .map_err(|_| EdgeContractError::Message("Edge /health returned non-UTF8 body".to_owned()))
 }
 
@@ -321,6 +327,47 @@ mod tests {
         assert!(err.contains("epoch 1"));
         assert!(err.contains("runtime epoch 6"));
         assert!(err.contains("compatible Edge"));
+    }
+
+    /// Main path of the error split: a reachable Edge that answers 503 is
+    /// protocol evidence, so Relay deferral must not swallow it.
+    #[test]
+    fn reachable_edge_with_non_2xx_status_is_not_transport_unavailable() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request);
+            let body = r#"{"ok":false}"#;
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        });
+
+        let error = fetch_health_body(&format!("http://127.0.0.1:{}/health", address.port()))
+            .expect_err("503 must fail the probe");
+        assert!(matches!(error, EdgeContractError::Message(_)), "{error:?}");
+        assert!(!error.is_transport_unavailable());
+    }
+
+    /// Key failure path: an unreachable Edge stays transport-unavailable so a
+    /// qualified Relay route can defer the contract fence to the hello.
+    #[test]
+    fn refused_edge_connection_is_transport_unavailable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let error = fetch_health_body(&format!("http://127.0.0.1:{port}/health"))
+            .expect_err("a refused connection must fail the probe");
+        assert!(error.is_transport_unavailable(), "{error:?}");
     }
 
     #[test]

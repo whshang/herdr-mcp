@@ -1,7 +1,6 @@
 use crate::child_process;
 use semver::Version;
 use serde_json::{Value, json};
-use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -608,16 +607,9 @@ pub(crate) fn project_runtime(
 }
 
 fn discover_binary() -> Option<PathBuf> {
-    let home = env::var_os("HOME").map(PathBuf::from);
-    [
-        env::var_os("HERDR_BIN").map(PathBuf::from),
-        home.as_ref().map(|home| home.join(".local/bin/herdr")),
-        Some(PathBuf::from("/opt/homebrew/bin/herdr")),
-        Some(PathBuf::from("/usr/local/bin/herdr")),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|path| path.is_file())
+    // Share one discovery path with the rest of the runtime: it honours
+    // HERDR_BIN, Windows `.local/bin/herdr.exe` and the LOCALAPPDATA install.
+    crate::workstation::find_herdr_executable()
 }
 
 fn run_text(binary: &Path, args: &[&str]) -> Option<String> {
