@@ -22501,23 +22501,6 @@ exit 2
     #[test]
     fn b4_core_task_core_id_detects_target_replacement_and_preserves_legacy_records() {
         let _env_guard = crate::test_env::lock();
-        let prev_ro = env::var_os("HERDR_MCP_READONLY");
-        unsafe {
-            env::remove_var("HERDR_MCP_READONLY");
-        }
-        struct RestoreRo(Option<std::ffi::OsString>);
-        impl Drop for RestoreRo {
-            fn drop(&mut self) {
-                unsafe {
-                    match self.0.take() {
-                        Some(v) => env::set_var("HERDR_MCP_READONLY", v),
-                        None => env::remove_var("HERDR_MCP_READONLY"),
-                    }
-                }
-            }
-        }
-        let _restore_ro = RestoreRo(prev_ro);
-
         let tui_sock = portable_tmp_socket("b4-coreid-tui");
         let _g_tui = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
         let tui_listener = UnixListener::bind(&tui_sock).unwrap();
@@ -22692,23 +22675,6 @@ exit 2
     #[test]
     fn b4_task_reclaim_counterexample_refuses_label_only_mismatch_and_unverifiable_identity() {
         let _env_guard = crate::test_env::lock();
-        let prev_ro = env::var_os("HERDR_MCP_READONLY");
-        unsafe {
-            env::remove_var("HERDR_MCP_READONLY");
-        }
-        struct RestoreRo(Option<std::ffi::OsString>);
-        impl Drop for RestoreRo {
-            fn drop(&mut self) {
-                unsafe {
-                    match self.0.take() {
-                        Some(v) => env::set_var("HERDR_MCP_READONLY", v),
-                        None => env::remove_var("HERDR_MCP_READONLY"),
-                    }
-                }
-            }
-        }
-        let _restore_ro = RestoreRo(prev_ro);
-
         let (db_path, registry) = task_registry("b4-reclaim-counterexample");
         let task_id = "dispatch:hist-core-t7";
         let _task = registry

@@ -37186,6 +37186,9 @@ mod text_transfer_safety_tests {
     #[test]
     #[ignore = "launched with isolated HOME by text transfer public route tests"]
     fn text_transfer_child() {
+        // This fixture reads `HERDR_MCP_READONLY` from its own process env, so
+        // it must hold the crate-wide env guard like every other env reader.
+        let _env_guard = crate::test_env::lock();
         let Some(home) = validated_fixture_home() else {
             return;
         };

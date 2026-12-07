@@ -5065,44 +5065,6 @@ pub(crate) mod tests {
         );
     }
 
-    struct TestEnvVarGuard {
-        key: &'static str,
-        prev: Option<std::ffi::OsString>,
-    }
-
-    impl TestEnvVarGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let prev = std::env::var_os(key);
-            // SAFETY: caller holds `crate::test_env::lock()`.
-            unsafe {
-                std::env::set_var(key, value);
-            }
-            Self { key, prev }
-        }
-
-        fn remove(key: &'static str) -> Self {
-            let prev = std::env::var_os(key);
-            // SAFETY: caller holds `crate::test_env::lock()`.
-            unsafe {
-                std::env::remove_var(key);
-            }
-            Self { key, prev }
-        }
-    }
-
-    impl Drop for TestEnvVarGuard {
-        fn drop(&mut self) {
-            match self.prev.as_ref() {
-                Some(v) => unsafe {
-                    std::env::set_var(self.key, v);
-                },
-                None => unsafe {
-                    std::env::remove_var(self.key);
-                },
-            }
-        }
-    }
-
     fn temp_state_dir(label: &str) -> PathBuf {
         let unique = format!(
             "ha2-state-{label}-{}-{}",
@@ -5143,7 +5105,6 @@ pub(crate) mod tests {
     #[test]
     fn hm_attach_local_writer_main_path_sends_data_holds_lease_and_detaches_cleanly() {
         let _env_lock = crate::test_env::lock();
-        let _ro = TestEnvVarGuard::remove("HERDR_MCP_READONLY");
 
         let (credit_tx, credit_rx) = std::sync::mpsc::channel();
         let (data_tx, data_rx) = std::sync::mpsc::channel();
@@ -5381,7 +5342,6 @@ pub(crate) mod tests {
     fn hm_attach_local_writer_refusal_path_blocks_missing_receipt_readonly_stale_unconfirmed_and_no_replay()
      {
         let _env_lock = crate::test_env::lock();
-        let _ro = TestEnvVarGuard::remove("HERDR_MCP_READONLY");
 
         let pty = PtyPair::open();
         let orig_termios = pty.termios();
@@ -5437,7 +5397,7 @@ pub(crate) mod tests {
 
         // Case 2: Global readonly mode (`HERDR_MCP_READONLY=1`) refuses `--write` with zero RPCs.
         {
-            let _ro_on = TestEnvVarGuard::set("HERDR_MCP_READONLY", "1");
+            let _ro_on = crate::test_env::readonly(true);
             let ro_resp = handle_attach_with_io(
                 &["t7".to_owned(), "--write".to_owned()],
                 None,
@@ -5734,7 +5694,6 @@ pub(crate) mod tests {
     fn hm_attach_local_resume_main_path_repaints_with_gap_notice_and_handles_writer_lease() {
         use std::sync::mpsc::channel;
         let _env_lock = crate::test_env::lock();
-        let _ro = TestEnvVarGuard::remove("HERDR_MCP_READONLY");
         let assert_resumed = |server: &FakeAttachCoreServer, expect_observe: bool| {
             let g = server.state.lock().unwrap();
             assert_eq!(g.attach_requests.len(), 2);
@@ -5959,7 +5918,6 @@ pub(crate) mod tests {
     fn hm_attach_local_resume_failure_path_stops_on_generation_change_finished_and_deadline_without_replay()
      {
         let _env_lock = crate::test_env::lock();
-        let _ro = TestEnvVarGuard::remove("HERDR_MCP_READONLY");
         let state_dir = temp_state_dir("res-fail");
 
         // Case 1: Generation changed (`created_ms`) after writer drop -> immediate

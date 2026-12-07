@@ -7411,14 +7411,6 @@ mod tests {
             }
             Self { key, previous }
         }
-
-        fn remove(key: &'static str) -> Self {
-            let previous = std::env::var_os(key);
-            unsafe {
-                std::env::remove_var(key);
-            }
-            Self { key, previous }
-        }
     }
 
     #[cfg(unix)]
@@ -7518,7 +7510,6 @@ mod tests {
         let hc = IsolatedHcServer::start(hc_bin, "b4c1");
         let (admitted, state_dir) = b4_admitted_for_hc(&hc);
         let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
-        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
         let work_dir = hc.state_dir.join("work");
         std::fs::create_dir_all(&work_dir).unwrap();
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
@@ -7619,7 +7610,6 @@ mod tests {
         let hc = IsolatedHcServer::start(hc_bin, "b4c2");
         let (admitted, state_dir) = b4_admitted_for_hc(&hc);
         let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
-        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
         let work_dir = hc.state_dir.join("work");
         std::fs::create_dir_all(&work_dir).unwrap();
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
@@ -7702,7 +7692,6 @@ mod tests {
         let hc = IsolatedHcServer::start(hc_bin, "b4c3");
         let (admitted, state_dir) = b4_admitted_for_hc(&hc);
         let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
-        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
         let work_dir = hc.state_dir.join("work");
         std::fs::create_dir_all(&work_dir).unwrap();
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
@@ -7819,7 +7808,6 @@ mod tests {
         let hc = IsolatedHcServer::start(hc_bin, "b4c4");
         let (admitted, state_dir) = b4_admitted_for_hc(&hc);
         let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
-        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
         let work_dir = hc.state_dir.join("work");
         std::fs::create_dir_all(&work_dir).unwrap();
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
@@ -7928,7 +7916,6 @@ mod tests {
         let listener = UnixListener::bind(&sock_path).unwrap();
 
         let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
-        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
 
         // Pre-record a durable creation receipt in `state.db` for `(core_b4c5, t1, 1796500000000)`.
@@ -8155,7 +8142,6 @@ mod tests {
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
         // Create one owned terminal BEFORE enabling readonly mode.
         let created = {
-            let _ro_off = RestoreEnvVar::remove("HERDR_MCP_READONLY");
             terminal_namespace_call(
                 Some(&admitted),
                 TERMINAL_RUN_METHOD,
@@ -8172,7 +8158,7 @@ mod tests {
         wait_core_terminal_status(&admitted, &addr, "idle");
 
         // Now enable HERDR_MCP_READONLY=1 and verify run/send/keys are ALL refused.
-        let _ro_on = RestoreEnvVar::set("HERDR_MCP_READONLY", "1");
+        let _ro_on = crate::test_env::readonly(true);
 
         let ro_run = terminal_namespace_call(
             Some(&admitted),
@@ -8249,7 +8235,6 @@ mod tests {
         let listener = UnixListener::bind(&sock_path).unwrap();
 
         let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
-        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &affected_dir);
 
         let lost_created_ms = u64::try_from(
@@ -8432,7 +8417,6 @@ mod tests {
         let hc = IsolatedHcServer::start(hc_bin, "b4rst");
         let (admitted, state_dir) = b4_admitted_for_hc(&hc);
         let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
-        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
         let work_dir = hc.state_dir.join("work");
         std::fs::create_dir_all(&work_dir).unwrap();
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
@@ -8860,7 +8844,6 @@ mod tests {
         let (root, admitted, state_dir, work_dir) =
             b5_setup_env("r1", "rex-work", &server.socket_path);
         let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
-        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
 
         // 1. Create a runtime-owned Rex block via `terminal.run` (block_creator verified).
@@ -9012,7 +8995,7 @@ mod tests {
         assert_eq!(rex_keys["delivery_state"], json!("not_delivered"));
 
         {
-            let _ro_on = RestoreEnvVar::set("HERDR_MCP_READONLY", "1");
+            let _ro_on = crate::test_env::readonly(true);
             let ro_send = terminal_namespace_call(
                 Some(&admitted),
                 TERMINAL_SEND_METHOD,
@@ -9065,7 +9048,6 @@ mod tests {
         let (root, admitted, state_dir, work_dir) =
             b5_setup_env("r2", "rex-work", &server.socket_path);
         let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
-        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
 
         // 1. Lost `terminal.run` receipt on disconnect -> `unknown`, unclaimed.
@@ -9248,7 +9230,6 @@ mod tests {
         let (root, admitted, state_dir, work_dir) =
             b5_setup_env("r3", "rex-work", &server.socket_path);
         let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
-        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
 
         // 1. Missing `com.superlogical.terminal.shell` in `block_creator.list` -> refused.
@@ -9399,7 +9380,6 @@ mod tests {
         let (root, admitted, state_dir, work_dir) =
             b5_setup_env("r4live", "local-rex", &socket_path);
         let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
-        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
 
         let mut cleanup = LiveSessionCleanup {
@@ -10076,7 +10056,6 @@ mod tests {
         let admitted =
             b7_write_config(&root, &[("sock-a", &sock_a_path), ("sock-b", &sock_b_path)]);
         let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
-        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
 
         let state_store = std::sync::Arc::new(std::sync::Mutex::new(
@@ -10337,7 +10316,6 @@ mod tests {
             ],
         );
         let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
-        let _ro = RestoreEnvVar::remove("HERDR_MCP_READONLY");
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
 
         // 1. Absent socket: `run` fails closed without ever starting a tmux server.
@@ -10422,7 +10400,7 @@ mod tests {
         assert_eq!(with_newline["delivery_state"], json!("not_delivered"));
 
         {
-            let _ro_on = RestoreEnvVar::set("HERDR_MCP_READONLY", "1");
+            let _ro_on = crate::test_env::readonly(true);
             let ro_run = terminal_namespace_call(
                 Some(&admitted),
                 TERMINAL_RUN_METHOD,

@@ -4795,7 +4795,14 @@ fn run_rex_write_confined(
             return RexWriteError::not_sent("state_store_unavailable", error).into_json(method);
         }
     };
+    // A unit test declares the readonly gate for itself instead of the process
+    // (`test_env::readonly`); carry that declaration onto the thread this write
+    // runs on.
+    #[cfg(test)]
+    let declared_readonly = crate::test_env::readonly_declaration();
     let handle = std::thread::spawn(move || {
+        #[cfg(test)]
+        let _declared_readonly = crate::test_env::adopt_readonly(declared_readonly);
         let mut store = match StateStore::open_in_dir(&state_dir, "state") {
             Ok(store) => store,
             Err(error) => {
