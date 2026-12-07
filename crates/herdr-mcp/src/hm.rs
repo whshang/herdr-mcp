@@ -4299,7 +4299,8 @@ fn normalize_payload(command: &str, target: Option<&str>, raw: Value) -> Value {
 
     let explicit_message = source
         .remove("message")
-        .and_then(|v| v.as_str().map(str::to_owned));
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .filter(|msg| !msg.trim().is_empty());
     let message = match explicit_message {
         Some(msg) => Value::String(msg),
         None if !ok => Value::String(synthesize_error_message(
@@ -4398,6 +4399,9 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "runtime_capability_unsupported"
         | "capability_unsupported"
         | "edge_credential_unsupported"
+        | "cross_device_grant_disabled"
+        | "automation_device_scope_violation"
+        | "device_principal_denied"
         | "device_revoked"
         | "device_suspended"
         | "herdr_core_method_prohibited"
@@ -4505,7 +4509,48 @@ fn synthesize_error_message(
             None => format!("backend '{backend}' does not support '{operation}'"),
         };
     }
-    format!("operation failed with code '{code}'")
+    match code {
+        "cross_device_grant_disabled" => {
+            "Edge cross-device read grant is disabled (CROSS_DEVICE_GRANT_ENABLED is not enabled); request was not delivered and local fallback is forbidden".to_owned()
+        }
+        "automation_device_scope_violation" => {
+            "Edge rejected cross-device routing for this device credential (automation_device_scope_violation); request was not delivered and local fallback is forbidden".to_owned()
+        }
+        "device_principal_denied" => {
+            "Edge denied this device credential for the requested operation; request was not delivered and local fallback is forbidden".to_owned()
+        }
+        "device_not_routable"
+        | "target_device_not_routable"
+        | "automation_device_not_routable"
+        | "target_not_routable" => {
+            "target device is not routable on Edge; request was not delivered and local fallback is forbidden".to_owned()
+        }
+        "device_revoked" => {
+            "target device is revoked on Edge; request was not delivered and local fallback is forbidden".to_owned()
+        }
+        "device_suspended" => {
+            "target device is suspended on Edge; request was not delivered and local fallback is forbidden".to_owned()
+        }
+        "device_paused" => {
+            "target device scheduling is paused on Edge; request was not delivered and local fallback is forbidden".to_owned()
+        }
+        "device_unavailable" => {
+            "target device is unavailable on Edge; request was not delivered and local fallback is forbidden".to_owned()
+        }
+        "device_offline" | "workstation_offline" => {
+            "target device is offline on Edge; request was not delivered and local fallback is forbidden".to_owned()
+        }
+        "device_not_found" => {
+            "target device was not found in the Edge device directory; request was not delivered and local fallback is forbidden".to_owned()
+        }
+        "device_ambiguous" => {
+            "target device selector is ambiguous in the Edge device directory; request was not delivered and local fallback is forbidden".to_owned()
+        }
+        "device_ref_conflict" => {
+            "target device selector conflicts with an opaque device reference; request was not delivered and local fallback is forbidden".to_owned()
+        }
+        _ => format!("operation failed with code '{code}'"),
+    }
 }
 
 fn default_next_step(code: &str, delivery_state: Option<&str>) -> String {
@@ -4518,6 +4563,22 @@ fn default_next_step(code: &str, delivery_state: Option<&str>) -> String {
         }
         "edge_credential_unsupported" => {
             "Enroll this device with 'herdr-mcp worker connect' (or restore its Edge device credential) to run cross-device reads; local fallback is forbidden.".to_owned()
+        }
+        "cross_device_grant_disabled" => {
+            "Enable CROSS_DEVICE_GRANT_ENABLED on Edge (or verify Edge cross-device read grant configuration) before retrying; local fallback is forbidden.".to_owned()
+        }
+        "automation_device_scope_violation" => {
+            "Upgrade Edge to a build with same-owner cross-device read grants and verify CROSS_DEVICE_GRANT_ENABLED is enabled; local fallback is forbidden.".to_owned()
+        }
+        "device_principal_denied" => {
+            "This device credential is not authorized for the requested Edge operation; local fallback is forbidden.".to_owned()
+        }
+        "device_not_routable"
+        | "target_device_not_routable"
+        | "automation_device_not_routable"
+        | "target_not_routable"
+        | "workstation_offline" => {
+            "Verify the target device is active, enabled, and online in 'herdr-mcp device list' before retrying; local fallback is forbidden.".to_owned()
         }
         "device_not_found" => {
             "Run 'herdr-mcp device list' to inspect enrolled herdr-mcp devices (only enrolled devices are valid targets; local fallback is forbidden).".to_owned()
@@ -11678,6 +11739,15 @@ for cmd in cmds:
         where
             F: Fn(&str, &str, &str) -> (u16, Value) + Send + Sync + 'static,
         {
+            Self::start_with_headers(move |method, path, _headers, body| {
+                handler(method, path, body)
+            })
+        }
+
+        fn start_with_headers<F>(handler: F) -> Self
+        where
+            F: Fn(&str, &str, &[(String, String)], &str) -> (u16, Value) + Send + Sync + 'static,
+        {
             use std::io::{BufRead, BufReader, Read, Write};
             use std::net::TcpListener;
             use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11709,6 +11779,7 @@ for cmd in cmds:
                             let method = parts.next().unwrap_or("");
                             let path = parts.next().unwrap_or("");
                             let mut content_len = 0usize;
+                            let mut req_headers: Vec<(String, String)> = Vec::new();
                             loop {
                                 let mut line = String::new();
                                 if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -11718,10 +11789,13 @@ for cmd in cmds:
                                 if trimmed.is_empty() {
                                     break;
                                 }
-                                if let Some((k, v)) = trimmed.split_once(':')
-                                    && k.eq_ignore_ascii_case("content-length")
-                                {
-                                    content_len = v.trim().parse().unwrap_or(0);
+                                if let Some((k, v)) = trimmed.split_once(':') {
+                                    let key = k.trim().to_ascii_lowercase();
+                                    let val = v.trim().to_owned();
+                                    if key == "content-length" {
+                                        content_len = val.parse().unwrap_or(0);
+                                    }
+                                    req_headers.push((key, val));
                                 }
                             }
                             let mut body_bytes = vec![0u8; content_len];
@@ -11734,7 +11808,7 @@ for cmd in cmds:
                             } else if path == "/mcp" {
                                 mcp_calls_bg.fetch_add(1, Ordering::Relaxed);
                             }
-                            let (status, payload) = handler(method, path, &body);
+                            let (status, payload) = handler(method, path, &req_headers, &body);
                             let status_text = match status {
                                 200 => "OK",
                                 400 => "Bad Request",
@@ -12356,6 +12430,481 @@ for cmd in cmds:
             local_server.business_rpc_count(),
             0,
             "refused cross-device calls must perform zero local Core calls"
+        );
+
+        drop(fake_edge);
+        drop(local_server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -----------------------------------------------------------------------
+    // H1-5b-2: Cross-device Edge read with source credential + refusal mapping
+    // -----------------------------------------------------------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_cross_device_edge_read_main_path_source_cred_and_target_selector() {
+        const SOURCE_DEV: &str = "dev_01J9Z000000000000000000101";
+        const TARGET_DEV: &str = "dev_01J9Z000000000000000000102";
+        const SOURCE_SECRET: &str = "sec_source_device_only_never_leak";
+
+        let root = fake_core::temp_socket_dir("h15b2-main");
+        let sock_path = root.join("local-core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+        let local_server = fake_core::FakeCoreServer::start(
+            &sock_path,
+            fake_core::FakeCoreState {
+                core_id: "local-core-must-not-be-touched".to_owned(),
+                methods: vec![
+                    "server.status".to_owned(),
+                    "terminal.list".to_owned(),
+                    "terminal.get".to_owned(),
+                    "terminal.read".to_owned(),
+                ],
+                terminals: vec![],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+        );
+
+        let fake_edge =
+            FakeHttpRouteServer::start_with_headers(move |method, path, headers, body| {
+                let auth = headers
+                    .iter()
+                    .find(|(k, _)| k == "authorization")
+                    .map(|(_, v)| v.as_str());
+                let ws_hdr = headers
+                    .iter()
+                    .find(|(k, _)| k == "x-herdr-workstation")
+                    .map(|(_, v)| v.as_str());
+                assert_eq!(
+                    auth,
+                    Some(format!("Bearer {SOURCE_SECRET}").as_str()),
+                    "Edge {method} {path} must authenticate with the SOURCE device credential"
+                );
+                assert_eq!(
+                    ws_hdr,
+                    Some(SOURCE_DEV),
+                    "Edge {method} {path} must identify the SOURCE device in x-herdr-workstation"
+                );
+                match (method, path) {
+                    ("GET", "/devices") => (
+                        200,
+                        json!({
+                            "ok": true,
+                            "devices": [
+                                {
+                                    "device_id": SOURCE_DEV,
+                                    "name": "source-mac",
+                                    "authorization": "active",
+                                    "scheduling": "enabled",
+                                    "connection": "online",
+                                    "health": "ok"
+                                },
+                                {
+                                    "device_id": TARGET_DEV,
+                                    "name": "target-linux",
+                                    "authorization": "active",
+                                    "scheduling": "enabled",
+                                    "connection": "online",
+                                    "health": "ok",
+                                    "runtime_version": "1.6.0",
+                                    "runtime_generation": "rust-target-gen-1"
+                                }
+                            ]
+                        }),
+                    ),
+                    ("POST", "/mcp") => {
+                        let req: Value = serde_json::from_str(body).expect("valid JSON-RPC body");
+                        let selector = req
+                            .pointer("/params/arguments/device")
+                            .and_then(Value::as_str);
+                        assert_eq!(
+                            selector,
+                            Some(TARGET_DEV),
+                            "Edge cross-device /mcp call must carry target device selector"
+                        );
+                        fake_remote_tool_mcp_response(body, TARGET_DEV)
+                    }
+                    _ => (404, json!({"ok": false, "code": "not_found"})),
+                }
+            });
+
+        let cfg = CrossDeviceClientConfig::for_test(
+            SOURCE_DEV.to_owned(),
+            "default".to_owned(),
+            fake_edge.origin.clone(),
+            SOURCE_SECRET.to_owned(),
+            6,
+            "hash-h15b2".to_owned(),
+        );
+        let edge_ctx = HmLocalCoreContext::for_core_socket(sock_path.clone())
+            .with_cross_device(cfg, CrossDeviceTailnetRouter::new_unavailable_for_test());
+
+        for (argv, expected_cmd) in [
+            (&["--on", TARGET_DEV, "ls"][..], "ls"),
+            (&["--on", "target-linux", "get", "t7"][..], "get"),
+            (&["--on", "target-linux", "read", "t7"][..], "read"),
+            (&["--on", TARGET_DEV, "schema"][..], "schema"),
+            (&["--on", "target-linux", "status"][..], "status"),
+        ] {
+            let resp = execute_with_context(&args(argv), false, &edge_ctx);
+            assert_eq!(
+                resp.exit_code,
+                exit_code::OK,
+                "Edge cross-device read {argv:?} failed: {}",
+                resp.payload
+            );
+            assert_eq!(resp.payload["ok"], json!(true));
+            assert_eq!(resp.payload["command"], json!(expected_cmd));
+            assert_eq!(resp.payload["fallback_allowed"], json!(false));
+            assert_eq!(
+                resp.payload["data"]["target_device"]["device_id"],
+                json!(TARGET_DEV)
+            );
+            assert_eq!(
+                resp.payload["data"]["source_device"]["device_id"],
+                json!(SOURCE_DEV)
+            );
+            assert_eq!(resp.payload["data"]["route"]["transport"], json!("edge"));
+            assert_eq!(
+                resp.payload["data"]["route"]["local_fallback_allowed"],
+                json!(false)
+            );
+            assert!(!resp.stdout.contains(SOURCE_SECRET));
+            assert!(!resp.stderr.contains(SOURCE_SECRET));
+        }
+
+        let read_resp = execute_with_context(
+            &args(&["--on", "target-linux", "read", "t7"]),
+            false,
+            &edge_ctx,
+        );
+        assert!(
+            read_resp.payload["data"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("remote-output-line-1")
+        );
+        assert_eq!(fake_edge.mcp_call_count(), 6);
+        assert_eq!(
+            local_server.business_rpc_count(),
+            0,
+            "cross-device Edge read must never touch local Core"
+        );
+
+        drop(fake_edge);
+        drop(local_server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_cross_device_edge_read_failure_path_grant_scope_not_routable_and_unknown_delivery() {
+        use std::sync::Mutex;
+
+        const SOURCE_DEV: &str = "dev_01J9Z000000000000000000201";
+        const TARGET_DEV: &str = "dev_01J9Z000000000000000000202";
+        const SOURCE_SECRET: &str = "sec_source_device_failure_test";
+
+        #[derive(Clone, Copy)]
+        enum EdgeMode {
+            GrantDisabled,
+            ScopeViolation,
+            TargetPausedNoMsg,
+            TargetNotRoutableNoMsg,
+            TargetRevokedNoMsg,
+            UnknownDelivery500,
+        }
+
+        let mode = Arc::new(Mutex::new(EdgeMode::GrantDisabled));
+        let mode_bg = Arc::clone(&mode);
+
+        let root = fake_core::temp_socket_dir("h15b2-fail");
+        let sock_path = root.join("local-core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+        let local_server = fake_core::FakeCoreServer::start(
+            &sock_path,
+            fake_core::FakeCoreState {
+                core_id: "local-core-live".to_owned(),
+                methods: vec![
+                    "server.status".to_owned(),
+                    "terminal.list".to_owned(),
+                    "terminal.get".to_owned(),
+                    "terminal.read".to_owned(),
+                ],
+                terminals: vec![json!({
+                    "address": "t7",
+                    "state": "live",
+                    "cwd": "/local/repo",
+                    "title": "local-must-never-be-read",
+                    "created_ms": 1700000000001_u64
+                })],
+                hidden_finished: 0,
+                screen_by_addr: vec![("t7".to_owned(), "LOCAL_ONLY_OUTPUT\n".to_owned())],
+            },
+        );
+
+        let fake_edge = FakeHttpRouteServer::start(move |method, path, body| {
+            match (method, path) {
+                ("GET", "/devices") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "devices": [
+                            {
+                                "device_id": SOURCE_DEV,
+                                "name": "source-mac",
+                                "authorization": "active",
+                                "scheduling": "enabled",
+                                "connection": "online",
+                                "health": "ok"
+                            },
+                            {
+                                "device_id": TARGET_DEV,
+                                "name": "target-linux",
+                                "authorization": "active",
+                                "scheduling": "enabled",
+                                "connection": "online",
+                                "health": "ok"
+                            }
+                        ]
+                    }),
+                ),
+                ("POST", "/mcp") => {
+                    let req: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+                    let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    let current = *mode_bg.lock().unwrap();
+                    if matches!(current, EdgeMode::UnknownDelivery500) {
+                        return (
+                            500,
+                            json!({"ok": false, "code": "internal_error", "message": "edge gateway error"}),
+                        );
+                    }
+                    let refusal = match current {
+                        EdgeMode::GrantDisabled => json!({
+                            "ok": false,
+                            "code": "cross_device_grant_disabled",
+                            "retryable": false,
+                            "delivery_state": "not_delivered",
+                            "failure_layer": "edge_routing"
+                        }),
+                        EdgeMode::ScopeViolation => json!({
+                            "ok": false,
+                            "code": "automation_device_scope_violation",
+                            "message": "This automation principal is bound to one device and cannot route to another enrolled device.",
+                            "retryable": false,
+                            "delivery_state": "not_delivered",
+                            "failure_layer": "edge_routing",
+                            "bound_device_id": SOURCE_DEV
+                        }),
+                        EdgeMode::TargetPausedNoMsg => json!({
+                            "ok": false,
+                            "code": "device_paused",
+                            "retryable": false,
+                            "delivery_state": "not_delivered",
+                            "failure_layer": "edge_routing",
+                            "selected_device": {"device_id": TARGET_DEV, "name": "target-linux"}
+                        }),
+                        EdgeMode::TargetNotRoutableNoMsg => json!({
+                            "ok": false,
+                            "code": "device_not_routable",
+                            "retryable": false,
+                            "delivery_state": "not_delivered",
+                            "failure_layer": "edge_routing"
+                        }),
+                        EdgeMode::TargetRevokedNoMsg => json!({
+                            "ok": false,
+                            "code": "device_revoked",
+                            "retryable": false,
+                            "delivery_state": "not_delivered",
+                            "failure_layer": "edge_routing"
+                        }),
+                        EdgeMode::UnknownDelivery500 => unreachable!(),
+                    };
+                    let text = serde_json::to_string(&refusal).unwrap();
+                    (
+                        200,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{"type": "text", "text": text}],
+                                "isError": true
+                            }
+                        }),
+                    )
+                }
+                _ => (404, json!({"ok": false, "code": "not_found"})),
+            }
+        });
+
+        let cfg = CrossDeviceClientConfig::for_test(
+            SOURCE_DEV.to_owned(),
+            "default".to_owned(),
+            fake_edge.origin.clone(),
+            SOURCE_SECRET.to_owned(),
+            6,
+            "hash-h15b2".to_owned(),
+        );
+        let ctx = HmLocalCoreContext::for_core_socket(sock_path.clone())
+            .with_cross_device(cfg, CrossDeviceTailnetRouter::new_unavailable_for_test());
+
+        // 1. cross_device_grant_disabled -> exit 3, not_delivered, clear message & next_step, route=edge.
+        *mode.lock().unwrap() = EdgeMode::GrantDisabled;
+        let disabled = execute_with_context(&args(&["--on", "target-linux", "ls"]), false, &ctx);
+        assert_eq!(disabled.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(disabled.payload["ok"], json!(false));
+        assert_eq!(
+            disabled.payload["code"],
+            json!("cross_device_grant_disabled")
+        );
+        assert_eq!(disabled.payload["delivery_state"], json!("not_delivered"));
+        assert_eq!(disabled.payload["retryable"], json!(false));
+        assert_eq!(disabled.payload["fallback_allowed"], json!(false));
+        assert_eq!(
+            disabled.payload["data"]["route"]["transport"],
+            json!("edge")
+        );
+        assert_eq!(
+            disabled.payload["data"]["target_device"]["device_id"],
+            json!(TARGET_DEV)
+        );
+        assert_eq!(
+            disabled.payload["data"]["source_device"]["device_id"],
+            json!(SOURCE_DEV)
+        );
+        assert!(
+            disabled.payload["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("CROSS_DEVICE_GRANT_ENABLED")
+        );
+        assert!(
+            disabled.payload["next_step"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("CROSS_DEVICE_GRANT_ENABLED")
+        );
+
+        let disabled_text =
+            execute_with_context(&args(&["--on", "target-linux", "status"]), true, &ctx);
+        assert_eq!(
+            disabled_text.exit_code,
+            exit_code::PERMISSION_OR_UNSUPPORTED
+        );
+        assert!(disabled_text.stderr.contains("cross_device_grant_disabled"));
+        assert!(
+            disabled_text
+                .stderr
+                .contains("delivery_state: not_delivered")
+        );
+        assert!(disabled_text.stderr.contains("route=edge"));
+
+        // 2. automation_device_scope_violation -> exit 3, not_delivered, no fallback.
+        *mode.lock().unwrap() = EdgeMode::ScopeViolation;
+        let scope =
+            execute_with_context(&args(&["--on", "target-linux", "read", "t7"]), false, &ctx);
+        assert_eq!(scope.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(scope.payload["ok"], json!(false));
+        assert_eq!(
+            scope.payload["code"],
+            json!("automation_device_scope_violation")
+        );
+        assert_eq!(scope.payload["delivery_state"], json!("not_delivered"));
+        assert_eq!(scope.payload["retryable"], json!(false));
+        assert_eq!(scope.payload["fallback_allowed"], json!(false));
+        assert_eq!(scope.payload["data"]["route"]["transport"], json!("edge"));
+        assert!(
+            scope.payload["next_step"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("CROSS_DEVICE_GRANT_ENABLED")
+        );
+
+        // 3. Target not routable on Edge /mcp (paused / not_routable / revoked without message).
+        *mode.lock().unwrap() = EdgeMode::TargetPausedNoMsg;
+        let paused =
+            execute_with_context(&args(&["--on", "target-linux", "get", "t7"]), false, &ctx);
+        assert_eq!(paused.exit_code, exit_code::FAILED);
+        assert_eq!(paused.payload["code"], json!("device_paused"));
+        assert_eq!(paused.payload["delivery_state"], json!("not_delivered"));
+        assert_eq!(paused.payload["fallback_allowed"], json!(false));
+        assert!(
+            paused.payload["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("paused")
+        );
+
+        *mode.lock().unwrap() = EdgeMode::TargetNotRoutableNoMsg;
+        let not_routable =
+            execute_with_context(&args(&["--on", "target-linux", "schema"]), false, &ctx);
+        assert_eq!(not_routable.exit_code, exit_code::FAILED);
+        assert_eq!(not_routable.payload["code"], json!("device_not_routable"));
+        assert_eq!(
+            not_routable.payload["delivery_state"],
+            json!("not_delivered")
+        );
+        assert_eq!(not_routable.payload["fallback_allowed"], json!(false));
+        assert!(
+            not_routable.payload["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not routable")
+        );
+
+        *mode.lock().unwrap() = EdgeMode::TargetRevokedNoMsg;
+        let revoked = execute_with_context(&args(&["--on", "target-linux", "ls"]), false, &ctx);
+        assert_eq!(revoked.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(revoked.payload["code"], json!("device_revoked"));
+        assert_eq!(revoked.payload["delivery_state"], json!("not_delivered"));
+        assert_eq!(revoked.payload["fallback_allowed"], json!(false));
+        assert!(
+            revoked.payload["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("revoked")
+        );
+
+        // 4. Unknown delivery on Edge /mcp -> exit 4, delivery_state=unknown, zero retry.
+        *mode.lock().unwrap() = EdgeMode::UnknownDelivery500;
+        let mcp_before_unknown = fake_edge.mcp_call_count();
+        let unknown =
+            execute_with_context(&args(&["--on", "target-linux", "read", "t7"]), false, &ctx);
+        assert_eq!(unknown.exit_code, exit_code::DELIVERY_UNKNOWN_OR_TRANSPORT);
+        assert_eq!(unknown.payload["ok"], json!(false));
+        assert_eq!(unknown.payload["code"], json!("delivery_unknown"));
+        assert_eq!(unknown.payload["delivery_state"], json!("unknown"));
+        assert_eq!(unknown.payload["retryable"], json!(false));
+        assert_eq!(unknown.payload["fallback_allowed"], json!(false));
+        assert_eq!(
+            fake_edge.mcp_call_count(),
+            mcp_before_unknown + 1,
+            "unknown delivery must never auto-retry"
+        );
+
+        // 5. Cross-device write verbs remain `unsupported` (exit 3) with zero Edge calls.
+        let devices_before_writes = fake_edge.devices_call_count();
+        let mcp_before_writes = fake_edge.mcp_call_count();
+        for write_args in [
+            &["--on", "target-linux", "run", "--", "/bin/echo", "hi"][..],
+            &["--on", "target-linux", "send", "core:t7", "hi"][..],
+            &["--on", "target-linux", "keys", "core:t7", "a"][..],
+            &["--on", "target-linux", "exec", "--", "/bin/echo", "hi"][..],
+        ] {
+            let resp = execute_with_context(&args(write_args), false, &ctx);
+            assert_eq!(resp.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+            assert_eq!(resp.payload["code"], json!("unsupported"));
+            assert_eq!(resp.payload["delivery_state"], json!("not_delivered"));
+            assert_eq!(resp.payload["fallback_allowed"], json!(false));
+        }
+        assert_eq!(fake_edge.devices_call_count(), devices_before_writes);
+        assert_eq!(fake_edge.mcp_call_count(), mcp_before_writes);
+        assert_eq!(
+            local_server.business_rpc_count(),
+            0,
+            "refused or failed cross-device Edge reads/writes must never fall back to local Core"
         );
 
         drop(fake_edge);
