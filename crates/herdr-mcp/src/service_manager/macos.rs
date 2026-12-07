@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
@@ -86,7 +86,6 @@ struct ServicePaths {
     health_watchdog_plist: PathBuf,
     backups_dir: PathBuf,
     guardians_dir: PathBuf,
-    mutation_lock: PathBuf,
     extension_socket: PathBuf,
     herdr_socket: PathBuf,
     log_path: PathBuf,
@@ -188,10 +187,6 @@ enum GuardianDecision {
     Refuse(String),
 }
 
-pub(super) struct ServiceMutationLock {
-    file: File,
-}
-
 struct GuardianHandle {
     paths: ServicePaths,
     transaction_id: String,
@@ -199,9 +194,9 @@ struct GuardianHandle {
     child: Child,
 }
 
-pub(super) fn acquire_mutation_lock() -> Result<ServiceMutationLock, String> {
+pub(super) fn acquire_mutation_lock() -> Result<ServiceMutationLease, String> {
     let paths = ServicePaths::discover()?;
-    ServiceMutationLock::acquire(&paths)
+    ServiceMutationLease::acquire(&paths.config_dir)
 }
 
 pub(super) fn run(command: ServiceCommand) -> Result<ExitCode, String> {
@@ -210,14 +205,14 @@ pub(super) fn run(command: ServiceCommand) -> Result<ExitCode, String> {
 
 pub(super) fn run_with_mutation_lock(
     command: ServiceCommand,
-    mutation_lock: &ServiceMutationLock,
+    mutation_lock: &ServiceMutationLease,
 ) -> Result<ExitCode, String> {
     run_with_optional_mutation_lock(command, Some(mutation_lock))
 }
 
 fn run_with_optional_mutation_lock(
     command: ServiceCommand,
-    external_mutation_lock: Option<&ServiceMutationLock>,
+    external_mutation_lock: Option<&ServiceMutationLease>,
 ) -> Result<ExitCode, String> {
     if service_command_requires_independent_process(&command)
         && env::var_os("HERDR_MCP_EXEC_ID").is_some()
@@ -230,7 +225,7 @@ fn run_with_optional_mutation_lock(
     let paths = ServicePaths::discover()?;
     let owned_mutation_lock =
         if service_command_requires_mutation_lock(&command) && external_mutation_lock.is_none() {
-            Some(ServiceMutationLock::acquire(&paths)?)
+            Some(ServiceMutationLease::acquire(&paths.config_dir)?)
         } else {
             None
         };
@@ -290,7 +285,7 @@ fn run_with_optional_mutation_lock(
 fn install_with_post_commit(
     paths: &ServicePaths,
     adopt_node: bool,
-    mutation_lock: &ServiceMutationLock,
+    mutation_lock: &ServiceMutationLease,
 ) -> Result<Value, String> {
     let trigger = crate::qualification::generation_trigger("service_install");
     crate::qualification::ensure_generation_change_allowed_in(&paths.config_dir, &trigger)?;
@@ -378,7 +373,7 @@ fn install_with_post_commit(
 pub(super) fn run_install_from_payload(
     adopt_node: bool,
     payload_binary: &Path,
-    mutation_lock: &ServiceMutationLock,
+    mutation_lock: &ServiceMutationLease,
 ) -> Result<ExitCode, String> {
     if env::var_os("HERDR_MCP_EXEC_ID").is_some() {
         return Err(
@@ -517,7 +512,6 @@ impl ServicePaths {
                 .join(format!("{health_watchdog_label}.plist")),
             backups_dir: config_dir.join("backups"),
             guardians_dir: config_dir.join("guardians"),
-            mutation_lock: config_dir.join("service-mutation.lock"),
             extension_socket: config_dir.join("extension.sock"),
             log_path: config_dir.join("server.log"),
             instance,
@@ -536,38 +530,6 @@ impl ServicePaths {
             port,
             herdr_socket,
         }
-    }
-}
-
-impl ServiceMutationLock {
-    fn acquire(paths: &ServicePaths) -> Result<Self, String> {
-        ensure_secure_dir(&paths.config_dir)?;
-        if let Ok(metadata) = fs::symlink_metadata(&paths.mutation_lock)
-            && metadata.file_type().is_symlink()
-        {
-            return Err("service mutation lock must not be a symlink".to_owned());
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&paths.mutation_lock)
-            .map_err(|error| format!("cannot open service mutation lock: {error}"))?;
-        fs::set_permissions(&paths.mutation_lock, fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("cannot secure service mutation lock: {error}"))?;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(format!(
-                "another service mutation is in progress: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(Self { file })
-    }
-
-    fn fd(&self) -> i32 {
-        self.file.as_raw_fd()
     }
 }
 
@@ -773,7 +735,7 @@ fn decode_guardian_record(value: &Value) -> Result<GuardianRecord, String> {
 fn write_guardian_record(paths: &ServicePaths, record: &GuardianRecord) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(&guardian_record_value(record))
         .map_err(|error| format!("cannot encode guardian transaction: {error}"))?;
-    atomic_write(
+    atomic_write_fsynced(
         &guardian_record_path(paths, &record.transaction_id)?,
         &bytes,
         0o600,
@@ -955,7 +917,7 @@ fn guardian_pipe() -> Result<(File, File), String> {
 
 fn arm_guardian(
     paths: &ServicePaths,
-    mutation_lock: &ServiceMutationLock,
+    mutation_lock: &ServiceMutationLease,
     mut record: GuardianRecord,
 ) -> Result<GuardianHandle, String> {
     ensure_secure_dir(&paths.guardians_dir)?;
@@ -1385,12 +1347,12 @@ fn guardian_restore_known_good(
     guardian_quiesce_label(WATCHDOG_LABEL)?;
     guardian_quiesce_label(&paths.service_label)?;
     match server_bytes.as_deref() {
-        Some(bytes) => atomic_write(&paths.plist, bytes, 0o600)?,
+        Some(bytes) => atomic_write_fsynced(&paths.plist, bytes, 0o600)?,
         None => remove_regular_file(&paths.plist)?,
     }
     restore_current(paths, previous_target.as_deref())?;
     match watchdog_bytes.as_deref() {
-        Some(bytes) => atomic_write(&paths.watchdog_plist, bytes, 0o600)?,
+        Some(bytes) => atomic_write_fsynced(&paths.watchdog_plist, bytes, 0o600)?,
         None => remove_regular_file(&paths.watchdog_plist)?,
     }
     if record.server_was_loaded {
@@ -1546,7 +1508,7 @@ fn guardian(paths: &ServicePaths, transaction_id: &str, parent_pid: u32) -> Resu
 fn install(
     paths: &ServicePaths,
     adopt_node: bool,
-    mutation_lock: &ServiceMutationLock,
+    mutation_lock: &ServiceMutationLease,
 ) -> Result<Value, String> {
     crate::macos_permissions::preserve_or_install_broker(&paths.config_dir)?;
     let source_sha = file_sha256(&paths.source_binary)?;
@@ -1570,7 +1532,7 @@ fn install(
 fn install_with_noop_checks<Loaded, Healthy>(
     paths: &ServicePaths,
     adopt_node: bool,
-    mutation_lock: &ServiceMutationLock,
+    mutation_lock: &ServiceMutationLease,
     loaded: Loaded,
     healthy: Healthy,
 ) -> Result<Value, String>
@@ -1764,7 +1726,7 @@ where
                 server_bootout_pending = false;
             }
         }
-        atomic_write(&paths.plist, &new_plist, 0o600)?;
+        atomic_write_fsynced(&paths.plist, &new_plist, 0o600)?;
         switch_current(paths, &generation)?;
         // Point PATH entry at runtime/current before bootstrap so a failed
         // link rolls back with the rest of activation. The link always
@@ -2270,7 +2232,7 @@ pub(super) fn rollback_target_runtime_binary() -> Result<Option<PathBuf>, String
     Ok(Some(binary))
 }
 
-fn rollback(paths: &ServicePaths, mutation_lock: &ServiceMutationLock) -> Result<Value, String> {
+fn rollback(paths: &ServicePaths, mutation_lock: &ServiceMutationLease) -> Result<Value, String> {
     let transition_trigger = crate::qualification::generation_trigger("service_rollback");
     if env::var_os("HERDR_MCP_INTERNAL_GENERATION_RECOVERY").is_none() {
         crate::qualification::ensure_generation_change_allowed_in(
@@ -2469,10 +2431,10 @@ fn rollback(paths: &ServicePaths, mutation_lock: &ServiceMutationLock) -> Result
                 current_bootout_pending = false;
             }
         }
-        atomic_write(&paths.plist, &source_bytes, 0o600)?;
+        atomic_write_fsynced(&paths.plist, &source_bytes, 0o600)?;
         restore_current(paths, previous_target.as_deref())?;
         if let Some(bytes) = watchdog_bytes.as_deref() {
-            atomic_write(&paths.watchdog_plist, bytes, 0o600)?;
+            atomic_write_fsynced(&paths.watchdog_plist, bytes, 0o600)?;
         }
         if rollback.server_was_loaded {
             bootstrap_with_retry(&paths.plist, &paths.service_label)?;
@@ -3268,12 +3230,12 @@ fn rollback_install(
 ) -> Result<(), String> {
     settle_service_for_restore(&paths.service_label, server_bootout_pending)?;
     match rollback.server_plist.as_deref() {
-        Some(bytes) => atomic_write(&paths.plist, bytes, 0o600)?,
+        Some(bytes) => atomic_write_fsynced(&paths.plist, bytes, 0o600)?,
         None => remove_regular_file(&paths.plist)?,
     }
     restore_current(paths, rollback.previous_current.as_deref())?;
     if let Some(bytes) = rollback.watchdog_plist.as_deref() {
-        atomic_write(&paths.watchdog_plist, bytes, 0o600)?;
+        atomic_write_fsynced(&paths.watchdog_plist, bytes, 0o600)?;
     }
     if rollback.server_was_loaded && rollback.server_plist.is_some() {
         bootstrap_with_retry(&paths.plist, &paths.service_label)?;
@@ -3291,7 +3253,7 @@ fn backup_bytes(paths: &ServicePaths, kind: &str, bytes: &[u8]) -> Result<String
         paths.service_label,
         now_ms_i64()
     ));
-    atomic_write(&path, bytes, 0o600)?;
+    atomic_write_fsynced(&path, bytes, 0o600)?;
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -3320,7 +3282,7 @@ fn restore_current_rust_after_failed_rollback(
     remove_regular_file(&paths.watchdog_plist)?;
     settle_service_for_restore(&paths.service_label, current_bootout_pending)?;
     let current_descriptor = describe_service(Some(current_plist), paths)?;
-    atomic_write(&paths.plist, current_plist, 0o600)?;
+    atomic_write_fsynced(&paths.plist, current_plist, 0o600)?;
     restore_current(paths, Some(current_target))?;
     if current_was_loaded {
         bootstrap_with_retry(&paths.plist, &paths.service_label)?;
@@ -3361,18 +3323,6 @@ fn remove_regular_file(path: &Path) -> Result<(), String> {
     }
 }
 
-fn ensure_secure_dir(path: &Path) -> Result<(), String> {
-    if let Ok(metadata) = fs::symlink_metadata(path)
-        && metadata.file_type().is_symlink()
-    {
-        return Err(format!("{} must not be a symlink", path.display()));
-    }
-    fs::create_dir_all(path)
-        .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|error| format!("cannot secure {}: {error}", path.display()))
-}
-
 fn atomic_copy_executable(source: &Path, target: &Path) -> Result<(), String> {
     let parent = target
         .parent()
@@ -3388,42 +3338,7 @@ fn atomic_copy_executable(source: &Path, target: &Path) -> Result<(), String> {
     }
     let bytes = fs::read(source)
         .map_err(|error| format!("cannot read source runtime {}: {error}", source.display()))?;
-    atomic_write(target, &bytes, 0o700)
-}
-
-fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-    if let Ok(metadata) = fs::symlink_metadata(path)
-        && metadata.file_type().is_symlink()
-    {
-        return Err(format!("{} must not be a symlink", path.display()));
-    }
-    let temp = parent.join(format!(
-        ".{}.tmp-{}-{}",
-        path.file_name()
-            .and_then(OsStr::to_str)
-            .unwrap_or("herdr-mcp"),
-        std::process::id(),
-        now_ms_i64()
-    ));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true).mode(mode);
-    let mut file = options
-        .open(&temp)
-        .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
-    file.write_all(bytes)
-        .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
-    file.sync_all()
-        .map_err(|error| format!("cannot sync {}: {error}", temp.display()))?;
-    fs::set_permissions(&temp, fs::Permissions::from_mode(mode))
-        .map_err(|error| format!("cannot chmod {}: {error}", temp.display()))?;
-    fs::rename(&temp, path)
-        .map_err(|error| format!("cannot replace {}: {error}", path.display()))?;
-    Ok(())
+    atomic_write_fsynced(target, &bytes, 0o700)
 }
 
 fn file_sha256(path: &Path) -> Result<String, String> {
@@ -4557,7 +4472,7 @@ mod tests {
         fs::create_dir_all(paths.plist.parent().unwrap()).unwrap();
         fs::write(&paths.plist, &plist).unwrap();
 
-        let lock = ServiceMutationLock::acquire(&paths).unwrap();
+        let lock = ServiceMutationLease::acquire(&paths.config_dir).unwrap();
 
         let binary_before = fs::read(&generation.binary).unwrap();
         let plist_before = fs::read(&paths.plist).unwrap();
@@ -4752,7 +4667,7 @@ mod tests {
         fs::create_dir_all(paths.plist.parent().unwrap()).unwrap();
         fs::write(&paths.plist, &plist).unwrap();
 
-        let lock = ServiceMutationLock::acquire(&paths).unwrap();
+        let lock = ServiceMutationLease::acquire(&paths.config_dir).unwrap();
         let result = install_with_noop_checks(&paths, true, &lock, || true, || true).unwrap();
         assert_eq!(result["ok"], true);
         assert_eq!(result["already_active"], true);
@@ -4771,7 +4686,7 @@ mod tests {
         fs::create_dir_all(paths.plist.parent().unwrap()).unwrap();
         fs::write(&paths.plist, &plist).unwrap();
 
-        let lock = ServiceMutationLock::acquire(&paths).unwrap();
+        let lock = ServiceMutationLease::acquire(&paths.config_dir).unwrap();
 
         // Replace runtime/current with a regular file so the full preflight
         // fails closed before any mutation. Take the baseline only after this
@@ -4828,7 +4743,7 @@ mod tests {
         fs::create_dir_all(paths.plist.parent().unwrap()).unwrap();
         fs::write(&paths.plist, &plist).unwrap();
 
-        let lock = ServiceMutationLock::acquire(&paths).unwrap();
+        let lock = ServiceMutationLease::acquire(&paths.config_dir).unwrap();
 
         // Replace the generation directory with a symlink so the full
         // preflight fails closed before any mutation. Take the baseline only
@@ -5302,6 +5217,8 @@ mod tests {
     }
 
     fn append_guardian_test_marker(path: &Path, marker: &str) {
+        use std::io::Write;
+
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -5636,8 +5553,8 @@ mod tests {
     #[test]
     fn service_mutation_lock_is_single_writer_and_released_on_close() {
         let (root, paths) = fixture();
-        let first = ServiceMutationLock::acquire(&paths).unwrap();
-        assert!(ServiceMutationLock::acquire(&paths).is_err());
+        let first = ServiceMutationLease::acquire(&paths.config_dir).unwrap();
+        assert!(ServiceMutationLease::acquire(&paths.config_dir).is_err());
         drop(first);
         // On macOS flock state follows the open file description across fork(2).
         // Parallel tests can therefore inherit this unique fixture lock for the
@@ -5646,7 +5563,7 @@ mod tests {
         // still fail this test.
         let deadline = Instant::now() + Duration::from_secs(1);
         let second = loop {
-            match ServiceMutationLock::acquire(&paths) {
+            match ServiceMutationLease::acquire(&paths.config_dir) {
                 Ok(lock) => break lock,
                 Err(error)
                     if error.starts_with("another service mutation is in progress:")

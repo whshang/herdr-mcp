@@ -4,8 +4,9 @@
 //! Scope & invariants:
 //! - Owns durable journal persistence (`<config_dir>/migration/`), unique
 //!   migration IDs, fsynced atomic writes, mutation-lease integration
-//!   (`<config_dir>/service-mutation.lock`), read-only preflight inventory,
-//!   fail-closed resume classification, and `doctor --json` projection.
+//!   (`<config_dir>/service-mutation.lock`, the same lease the service manager
+//!   holds), read-only preflight inventory, fail-closed resume classification,
+//!   and `doctor --json` projection.
 //! - Does NOT execute any production cutover, launchd mutation, plist switch,
 //!   or broker deletion.
 //! - Never serializes secrets (`HERDR_MCP_TOKEN`, device credentials, bearer
@@ -15,23 +16,19 @@
 use crate::config::Config;
 use crate::herdr_supervisor;
 use crate::instance::InstanceId;
-use crate::link::ownership::{
-    self as link_ownership, LINK_LABEL, LINK_PROD_LABEL, LinkImplementation,
-};
-use crate::service_manager;
+use crate::link::ownership::{self as link_ownership, LINK_LABEL, LINK_PROD_LABEL};
+use crate::service_manager::{self, ServiceMutationLease};
 use crate::single_host::{
     self, HostOwnerMode, MIGRATION_JOURNAL_SCHEMA_VERSION, MigrationJournal, MigrationJournalState,
     MigrationStepKind, MigrationStepRecord, MigrationStepStatus, RollbackMarkers,
-    SINGLE_HOST_OWNER_MARKER, SingleHostLiveProbes, TccAuthorizationState,
+    SINGLE_HOST_OWNER_MARKER, SingleHostLiveProbes, TccInventory,
 };
-use crate::tcc_auth::RuntimeCodeIdentity;
 use crate::tcc_broker;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Write};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 const ACTIVE_JOURNAL_SCHEMA_VERSION: u32 = 1;
@@ -39,11 +36,11 @@ const MIGRATION_DIR_NAME: &str = "migration";
 const ACTIVE_JOURNAL_FILE: &str = "active-journal.json";
 const JOURNAL_FILE_PREFIX: &str = "migration-journal-";
 const JOURNAL_FILE_SUFFIX: &str = ".json";
-const SERVICE_MUTATION_LOCK_FILE: &str = "service-mutation.lock";
+const JOURNAL_FILE_MODE: u32 = 0o600;
 
-const MAX_JOURNAL_BYTES: usize = 512 * 1024;
-const MAX_PLIST_BYTES: usize = 256 * 1024;
-const MAX_CONTROL_BYTES: usize = 256 * 1024;
+const MAX_JOURNAL_BYTES: u64 = 512 * 1024;
+const MAX_PLIST_BYTES: u64 = 256 * 1024;
+const MAX_CONTROL_BYTES: u64 = 256 * 1024;
 const MAX_BROKER_BYTES: u64 = 256 * 1024 * 1024;
 
 const RUNTIME_CONTROL_FILES: [&str; 4] = [
@@ -62,321 +59,17 @@ const CANONICAL_STEPS: [MigrationStepKind; 6] = [
     MigrationStepKind::VerifyPostCutover,
 ];
 
-/// Exclusive file-backed mutation lease matching `<config_dir>/service-mutation.lock`.
-pub(crate) struct MigrationMutationLease {
-    canonical_config_dir: PathBuf,
-    _file: File,
-}
-
-impl MigrationMutationLease {
-    #[cfg_attr(not(test), allow(dead_code))] // P1-4D/P1-4F executor callers acquire or pass ServiceMutationLease
-    pub(crate) fn acquire(config_dir: &Path) -> Result<Self, String> {
-        ensure_secure_dir(config_dir)?;
-        let lock_path = config_dir.join(SERVICE_MUTATION_LOCK_FILE);
-        if let Ok(metadata) = fs::symlink_metadata(&lock_path)
-            && metadata.file_type().is_symlink()
-        {
-            return Err("service mutation lock must not be a symlink".to_owned());
-        }
-
-        #[cfg(unix)]
-        let file = {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            use std::os::unix::io::AsRawFd;
-
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(&lock_path)
-                .map_err(|error| format!("cannot open service mutation lock: {error}"))?;
-            fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600))
-                .map_err(|error| format!("cannot secure service mutation lock: {error}"))?;
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                return Err(format!(
-                    "another service mutation is in progress: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-            file
-        };
-
-        #[cfg(windows)]
-        let file = {
-            use std::os::windows::fs::OpenOptionsExt;
-
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .share_mode(0)
-                .open(&lock_path)
-                .map_err(|error| format!("another service mutation is in progress: {error}"))?
-        };
-
-        let canonical_config_dir =
-            fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
-        Ok(Self {
-            canonical_config_dir,
-            _file: file,
-        })
-    }
-}
-
-/// Minimal seam allowing P1-4D/P1-4F callers that already hold
-/// `service_manager::ServiceMutationLease` to drive journal mutations without
-/// double-locking `service-mutation.lock`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) enum MutationLeaseGuard<'a> {
-    Migration(&'a MigrationMutationLease),
-    /// P1-4D/P1-4F seam: caller holds `ServiceMutationLease` for the active config dir.
-    #[allow(dead_code)]
-    Service(&'a crate::service_manager::ServiceMutationLease),
-}
-
-impl MutationLeaseGuard<'_> {
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn verify_config_dir(&self, config_dir: &Path) -> Result<(), String> {
-        match self {
-            Self::Migration(lease) => {
-                let target =
-                    fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
-                if target != lease.canonical_config_dir {
-                    return Err(
-                        "migration mutation lease does not match target config_dir".to_owned()
-                    );
-                }
-                Ok(())
-            }
-            Self::Service(_) => Ok(()),
-        }
-    }
-}
-
-/// Secret-free summary of a code-signing identity for preflight inventory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct CodeIdentitySummary {
-    pub mode: String,
-    pub identifier: Option<String>,
-    pub team: Option<String>,
-}
-
-impl From<&tcc_broker::BrokerCodeIdentity> for CodeIdentitySummary {
-    fn from(identity: &tcc_broker::BrokerCodeIdentity) -> Self {
-        Self {
-            mode: identity.mode.clone(),
-            identifier: identity.identifier.clone(),
-            team: identity.team.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PlistArtifactInventory {
-    pub label: String,
-    pub present: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub byte_len: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub loaded: Option<bool>,
-    pub implementation: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owned: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub host_owner_marker: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plist_generation: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct OptionalPlistInventory {
-    pub label: String,
-    pub present: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub byte_len: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub loaded: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct LinkPlistInventory {
-    pub label: String,
-    pub present: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub byte_len: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub loaded: Option<bool>,
-    pub implementation: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owned: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub device_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub control_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plist_generation: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct OptionalLinkPlistInventory {
-    pub label: String,
-    pub present: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
-    pub implementation: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SupervisorArtifactInventory {
-    pub label: String,
-    pub present: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub byte_len: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub loaded: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owned: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub health_state: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub desired_running: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct BrokerPreflightInventory {
-    pub installed: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub binary_sha256: Option<String>,
-    pub metadata_present: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata_sha256: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub revision: Option<u32>,
-    pub candidate_revision: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata_invalid: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub identity: Option<CodeIdentitySummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct RuntimeControlFileInventory {
-    pub file_name: String,
-    pub present: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub byte_len: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub revision: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub processed_revision: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub desired_active: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub active_generation: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub outcome: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parse_error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct GenerationLedgerInventory {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub current_generation: Option<String>,
-    pub current_target_present: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub current_target_error: Option<String>,
-    pub installed_generations: Vec<String>,
-    pub state_db_present: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ledger_active_generation: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ledger_active_sha256: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recorded_generation_count: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ready_rollback_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ledger_error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct TccPreflightSnapshot {
-    pub authorization_state: TccAuthorizationState,
-    pub ready: bool,
-    pub authorization_required: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub code_identity: Option<CodeIdentitySummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub runtime_code_identity: Option<RuntimeCodeIdentity>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub probe: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub probed_at_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_action: Option<String>,
-}
-
-/// Complete read-only preflight inventory captured before any cutover mutation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PreflightInventory {
-    pub captured_at_ms: u64,
-    pub platform: String,
-    pub owner_mode: HostOwnerMode,
-    pub server_plist: PlistArtifactInventory,
-    pub watchdog_plist: OptionalPlistInventory,
-    pub link_prod_plist: LinkPlistInventory,
-    pub legacy_link_plist: OptionalLinkPlistInventory,
-    pub supervisor_plist: SupervisorArtifactInventory,
-    pub broker: BrokerPreflightInventory,
-    pub runtime_control_files: Vec<RuntimeControlFileInventory>,
-    pub generation_ledger: GenerationLedgerInventory,
-    pub tcc: TccPreflightSnapshot,
-    pub preflight_ok: bool,
-    pub preflight_issues: Vec<String>,
-}
-
 /// Durable journal envelope persisting [`MigrationJournal`] alongside the
-/// captured [`PreflightInventory`].
+/// captured [`preflight::PreflightInventory`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PersistedMigrationJournal {
     #[serde(flatten)]
-    pub journal: MigrationJournal,
+    pub(crate) journal: MigrationJournal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preflight_inventory: Option<PreflightInventory>,
+    pub(crate) preflight_inventory: Option<preflight::PreflightInventory>,
 }
 
 impl PersistedMigrationJournal {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn parse_and_validate(bytes: &[u8]) -> Result<Self, String> {
         let persisted: Self = serde_json::from_slice(bytes)
             .map_err(|error| format!("invalid migration journal JSON: {error}"))?;
@@ -396,48 +89,66 @@ struct ActiveJournalPointer {
     journal_file: String,
 }
 
-/// Fail-closed resume classification for the current `<config_dir>/migration/` state.
+/// Compact fail-closed resume outcome. The validated journal is attached once
+/// by [`inspect_resume_state`] instead of inside every variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))] // P1-4D/P1-4F executor callers match every variant
-pub(crate) enum ResumeDecision {
+pub(crate) enum ResumeOutcome {
     None,
     Resumable {
-        migration_id: String,
         next_step: MigrationStepKind,
-        journal: PersistedMigrationJournal,
     },
-    AwaitingTccAuthorization {
-        migration_id: String,
-        journal: PersistedMigrationJournal,
-    },
+    AwaitingTccAuthorization,
     InterruptedPreCutover {
-        migration_id: String,
         interrupted_step: MigrationStepKind,
-        pre_commit_abort_allowed: bool,
-        journal: PersistedMigrationJournal,
     },
-    AlreadyCommitted {
-        migration_id: String,
-        target_generation: String,
-        journal: PersistedMigrationJournal,
-    },
-    RolledBack {
-        migration_id: String,
-        journal: PersistedMigrationJournal,
-    },
+    AlreadyCommitted,
+    RolledBack,
     Blocked {
         reason: &'static str,
-        migration_id: Option<String>,
         interrupted_step: Option<MigrationStepKind>,
         pre_commit_abort_allowed: Option<bool>,
-        journal: Option<PersistedMigrationJournal>,
         detail: String,
     },
 }
 
+/// Read-only resume state of `<config_dir>/migration/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResumeState {
+    pub(crate) outcome: ResumeOutcome,
+    /// The validated journal, when one was produced and read.
+    pub(crate) journal: Option<PersistedMigrationJournal>,
+    /// Pointer id observed even when the journal itself could not be read.
+    pub(crate) migration_id: Option<String>,
+}
+
+impl ResumeState {
+    fn bare() -> Self {
+        Self {
+            outcome: ResumeOutcome::None,
+            journal: None,
+            migration_id: None,
+        }
+    }
+
+    /// No journal could be produced or read: `reason` is the stable code that
+    /// `doctor` reports instead of the raw detail.
+    fn unreadable(reason: &'static str, migration_id: Option<String>, detail: String) -> Self {
+        Self {
+            outcome: ResumeOutcome::Blocked {
+                reason,
+                interrupted_step: None,
+                pre_commit_abort_allowed: None,
+                detail,
+            },
+            migration_id,
+            ..Self::bare()
+        }
+    }
+}
+
 /// Read-only `doctor --json` projection under `single_host.migration_journal`.
 /// Never carries filesystem paths, secrets, or raw serde/OS error text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MigrationJournalSummary {
     pub status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -464,276 +175,228 @@ pub struct MigrationJournalSummary {
     pub reason: Option<&'static str>,
 }
 
+impl MigrationJournalSummary {
+    fn absent() -> Self {
+        Self {
+            status: "absent",
+            ..Self::default()
+        }
+    }
+
+    /// Base projection of a journalled migration; [`probe_doctor_summary`] then
+    /// patches the resume-status-specific fields.
+    fn observed(persisted: &PersistedMigrationJournal) -> Self {
+        let journal = &persisted.journal;
+        Self {
+            status: "observed",
+            migration_id: Some(journal.migration_id.clone()),
+            journal_state: Some(journal.state),
+            target_generation: Some(journal.target_generation.clone()),
+            previous_generation: Some(journal.rollback.previous_generation.clone()),
+            cutover_committed: Some(journal.cutover_committed),
+            pre_commit_abort_allowed: Some(journal.rollback.legacy_four_process_restore_allowed),
+            updated_at_ms: Some(journal.updated_at_ms),
+            ..Self::default()
+        }
+    }
+}
+
 /// Read-only `doctor --json` probe of `<config_dir>/migration/`.
 pub(crate) fn probe_doctor_summary(config_dir: &Path) -> MigrationJournalSummary {
-    match inspect_resume_state(config_dir) {
-        ResumeDecision::None => MigrationJournalSummary {
-            status: "absent",
-            migration_id: None,
-            journal_state: None,
-            resume_status: None,
-            next_step: None,
-            interrupted_step: None,
-            target_generation: None,
-            previous_generation: None,
-            cutover_committed: None,
-            pre_commit_abort_allowed: None,
-            updated_at_ms: None,
-            reason: None,
-        },
-        ResumeDecision::Resumable {
-            migration_id,
-            next_step,
-            journal,
-        } => MigrationJournalSummary {
-            status: "observed",
-            migration_id: Some(migration_id),
-            journal_state: Some(journal.journal.state),
-            resume_status: Some("resumable"),
-            next_step: Some(next_step),
-            interrupted_step: None,
-            target_generation: Some(journal.journal.target_generation),
-            previous_generation: Some(journal.journal.rollback.previous_generation),
-            cutover_committed: Some(journal.journal.cutover_committed),
-            pre_commit_abort_allowed: Some(
-                journal.journal.rollback.legacy_four_process_restore_allowed,
-            ),
-            updated_at_ms: Some(journal.journal.updated_at_ms),
-            reason: None,
-        },
-        ResumeDecision::AwaitingTccAuthorization {
-            migration_id,
-            journal,
-        } => MigrationJournalSummary {
-            status: "observed",
-            migration_id: Some(migration_id),
-            journal_state: Some(journal.journal.state),
-            resume_status: Some("awaiting_tcc_authorization"),
-            next_step: Some(MigrationStepKind::VerifyTccAuthorization),
-            interrupted_step: None,
-            target_generation: Some(journal.journal.target_generation),
-            previous_generation: Some(journal.journal.rollback.previous_generation),
-            cutover_committed: Some(journal.journal.cutover_committed),
-            pre_commit_abort_allowed: Some(
-                journal.journal.rollback.legacy_four_process_restore_allowed,
-            ),
-            updated_at_ms: Some(journal.journal.updated_at_ms),
-            reason: Some("tcc_authorization_required"),
-        },
-        ResumeDecision::InterruptedPreCutover {
-            migration_id,
-            interrupted_step,
-            pre_commit_abort_allowed,
-            journal,
-        } => MigrationJournalSummary {
-            status: "observed",
-            migration_id: Some(migration_id),
-            journal_state: Some(journal.journal.state),
-            resume_status: Some("interrupted_pre_cutover"),
-            next_step: None,
-            interrupted_step: Some(interrupted_step),
-            target_generation: Some(journal.journal.target_generation),
-            previous_generation: Some(journal.journal.rollback.previous_generation),
-            cutover_committed: Some(journal.journal.cutover_committed),
-            pre_commit_abort_allowed: Some(pre_commit_abort_allowed),
-            updated_at_ms: Some(journal.journal.updated_at_ms),
-            reason: Some("interrupted_pre_cutover_step"),
-        },
-        ResumeDecision::AlreadyCommitted {
-            migration_id,
-            target_generation,
-            journal,
-        } => MigrationJournalSummary {
-            status: "observed",
-            migration_id: Some(migration_id),
-            journal_state: Some(journal.journal.state),
-            resume_status: Some("committed"),
-            next_step: None,
-            interrupted_step: None,
-            target_generation: Some(target_generation),
-            previous_generation: Some(journal.journal.rollback.previous_generation),
-            cutover_committed: Some(journal.journal.cutover_committed),
-            pre_commit_abort_allowed: Some(
-                journal.journal.rollback.legacy_four_process_restore_allowed,
-            ),
-            updated_at_ms: Some(journal.journal.updated_at_ms),
-            reason: None,
-        },
-        ResumeDecision::RolledBack {
-            migration_id,
-            journal,
-        } => MigrationJournalSummary {
-            status: "observed",
-            migration_id: Some(migration_id),
-            journal_state: Some(journal.journal.state),
-            resume_status: Some("rolled_back"),
-            next_step: None,
-            interrupted_step: None,
-            target_generation: Some(journal.journal.target_generation),
-            previous_generation: Some(journal.journal.rollback.previous_generation),
-            cutover_committed: Some(journal.journal.cutover_committed),
-            pre_commit_abort_allowed: Some(
-                journal.journal.rollback.legacy_four_process_restore_allowed,
-            ),
-            updated_at_ms: Some(journal.journal.updated_at_ms),
-            reason: None,
-        },
-        ResumeDecision::Blocked {
+    let state = inspect_resume_state(config_dir);
+    let mut summary = match &state.journal {
+        Some(persisted) => MigrationJournalSummary::observed(persisted),
+        None => MigrationJournalSummary::absent(),
+    };
+    summary.migration_id = state.migration_id.clone().or(summary.migration_id);
+    if let ResumeOutcome::Resumable { next_step } = state.outcome {
+        summary.next_step = Some(next_step);
+    }
+    match &state.outcome {
+        ResumeOutcome::None => return summary,
+        ResumeOutcome::Resumable { .. } => summary.resume_status = Some("resumable"),
+        ResumeOutcome::AwaitingTccAuthorization => {
+            summary.resume_status = Some("awaiting_tcc_authorization");
+            summary.next_step = Some(MigrationStepKind::VerifyTccAuthorization);
+            summary.reason = Some("tcc_authorization_required");
+        }
+        ResumeOutcome::InterruptedPreCutover { interrupted_step } => {
+            summary.resume_status = Some("interrupted_pre_cutover");
+            summary.interrupted_step = Some(*interrupted_step);
+            summary.reason = Some("interrupted_pre_cutover_step");
+        }
+        ResumeOutcome::AlreadyCommitted => summary.resume_status = Some("committed"),
+        ResumeOutcome::RolledBack => summary.resume_status = Some("rolled_back"),
+        ResumeOutcome::Blocked {
             reason,
-            migration_id,
             interrupted_step,
             pre_commit_abort_allowed,
-            journal,
             ..
         } => {
-            let status = if journal.is_some() {
+            // A pointer id without a readable journal stays `unreadable`.
+            summary.status = if state.journal.is_some() {
                 "observed"
             } else {
                 "unreadable"
             };
-            MigrationJournalSummary {
-                status,
-                migration_id: migration_id
-                    .or_else(|| journal.as_ref().map(|j| j.journal.migration_id.clone())),
-                journal_state: journal.as_ref().map(|j| j.journal.state),
-                resume_status: Some("blocked"),
-                next_step: None,
-                interrupted_step,
-                target_generation: journal
-                    .as_ref()
-                    .map(|j| j.journal.target_generation.clone()),
-                previous_generation: journal
-                    .as_ref()
-                    .map(|j| j.journal.rollback.previous_generation.clone()),
-                cutover_committed: journal.as_ref().map(|j| j.journal.cutover_committed),
-                pre_commit_abort_allowed: pre_commit_abort_allowed.or_else(|| {
-                    journal
-                        .as_ref()
-                        .map(|j| j.journal.rollback.legacy_four_process_restore_allowed)
-                }),
-                updated_at_ms: journal.as_ref().map(|j| j.journal.updated_at_ms),
-                reason: Some(reason),
-            }
+            summary.resume_status = Some("blocked");
+            summary.interrupted_step = *interrupted_step;
+            summary.pre_commit_abort_allowed =
+                pre_commit_abort_allowed.or(summary.pre_commit_abort_allowed);
+            summary.reason = Some(reason);
         }
     }
+    summary
 }
 
 /// Read-only inspection of `<config_dir>/migration/` returning a fail-closed
-/// [`ResumeDecision`]. Never creates or mutates any files.
-pub(crate) fn inspect_resume_state(config_dir: &Path) -> ResumeDecision {
+/// [`ResumeState`]. Never creates or mutates any files.
+pub(crate) fn inspect_resume_state(config_dir: &Path) -> ResumeState {
     let migration_dir = config_dir.join(MIGRATION_DIR_NAME);
-    match fs::symlink_metadata(&migration_dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ResumeDecision::None,
-        Err(error) => {
-            return blocked_unreadable(
-                "migration_dir_unreadable",
-                None,
-                format!("cannot inspect migration dir: {error}"),
-            );
-        }
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-            return blocked_unreadable(
-                "migration_dir_invalid",
-                None,
-                "migration dir must be a real directory".to_owned(),
-            );
-        }
-        Ok(_) => {}
-    }
-
-    let pointer_path = migration_dir.join(ACTIVE_JOURNAL_FILE);
-    let pointer_bytes = match read_regular_bounded(&pointer_path, MAX_JOURNAL_BYTES) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => {
+    let persisted = match load_active_journal(&migration_dir) {
+        Ok(ActiveJournalLoad::Journal(persisted)) => *persisted,
+        Ok(ActiveJournalLoad::NoDirectory) => return ResumeState::bare(),
+        Ok(ActiveJournalLoad::NoPointer) => {
             return match detect_orphan_journals(&migration_dir) {
-                Ok(false) => ResumeDecision::None,
-                Ok(true) => blocked_unreadable(
+                Ok(false) => ResumeState::bare(),
+                Ok(true) => ResumeState::unreadable(
                     "orphan_migration_journal_without_active_pointer",
                     None,
                     "migration journal files exist without active-journal.json".to_owned(),
                 ),
-                Err(detail) => blocked_unreadable("migration_dir_unreadable", None, detail),
+                Err(detail) => ResumeState::unreadable("migration_dir_unreadable", None, detail),
             };
         }
-        Err(detail) => {
-            return blocked_unreadable("active_pointer_unreadable", None, detail);
+        Err(error) => {
+            return ResumeState::unreadable(error.reason, error.migration_id, error.detail);
         }
     };
+    ResumeState {
+        outcome: classify_validated_journal(&persisted.journal),
+        journal: Some(persisted),
+        migration_id: None,
+    }
+}
 
-    let pointer: ActiveJournalPointer = match serde_json::from_slice(&pointer_bytes) {
-        Ok(pointer) => pointer,
+/// Fixed reason code, optional safe pointer id, and diagnostic detail. Kept small
+/// so the loader's `Err` stays cheap.
+struct ActiveJournalError {
+    reason: &'static str,
+    migration_id: Option<String>,
+    detail: String,
+}
+
+impl ActiveJournalError {
+    fn new(reason: &'static str, migration_id: Option<String>, detail: String) -> Self {
+        Self {
+            reason,
+            migration_id,
+            detail,
+        }
+    }
+}
+
+/// Loader result of `<config_dir>/migration/`.
+enum ActiveJournalLoad {
+    /// The migration directory does not exist.
+    NoDirectory,
+    /// The directory exists but holds no active pointer.
+    NoPointer,
+    Journal(Box<PersistedMigrationJournal>),
+}
+
+/// Load the active pointer and the journal it references, validating the
+/// migration directory type, pointer schema, filename invariant, journal
+/// invariants, and id agreement. Both `doctor` and the mutation loader go through
+/// this path, so a symlinked or non-directory `migration/` is rejected before its
+/// contents are read. The pointer is the only authority: a journal file alone is
+/// never trusted.
+fn load_active_journal(migration_dir: &Path) -> Result<ActiveJournalLoad, ActiveJournalError> {
+    match fs::symlink_metadata(migration_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ActiveJournalLoad::NoDirectory);
+        }
         Err(error) => {
-            return blocked_unreadable(
+            return Err(ActiveJournalError::new(
+                "migration_dir_unreadable",
+                None,
+                format!("cannot inspect migration dir: {error}"),
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(ActiveJournalError::new(
+                "migration_dir_invalid",
+                None,
+                "migration dir must be a real directory".to_owned(),
+            ));
+        }
+        Ok(_) => {}
+    }
+    let pointer_bytes =
+        match read_regular_bounded(&migration_dir.join(ACTIVE_JOURNAL_FILE), MAX_JOURNAL_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(ActiveJournalLoad::NoPointer),
+            Err(detail) => {
+                return Err(ActiveJournalError::new(
+                    "active_pointer_unreadable",
+                    None,
+                    detail,
+                ));
+            }
+        };
+    let pointer: ActiveJournalPointer =
+        serde_json::from_slice(&pointer_bytes).map_err(|error| {
+            ActiveJournalError::new(
                 "active_pointer_corrupt",
                 None,
                 format!("invalid active-journal.json: {error}"),
-            );
-        }
-    };
+            )
+        })?;
+    let id_is_safe = single_host::is_safe_identifier(&pointer.migration_id);
     if pointer.schema_version != ACTIVE_JOURNAL_SCHEMA_VERSION
-        || !single_host::is_safe_identifier(&pointer.migration_id)
+        || !id_is_safe
         || pointer.journal_file != journal_filename(&pointer.migration_id)
     {
-        return blocked_unreadable(
+        return Err(ActiveJournalError::new(
             "active_pointer_invalid",
-            single_host::is_safe_identifier(&pointer.migration_id).then_some(pointer.migration_id),
+            id_is_safe.then_some(pointer.migration_id),
             "active-journal.json failed schema or filename invariant".to_owned(),
-        );
+        ));
     }
-
     let journal_path = migration_dir.join(&pointer.journal_file);
     let journal_bytes = match read_regular_bounded(&journal_path, MAX_JOURNAL_BYTES) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
-            return blocked_unreadable(
+            return Err(ActiveJournalError::new(
                 "active_journal_file_missing",
                 Some(pointer.migration_id),
                 "referenced migration journal file is missing".to_owned(),
-            );
+            ));
         }
         Err(detail) => {
-            return blocked_unreadable(
+            return Err(ActiveJournalError::new(
                 "migration_journal_unreadable",
                 Some(pointer.migration_id),
                 detail,
-            );
+            ));
         }
     };
-
-    let persisted = match PersistedMigrationJournal::parse_and_validate(&journal_bytes) {
-        Ok(parsed) => parsed,
-        Err(detail) => {
-            return blocked_unreadable(
+    let persisted =
+        PersistedMigrationJournal::parse_and_validate(&journal_bytes).map_err(|detail| {
+            ActiveJournalError::new(
                 "migration_journal_corrupt_or_invalid",
-                Some(pointer.migration_id),
+                Some(pointer.migration_id.clone()),
                 detail,
-            );
-        }
-    };
+            )
+        })?;
     if persisted.journal.migration_id != pointer.migration_id {
-        return blocked_unreadable(
+        return Err(ActiveJournalError::new(
             "active_pointer_id_mismatch",
             Some(pointer.migration_id),
             "active-journal.json migration_id does not match journal file".to_owned(),
-        );
+        ));
     }
-
-    classify_validated_journal(persisted)
-}
-
-fn blocked_unreadable(
-    reason: &'static str,
-    migration_id: Option<String>,
-    detail: String,
-) -> ResumeDecision {
-    ResumeDecision::Blocked {
-        reason,
-        migration_id,
-        interrupted_step: None,
-        pre_commit_abort_allowed: None,
-        journal: None,
-        detail,
-    }
+    Ok(ActiveJournalLoad::Journal(Box::new(persisted)))
 }
 
 fn detect_orphan_journals(migration_dir: &Path) -> Result<bool, String> {
@@ -751,822 +414,776 @@ fn detect_orphan_journals(migration_dir: &Path) -> Result<bool, String> {
 }
 
 fn validate_canonical_step_completeness(journal: &MigrationJournal) -> Result<(), String> {
-    if journal.steps.len() != CANONICAL_STEPS.len() {
-        return Err(format!(
-            "migration journal must contain {} canonical steps (found {})",
-            CANONICAL_STEPS.len(),
-            journal.steps.len()
-        ));
+    if journal
+        .steps
+        .iter()
+        .map(|record| record.step)
+        .eq(CANONICAL_STEPS)
+    {
+        return Ok(());
     }
-    for (record, expected) in journal.steps.iter().zip(CANONICAL_STEPS.iter()) {
-        if record.step != *expected {
-            return Err(format!(
-                "migration journal step {:?} out of canonical sequence (expected {:?})",
-                record.step, expected
-            ));
-        }
-    }
-    Ok(())
+    Err(format!(
+        "migration journal steps {:?} must be exactly the canonical sequence {:?}",
+        journal
+            .steps
+            .iter()
+            .map(|record| record.step)
+            .collect::<Vec<_>>(),
+        CANONICAL_STEPS
+    ))
 }
 
-fn classify_validated_journal(persisted: PersistedMigrationJournal) -> ResumeDecision {
-    let journal = &persisted.journal;
-    let migration_id = journal.migration_id.clone();
-    let pre_commit_abort_allowed =
+fn classify_validated_journal(journal: &MigrationJournal) -> ResumeOutcome {
+    let allowed =
         !journal.cutover_committed && journal.rollback.legacy_four_process_restore_allowed;
+    let step_status = |kind: MigrationStepKind| {
+        journal
+            .steps
+            .iter()
+            .find(|record| record.step == kind)
+            .map(|record| record.status)
+    };
+    let blocked = |reason: &'static str,
+                   interrupted_step: Option<MigrationStepKind>,
+                   pre_commit_abort_allowed: bool,
+                   detail: &str| ResumeOutcome::Blocked {
+        reason,
+        interrupted_step,
+        pre_commit_abort_allowed: Some(pre_commit_abort_allowed),
+        detail: detail.to_owned(),
+    };
 
     match journal.state {
         MigrationJournalState::Committed => {
             if !journal.cutover_committed || journal.rollback.legacy_four_process_restore_allowed {
-                return ResumeDecision::Blocked {
-                    reason: "committed_journal_inconsistent",
-                    migration_id: Some(migration_id),
-                    interrupted_step: None,
-                    pre_commit_abort_allowed: Some(false),
-                    journal: Some(persisted),
-                    detail: "committed journal has invalid cutover/rollback flags".to_owned(),
-                };
+                return blocked(
+                    "committed_journal_inconsistent",
+                    None,
+                    false,
+                    "committed journal has invalid cutover/rollback flags",
+                );
             }
-            ResumeDecision::AlreadyCommitted {
-                migration_id,
-                target_generation: journal.target_generation.clone(),
-                journal: persisted,
-            }
+            ResumeOutcome::AlreadyCommitted
         }
         MigrationJournalState::RolledBack => {
             if journal.cutover_committed || !journal.rollback.legacy_four_process_restore_allowed {
-                return ResumeDecision::Blocked {
-                    reason: "rolled_back_journal_inconsistent",
-                    migration_id: Some(migration_id),
-                    interrupted_step: None,
-                    pre_commit_abort_allowed: Some(pre_commit_abort_allowed),
-                    journal: Some(persisted),
-                    detail: "rolled_back journal has inconsistent cutover/rollback flags"
-                        .to_owned(),
-                };
+                return blocked(
+                    "rolled_back_journal_inconsistent",
+                    None,
+                    allowed,
+                    "rolled_back journal has inconsistent cutover/rollback flags",
+                );
             }
-            ResumeDecision::RolledBack {
-                migration_id,
-                journal: persisted,
-            }
+            ResumeOutcome::RolledBack
         }
-        MigrationJournalState::RollingBack => ResumeDecision::Blocked {
-            reason: "migration_rollback_interrupted",
-            migration_id: Some(migration_id),
-            interrupted_step: None,
-            pre_commit_abort_allowed: Some(pre_commit_abort_allowed),
-            journal: Some(persisted),
-            detail: "prior pre-commit rollback did not finish".to_owned(),
-        },
+        MigrationJournalState::RollingBack => blocked(
+            "migration_rollback_interrupted",
+            None,
+            allowed,
+            "prior pre-commit rollback did not finish",
+        ),
         MigrationJournalState::Failed => {
             let failed_step = journal
                 .steps
                 .iter()
                 .find(|record| record.status == MigrationStepStatus::Failed)
                 .map(|record| record.step);
-            ResumeDecision::Blocked {
-                reason: "migration_failed_requires_resolution",
-                migration_id: Some(migration_id),
-                interrupted_step: failed_step,
-                pre_commit_abort_allowed: Some(pre_commit_abort_allowed),
-                journal: Some(persisted),
-                detail: "migration journal is in failed state".to_owned(),
-            }
+            blocked(
+                "migration_failed_requires_resolution",
+                failed_step,
+                allowed,
+                "migration journal is in failed state",
+            )
         }
         MigrationJournalState::AwaitingTccAuthorization => {
-            let verify_step = journal
-                .steps
-                .iter()
-                .find(|record| record.step == MigrationStepKind::VerifyTccAuthorization);
-            let cutover_step = journal
-                .steps
-                .iter()
-                .find(|record| record.step == MigrationStepKind::CutoverServices);
             let valid_pause = !journal.cutover_committed
-                && verify_step.is_some_and(|record| record.status == MigrationStepStatus::Pending)
-                && cutover_step.is_some_and(|record| record.status == MigrationStepStatus::Pending);
+                && step_status(MigrationStepKind::VerifyTccAuthorization)
+                    == Some(MigrationStepStatus::Pending)
+                && step_status(MigrationStepKind::CutoverServices)
+                    == Some(MigrationStepStatus::Pending);
             if !valid_pause {
-                return ResumeDecision::Blocked {
-                    reason: "awaiting_tcc_state_inconsistent",
-                    migration_id: Some(migration_id),
-                    interrupted_step: None,
-                    pre_commit_abort_allowed: Some(pre_commit_abort_allowed),
-                    journal: Some(persisted),
-                    detail: "awaiting_tcc_authorization journal has unexpected step statuses"
-                        .to_owned(),
-                };
+                return blocked(
+                    "awaiting_tcc_state_inconsistent",
+                    None,
+                    allowed,
+                    "awaiting_tcc_authorization journal has unexpected step statuses",
+                );
             }
-            ResumeDecision::AwaitingTccAuthorization {
-                migration_id,
-                journal: persisted,
-            }
+            ResumeOutcome::AwaitingTccAuthorization
         }
         MigrationJournalState::Planned | MigrationJournalState::InProgress => {
             if journal.cutover_committed {
-                return ResumeDecision::Blocked {
-                    reason: "uncommitted_state_has_cutover_committed",
-                    migration_id: Some(migration_id),
-                    interrupted_step: None,
-                    pre_commit_abort_allowed: Some(false),
-                    journal: Some(persisted),
-                    detail: "non-committed journal cannot have cutover_committed=true".to_owned(),
-                };
+                return blocked(
+                    "uncommitted_state_has_cutover_committed",
+                    None,
+                    false,
+                    "non-committed journal cannot have cutover_committed=true",
+                );
             }
-
-            if let Some(in_progress) = journal
+            if let Some(in_progress_step) = journal
                 .steps
                 .iter()
                 .find(|record| record.status == MigrationStepStatus::InProgress)
+                .map(|record| record.step)
             {
-                let in_progress_step = in_progress.step;
-                let allow_restore = journal.rollback.legacy_four_process_restore_allowed;
                 return match in_progress_step {
                     MigrationStepKind::CutoverServices | MigrationStepKind::VerifyPostCutover => {
-                        ResumeDecision::Blocked {
-                            reason: "interrupted_during_destructive_cutover",
-                            migration_id: Some(migration_id),
-                            interrupted_step: Some(in_progress_step),
-                            pre_commit_abort_allowed: Some(allow_restore),
-                            journal: Some(persisted),
-                            detail: format!(
+                        blocked(
+                            "interrupted_during_destructive_cutover",
+                            Some(in_progress_step),
+                            journal.rollback.legacy_four_process_restore_allowed,
+                            &format!(
                                 "migration was interrupted during destructive step {in_progress_step:?}"
                             ),
-                        }
+                        )
                     }
-                    step => ResumeDecision::InterruptedPreCutover {
-                        migration_id,
+                    step => ResumeOutcome::InterruptedPreCutover {
                         interrupted_step: step,
-                        pre_commit_abort_allowed,
-                        journal: persisted,
                     },
                 };
             }
-
-            if let Some(failed) = journal.steps.iter().find(|record| {
-                matches!(
-                    record.status,
-                    MigrationStepStatus::Failed | MigrationStepStatus::RolledBack
-                )
-            }) {
-                let failed_step = failed.step;
-                let failed_status = failed.status;
-                return ResumeDecision::Blocked {
-                    reason: "migration_step_failed_or_rolled_back",
-                    migration_id: Some(migration_id),
-                    interrupted_step: Some(failed_step),
-                    pre_commit_abort_allowed: Some(pre_commit_abort_allowed),
-                    journal: Some(persisted),
-                    detail: format!("step {failed_step:?} is {failed_status:?}"),
-                };
+            if let Some((failed_step, failed_status)) = journal
+                .steps
+                .iter()
+                .find(|record| {
+                    matches!(
+                        record.status,
+                        MigrationStepStatus::Failed | MigrationStepStatus::RolledBack
+                    )
+                })
+                .map(|record| (record.step, record.status))
+            {
+                return blocked(
+                    "migration_step_failed_or_rolled_back",
+                    Some(failed_step),
+                    allowed,
+                    &format!("step {failed_step:?} is {failed_status:?}"),
+                );
             }
-
-            let cutover_completed = journal.steps.iter().any(|record| {
+            if journal.steps.iter().any(|record| {
                 record.step == MigrationStepKind::CutoverServices
                     && record.status == MigrationStepStatus::Completed
-            });
-            if cutover_completed {
-                return ResumeDecision::Blocked {
-                    reason: "interrupted_post_cutover",
-                    migration_id: Some(migration_id),
-                    interrupted_step: Some(MigrationStepKind::VerifyPostCutover),
-                    pre_commit_abort_allowed: Some(false),
-                    journal: Some(persisted),
-                    detail: "cutover_services completed without verify_post_cutover completion"
-                        .to_owned(),
-                };
+            }) {
+                return blocked(
+                    "interrupted_post_cutover",
+                    Some(MigrationStepKind::VerifyPostCutover),
+                    false,
+                    "cutover_services completed without verify_post_cutover completion",
+                );
             }
-
             match journal
                 .steps
                 .iter()
                 .find(|record| record.status == MigrationStepStatus::Pending)
                 .map(|record| record.step)
             {
-                Some(next_step) => ResumeDecision::Resumable {
-                    migration_id,
-                    next_step,
-                    journal: persisted,
-                },
-                None => ResumeDecision::Blocked {
-                    reason: "all_steps_completed_without_commit",
-                    migration_id: Some(migration_id),
-                    interrupted_step: None,
-                    pre_commit_abort_allowed: Some(pre_commit_abort_allowed),
-                    journal: Some(persisted),
-                    detail: "all steps finished but journal state is not committed".to_owned(),
-                },
+                Some(next_step) => ResumeOutcome::Resumable { next_step },
+                None => blocked(
+                    "all_steps_completed_without_commit",
+                    None,
+                    allowed,
+                    "all steps finished but journal state is not committed",
+                ),
             }
         }
     }
 }
 
-/// Read-only preflight inventory collector for 4-process -> single-host migration.
-/// Never writes files, never spawns mutations, and never leaks secrets.
-#[cfg_attr(not(test), allow(dead_code))] // P1-4D/P1-4F migration preflight entrypoint
-pub(crate) fn capture_preflight_inventory(
-    home: &Path,
-    config_dir: &Path,
-    instance: &InstanceId,
-    config: Option<&Config>,
-    probes: &SingleHostLiveProbes<'_>,
-    watchdog_loaded: Option<bool>,
-    now_ms: u64,
-) -> PreflightInventory {
-    let single_host = single_host::collect_inventory_in(home, config_dir, instance, config, probes);
-    let service_snapshot = service_manager::inspect_service_artifacts(home, config_dir, instance);
-    let supervisor_snapshot = herdr_supervisor::inspect_artifacts(home, config_dir);
-    let launch_agents_dir = home.join("Library").join("LaunchAgents");
-
-    let server_plist_path = launch_agents_dir.join(format!("{}.plist", service_snapshot.label));
-    let server_plist =
-        inspect_server_plist(&server_plist_path, &service_snapshot, &single_host, probes);
-
-    let watchdog_label = instance.watchdog_label();
-    let watchdog_plist = inspect_optional_plist(
-        &launch_agents_dir.join(format!("{watchdog_label}.plist")),
-        watchdog_label,
-        watchdog_loaded,
-    );
-
-    let link_prod_plist = inspect_link_prod_plist(&launch_agents_dir, home, &single_host, probes);
-    let legacy_link_plist = inspect_legacy_link_plist(&launch_agents_dir, home);
-    let supervisor_plist = inspect_supervisor_plist(
-        &launch_agents_dir.join(format!("{}.plist", supervisor_snapshot.label)),
-        &supervisor_snapshot,
-        &single_host,
-        probes,
-    );
-
-    let broker = inspect_broker_preflight(config_dir, &single_host.broker);
-    let runtime_control_files = inspect_runtime_control_files(config_dir);
-    let generation_ledger = inspect_generation_ledger(config_dir, &service_snapshot);
-
-    let tcc = TccPreflightSnapshot {
-        authorization_state: single_host.tcc.authorization_state,
-        ready: single_host.tcc.ready,
-        authorization_required: single_host.tcc.authorization_required,
-        code_identity: single_host
-            .tcc
-            .code_identity
-            .as_ref()
-            .map(CodeIdentitySummary::from),
-        runtime_code_identity: single_host.tcc.runtime_code_identity.clone(),
-        probe: single_host.tcc.probe.clone(),
-        probed_at_ms: single_host.tcc.probed_at_ms,
-        reason: single_host.tcc.reason.clone(),
-        next_action: single_host.tcc.next_action.clone(),
-    };
-
-    let preflight_issues = collect_preflight_issues(
-        single_host.owner.mode,
-        &server_plist,
-        &watchdog_plist,
-        &link_prod_plist,
-        &legacy_link_plist,
-        &supervisor_plist,
-        &broker,
-        &runtime_control_files,
-        &generation_ledger,
-    );
-
-    PreflightInventory {
-        captured_at_ms: now_ms,
-        platform: std::env::consts::OS.to_owned(),
-        owner_mode: single_host.owner.mode,
-        server_plist,
-        watchdog_plist,
-        link_prod_plist,
-        legacy_link_plist,
-        supervisor_plist,
-        broker,
-        runtime_control_files,
-        generation_ledger,
-        tcc,
-        preflight_ok: preflight_issues.is_empty(),
-        preflight_issues,
-    }
+fn journal_filename(migration_id: &str) -> String {
+    format!("{JOURNAL_FILE_PREFIX}{migration_id}{JOURNAL_FILE_SUFFIX}")
 }
 
-fn inspect_server_plist(
-    plist_path: &Path,
-    snapshot: &service_manager::ServiceArtifactSnapshot,
-    single_host: &single_host::SingleHostState,
-    probes: &SingleHostLiveProbes<'_>,
-) -> PlistArtifactInventory {
-    let (present, sha256, byte_len, read_error) = inspect_file_digest(plist_path, MAX_PLIST_BYTES);
-    let error = snapshot
-        .plist_error
-        .clone()
-        .or(read_error)
-        .or_else(|| snapshot.platform_unsupported_reason.clone());
-    PlistArtifactInventory {
-        label: snapshot.label.clone(),
-        present,
-        sha256,
-        byte_len,
-        loaded: probes.mcp_loaded,
-        implementation: snapshot.implementation.to_owned(),
-        owned: single_host.subsystems.mcp.owned,
-        host_owner_marker: snapshot.host_owner_marker.clone(),
-        plist_generation: snapshot.plist_generation.clone(),
-        error,
-    }
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 
-fn inspect_optional_plist(
-    plist_path: &Path,
-    label: String,
-    loaded: Option<bool>,
-) -> OptionalPlistInventory {
-    let (present, sha256, byte_len, read_error) = inspect_file_digest(plist_path, MAX_PLIST_BYTES);
-    let error = read_error.or_else(|| {
-        if present {
-            read_regular_bounded(plist_path, MAX_PLIST_BYTES)
-                .ok()
-                .flatten()
-                .and_then(|bytes| validate_plist_dict(&bytes, "watchdog plist").err())
-        } else {
-            None
-        }
-    });
-    OptionalPlistInventory {
-        label,
-        present,
-        sha256,
-        byte_len,
-        loaded,
-        error,
+/// Read at most `max_bytes` from an open reader; a longer file is an error, so the
+/// cap is enforced while reading rather than from pre-read metadata alone.
+fn read_capped(
+    mut reader: impl std::io::Read,
+    max_bytes: u64,
+    path: &Path,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("{} exceeds {max_bytes} bytes", path.display()));
     }
+    Ok(bytes)
 }
 
-fn inspect_link_prod_plist(
-    launch_agents_dir: &Path,
-    home: &Path,
-    single_host: &single_host::SingleHostState,
-    probes: &SingleHostLiveProbes<'_>,
-) -> LinkPlistInventory {
-    let plist_path = launch_agents_dir.join(format!("{LINK_PROD_LABEL}.plist"));
-    let assessed =
-        link_ownership::assess_agent(home, LINK_PROD_LABEL, probes.link_loaded.unwrap_or(false));
-    let (present, sha256, byte_len, read_error) = inspect_file_digest(&plist_path, MAX_PLIST_BYTES);
-    let parse_error = if present && read_error.is_none() {
-        read_regular_bounded(&plist_path, MAX_PLIST_BYTES)
-            .ok()
-            .flatten()
-            .and_then(|bytes| validate_plist_dict(&bytes, "link plist").err())
-    } else {
-        None
-    };
-    let error = read_error.or(parse_error).or_else(|| {
-        single_host
-            .subsystems
-            .link
-            .reason
-            .as_ref()
-            .filter(|reason| reason.starts_with("link_plist_unreadable"))
-            .cloned()
-    });
-    LinkPlistInventory {
-        label: LINK_PROD_LABEL.to_owned(),
-        present: present || assessed.present,
-        sha256,
-        byte_len,
-        loaded: probes.link_loaded,
-        implementation: assessed.implementation.as_str().to_owned(),
-        owned: single_host.subsystems.link.owned,
-        device_id: assessed.workstation_id,
-        control_path: assessed.control_path,
-        status_path: assessed.status_path,
-        plist_generation: assessed.runtime_generation,
-        error,
-    }
-}
-
-fn inspect_legacy_link_plist(launch_agents_dir: &Path, home: &Path) -> OptionalLinkPlistInventory {
-    let plist_path = launch_agents_dir.join(format!("{LINK_LABEL}.plist"));
-    let assessed = link_ownership::assess_agent(home, LINK_LABEL, false);
-    let (present, sha256, _, read_error) = inspect_file_digest(&plist_path, MAX_PLIST_BYTES);
-    let parse_error = if present && read_error.is_none() {
-        read_regular_bounded(&plist_path, MAX_PLIST_BYTES)
-            .ok()
-            .flatten()
-            .and_then(|bytes| validate_plist_dict(&bytes, "legacy link plist").err())
-    } else {
-        None
-    };
-    OptionalLinkPlistInventory {
-        label: LINK_LABEL.to_owned(),
-        present: present || assessed.present,
-        sha256,
-        implementation: if assessed.implementation == LinkImplementation::Absent && present {
-            "unknown".to_owned()
-        } else {
-            assessed.implementation.as_str().to_owned()
-        },
-        error: read_error.or(parse_error),
-    }
-}
-
-fn inspect_supervisor_plist(
-    plist_path: &Path,
-    snapshot: &herdr_supervisor::SupervisorArtifactSnapshot,
-    single_host: &single_host::SingleHostState,
-    probes: &SingleHostLiveProbes<'_>,
-) -> SupervisorArtifactInventory {
-    let (present, sha256, byte_len, read_error) = inspect_file_digest(plist_path, MAX_PLIST_BYTES);
-    let error = snapshot
-        .plist_error
-        .clone()
-        .or_else(|| snapshot.state_error.clone())
-        .or(read_error)
-        .or_else(|| snapshot.platform_unsupported_reason.clone());
-    SupervisorArtifactInventory {
-        label: snapshot.label.to_owned(),
-        present: present || snapshot.plist_present,
-        sha256,
-        byte_len,
-        loaded: probes.supervisor_loaded,
-        owned: single_host.subsystems.supervisor.owned,
-        health_state: snapshot.health_state.clone(),
-        desired_running: snapshot.desired_running,
-        error,
-    }
-}
-
-fn inspect_broker_preflight(
-    config_dir: &Path,
-    broker: &single_host::BrokerInventory,
-) -> BrokerPreflightInventory {
-    let broker_file = tcc_broker::broker_path(config_dir);
-    let (_, binary_sha256, _, binary_error) =
-        inspect_streaming_digest(&broker_file, MAX_BROKER_BYTES);
-    let metadata_file = tcc_broker::broker_metadata_path(config_dir);
-    let (metadata_present, metadata_sha256, _, metadata_error) =
-        inspect_file_digest(&metadata_file, MAX_CONTROL_BYTES);
-    let reason = binary_error
-        .or(metadata_error)
-        .or_else(|| broker.reason.clone());
-
-    BrokerPreflightInventory {
-        installed: broker.installed,
-        binary_sha256,
-        metadata_present,
-        metadata_sha256,
-        revision: broker.revision,
-        candidate_revision: broker.candidate_revision,
-        metadata_invalid: broker.metadata_invalid.clone(),
-        identity: broker.identity.as_ref().map(CodeIdentitySummary::from),
-        reason,
-    }
-}
-
-fn inspect_runtime_control_files(config_dir: &Path) -> Vec<RuntimeControlFileInventory> {
-    RUNTIME_CONTROL_FILES
-        .iter()
-        .map(|file_name| {
-            let path = config_dir.join(file_name);
-            match read_regular_bounded(&path, MAX_CONTROL_BYTES) {
-                Ok(None) => RuntimeControlFileInventory {
-                    file_name: (*file_name).to_owned(),
-                    present: false,
-                    sha256: None,
-                    byte_len: None,
-                    revision: None,
-                    processed_revision: None,
-                    desired_active: None,
-                    active_generation: None,
-                    outcome: None,
-                    parse_error: None,
-                },
-                Ok(Some(bytes)) => {
-                    let digest = sha256_hex(&bytes);
-                    let byte_len = Some(bytes.len() as u64);
-                    match serde_json::from_slice::<Value>(&bytes) {
-                        Ok(value) if value.is_object() => RuntimeControlFileInventory {
-                            file_name: (*file_name).to_owned(),
-                            present: true,
-                            sha256: Some(digest),
-                            byte_len,
-                            revision: value.get("revision").and_then(Value::as_u64),
-                            processed_revision: value
-                                .get("processed_revision")
-                                .and_then(Value::as_u64),
-                            desired_active: value
-                                .get("desired_active")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            active_generation: value
-                                .pointer("/manager/active_generation")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            outcome: value
-                                .get("outcome")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            parse_error: None,
-                        },
-                        Ok(_) => RuntimeControlFileInventory {
-                            file_name: (*file_name).to_owned(),
-                            present: true,
-                            sha256: Some(digest),
-                            byte_len,
-                            revision: None,
-                            processed_revision: None,
-                            desired_active: None,
-                            active_generation: None,
-                            outcome: None,
-                            parse_error: Some("JSON root must be an object".to_owned()),
-                        },
-                        Err(error) => RuntimeControlFileInventory {
-                            file_name: (*file_name).to_owned(),
-                            present: true,
-                            sha256: Some(digest),
-                            byte_len,
-                            revision: None,
-                            processed_revision: None,
-                            desired_active: None,
-                            active_generation: None,
-                            outcome: None,
-                            parse_error: Some(format!("invalid JSON: {error}")),
-                        },
-                    }
-                }
-                Err(error) => RuntimeControlFileInventory {
-                    file_name: (*file_name).to_owned(),
-                    present: true,
-                    sha256: None,
-                    byte_len: None,
-                    revision: None,
-                    processed_revision: None,
-                    desired_active: None,
-                    active_generation: None,
-                    outcome: None,
-                    parse_error: Some(error),
-                },
+/// Read-only bounded read of a regular file. `Ok(None)` means "absent".
+fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(format!("{} must be a regular file", path.display()));
             }
-        })
-        .collect()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot inspect {}: {error}", path.display())),
+    }
+    let file =
+        File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    read_capped(file, max_bytes, path).map(Some)
 }
 
-fn inspect_generation_ledger(
-    config_dir: &Path,
-    service_snapshot: &service_manager::ServiceArtifactSnapshot,
-) -> GenerationLedgerInventory {
-    let mut ledger_error = None;
-    let generations_dir = config_dir.join("runtime").join("generations");
-    let installed_generations = match fs::symlink_metadata(&generations_dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => {
-            ledger_error = Some(format!("cannot inspect generations dir: {error}"));
-            Vec::new()
-        }
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-            ledger_error = Some("runtime/generations must be a real directory".to_owned());
-            Vec::new()
-        }
-        Ok(_) => match fs::read_dir(&generations_dir) {
-            Ok(entries) => {
-                let mut gens = Vec::new();
-                for entry in entries {
-                    let Ok(entry) = entry else {
-                        ledger_error = Some("cannot read runtime/generations entry".to_owned());
-                        break;
-                    };
-                    let name = entry.file_name();
-                    let name = name.to_string_lossy();
-                    if !single_host::is_valid_managed_generation(&name) {
-                        continue;
-                    }
-                    let path = entry.path();
-                    let Ok(meta) = fs::symlink_metadata(&path) else {
-                        continue;
-                    };
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
-                        continue;
-                    }
-                    let bin_path = path.join("herdr-mcp");
-                    if fs::symlink_metadata(&bin_path).is_ok_and(|bin_meta| {
-                        !bin_meta.file_type().is_symlink() && bin_meta.is_file()
-                    }) {
-                        gens.push(name.into_owned());
-                    }
-                }
-                gens.sort();
-                gens
+/// Read-only preflight inventory capture for the 4-process -> single-host
+/// migration. Never writes files, never spawns mutations, never leaks secrets.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod preflight {
+    use super::*;
+    use std::io::Read;
+
+    /// Complete read-only preflight inventory captured before any cutover mutation.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) struct PreflightInventory {
+        pub(crate) captured_at_ms: u64,
+        pub(crate) platform: String,
+        pub(crate) owner_mode: HostOwnerMode,
+        pub(crate) server_plist: PlistInventory,
+        pub(crate) watchdog_plist: PlistInventory,
+        pub(crate) link_prod_plist: PlistInventory,
+        pub(crate) legacy_link_plist: PlistInventory,
+        pub(crate) supervisor_plist: PlistInventory,
+        pub(crate) broker: BrokerPreflightInventory,
+        pub(crate) runtime_control_files: Vec<RuntimeControlFileInventory>,
+        pub(crate) generation_ledger: GenerationLedgerInventory,
+        pub(crate) tcc: TccInventory,
+        pub(crate) preflight_ok: bool,
+        pub(crate) preflight_issues: Vec<String>,
+    }
+
+    /// Read-only digest and ownership facts for one LaunchAgent artifact.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) struct PlistInventory {
+        pub(crate) label: String,
+        pub(crate) present: bool,
+        pub(crate) sha256: Option<String>,
+        pub(crate) loaded: Option<bool>,
+        pub(crate) implementation: Option<String>,
+        pub(crate) owned: Option<bool>,
+        pub(crate) host_owner_marker: Option<String>,
+        pub(crate) device_id: Option<String>,
+        pub(crate) plist_generation: Option<String>,
+        pub(crate) error: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) struct BrokerPreflightInventory {
+        pub(crate) installed: bool,
+        pub(crate) binary_sha256: Option<String>,
+        pub(crate) metadata_present: bool,
+        pub(crate) metadata_sha256: Option<String>,
+        pub(crate) revision: Option<u32>,
+        pub(crate) candidate_revision: u32,
+        pub(crate) metadata_invalid: Option<String>,
+        /// Secret-free projection: the private designated requirement never
+        /// serializes, so the broker identity cannot leak a signing requirement.
+        #[serde(serialize_with = "single_host::serialize_option_code_identity")]
+        pub(crate) identity: Option<tcc_broker::BrokerCodeIdentity>,
+        pub(crate) reason: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) struct RuntimeControlFileInventory {
+        pub(crate) file_name: String,
+        pub(crate) present: bool,
+        pub(crate) sha256: Option<String>,
+        pub(crate) revision: Option<u64>,
+        pub(crate) processed_revision: Option<u64>,
+        pub(crate) desired_active: Option<String>,
+        pub(crate) active_generation: Option<String>,
+        pub(crate) outcome: Option<String>,
+        pub(crate) parse_error: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) struct GenerationLedgerInventory {
+        pub(crate) current_generation: Option<String>,
+        pub(crate) current_target_present: bool,
+        pub(crate) current_target_error: Option<String>,
+        pub(crate) state_db_present: bool,
+        pub(crate) ledger_active_generation: Option<String>,
+        pub(crate) ledger_active_sha256: Option<String>,
+        pub(crate) recorded_generation_count: Option<u64>,
+        pub(crate) ready_rollback_id: Option<String>,
+        pub(crate) ledger_error: Option<String>,
+    }
+
+    pub(super) fn capture_preflight_inventory(
+        home: &Path,
+        config_dir: &Path,
+        instance: &InstanceId,
+        config: Option<&Config>,
+        probes: &SingleHostLiveProbes<'_>,
+        watchdog_loaded: Option<bool>,
+        now_ms: u64,
+    ) -> PreflightInventory {
+        let single_host =
+            single_host::collect_inventory_in(home, config_dir, instance, config, probes);
+        let service = service_manager::inspect_service_artifacts(home, config_dir, instance);
+        let supervisor = herdr_supervisor::inspect_artifacts(home, config_dir);
+        let launch_agents = home.join("Library").join("LaunchAgents");
+
+        let mut server_plist = inspect_plist(
+            &launch_agents.join(format!("{}.plist", service.label)),
+            &service.label,
+            probes.mcp_loaded,
+        );
+        server_plist.implementation = Some(service.implementation.to_owned());
+        server_plist.owned = single_host.subsystems.mcp.owned;
+        server_plist.host_owner_marker = service.host_owner_marker.clone();
+        server_plist.plist_generation = service.plist_generation.clone();
+        server_plist.error = service
+            .plist_error
+            .clone()
+            .or(server_plist.error)
+            .or_else(|| service.platform_unsupported_reason.clone());
+
+        let watchdog_label = instance.watchdog_label();
+        let watchdog_plist = inspect_plist(
+            &launch_agents.join(format!("{watchdog_label}.plist")),
+            &watchdog_label,
+            watchdog_loaded,
+        );
+
+        let mut link_prod = inspect_plist(
+            &launch_agents.join(format!("{LINK_PROD_LABEL}.plist")),
+            LINK_PROD_LABEL,
+            probes.link_loaded,
+        );
+        let link_prod_agent = link_ownership::assess_agent(
+            home,
+            LINK_PROD_LABEL,
+            probes.link_loaded.unwrap_or(false),
+        );
+        link_prod.present |= link_prod_agent.present;
+        link_prod.implementation = Some(link_prod_agent.implementation.as_str().to_owned());
+        link_prod.owned = single_host.subsystems.link.owned;
+        link_prod.device_id = link_prod_agent.workstation_id;
+        link_prod.plist_generation = link_prod_agent.runtime_generation;
+        link_prod.error = link_prod.error.or_else(|| {
+            single_host
+                .subsystems
+                .link
+                .reason
+                .clone()
+                .filter(|reason| reason.starts_with("link_plist_unreadable"))
+        });
+
+        let mut legacy_link = inspect_plist(
+            &launch_agents.join(format!("{LINK_LABEL}.plist")),
+            LINK_LABEL,
+            None,
+        );
+        let legacy_link_agent = link_ownership::assess_agent(home, LINK_LABEL, false);
+        legacy_link.present |= legacy_link_agent.present;
+        legacy_link.implementation = Some(legacy_link_agent.implementation.as_str().to_owned());
+
+        let mut supervisor_plist = inspect_plist(
+            &launch_agents.join(format!("{}.plist", supervisor.label)),
+            supervisor.label,
+            probes.supervisor_loaded,
+        );
+        supervisor_plist.present |= supervisor.plist_present;
+        supervisor_plist.owned = single_host.subsystems.supervisor.owned;
+        supervisor_plist.error = supervisor
+            .plist_error
+            .clone()
+            .or_else(|| supervisor.state_error.clone())
+            .or(supervisor_plist.error)
+            .or_else(|| supervisor.platform_unsupported_reason.clone());
+
+        let mut inventory = PreflightInventory {
+            captured_at_ms: now_ms,
+            platform: std::env::consts::OS.to_owned(),
+            owner_mode: single_host.owner.mode,
+            server_plist,
+            watchdog_plist,
+            link_prod_plist: link_prod,
+            legacy_link_plist: legacy_link,
+            supervisor_plist,
+            broker: inspect_broker_preflight(config_dir, &single_host.broker),
+            runtime_control_files: inspect_runtime_control_files(config_dir),
+            generation_ledger: inspect_generation_ledger(config_dir, &service),
+            tcc: single_host.tcc.clone(),
+            preflight_ok: false,
+            preflight_issues: Vec::new(),
+        };
+        inventory.preflight_issues = collect_preflight_issues(&inventory);
+        inventory.preflight_ok = inventory.preflight_issues.is_empty();
+        inventory
+    }
+
+    /// Read-only digest of one artifact with the byte cap enforced before
+    /// reading and symlinks/non-regular files refused. `capture` keeps the bytes
+    /// for callers that must also validate the payload; large artifacts stream.
+    #[derive(Debug, Default)]
+    struct ArtifactDigest {
+        present: bool,
+        sha256: Option<String>,
+        bytes: Option<Vec<u8>>,
+        error: Option<String>,
+    }
+
+    fn inspect_artifact(path: &Path, max_bytes: u64, capture: bool) -> ArtifactDigest {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return ArtifactDigest::default();
             }
             Err(error) => {
-                ledger_error = Some(format!("cannot read runtime/generations: {error}"));
-                Vec::new()
+                return artifact_error(format!("cannot inspect {}: {error}", path.display()));
             }
-        },
-    };
-
-    let state_db_path = config_dir.join("state.db");
-    let mut state_db_present = false;
-    let mut ledger_active_generation = None;
-    let mut ledger_active_sha256 = None;
-    let mut recorded_generation_count = None;
-    let mut ready_rollback_id = None;
-
-    match fs::symlink_metadata(&state_db_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            state_db_present = true;
-            if ledger_error.is_none() {
-                ledger_error = Some(format!("cannot inspect state.db: {error}"));
-            }
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return artifact_error(format!("{} must be a regular file", path.display()));
         }
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            state_db_present = true;
-            if ledger_error.is_none() {
-                ledger_error = Some("state.db must be a regular file".to_owned());
-            }
+        let too_large = || artifact_error(format!("{} exceeds {max_bytes} bytes", path.display()));
+        if metadata.len() > max_bytes {
+            return too_large();
         }
-        Ok(_) => {
-            state_db_present = true;
-            match read_generation_ledger_db(&state_db_path) {
-                Ok(db) => {
-                    ledger_active_generation = db.active_generation;
-                    ledger_active_sha256 = db.active_sha256;
-                    recorded_generation_count = Some(db.recorded_count);
-                    ready_rollback_id = db.ready_rollback_id;
+        if capture {
+            let file = match File::open(path) {
+                Ok(file) => file,
+                Err(error) => {
+                    return artifact_error(format!("cannot open {}: {error}", path.display()));
+                }
+            };
+            return match read_capped(file, max_bytes, path) {
+                Ok(bytes) => ArtifactDigest {
+                    present: true,
+                    sha256: Some(sha256_hex(&bytes)),
+                    bytes: Some(bytes),
+                    error: None,
+                },
+                Err(detail) => artifact_error(detail),
+            };
+        }
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) => {
+                return artifact_error(format!("cannot open {}: {error}", path.display()));
+            }
+        };
+        // The cap is enforced on the stream, not on the pre-read metadata alone.
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        let mut reader = file.take(max_bytes + 1);
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    total += read as u64;
+                    hasher.update(&buffer[..read]);
                 }
                 Err(error) => {
-                    if ledger_error.is_none() {
-                        ledger_error = Some(error);
-                    }
+                    return artifact_error(format!("cannot read {}: {error}", path.display()));
                 }
             }
         }
+        if total > max_bytes {
+            return too_large();
+        }
+        ArtifactDigest {
+            present: true,
+            sha256: Some(format!("{:x}", hasher.finalize())),
+            bytes: None,
+            error: None,
+        }
     }
 
-    GenerationLedgerInventory {
-        current_generation: service_snapshot.current_generation.clone(),
-        current_target_present: service_snapshot.current_target_present,
-        current_target_error: service_snapshot.current_target_error.clone(),
-        installed_generations,
-        state_db_present,
-        ledger_active_generation,
-        ledger_active_sha256,
-        recorded_generation_count,
-        ready_rollback_id,
-        ledger_error,
+    fn artifact_error(detail: String) -> ArtifactDigest {
+        ArtifactDigest {
+            present: true,
+            error: Some(detail),
+            ..ArtifactDigest::default()
+        }
     }
-}
 
-struct GenerationLedgerDbSnapshot {
-    active_generation: Option<String>,
-    active_sha256: Option<String>,
-    recorded_count: u64,
-    ready_rollback_id: Option<String>,
-}
+    /// Digest plus LaunchAgent-schema check for one plist artifact. Both use the
+    /// same bounded bytes, so a recorded digest always refers to a parsed payload.
+    fn inspect_plist(path: &Path, label: &str, loaded: Option<bool>) -> PlistInventory {
+        let digest = inspect_artifact(path, MAX_PLIST_BYTES, true);
+        let parse_error = digest.bytes.as_deref().and_then(|bytes| {
+            let parsed = plist::Value::from_reader(std::io::Cursor::new(bytes));
+            match parsed {
+                Ok(value) if value.as_dictionary().is_some() => None,
+                Ok(_) => Some("plist root is not a dictionary".to_owned()),
+                Err(error) => Some(format!("cannot parse plist: {error}")),
+            }
+        });
+        PlistInventory {
+            label: label.to_owned(),
+            present: digest.present,
+            sha256: digest.sha256,
+            loaded,
+            error: digest.error.or(parse_error),
+            ..PlistInventory::default()
+        }
+    }
 
-fn read_generation_ledger_db(state_db_path: &Path) -> Result<GenerationLedgerDbSnapshot, String> {
-    let conn = Connection::open_with_flags(state_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|error| format!("cannot open state.db read-only: {error}"))?;
-
-    let table_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master
-             WHERE type = 'table' AND name IN ('runtime_generations', 'service_rollbacks')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|error| format!("cannot inspect state.db schema: {error}"))?;
-    if table_count != 2 {
-        return Err(
-            "state.db is missing runtime_generations or service_rollbacks table".to_owned(),
+    fn inspect_broker_preflight(
+        config_dir: &Path,
+        broker: &single_host::BrokerInventory,
+    ) -> BrokerPreflightInventory {
+        let binary = inspect_artifact(
+            &tcc_broker::broker_path(config_dir),
+            MAX_BROKER_BYTES,
+            false,
         );
-    }
-
-    let recorded_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM runtime_generations", [], |row| {
-            row.get(0)
-        })
-        .map_err(|error| format!("cannot count runtime_generations: {error}"))?;
-    let active: Option<(String, String)> = conn
-        .query_row(
-            "SELECT generation_id, sha256 FROM runtime_generations WHERE state = 'active' LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .ok();
-    let ready_rollback_id: Option<String> = conn
-        .query_row(
-            "SELECT rollback_id FROM service_rollbacks WHERE state = 'ready' ORDER BY created_at DESC LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .ok();
-
-    Ok(GenerationLedgerDbSnapshot {
-        active_generation: active.as_ref().map(|(id, _)| id.clone()),
-        active_sha256: active.map(|(_, sha)| sha),
-        recorded_count: u64::try_from(recorded_count).unwrap_or(0),
-        ready_rollback_id,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_preflight_issues(
-    owner_mode: HostOwnerMode,
-    server_plist: &PlistArtifactInventory,
-    watchdog_plist: &OptionalPlistInventory,
-    link_prod_plist: &LinkPlistInventory,
-    legacy_link_plist: &OptionalLinkPlistInventory,
-    supervisor_plist: &SupervisorArtifactInventory,
-    broker: &BrokerPreflightInventory,
-    runtime_control_files: &[RuntimeControlFileInventory],
-    generation_ledger: &GenerationLedgerInventory,
-) -> Vec<String> {
-    let mut issues = Vec::new();
-    match owner_mode {
-        HostOwnerMode::SeparateLaunchAgents => {}
-        HostOwnerMode::SingleHost => {
-            issues.push("owner_mode_already_single_host".to_owned());
-        }
-        HostOwnerMode::Mixed => issues.push("owner_mode_mixed".to_owned()),
-        HostOwnerMode::Absent => issues.push("owner_mode_absent".to_owned()),
-        HostOwnerMode::Unknown => issues.push("owner_mode_unknown".to_owned()),
-    }
-
-    if server_plist.error.is_some() {
-        issues.push("server_plist_unreadable".to_owned());
-    } else if !server_plist.present {
-        issues.push("server_plist_missing".to_owned());
-    } else if server_plist.owned != Some(true) || server_plist.implementation != "rust" {
-        issues.push("server_plist_not_owned_by_rust".to_owned());
-    } else if server_plist.host_owner_marker.as_deref() == Some(SINGLE_HOST_OWNER_MARKER) {
-        issues.push("server_plist_already_single_host".to_owned());
-    }
-
-    if watchdog_plist.error.is_some() {
-        issues.push("watchdog_plist_unreadable".to_owned());
-    }
-    if link_prod_plist.error.is_some() {
-        issues.push("link_plist_unreadable".to_owned());
-    }
-    if legacy_link_plist.error.is_some() {
-        issues.push("legacy_link_plist_unreadable".to_owned());
-    }
-    if supervisor_plist.error.is_some() {
-        issues.push("supervisor_plist_unreadable".to_owned());
-    }
-
-    if broker.metadata_invalid.is_some()
-        || broker
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason != "broker_missing")
-    {
-        issues.push("broker_artifact_invalid".to_owned());
-    }
-
-    for file in runtime_control_files {
-        if file.parse_error.is_some() {
-            issues.push(format!("runtime_control_corrupt:{}", file.file_name));
+        let metadata = inspect_artifact(
+            &tcc_broker::broker_metadata_path(config_dir),
+            MAX_CONTROL_BYTES,
+            true,
+        );
+        BrokerPreflightInventory {
+            installed: broker.installed,
+            binary_sha256: binary.sha256,
+            metadata_present: metadata.present,
+            metadata_sha256: metadata.sha256,
+            revision: broker.revision,
+            candidate_revision: broker.candidate_revision,
+            metadata_invalid: broker.metadata_invalid.clone(),
+            identity: broker.identity.clone(),
+            reason: binary
+                .error
+                .or(metadata.error)
+                .or_else(|| broker.reason.clone()),
         }
     }
 
-    if generation_ledger.current_target_error.is_some() {
-        issues.push("runtime_current_invalid".to_owned());
-    } else if generation_ledger.current_generation.is_none() {
-        issues.push("runtime_current_missing".to_owned());
-    }
-    if generation_ledger.ledger_error.is_some() {
-        issues.push("generation_ledger_unreadable".to_owned());
-    }
-    if let (Some(current), Some(ledger_active)) = (
-        generation_ledger.current_generation.as_deref(),
-        generation_ledger.ledger_active_generation.as_deref(),
-    ) && current != ledger_active
-    {
-        issues.push("generation_ledger_mismatch".to_owned());
+    /// Digest plus the recorded control metadata for the runtime-control/status
+    /// files. `active_generation` must agree with the generation ledger.
+    fn inspect_runtime_control_files(config_dir: &Path) -> Vec<RuntimeControlFileInventory> {
+        RUNTIME_CONTROL_FILES
+            .iter()
+            .map(|file_name| {
+                let digest = inspect_artifact(&config_dir.join(file_name), MAX_CONTROL_BYTES, true);
+                let mut entry = RuntimeControlFileInventory {
+                    file_name: (*file_name).to_owned(),
+                    present: digest.present,
+                    sha256: digest.sha256,
+                    parse_error: digest.error,
+                    ..RuntimeControlFileInventory::default()
+                };
+                let Some(bytes) = digest.bytes else {
+                    return entry;
+                };
+                match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(value) if value.is_object() => {
+                        let field =
+                            |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+                        entry.revision = value.get("revision").and_then(Value::as_u64);
+                        entry.processed_revision =
+                            value.get("processed_revision").and_then(Value::as_u64);
+                        entry.desired_active = field("desired_active");
+                        entry.active_generation = value
+                            .pointer("/manager/active_generation")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        entry.outcome = field("outcome");
+                    }
+                    Ok(_) => entry.parse_error = Some("JSON root must be an object".to_owned()),
+                    Err(error) => entry.parse_error = Some(format!("invalid JSON: {error}")),
+                }
+                entry
+            })
+            .collect()
     }
 
-    issues
+    fn inspect_generation_ledger(
+        config_dir: &Path,
+        service: &service_manager::ServiceArtifactSnapshot,
+    ) -> GenerationLedgerInventory {
+        let mut inventory = GenerationLedgerInventory {
+            current_generation: service.current_generation.clone(),
+            current_target_present: service.current_target_present,
+            current_target_error: service.current_target_error.clone(),
+            ..GenerationLedgerInventory::default()
+        };
+        let state_db_path = config_dir.join("state.db");
+        match fs::symlink_metadata(&state_db_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                inventory.state_db_present = true;
+                inventory
+                    .ledger_error
+                    .get_or_insert(format!("cannot inspect state.db: {error}"));
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                inventory.state_db_present = true;
+                inventory
+                    .ledger_error
+                    .get_or_insert("state.db must be a regular file".to_owned());
+            }
+            Ok(_) => {
+                inventory.state_db_present = true;
+                if let Err(error) = read_generation_ledger_db(&mut inventory, &state_db_path) {
+                    inventory.ledger_error.get_or_insert(error);
+                }
+            }
+        }
+        inventory
+    }
+
+    /// Read-only ledger probe; the database is opened `SQLITE_OPEN_READ_ONLY` so
+    /// inspection can never create or migrate it. SQL errors surface as errors
+    /// (`optional()`, not `ok()`), never as absent rows.
+    fn read_generation_ledger_db(
+        inventory: &mut GenerationLedgerInventory,
+        state_db_path: &Path,
+    ) -> Result<(), String> {
+        let conn = Connection::open_with_flags(state_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("cannot open state.db read-only: {error}"))?;
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name IN ('runtime_generations', 'service_rollbacks')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("cannot inspect state.db schema: {error}"))?;
+        if tables != 2 {
+            return Err(
+                "state.db is missing runtime_generations or service_rollbacks table".to_owned(),
+            );
+        }
+        inventory.recorded_generation_count = conn
+            .query_row("SELECT COUNT(*) FROM runtime_generations", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()
+            .map_err(|error| format!("cannot count runtime_generations: {error}"))?
+            .and_then(|count| u64::try_from(count).ok());
+        let active: Option<(String, String)> = conn
+            .query_row(
+                "SELECT generation_id, sha256 FROM runtime_generations WHERE state = 'active' LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| format!("cannot read active runtime generation: {error}"))?;
+        inventory.ledger_active_generation = active.as_ref().map(|(id, _)| id.clone());
+        inventory.ledger_active_sha256 = active.map(|(_, sha)| sha);
+        inventory.ready_rollback_id = conn
+            .query_row(
+                "SELECT rollback_id FROM service_rollbacks WHERE state = 'ready' ORDER BY created_at DESC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| format!("cannot read ready service rollback: {error}"))?;
+        Ok(())
+    }
+
+    /// Fail-closed preflight verdict. Every issue is a fixed reason code; no
+    /// path, secret, or raw error text reaches the caller.
+    fn collect_preflight_issues(inventory: &PreflightInventory) -> Vec<String> {
+        let mut issues = Vec::new();
+        if let Some(code) = match inventory.owner_mode {
+            HostOwnerMode::SeparateLaunchAgents => None,
+            HostOwnerMode::SingleHost => Some("owner_mode_already_single_host"),
+            HostOwnerMode::Mixed => Some("owner_mode_mixed"),
+            HostOwnerMode::Absent => Some("owner_mode_absent"),
+            HostOwnerMode::Unknown => Some("owner_mode_unknown"),
+        } {
+            issues.push(code.to_owned());
+        }
+
+        let server = &inventory.server_plist;
+        if server.error.is_some() {
+            issues.push("server_plist_unreadable".to_owned());
+        } else if !server.present {
+            issues.push("server_plist_missing".to_owned());
+        } else if server.owned != Some(true) || server.implementation.as_deref() != Some("rust") {
+            issues.push("server_plist_not_owned_by_rust".to_owned());
+        } else if server.host_owner_marker.as_deref() == Some(SINGLE_HOST_OWNER_MARKER) {
+            issues.push("server_plist_already_single_host".to_owned());
+        }
+
+        for (plist, code) in [
+            (&inventory.watchdog_plist, "watchdog_plist_unreadable"),
+            (&inventory.link_prod_plist, "link_plist_unreadable"),
+            (&inventory.legacy_link_plist, "legacy_link_plist_unreadable"),
+            (&inventory.supervisor_plist, "supervisor_plist_unreadable"),
+        ] {
+            if plist.error.is_some() {
+                issues.push(code.to_owned());
+            }
+        }
+
+        let broker = &inventory.broker;
+        if broker.metadata_invalid.is_some()
+            || broker
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason != "broker_missing")
+        {
+            issues.push("broker_artifact_invalid".to_owned());
+        }
+
+        issues.extend(
+            inventory
+                .runtime_control_files
+                .iter()
+                .filter(|file| file.parse_error.is_some())
+                .map(|file| format!("runtime_control_corrupt:{}", file.file_name)),
+        );
+
+        let ledger = &inventory.generation_ledger;
+        if ledger.current_target_error.is_some() {
+            issues.push("runtime_current_invalid".to_owned());
+        } else if ledger.current_generation.is_none() {
+            issues.push("runtime_current_missing".to_owned());
+        }
+        if ledger.ledger_error.is_some() {
+            issues.push("generation_ledger_unreadable".to_owned());
+        }
+        if let (Some(current), Some(ledger_active)) = (
+            ledger.current_generation.as_deref(),
+            ledger.ledger_active_generation.as_deref(),
+        ) && current != ledger_active
+        {
+            issues.push("generation_ledger_mismatch".to_owned());
+        }
+        issues
+    }
 }
 
-/// Durable step executor for [`MigrationJournal`].
-/// Every mutating method requires a matching [`MutationLeaseGuard`], validates
-/// all [`MigrationJournal`] invariants, and fsyncs journal/pointer writes.
-#[cfg_attr(not(test), allow(dead_code))] // P1-4D/P1-4F migration execution seam
-pub(crate) struct MigrationJournalExecutor;
-
+/// Durable journal write side: `open`/`begin`/`complete`/`fail` transitions.
+///
+/// P1-4D/P1-4F drive these; P1-4B lands the executor and its tests without any
+/// cutover caller, so it is exempt from dead-code analysis until then.
 #[cfg_attr(not(test), allow(dead_code))]
-impl MigrationJournalExecutor {
-    pub(crate) fn inspect_resume_state(config_dir: &Path) -> ResumeDecision {
-        inspect_resume_state(config_dir)
+pub(crate) mod executor {
+    use super::*;
+
+    fn verify_lease(lease: &ServiceMutationLease, config_dir: &Path) -> Result<(), String> {
+        let target = fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+        if target != lease.config_dir() {
+            return Err("migration mutation lease does not match target config_dir".to_owned());
+        }
+        Ok(())
     }
 
+    /// Plan a new migration journal from a clean and passing preflight inventory.
     pub(crate) fn open_planned(
         config_dir: &Path,
-        lease: &MutationLeaseGuard<'_>,
+        lease: &ServiceMutationLease,
         target_generation: &str,
-        inventory: &PreflightInventory,
+        inventory: &preflight::PreflightInventory,
         now_ms: u64,
     ) -> Result<PersistedMigrationJournal, String> {
-        lease.verify_config_dir(config_dir)?;
+        verify_lease(lease, config_dir)?;
         if !single_host::is_valid_managed_generation(target_generation) {
             return Err(format!(
                 "target_generation '{target_generation}' is not a valid managed rust-* generation id"
@@ -1588,38 +1205,31 @@ impl MigrationJournalExecutor {
             })?
             .to_owned();
 
-        match inspect_resume_state(config_dir) {
-            ResumeDecision::None | ResumeDecision::RolledBack { .. } => {}
-            ResumeDecision::Blocked { reason, detail, .. } => {
+        let existing = inspect_resume_state(config_dir);
+        let existing_id = existing
+            .journal
+            .as_ref()
+            .map(|persisted| persisted.journal.migration_id.as_str())
+            .unwrap_or("unknown");
+        match &existing.outcome {
+            ResumeOutcome::None | ResumeOutcome::RolledBack => {}
+            ResumeOutcome::Blocked { reason, detail, .. } => {
                 return Err(format!(
                     "cannot open new migration journal while existing state is blocked ({reason}): {detail}"
                 ));
             }
-            ResumeDecision::AlreadyCommitted { migration_id, .. } => {
-                return Err(format!("migration '{migration_id}' is already committed"));
+            // A committed migration is finished: the next one is P1-4C/P1-4D work.
+            ResumeOutcome::AlreadyCommitted => {
+                return Err(format!("migration '{existing_id}' is already committed"));
             }
-            ResumeDecision::Resumable { migration_id, .. }
-            | ResumeDecision::AwaitingTccAuthorization { migration_id, .. }
-            | ResumeDecision::InterruptedPreCutover { migration_id, .. } => {
+            _ => {
                 return Err(format!(
-                    "active migration journal '{migration_id}' already exists; resume or roll it back before opening another"
+                    "active migration journal '{existing_id}' already exists; resume or roll it back before opening another"
                 ));
             }
         }
 
         let migration_id = generate_migration_id(now_ms)?;
-        let steps = CANONICAL_STEPS
-            .iter()
-            .map(|step| MigrationStepRecord {
-                step: *step,
-                status: MigrationStepStatus::Pending,
-                started_at_ms: None,
-                completed_at_ms: None,
-                detail: None,
-                rollback_checkpoint: None,
-            })
-            .collect();
-
         let journal = MigrationJournal {
             schema_version: MIGRATION_JOURNAL_SCHEMA_VERSION,
             migration_id: migration_id.clone(),
@@ -1630,7 +1240,17 @@ impl MigrationJournalExecutor {
             cutover_committed: false,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
-            steps,
+            steps: CANONICAL_STEPS
+                .iter()
+                .map(|step| MigrationStepRecord {
+                    step: *step,
+                    status: MigrationStepStatus::Pending,
+                    started_at_ms: None,
+                    completed_at_ms: None,
+                    detail: None,
+                    rollback_checkpoint: None,
+                })
+                .collect(),
             rollback: RollbackMarkers {
                 previous_generation,
                 previous_owner_mode: inventory.owner_mode,
@@ -1650,10 +1270,15 @@ impl MigrationJournalExecutor {
             journal,
             preflight_inventory: Some(inventory.clone()),
         };
-
-        let migration_dir = config_dir.join(MIGRATION_DIR_NAME);
         let journal_file = journal_filename(&migration_id);
-        write_persisted_journal(config_dir, &migration_dir.join(&journal_file), &persisted)?;
+        write_persisted_journal(
+            config_dir,
+            &config_dir.join(MIGRATION_DIR_NAME).join(&journal_file),
+            &persisted,
+        )?;
+        // The journal body is durable before the pointer can reference it, so a
+        // crash between the two writes leaves an orphan (detected as blocked)
+        // rather than a pointer to a missing journal.
         let pointer = ActiveJournalPointer {
             schema_version: ACTIVE_JOURNAL_SCHEMA_VERSION,
             migration_id,
@@ -1661,88 +1286,157 @@ impl MigrationJournalExecutor {
         };
         let pointer_bytes = serde_json::to_vec_pretty(&pointer)
             .map_err(|error| format!("cannot encode active migration pointer: {error}"))?;
-        atomic_write_fsynced(
+        write_journal_bytes(
             config_dir,
-            &migration_dir.join(ACTIVE_JOURNAL_FILE),
+            &config_dir
+                .join(MIGRATION_DIR_NAME)
+                .join(ACTIVE_JOURNAL_FILE),
             &pointer_bytes,
         )?;
         Ok(persisted)
     }
 
+    /// Mark one pending step in progress. Ordering, single-active-step, and the
+    /// TCC prerequisite are enforced by [`MigrationJournal::validate`] on the
+    /// mutated journal before anything is written.
     pub(crate) fn begin_step(
         config_dir: &Path,
-        lease: &MutationLeaseGuard<'_>,
+        lease: &ServiceMutationLease,
         migration_id: &str,
         step: MigrationStepKind,
         rollback_checkpoint: Option<String>,
         now_ms: u64,
     ) -> Result<PersistedMigrationJournal, String> {
-        lease.verify_config_dir(config_dir)?;
-        let (journal_path, mut persisted) =
-            load_active_journal_for_mutation(config_dir, migration_id)?;
-
-        match persisted.journal.state {
-            MigrationJournalState::Planned | MigrationJournalState::InProgress => {}
-            MigrationJournalState::AwaitingTccAuthorization
-                if step == MigrationStepKind::VerifyTccAuthorization => {}
-            other => {
+        mutate_journal(config_dir, lease, migration_id, now_ms, |persisted| {
+            let journal = &mut persisted.journal;
+            let resuming_tcc = journal.state == MigrationJournalState::AwaitingTccAuthorization
+                && step == MigrationStepKind::VerifyTccAuthorization;
+            if !matches!(
+                journal.state,
+                MigrationJournalState::Planned | MigrationJournalState::InProgress
+            ) && !resuming_tcc
+            {
                 return Err(format!(
-                    "cannot begin step {step:?} when journal state is {other:?}"
+                    "cannot begin step {step:?} when journal state is {:?}",
+                    journal.state
                 ));
             }
-        }
-        if let Some(active) = persisted
-            .journal
-            .steps
-            .iter()
-            .find(|record| record.status == MigrationStepStatus::InProgress)
-        {
-            return Err(format!(
-                "cannot begin step {step:?} while step {:?} is still in_progress",
-                active.step
-            ));
-        }
-
-        let target_idx = step_index(&persisted.journal.steps, step)?;
-        if persisted.journal.steps[target_idx].status != MigrationStepStatus::Pending {
-            return Err(format!(
-                "step {step:?} is {:?}, expected pending",
-                persisted.journal.steps[target_idx].status
-            ));
-        }
-        if persisted.journal.steps[..target_idx].iter().any(|record| {
-            !matches!(
-                record.status,
-                MigrationStepStatus::Completed | MigrationStepStatus::Skipped
-            )
-        }) {
-            return Err(format!(
-                "cannot begin step {step:?} while prior steps remain unfinished"
-            ));
-        }
-        if step == MigrationStepKind::CutoverServices {
-            let tcc_done = persisted.journal.steps.iter().any(|record| {
-                record.step == MigrationStepKind::VerifyTccAuthorization
-                    && record.status == MigrationStepStatus::Completed
-            });
-            if !tcc_done {
-                return Err(
-                    "cutover_services requires verify_tcc_authorization to be completed first"
-                        .to_owned(),
-                );
+            let target_idx = step_index(&journal.steps, step)?;
+            if journal.steps[target_idx].status != MigrationStepStatus::Pending {
+                return Err(format!(
+                    "step {step:?} is {:?}, expected pending",
+                    journal.steps[target_idx].status
+                ));
             }
-        }
+            let record = &mut journal.steps[target_idx];
+            record.status = MigrationStepStatus::InProgress;
+            record.started_at_ms = Some(now_ms);
+            record.completed_at_ms = None;
+            if rollback_checkpoint.is_some() {
+                record.rollback_checkpoint = rollback_checkpoint;
+            }
+            journal.state = MigrationJournalState::InProgress;
+            Ok(())
+        })
+    }
 
-        let record = &mut persisted.journal.steps[target_idx];
-        record.status = MigrationStepStatus::InProgress;
-        record.started_at_ms = Some(now_ms);
-        record.completed_at_ms = None;
-        if rollback_checkpoint.is_some() {
-            record.rollback_checkpoint = rollback_checkpoint;
-        }
-        persisted.journal.state = MigrationJournalState::InProgress;
+    /// Complete the in-progress step. Completing `verify_post_cutover` commits
+    /// the migration and withdraws the legacy 4-process restore permission.
+    pub(crate) fn complete_step(
+        config_dir: &Path,
+        lease: &ServiceMutationLease,
+        migration_id: &str,
+        step: MigrationStepKind,
+        detail: Option<String>,
+        now_ms: u64,
+    ) -> Result<PersistedMigrationJournal, String> {
+        mutate_journal(config_dir, lease, migration_id, now_ms, |persisted| {
+            let journal = &mut persisted.journal;
+            if journal.state != MigrationJournalState::InProgress {
+                return Err(format!(
+                    "cannot complete step {step:?} when journal state is {:?}",
+                    journal.state
+                ));
+            }
+            let target_idx = step_index(&journal.steps, step)?;
+            let record = &mut journal.steps[target_idx];
+            if record.status != MigrationStepStatus::InProgress {
+                return Err(format!(
+                    "cannot complete step {step:?}: status is {:?}, expected in_progress",
+                    record.status
+                ));
+            }
+            let completed_at = now_ms.max(record.started_at_ms.unwrap_or(now_ms));
+            record.status = MigrationStepStatus::Completed;
+            record.completed_at_ms = Some(completed_at);
+            if detail.is_some() {
+                record.detail = detail;
+            }
+            if step == MigrationStepKind::VerifyPostCutover {
+                journal.cutover_committed = true;
+                journal.rollback.legacy_four_process_restore_allowed = false;
+                journal.state = MigrationJournalState::Committed;
+            }
+            Ok(())
+        })
+    }
+
+    /// Fail a pending or in-progress step; the journal then requires resolution.
+    pub(crate) fn fail_step(
+        config_dir: &Path,
+        lease: &ServiceMutationLease,
+        migration_id: &str,
+        step: MigrationStepKind,
+        detail: String,
+        now_ms: u64,
+    ) -> Result<PersistedMigrationJournal, String> {
+        mutate_journal(config_dir, lease, migration_id, now_ms, |persisted| {
+            let journal = &mut persisted.journal;
+            if journal.cutover_committed
+                || matches!(
+                    journal.state,
+                    MigrationJournalState::Committed | MigrationJournalState::RolledBack
+                )
+            {
+                return Err(format!(
+                    "cannot mark step {step:?} failed when journal is {:?} (cutover_committed={})",
+                    journal.state, journal.cutover_committed
+                ));
+            }
+            let target_idx = step_index(&journal.steps, step)?;
+            let record = &mut journal.steps[target_idx];
+            if !matches!(
+                record.status,
+                MigrationStepStatus::Pending | MigrationStepStatus::InProgress
+            ) {
+                return Err(format!(
+                    "cannot fail step {step:?} from status {:?}",
+                    record.status
+                ));
+            }
+            record.status = MigrationStepStatus::Failed;
+            record.completed_at_ms = None;
+            record.detail = Some(detail);
+            journal.state = MigrationJournalState::Failed;
+            Ok(())
+        })
+    }
+
+    /// Verify the lease, load the active journal, apply one transition, validate
+    /// it, and persist it. Every write-side transition goes through this path so
+    /// the lease check, `updated_at_ms` stamp, and validation cannot drift apart.
+    fn mutate_journal(
+        config_dir: &Path,
+        lease: &ServiceMutationLease,
+        migration_id: &str,
+        now_ms: u64,
+        mutate: impl FnOnce(&mut PersistedMigrationJournal) -> Result<(), String>,
+    ) -> Result<PersistedMigrationJournal, String> {
+        verify_lease(lease, config_dir)?;
+        let (journal_path, mut persisted) =
+            load_active_journal_for_mutation(config_dir, migration_id)?;
+        mutate(&mut persisted)?;
         persisted.journal.updated_at_ms = now_ms.max(persisted.journal.created_at_ms);
-
         persisted.journal.validate().map_err(|errors| {
             format!(
                 "invalid migration journal transition: {}",
@@ -1753,543 +1447,90 @@ impl MigrationJournalExecutor {
         Ok(persisted)
     }
 
-    pub(crate) fn complete_step(
-        config_dir: &Path,
-        lease: &MutationLeaseGuard<'_>,
-        migration_id: &str,
-        step: MigrationStepKind,
-        detail: Option<String>,
-        now_ms: u64,
-    ) -> Result<PersistedMigrationJournal, String> {
-        lease.verify_config_dir(config_dir)?;
-        let (journal_path, mut persisted) =
-            load_active_journal_for_mutation(config_dir, migration_id)?;
-
-        if persisted.journal.state != MigrationJournalState::InProgress {
-            return Err(format!(
-                "cannot complete step {step:?} when journal state is {:?}",
-                persisted.journal.state
-            ));
-        }
-        let target_idx = step_index(&persisted.journal.steps, step)?;
-        let record = &mut persisted.journal.steps[target_idx];
-        if record.status != MigrationStepStatus::InProgress {
-            return Err(format!(
-                "cannot complete step {step:?}: status is {:?}, expected in_progress",
-                record.status
-            ));
-        }
-        let completed_at = now_ms.max(record.started_at_ms.unwrap_or(now_ms));
-        record.status = MigrationStepStatus::Completed;
-        record.completed_at_ms = Some(completed_at);
-        if detail.is_some() {
-            record.detail = detail;
-        }
-
-        if step == MigrationStepKind::VerifyPostCutover {
-            persisted.journal.cutover_committed = true;
-            persisted
-                .journal
-                .rollback
-                .legacy_four_process_restore_allowed = false;
-            persisted.journal.state = MigrationJournalState::Committed;
-        }
-        persisted.journal.updated_at_ms = now_ms.max(persisted.journal.created_at_ms);
-
-        persisted.journal.validate().map_err(|errors| {
-            format!(
-                "invalid migration journal completion: {}",
-                errors.join("; ")
-            )
-        })?;
-        write_persisted_journal(config_dir, &journal_path, &persisted)?;
-        Ok(persisted)
+    fn step_index(steps: &[MigrationStepRecord], step: MigrationStepKind) -> Result<usize, String> {
+        steps
+            .iter()
+            .position(|record| record.step == step)
+            .ok_or_else(|| format!("migration journal is missing step {step:?}"))
     }
 
-    pub(crate) fn pause_awaiting_tcc(
+    pub(super) fn load_active_journal_for_mutation(
         config_dir: &Path,
-        lease: &MutationLeaseGuard<'_>,
         migration_id: &str,
-        detail: Option<String>,
-        now_ms: u64,
-    ) -> Result<PersistedMigrationJournal, String> {
-        lease.verify_config_dir(config_dir)?;
-        let (journal_path, mut persisted) =
-            load_active_journal_for_mutation(config_dir, migration_id)?;
-
-        if persisted.journal.cutover_committed {
-            return Err("cannot pause awaiting TCC after cutover_committed=true".to_owned());
+    ) -> Result<(PathBuf, PersistedMigrationJournal), String> {
+        if !single_host::is_safe_identifier(migration_id) {
+            return Err("invalid migration_id".to_owned());
         }
-        if !matches!(
-            persisted.journal.state,
-            MigrationJournalState::Planned
-                | MigrationJournalState::InProgress
-                | MigrationJournalState::AwaitingTccAuthorization
-        ) {
-            return Err(format!(
-                "cannot pause awaiting TCC when journal state is {:?}",
-                persisted.journal.state
-            ));
-        }
-        let cutover_idx = step_index(&persisted.journal.steps, MigrationStepKind::CutoverServices)?;
-        if persisted.journal.steps[cutover_idx].status != MigrationStepStatus::Pending {
-            return Err("cannot pause awaiting TCC once cutover_services has started".to_owned());
-        }
-        let verify_idx = step_index(
-            &persisted.journal.steps,
-            MigrationStepKind::VerifyTccAuthorization,
-        )?;
-        let verify_record = &mut persisted.journal.steps[verify_idx];
-        if verify_record.status == MigrationStepStatus::Completed {
-            return Err("verify_tcc_authorization is already completed".to_owned());
-        }
-        verify_record.status = MigrationStepStatus::Pending;
-        verify_record.completed_at_ms = None;
-        if detail.is_some() {
-            verify_record.detail = detail;
-        }
-        persisted.journal.state = MigrationJournalState::AwaitingTccAuthorization;
-        persisted.journal.updated_at_ms = now_ms.max(persisted.journal.created_at_ms);
-
-        persisted.journal.validate().map_err(|errors| {
-            format!("invalid awaiting TCC journal state: {}", errors.join("; "))
-        })?;
-        write_persisted_journal(config_dir, &journal_path, &persisted)?;
-        Ok(persisted)
-    }
-
-    pub(crate) fn fail_step(
-        config_dir: &Path,
-        lease: &MutationLeaseGuard<'_>,
-        migration_id: &str,
-        step: MigrationStepKind,
-        detail: String,
-        now_ms: u64,
-    ) -> Result<PersistedMigrationJournal, String> {
-        lease.verify_config_dir(config_dir)?;
-        let (journal_path, mut persisted) =
-            load_active_journal_for_mutation(config_dir, migration_id)?;
-
-        if persisted.journal.cutover_committed
-            || matches!(
-                persisted.journal.state,
-                MigrationJournalState::Committed | MigrationJournalState::RolledBack
-            )
-        {
-            return Err(format!(
-                "cannot mark step {step:?} failed when journal is {:?} (cutover_committed={})",
-                persisted.journal.state, persisted.journal.cutover_committed
-            ));
-        }
-        let target_idx = step_index(&persisted.journal.steps, step)?;
-        let record = &mut persisted.journal.steps[target_idx];
-        if !matches!(
-            record.status,
-            MigrationStepStatus::Pending | MigrationStepStatus::InProgress
-        ) {
-            return Err(format!(
-                "cannot fail step {step:?} from status {:?}",
-                record.status
-            ));
-        }
-        record.status = MigrationStepStatus::Failed;
-        record.completed_at_ms = None;
-        record.detail = Some(detail);
-        persisted.journal.state = MigrationJournalState::Failed;
-        persisted.journal.updated_at_ms = now_ms.max(persisted.journal.created_at_ms);
-
-        persisted
-            .journal
-            .validate()
-            .map_err(|errors| format!("invalid failed migration journal: {}", errors.join("; ")))?;
-        write_persisted_journal(config_dir, &journal_path, &persisted)?;
-        Ok(persisted)
-    }
-
-    pub(crate) fn mark_rolling_back(
-        config_dir: &Path,
-        lease: &MutationLeaseGuard<'_>,
-        migration_id: &str,
-        detail: Option<String>,
-        now_ms: u64,
-    ) -> Result<PersistedMigrationJournal, String> {
-        lease.verify_config_dir(config_dir)?;
-        let (journal_path, mut persisted) =
-            load_active_journal_for_mutation(config_dir, migration_id)?;
-        ensure_pre_commit_abort_allowed(&persisted.journal)?;
-
-        for record in &mut persisted.journal.steps {
-            if record.status == MigrationStepStatus::InProgress {
-                record.status = MigrationStepStatus::RolledBack;
-                record.completed_at_ms = None;
-                if let Some(ref detail_text) = detail {
-                    record.detail = Some(detail_text.clone());
-                }
-            }
-        }
-        persisted.journal.state = MigrationJournalState::RollingBack;
-        persisted.journal.updated_at_ms = now_ms.max(persisted.journal.created_at_ms);
-
-        persisted
-            .journal
-            .validate()
-            .map_err(|errors| format!("invalid rolling_back journal: {}", errors.join("; ")))?;
-        write_persisted_journal(config_dir, &journal_path, &persisted)?;
-        Ok(persisted)
-    }
-
-    pub(crate) fn mark_rolled_back(
-        config_dir: &Path,
-        lease: &MutationLeaseGuard<'_>,
-        migration_id: &str,
-        detail: Option<String>,
-        now_ms: u64,
-    ) -> Result<PersistedMigrationJournal, String> {
-        lease.verify_config_dir(config_dir)?;
-        let (journal_path, mut persisted) =
-            load_active_journal_for_mutation(config_dir, migration_id)?;
-        ensure_pre_commit_abort_allowed(&persisted.journal)?;
-        if persisted.journal.state != MigrationJournalState::RollingBack {
-            return Err(format!(
-                "mark_rolled_back requires journal state rolling_back (found {:?})",
-                persisted.journal.state
-            ));
-        }
-
-        for record in &mut persisted.journal.steps {
-            if record.step != MigrationStepKind::Inventory
-                && matches!(
-                    record.status,
-                    MigrationStepStatus::InProgress
-                        | MigrationStepStatus::Completed
-                        | MigrationStepStatus::Failed
-                )
+        let migration_dir = config_dir.join(MIGRATION_DIR_NAME);
+        match load_active_journal(&migration_dir) {
+            Ok(ActiveJournalLoad::Journal(persisted))
+                if persisted.journal.migration_id == migration_id =>
             {
-                record.status = MigrationStepStatus::RolledBack;
-                record.completed_at_ms = None;
-                if let Some(ref detail_text) = detail {
-                    record.detail = Some(detail_text.clone());
-                }
+                Ok((
+                    migration_dir.join(journal_filename(migration_id)),
+                    *persisted,
+                ))
             }
-        }
-        persisted.journal.state = MigrationJournalState::RolledBack;
-        persisted.journal.updated_at_ms = now_ms.max(persisted.journal.created_at_ms);
-
-        persisted
-            .journal
-            .validate()
-            .map_err(|errors| format!("invalid rolled_back journal: {}", errors.join("; ")))?;
-        write_persisted_journal(config_dir, &journal_path, &persisted)?;
-        Ok(persisted)
-    }
-}
-
-fn ensure_pre_commit_abort_allowed(journal: &MigrationJournal) -> Result<(), String> {
-    if journal.cutover_committed
-        || !journal.rollback.legacy_four_process_restore_allowed
-        || journal.state == MigrationJournalState::Committed
-    {
-        return Err(
-            "post-commit reverse migration is not permitted via pre-commit abort".to_owned(),
-        );
-    }
-    if journal.state == MigrationJournalState::RolledBack {
-        return Err("migration journal is already rolled_back".to_owned());
-    }
-    Ok(())
-}
-
-fn step_index(steps: &[MigrationStepRecord], step: MigrationStepKind) -> Result<usize, String> {
-    steps
-        .iter()
-        .position(|record| record.step == step)
-        .ok_or_else(|| format!("migration journal is missing step {step:?}"))
-}
-
-fn load_active_journal_for_mutation(
-    config_dir: &Path,
-    migration_id: &str,
-) -> Result<(PathBuf, PersistedMigrationJournal), String> {
-    if !single_host::is_safe_identifier(migration_id) {
-        return Err("invalid migration_id".to_owned());
-    }
-    let migration_dir = config_dir.join(MIGRATION_DIR_NAME);
-    let pointer_path = migration_dir.join(ACTIVE_JOURNAL_FILE);
-    let pointer_bytes = read_regular_bounded(&pointer_path, MAX_JOURNAL_BYTES)?
-        .ok_or_else(|| "active-journal.json is missing".to_owned())?;
-    let pointer: ActiveJournalPointer = serde_json::from_slice(&pointer_bytes)
-        .map_err(|error| format!("active-journal.json is corrupt: {error}"))?;
-    if pointer.schema_version != ACTIVE_JOURNAL_SCHEMA_VERSION
-        || pointer.migration_id != migration_id
-        || pointer.journal_file != journal_filename(migration_id)
-    {
-        return Err("active-journal.json does not match requested migration_id".to_owned());
-    }
-    let journal_path = migration_dir.join(&pointer.journal_file);
-    let journal_bytes = read_regular_bounded(&journal_path, MAX_JOURNAL_BYTES)?
-        .ok_or_else(|| "migration journal file is missing".to_owned())?;
-    let persisted = PersistedMigrationJournal::parse_and_validate(&journal_bytes)?;
-    if persisted.journal.migration_id != migration_id {
-        return Err("migration journal id mismatch".to_owned());
-    }
-    Ok((journal_path, persisted))
-}
-
-fn write_persisted_journal(
-    config_dir: &Path,
-    path: &Path,
-    persisted: &PersistedMigrationJournal,
-) -> Result<(), String> {
-    let mut bytes = serde_json::to_vec_pretty(persisted)
-        .map_err(|error| format!("cannot encode migration journal: {error}"))?;
-    bytes.push(b'\n');
-    atomic_write_fsynced(config_dir, path, &bytes)
-}
-
-fn journal_filename(migration_id: &str) -> String {
-    format!("{JOURNAL_FILE_PREFIX}{migration_id}{JOURNAL_FILE_SUFFIX}")
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn generate_migration_id(now_ms: u64) -> Result<String, String> {
-    let mut random = [0u8; 8];
-    getrandom::fill(&mut random)
-        .map_err(|error| format!("cannot generate random migration id: {error}"))?;
-    let id = format!(
-        "mig-{now_ms}-{}-{}",
-        std::process::id(),
-        hex_encode(&random)
-    );
-    if !single_host::is_safe_identifier(&id) {
-        return Err("generated migration id failed safety validation".to_owned());
-    }
-    Ok(id)
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex_encode(&hasher.finalize())
-}
-
-fn inspect_file_digest(
-    path: &Path,
-    max_bytes: usize,
-) -> (bool, Option<String>, Option<u64>, Option<String>) {
-    match read_regular_bounded(path, max_bytes) {
-        Ok(None) => (false, None, None, None),
-        Ok(Some(bytes)) => {
-            let len = bytes.len() as u64;
-            (true, Some(sha256_hex(&bytes)), Some(len), None)
-        }
-        Err(error) => (true, None, None, Some(error)),
-    }
-}
-
-fn inspect_streaming_digest(
-    path: &Path,
-    max_bytes: u64,
-) -> (bool, Option<String>, Option<u64>, Option<String>) {
-    use std::io::Read;
-
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (false, None, None, None);
-        }
-        Err(error) => {
-            return (
-                true,
-                None,
-                None,
-                Some(format!("cannot inspect {}: {error}", path.display())),
-            );
-        }
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return (
-            true,
-            None,
-            None,
-            Some(format!("{} must be a regular file", path.display())),
-        );
-    }
-    let byte_len = metadata.len();
-    if byte_len > max_bytes {
-        return (
-            true,
-            None,
-            None,
-            Some(format!("{} exceeds {max_bytes} bytes", path.display())),
-        );
-    }
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) => {
-            return (
-                true,
-                None,
-                None,
-                Some(format!("cannot open {}: {error}", path.display())),
-            );
-        }
-    };
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
-            Err(error) => {
-                return (
-                    true,
-                    None,
-                    None,
-                    Some(format!("cannot read {}: {error}", path.display())),
-                );
+            Ok(ActiveJournalLoad::Journal(_)) => {
+                Err("active-journal.json does not match requested migration_id".to_owned())
             }
+            Ok(_) => Err("active-journal.json is missing".to_owned()),
+            Err(error) => Err(format!("{}: {}", error.reason, error.detail)),
         }
     }
-    (
-        true,
-        Some(hex_encode(&hasher.finalize())),
-        Some(byte_len),
-        None,
-    )
-}
 
-fn validate_plist_dict(bytes: &[u8], label: &str) -> Result<(), String> {
-    let value = plist::Value::from_reader(Cursor::new(bytes))
-        .map_err(|error| format!("cannot parse {label}: {error}"))?;
-    if value.as_dictionary().is_none() {
-        return Err(format!("{label} root is not a dictionary"));
+    pub(super) fn write_persisted_journal(
+        config_dir: &Path,
+        path: &Path,
+        persisted: &PersistedMigrationJournal,
+    ) -> Result<(), String> {
+        let mut bytes = serde_json::to_vec_pretty(persisted)
+            .map_err(|error| format!("cannot encode migration journal: {error}"))?;
+        bytes.push(b'\n');
+        write_journal_bytes(config_dir, path, &bytes)
     }
-    Ok(())
-}
 
-fn read_regular_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("cannot inspect {}: {error}", path.display())),
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(format!("{} must be a regular file", path.display()));
-    }
-    if metadata.len() > max_bytes as u64 {
-        return Err(format!("{} exceeds {max_bytes} bytes", path.display()));
-    }
-    fs::read(path)
-        .map(Some)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))
-}
-
-fn ensure_secure_dir(dir: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(dir) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(format!("{} must be a real directory", dir.display()));
-            }
+    /// Fsynced write of one journal artifact inside `<config_dir>/migration/`.
+    /// The directory is created mode `0o700` on first use, and its parent is
+    /// synced so the new directory entry is durable before the pointer lands.
+    fn write_journal_bytes(config_dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        service_manager::ensure_secure_dir(config_dir)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| "migration artifact path must have a parent directory".to_owned())?;
+        let parent_existed = parent.exists();
+        service_manager::ensure_secure_dir(parent)?;
+        if !parent_existed {
+            service_manager::sync_dir(config_dir)?;
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir)
-                .map_err(|create_err| format!("cannot create {}: {create_err}", dir.display()))?;
+        service_manager::atomic_write_fsynced(path, bytes, JOURNAL_FILE_MODE)
+    }
+
+    pub(super) fn generate_migration_id(now_ms: u64) -> Result<String, String> {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random)
+            .map_err(|error| format!("cannot generate random migration id: {error}"))?;
+        let id = format!(
+            "mig-{now_ms}-{}-{}",
+            std::process::id(),
+            &sha256_hex(&random)[..12]
+        );
+        if !single_host::is_safe_identifier(&id) {
+            return Err("generated migration id failed safety validation".to_owned());
         }
-        Err(error) => return Err(format!("cannot inspect {}: {error}", dir.display())),
+        Ok(id)
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .map_err(|error| format!("cannot secure {}: {error}", dir.display()))?;
-    }
-    Ok(())
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn atomic_write_fsynced(config_dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
-    ensure_secure_dir(config_dir)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| "migration artifact path must have a parent directory".to_owned())?;
-    ensure_secure_dir(parent)?;
-    if let Ok(metadata) = fs::symlink_metadata(path)
-        && metadata.file_type().is_symlink()
-    {
-        return Err(format!("refusing to replace symlink {}", path.display()));
-    }
-
-    let mut random = [0u8; 6];
-    getrandom::fill(&mut random)
-        .map_err(|error| format!("cannot generate temp filename suffix: {error}"))?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| "migration artifact path missing filename".to_owned())?;
-    let tmp = parent.join(format!(
-        ".{file_name}.tmp-{}-{}",
-        std::process::id(),
-        hex_encode(&random)
-    ));
-
-    let write_res = (|| -> Result<(), String> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&tmp)
-            .map_err(|error| format!("cannot create temp file {}: {error}", tmp.display()))?;
-        file.write_all(bytes)
-            .map_err(|error| format!("cannot write temp file {}: {error}", tmp.display()))?;
-        file.sync_all()
-            .map_err(|error| format!("cannot sync temp file {}: {error}", tmp.display()))?;
-        Ok(())
-    })();
-    if let Err(error) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(error);
-    }
-
-    if let Err(error) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "cannot atomically replace {}: {error}",
-            path.display()
-        ));
-    }
-
-    #[cfg(unix)]
-    {
-        File::open(parent)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|error| {
-                format!(
-                    "cannot sync migration directory {}: {error}",
-                    parent.display()
-                )
-            })?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     use crate::macos_permissions::{PermissionReport, PermissionState};
+    #[cfg(target_os = "macos")]
     use crate::macos_privacy::DocumentsPermission;
+    use crate::single_host::{SingleHostLiveProbes, TccAuthorizationState};
+    #[cfg(target_os = "macos")]
     use crate::state_store::{ServiceRollbackRecord, StateStore};
     #[cfg(target_os = "macos")]
     use plist::{Dictionary, Value as PlistValue};
@@ -2323,64 +1564,40 @@ mod tests {
         fs::write(path, bytes).unwrap();
     }
 
-    fn synthetic_valid_inventory(previous_generation: &str) -> PreflightInventory {
-        PreflightInventory {
+    fn rust_plist(label: &str, sha256_seed: &str) -> preflight::PlistInventory {
+        preflight::PlistInventory {
+            label: label.to_owned(),
+            present: true,
+            sha256: Some(sha256_seed.repeat(32)),
+            loaded: Some(true),
+            implementation: Some("rust".to_owned()),
+            owned: Some(true),
+            ..preflight::PlistInventory::default()
+        }
+    }
+
+    fn synthetic_valid_inventory(previous_generation: &str) -> preflight::PreflightInventory {
+        preflight::PreflightInventory {
             captured_at_ms: 1_700_000_000_000,
             platform: std::env::consts::OS.to_owned(),
             owner_mode: HostOwnerMode::SeparateLaunchAgents,
-            server_plist: PlistArtifactInventory {
-                label: crate::instance::DEFAULT_SERVICE_LABEL.to_owned(),
-                present: true,
-                sha256: Some("aa".repeat(32)),
-                byte_len: Some(256),
-                loaded: Some(true),
-                implementation: "rust".to_owned(),
-                owned: Some(true),
-                host_owner_marker: None,
+            server_plist: preflight::PlistInventory {
                 plist_generation: Some(previous_generation.to_owned()),
-                error: None,
+                ..rust_plist(crate::instance::DEFAULT_SERVICE_LABEL, "aa")
             },
-            watchdog_plist: OptionalPlistInventory {
+            watchdog_plist: preflight::PlistInventory {
                 label: "dev.herdr-mcp.watchdog".to_owned(),
-                present: false,
-                sha256: None,
-                byte_len: None,
                 loaded: Some(false),
-                error: None,
+                ..preflight::PlistInventory::default()
             },
-            link_prod_plist: LinkPlistInventory {
-                label: LINK_PROD_LABEL.to_owned(),
-                present: true,
-                sha256: Some("bb".repeat(32)),
-                byte_len: Some(256),
-                loaded: Some(true),
-                implementation: "rust".to_owned(),
-                owned: Some(true),
+            link_prod_plist: preflight::PlistInventory {
                 device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
-                control_path: None,
-                status_path: None,
                 plist_generation: Some(previous_generation.to_owned()),
-                error: None,
+                ..rust_plist(LINK_PROD_LABEL, "bb")
             },
-            legacy_link_plist: OptionalLinkPlistInventory {
-                label: LINK_LABEL.to_owned(),
-                present: false,
-                sha256: None,
-                implementation: "absent".to_owned(),
-                error: None,
-            },
-            supervisor_plist: SupervisorArtifactInventory {
-                label: herdr_supervisor::LABEL.to_owned(),
-                present: true,
-                sha256: Some("cc".repeat(32)),
-                byte_len: Some(256),
-                loaded: Some(true),
-                owned: Some(true),
-                health_state: Some("healthy".to_owned()),
-                desired_running: Some(true),
-                error: None,
-            },
-            broker: BrokerPreflightInventory {
+            legacy_link_plist: preflight::PlistInventory::default(),
+            supervisor_plist: rust_plist(herdr_supervisor::LABEL, "cc"),
+            broker: preflight::BrokerPreflightInventory {
                 installed: true,
                 binary_sha256: Some("dd".repeat(32)),
                 metadata_present: true,
@@ -2392,24 +1609,18 @@ mod tests {
                 reason: None,
             },
             runtime_control_files: Vec::new(),
-            generation_ledger: GenerationLedgerInventory {
+            generation_ledger: preflight::GenerationLedgerInventory {
                 current_generation: Some(previous_generation.to_owned()),
                 current_target_present: true,
-                current_target_error: None,
-                installed_generations: vec![previous_generation.to_owned()],
-                state_db_present: false,
-                ledger_active_generation: None,
-                ledger_active_sha256: None,
-                recorded_generation_count: None,
-                ready_rollback_id: None,
-                ledger_error: None,
+                ..preflight::GenerationLedgerInventory::default()
             },
-            tcc: TccPreflightSnapshot {
+            tcc: TccInventory {
                 authorization_state: TccAuthorizationState::Granted,
                 ready: true,
                 authorization_required: false,
                 code_identity: None,
                 runtime_code_identity: None,
+                code_identity_reason: None,
                 probe: Some("ok".to_owned()),
                 probed_at_ms: Some(1_700_000_000_000),
                 reason: None,
@@ -2418,6 +1629,25 @@ mod tests {
             preflight_ok: true,
             preflight_issues: Vec::new(),
         }
+    }
+
+    /// Classification assertions read the compact outcome (status + step detail).
+    fn assert_resume(state: &ResumeState, expected: ResumeOutcome) {
+        assert_eq!(state.outcome, expected);
+    }
+
+    /// Rewrite the active journal with an arbitrary persisted state so read-side
+    /// classification of states the write side no longer produces stays covered.
+    #[cfg(unix)]
+    fn rewrite_active_journal(
+        config_dir: &Path,
+        migration_id: &str,
+        mutate: impl FnOnce(&mut MigrationJournal),
+    ) {
+        let (path, mut persisted) =
+            executor::load_active_journal_for_mutation(config_dir, migration_id).unwrap();
+        mutate(&mut persisted.journal);
+        executor::write_persisted_journal(config_dir, &path, &persisted).unwrap();
     }
 
     #[cfg(target_os = "macos")]
@@ -2651,7 +1881,7 @@ mod tests {
             live_single_host: None,
         };
 
-        let inventory = capture_preflight_inventory(
+        let inventory = preflight::capture_preflight_inventory(
             &home,
             &config_dir,
             &InstanceId::default_instance(),
@@ -2690,15 +1920,14 @@ mod tests {
                     && f.active_generation.as_deref() == Some(previous_generation))
         );
 
-        let lease = MigrationMutationLease::acquire(&config_dir).unwrap();
-        let guard = MutationLeaseGuard::Migration(&lease);
-        let id_a = generate_migration_id(1_700_000_001_000).unwrap();
-        let id_b = generate_migration_id(1_700_000_001_000).unwrap();
+        let lease = ServiceMutationLease::acquire(&config_dir).unwrap();
+        let id_a = executor::generate_migration_id(1_700_000_001_000).unwrap();
+        let id_b = executor::generate_migration_id(1_700_000_001_000).unwrap();
         assert_ne!(id_a, id_b);
 
-        let persisted = MigrationJournalExecutor::open_planned(
+        let persisted = executor::open_planned(
             &config_dir,
-            &guard,
+            &lease,
             target_generation,
             &inventory,
             1_700_000_001_500,
@@ -2712,9 +1941,9 @@ mod tests {
         assert_eq!(round_tripped, persisted);
 
         // Opening a second planned journal while one is active must fail closed.
-        let dup_err = MigrationJournalExecutor::open_planned(
+        let dup_err = executor::open_planned(
             &config_dir,
-            &guard,
+            &lease,
             target_generation,
             &inventory,
             1_700_000_002_000,
@@ -2764,7 +1993,7 @@ mod tests {
         // Corrupt runtime-control and corrupt state.db + missing runtime/current/plists.
         fs::write(config_dir.join("runtime-control-prod.json"), b"{bad json").unwrap();
         fs::write(config_dir.join("state.db"), b"not sqlite").unwrap();
-        let inventory = capture_preflight_inventory(
+        let inventory = preflight::capture_preflight_inventory(
             &home,
             &config_dir,
             &InstanceId::default_instance(),
@@ -2786,34 +2015,38 @@ mod tests {
                 .iter()
                 .any(|issue| issue == "generation_ledger_unreadable")
         );
+        // macOS reports a missing target; other platforms report the
+        // unsupported-inspection error. Both must block preflight.
         assert!(
             inventory
                 .preflight_issues
                 .iter()
-                .any(|issue| issue == "runtime_current_missing")
+                .any(|issue| issue == "runtime_current_missing"
+                    || issue == "runtime_current_invalid")
         );
 
-        let lease = MigrationMutationLease::acquire(&config_dir).unwrap();
-        let guard = MutationLeaseGuard::Migration(&lease);
-        let open_err = MigrationJournalExecutor::open_planned(
-            &config_dir,
-            &guard,
-            "rust-fedcba9876543210",
-            &inventory,
-            1_700_000_001_000,
-        )
-        .unwrap_err();
-        assert!(open_err.contains("blocking issues"));
-        assert!(!config_dir.join(MIGRATION_DIR_NAME).exists());
+        #[cfg(unix)]
+        {
+            let lease = ServiceMutationLease::acquire(&config_dir).unwrap();
+            let open_err = executor::open_planned(
+                &config_dir,
+                &lease,
+                "rust-fedcba9876543210",
+                &inventory,
+                1_700_000_001_000,
+            )
+            .unwrap_err();
+            assert!(open_err.contains("blocking issues"));
+            assert!(!config_dir.join(MIGRATION_DIR_NAME).exists());
+        }
 
         // Orphan journal file without active pointer -> blocked + unreadable without path leak.
         let migration_dir = config_dir.join(MIGRATION_DIR_NAME);
         fs::create_dir_all(&migration_dir).unwrap();
         fs::write(migration_dir.join("migration-journal-orphan.json"), b"{}").unwrap();
-        let orphan_state = inspect_resume_state(&config_dir);
         assert!(matches!(
-            orphan_state,
-            ResumeDecision::Blocked {
+            inspect_resume_state(&config_dir).outcome,
+            ResumeOutcome::Blocked {
                 reason: "orphan_migration_journal_without_active_pointer",
                 ..
             }
@@ -2848,9 +2081,32 @@ mod tests {
             assert_eq!(symlink_summary.reason, Some("active_pointer_unreadable"));
         }
 
+        // A symlinked migration directory is rejected before its content is read,
+        // by both the doctor projection and the mutation loader.
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside-migration");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join(ACTIVE_JOURNAL_FILE), b"{corrupt").unwrap();
+            let migration_dir = config_dir.join(MIGRATION_DIR_NAME);
+            fs::remove_dir_all(&migration_dir).unwrap();
+            std::os::unix::fs::symlink(&outside, &migration_dir).unwrap();
+            assert!(matches!(
+                inspect_resume_state(&config_dir).outcome,
+                ResumeOutcome::Blocked {
+                    reason: "migration_dir_invalid",
+                    ..
+                }
+            ));
+            let loader_err =
+                executor::load_active_journal_for_mutation(&config_dir, "mig-orphan").unwrap_err();
+            assert!(loader_err.contains("migration_dir_invalid"), "{loader_err}");
+        }
+
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn migration_mutation_lease_blocks_concurrent_holder_and_wrong_dir() {
         let root = unique_temp_dir("herdr-p14b-lease");
@@ -2859,102 +2115,86 @@ mod tests {
         fs::create_dir_all(&dir_a).unwrap();
         fs::create_dir_all(&dir_b).unwrap();
 
-        let lease_a = MigrationMutationLease::acquire(&dir_a).unwrap();
-        let err = MigrationMutationLease::acquire(&dir_a)
+        let lease_a = ServiceMutationLease::acquire(&dir_a).unwrap();
+        let err = ServiceMutationLease::acquire(&dir_a)
             .err()
             .expect("concurrent lease acquisition in same dir must fail");
         assert!(err.contains("another service mutation is in progress"));
 
-        let lease_b = MigrationMutationLease::acquire(&dir_b).unwrap();
-        let wrong_guard = MutationLeaseGuard::Migration(&lease_b);
-        let inv = synthetic_valid_inventory("rust-0123456789abcdef");
-        let mismatch_err = MigrationJournalExecutor::open_planned(
+        let lease_b = ServiceMutationLease::acquire(&dir_b).unwrap();
+        let inventory = synthetic_valid_inventory("rust-0123456789abcdef");
+        let mismatch_err = executor::open_planned(
             &dir_a,
-            &wrong_guard,
+            &lease_b,
             "rust-fedcba9876543210",
-            &inv,
+            &inventory,
             1_700_000_000_000,
         )
         .unwrap_err();
         assert!(mismatch_err.contains("does not match target config_dir"));
 
         drop(lease_a);
-        let reacquired = MigrationMutationLease::acquire(&dir_a).unwrap();
+        let reacquired = ServiceMutationLease::acquire(&dir_a).unwrap();
         drop(reacquired);
+        drop(lease_b);
 
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn interrupted_journal_resume_and_post_commit_guard_fail_closed() {
+    fn interrupted_journal_resume_and_unwritable_states_fail_closed() {
         let root = unique_temp_dir("herdr-p14b-resume");
         let config_dir = root.join("cfg");
         fs::create_dir_all(&config_dir).unwrap();
 
-        let lease = MigrationMutationLease::acquire(&config_dir).unwrap();
-        let guard = MutationLeaseGuard::Migration(&lease);
+        let lease = ServiceMutationLease::acquire(&config_dir).unwrap();
         let inventory = synthetic_valid_inventory("rust-0123456789abcdef");
 
         // 1. Open -> complete Inventory & StageGeneration -> resumable at StageHostService.
-        let opened = MigrationJournalExecutor::open_planned(
+        let opened = executor::open_planned(
             &config_dir,
-            &guard,
+            &lease,
             "rust-fedcba9876543210",
             &inventory,
             1_700_000_000_000,
         )
         .unwrap();
         let mig_id = opened.journal.migration_id;
+        assert!(config_dir.join("migration").is_dir());
 
         for step in [
             MigrationStepKind::Inventory,
             MigrationStepKind::StageGeneration,
         ] {
-            MigrationJournalExecutor::begin_step(
-                &config_dir,
-                &guard,
-                &mig_id,
-                step,
-                None,
-                1_700_000_001_000,
-            )
-            .unwrap();
-            MigrationJournalExecutor::complete_step(
-                &config_dir,
-                &guard,
-                &mig_id,
-                step,
-                None,
-                1_700_000_002_000,
-            )
-            .unwrap();
+            executor::begin_step(&config_dir, &lease, &mig_id, step, None, 1_700_000_001_000)
+                .unwrap();
+            executor::complete_step(&config_dir, &lease, &mig_id, step, None, 1_700_000_002_000)
+                .unwrap();
         }
-        assert!(matches!(
-            MigrationJournalExecutor::inspect_resume_state(&config_dir),
-            ResumeDecision::Resumable {
+        assert_resume(
+            &inspect_resume_state(&config_dir),
+            ResumeOutcome::Resumable {
                 next_step: MigrationStepKind::StageHostService,
-                ..
-            }
-        ));
+            },
+        );
 
         // 2. Interrupt during StageHostService -> InterruptedPreCutover, projected in doctor.
-        MigrationJournalExecutor::begin_step(
+        executor::begin_step(
             &config_dir,
-            &guard,
+            &lease,
             &mig_id,
             MigrationStepKind::StageHostService,
             Some("remove_staged_host_plist".to_owned()),
             1_700_000_003_000,
         )
         .unwrap();
-        assert!(matches!(
-            MigrationJournalExecutor::inspect_resume_state(&config_dir),
-            ResumeDecision::InterruptedPreCutover {
+        assert_resume(
+            &inspect_resume_state(&config_dir),
+            ResumeOutcome::InterruptedPreCutover {
                 interrupted_step: MigrationStepKind::StageHostService,
-                pre_commit_abort_allowed: true,
-                ..
-            }
-        ));
+            },
+        );
         let summary = probe_doctor_summary(&config_dir);
         assert_eq!(summary.status, "observed");
         assert_eq!(summary.resume_status, Some("interrupted_pre_cutover"));
@@ -2962,32 +2202,36 @@ mod tests {
             summary.interrupted_step,
             Some(MigrationStepKind::StageHostService)
         );
+        assert_eq!(summary.reason, Some("interrupted_pre_cutover_step"));
+        assert_eq!(summary.pre_commit_abort_allowed, Some(true));
 
-        // Recover pre-cutover step, pause for TCC, verify CutoverServices cannot skip TCC.
-        MigrationJournalExecutor::complete_step(
+        // 3. Paused TCC journal refuses to start the cutover step.
+        executor::complete_step(
             &config_dir,
-            &guard,
+            &lease,
             &mig_id,
             MigrationStepKind::StageHostService,
             None,
             1_700_000_004_000,
         )
         .unwrap();
-        MigrationJournalExecutor::pause_awaiting_tcc(
+        rewrite_active_journal(&config_dir, &mig_id, |journal| {
+            journal.state = MigrationJournalState::AwaitingTccAuthorization;
+        });
+        assert_resume(
+            &inspect_resume_state(&config_dir),
+            ResumeOutcome::AwaitingTccAuthorization,
+        );
+        let awaiting = probe_doctor_summary(&config_dir);
+        assert_eq!(awaiting.resume_status, Some("awaiting_tcc_authorization"));
+        assert_eq!(awaiting.reason, Some("tcc_authorization_required"));
+        assert_eq!(
+            awaiting.next_step,
+            Some(MigrationStepKind::VerifyTccAuthorization)
+        );
+        let skip_err = executor::begin_step(
             &config_dir,
-            &guard,
-            &mig_id,
-            Some("awaiting_owner_click".to_owned()),
-            1_700_000_005_000,
-        )
-        .unwrap();
-        assert!(matches!(
-            MigrationJournalExecutor::inspect_resume_state(&config_dir),
-            ResumeDecision::AwaitingTccAuthorization { .. }
-        ));
-        let skip_err = MigrationJournalExecutor::begin_step(
-            &config_dir,
-            &guard,
+            &lease,
             &mig_id,
             MigrationStepKind::CutoverServices,
             None,
@@ -2996,66 +2240,68 @@ mod tests {
         .unwrap_err();
         assert!(skip_err.contains("AwaitingTccAuthorization"));
 
-        // 3. Complete VerifyTccAuthorization, begin CutoverServices -> destructive interruption blocks.
-        MigrationJournalExecutor::begin_step(
+        // 4. TCC verified, CutoverServices interrupted -> destructive interruption blocks.
+        executor::begin_step(
             &config_dir,
-            &guard,
+            &lease,
             &mig_id,
             MigrationStepKind::VerifyTccAuthorization,
             None,
             1_700_000_007_000,
         )
         .unwrap();
-        MigrationJournalExecutor::complete_step(
+        executor::complete_step(
             &config_dir,
-            &guard,
+            &lease,
             &mig_id,
             MigrationStepKind::VerifyTccAuthorization,
             Some("granted".to_owned()),
             1_700_000_008_000,
         )
         .unwrap();
-        MigrationJournalExecutor::begin_step(
+        executor::begin_step(
             &config_dir,
-            &guard,
+            &lease,
             &mig_id,
             MigrationStepKind::CutoverServices,
             Some("restore_four_process_plists".to_owned()),
             1_700_000_009_000,
         )
         .unwrap();
-        assert!(matches!(
-            MigrationJournalExecutor::inspect_resume_state(&config_dir),
-            ResumeDecision::Blocked {
+        assert_resume(
+            &inspect_resume_state(&config_dir),
+            ResumeOutcome::Blocked {
                 reason: "interrupted_during_destructive_cutover",
                 interrupted_step: Some(MigrationStepKind::CutoverServices),
                 pre_commit_abort_allowed: Some(true),
-                ..
-            }
-        ));
+                detail: "migration was interrupted during destructive step CutoverServices"
+                    .to_owned(),
+            },
+        );
 
-        // 4. Complete CutoverServices & VerifyPostCutover -> Committed; pre-commit abort now refused.
-        MigrationJournalExecutor::complete_step(
+        // 5. Complete both post-cutover steps -> Committed, and a committed journal
+        //    can never be failed or reopened.
+        executor::complete_step(
             &config_dir,
-            &guard,
+            &lease,
             &mig_id,
             MigrationStepKind::CutoverServices,
             None,
             1_700_000_010_000,
         )
         .unwrap();
-        MigrationJournalExecutor::begin_step(
+        executor::begin_step(
             &config_dir,
-            &guard,
+            &lease,
             &mig_id,
             MigrationStepKind::VerifyPostCutover,
             None,
             1_700_000_011_000,
         )
         .unwrap();
-        let committed = MigrationJournalExecutor::complete_step(
+        let committed = executor::complete_step(
             &config_dir,
-            &guard,
+            &lease,
             &mig_id,
             MigrationStepKind::VerifyPostCutover,
             Some("single_host_healthy".to_owned()),
@@ -3069,96 +2315,89 @@ mod tests {
                 .rollback
                 .legacy_four_process_restore_allowed
         );
-        assert!(matches!(
-            MigrationJournalExecutor::inspect_resume_state(&config_dir),
-            ResumeDecision::AlreadyCommitted { .. }
-        ));
-        let abort_err = MigrationJournalExecutor::mark_rolling_back(
+        assert_resume(
+            &inspect_resume_state(&config_dir),
+            ResumeOutcome::AlreadyCommitted,
+        );
+        let fail_err = executor::fail_step(
             &config_dir,
-            &guard,
+            &lease,
             &mig_id,
-            Some("should_be_refused".to_owned()),
+            MigrationStepKind::Inventory,
+            "should_be_refused".to_owned(),
             1_700_000_013_000,
         )
         .unwrap_err();
-        assert!(abort_err.contains("not permitted"));
+        assert!(fail_err.contains("cutover_committed=true"));
 
-        // 5. Separate pre-commit rollback flow succeeds on an uncommitted journal.
+        // 6. Read-side classification of rolling_back / rolled_back journals that
+        //    later slices resolve.
         let cfg_rb = root.join("cfg-rb");
         fs::create_dir_all(&cfg_rb).unwrap();
-        let lease_rb = MigrationMutationLease::acquire(&cfg_rb).unwrap();
-        let guard_rb = MutationLeaseGuard::Migration(&lease_rb);
-        let rb_opened = MigrationJournalExecutor::open_planned(
+        let lease_rb = ServiceMutationLease::acquire(&cfg_rb).unwrap();
+        let rb_opened = executor::open_planned(
             &cfg_rb,
-            &guard_rb,
+            &lease_rb,
             "rust-fedcba9876543210",
             &inventory,
             1_700_000_000_000,
         )
         .unwrap();
-        MigrationJournalExecutor::begin_step(
-            &cfg_rb,
-            &guard_rb,
-            &rb_opened.journal.migration_id,
-            MigrationStepKind::Inventory,
-            None,
-            1_700_000_001_000,
-        )
-        .unwrap();
-        MigrationJournalExecutor::mark_rolling_back(
-            &cfg_rb,
-            &guard_rb,
-            &rb_opened.journal.migration_id,
-            Some("aborted_pre_cutover".to_owned()),
-            1_700_000_002_000,
-        )
-        .unwrap();
+        let rb_id = rb_opened.journal.migration_id;
+        rewrite_active_journal(&cfg_rb, &rb_id, |journal| {
+            journal.state = MigrationJournalState::RollingBack;
+        });
         assert!(matches!(
-            MigrationJournalExecutor::inspect_resume_state(&cfg_rb),
-            ResumeDecision::Blocked {
+            inspect_resume_state(&cfg_rb).outcome,
+            ResumeOutcome::Blocked {
                 reason: "migration_rollback_interrupted",
                 ..
             }
         ));
-        MigrationJournalExecutor::mark_rolled_back(
-            &cfg_rb,
-            &guard_rb,
-            &rb_opened.journal.migration_id,
-            Some("restored".to_owned()),
-            1_700_000_003_000,
-        )
-        .unwrap();
-        assert!(matches!(
-            MigrationJournalExecutor::inspect_resume_state(&cfg_rb),
-            ResumeDecision::RolledBack { .. }
-        ));
+        rewrite_active_journal(&cfg_rb, &rb_id, |journal| {
+            journal.state = MigrationJournalState::RolledBack;
+        });
+        let rolled_back = probe_doctor_summary(&cfg_rb);
+        assert_eq!(rolled_back.resume_status, Some("rolled_back"));
+        assert_eq!(rolled_back.reason, None);
 
-        // 6. Step failure blocks further progression until explicitly aborted pre-commit.
-        let failed_opened = MigrationJournalExecutor::open_planned(
+        // 7. A rolled_back state may open the next migration; a failed one blocks
+        //    every subsequent transition until it is resolved.
+        let failed_opened = executor::open_planned(
             &cfg_rb,
-            &guard_rb,
+            &lease_rb,
             "rust-fedcba9876543210",
             &inventory,
             1_700_000_004_000,
         )
         .unwrap();
-        MigrationJournalExecutor::fail_step(
+        let failed_id = failed_opened.journal.migration_id;
+        executor::fail_step(
             &cfg_rb,
-            &guard_rb,
-            &failed_opened.journal.migration_id,
+            &lease_rb,
+            &failed_id,
             MigrationStepKind::Inventory,
             "simulated_inventory_failure".to_owned(),
             1_700_000_005_000,
         )
         .unwrap();
         assert!(matches!(
-            MigrationJournalExecutor::inspect_resume_state(&cfg_rb),
-            ResumeDecision::Blocked {
+            inspect_resume_state(&cfg_rb).outcome,
+            ResumeOutcome::Blocked {
                 reason: "migration_failed_requires_resolution",
                 interrupted_step: Some(MigrationStepKind::Inventory),
                 ..
             }
         ));
+        let reopen_err = executor::open_planned(
+            &cfg_rb,
+            &lease_rb,
+            "rust-fedcba9876543210",
+            &inventory,
+            1_700_000_006_000,
+        )
+        .unwrap_err();
+        assert!(reopen_err.contains("migration_failed_requires_resolution"));
 
         let _ = fs::remove_dir_all(&root);
     }
