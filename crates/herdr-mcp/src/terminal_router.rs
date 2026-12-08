@@ -13561,7 +13561,7 @@ mod tests {
         );
         assert_eq!(
             providers[3]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "unsupported", "send": "unsupported", "keys": "unsupported", "kill": "unsupported", "wait": "unsupported", "events": "unsupported", "label": "unsupported", "rm": "unsupported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "unsupported", "events": "unsupported", "label": "unsupported", "rm": "unsupported"})
         );
 
         let listed_terminals = listed["terminals"].as_array().expect("terminals");
