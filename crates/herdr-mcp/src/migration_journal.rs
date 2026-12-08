@@ -1588,6 +1588,7 @@ pub(crate) mod executor {
     }
 
     /// Record durable backup paths inside `journal.rollback` before cutover.
+    #[cfg(target_os = "macos")]
     pub(crate) fn record_rollback_backups(
         config_dir: &Path,
         lease: &ServiceMutationLease,
@@ -1616,6 +1617,7 @@ pub(crate) mod executor {
     }
 
     /// Pause migration before cutover when TCC authorization has not yet been verified.
+    #[cfg(target_os = "macos")]
     pub(crate) fn pause_for_tcc(
         config_dir: &Path,
         lease: &ServiceMutationLease,
@@ -1643,6 +1645,7 @@ pub(crate) mod executor {
     }
 
     /// Persist the captured old-Link exit proof before starting the single host.
+    #[cfg(target_os = "macos")]
     pub(crate) fn record_split_link_stop_proof(
         config_dir: &Path,
         lease: &ServiceMutationLease,
@@ -1671,6 +1674,7 @@ pub(crate) mod executor {
 
     /// Transition an uncommitted migration into `rolling_back`. Hard-refuses
     /// any journal whose cutover has committed.
+    #[cfg(target_os = "macos")]
     pub(crate) fn begin_pre_commit_abort(
         config_dir: &Path,
         lease: &ServiceMutationLease,
@@ -1704,6 +1708,7 @@ pub(crate) mod executor {
 
     /// Mark an aborted pre-commit migration `rolled_back` after the 4-process
     /// layout has been restored.
+    #[cfg(target_os = "macos")]
     pub(crate) fn complete_pre_commit_abort(
         config_dir: &Path,
         lease: &ServiceMutationLease,
