@@ -124,6 +124,7 @@ impl TuiError {
 pub(crate) fn capabilities_json() -> Value {
     json!({
         "list": "supported",
+        "get": "supported",
         "read": "supported",
         "search": "supported",
         "send_keys": "unsupported",

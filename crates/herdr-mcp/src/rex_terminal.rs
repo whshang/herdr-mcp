@@ -399,6 +399,7 @@ pub(crate) fn parse_terminal_ref(raw: &str) -> Result<ParsedRexTerminalRef, RexE
 pub(crate) fn capabilities_json() -> Value {
     json!({
         "list": "supported",
+        "get": "supported",
         "read": "supported",
         "search": "supported",
         "run": "supported",
@@ -2867,6 +2868,7 @@ pub(crate) async fn get_single_block(
     endpoint: &RexEndpoint,
     params: &Value,
     overall: Duration,
+    allowed_objects: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<Value, RexError> {
     check_local_only(params.get("machine").and_then(Value::as_str))?;
     let object = params.as_object().cloned().unwrap_or_default();
@@ -2885,6 +2887,15 @@ pub(crate) async fn get_single_block(
                     "get requires a block component: rex:session:<uuid>/block:<uuid>",
                 )
             })?;
+            if !rex_block_is_allowed(allowed_objects, &target.session_id, &block_id) {
+                return Err(RexError::new(
+                    "remote_object_not_allowed",
+                    format!(
+                        "remote caller is not allowed to read object '{}/{}' on endpoint '{}'",
+                        target.session_id, block_id, endpoint.alias
+                    ),
+                ));
+            }
             validate_expected_generation(
                 &session,
                 expected_generation,

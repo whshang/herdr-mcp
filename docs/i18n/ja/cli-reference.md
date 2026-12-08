@@ -328,7 +328,7 @@ Production Link は Rust runtime が担当し、active installed runtime generat
 | `workspace_roots` | `none` モード用の既存正規絶対ディレクトリ配列（`$HOME` ルート、機密パス、macOS TCC 保護フォルダを除外） |
 | `terminals.tmux` | `alias -> socket_path` 形式のローカル `tmux`（`3.3`+）登録マップ |
 | `terminals.rex` | `alias -> socket_path` 形式のローカル Superlogical `Rex` ソケット登録マップ |
-| `terminals.remote_read_allowlist` | 非ループバック／Edge 読み取り `herdr_mcp.terminal.{list,read,search}` 許可リスト（既定は空で `local_loopback_required`） |
+| `terminals.remote_read_allowlist` | 非ループバック／Edge 読み取り `herdr_mcp.terminal.{list,get,read,search}` 許可リスト（既定は空で `local_loopback_required`） |
 
 ## 共通の環境変数
 

@@ -394,7 +394,7 @@ The updater reads release metadata and attestations from `api.github.com` anonym
 | Error code | Cause | What to do |
 | --- | --- | --- |
 | `terminal_runtime_not_configured` | Calling `herdr_prompt`/`herdr_since`/`herdr_skill` or `terminal.{run,send,keys,kill}` while `runtime.backend` is `none` | For files/Git/exec, configure `workspace_roots` in `config.json`; for pane writes, switch `runtime.backend` to `herdr-core` or `tui` |
-| `local_loopback_required` | Non-loopback/Edge caller invoked `terminal.{list,read,search}` without `remote_read_allowlist`, or invoked loopback-only `terminal.kill` | Add explicit entries in `terminals.remote_read_allowlist` for remote reads; `kill` stays loopback-only |
+| `local_loopback_required` | Non-loopback/Edge caller invoked `terminal.{list,get,read,search}` without `remote_read_allowlist`, or invoked loopback-only `terminal.kill` | Add explicit entries in `terminals.remote_read_allowlist` for remote reads; `kill` stays loopback-only |
 | `write_refused` | The chosen channel does not support that write verb (e.g. TUI writes or Rex `keys`/`kill`) or lacks a creation receipt | Check the capability matrix in [Terminal channels & standalone mode](terminal-channels.md); channels never fall back silently |
 | `tmux_hooks_present` | A registered `tmux` endpoint defines forbidden `after-*` hooks | Remove the `after-*` hook on that trusted tmux server before probing |
 | `cross_machine_unsupported` | A non-empty `machine` parameter was passed to `herdr_mcp.terminal.*` | Route across machines at the Edge layer via `device_id` instead of passing `machine` |

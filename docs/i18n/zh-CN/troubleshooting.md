@@ -378,7 +378,7 @@ updater 匿名读取 `api.github.com` 的 release 元数据与 attestation，共
 | 错误码 | 原因 | 处理方式 |
 | --- | --- | --- |
 | `terminal_runtime_not_configured` | 当前 `runtime.backend` 为 `none` 时调用了 `herdr_prompt`/`herdr_since`/`herdr_skill` 或 `terminal.{run,send,keys,kill}` | 若只需文件/Git/命令，在 `config.json` 配置 `workspace_roots` 即可；需要窗格写入时再切换 `runtime.backend` 为 `herdr-core` 或 `tui` |
-| `local_loopback_required` | 远程/Edge 调用方尝试只读 `terminal.{list,read,search}` 但未配置 `remote_read_allowlist`，或远程调用了仅限回环的 `terminal.kill` | 只读开放请在 `config.json` 配置 `terminals.remote_read_allowlist`；`kill` 保持本机回环专用 |
+| `local_loopback_required` | 远程/Edge 调用方尝试只读 `terminal.{list,get,read,search}` 但未配置 `remote_read_allowlist`，或远程调用了仅限回环的 `terminal.kill` | 只读开放请在 `config.json` 配置 `terminals.remote_read_allowlist`；`kill` 保持本机回环专用 |
 | `write_refused` | 目标渠道不支持该写入动词（如 TUI 写入或 Rex 的 `keys`/`kill`），或未满足前置回执 | 对照[终端渠道与独立模式](terminal-channels.md)的能力矩阵，绝不静默切换后端 |
 | `tmux_hooks_present` | 已登记的 `tmux` 端点存在 `after-*` hook | 在受信任前先清理对应 `after-*` hook，避免探测命令触发意外副作用 |
 | `cross_machine_unsupported` | 在 `herdr_mcp.terminal.*` 中传入了非空 `machine` 参数 | 多机路由应在 Edge 层通过 `device_id` 选择目标工作站，不要传 `machine` |

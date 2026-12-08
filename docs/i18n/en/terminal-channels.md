@@ -36,13 +36,13 @@ Validation rules:
 - `HOME` itself and its ancestors, secret paths, and macOS TCC-protected folders (`Documents`, `Desktop`, `Downloads`) are rejected;
 - **15 of 18 public tools run locally without any terminal**: `herdr_methods`, `herdr_inspect`, `herdr_call`, `herdr_fs_read`, `herdr_fs_list`, `herdr_fs_grep`, `herdr_fs_image`, `herdr_fs_write`, `herdr_fs_edit`, `herdr_fs_patch`, `herdr_git`, `herdr_exec`, `herdr_exec_start`, `herdr_exec_read`, and `herdr_exec_kill`;
 - Only the 3 legacy pane/agent lifecycle tools (`herdr_prompt`, `herdr_since`, `herdr_skill`) return `terminal_runtime_not_configured`;
-- Even in `none` mode, if `terminals.tmux` or `terminals.rex` registers local endpoints, `herdr_call` still serves read-only `herdr_mcp.terminal.list`, `herdr_mcp.terminal.read`, and `herdr_mcp.terminal.search`.
+- Even in `none` mode, if `terminals.tmux` or `terminals.rex` registers local endpoints, `herdr_call` still serves read-only `herdr_mcp.terminal.list`, `herdr_mcp.terminal.get`, `herdr_mcp.terminal.read`, and `herdr_mcp.terminal.search`.
 
 ## Provider-Neutral Entry: `herdr_mcp.terminal.*`
 
 All terminal channels share one router under the `herdr_mcp.terminal.*` namespace with explicit target prefixes:
 
-- **Read-only verbs**: `herdr_mcp.terminal.list`, `herdr_mcp.terminal.read`, `herdr_mcp.terminal.search` (fan-out aggregation shares a `15`-second deadline; single-endpoint failure degrades to a partial result, while single-target calls fail closed);
+- **Read-only verbs**: `herdr_mcp.terminal.list`, `herdr_mcp.terminal.get`, `herdr_mcp.terminal.read`, `herdr_mcp.terminal.search` (fan-out aggregation shares a `15`-second deadline; single-endpoint failure degrades to a partial result, while single-target calls fail closed; `terminal.get` returns one target's metadata and generations without reading bodies);
 - **Receipt-gated write verbs**: `herdr_mcp.terminal.run`, `herdr_mcp.terminal.send`, `herdr_mcp.terminal.keys`, `herdr_mcp.terminal.kill`;
 - **Explicit target prefixes**: `core:<address>`, `tui:<w:p>`, `rex:<session>/<block>`, `tmux:%<pane>` or `tmux:<session>:<window>.<pane>`;
 - **Generation-bound references**: `core_ref_v1|*`, `tui_ref_v1|*`, `rex_ref_v1|*`, `tmux_ref_v1|*` pin endpoint identity and generation before writes so restarted or replaced panes are never targeted by mistake;
@@ -53,7 +53,7 @@ All terminal channels share one router under the `herdr_mcp.terminal.*` namespac
 
 Supported verbs reflect each provider's actual protocol and receipt guarantees. Any write verb without proven receipts fails closed with `write_refused`:
 
-| Terminal channel | Target prefix / registration | `list` / `read` / `search` | `run` | `send` | `keys` | `kill` |
+| Terminal channel | Target prefix / registration | `list` / `get` / `read` / `search` | `run` | `send` | `keys` | `kill` |
 | --- | --- | --- | --- | --- | --- | --- |
 | **Herdr App / `herdr-core` (`hc`)** | `core:<address>` (built-in Core socket discovery) | Supported | Supported (explicit `argv` & `cwd`, writes creation receipt) | Supported (only terminals created by this runtime via `terminal.run` with creation receipt, else `creation_receipt_missing`; requires `if` condition) | Supported (only receipt-owned terminals; submit keys require `allow_submit: true`, interrupt keys require `allow_interrupt: true`) | Supported (only receipt-owned terminals; local loopback only, requires `client_request_id`) |
 | **Herdr TUI** | `tui:<w:p>` (built-in `herdr.sock`) | Supported | `write_refused` | `write_refused` | `write_refused` | `write_refused` |
@@ -95,7 +95,7 @@ Additional notes:
 Remote and Edge caller admission rules:
 
 - **Local loopback callers**: Admitted for all supported `herdr_mcp.terminal.*` verbs;
-- **Non-loopback / Edge-relayed read calls** (`terminal.list`, `terminal.read`, `terminal.search`): Require a matching entry in `terminals.remote_read_allowlist`; empty by default, failing closed with `local_loopback_required`;
+- **Non-loopback / Edge-relayed read calls** (`terminal.list`, `terminal.get`, `terminal.read`, `terminal.search`): Require a matching entry in `terminals.remote_read_allowlist`; empty by default, failing closed with `local_loopback_required`;
 - **Edge-relayed write calls**: Receipt-gated `terminal.run`, `terminal.send`, and `terminal.keys` are admitted from Edge/relay callers; `terminal.kill` remains local-loopback-only (`local_loopback_required`);
 - **Explicit Core observation reads**: `herdr_mcp.core.status`, `herdr_mcp.core.terminals.list`, `herdr_mcp.core.terminals.get`, and `herdr_mcp.core.terminals.read` are admitted for Edge callers without `remote_read_allowlist`;
 - **`none` mode and writes**: Under `runtime.backend` = `none`, `terminal.run`, `terminal.send`, `terminal.keys`, and `terminal.kill` return `terminal_runtime_not_configured`, while read-only queries against registered `tmux` / `rex` endpoints still work.

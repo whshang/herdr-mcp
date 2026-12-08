@@ -421,6 +421,7 @@ test("user sees terminal reads classified as read and writes kept mutating | Giv
     "herdr_mcp.terminal.close",
     "herdr_mcp.terminal.kill",
     "herdr_mcp.terminal.read.extra",
+    "herdr_mcp.terminal.get.extra",
     "herdr_mcp.terminal.list.extra",
     "herdr_mcp.terminal.search.extra",
   ]) {
