@@ -69,7 +69,6 @@ jobs:
         shell: pwsh
         env:
           NO_PROXY: 127.0.0.1,localhost,::1
-          no_proxy: 127.0.0.1,localhost,::1
         run: |
           cargo "+$env:RUST_TOOLCHAIN" build --locked -p herdr-mcp --bin herdr-mcp --target x86_64-pc-windows-msvc
           cargo "+$env:RUST_TOOLCHAIN" test --locked -p herdr-mcp --bin herdr-mcp --target x86_64-pc-windows-msvc
