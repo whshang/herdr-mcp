@@ -108,7 +108,11 @@ impl ServiceMutationLease {
                 .open(&lock_path)
                 .map_err(|error| format!("cannot open service mutation lock: {error}"))?;
             Ok(Self {
-                config_dir: config_dir.to_path_buf(),
+                // `migration_journal::executor::verify_lease` compares the
+                // lease against `fs::canonicalize(config_dir)`; on Windows that
+                // yields a verbatim `\\?\` path, so the lease must hold the
+                // canonical form on every platform.
+                config_dir: canonical_config_dir(config_dir),
                 file,
             })
         }
@@ -180,15 +184,15 @@ pub(crate) fn sync_dir(_path: &std::path::Path) -> Result<(), String> {
 }
 
 /// Durable artifact write: exclusive sibling temp file, permissions and file
-/// `fsync` before an atomic `rename`, then a parent-directory `fsync`.
-#[cfg(unix)]
+/// `fsync` before an atomic `rename`, then a parent-directory `fsync` where the
+/// platform supports one (`sync_dir` is a no-op off Unix). Windows writes the
+/// single-host migration journal through this same path.
 pub(crate) fn atomic_write_fsynced(
     path: &std::path::Path,
     bytes: &[u8],
     mode: u32,
 ) -> Result<(), String> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     let parent = path
         .parent()
@@ -214,18 +218,36 @@ pub(crate) fn atomic_write_fsynced(
     ));
     // `create_new` is the ownership claim: never remove a temp path we did not
     // create, so cleanup below only runs for a file this call produced.
-    let opened = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&temp);
+    #[cfg(unix)]
+    let opened = {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&temp)
+    };
+    #[cfg(not(unix))]
+    let opened = {
+        let _ = mode;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+    };
     let mut file = match opened {
         Ok(file) => file,
         Err(error) => return Err(format!("cannot create {}: {error}", temp.display())),
     };
     let written = (|| -> Result<(), String> {
-        file.set_permissions(std::fs::Permissions::from_mode(mode))
-            .map_err(|error| format!("cannot chmod {}: {error}", temp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            file.set_permissions(std::fs::Permissions::from_mode(mode))
+                .map_err(|error| format!("cannot chmod {}: {error}", temp.display()))?;
+        }
         file.write_all(bytes)
             .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
         file.sync_all()
@@ -242,18 +264,6 @@ pub(crate) fn atomic_write_fsynced(
         return Err(format!("cannot replace {}: {error}", path.display()));
     }
     sync_dir(parent)
-}
-
-/// Non-Unix builds have no service-lifecycle artifact writer; the migration
-/// journal and the macOS lifecycle are the only callers.
-#[cfg(not(unix))]
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn atomic_write_fsynced(
-    _path: &std::path::Path,
-    _bytes: &[u8],
-    _mode: u32,
-) -> Result<(), String> {
-    Err("durable artifact writes are unsupported on this platform".to_owned())
 }
 
 pub(crate) fn run_with_mutation_lock(

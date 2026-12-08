@@ -365,7 +365,9 @@ impl MigrationJournal {
                 HostOwnerMode::SingleHost
             ) | (
                 HostOwnerMode::SingleHost,
-                HostOwnerMode::SeparateLinuxOwners | HostOwnerMode::SeparateLaunchAgents
+                HostOwnerMode::SeparateLinuxOwners
+                    | HostOwnerMode::SeparateLaunchAgents
+                    | HostOwnerMode::SeparateWindowsOwners
             )
         ) {
             errors.push("unsupported migration owner transition".to_owned());
