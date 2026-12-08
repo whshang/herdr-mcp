@@ -343,38 +343,37 @@ test("user keeps a long cooldown when failures complete out of order | Given a c
   const env = makeEnv([route("out-of-order-health")]);
   const credential = () => new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
   const retryable = () => new Response(JSON.stringify({ error: "boom" }), { status: 500 });
+  // Every provider call parks on a deferred the test resolves explicitly, so
+  // no assertion depends on microtask ordering or on the event loop advancing
+  // (a parked deferred whose only event-loop handle is its own abort timer
+  // can never fire once the loop drains).
   let calls = 0;
-  let releaseCredential;
-  let releaseRetryable;
-  let markBothInFlight;
-  const bothInFlight = new Promise((resolve) => {
-    markBothInFlight = resolve;
+  const deferreds = [];
+  const arrivals = [];
+  const arrivedAt = (index) => new Promise((resolve) => {
+    arrivals[index] = resolve;
   });
   await withFetch(async () => {
+    const index = calls;
     calls += 1;
-    if (calls === 1) {
-      return new Promise((resolve) => {
-        releaseCredential = () => resolve(credential());
-      });
-    }
-    markBothInFlight();
     return new Promise((resolve) => {
-      releaseRetryable = () => resolve(retryable());
+      deferreds[index] = resolve;
+      arrivals[index]?.();
     });
   }, async () => {
     // Two requests are in flight on the same route before either failure is
     // recorded, so their completions can arrive in either order.
     const firstRequest = handleSemanticProxy(chatRequest(BODY), env);
     const secondRequest = handleSemanticProxy(chatRequest(BODY), env);
-    await bothInFlight;
+    await Promise.all([arrivedAt(0), arrivedAt(1)]);
 
     // The credential failure lands first and earns the fixed 300s cooldown.
-    releaseCredential();
+    deferreds[0](credential());
     assert.equal((await firstRequest).status, 502);
 
     // The retryable failure finishes afterwards; its 1s backoff must not
     // replace the 300s deadline already in force.
-    releaseRetryable();
+    deferreds[1](retryable());
     assert.equal((await secondRequest).status, 502);
 
     const health = semanticRouteHealthSnapshot("out-of-order-health");

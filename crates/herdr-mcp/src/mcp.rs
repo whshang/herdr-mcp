@@ -37922,13 +37922,20 @@ mod durable_client_request_tests {
         );
         assert_eq!(started["ok"], true, "{started}");
         let session_id = started["session_id"].as_str().unwrap().to_owned();
+        let git_pid = started["pid"].as_u64();
         let mut collected = String::new();
-        for _ in 0..50 {
+        let mut last_chunk = json!(null);
+        // Deadline-based, not iteration-capped: a fixed 50x20ms budget assumed
+        // sub-second spawn-to-drain latency for the child, which parallel-suite
+        // CPU contention measurably exceeds (peaks past 1.2s).
+        let collect_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < collect_deadline {
             let chunk = call(
                 "herdr_exec_read",
                 json!({"session_id": session_id, "stream": "stdout", "offset": 0}),
             );
             assert_eq!(chunk["ok"], true, "{chunk}");
+            last_chunk = chunk.clone();
             if let Some(text) = chunk["text"].as_str() {
                 collected.push_str(text);
             }
@@ -37937,7 +37944,15 @@ mod durable_client_request_tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(collected.contains("nw2-git-ok"), "{collected}");
+        #[cfg(unix)]
+        let git_pid_alive = git_pid.map(|pid| unsafe { libc::kill(pid as libc::pid_t, 0) } == 0);
+        #[cfg(not(unix))]
+        let git_pid_alive: Option<bool> = None;
+        assert!(
+            collected.contains("nw2-git-ok"),
+            "session_id={session_id} pid={git_pid:?} pid_alive={git_pid_alive:?} \
+             last_chunk={last_chunk} collected={collected}"
+        );
 
         let durable = call(
             "herdr_exec",
@@ -37955,13 +37970,17 @@ mod durable_client_request_tests {
         );
         assert_eq!(plain_exec["ok"], true, "{plain_exec}");
         let plain_sid = plain_exec["session_id"].as_str().unwrap().to_owned();
+        let plain_pid = plain_exec["pid"].as_u64();
         let mut plain_out = String::new();
-        for _ in 0..50 {
+        let mut plain_last_chunk = json!(null);
+        let plain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < plain_deadline {
             let chunk = call(
                 "herdr_exec_read",
                 json!({"session_id": plain_sid, "stream": "stdout", "offset": 0}),
             );
             assert_eq!(chunk["ok"], true, "{chunk}");
+            plain_last_chunk = chunk.clone();
             if let Some(text) = chunk["text"].as_str() {
                 plain_out.push_str(text);
             }
@@ -37970,7 +37989,16 @@ mod durable_client_request_tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(plain_out.contains("nw2-plain-ok"), "{plain_out}");
+        #[cfg(unix)]
+        let plain_pid_alive =
+            plain_pid.map(|pid| unsafe { libc::kill(pid as libc::pid_t, 0) } == 0);
+        #[cfg(not(unix))]
+        let plain_pid_alive: Option<bool> = None;
+        assert!(
+            plain_out.contains("nw2-plain-ok"),
+            "session_id={plain_sid} pid={plain_pid:?} pid_alive={plain_pid_alive:?} \
+             last_chunk={plain_last_chunk} collected={plain_out}"
+        );
 
         let plain_git = call(
             "herdr_git",

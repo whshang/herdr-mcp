@@ -9448,11 +9448,16 @@ mod pairing_via_relay_tests {
         }
     }
 
-    fn closed_loopback_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        port
+    /// A port that is dead by construction: below the Linux (32768+) and macOS
+    /// (49152+) ephemeral allocation ranges, so no auto-assigned test server
+    /// can ever occupy it, and no fixture ever binds it. Probe-bind-release
+    /// ephemeral ports race every parallel test binary on the machine: another
+    /// `TcpListener::bind("127.0.0.1:0")` can land on the just-released port
+    /// before the client connects, silently turning a "must be unreachable"
+    /// fixture into a live server (and hanging TLS preflights on a peer that
+    /// accepts but never answers).
+    fn dead_loopback_port() -> u16 {
+        25601
     }
 
     #[derive(Clone, Copy)]
@@ -9879,9 +9884,9 @@ mod pairing_via_relay_tests {
 
         // Block ONLY client -> fake-Edge by pointing client pairing origin at a closed port,
         // while fake-Relay's static allowlist forwards "edge.test" to the live fake-Edge port.
-        let blocked_edge_port = closed_loopback_port();
+        let blocked_edge_port = dead_loopback_port();
         let canonical_blocked_origin = format!("https://edge.test:{blocked_edge_port}");
-        let dead_relay_port = closed_loopback_port();
+        let dead_relay_port = dead_loopback_port();
         let relays = vec![
             crate::link::ladder::RelayEndpoint {
                 id: "deno".to_owned(),
@@ -10064,7 +10069,7 @@ mod pairing_via_relay_tests {
             },
         ];
         let opts = test_client_options(&pki.ca_pem);
-        let blocked_origin = format!("https://edge.test:{}", closed_loopback_port());
+        let blocked_origin = format!("https://edge.test:{}", dead_loopback_port());
         let direct_origin = format!("https://edge.test:{}", edge_server.port);
 
         // (a) No flag -> no relay.
@@ -10166,7 +10171,7 @@ mod pairing_via_relay_tests {
         // (e) Relay explicit not_sent classifications (403 unmapped, 429 rate-limited, 502 unreachable before send).
         edge_state.reset(FakeEdgeMode::Healthy);
         relay1_state.reset(FakeRelayMode::Forward);
-        let unmapped_origin = format!("https://unmapped.test:{}", closed_loopback_port());
+        let unmapped_origin = format!("https://unmapped.test:{}", dead_loopback_port());
         let err = consume_pairing_with_options(
             &unmapped_origin,
             TEST_PAIRING_ID,
@@ -11280,7 +11285,7 @@ mod pairing_via_relay_tests {
             relay_state.clone(),
         );
 
-        let blocked_origin = format!("https://edge.test:{}", closed_loopback_port());
+        let blocked_origin = format!("https://edge.test:{}", dead_loopback_port());
         let pairing_address = format!("{blocked_origin}/pair#{TEST_PAIRING_ID}");
         let relays = vec![crate::link::ladder::RelayEndpoint {
             id: "deno".to_owned(),
@@ -11441,7 +11446,7 @@ mod pairing_via_relay_tests {
             relay_state.clone(),
         );
 
-        let blocked_origin = format!("https://edge.test:{}", closed_loopback_port());
+        let blocked_origin = format!("https://edge.test:{}", dead_loopback_port());
         let relays = vec![crate::link::ladder::RelayEndpoint {
             id: "deno".to_owned(),
             url: format!("wss://relay.test:{}/v1", relay_server.port),
@@ -11736,7 +11741,7 @@ mod pairing_via_relay_tests {
             relay_state.clone(),
         );
 
-        let blocked_origin = format!("https://edge.test:{}", closed_loopback_port());
+        let blocked_origin = format!("https://edge.test:{}", dead_loopback_port());
         let relays = vec![crate::link::ladder::RelayEndpoint {
             id: "deno".to_owned(),
             url: format!("wss://relay.test:{}/v1", relay_server.port),
@@ -13803,7 +13808,7 @@ mod pairing_via_relay_tests {
             Some(json!("https://Herdr-Edge-Test.acct.workers.dev/"));
         let edge_server = start_fake_edge(pki.server_config("edge.test"), edge_state.clone());
 
-        let closed_port = closed_loopback_port();
+        let closed_port = dead_loopback_port();
         let blocked_origin = format!("https://edge.test:{closed_port}");
         let direct_origin = format!("https://edge.test:{}", edge_server.port);
         let relay_state = FakeRelayState::new("edge.test", direct_origin.clone());
@@ -14071,7 +14076,7 @@ mod pairing_via_relay_tests {
         let edge_state = FakeEdgeState::new(FakeEdgeMode::Healthy);
         let edge_server = start_fake_edge(pki.server_config("edge.test"), edge_state.clone());
 
-        let closed_port = closed_loopback_port();
+        let closed_port = dead_loopback_port();
         let blocked_origin = format!("https://edge.test:{closed_port}");
         let direct_origin = format!("https://edge.test:{}", edge_server.port);
         let relay_state = FakeRelayState::new("edge.test", direct_origin.clone());

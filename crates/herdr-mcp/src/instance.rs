@@ -162,18 +162,19 @@ impl InstanceId {
 
     /// Default loopback port for this instance.
     /// Named instances use a stable port in `8800..=8999` so they never take `8772`.
+    /// An explicit `HERDR_MCP_PORT` overrides either default; isolated test
+    /// fixtures use it to hand the kernel-assigned ephemeral port down to
+    /// service-manager child processes that recompute the port from scratch.
     pub fn default_port(&self) -> u16 {
-        if self.is_default() {
-            match env::var("HERDR_MCP_PORT") {
-                Ok(value) if !value.is_empty() => {
-                    if let Ok(port) = value.parse::<u16>()
-                        && port > 0
-                    {
-                        return port;
-                    }
+        match env::var("HERDR_MCP_PORT") {
+            Ok(value) if !value.is_empty() => {
+                if let Ok(port) = value.parse::<u16>()
+                    && port > 0
+                {
+                    return port;
                 }
-                _ => {}
             }
+            _ => {}
         }
         match &self.name {
             None => DEFAULT_RUNTIME_PORT,
