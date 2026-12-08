@@ -211,7 +211,7 @@ const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
         core: VerbSupport::Write("delivered"),
         tui: VerbSupport::Unsupported,
         tmux: VerbSupport::Write("delivered"),
-        rex: VerbSupport::Unsupported,
+        rex: VerbSupport::Write("accepted"),
         pty: VerbSupport::Write("delivered"),
     },
     TerminalVerbDescriptor {
@@ -1684,10 +1684,13 @@ fn terminal_write_call_inner(
             }
         }
         Ok(SingleRoute::Rex(_)) => {
-            if !matches!(method, TERMINAL_SEND_METHOD | TERMINAL_KEYS_METHOD) {
+            if !matches!(
+                method,
+                TERMINAL_SEND_METHOD | TERMINAL_KEYS_METHOD | TERMINAL_KILL_METHOD
+            ) {
                 return terminal_write_refusal(method);
             }
-            if is_remote_caller && method == TERMINAL_KEYS_METHOD {
+            if is_remote_caller && matches!(method, TERMINAL_KEYS_METHOD | TERMINAL_KILL_METHOD) {
                 return terminal_remote_caller_refusal(method);
             }
             // Rex writes require an explicit `backend_instance` selector so
@@ -1695,10 +1698,16 @@ fn terminal_write_call_inner(
             let explicit_alias = match optional_endpoint_alias(object, "backend_instance") {
                 Ok(Some(alias)) => alias,
                 Ok(None) => {
-                    let msg = if method == TERMINAL_SEND_METHOD {
-                        "herdr_mcp.terminal.send on Rex is unconditional (no 'if' equivalent) and requires an explicit 'backend_instance' selector"
-                    } else {
-                        "herdr_mcp.terminal.keys on Rex requires an explicit 'backend_instance' selector"
+                    let msg = match method {
+                        TERMINAL_SEND_METHOD => {
+                            "herdr_mcp.terminal.send on Rex is unconditional (no 'if' equivalent) and requires an explicit 'backend_instance' selector"
+                        }
+                        TERMINAL_KILL_METHOD => {
+                            "herdr_mcp.terminal.kill on Rex requires an explicit 'backend_instance' selector"
+                        }
+                        _ => {
+                            "herdr_mcp.terminal.keys on Rex requires an explicit 'backend_instance' selector"
+                        }
                     };
                     return rex_terminal::RexWriteError::not_sent("invalid_params", msg)
                         .into_json(method);
@@ -1721,6 +1730,7 @@ fn terminal_write_call_inner(
             match method {
                 TERMINAL_SEND_METHOD => rex_terminal::handle_send(&endpoint, object, deadline),
                 TERMINAL_KEYS_METHOD => rex_terminal::handle_keys(&endpoint, object, deadline),
+                TERMINAL_KILL_METHOD => rex_terminal::handle_kill(&endpoint, object, deadline),
                 _ => terminal_write_refusal(method),
             }
         }
@@ -1838,7 +1848,7 @@ pub fn terminal_write_refusal(method: &str) -> Value {
         "fallback_allowed": false,
         "delivery_state": "not_delivered",
         "retryable": false,
-        "message": format!("terminal writes are open only for runtime-created Core terminals (terminal.run/send/keys/kill), Rex blocks (terminal.run/send/keys), and tmux panes (terminal.run/send/keys/kill) bound to a durable creation receipt; refusing '{sanitized}'. Other backends and write verbs (kill on Rex/TUI, input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
+        "message": format!("terminal writes are open only for runtime-created Core terminals (terminal.run/send/keys/kill), Rex blocks (terminal.run/send/keys/kill), and tmux panes (terminal.run/send/keys/kill) bound to a durable creation receipt; refusing '{sanitized}'. Other backends and write verbs (kill on TUI, input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
         "incomplete": false,
         "deadline_exceeded": false,
         "capabilities": capabilities_json(),
@@ -9331,12 +9341,15 @@ mod tests {
         owned_block_id: String,
         owned_placement: String,
         owned_created: bool,
+        owned_closed: bool,
         omit_shell_creator: bool,
         drop_on_create: bool,
         drop_on_write: bool,
         bad_request_on_write: bool,
         drop_on_key_frame: Option<usize>,
         not_found_on_key_frame: Option<usize>,
+        drop_on_close: bool,
+        close_calls: usize,
         write_calls: usize,
         paste_calls: usize,
         key_calls: usize,
@@ -9358,12 +9371,15 @@ mod tests {
                 owned_block_id: "block:01b50000-0000-7000-8000-000000000002".to_owned(),
                 owned_placement: "placed".to_owned(),
                 owned_created: false,
+                owned_closed: false,
                 omit_shell_creator: false,
                 drop_on_create: false,
                 drop_on_write: false,
                 bad_request_on_write: false,
                 drop_on_key_frame: None,
                 not_found_on_key_frame: None,
+                drop_on_close: false,
+                close_calls: 0,
                 write_calls: 0,
                 paste_calls: 0,
                 key_calls: 0,
@@ -9493,7 +9509,7 @@ mod tests {
                                 "placement": "placed",
                                 "window_id": "window:01b50000-0000-7000-8000-000000000001",
                             })];
-                            if st.owned_created {
+                            if st.owned_created && !st.owned_closed {
                                 blocks.push(json!({
                                     "block_id": st.owned_block_id,
                                     "label": "owned-label",
@@ -9509,6 +9525,37 @@ mod tests {
                                 }));
                             }
                             Responder::payload(json!({ "blocks": blocks }))
+                        }
+                        "block.close" => {
+                            st.close_calls += 1;
+                            let target_block = payload.get("block_id").and_then(Value::as_str);
+                            if !st.owned_created
+                                || st.owned_closed
+                                || target_block != Some(st.owned_block_id.as_str())
+                            {
+                                return Responder::error(
+                                    "not_found",
+                                    404,
+                                    format!("block not found: {}", target_block.unwrap_or("<missing>")),
+                                );
+                            }
+                            if payload.get("undoable") != Some(&json!(false))
+                                || payload.get("keep_last") != Some(&json!(true))
+                            {
+                                return Responder::error(
+                                    "bad_request",
+                                    400,
+                                    "block.close must use undoable:false and keep_last:true",
+                                );
+                            }
+                            st.owned_closed = true;
+                            if st.drop_on_close {
+                                return Responder::DropConnection;
+                            }
+                            Responder::payload(json!({
+                                "block_id": st.owned_block_id,
+                                "revision": 7,
+                            }))
                         }
                         "block.method" => {
                             let block_method =
@@ -9911,9 +9958,8 @@ mod tests {
             assert_eq!(refusal["code"], json!(expected), "{label}: {refusal}");
         }
 
-        // 6. Catalog capability is per endpoint: a tmux endpoint advertises
-        //    keys/kill, a Rex-only registry never does, and a reserved alias
-        //    cannot make a verb look servable.
+        // 6. Catalog capability is per endpoint: tmux and Rex both advertise
+        //    keys/kill, and a reserved alias cannot make a verb look servable.
         let mut rex_only = admitted.read_only_config().unwrap().terminals;
         assert!(crate::runtime_adapter::none_terminal_method_servable(
             TERMINAL_SEND_METHOD,
@@ -9923,7 +9969,7 @@ mod tests {
             TERMINAL_KEYS_METHOD,
             Some(&rex_only)
         ));
-        assert!(!crate::runtime_adapter::none_terminal_method_servable(
+        assert!(crate::runtime_adapter::none_terminal_method_servable(
             TERMINAL_KILL_METHOD,
             Some(&rex_only)
         ));
@@ -10231,17 +10277,23 @@ mod tests {
         assert_eq!(esc_text["code"], json!("invalid_params"));
         assert_eq!(esc_text["receipt_state"], json!("not_sent"));
 
-        let rex_kill = terminal_namespace_call(
+        let rex_kill_no_instance = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_KILL_METHOD,
             &json!({
-                "backend_instance": "rex-work",
                 "terminal_ref": terminal_ref,
             }),
         );
-        assert_eq!(rex_kill["ok"], json!(false), "{rex_kill}");
-        assert_eq!(rex_kill["code"], json!("write_refused"));
-        assert_eq!(rex_kill["delivery_state"], json!("not_delivered"));
+        assert_eq!(
+            rex_kill_no_instance["ok"],
+            json!(false),
+            "{rex_kill_no_instance}"
+        );
+        assert_eq!(rex_kill_no_instance["code"], json!("invalid_params"));
+        assert_eq!(
+            rex_kill_no_instance["delivery_state"],
+            json!("not_delivered")
+        );
 
         {
             let _ro_on = crate::test_env::readonly(true);
@@ -14445,6 +14497,270 @@ mod tests {
             partial_replay["code"],
             json!("delivery_unknown"),
             "{partial_replay}"
+        );
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r15_par3_rex_kill_main_path_close_ack_accepted_observed_and_not_replayed() {
+        use std::sync::{Arc, Mutex};
+
+        let _env_guard = crate::test_env::lock();
+        let state = Arc::new(Mutex::new(B5MockRexState::new()));
+        let server = b5_start_stateful_mock_rex(Arc::clone(&state)).await;
+        let (root, admitted, state_dir, work_dir) = b5_setup_env(
+            "par3-kill-main",
+            "rex-work",
+            &server.socket_path,
+            crate::config::RuntimeBackend::Tui,
+        );
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let store = Arc::new(Mutex::new(
+            crate::state_store::StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        let client = crate::herdr::HerdrClient::detached();
+        let cache = crate::state_cache::EventCache::detached();
+        let exec = crate::exec_sessions::ExecRegistry::new(root.join("exec")).unwrap();
+        let prompt = crate::prompt::PromptRegistry::with_store_only(Arc::clone(&store));
+        let skill = crate::skill::SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let ctx = mp3a_make_context(
+            &admitted,
+            &store,
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &backend,
+            "dev_par3_kill_main",
+        );
+
+        let created = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_RUN_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "argv": ["/bin/sh", "-c", "sleep 5"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            Some("par3-kill-run-1"),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let terminal_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+
+        let kill = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+            }),
+            Some("par3-kill-1"),
+        );
+        assert_eq!(kill["ok"], json!(false), "{kill}");
+        assert_eq!(kill["code"], json!("delivery_accepted"), "{kill}");
+        assert_eq!(kill["delivery_state"], json!("accepted"), "{kill}");
+        assert_eq!(kill["receipt_state"], json!("accepted"), "{kill}");
+        assert_eq!(kill["retryable"], json!(false), "{kill}");
+        assert_eq!(kill["close_ack"]["revision"], json!(7), "{kill}");
+        assert_eq!(
+            kill["post_close_observation"]["state"],
+            json!("target_absent_siblings_unchanged"),
+            "{kill}"
+        );
+        assert_eq!(
+            kill["post_close_observation"]["target_present"],
+            json!(false),
+            "{kill}"
+        );
+        assert_eq!(
+            kill["post_close_observation"]["siblings_unchanged"],
+            json!(true),
+            "{kill}"
+        );
+        assert_eq!(
+            kill["post_close_observation"]["program_exit_proven"],
+            json!(false),
+            "{kill}"
+        );
+        assert_eq!(state.lock().unwrap().close_calls, 1);
+
+        let frames_before_replay = server.received.lock().unwrap().len();
+        let replay = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+            }),
+            Some("par3-kill-1"),
+        );
+        assert_eq!(server.received.lock().unwrap().len(), frames_before_replay);
+        assert_eq!(replay["delivery_state"], json!("accepted"), "{replay}");
+        assert_eq!(replay["state"], json!("accepted"), "{replay}");
+        assert_eq!(replay["deduplicated"], json!(true), "{replay}");
+
+        let new_key = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+            }),
+            Some("par3-kill-2"),
+        );
+        assert_eq!(server.received.lock().unwrap().len(), frames_before_replay);
+        assert_eq!(new_key["code"], json!("kill_already_accepted"), "{new_key}");
+        assert_eq!(
+            new_key["delivery_state"],
+            json!("not_delivered"),
+            "{new_key}"
+        );
+        assert_eq!(state.lock().unwrap().close_calls, 1);
+
+        let status = mp3a_herdr_call(
+            &ctx,
+            crate::progressive_skills::REQUEST_STATUS_METHOD,
+            json!({ "client_request_id": "par3-kill-1" }),
+            None,
+        );
+        assert_eq!(status["state"], json!("accepted"), "{status}");
+        assert_eq!(status["delivery_state"], json!("accepted"), "{status}");
+
+        let listed = mp3a_herdr_call(&ctx, TERMINAL_LIST_METHOD, json!({}), None);
+        let rex_provider = listed["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["instance"] == json!("rex-work"))
+            .unwrap();
+        assert_eq!(rex_provider["capabilities"]["kill"], json!("supported"));
+        assert_eq!(
+            rex_provider["delivery_state_max"]["kill"],
+            json!("accepted")
+        );
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r15_par3_rex_kill_failure_path_dropped_close_response_unknown_and_never_reclosed() {
+        use std::sync::{Arc, Mutex};
+
+        let _env_guard = crate::test_env::lock();
+        let state = Arc::new(Mutex::new(B5MockRexState::new()));
+        let server = b5_start_stateful_mock_rex(Arc::clone(&state)).await;
+        let (root, admitted, state_dir, work_dir) = b5_setup_env(
+            "par3-kill-fail",
+            "rex-work",
+            &server.socket_path,
+            crate::config::RuntimeBackend::Tui,
+        );
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let store = Arc::new(Mutex::new(
+            crate::state_store::StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        let client = crate::herdr::HerdrClient::detached();
+        let cache = crate::state_cache::EventCache::detached();
+        let exec = crate::exec_sessions::ExecRegistry::new(root.join("exec")).unwrap();
+        let prompt = crate::prompt::PromptRegistry::with_store_only(Arc::clone(&store));
+        let skill = crate::skill::SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let ctx = mp3a_make_context(
+            &admitted,
+            &store,
+            &client,
+            &cache,
+            &exec,
+            &prompt,
+            &skill,
+            &backend,
+            "dev_par3_kill_fail",
+        );
+
+        let created = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_RUN_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "argv": ["/bin/sh", "-c", "sleep 5"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            Some("par3-kill-fail-run-1"),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let terminal_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+
+        state.lock().unwrap().drop_on_close = true;
+        let dropped = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+            }),
+            Some("par3-kill-drop-1"),
+        );
+        assert_eq!(dropped["ok"], json!(false), "{dropped}");
+        assert_eq!(dropped["delivery_state"], json!("unknown"), "{dropped}");
+        assert_eq!(dropped["retryable"], json!(false), "{dropped}");
+        assert_eq!(state.lock().unwrap().close_calls, 1);
+
+        let frames_before_replays = server.received.lock().unwrap().len();
+        let same_key = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+            }),
+            Some("par3-kill-drop-1"),
+        );
+        assert_eq!(server.received.lock().unwrap().len(), frames_before_replays);
+        assert_eq!(same_key["code"], json!("delivery_unknown"), "{same_key}");
+        assert_eq!(same_key["state"], json!("unknown"), "{same_key}");
+
+        let new_key = mp3a_herdr_call(
+            &ctx,
+            TERMINAL_KILL_METHOD,
+            json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+            }),
+            Some("par3-kill-drop-2"),
+        );
+        assert_eq!(server.received.lock().unwrap().len(), frames_before_replays);
+        assert_eq!(new_key["code"], json!("kill_outcome_unknown"), "{new_key}");
+        assert_eq!(new_key["delivery_state"], json!("unknown"), "{new_key}");
+        assert_eq!(state.lock().unwrap().close_calls, 1);
+
+        let status = mp3a_herdr_call(
+            &ctx,
+            crate::progressive_skills::REQUEST_STATUS_METHOD,
+            json!({ "client_request_id": "par3-kill-drop-1" }),
+            None,
+        );
+        assert_eq!(status["state"], json!("unknown"), "{status}");
+        assert_eq!(
+            status["delivery_state"],
+            json!("delivery_unknown"),
+            "{status}"
         );
 
         drop(server);
