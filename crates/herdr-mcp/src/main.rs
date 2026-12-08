@@ -423,6 +423,17 @@ fn run() -> Result<ExitCode, String> {
                 |admitted| host::run_host(port, admitted),
             )
         }
+        cli::Command::Host(cli::HostCommand::Migrate { execute, force_tcc }) => {
+            #[cfg(target_os = "macos")]
+            {
+                service_manager::run_host_migrate(execute, force_tcc)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (execute, force_tcc);
+                Err("host migrate is only supported on macOS".to_owned())
+            }
+        }
         cli::Command::Service(command) => {
             let refresh_agent_skill = matches!(
                 command,

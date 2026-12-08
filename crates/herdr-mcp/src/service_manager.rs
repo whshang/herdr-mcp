@@ -363,7 +363,7 @@ pub(crate) fn installed_service_layout(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::activate_host_update;
+pub(crate) use macos::{activate_host_update, run_host_migrate};
 
 #[cfg(target_os = "macos")]
 pub(crate) fn installed_single_host(paths: &crate::paths::RuntimePaths) -> bool {

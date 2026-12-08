@@ -106,6 +106,7 @@ pub enum NetworkCommand {
 #[derive(Debug, PartialEq, Eq)]
 pub enum HostCommand {
     Run { port: u16 },
+    Migrate { execute: bool, force_tcc: bool },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3225,32 +3226,60 @@ fn parse_candidate(args: &[String]) -> Result<Command, String> {
 
 fn parse_host(args: &[String]) -> Result<Command, String> {
     let Some((subcommand, rest)) = args.split_first() else {
-        return Err("usage: herdr-mcp host run [--port 8873]".to_owned());
+        return Err(
+            "usage: herdr-mcp host <run [--port 8873] | migrate [--dry-run | --execute [--force]]>"
+                .to_owned(),
+        );
     };
-    if subcommand != "run" {
-        return Err(format!(
-            "unknown host subcommand '{subcommand}' (expected: run)"
-        ));
-    }
-    let mut port = 8873_u16;
-    let mut index = 0;
-    while index < rest.len() {
-        match rest[index].as_str() {
-            "--port" => {
-                let value = rest
-                    .get(index + 1)
-                    .ok_or_else(|| "host run --port requires a value".to_owned())?;
-                port = value
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|value| *value > 0)
-                    .ok_or_else(|| "host run --port must be 1..65535".to_owned())?;
-                index += 2;
+    match subcommand.as_str() {
+        "run" => {
+            let mut port = 8873_u16;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--port" => {
+                        let value = rest
+                            .get(index + 1)
+                            .ok_or_else(|| "host run --port requires a value".to_owned())?;
+                        port = value
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|value| *value > 0)
+                            .ok_or_else(|| "host run --port must be 1..65535".to_owned())?;
+                        index += 2;
+                    }
+                    value => return Err(format!("unknown host run argument '{value}'")),
+                }
             }
-            value => return Err(format!("unknown host run argument '{value}'")),
+            Ok(Command::Host(HostCommand::Run { port }))
         }
+        "migrate" => {
+            let mut dry_run = false;
+            let mut execute = false;
+            let mut force_tcc = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--dry-run" => dry_run = true,
+                    "--execute" => execute = true,
+                    "--force" => force_tcc = true,
+                    value => return Err(format!("unknown host migrate argument '{value}'")),
+                }
+            }
+            if dry_run && (execute || force_tcc) {
+                return Err(
+                    "host migrate --dry-run cannot be combined with --execute or --force"
+                        .to_owned(),
+                );
+            }
+            if force_tcc && !execute {
+                return Err("host migrate --force requires --execute".to_owned());
+            }
+            Ok(Command::Host(HostCommand::Migrate { execute, force_tcc }))
+        }
+        other => Err(format!(
+            "unknown host subcommand '{other}' (expected: run, migrate)"
+        )),
     }
-    Ok(Command::Host(HostCommand::Run { port }))
 }
 
 fn parse_service(args: &[String]) -> Result<Command, String> {
@@ -6935,5 +6964,46 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_host_migrate_flags_and_rejects_conflicts() {
+        assert_eq!(
+            parse(args(&["host", "migrate"])).unwrap().command,
+            Command::Host(HostCommand::Migrate {
+                execute: false,
+                force_tcc: false,
+            })
+        );
+        assert_eq!(
+            parse(args(&["host", "migrate", "--dry-run"]))
+                .unwrap()
+                .command,
+            Command::Host(HostCommand::Migrate {
+                execute: false,
+                force_tcc: false,
+            })
+        );
+        assert_eq!(
+            parse(args(&["host", "migrate", "--execute"]))
+                .unwrap()
+                .command,
+            Command::Host(HostCommand::Migrate {
+                execute: true,
+                force_tcc: false,
+            })
+        );
+        assert_eq!(
+            parse(args(&["host", "migrate", "--execute", "--force"]))
+                .unwrap()
+                .command,
+            Command::Host(HostCommand::Migrate {
+                execute: true,
+                force_tcc: true,
+            })
+        );
+        assert!(parse(args(&["host", "migrate", "--dry-run", "--execute"])).is_err());
+        assert!(parse(args(&["host", "migrate", "--force"])).is_err());
+        assert!(parse(args(&["host", "migrate", "--unknown"])).is_err());
     }
 }
