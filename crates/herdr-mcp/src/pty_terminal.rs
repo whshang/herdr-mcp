@@ -305,14 +305,25 @@ mod unix {
     }
 
     pub(crate) fn list() -> Result<(String, String, Vec<Value>), Error> {
-        let mut slot = HOST.lock().unwrap();
-        let host = host(&mut slot)?;
-        let entries = host
-            .terminals
-            .iter()
-            .map(|(id, terminal)| metadata(host, id, &terminal.session.lock().unwrap()))
-            .collect();
-        Ok((host.identity.clone(), host.generation.clone(), entries))
+        let (identity, generation, mut entries) = {
+            let mut slot = HOST.lock().unwrap();
+            let host = host(&mut slot)?;
+            let entries: Vec<Value> = host
+                .terminals
+                .iter()
+                .map(|(id, terminal)| metadata(host, id, &terminal.session.lock().unwrap()))
+                .collect();
+            (host.identity.clone(), host.generation.clone(), entries)
+        };
+        if !entries.is_empty() {
+            let store = crate::core_terminal::open_default_state_store()
+                .map_err(|error| Error::new("state_store_unavailable", error))?;
+            for entry in &mut entries {
+                crate::terminal_metadata::apply_label_projection(&store, entry)
+                    .map_err(|error| Error::new("state_store_unavailable", error))?;
+            }
+        }
+        Ok((identity, generation, entries))
     }
 
     pub(crate) fn endpoint() -> Result<(String, String), Error> {
@@ -379,15 +390,18 @@ mod unix {
             Error::new("invalid_params", "PTY target or terminal_ref is required")
         })?;
         if expected.is_some_and(|expected| expected != id && expected != host.generation) {
-            return Err(Error::new("stale_target", "PTY generation does not match"));
+            return Err(Error::new(
+                "stale_generation",
+                "PTY generation does not match",
+            ));
         }
         host.terminals
             .get_key_value(id)
             .map(|(id, terminal)| (id.as_str(), terminal))
             .ok_or_else(|| {
                 Error::new(
-                    "stale_target",
-                    "PTY terminal is not in this host generation",
+                    "target_not_found",
+                    "PTY terminal is absent from the current host generation",
                 )
             })
     }
@@ -516,11 +530,10 @@ mod unix {
             let host = host(&mut slot)?;
             let (id, terminal) = resolve(host, object, false)?;
             let mut projected = metadata(host, id, &terminal.session.lock().unwrap());
-            if let Ok(store) = crate::core_terminal::open_default_state_store() {
-                let _ = crate::terminal_metadata::apply_label_projection(&store, &mut projected);
-            } else {
-                projected["label"] = Value::Null;
-            }
+            let store = crate::core_terminal::open_default_state_store()
+                .map_err(|error| Error::new("state_store_unavailable", error))?;
+            crate::terminal_metadata::apply_label_projection(&store, &mut projected)
+                .map_err(|error| Error::new("state_store_unavailable", error))?;
             Ok(projected)
         })();
         result.unwrap_or_else(|err| error(method, err))
@@ -533,9 +546,16 @@ mod unix {
         crate::tmux_terminal::reject_cross_machine(object).map_err(|err| error(method, err))?;
         let mut slot = HOST.lock().unwrap();
         let host = host(&mut slot).map_err(|err| error(method, err))?;
-        resolve(host, object, is_terminal_write_method(method))
-            .map(|_| ())
-            .map_err(|err| error(method, err))
+        match resolve(host, object, is_terminal_write_method(method)) {
+            Ok(_) => Ok(()),
+            Err(err)
+                if method == crate::progressive_skills::TERMINAL_EVENTS_METHOD
+                    && err.code == "target_not_found" =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(error(method, err)),
+        }
     }
 
     pub(crate) fn read(
@@ -772,21 +792,29 @@ mod unix {
                 })?
             };
             let _ = terminal.reader.join();
-            let _ = store.transition_operation_ledger_phase(
-                &receipt_op_id,
-                "pty_creation_receipt",
-                "rm_in_flight",
-                "rm_delivered",
-                "rm_delivered",
-                crate::mcp::mutation_lease_now_ms(),
-            );
+            if !store
+                .transition_operation_ledger_phase(
+                    &receipt_op_id,
+                    "pty_creation_receipt",
+                    "rm_in_flight",
+                    "rm_delivered",
+                    "rm_delivered",
+                    crate::mcp::mutation_lease_now_ms(),
+                )
+                .map_err(|error| Error::unknown("state_store_unavailable", error))?
+            {
+                return Err(Error::unknown(
+                    "rm_outcome_unknown",
+                    "PTY creation receipt changed state while rm was in flight",
+                ));
+            }
             let key = crate::terminal_metadata::TerminalObjectKey::from_terminal_json(&projected)
                 .ok_or_else(|| {
-                Error::new("internal_error", "PTY metadata identity is incomplete")
+                Error::unknown("internal_error", "PTY metadata identity is incomplete")
             })?;
             projected["label"] = json!(
                 crate::terminal_metadata::read_label(&store, &key)
-                    .map_err(|error| Error::new("state_store_unavailable", error))?
+                    .map_err(|error| Error::unknown("state_store_unavailable", error))?
             );
             projected["delivery_state"] = json!("delivered");
             projected["removed"] = json!(true);
@@ -1286,7 +1314,7 @@ mod tests {
         assert_eq!(replayed_rm["deduplicated"], true, "{replayed_rm}");
         assert_eq!(replayed_rm["result_summary"]["ok"], true, "{replayed_rm}");
         let stale = host.call("get", target.clone(), None, false);
-        assert_eq!(stale["code"], "stale_target", "{stale}");
+        assert_eq!(stale["code"], "target_not_found", "{stale}");
         let removed_event = host.call(
             "events",
             json!({"terminal_ref":created["terminal_ref"], "cursor":cursor}),
@@ -1352,7 +1380,7 @@ mod tests {
         assert!(
             matches!(
                 foreign["code"].as_str(),
-                Some("stale_target") | Some("invalid_target")
+                Some("target_not_found") | Some("stale_target") | Some("invalid_target")
             ),
             "{foreign}"
         );
@@ -1414,6 +1442,213 @@ mod tests {
             truncated_wait["wait"]["observation_gap"], true,
             "{truncated_wait}"
         );
+        host.stop();
+        Ok(())
+    }
+
+    fn par6_host(
+        name: &str,
+    ) -> io::Result<(
+        std::path::PathBuf,
+        crate::test_env::TempUnixSocketGuard,
+        Candidate,
+    )> {
+        let root = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let guard = crate::test_env::TempUnixSocketGuard::dir(&root);
+        std::fs::create_dir_all(root.join("config"))?;
+        std::fs::write(
+            root.join("config/config.json"),
+            r#"{"runtime":{"backend":"none"}}"#,
+        )?;
+        let host = Candidate::start(&root);
+        Ok((root, guard, host))
+    }
+
+    fn create_live(host: &Candidate, root: &Path, request: &str) -> Value {
+        let created = host.call(
+            "run",
+            json!({"backend_instance":"pty", "cwd":root, "argv":["/bin/sh", "-c", "exec /bin/sleep 30"]}),
+            Some(request),
+            false,
+        );
+        assert_eq!(created["delivery_state"], "delivered", "{created}");
+        created
+    }
+
+    fn corrupt_managed_metadata(root: &Path) {
+        let store = crate::state_store::StateStore::open(root.join("state/state.db")).unwrap();
+        assert_eq!(
+            store
+                .execute(
+                    "UPDATE operations SET result_json='not-json' WHERE kind='terminal_managed_metadata'",
+                )
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn builtin_pty_events_wrong_expected_generation_errors_without_removed_event() -> io::Result<()>
+    {
+        let (root, _guard, mut host) = par6_host("par6-d1")?;
+        let created = create_live(&host, &root, "par6-d1-create");
+        let target = json!({"terminal_ref":created["terminal_ref"]});
+        let baseline = host.call("events", target.clone(), None, false);
+        assert_eq!(baseline["ok"], true, "{baseline}");
+        let cursor = baseline["next_cursor"].as_str().unwrap().to_owned();
+
+        let wrong = host.call(
+            "events",
+            json!({"terminal_ref":created["terminal_ref"], "expected_generation":"ptygen_definitely_wrong", "cursor":cursor}),
+            None,
+            false,
+        );
+        assert_eq!(wrong["ok"], false, "{wrong}");
+        assert_eq!(wrong["code"], "stale_generation", "{wrong}");
+        assert!(wrong.get("events").is_none(), "{wrong}");
+        let live = host.call("get", target.clone(), None, false);
+        assert_eq!(live["status"], "running", "{live}");
+
+        let baseline = host.call("events", target.clone(), None, false);
+        let cursor = baseline["next_cursor"].as_str().unwrap().to_owned();
+        let after = host.call(
+            "events",
+            json!({"terminal_ref":created["terminal_ref"], "cursor":cursor}),
+            None,
+            false,
+        );
+        assert!(
+            !after["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["kind"] == "removed"),
+            "{after}"
+        );
+        host.stop();
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_pty_wait_cancellation_releases_later_waits_promptly() -> io::Result<()> {
+        use std::io::Write as _;
+
+        let (root, _guard, mut host) = par6_host("par6-d2")?;
+        let created = create_live(&host, &root, "par6-d2-create");
+        let terminal_ref = created["terminal_ref"].as_str().unwrap();
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"herdr_call","arguments":{
+            "method":"herdr_mcp.terminal.wait",
+            "params":{"terminal_ref":terminal_ref,"text":"never-present","timeout_ms":1000}
+        }}}).to_string();
+        let addr = host.url.strip_prefix("http://").unwrap();
+        let mut stream = std::net::TcpStream::connect(addr)?;
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {FIXTURE_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )?;
+        stream.flush()?;
+        thread::sleep(Duration::from_millis(150));
+        drop(stream);
+
+        let started = Instant::now();
+        let second = host.call(
+            "wait",
+            json!({"terminal_ref":terminal_ref, "text":"never-present", "timeout_ms":50}),
+            None,
+            false,
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(second["wait"]["outcome"], "checkpoint", "{second}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "cancelled wait still blocked a later wait for {elapsed:?}: {second}"
+        );
+        host.stop();
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_pty_label_metadata_corruption_is_explicit_gap_not_label_change() -> io::Result<()> {
+        let (root, _guard, mut host) = par6_host("par6-d3")?;
+        let created = create_live(&host, &root, "par6-d3-create");
+        let terminal_ref = created["terminal_ref"].as_str().unwrap();
+        let labeled = host.call(
+            "label",
+            json!({"terminal_ref":terminal_ref, "label":"probe-label"}),
+            Some("par6-d3-label"),
+            false,
+        );
+        assert_eq!(labeled["delivery_state"], "delivered", "{labeled}");
+        let baseline = host.call("events", json!({"terminal_ref":terminal_ref}), None, false);
+        let cursor = baseline["next_cursor"].as_str().unwrap().to_owned();
+        corrupt_managed_metadata(&root);
+
+        let get = host.call("get", json!({"terminal_ref":terminal_ref}), None, false);
+        assert_eq!(get["ok"], false, "{get}");
+        assert_eq!(get["code"], "state_store_unavailable", "{get}");
+        let list = host.call("list", json!({"backend_instance":"pty"}), None, false);
+        assert_eq!(list["ok"], false, "{list}");
+        assert_eq!(list["code"], "state_store_unavailable", "{list}");
+        let events = host.call(
+            "events",
+            json!({"terminal_ref":terminal_ref, "cursor":cursor}),
+            None,
+            false,
+        );
+        assert_eq!(events["ok"], true, "{events}");
+        assert_eq!(events["observation_gap"], true, "{events}");
+        let kinds: Vec<_> = events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|event| event["kind"].as_str())
+            .collect();
+        assert!(kinds.contains(&"observation_gap"), "{events}");
+        assert!(!kinds.contains(&"label_changed"), "{events}");
+        host.stop();
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_pty_rm_post_removal_metadata_error_is_delivery_unknown() -> io::Result<()> {
+        let (root, _guard, mut host) = par6_host("par6-d4")?;
+        let created = host.call(
+            "run",
+            json!({"backend_instance":"pty", "cwd":root, "argv":["/bin/sh", "-c", "exit 0"]}),
+            Some("par6-d4-create"),
+            false,
+        );
+        assert_eq!(created["delivery_state"], "delivered", "{created}");
+        let terminal_ref = created["terminal_ref"].as_str().unwrap();
+        let labeled = host.call(
+            "label",
+            json!({"terminal_ref":terminal_ref, "label":"probe-label"}),
+            Some("par6-d4-label"),
+            false,
+        );
+        assert_eq!(labeled["delivery_state"], "delivered", "{labeled}");
+        let exited = host.call(
+            "wait",
+            json!({"terminal_ref":terminal_ref, "state":"exited", "timeout_ms":1000}),
+            None,
+            false,
+        );
+        assert_eq!(exited["wait"]["outcome"], "state_reached", "{exited}");
+        corrupt_managed_metadata(&root);
+
+        let rm = host.call(
+            "rm",
+            json!({"terminal_ref":terminal_ref}),
+            Some("par6-d4-rm"),
+            false,
+        );
+        assert_eq!(rm["ok"], false, "{rm}");
+        assert_eq!(rm["code"], "state_store_unavailable", "{rm}");
+        assert_eq!(rm["delivery_state"], "unknown", "{rm}");
+        let after = host.call("get", json!({"terminal_ref":terminal_ref}), None, false);
+        assert_eq!(after["code"], "target_not_found", "{after}");
         host.stop();
         Ok(())
     }

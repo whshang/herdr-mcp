@@ -39,6 +39,7 @@ fn ledger_context<'a>(
         trusted_local_ipc: true,
         caller_transport_is_relay: false,
         wire_request_id: None,
+        request_cancellation: None,
     }
 }
 

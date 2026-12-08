@@ -219,6 +219,7 @@ fn selection_drift_uses_admitted_backend_and_socket() {
         trusted_local_ipc: true,
         caller_transport_is_relay: false,
         wire_request_id: None,
+        request_cancellation: None,
     };
 
     for preflight in [false, true] {
@@ -543,6 +544,7 @@ fn terminal_candidate_diagnostic_is_opt_in_and_local_only() {
         trusted_local_ipc: true,
         caller_transport_is_relay: false,
         wire_request_id: None,
+        request_cancellation: None,
     };
 
     // Default-path candidates: a silent tmux socket and a full-behavior Rex mock.

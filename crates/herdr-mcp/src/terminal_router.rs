@@ -28,6 +28,7 @@
 //!   before any endpoint is touched. Cross-machine routing is issue #1122 scope, not this slice.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1354,6 +1355,7 @@ fn terminal_readonly_call_for_caller(
     method: &str,
     params: &Value,
     is_remote_caller: bool,
+    request_cancellation: Option<&AtomicBool>,
 ) -> Value {
     let config = match load_config(admitted_config) {
         Ok(config) => config,
@@ -1381,19 +1383,23 @@ fn terminal_readonly_call_for_caller(
         )
     };
     if !is_remote_caller {
-        return terminal_readonly_call_with_builtins(
+        return terminal_readonly_call_with_access_and_options(
             &config.terminals,
             &core_config,
             &tui_config,
+            TerminalReadAccess::LoopbackUnrestricted,
             method,
             params,
+            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+            None,
+            request_cancellation,
         );
     }
     let allowlist = match RemoteTerminalAllowlist::from_config(&config.terminals) {
         Ok(allowlist) => allowlist,
         Err(error) => return router_error_json(method, "config_load_failed", error),
     };
-    terminal_readonly_call_with_access_and_deadline(
+    terminal_readonly_call_with_access_and_options(
         &config.terminals,
         &core_config,
         &tui_config,
@@ -1401,6 +1407,8 @@ fn terminal_readonly_call_for_caller(
         method,
         params,
         Instant::now() + TERMINAL_OVERALL_DEADLINE,
+        None,
+        request_cancellation,
     )
 }
 
@@ -1440,6 +1448,24 @@ pub fn terminal_namespace_call_for_caller_with_backend(
     method: &str,
     params: &Value,
     is_remote_caller: bool,
+) -> Value {
+    terminal_namespace_call_for_caller_with_backend_and_cancellation(
+        admitted_config,
+        backend,
+        method,
+        params,
+        is_remote_caller,
+        None,
+    )
+}
+
+pub fn terminal_namespace_call_for_caller_with_backend_and_cancellation(
+    admitted_config: Option<&AdmittedBackendConfig>,
+    backend: Option<crate::config::RuntimeBackend>,
+    method: &str,
+    params: &Value,
+    is_remote_caller: bool,
+    request_cancellation: Option<&AtomicBool>,
 ) -> Value {
     if pty_terminal::selected(params) {
         if is_remote_caller {
@@ -1517,6 +1543,7 @@ pub fn terminal_namespace_call_for_caller_with_backend(
                 method,
                 params,
                 true,
+                request_cancellation,
             );
         }
         if crate::progressive_skills::is_terminal_relay_write_method(method) {
@@ -1525,7 +1552,14 @@ pub fn terminal_namespace_call_for_caller_with_backend(
         return terminal_remote_caller_refusal(method);
     }
     if crate::progressive_skills::is_terminal_readonly_method(method) {
-        return terminal_readonly_call_for_caller(admitted_config, backend, method, params, false);
+        return terminal_readonly_call_for_caller(
+            admitted_config,
+            backend,
+            method,
+            params,
+            false,
+            request_cancellation,
+        );
     }
     if crate::progressive_skills::is_terminal_write_method(method) {
         return terminal_write_call(admitted_config, backend, method, params, false);
@@ -1976,6 +2010,7 @@ pub(crate) fn terminal_readonly_call_with_core_and_deadline(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn terminal_readonly_call_with_builtins(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
@@ -1993,6 +2028,7 @@ pub(crate) fn terminal_readonly_call_with_builtins(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn terminal_readonly_call_with_builtins_and_deadline(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
@@ -2012,6 +2048,7 @@ pub(crate) fn terminal_readonly_call_with_builtins_and_deadline(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn terminal_readonly_call_with_access_and_deadline(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
@@ -2030,6 +2067,7 @@ pub(crate) fn terminal_readonly_call_with_access_and_deadline(
         params,
         deadline,
         None,
+        None,
     )
 }
 
@@ -2043,6 +2081,7 @@ fn terminal_readonly_call_with_access_and_options(
     params: &Value,
     deadline: Instant,
     tmux_bin_override: Option<&std::path::Path>,
+    request_cancellation: Option<&AtomicBool>,
 ) -> Value {
     let projected_terminals;
     let (effective_terminals, effective_core, effective_tui) = match access {
@@ -2108,6 +2147,7 @@ fn terminal_readonly_call_with_access_and_options(
             effective_tui,
             params,
             deadline,
+            request_cancellation,
         ),
         TERMINAL_EVENTS_METHOD => {
             handle_events(effective_terminals, effective_core, effective_tui, params)
@@ -3861,29 +3901,8 @@ fn handle_list_with_builtins_and_options(
     let total_count = all_panes.len();
     let truncated = upstream_truncated || total_count > limit;
     let mut returned: Vec<Value> = all_panes.into_iter().take(limit).collect();
-    let needs_managed_labels = returned
-        .iter()
-        .any(|row| row.get("backend_kind").and_then(Value::as_str) == Some("pty"));
-    if needs_managed_labels {
-        match core_terminal::open_default_state_store() {
-            Ok(metadata_store) => {
-                for row in &mut returned {
-                    if row.get("backend_kind").and_then(Value::as_str) == Some("pty") {
-                        let _ =
-                            crate::terminal_metadata::apply_label_projection(&metadata_store, row);
-                    } else {
-                        row["label"] = Value::Null;
-                    }
-                }
-            }
-            Err(_) => {
-                for row in &mut returned {
-                    row["label"] = Value::Null;
-                }
-            }
-        }
-    } else {
-        for row in &mut returned {
+    for row in &mut returned {
+        if row.get("label").is_none() {
             row["label"] = Value::Null;
         }
     }
@@ -4066,12 +4085,25 @@ fn capture_pty_observation(
     Ok((read, get))
 }
 
+fn terminal_wait_cancelled(request_cancellation: Option<&AtomicBool>) -> bool {
+    request_cancellation.is_some_and(|cancelled| cancelled.load(Ordering::SeqCst))
+}
+
+fn terminal_wait_cancelled_response(method: &str) -> Value {
+    terminal_observation_error(
+        method,
+        "request_cancelled",
+        "terminal wait was cancelled by the caller",
+    )
+}
+
 fn handle_wait(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
     tui_config: &TuiEndpointConfig,
     params: &Value,
     deadline: Instant,
+    request_cancellation: Option<&AtomicBool>,
 ) -> Value {
     let method = TERMINAL_WAIT_METHOD;
     let object = match validate_params_object(
@@ -4167,12 +4199,29 @@ fn handle_wait(
         return unsupported_observation_provider(method, "wait", &route);
     }
 
-    let _wait_serial = TERMINAL_WAIT_SERIAL.lock().unwrap();
+    if terminal_wait_cancelled(request_cancellation) {
+        return terminal_wait_cancelled_response(method);
+    }
+    let _wait_serial = loop {
+        if terminal_wait_cancelled(request_cancellation) {
+            return terminal_wait_cancelled_response(method);
+        }
+        match TERMINAL_WAIT_SERIAL.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(std::sync::TryLockError::Poisoned(err)) => break err.into_inner(),
+        }
+    };
     let started = Instant::now();
     let wait_deadline = started
         + Duration::from_millis(timeout_ms).min(deadline.saturating_duration_since(Instant::now()));
     let mut polls = 0u64;
     loop {
+        if terminal_wait_cancelled(request_cancellation) {
+            return terminal_wait_cancelled_response(method);
+        }
         polls += 1;
         let (read, get) = match capture_pty_observation(method, object, source, lines, max_bytes) {
             Ok(observed) => observed,
@@ -4315,8 +4364,14 @@ fn handle_events(
         Ok(observed) => observed,
         Err(err) => {
             let code = err.get("code").and_then(Value::as_str).unwrap_or_default();
+            if matches!(
+                code,
+                "invalid_params" | "invalid_target" | "stale_generation" | "stale_target"
+            ) {
+                return err;
+            }
             if let Some(prior) = prior.as_ref()
-                && matches!(code, "stale_target" | "target_not_found")
+                && code == "target_not_found"
             {
                 let already_removed = prior.get("removed").and_then(Value::as_bool) == Some(true);
                 let mut removed_cursor = prior.clone();
@@ -9583,6 +9638,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
         let call_body = |req: Value| -> Value {
             let resp = crate::mcp::handle(&req, &ctx).unwrap();
@@ -10479,6 +10535,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
         let call = |id: u64, tool: &str, arguments: Value| -> Value {
             let request = json!({
@@ -11137,6 +11194,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
         let call_body = |req: Value| -> Value {
             let resp = crate::mcp::handle(&req, &ctx).unwrap();
@@ -12145,6 +12203,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
         let call_mcp = |id: u64, method: &str, key: &str, params: Value| -> Value {
             let req = json!({
@@ -12645,6 +12704,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
         let req = json!({
             "jsonrpc": "2.0",
@@ -13058,6 +13118,7 @@ mod tests {
                 &json!({"target": target}),
                 Instant::now() + TERMINAL_OVERALL_DEADLINE,
                 Some(&fx.tmux_wrapper),
+                None,
             );
             assert_eq!(got["ok"], json!(true), "{target}: {got}");
             assert_eq!(got["fallback_allowed"], json!(false), "{target}: {got}");
@@ -13133,6 +13194,7 @@ mod tests {
             &json!({"terminal_ref": core_ref}),
             Instant::now() + TERMINAL_OVERALL_DEADLINE,
             Some(&fx.tmux_wrapper),
+            None,
         );
         assert_eq!(by_ref["ok"], json!(true), "{by_ref}");
         assert_eq!(by_ref["target"], json!("core:t7"), "{by_ref}");
@@ -13468,6 +13530,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         }
     }
 
@@ -14179,6 +14242,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         }
     }
 
