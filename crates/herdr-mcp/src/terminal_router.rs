@@ -268,11 +268,7 @@ const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
     },
 ];
 
-fn provider_capabilities_json(kind: TerminalBackendKind, available: bool) -> Value {
-    provider_capabilities_json_with_write(kind, available, true)
-}
-
-fn provider_capabilities_json_with_write(
+fn provider_capabilities_json(
     kind: TerminalBackendKind,
     available: bool,
     write_enabled: bool,
@@ -455,7 +451,7 @@ pub(crate) fn project_terminal_providers_summary(
                     "instance": instance,
                     "enabled": enabled,
                     "write_opt_in": write_opt_in,
-                    "capabilities": provider_capabilities_json(kind, enabled),
+                    "capabilities": provider_capabilities_json(kind, enabled, write_opt_in),
                     "delivery_state_max": provider_delivery_state_max_json(kind),
                 })
             }),
@@ -645,11 +641,7 @@ impl ProviderInventory {
                     "available": available,
                     "reason": e.reason,
                     "generation": e.generation,
-                    "capabilities": provider_capabilities_json_with_write(
-                        e.kind,
-                        available,
-                        e.write_enabled,
-                    ),
+                    "capabilities": provider_capabilities_json(e.kind, available, e.write_enabled),
                 });
                 // A PTY row reports its delivery limits only while the provider is
                 // actually available; every other provider always reports them.
@@ -4133,7 +4125,7 @@ fn handle_list_with_builtins_and_options(
                         );
                         endpoint_summaries.push(json!({"ok": true, "backend_kind":"pty", "backend_instance":"pty",
                             "endpoint_identity":identity, "endpoint_generation":generation, "terminal_count":entries.len(),
-                            "capabilities":provider_capabilities_json(K::Pty, true)}));
+                            "capabilities":provider_capabilities_json(K::Pty, true, true)}));
                         all_panes.extend(entries);
                     }
                     Err(err) => {
@@ -15738,6 +15730,53 @@ mod tests {
 
         drop(server);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tmux_summary_capabilities_follow_write_opt_in() {
+        let root = std::env::temp_dir().join(format!("herdr-mcp-summary-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config.json");
+        let mut config = Config::default();
+        config
+            .terminals
+            .tmux
+            .insert("default".to_owned(), "/tmp/tmux.sock".to_owned());
+        std::fs::write(&config_path, config.render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path.clone(),
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+        let unopted =
+            project_terminal_providers_summary(Some(&admitted), crate::config::RuntimeBackend::Tui);
+        let unopted_tmux = unopted
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["kind"] == json!("tmux"))
+            .unwrap();
+        assert_eq!(unopted_tmux["write_opt_in"], json!(false));
+        assert_eq!(unopted_tmux["capabilities"]["send"], json!("unavailable"));
+        assert_eq!(unopted_tmux["capabilities"]["keys"], json!("unavailable"));
+
+        config
+            .terminals
+            .tmux_write_opt_in
+            .insert("default".to_owned());
+        std::fs::write(&config_path, config.render()).unwrap();
+        let opted_in =
+            project_terminal_providers_summary(Some(&admitted), crate::config::RuntimeBackend::Tui);
+        let opted_in_tmux = opted_in
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["kind"] == json!("tmux"))
+            .unwrap();
+        assert_eq!(opted_in_tmux["write_opt_in"], json!(true));
+        assert_eq!(opted_in_tmux["capabilities"]["send"], json!("supported"));
+        assert_eq!(opted_in_tmux["capabilities"]["keys"], json!("supported"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
