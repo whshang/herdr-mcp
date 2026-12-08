@@ -4072,17 +4072,29 @@ fn capture_pty_observation(
     lines: usize,
     max_bytes: usize,
 ) -> Result<(Value, Value), Value> {
-    let selector = terminal_selector_object(object);
-    let mut read = pty_terminal::read(&selector, source, lines, max_bytes);
-    if read.get("ok") != Some(&json!(true)) {
-        read["method"] = json!(method);
-        return Err(read);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (object, source, lines, max_bytes);
+        return Err(unsupported_observation_provider(
+            method,
+            "read",
+            &SingleRoute::Pty,
+        ));
     }
-    let get = pty_terminal::get(method, &selector);
-    if get.get("ok") != Some(&json!(true)) {
-        return Err(get);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let selector = terminal_selector_object(object);
+        let mut read = pty_terminal::read(&selector, source, lines, max_bytes);
+        if read.get("ok") != Some(&json!(true)) {
+            read["method"] = json!(method);
+            return Err(read);
+        }
+        let get = pty_terminal::get(method, &selector);
+        if get.get("ok") != Some(&json!(true)) {
+            return Err(get);
+        }
+        Ok((read, get))
     }
-    Ok((read, get))
 }
 
 fn terminal_wait_cancelled(request_cancellation: Option<&AtomicBool>) -> bool {
