@@ -20,13 +20,13 @@ use super::{
     GITHUB_STATUS_METHOD, LOCAL_DESCRIBE_METHOD, LOCAL_LIST_METHOD, LOCAL_LOAD_METHOD,
     ORCHESTRATION_LEASE_ACQUIRE_METHOD, ORCHESTRATION_LEASE_LIST_METHOD,
     ORCHESTRATION_LEASE_RELEASE_METHOD, ORCHESTRATION_LEASE_RENEW_METHOD, PLANNING_ADVISE_METHOD,
-    REQUEST_STATUS_METHOD, TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD,
-    TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD, TERMINAL_RM_METHOD, TERMINAL_RUN_METHOD,
-    TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD, TEXT_READ_METHOD, TEXT_WRITE_METHOD,
-    VALIDATION_ADVISE_METHOD, WORK_MEMORY_APPEND_EVIDENCE_METHOD, WORK_MEMORY_APPEND_TURN_METHOD,
-    WORK_MEMORY_BIND_METHOD, WORK_MEMORY_CHECKPOINT_PUT_METHOD, WORK_MEMORY_RESUME_METHOD,
-    WORK_MEMORY_SEARCH_METHOD, WORK_PICKUP_METHOD, WORKSTATION_PREFLIGHT_METHOD,
-    X_SEARCH_POSTS_METHOD, X_THREAD_READ_METHOD,
+    REQUEST_STATUS_METHOD, TERMINAL_EVENTS_METHOD, TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD,
+    TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD, TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD,
+    TERMINAL_RM_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
+    TERMINAL_WAIT_METHOD, TEXT_READ_METHOD, TEXT_WRITE_METHOD, VALIDATION_ADVISE_METHOD,
+    WORK_MEMORY_APPEND_EVIDENCE_METHOD, WORK_MEMORY_APPEND_TURN_METHOD, WORK_MEMORY_BIND_METHOD,
+    WORK_MEMORY_CHECKPOINT_PUT_METHOD, WORK_MEMORY_RESUME_METHOD, WORK_MEMORY_SEARCH_METHOD,
+    WORK_PICKUP_METHOD, WORKSTATION_PREFLIGHT_METHOD, X_SEARCH_POSTS_METHOD, X_THREAD_READ_METHOD,
 };
 use crate::prompt::{
     AGENT_TASK_ACK_METHOD, AGENT_TASK_DISPATCH_METHOD, AGENT_TASK_INBOX_METHOD,
@@ -1433,6 +1433,69 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             }
         }),
         json!({
+            "method": TERMINAL_WAIT_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Synchronously re-read one explicit terminal object until bounded output text is observed, state='exited' is known, or timeout_ms checkpoints. This slice opens the verb only for built-in PTY; other provider pairs report unsupported_capability. Truncated/incomplete snapshots never count as a content match. No background polling task is created. fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"]},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64},
+                    "target": {"type": ["string", "null"], "maxLength": 256},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256},
+                    "text": {"type": ["string", "null"], "minLength": 1, "maxLength": 512},
+                    "state": {"type": ["string", "null"], "enum": ["exited", null]},
+                    "timeout_ms": {"type": ["integer", "null"], "minimum": 0, "maximum": 15000},
+                    "source": {"type": ["string", "null"], "enum": ["visible", "history", null]},
+                    "lines": {"type": ["integer", "null"], "minimum": 1, "maximum": 2000},
+                    "max_bytes": {"type": ["integer", "null"], "minimum": 1, "maximum": 262144}
+                },
+                "required": [],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": TERMINAL_EVENTS_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Read bounded generation-bound observation events for one explicit terminal object. Events cover baseline/state/output/label changes, removal, and explicit observation gaps; they never carry PTY body text. Cursors use the shared toc1 schema and fail closed when bound to another object. This slice opens the verb only for built-in PTY. fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"]},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64},
+                    "target": {"type": ["string", "null"], "maxLength": 256},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256},
+                    "cursor": {"type": ["string", "null"], "maxLength": 2048},
+                    "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 100}
+                },
+                "required": [],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": TERMINAL_LABEL_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "write",
+            "description": "Set or clear runtime-managed metadata label on a receipt-owned built-in PTY object. Labels are metadata only and never authorize ownership, writes, or lifecycle operations. Requires top-level client_request_id; result is delivered only after the managed metadata record is durable. Other provider pairs report write_refused/unsupported in this slice.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"]},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64},
+                    "target": {"type": ["string", "null"], "maxLength": 256},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256},
+                    "label": {"type": ["string", "null"], "minLength": 1, "maxLength": 128}
+                },
+                "required": ["label"],
+                "empty": false
+            }
+        }),
+        json!({
             "method": TERMINAL_RUN_METHOD,
             "source": "herdr_mcp_local",
             "schema_version": 1,
@@ -1535,7 +1598,7 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Remove a runtime-created Herdr Core terminal record only after the exact same endpoint/address/created_ms object is already finished. Requires a stable top-level client_request_id. A native terminal.rm ACK alone settles no higher than accepted; only a bounded terminal.get not_found reread proves deletion and settles delivered. Never implicitly kills live/unknown-state objects; repeated same-key/new-key destructive execution is refused. Loopback-only, fallback_allowed=false.",
+            "description": "Remove a runtime-created Herdr Core terminal record or built-in PTY runtime entry only after the exact object is already finished. Requires a stable top-level client_request_id. A native terminal.rm ACK alone settles no higher than accepted; only a bounded terminal.get not_found reread proves deletion and settles delivered. Never implicitly kills live/unknown-state objects; repeated same-key/new-key destructive execution is refused. Loopback-only, fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
@@ -1580,6 +1643,18 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                 }
                 TERMINAL_KILL_METHOD => {
                     "For built-in PTY, terminate the owned process group and verify the child exit. Requires a fresh terminal_ref and top-level client_request_id."
+                }
+                TERMINAL_WAIT_METHOD => {
+                    "For built-in PTY, synchronously re-read bounded history until text/state is known or timeout. Requires an explicit target or terminal_ref; no background polling task."
+                }
+                TERMINAL_EVENTS_METHOD => {
+                    "For built-in PTY, return generation-bound metadata/output/label observation events without terminal body text."
+                }
+                TERMINAL_LABEL_METHOD => {
+                    "For built-in PTY, persist a runtime-managed metadata label on a receipt-owned object. Labels never authorize."
+                }
+                TERMINAL_RM_METHOD => {
+                    "For built-in PTY, remove only an exited drained receipt-owned runtime entry and bounded in-memory history; never implicitly kills."
                 }
                 _ => continue,
             };

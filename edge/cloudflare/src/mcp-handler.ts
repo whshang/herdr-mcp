@@ -304,16 +304,24 @@ const GENERATION_SUPERSEDE_CLIENT_RETRY_AFTER_MS = 1_000;
 const TRANSIENT_EDGE_HTTP_RETRY_BACKOFF_MS = [100, 400] as const;
 const TRANSIENT_EDGE_HTTP_RETRY_AFTER_MAX_MS = 2_000;
 /**
- * Remote Link delivery is bounded; a `pane.wait_for_output` inner wait longer
- * than this would outlive the Edge request budget. Cap only an explicit,
+ * Remote Link delivery is bounded; a wait inner timeout longer than this
+ * would outlive the Edge request budget. Cap only an explicit,
  * valid numeric timeout above the budget; an absent or non-numeric timeout is
  * left untouched so the runtime still validates it and fails closed.
  */
 const REMOTE_PANE_WAIT_TIMEOUT_MS = 20_000;
+/** `terminal.wait` has a shorter runtime-owned observation budget. */
+const REMOTE_TERMINAL_WAIT_TIMEOUT_MS = 15_000;
+
+function remoteWaitTimeoutMs(method: unknown): number | null {
+  if (method === "pane.wait_for_output") return REMOTE_PANE_WAIT_TIMEOUT_MS;
+  if (method === "herdr_mcp.terminal.wait") return REMOTE_TERMINAL_WAIT_TIMEOUT_MS;
+  return null;
+}
 
 /**
- * Clamp the effective `timeout_ms` of a `pane.wait_for_output` params string
- * to `timeoutMs` by rewriting only the effective timeout value bytes in place
+ * Clamp the effective `timeout_ms` of a wait params string to `timeoutMs` by
+ * rewriting only the effective timeout value bytes in place
  * (#1119). Keys are matched by JSON *semantics* — escape sequences decode
  * before comparison, so `"timeout\u005fms"` is the same key as `"timeout_ms"`,
  * and duplicate keys follow the last-wins resolution every JSON decoder applies
@@ -358,31 +366,31 @@ function normalizeRemoteHerdrCallArgs(args: Record<string, unknown>): Normalized
   // forms once in `normalize_herdr_call_params`, so the `client_request_id`
   // fingerprint is identical across the Edge and loopback paths without the
   // Edge ever decoding the payload (which would round integers beyond 2^53
-  // and silently rewrite the caller's request). Only
-  // `pane.wait_for_output`'s Edge-budget clamp rewrites anything, and only
-  // the timeout value bytes themselves.
-  if (args.method !== "pane.wait_for_output") return { ok: true, args };
+  // and silently rewrite the caller's request). Only wait verbs' Edge-budget
+  // clamp rewrites anything, and only the timeout value bytes themselves.
+  const waitTimeoutMs = remoteWaitTimeoutMs(args.method);
+  if (waitTimeoutMs === null) return { ok: true, args };
   if (isRecord(args.params)) {
     const requested = args.params.timeout_ms;
     if (typeof requested !== "number" || !Number.isFinite(requested)
-      || requested <= REMOTE_PANE_WAIT_TIMEOUT_MS) return { ok: true, args };
+      || requested <= waitTimeoutMs) return { ok: true, args };
     return {
       ok: true,
       args: {
         ...args,
-        params: { ...args.params, timeout_ms: REMOTE_PANE_WAIT_TIMEOUT_MS },
+        params: { ...args.params, timeout_ms: waitTimeoutMs },
       },
     };
   }
   if (typeof args.params !== "string") return { ok: true, args };
-  const clamped = clampTimeoutMsInParamsText(args.params, REMOTE_PANE_WAIT_TIMEOUT_MS);
+  const clamped = clampTimeoutMsInParamsText(args.params, waitTimeoutMs);
   if (clamped === null) {
     // A needed clamp could not be applied without reserializing the payload
     // (which rounds integers beyond 2^53). Never send data the caller did not
     // write: refuse here, before anything is delivered.
     return {
       ok: false,
-      reason: "pane.wait_for_output params exceed the Edge wait budget and could not be clamped losslessly; resubmit with timeout_ms of at most 20000 or as object params",
+      reason: `${String(args.method)} params exceed the Edge wait budget and could not be clamped losslessly; resubmit with timeout_ms of at most ${waitTimeoutMs} or as object params`,
     };
   }
   if (clamped === args.params) return { ok: true, args };

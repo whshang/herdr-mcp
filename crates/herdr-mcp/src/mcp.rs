@@ -1719,6 +1719,7 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
             crate::progressive_skills::TERMINAL_GET_METHOD
                 | crate::progressive_skills::TERMINAL_READ_METHOD
                 | crate::progressive_skills::TERMINAL_SEARCH_METHOD
+                | crate::progressive_skills::TERMINAL_WAIT_METHOD
                 | crate::progressive_skills::TERMINAL_SEND_METHOD
                 | crate::progressive_skills::TERMINAL_KEYS_METHOD
                 | crate::progressive_skills::TERMINAL_KILL_METHOD
@@ -2180,6 +2181,8 @@ pub(crate) fn is_read_only_client_request_method(method: &str) -> bool {
             | skills::TERMINAL_GET_METHOD
             | skills::TERMINAL_READ_METHOD
             | skills::TERMINAL_SEARCH_METHOD
+            | skills::TERMINAL_WAIT_METHOD
+            | skills::TERMINAL_EVENTS_METHOD
     )
 }
 
