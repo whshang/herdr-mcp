@@ -2357,7 +2357,7 @@ mod tests {
         // lock (e.g. runtime_adapter's herdr-core fixtures), so this test must
         // serialize on the same lock or its `home` bad-root verdict flips when
         // HOME transiently points elsewhere.
-        let _guard = crate::test_env::lock();
+        let _env_guard = crate::test_env::lock();
         let base = temp_dir();
         let file_path = base.join("not-a-dir.txt");
         let ssh_dir = base.join(".ssh");
