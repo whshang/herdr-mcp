@@ -82,6 +82,7 @@ const SEARCH_LINE_EXCERPT_MAX_BYTES: usize = 512;
 static TERMINAL_WAIT_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Bounded pool for rex endpoint fan-out: parallel enough for realistic
 /// registries, small enough to never pressure a 16GB developer machine.
+#[cfg_attr(not(unix), allow(dead_code))]
 const REX_FANOUT_MAX_THREADS: usize = 8;
 
 fn capabilities_json() -> Value {
@@ -2392,6 +2393,7 @@ pub(crate) fn terminal_readonly_call_with_deadline(
 }
 
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn terminal_readonly_call_with_core(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
@@ -2426,7 +2428,7 @@ pub(crate) fn terminal_readonly_call_with_core_and_deadline(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn terminal_readonly_call_with_builtins(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
@@ -3324,6 +3326,7 @@ fn discriminate_single_route(
 // ---------------------------------------------------------------------------
 
 /// One rex endpoint job outcome inside the fanout bridge.
+#[cfg_attr(not(unix), allow(dead_code))]
 enum RexOutcome {
     /// The rex adapter answered with a typed error.
     Adapter(rex_terminal::RexError),
@@ -3475,7 +3478,7 @@ fn run_rex_single(
     #[cfg(not(unix))]
     {
         let _ = (endpoint, operation, params, budget, method, allowed_objects);
-        return rex_unsupported_json();
+        rex_unsupported_json()
     }
     #[cfg(unix)]
     {
@@ -3523,7 +3526,7 @@ fn run_rex_get_single(
     #[cfg(not(unix))]
     {
         let _ = (endpoint, params, budget, method, allowed_objects);
-        return rex_unsupported_json();
+        rex_unsupported_json()
     }
     #[cfg(unix)]
     {
@@ -3605,6 +3608,7 @@ fn remaining_budget(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn params_without_machine(object: &Map<String, Value>) -> Value {
     let mut clone = object.clone();
     clone.remove("machine");
@@ -3689,6 +3693,7 @@ fn handle_list(
 }
 
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 fn handle_list_with_resolver(
     terminals: &TerminalsConfig,
     params: &Value,
@@ -3865,7 +3870,6 @@ fn handle_list_with_builtins_and_options(
         socket_path: String,
     }
     let mut rex_jobs: Vec<RexJob> = Vec::new();
-    let rex_params = params_without_machine(object);
 
     for endpoint in &selected_endpoints {
         match endpoint {
@@ -4187,6 +4191,7 @@ fn handle_list_with_builtins_and_options(
     // Run rex endpoint fan-out: one confined runtime thread per endpoint.
     #[cfg(unix)]
     {
+        let rex_params = params_without_machine(object);
         let mut remaining: Vec<(String, String)> = rex_jobs
             .iter()
             .map(|job| (job.alias.clone(), job.socket_path.clone()))
@@ -5744,6 +5749,7 @@ fn handle_search_aggregate(
 }
 
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn handle_search_aggregate_with_resolver(
     terminals: &TerminalsConfig,
@@ -6010,6 +6016,7 @@ fn handle_search_aggregate_with_builtins_and_options(
     let mut truncated_panes = 0usize;
     let mut seen_pane_keys: BTreeSet<(String, String)> = BTreeSet::new();
 
+    #[cfg(unix)]
     let mut tmux_consumed_panes = 0usize;
     for (probe, pane) in targets {
         // Extra guard: never search the same real (endpoint_identity, %pane_id) twice.
@@ -6029,7 +6036,10 @@ fn handle_search_aggregate_with_builtins_and_options(
             break;
         }
         searched_panes += 1;
-        tmux_consumed_panes += 1;
+        #[cfg(unix)]
+        {
+            tmux_consumed_panes += 1;
+        }
         let tmux_bin = match tmux_bin
             .as_ref()
             .expect("tmux resolution recorded when needed")
@@ -6340,6 +6350,10 @@ mod tests {
     use crate::tmux_terminal::TmuxError;
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "asserts Unix tmux deadline path; Windows returns tmux_unsupported_platform (follow-up: add Windows-specific expectation)"
+    )]
     fn unregistered_and_cross_machine_requests_fail_closed_with_tmux_metadata() {
         let empty = TerminalsConfig::default();
 
@@ -15977,10 +15991,10 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let config_path = root.join("config.json");
         let mut config = Config::default();
-        config
-            .terminals
-            .tmux
-            .insert("default".to_owned(), "/tmp/tmux.sock".to_owned());
+        config.terminals.tmux.insert(
+            "default".to_owned(),
+            root.join("tmux.sock").to_string_lossy().into_owned(),
+        );
         std::fs::write(&config_path, config.render()).unwrap();
         let admitted = AdmittedBackendConfig::from_parts(
             config_path.clone(),

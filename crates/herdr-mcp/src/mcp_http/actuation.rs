@@ -995,6 +995,7 @@ mod tests {
         assert!(broker.take_next_for_extension(None).is_none());
         let dispatch_id = format!("bd_{}", "a".repeat(64));
         let expected_dispatch_id = dispatch_id.clone();
+        let mut wake_rx = broker.subscribe_wake();
         let broker_for_task = broker.clone();
         let task = tokio::task::spawn_blocking(move || {
             broker_for_task.actuate(
@@ -1004,14 +1005,19 @@ mod tests {
                 Some(&expected_dispatch_id),
             )
         });
-        let command = loop {
-            if let Some(command) = broker.take_next_for_extension(None) {
-                break command;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        };
+        tokio::time::timeout(Duration::from_millis(100), wake_rx.changed())
+            .await
+            .expect("actuation enqueue must wake the extension poll")
+            .expect("browser actuation wake channel stays open");
+        let command = broker
+            .take_next_for_extension(None)
+            .expect("the extension must receive the queued command");
         let actuation_id = command["actuation_id"].as_str().unwrap().to_owned();
-        let timed_out = task.await.unwrap().unwrap();
+        let timed_out = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("actuation must settle within its bounded timeout")
+            .unwrap()
+            .unwrap();
         assert!(timed_out.command_accepted);
         assert!(!timed_out.accepted_message_observed);
 
@@ -1057,13 +1063,12 @@ mod tests {
 
     #[tokio::test]
     async fn browser_actuation_late_completion_expires_boundedly() {
-        let broker = BrowserActuationBroker::with_durations(
-            Duration::from_millis(10),
-            Duration::from_millis(10),
-        );
+        let broker =
+            BrowserActuationBroker::with_durations(Duration::from_millis(10), Duration::ZERO);
         assert!(broker.take_next_for_extension(None).is_none());
         let dispatch_id = format!("bd_{}", "b".repeat(64));
         let expected_dispatch_id = dispatch_id.clone();
+        let mut wake_rx = broker.subscribe_wake();
         let broker_for_task = broker.clone();
         let task = tokio::task::spawn_blocking(move || {
             broker_for_task.actuate(
@@ -1073,15 +1078,19 @@ mod tests {
                 Some(&expected_dispatch_id),
             )
         });
-        let command = loop {
-            if let Some(command) = broker.take_next_for_extension(None) {
-                break command;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        };
+        tokio::time::timeout(Duration::from_millis(100), wake_rx.changed())
+            .await
+            .expect("actuation enqueue must wake the extension poll")
+            .expect("browser actuation wake channel stays open");
+        let command = broker
+            .take_next_for_extension(None)
+            .expect("the extension must receive the queued command");
         let actuation_id = command["actuation_id"].as_str().unwrap().to_owned();
-        let _ = task.await.unwrap().unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("actuation must settle within its bounded timeout")
+            .unwrap()
+            .unwrap();
         assert_eq!(
             broker.complete(
                 &actuation_id,

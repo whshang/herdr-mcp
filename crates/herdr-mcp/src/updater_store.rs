@@ -215,6 +215,7 @@ impl UpdateStore {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", test))]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn fail_active_update_job(
         &self,
         job_id: &str,

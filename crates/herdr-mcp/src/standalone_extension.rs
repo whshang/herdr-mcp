@@ -712,6 +712,7 @@ impl ExtensionVersionReport {
     /// Test-only value object so the update-result notice mapping can be
     /// asserted without a workstation fixture.
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn for_test(state: &'static str) -> Self {
         Self {
             state,
@@ -780,6 +781,7 @@ impl ExtensionVersionReport {
     /// A staged extension that the browser has not loaded yet is a notice; a
     /// staged extension that does not belong to this release is a warning with
     /// the exact fix command. Neither changes the Runtime update result.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn update_notice(&self) -> Option<Value> {
         match self.state {
             "reload_pending" => Some(json!({
@@ -857,6 +859,7 @@ fn quote_opt(value: Option<&str>) -> String {
 /// identity is the running release. A source build carries no build commit and
 /// reports `null`, which disables only the commit comparison, never the version
 /// comparison.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn version_report(
     config_dir: &Path,
     expected_version: Option<&str>,
@@ -1233,7 +1236,9 @@ fn install_snapshot(
 /// to other local accounts. Both the CLI install and the update-time staging
 /// create every directory `0700` and every file `0600` instead of inheriting the
 /// process umask (which produced `0755`/`0644`, #833).
+#[cfg_attr(not(unix), allow(dead_code))]
 const PRIVATE_DIR_MODE: u32 = 0o700;
+#[cfg_attr(not(unix), allow(dead_code))]
 const PRIVATE_FILE_MODE: u32 = 0o600;
 
 #[cfg(unix)]
@@ -1366,6 +1371,7 @@ fn state_record(
 }
 
 /// Outcome of staging the standalone extension from the Runtime update path.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StagedExtensionState {
     /// No standalone install exists on this workstation; an update never creates
@@ -1377,6 +1383,7 @@ pub(crate) enum StagedExtensionState {
     Staged,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StagedExtension {
     pub(crate) state: StagedExtensionState,
@@ -1392,6 +1399,7 @@ pub(crate) struct StagedExtension {
     pub(crate) load_path_ready: bool,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl StagedExtension {
     pub(crate) fn as_json(&self) -> Value {
         let state = match self.state {
@@ -1467,6 +1475,7 @@ impl StagedExtension {
 /// pending or was refused: probing `~/Documents/herdr-mcp/extension` there would be
 /// a second macOS Documents request in the same upgrade. The recorded
 /// `load_path_ready` stays false until a later stage can ask the broker again.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn stage_release_extension_with_probe_policy(
     reference: &str,
     allow_alias_probe: bool,
@@ -1477,6 +1486,7 @@ pub(crate) fn stage_release_extension_with_probe_policy(
     stage_release_extension_in(&home, reference, &source, allow_alias_probe)
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn stage_release_extension_in(
     home: &Path,
     reference: &str,
@@ -1934,11 +1944,13 @@ thread_local! {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn test_alias_probes() -> usize {
     ALIAS_PROBES.with(|count| count.get())
 }
 
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn test_reset_alias_probes() {
     ALIAS_PROBES.with(|count| count.set(0));
 }
@@ -2400,12 +2412,14 @@ fn json_string(value: Option<&Value>, field: &str) -> Option<String> {
 /// pending (or was refused) the upgrade has already spent its one prompt, so the
 /// alias is not probed again and readiness is recorded as false until a later
 /// status check can confirm it.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn gated_load_path_ready(load_path: &Path, current: &Path, allow_alias_probe: bool) -> bool {
     allow_alias_probe && load_path_ready(load_path, current)
 }
 
 /// Whether a recorded Chrome-facing load path still reaches the managed
 /// `current` tree. `current` itself always counts as ready.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn load_path_ready(load_path: &Path, current: &Path) -> bool {
     load_path == current
         || inspect_alias(load_path, current)
@@ -2500,6 +2514,7 @@ mod tests {
     /// alias lives outside the managed tree | When the broker preflight for this
     /// upgrade is still pending | Then staging records readiness as false without
     /// performing any alias probe, and only a permitted staging probes once.
+    #[cfg(unix)]
     #[test]
     fn staging_skips_the_alias_probe_when_the_broker_preflight_is_pending() {
         let root = std::env::temp_dir().join(format!(
@@ -2626,6 +2641,7 @@ mod tests {
     /// user keeps an ordinary install unchanged | Given an unprotected path
     /// | When it is inspected | Then the direct filesystem answer is used and no
     /// broker is involved.
+    #[cfg(unix)]
     #[test]
     fn unprotected_alias_still_uses_the_direct_probe() {
         let root = std::env::temp_dir().join(format!(

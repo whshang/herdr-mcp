@@ -220,6 +220,7 @@ fn active_runtime_target(current_binary: &Path) -> Result<PathBuf, String> {
     Ok(current_binary.to_path_buf())
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn read_existing_symlink(path: &Path) -> Result<Option<PathBuf>, String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -502,7 +503,7 @@ fn read_environment_string(name: &str) -> Result<String, String> {
         unsafe { RegCloseKey(key) };
         return Ok(String::new());
     }
-    if query_status != 0 || byte_len == 0 || byte_len > 32 * 1024 || byte_len % 2 != 0 {
+    if query_status != 0 || byte_len == 0 || byte_len > 32 * 1024 || !byte_len.is_multiple_of(2) {
         unsafe { RegCloseKey(key) };
         return Err(format!(
             "cannot query HKCU Environment value '{name}': Win32 error {query_status}"
@@ -526,7 +527,7 @@ fn read_environment_string(name: &str) -> Result<String, String> {
             "cannot read HKCU Environment value '{name}': Win32 error {read_status}"
         ));
     }
-    if actual_len % 2 != 0 || actual_len as usize > data.len() * 2 {
+    if !actual_len.is_multiple_of(2) || actual_len as usize > data.len() * 2 {
         return Err(format!(
             "HKCU Environment value '{name}' returned an invalid length"
         ));

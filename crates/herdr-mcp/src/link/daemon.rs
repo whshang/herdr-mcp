@@ -1324,8 +1324,6 @@ mod tests {
     // exact generation the fence compares against.
     #[test]
     fn default_placeholder_generation_follows_exact_managed_runtime_current() {
-        use std::os::unix::fs::symlink;
-
         let home = std::env::temp_dir().join(format!(
             "herdr-daemon-gen-resolve-{}-{}",
             std::process::id(),
@@ -1341,7 +1339,16 @@ mod tests {
         std::fs::create_dir_all(&generation).unwrap();
         std::fs::write(generation.join("herdr-mcp"), b"fake-binary").unwrap();
         let current = runtime.join("current");
-        symlink("generations/rust-9b9b9b9b9b9b9b9b", &current).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("generations/rust-9b9b9b9b9b9b9b9b", &current).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            std::fs::create_dir_all(&current).unwrap();
+            std::fs::write(current.join("generation"), "rust-9b9b9b9b9b9b9b9b").unwrap();
+        }
 
         // A fresh default daemon config (placeholder generation, managed loopback
         // endpoint) must resolve to the exact managed generation.
@@ -1383,7 +1390,6 @@ mod tests {
     // (e.g. a Node-era placeholder) is likewise never adopted.
     #[test]
     fn placeholder_generation_kept_when_managed_runtime_current_absent() {
-        use std::os::unix::fs::symlink;
         let home = std::env::temp_dir().join(format!(
             "herdr-daemon-gen-absent-{}-{}",
             std::process::id(),
@@ -1393,7 +1399,17 @@ mod tests {
         let config_dir = home.join(".config/herdr-mcp");
         let runtime = config_dir.join("runtime");
         std::fs::create_dir_all(&runtime).unwrap();
-        symlink("generations/stable-node-era", runtime.join("current")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("generations/stable-node-era", runtime.join("current")).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let current = runtime.join("current");
+            std::fs::create_dir_all(&current).unwrap();
+            std::fs::write(current.join("generation"), "stable-node-era").unwrap();
+        }
 
         let cfg = LinkDaemonConfig {
             edge_url: "wss://herdr-edge-dev.example/ws".to_owned(),

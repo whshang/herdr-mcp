@@ -912,6 +912,7 @@ pub(super) fn ensure_parent_dirs(path: &Path) -> Result<(), String> {
     if parent.as_os_str().is_empty() {
         return Ok(());
     }
+    #[cfg(unix)]
     let parent_existed = parent.exists();
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("cannot create state dir {}: {error}", parent.display()))?;

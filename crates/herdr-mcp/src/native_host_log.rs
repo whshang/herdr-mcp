@@ -29,6 +29,7 @@ pub(crate) const NATIVE_HOST_LOG_BACKUPS: usize = 2;
 
 const LOG_DIR_NAME: &str = "native-host";
 const LOG_FILE_NAME: &str = "native-host.log";
+#[cfg_attr(not(unix), allow(dead_code))]
 const LOG_LOCK_FILE_NAME: &str = "native-host.log.lock";
 /// A validated origin is at most 51 bytes and an error code is shorter, so this
 /// bound never truncates a value into an unmatchable prefix while still keeping

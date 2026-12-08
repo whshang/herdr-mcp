@@ -1113,7 +1113,8 @@ fn read_registry_string(key: HKEY, name: &str) -> Result<Option<String>, String>
             "cannot query HKCU Run value '{name}': Win32 error {status}"
         ));
     }
-    if value_type != REG_SZ || byte_len == 0 || byte_len > 16 * 1024 || byte_len % 2 != 0 {
+    if value_type != REG_SZ || byte_len == 0 || byte_len > 16 * 1024 || !byte_len.is_multiple_of(2)
+    {
         return Err(format!("HKCU Run value '{name}' is not a bounded REG_SZ"));
     }
     let mut data = vec![0u16; byte_len as usize / 2];
@@ -1133,7 +1134,7 @@ fn read_registry_string(key: HKEY, name: &str) -> Result<Option<String>, String>
             "cannot read HKCU Run value '{name}': Win32 error {status}"
         ));
     }
-    if actual_len % 2 != 0 || actual_len as usize > data.len() * 2 {
+    if !actual_len.is_multiple_of(2) || actual_len as usize > data.len() * 2 {
         return Err(format!(
             "HKCU Run value '{name}' returned an invalid length"
         ));
@@ -1574,7 +1575,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let record_path = root.join("process.json");
         let binary = PathBuf::from("powershell.exe");
-        let mut child = Command::new(&binary)
+        let child = Command::new(&binary)
             .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

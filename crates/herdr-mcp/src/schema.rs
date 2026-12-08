@@ -27,6 +27,7 @@ thread_local! {
 
 /// Run `f` with a forced schema source on this thread, restoring after.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 fn with_forced_test_schema<T>(forced: Option<Arc<SchemaRegistry>>, f: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
@@ -41,6 +42,7 @@ fn with_forced_test_schema<T>(forced: Option<Arc<SchemaRegistry>>, f: impl FnOnc
 
 /// Run `f` with the live schema forced unavailable on this thread.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn with_test_schema_unavailable<T>(f: impl FnOnce() -> T) -> T {
     with_forced_test_schema(None, f)
 }
@@ -48,6 +50,7 @@ pub(crate) fn with_test_schema_unavailable<T>(f: impl FnOnce() -> T) -> T {
 /// Run `f` with `document` as this thread's schema source. Used by tests that
 /// must prove a delivery path without the shared cache answering for them.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn with_test_schema_document<T>(document: Value, f: impl FnOnce() -> T) -> T {
     let registry = registry_from_document(&document)
         .unwrap_or_else(|error| panic!("test schema must parse: {error}"));

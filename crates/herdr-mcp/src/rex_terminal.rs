@@ -1,3 +1,5 @@
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 // Read-only Rex terminal backend adapter (Slice C of the multi-terminal
 // backends roadmap, design: /private/tmp/herdr-multi-term/rex-readonly-design.md),
 // wired into the unified `herdr_mcp.terminal.{list,read,search}` route by
@@ -5816,11 +5818,11 @@ pub(crate) fn handle_label(
     #[cfg(not(unix))]
     {
         let _ = (endpoint, object, deadline);
-        return RexWriteError::not_sent(
+        RexWriteError::not_sent(
             "rex_unsupported_platform",
             "local rex Unix sockets are only supported on Unix platforms",
         )
-        .into_json(TERMINAL_LABEL_METHOD);
+        .into_json(TERMINAL_LABEL_METHOD)
     }
     #[cfg(unix)]
     run_rex_write_confined(
@@ -6126,11 +6128,11 @@ pub(crate) fn handle_run(
     #[cfg(not(unix))]
     {
         let _ = (endpoint, object, deadline);
-        return RexWriteError::not_sent(
+        RexWriteError::not_sent(
             "rex_unsupported_platform",
             "local rex Unix sockets are only supported on Unix platforms",
         )
-        .into_json(TERMINAL_RUN_METHOD);
+        .into_json(TERMINAL_RUN_METHOD)
     }
     #[cfg(unix)]
     run_rex_write_confined(
@@ -6151,11 +6153,11 @@ pub(crate) fn handle_send(
     #[cfg(not(unix))]
     {
         let _ = (endpoint, object, deadline);
-        return RexWriteError::not_sent(
+        RexWriteError::not_sent(
             "rex_unsupported_platform",
             "local rex Unix sockets are only supported on Unix platforms",
         )
-        .into_json(TERMINAL_SEND_METHOD);
+        .into_json(TERMINAL_SEND_METHOD)
     }
     #[cfg(unix)]
     run_rex_write_confined(
@@ -6176,11 +6178,11 @@ pub(crate) fn handle_keys(
     #[cfg(not(unix))]
     {
         let _ = (endpoint, object, deadline);
-        return RexWriteError::not_sent(
+        RexWriteError::not_sent(
             "rex_unsupported_platform",
             "local rex Unix sockets are only supported on Unix platforms",
         )
-        .into_json(TERMINAL_KEYS_METHOD);
+        .into_json(TERMINAL_KEYS_METHOD)
     }
     #[cfg(unix)]
     run_rex_write_confined(
@@ -6201,11 +6203,11 @@ pub(crate) fn handle_kill(
     #[cfg(not(unix))]
     {
         let _ = (endpoint, object, deadline);
-        return RexWriteError::not_sent(
+        RexWriteError::not_sent(
             "rex_unsupported_platform",
             "local rex Unix sockets are only supported on Unix platforms",
         )
-        .into_json(TERMINAL_KILL_METHOD);
+        .into_json(TERMINAL_KILL_METHOD)
     }
     #[cfg(unix)]
     run_rex_write_confined(
@@ -6377,6 +6379,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "rex local Unix socket paths are Unix-only; Windows Path::is_absolute rejects /tmp/... (follow-up: Windows rex transport)"
+    )]
     fn endpoint_registration_validation() {
         assert!(RexEndpoint::new("main", "/tmp/x.sock").is_ok());
         assert_eq!(

@@ -4,6 +4,8 @@
 //! pane rename. One canonical object key is used by every provider so list,
 //! get, events, and label responses project the same value.
 
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

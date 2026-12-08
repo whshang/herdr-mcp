@@ -899,6 +899,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn clean_merged_linked_worktree_is_content_safe_without_live_resources() {
         let (root, linked, github) = repo_with_reclaimable_worktree();
         let snapshot = json!({"workspaces": [], "agents": []});
@@ -920,6 +924,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn live_workspace_and_agent_block_deletion_without_changing_content_safety() {
         let (root, linked, github) = repo_with_reclaimable_worktree();
         let snapshot = json!({
@@ -961,6 +969,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn dirty_or_open_pr_worktree_fails_closed() {
         let (root, linked, mut github) = repo_with_reclaimable_worktree();
         fs::write(linked.join("untracked.txt"), "dirty\n").unwrap();
@@ -988,6 +1000,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn stale_target_ref_blocks_reclaim_even_when_local_git_looks_safe() {
         let (root, linked, mut github) = repo_with_reclaimable_worktree();
         github.remote_branches.insert(
@@ -1015,6 +1031,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn unavailable_github_evidence_blocks_reclaim() {
         let (root, linked, mut github) = repo_with_reclaimable_worktree();
         github.available = false;

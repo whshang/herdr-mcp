@@ -2193,6 +2193,7 @@ impl StateStore {
             .map_err(|error| format!("cannot commit operation ledger update: {error}"))
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn transition_operation_ledger_phase(
         &mut self,
         op_id: &str,
@@ -9080,6 +9081,7 @@ impl StateStore {
         Ok(())
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn record_pane_exec_running(
         &self,
         session_id: &str,
@@ -9348,6 +9350,7 @@ impl StateStore {
     /// row into a live process recovery candidate. A native row keeps its pid;
     /// restart recovery settles that dead process before this lookup runs.
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn exec_session_pid_for_test(&self, session_id: &str) -> Result<Option<u32>, String> {
         let pid = self
             .conn
@@ -10359,6 +10362,7 @@ pub(crate) mod test_hooks {
     }
 
     /// Fail the next `put_operation_ledgers_atomic` at row `after` (pre-commit).
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn inject_ledger_batch_failure_after(after: Option<usize>) {
         LEDGER_BATCH_FAIL_AFTER.with(|slot| slot.set(after));
     }
@@ -16931,6 +16935,19 @@ mod tests {
 
     #[test]
     fn mutation_lease_legacy_null_and_writer_trigger_are_conservative() {
+        #[cfg(unix)]
+        const LEGACY_REPO: &str = "/legacy-repo";
+        #[cfg(windows)]
+        const LEGACY_REPO: &str = r"C:\legacy-repo";
+        #[cfg(unix)]
+        const TRIGGER_REPO: &str = "/trigger-repo";
+        #[cfg(windows)]
+        const TRIGGER_REPO: &str = r"C:\trigger-repo";
+
+        let legacy_repo =
+            crate::state_store::mutation_leases::canonicalize_lease_path(LEGACY_REPO).unwrap();
+        let trigger_repo =
+            crate::state_store::mutation_leases::canonicalize_lease_path(TRIGGER_REPO).unwrap();
         let path = temp_db_path();
         let mut store = StateStore::open(&path).unwrap();
         let input = |root: &'static str, holder: &'static str, now_ms| MutationLeaseAcquireInput {
@@ -16946,31 +16963,38 @@ mod tests {
             now_ms,
         };
         store.conn.execute(
-            "INSERT INTO mutation_leases (project_root, lane_key, holder_id, lease_epoch, acquired_at, updated_at, expires_at, intent) VALUES ('/legacy-repo', '*', 'legacy', 1, 1000, 1000, 61000, NULL)", [],
+            "INSERT INTO mutation_leases (project_root, lane_key, holder_id, lease_epoch, acquired_at, updated_at, expires_at, intent) VALUES (?1, '*', 'legacy', 1, 1000, 1000, 61000, NULL)",
+            [&legacy_repo],
         ).unwrap();
         assert!(
-            matches!(store.acquire_mutation_lease(input("/legacy-repo", "reader", 2_000)).unwrap(),
+            matches!(store.acquire_mutation_lease(input(LEGACY_REPO, "reader", 2_000)).unwrap(),
             MutationLeaseAcquireOutcome::Conflict { active_lease, .. } if active_lease.intent == "write" && active_lease.readers.is_empty())
         );
         assert!(
-            matches!(store.acquire_mutation_lease(input("/trigger-repo", "reader", 1_000)).unwrap(),
+            matches!(store.acquire_mutation_lease(input(TRIGGER_REPO, "reader", 1_000)).unwrap(),
             MutationLeaseAcquireOutcome::Acquired { lease, .. } if lease.intent == "read")
         );
         let legacy_projection: (String, i64, i64) = store.conn.query_row(
-            "SELECT holder_id, lease_epoch, expires_at FROM mutation_leases WHERE project_root = '/trigger-repo' AND lane_key = '*'", [],
+            "SELECT holder_id, lease_epoch, expires_at FROM mutation_leases WHERE project_root = ?1 AND lane_key = '*'",
+            [&trigger_repo],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).unwrap();
         assert_eq!(legacy_projection, ("reader".to_owned(), 1, 61_000));
         store.conn.execute(
-            "UPDATE mutation_leases SET holder_id = 'old-writer', lease_epoch = 2, acquired_at = 2000, updated_at = 2000, expires_at = 62000, released_at = NULL WHERE project_root = '/trigger-repo' AND lane_key = '*'", [],
+            "UPDATE mutation_leases SET holder_id = 'old-writer', lease_epoch = 2, acquired_at = 2000, updated_at = 2000, expires_at = 62000, released_at = NULL WHERE project_root = ?1 AND lane_key = '*'",
+            [&trigger_repo],
         ).unwrap();
-        let legacy_columns: (Option<String>, Option<String>) = store.conn.query_row(
-            "SELECT intent, readers_json FROM mutation_leases WHERE project_root = '/trigger-repo'", [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).unwrap();
+        let legacy_columns: (Option<String>, Option<String>) = store
+            .conn
+            .query_row(
+                "SELECT intent, readers_json FROM mutation_leases WHERE project_root = ?1",
+                [&trigger_repo],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
         assert_eq!(legacy_columns, (None, None));
         assert!(
-            matches!(store.acquire_mutation_lease(input("/trigger-repo", "reader-b", 3_000)).unwrap(),
+            matches!(store.acquire_mutation_lease(input(TRIGGER_REPO, "reader-b", 3_000)).unwrap(),
             MutationLeaseAcquireOutcome::Conflict { active_lease, .. }
                 if active_lease.intent == "write" && active_lease.holder_id == "old-writer" && active_lease.readers.is_empty())
         );

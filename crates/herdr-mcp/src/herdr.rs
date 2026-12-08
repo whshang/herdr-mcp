@@ -52,6 +52,7 @@ impl HerdrClient {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn with_timeout(socket_path: impl Into<PathBuf>, timeout: Duration) -> Self {
         Self {
             socket_path: socket_path.into(),

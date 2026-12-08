@@ -542,6 +542,35 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(unix)]
+    const TEST_REPO: &str = "/repo";
+    #[cfg(windows)]
+    const TEST_REPO: &str = r"C:\repo";
+    #[cfg(unix)]
+    const TEST_REPO_LIB: &str = "/repo/src/lib.rs";
+    #[cfg(windows)]
+    const TEST_REPO_LIB: &str = r"C:\repo\src\lib.rs";
+    #[cfg(unix)]
+    const TEST_REPO_MAIN: &str = "/repo/src/main.rs";
+    #[cfg(windows)]
+    const TEST_REPO_MAIN: &str = r"C:\repo\src\main.rs";
+    #[cfg(unix)]
+    const TEST_REPO_SRC: &str = "/repo/src";
+    #[cfg(windows)]
+    const TEST_REPO_SRC: &str = r"C:\repo\src";
+    #[cfg(unix)]
+    const TEST_OPROOT: &str = "/tmp/herdr-oproot";
+    #[cfg(windows)]
+    const TEST_OPROOT: &str = r"C:\tmp\herdr-oproot";
+    #[cfg(unix)]
+    const TEST_ELSEWHERE: &str = "/tmp/herdr-elsewhere/x.md";
+    #[cfg(windows)]
+    const TEST_ELSEWHERE: &str = r"C:\tmp\herdr-elsewhere\x.md";
+    #[cfg(unix)]
+    const TEST_LABELROOT: &str = "/tmp/herdr-labelroot";
+    #[cfg(windows)]
+    const TEST_LABELROOT: &str = r"C:\tmp\herdr-labelroot";
+
     /// user pays no capture cost for calls that cannot journal work | Given a
     /// tool call whose arguments carry none of the scope keys | When the cheap
     /// pre-check runs | Then it reports "no capture" and the full event builder
@@ -622,17 +651,17 @@ mod tests {
         for (tool, arguments, kind) in [
             (
                 "herdr_fs_write",
-                json!({"path": "/repo/src/lib.rs", "content": "x"}),
+                json!({"path": TEST_REPO_LIB, "content": "x"}),
                 "edit",
             ),
             (
                 "herdr_exec",
-                json!({"project_root": "/repo", "command": "cargo test"}),
+                json!({"project_root": TEST_REPO, "command": "cargo test"}),
                 "command",
             ),
             (
                 "herdr_git",
-                json!({"cwd": "/repo", "args": ["status"]}),
+                json!({"cwd": TEST_REPO, "args": ["status"]}),
                 "git",
             ),
         ] {
@@ -642,7 +671,7 @@ mod tests {
             );
             let event = event_for_tool_call(tool, &arguments, &snapshot)
                 .unwrap_or_else(|| panic!("managed call must journal an event: {tool}"));
-            assert_eq!(event.worktree, "/repo", "{tool}");
+            assert_eq!(event.worktree, TEST_REPO, "{tool}");
             assert_eq!(event.kind, kind, "{tool}");
             assert_eq!(event.provider, "herdr-mcp", "{tool}");
             assert!(event.project_ref.contains("repo"), "{tool}");
@@ -702,38 +731,27 @@ mod tests {
             "workspaces": [{
                 "workspace_id": "w1",
                 "worktree": {
-                    "checkout_path": "/repo",
-                    "repo_root": "/repo",
+                    "checkout_path": TEST_REPO,
+                    "repo_root": TEST_REPO,
                     "repo_key": "github.com/example/repo"
                 }
             }],
-            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": "/repo/src"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": TEST_REPO_SRC}],
             "agents": []
         })
     }
 
     #[test]
     fn user_tool_call_is_scoped_to_a_managed_worktree_and_pickup_is_excluded() {
-        let snapshot = json!({
-            "workspaces": [{
-                "workspace_id": "w1",
-                "worktree": {
-                    "checkout_path": "/repo",
-                    "repo_root": "/repo",
-                    "repo_key": "github.com/example/repo"
-                }
-            }],
-            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": "/repo/src"}],
-            "agents": []
-        });
+        let snapshot = test_snapshot();
         let event = event_for_tool_call(
             "herdr_fs_write",
-            &json!({"path": "/repo/src/main.rs", "content": "secret=hidden"}),
+            &json!({"path": TEST_REPO_MAIN, "content": "secret=hidden"}),
             &snapshot,
         )
         .expect("managed path should resolve");
         assert_eq!(event.project_ref, "git:github.com/example/repo");
-        assert_eq!(event.worktree, "/repo");
+        assert_eq!(event.worktree, TEST_REPO);
         assert_eq!(event.kind, "edit");
         assert_eq!(event.source_ref, "mcp:herdr_fs_write");
         assert!(!event.summary.contains("hidden"));
@@ -744,7 +762,7 @@ mod tests {
             &snapshot,
         )
         .expect("herdr_prompt target pane should resolve its worktree");
-        assert_eq!(prompt.worktree, "/repo");
+        assert_eq!(prompt.worktree, TEST_REPO);
         assert!(prompt.summary.contains("real task"));
         assert!(!prompt.summary.contains("Handoff context"));
         assert!(
@@ -765,7 +783,7 @@ mod tests {
     fn user_tool_call_in_a_vcs_less_operational_folder_is_captured() {
         // Short path on purpose: / and - are in the high-entropy charset, so
         // a >=32-char path token would be redacted before scope resolution.
-        let root = Path::new("/tmp/herdr-oproot");
+        let root = Path::new(TEST_OPROOT);
         std::fs::create_dir_all(root).unwrap();
         let snapshot = json!({
             "panes": [{
@@ -791,7 +809,7 @@ mod tests {
         assert!(
             event_for_tool_call(
                 "herdr_fs_write",
-                &json!({"path": "/tmp/herdr-elsewhere/x.md"}),
+                &json!({"path": TEST_ELSEWHERE}),
                 &snapshot,
             )
             .is_none()
@@ -808,7 +826,7 @@ mod tests {
         let event = |command: &str| {
             event_for_tool_call(
                 "herdr_exec",
-                &json!({"project_root": "/repo", "command": command}),
+                &json!({"project_root": TEST_REPO, "command": command}),
                 &test_snapshot(),
             )
         };
@@ -837,9 +855,9 @@ mod tests {
     #[test]
     fn user_structured_command_that_changes_directory_is_not_attributed() {
         for arguments in [
-            json!({"project_root": "/repo", "program": "cd"}),
-            json!({"project_root": "/repo", "program": "sh", "args": ["-c", "cd /other && ls"]}),
-            json!({"project_root": "/repo", "program": "bash", "args": ["-lc", "pushd /x"]}),
+            json!({"project_root": TEST_REPO, "program": "cd"}),
+            json!({"project_root": TEST_REPO, "program": "sh", "args": ["-c", "cd /other && ls"]}),
+            json!({"project_root": TEST_REPO, "program": "bash", "args": ["-lc", "pushd /x"]}),
         ] {
             assert!(
                 event_for_tool_call("herdr_exec_start", &arguments, &test_snapshot()).is_none(),
@@ -850,7 +868,7 @@ mod tests {
             event_for_tool_call(
                 "herdr_exec",
                 &json!({
-                    "project_root": "/repo",
+                    "project_root": TEST_REPO,
                     "steps": [{"program": "bash", "args": ["-c", "cd /x"]}]
                 }),
                 &test_snapshot(),
@@ -861,7 +879,7 @@ mod tests {
         assert!(
             event_for_tool_call(
                 "herdr_exec",
-                &json!({"project_root": "/repo", "steps": [{"program": "cd"}]}),
+                &json!({"project_root": TEST_REPO, "steps": [{"program": "cd"}]}),
                 &test_snapshot(),
             )
             .is_none(),
@@ -869,21 +887,21 @@ mod tests {
         );
         let kept = event_for_tool_call(
             "herdr_exec_start",
-            &json!({"project_root": "/repo", "program": "ls", "args": ["/repo"]}),
+            &json!({"project_root": TEST_REPO, "program": "ls", "args": [TEST_REPO]}),
             &test_snapshot(),
         )
         .expect("a directory-stable program/args invocation keeps its event");
-        assert_eq!(kept.worktree, "/repo");
+        assert_eq!(kept.worktree, TEST_REPO);
         let steps_kept = event_for_tool_call(
             "herdr_exec",
             &json!({
-                "project_root": "/repo",
-                "steps": [{"program": "git", "args": ["-C", "/repo", "status"]}]
+                "project_root": TEST_REPO,
+                "steps": [{"program": "git", "args": ["-C", TEST_REPO, "status"]}]
             }),
             &test_snapshot(),
         )
         .expect("directory-stable steps keep their event");
-        assert_eq!(steps_kept.worktree, "/repo");
+        assert_eq!(steps_kept.worktree, TEST_REPO);
     }
 
     /// user command without a directory change | Given /repo as the resolved
@@ -895,11 +913,11 @@ mod tests {
         for command in ["ls /repo/src", "echo abcd", "git -C /repo status"] {
             let captured = event_for_tool_call(
                 "herdr_exec",
-                &json!({"project_root": "/repo", "command": command}),
+                &json!({"project_root": TEST_REPO, "command": command}),
                 &test_snapshot(),
             )
             .unwrap_or_else(|| panic!("must keep: {command}"));
-            assert_eq!(captured.worktree, "/repo");
+            assert_eq!(captured.worktree, TEST_REPO);
         }
     }
 
@@ -908,7 +926,7 @@ mod tests {
     /// the call is journaled under that workspace's project.
     #[test]
     fn user_exec_targeting_workspace_by_label_is_captured() {
-        let root = Path::new("/tmp/herdr-labelroot");
+        let root = Path::new(TEST_LABELROOT);
         std::fs::create_dir_all(root).unwrap();
         let snapshot = json!({
             "workspaces": [{"workspace_id": "w7", "label": "relay-e2e"}],
@@ -937,6 +955,7 @@ mod tests {
             )
             .is_none()
         );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -946,7 +965,7 @@ mod tests {
             "herdr_prompt",
             &json!({
                 "prompt": "apply config {\"password\":\"hunter2\", \"api_key\": \"sq-topsecret-\", 'token': 'zz-hidden-token'} done",
-                "path": "/repo/src/main.rs"
+                "path": TEST_REPO_MAIN
             }),
             &test_snapshot(),
         )
@@ -964,7 +983,7 @@ mod tests {
         let structured = event_for_tool_call(
             "tool",
             &json!({
-                "path": "/repo/src/main.rs",
+                "path": TEST_REPO_MAIN,
                 "query": {
                     "password": "hunter2-nested",
                     "api_key": "sq-nested-secret",
@@ -1000,7 +1019,7 @@ mod tests {
         let big = "a".repeat(140_000);
         let event = event_for_tool_call(
             "herdr_exec",
-            &json!({"path": "/repo", "command": big}),
+            &json!({"path": TEST_REPO, "command": big}),
             &test_snapshot(),
         )
         .expect("managed path should resolve");

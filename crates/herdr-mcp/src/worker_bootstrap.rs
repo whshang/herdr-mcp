@@ -5072,10 +5072,10 @@ fn current_runtime_generation() -> Option<String> {
 
     #[cfg(target_os = "windows")]
     {
-        return fs::read_to_string(current.join("generation"))
+        fs::read_to_string(current.join("generation"))
             .ok()
             .map(|value| value.trim().to_owned())
-            .filter(|value| value.starts_with("rust-"));
+            .filter(|value| value.starts_with("rust-"))
     }
 
     #[cfg(not(target_os = "windows"))]

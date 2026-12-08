@@ -1076,6 +1076,7 @@ pub(crate) fn authorization_required(config_dir: &Path) -> Result<bool, String> 
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn mark_authorization_required(config_dir: &Path) -> Result<(), String> {
     let path = authorization_pending_path(config_dir);
     if authorization_required(config_dir)? {
@@ -1110,6 +1111,7 @@ pub(crate) fn mark_authorization_required(config_dir: &Path) -> Result<(), Strin
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(unix), allow(dead_code))]
 fn clear_authorization_required(config_dir: &Path) -> Result<(), String> {
     let path = authorization_pending_path(config_dir);
     match std::fs::symlink_metadata(&path) {
@@ -1374,6 +1376,7 @@ mod tests {
 
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1469,6 +1472,7 @@ mod tests {
         assert!(FULL_DISK_ACCESS_SETTINGS_URL.contains("Privacy_AllFiles"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn authorization_pending_marker_round_trips_and_rejects_symlink() {
         use std::os::unix::fs::symlink;
@@ -1489,6 +1493,7 @@ mod tests {
         let _ = fs::remove_dir_all(&config);
     }
 
+    #[cfg(unix)]
     #[test]
     fn protected_path_detection_resolves_symlinks_into_documents() {
         use std::os::unix::fs::symlink;
@@ -1961,6 +1966,7 @@ mod tests {
         assert_eq!(value["code"], "macos_tcc_access_blocked");
     }
 
+    #[cfg(unix)]
     #[test]
     fn chmod_zero_file_is_permission_denied_not_not_found() {
         let dir = temp_dir("chmod");

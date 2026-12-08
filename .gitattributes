@@ -1,0 +1,10 @@
+# Preserve LF line endings on Windows checkouts (core.autocrlf) for
+# digest-pinned assets, bundled manifests, contracts, and byte-exact fixtures.
+assets/** text eol=lf
+extension/manifest.json text eol=lf
+contracts/** text eol=lf
+crates/herdr-mcp/testdata/** -text
+crates/herdr-mcp/tests/fixtures/** -text
+tests/fixtures/** -text
+*.gz binary
+*.png binary

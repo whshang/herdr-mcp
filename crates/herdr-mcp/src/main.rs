@@ -48,7 +48,7 @@ mod inspect;
 mod instance;
 mod instance_admin;
 mod link;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 mod linux_service_manager;
 mod local_agent_cli;
 mod local_agent_skill;
@@ -550,6 +550,7 @@ fn candidate_startup<T>(
                     .to_owned(),
             );
         }
+        #[cfg(unix)]
         if selection.herdr_core_socket.is_none() {
             return Err(
                 "herdr_core_socket_unconfigured: candidate startup for herdr-core requires a resolved socket path"

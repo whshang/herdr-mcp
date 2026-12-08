@@ -451,14 +451,16 @@ fn exec_wait_poll_delay(attempt: usize) -> Duration {
 }
 
 pub fn wait(registry: &ExecRegistry, args: &Value) -> Value {
-    wait_with_sleep(registry, args, thread::sleep)
+    wait_with_clock(registry, args, Instant::now, thread::sleep)
 }
 
-/// `wait` with the sleep primitive injectable so tests can observe the
-/// requested backoff cadence without paying real sleeps.
-fn wait_with_sleep(
+/// `wait` with clock and sleep primitives injectable so tests can observe the
+/// requested backoff cadence and deadline clamping without depending on
+/// wall-clock timing.
+fn wait_with_clock(
     registry: &ExecRegistry,
     args: &Value,
+    mut now: impl FnMut() -> Instant,
     mut sleep: impl FnMut(Duration),
 ) -> Value {
     let id = match required_str(args, "session_id") {
@@ -481,17 +483,17 @@ fn wait_with_sleep(
         Ok(value) => value.unwrap_or(EXEC_WAIT_DEFAULT_TIMEOUT_MS),
         Err(error) => return error,
     };
-    let started = Instant::now();
+    let started = now();
     let timeout = Duration::from_millis(timeout_ms as u64);
     let mut attempt = 0usize;
 
     loop {
         let mut view = registry.read(id, stream, offset, limit);
         if wait_view_ready(&view, offset) {
-            annotate_wait(&mut view, started.elapsed(), false);
+            annotate_wait(&mut view, now().saturating_duration_since(started), false);
             return view;
         }
-        let elapsed = started.elapsed();
+        let elapsed = now().saturating_duration_since(started);
         if elapsed >= timeout {
             annotate_wait(&mut view, elapsed, true);
             return view;
@@ -584,9 +586,24 @@ mod tests {
     use crate::exec_sessions::ExecRegistry;
     use crate::herdr::HerdrClient;
     use serde_json::json;
+    use std::cell::Cell;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    struct DirGuard(PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct KillSessionGuard<'a>(&'a ExecRegistry, String);
+    impl Drop for KillSessionGuard<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.kill(&self.1);
+        }
+    }
 
     static NEXT_SUFFIX: AtomicU64 = AtomicU64::new(0);
 
@@ -611,6 +628,10 @@ mod tests {
     /// `herdr_exec` must run in the exact live vcs-less cwd instead of
     /// borrowing an unrelated managed Git root.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "test command fixtures use POSIX sh syntax (printf/awk/sleep/pwd) incompatible with Windows PowerShell (follow-up: add PowerShell fixture variants)"
+    )]
     fn exec_start_accepts_an_exact_vcs_less_operational_root() {
         let root = std::env::temp_dir().join(format!(
             "herdr-mcp-exec-operational-{}-{}",
@@ -732,7 +753,6 @@ mod tests {
 
     #[test]
     fn exec_wait_requests_the_backoff_ladder_until_ready() {
-        use std::time::Duration;
         // Isolate the operational root under its own temp directory: passing
         // bare `/tmp` triggers `invalidate_git_status_cache_for_path("/tmp")`
         // on startup, which prefix-matches and evicts every parallel test's
@@ -743,37 +763,44 @@ mod tests {
             unique_suffix()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        struct DirGuard(PathBuf);
-        impl Drop for DirGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
         let _root_guard = DirGuard(root.clone());
+
+        #[cfg(windows)]
+        let command = "Start-Sleep -Milliseconds 50; Write-Output done";
+        #[cfg(not(windows))]
+        let command = "sleep 0.05; printf done";
 
         let registry = registry("wait-backoff");
         let started = start(
             &HerdrClient::new(PathBuf::from("/nonexistent-herdr.sock")),
             &json!({"panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": root}], "agents": []}),
             &registry,
-            &json!({"root": root, "command": "sleep 0.05; printf done"}),
+            &json!({"root": root, "command": command}),
         );
         assert_eq!(started["ok"], true, "{started}");
         let session_id = started["session_id"].as_str().unwrap().to_owned();
+        let _kill_guard = KillSessionGuard(&registry, session_id.clone());
 
+        let started_wall = Instant::now();
+        let fake_now = Cell::new(started_wall);
+        let wall_bound = Duration::from_secs(20);
         let mut requested = Vec::new();
-        let view = super::wait_with_sleep(
+        let view = super::wait_with_clock(
             &registry,
             &json!({"session_id": session_id, "timeout_ms": 10_000}),
+            || fake_now.get(),
             |delay| {
                 requested.push(delay);
                 // Real 1ms sleeps let the session progress while keeping the
-                // recorded sequence deterministic.
+                // recorded sequence independent of wall-clock deadline jitter.
                 std::thread::sleep(Duration::from_millis(1));
+                if started_wall.elapsed() >= wall_bound {
+                    fake_now.set(started_wall + Duration::from_millis(10_000));
+                }
             },
         );
         assert_eq!(view["ok"], true, "{view}");
-        assert_eq!(view["wait_timed_out"], false);
+        assert_eq!(view["wait_timed_out"], false, "{view}");
         assert!(
             !requested.is_empty(),
             "a ~50ms session must take at least one poll: {view}"
@@ -788,11 +815,75 @@ mod tests {
             ramp[..prefix_len],
             "requested delays must follow the ramp: {requested:?}"
         );
+        let after_ramp = &requested[4.min(requested.len())..];
+        let cap = Duration::from_millis(200);
         assert!(
-            requested[4.min(requested.len())..]
-                .iter()
-                .all(|delay| *delay == Duration::from_millis(200)),
-            "delays past the ramp must stay capped at 200ms: {requested:?}"
+            after_ramp.iter().all(|delay| *delay <= cap),
+            "delays past the ramp must never exceed 200ms: {requested:?}"
+        );
+        let clamp_start = after_ramp
+            .iter()
+            .position(|delay| *delay < cap)
+            .unwrap_or(after_ramp.len());
+        assert!(
+            after_ramp[..clamp_start].iter().all(|delay| *delay == cap)
+                && after_ramp[clamp_start..]
+                    .windows(2)
+                    .all(|pair| pair[1] <= pair[0]),
+            "delays past the ramp must stay at 200ms except for a monotonic deadline clamp: {requested:?}"
+        );
+    }
+
+    #[test]
+    fn exec_wait_clamps_final_backoff_delay_to_remaining_timeout() {
+        let root = std::env::temp_dir().join(format!(
+            "herdr-mcp-exec-wait-clamp-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let _root_guard = DirGuard(root.clone());
+
+        #[cfg(windows)]
+        let command = "Start-Sleep -Seconds 30";
+        #[cfg(not(windows))]
+        let command = "sleep 30";
+
+        let registry = registry("wait-clamp");
+        let started = start(
+            &HerdrClient::new(PathBuf::from("/nonexistent-herdr.sock")),
+            &json!({"panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": root}], "agents": []}),
+            &registry,
+            &json!({"root": root, "command": command}),
+        );
+        assert_eq!(started["ok"], true, "{started}");
+        let session_id = started["session_id"].as_str().unwrap().to_owned();
+        let _kill_guard = KillSessionGuard(&registry, session_id.clone());
+
+        let fake_now = Cell::new(Instant::now());
+        let mut requested = Vec::new();
+        let view = super::wait_with_clock(
+            &registry,
+            &json!({"session_id": session_id, "timeout_ms": 450}),
+            || fake_now.get(),
+            |delay| {
+                requested.push(delay);
+                fake_now.set(fake_now.get() + delay);
+            },
+        );
+        assert_eq!(view["ok"], true, "{view}");
+        assert_eq!(view["wait_timed_out"], true, "{view}");
+        assert_eq!(view["waited_ms"], 450, "{view}");
+        assert_eq!(
+            requested,
+            vec![
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+                Duration::from_millis(200),
+                Duration::from_millis(70),
+            ]
         );
     }
 

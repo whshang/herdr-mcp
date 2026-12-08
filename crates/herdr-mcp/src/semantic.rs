@@ -1301,7 +1301,10 @@ fn semantic_http_client() -> Result<Client, SemanticError> {
     if let Some(client) = SEMANTIC_HTTP_CLIENT.get() {
         return Ok(client.clone());
     }
-    let client = Client::builder()
+    let builder = Client::builder();
+    #[cfg(all(test, windows))]
+    let builder = builder.no_proxy();
+    let client = builder
         .build()
         .map_err(|_| SemanticError::new("client_unavailable"))?;
     let _ = SEMANTIC_HTTP_CLIENT.set(client);

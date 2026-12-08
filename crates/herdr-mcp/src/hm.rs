@@ -1026,6 +1026,7 @@ impl HmLocalCoreContext {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn for_core_socket(socket_path: PathBuf) -> Self {
         Self {
             terminals: TerminalsConfig::default(),
@@ -1046,6 +1047,7 @@ impl HmLocalCoreContext {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn for_core_socket_with_state_dir(socket_path: PathBuf, state_dir: PathBuf) -> Self {
         let mut ctx = Self::for_core_socket(socket_path);
         ctx.state_dir_override = Some(state_dir);
@@ -1053,6 +1055,7 @@ impl HmLocalCoreContext {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn for_unified(
         terminals: TerminalsConfig,
         core_config: CoreEndpointConfig,
@@ -1087,6 +1090,7 @@ impl HmLocalCoreContext {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn with_cross_device(
         mut self,
         cfg: CrossDeviceClientConfig,
@@ -1098,18 +1102,21 @@ impl HmLocalCoreContext {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn with_local_mcp(mut self, endpoint: String, token: String) -> Self {
         self.daily.local_mcp_override = Some((endpoint, token));
         self
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn with_stdin(mut self, content: impl Into<String>) -> Self {
         self.daily.stdin_override = Some(content.into());
         self
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn with_permissions(
         mut self,
         report: Result<crate::macos_permissions::PermissionReport, String>,
@@ -1119,6 +1126,7 @@ impl HmLocalCoreContext {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn with_doctor_admission(
         mut self,
         observation: crate::runtime_adapter::RuntimeProcessAdmissionObservation,
@@ -1146,6 +1154,7 @@ pub fn execute(args: &[String], stdout_is_tty: bool) -> HmResponse {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn execute_with_context(
     args: &[String],
     stdout_is_tty: bool,
@@ -12204,6 +12213,7 @@ for cmd in cmds:
     // H1-5: Cross-device read-only tests with fake direct (tailnet) & Edge HTTP routes
     // -----------------------------------------------------------------------
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct FakeTailnetStatus {
         status: crate::tailnet_localapi::TailnetStatus,
     }
@@ -12217,6 +12227,7 @@ for cmd in cmds:
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct FakeHttpRouteServer {
         origin: String,
         addr: String,
@@ -12226,6 +12237,7 @@ for cmd in cmds:
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     impl FakeHttpRouteServer {
         fn start<F>(handler: F) -> Self
         where
@@ -12355,6 +12367,7 @@ for cmd in cmds:
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn fake_remote_tool_mcp_response(body: &str, remote_dev: &str) -> (u16, Value) {
         let req: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
         let id = req.get("id").cloned().unwrap_or(Value::Null);

@@ -739,6 +739,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn historical_linked_worktree_membership_is_reconciled_before_one_remove_retry() {
         let root = temp_repo();
         let snapshot = workspace_snapshot(&root);
@@ -805,6 +809,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn worktree_remove_reconcile_stays_fail_closed_without_linked_open_proof() {
         let root = temp_repo();
         let snapshot = workspace_snapshot(&root);

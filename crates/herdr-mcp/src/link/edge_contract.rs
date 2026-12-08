@@ -175,16 +175,17 @@ const HEALTH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// failed on Windows (no such path), so the probe uses the crate's own HTTP
 /// client: no executable discovery, no platform-specific path.
 fn fetch_health_body(health_url: &str) -> Result<String, EdgeContractError> {
-    let client = reqwest::blocking::Client::builder()
+    let builder = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(HEALTH_PROBE_TIMEOUT)
-        .timeout(HEALTH_PROBE_TIMEOUT)
-        .build()
-        .map_err(|error| {
-            EdgeContractError::TransportUnavailable(format!(
-                "cannot build Edge /health probe client: {error}"
-            ))
-        })?;
+        .timeout(HEALTH_PROBE_TIMEOUT);
+    #[cfg(all(test, windows))]
+    let builder = builder.no_proxy();
+    let client = builder.build().map_err(|error| {
+        EdgeContractError::TransportUnavailable(format!(
+            "cannot build Edge /health probe client: {error}"
+        ))
+    })?;
     let response = client
         .get(health_url)
         .header(reqwest::header::ACCEPT, "application/json")
@@ -361,9 +362,7 @@ mod tests {
     /// qualified Relay route can defer the contract fence to the hello.
     #[test]
     fn refused_edge_connection_is_transport_unavailable() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let port: u16 = 1;
 
         let error = fetch_health_body(&format!("http://127.0.0.1:{port}/health"))
             .expect_err("a refused connection must fail the probe");

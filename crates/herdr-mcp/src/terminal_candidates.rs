@@ -109,7 +109,9 @@ fn trusted_candidate(path: &Path) -> Option<crate::rex_terminal::SocketFingerpri
 }
 
 /// The only symlink component a candidate path may contain.
+#[cfg_attr(not(unix), allow(dead_code))]
 const TRUSTED_TMP_ALIAS: &str = "/tmp";
+#[cfg_attr(not(unix), allow(dead_code))]
 const TRUSTED_TMP_TARGET: &str = "/private/tmp";
 
 /// One directory component: a real directory owned by this user or root, written

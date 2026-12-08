@@ -5,6 +5,7 @@
 //! intentionally opt-in during the Rust migration; production ownership is
 //! enabled only after `/mcp` and every `/push/*` route have parity.
 
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::pin::Pin;

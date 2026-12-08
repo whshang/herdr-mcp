@@ -4970,6 +4970,7 @@ impl IsolatedTailnetRuntimeForSyncTest {
         }
     }
 
+    #[cfg_attr(not(unix), allow(unused_mut))]
     pub(crate) fn shutdown(mut self) {
         self.loopback_task.abort();
         self.tailnet_task.abort();
@@ -5583,7 +5584,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     async fn post_mcp_payload(app: &Router, body: Value, extra: Vec<(&str, &str)>) -> Value {
         let mut headers = vec![("user-agent", "openai-mcp/1.0")];
         headers.extend(extra);
@@ -5596,7 +5596,6 @@ mod tests {
 
     /// Raw wire body (SSE or JSON) for assertions about responses that are not
     /// plain JSON, such as `initialize`.
-    #[cfg(unix)]
     async fn post_mcp_raw(app: &Router, body: Value) -> String {
         let request = rpc_request(
             Method::POST,
@@ -5636,6 +5635,7 @@ mod tests {
     /// Raw `(status, payload)` for a `tools/call` that may be refused at the
     /// entrypoint, e.g. a drifted backend returning 409 instead of the 200 a
     /// served call produces.
+    #[cfg_attr(not(unix), allow(dead_code))]
     async fn public_tool_response(
         app: &Router,
         name: &str,
@@ -11912,39 +11912,75 @@ mod tests {
         Arc<Mutex<Vec<Value>>>,
     ) {
         use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixListener;
 
         static SOCKET_SEQ: AtomicU64 = AtomicU64::new(0);
         let unique = SOCKET_SEQ.fetch_add(1, Ordering::SeqCst);
-        // Keep the socket path short: unix domain socket paths are bounded by
-        // SUN_LEN on some platforms.
-        let socket = env::temp_dir().join(format!(
-            "herdr-mcp-h2w-{}-{unique}.sock",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&socket);
-        let guard = crate::test_env::TempUnixSocketGuard::file(&socket);
-        let listener = UnixListener::bind(&socket).unwrap();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let recorded = requests.clone();
-        std::thread::spawn(move || {
-            for response in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut line = String::new();
-                BufReader::new(stream.try_clone().unwrap())
-                    .read_line(&mut line)
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixListener;
+
+            // Keep the socket path short: unix domain socket paths are bounded by
+            // SUN_LEN on some platforms.
+            let socket = env::temp_dir().join(format!(
+                "herdr-mcp-h2w-{}-{unique}.sock",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&socket);
+            let guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+            let listener = UnixListener::bind(&socket).unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let recorded = requests.clone();
+            std::thread::spawn(move || {
+                for response in responses {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(stream.try_clone().unwrap())
+                        .read_line(&mut line)
+                        .unwrap();
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    recorded.lock().unwrap().push(request.clone());
+                    writeln!(
+                        stream,
+                        "{}",
+                        json!({"id": request["id"], "result": response})
+                    )
                     .unwrap();
-                let request: Value = serde_json::from_str(&line).unwrap();
-                recorded.lock().unwrap().push(request.clone());
-                writeln!(
-                    stream,
-                    "{}",
-                    json!({"id": request["id"], "result": response})
-                )
+                }
+            });
+            (socket, guard, requests)
+        }
+
+        #[cfg(windows)]
+        {
+            use interprocess::local_socket::{GenericNamespaced, ListenerOptions, prelude::*};
+
+            let pipe_name = format!("herdr-mcp-h2w-{}-{unique}", std::process::id());
+            let socket = PathBuf::from(&pipe_name);
+            let guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+            let listener = ListenerOptions::new()
+                .name(pipe_name.to_ns_name::<GenericNamespaced>().unwrap())
+                .create_sync()
                 .unwrap();
-            }
-        });
-        (socket, guard, requests)
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let recorded = requests.clone();
+            std::thread::spawn(move || {
+                for response in responses {
+                    let mut stream = listener.accept().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&mut stream).read_line(&mut line).unwrap();
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    recorded.lock().unwrap().push(request.clone());
+                    writeln!(
+                        stream,
+                        "{}",
+                        json!({"id": request["id"], "result": response})
+                    )
+                    .unwrap();
+                }
+            });
+            (socket, guard, requests)
+        }
     }
 
     /// Production-shaped AppState for dispatch tests: the durable task

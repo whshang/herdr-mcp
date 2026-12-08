@@ -995,6 +995,7 @@ impl PromptRegistry {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn has_tui_runtime(&self) -> bool {
         self.inner.cache.is_some() || self.inner.client.is_some()
     }
@@ -1159,6 +1160,7 @@ impl PromptRegistry {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn register_task(
         &self,
         input: RegisterTaskInput<'_>,

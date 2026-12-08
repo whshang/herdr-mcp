@@ -81,8 +81,8 @@ pub(crate) fn handle_remote_attach(
             ctx,
             io,
         );
-        return AttachError::new("unsupported_platform", "cross-device attach requires Unix")
-            .into_response(Some(&canon), fmt);
+        AttachError::new("unsupported_platform", "cross-device attach requires Unix")
+            .into_response(Some(&canon), fmt)
     }
     #[cfg(unix)]
     {

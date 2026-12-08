@@ -344,7 +344,13 @@ fn broker_identity_survives_generation_rotation() {
         let current = config.join("runtime").join("current");
         let _ = fs::remove_dir_all(&current);
         fs::create_dir_all(current.parent().unwrap()).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&generation_dir, &current).unwrap();
+        #[cfg(windows)]
+        {
+            fs::create_dir_all(&current).unwrap();
+            fs::write(current.join("generation"), generation).unwrap();
+        }
     }
 
     // The broker path and bytes must be untouched by rotation.

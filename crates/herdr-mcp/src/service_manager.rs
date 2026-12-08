@@ -137,6 +137,7 @@ pub(crate) fn acquire_mutation_lock() -> Result<ServiceMutationLease, String> {
 
 /// Private-directory helper: refuses a symlinked path, creates what is missing,
 /// and secures the result with mode `0o700`.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn ensure_secure_dir(path: &std::path::Path) -> Result<(), String> {
     if let Ok(metadata) = std::fs::symlink_metadata(path)
         && metadata.file_type().is_symlink()
@@ -164,6 +165,7 @@ pub(crate) fn sync_dir(path: &std::path::Path) -> Result<(), String> {
 }
 
 #[cfg(not(unix))]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn sync_dir(_path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
@@ -236,6 +238,7 @@ pub(crate) fn atomic_write_fsynced(
 /// Non-Unix builds have no service-lifecycle artifact writer; the migration
 /// journal and the macOS lifecycle are the only callers.
 #[cfg(not(unix))]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn atomic_write_fsynced(
     _path: &std::path::Path,
     _bytes: &[u8],

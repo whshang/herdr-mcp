@@ -576,6 +576,8 @@ fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>, mode: u32) -> Result<(), S
     ));
     fs::write(&tmp, bytes.as_ref())
         .map_err(|error| format!("cannot write {}: {error}", tmp.display()))?;
+    #[cfg(not(unix))]
+    let _ = mode;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -27,6 +27,7 @@ impl EventStream {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn next_event(&mut self) -> Result<Option<Value>, HerdrError> {
         next_event_until(self, self.deadline)
     }

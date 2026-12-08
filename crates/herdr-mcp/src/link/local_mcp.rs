@@ -1620,7 +1620,9 @@ fn find_server_version(result: &Value) -> Option<&str> {
 mod tests {
     use std::sync::Arc;
 
-    use serde_json::{Map, Number, Value, json};
+    #[cfg(unix)]
+    use serde_json::Map;
+    use serde_json::{Number, Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     #[cfg(unix)]

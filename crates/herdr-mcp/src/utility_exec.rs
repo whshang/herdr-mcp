@@ -1,3 +1,5 @@
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use crate::exec_evidence;
 use crate::exec_sessions::ExecRegistry;
 use crate::herdr::{HerdrClient, HerdrError};
@@ -1025,11 +1027,11 @@ pub(crate) fn start_private_pane_session(
     #[cfg(windows)]
     {
         let _ = (client, registry, workspace_id, effective_root, command);
-        return json!({
+        json!({
             "ok": false,
             "code": "unsupported_platform",
             "message": "private pane execution requires the Windows Herdr named-pipe transport, which is still pending",
-        });
+        })
     }
 
     #[cfg(unix)]
@@ -2352,29 +2354,35 @@ mod tests {
         ));
         let target = root.join("target");
         std::fs::create_dir_all(&target).unwrap();
-        let link = root.join("link");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        #[cfg(unix)]
-        assert!(paths_equivalent_with_protection(&link, &target, false));
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(paths_equivalent_with_protection(&link, &target, false));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
     use super::*;
+    #[cfg(unix)]
     use std::io::Write;
     use std::sync::Arc;
 
     #[test]
     fn project_root_selection_is_fail_closed() {
-        let roots = vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")];
+        #[cfg(unix)]
+        let (a, b, c) = ("/tmp/a", "/tmp/b", "/tmp/c");
+        #[cfg(windows)]
+        let (a, b, c) = (r"C:\tmp\a", r"C:\tmp\b", r"C:\tmp\c");
+        let roots = vec![PathBuf::from(a), PathBuf::from(b)];
         assert_eq!(select_project_root(None, &roots).unwrap(), None);
         assert_eq!(
-            select_project_root(Some("/tmp/a"), &roots).unwrap(),
-            Some(PathBuf::from("/tmp/a"))
+            select_project_root(Some(a), &roots).unwrap(),
+            Some(PathBuf::from(a))
         );
         assert_eq!(
-            select_project_root(Some("/tmp/c"), &roots).unwrap_err(),
-            PathBuf::from("/tmp/c")
+            select_project_root(Some(c), &roots).unwrap_err(),
+            PathBuf::from(c)
         );
     }
 

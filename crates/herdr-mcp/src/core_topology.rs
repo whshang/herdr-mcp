@@ -319,6 +319,7 @@ fn core_workspace_layout_unavailable(message: &str) -> Value {
 /// recorded children via `parent`). Labels are ignored, including a managed
 /// label on a terminal this runtime did not create.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn proven_local_cwds(
     list_result: &Value,
     excluded_addresses: &BTreeSet<String>,
@@ -617,6 +618,7 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn unique_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "herdr-core-topo-{tag}-{}-{}",
