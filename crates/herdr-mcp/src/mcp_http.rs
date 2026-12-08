@@ -544,6 +544,7 @@ pub(crate) async fn prepare_candidate_server(
         admitted_config: state.admitted_config.clone(),
         tailnet_status: tailnet_status.clone(),
         tailnet_admission,
+        host_status: state.host_status.clone(),
     };
     let app = loopback_candidate_router(state.clone(), tailnet_private_state);
 
@@ -656,6 +657,7 @@ pub(crate) struct TailnetPrivateState {
     pub(crate) admitted_config: crate::runtime_adapter::AdmittedBackendConfig,
     pub(crate) tailnet_status: Arc<RwLock<tailnet::TailnetRuntimeStatus>>,
     pub(crate) tailnet_admission: Option<Arc<crate::tailnet_auth::TailnetAdmissionState>>,
+    pub(crate) host_status: Option<Arc<RwLock<crate::host::HostRuntimeStatus>>>,
 }
 
 /// Router served ONLY on the loopback TCP listener (`127.0.0.1:<runtime_port>`).
@@ -673,7 +675,99 @@ fn tailnet_private_router(private_state: TailnetPrivateState) -> Router {
             post(post_internal_tailnet_revocation_sync),
         )
         .route(TAILNET_PRIVATE_STATE_PATH, get(get_internal_tailnet_state))
+        .route("/internal/tcc/verify", post(post_internal_tcc_verify))
         .with_state(private_state)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InternalTccVerifyRequest {
+    #[serde(default = "default_internal_tcc_action")]
+    action: String,
+}
+
+fn default_internal_tcc_action() -> String {
+    "verify".to_owned()
+}
+
+async fn post_internal_tcc_verify(
+    State(state): State<TailnetPrivateState>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = verify_tailnet_private_entry_request(&state, &headers, peer_addr) {
+        return response;
+    }
+    if body.len() > 4096 {
+        return json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &json!({
+                "ok": false,
+                "code": "payload_too_large",
+                "error": "tcc verify request exceeds size limit",
+            }),
+        );
+    }
+    let action = if body.is_empty() {
+        default_internal_tcc_action()
+    } else {
+        match serde_json::from_slice::<InternalTccVerifyRequest>(&body) {
+            Ok(parsed) => parsed.action,
+            Err(_) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({
+                        "ok": false,
+                        "code": "invalid_request",
+                        "error": "request body must be empty or {\"action\":\"verify\"|\"mark_pending\"}",
+                    }),
+                );
+            }
+        }
+    };
+    let controller = state
+        .host_status
+        .as_ref()
+        .and_then(|status| status.read().ok().and_then(|guard| guard.tcc.clone()))
+        .or_else(crate::tcc_auth::active_host_tcc);
+    let Some(controller) = controller else {
+        return json_response(
+            StatusCode::CONFLICT,
+            &json!({
+                "ok": false,
+                "code": "managed_host_tcc_unavailable",
+                "message": "running server is not a single-host TCC owner",
+            }),
+        );
+    };
+    let snapshot = match action.as_str() {
+        "mark_pending" => controller.mark_pending_verification(),
+        "verify" => match tokio::task::spawn_blocking(move || controller.verify_now()).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({
+                        "ok": false,
+                        "code": "tcc_verify_failed",
+                        "message": format!("tcc verification task failed: {error}"),
+                    }),
+                );
+            }
+        },
+        _ => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({
+                    "ok": false,
+                    "code": "invalid_action",
+                    "error": "action must be verify or mark_pending",
+                }),
+            );
+        }
+    };
+    json_response(StatusCode::OK, &snapshot.as_health_json())
 }
 
 #[derive(serde::Deserialize)]
@@ -3537,6 +3631,12 @@ async fn health(State(state): State<AppState>) -> Response {
         && let Ok(guard) = host_status.read()
     {
         payload.insert("single_host".to_owned(), guard.health_json());
+        if let Some(controller) = guard.tcc.as_ref() {
+            payload.insert(
+                "tcc_authorization".to_owned(),
+                controller.snapshot().as_health_json(),
+            );
+        }
     }
     payload.insert("ok".to_owned(), json!(true));
     let payload = Value::Object(payload);
@@ -4895,6 +4995,7 @@ impl IsolatedTailnetRuntimeForSyncTest {
             admitted_config: app_state.admitted_config.clone(),
             tailnet_status: tailnet_status.clone(),
             tailnet_admission: Some(admission.clone()),
+            host_status: None,
         };
         let loopback_app = loopback_candidate_router(app_state.clone(), tailnet_private_state);
         let loopback_task = tokio::spawn(async move {

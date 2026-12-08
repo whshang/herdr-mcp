@@ -473,7 +473,8 @@ pub fn print_status(
             pause.target_version, pause.reason, pause.one_command_guidance
         );
     }
-    let runtime_tcc_auth = crate::tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, true);
+    let runtime_tcc_auth =
+        crate::tcc_auth::collect_managed_host_tcc_status(&paths.config_dir, config.runtime_port);
     println!(
         "TCC: {}",
         crate::tcc_auth::format_status_tcc_line(&runtime_tcc_auth, &tcc_summary, language)
@@ -590,7 +591,8 @@ fn print_status_verbose(paths: &RuntimePaths, config: &Config, language: crate::
         language.text("tcc broker", "TCC broker", "TCC broker"),
         crate::tcc_broker::status_line(&paths.config_dir)
     );
-    let runtime_tcc_auth = crate::tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, true);
+    let runtime_tcc_auth =
+        crate::tcc_auth::collect_managed_host_tcc_status(&paths.config_dir, config.runtime_port);
     println!(
         "{}: {}",
         language.text("tcc authorization", "TCC 授权状态", "TCC 認可状態"),
@@ -948,7 +950,10 @@ pub fn print_doctor(
             error: None,
         }
     };
-    let documents_permission = macos_privacy::probe_documents_permission(&paths.config_dir);
+    let runtime_tcc_auth =
+        crate::tcc_auth::collect_managed_host_tcc_status(&paths.config_dir, config.runtime_port);
+    let documents_permission =
+        crate::macos_permissions::documents_permission_from_snapshot(&runtime_tcc_auth);
     let code_identity = macos_privacy::probe_code_identity();
     let authenticated_local_mcp = probe_authenticated_local_mcp(config.runtime_port);
     let standalone_browser = crate::standalone_extension::doctor_report(&paths.config_dir);
@@ -1091,7 +1096,10 @@ pub fn print_doctor(
         event_cache.healthy,
         selected_backend,
     );
-    let macos_permissions = crate::macos_permissions::collect_status();
+    let macos_permissions = Ok(crate::macos_permissions::permission_report_from_snapshot(
+        &paths.config_dir,
+        &runtime_tcc_auth,
+    ));
     println!("{}", documents_permission.doctor_line());
     if documents_permission.tcc_prompt_pending() {
         // #844: a pending macOS Documents prompt is what stalls every control
@@ -1286,7 +1294,6 @@ pub fn print_doctor(
         println!("{line}");
     }
     let service_status = service_manager::doctor_status().ok();
-    let runtime_tcc_auth = crate::tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, true);
     let single_host = crate::single_host::collect_doctor_inventory(
         paths,
         config,
@@ -1321,6 +1328,7 @@ pub fn print_doctor(
         "major_upgrade_backup": major_upgrade_backup_json(&major_upgrade_backup),
         "repair_guide": repair_guide_json(&repair_guide),
         "orphan_candidates": crate::residue::orphan_candidates_json(&orphan_candidates),
+        "tcc_authorization": runtime_tcc_auth.as_health_json(),
         "single_host": single_host,
         "overall": readiness.as_str(),
     });
@@ -3671,6 +3679,10 @@ pub(crate) fn build_hm_doctor_snapshot(input: HmDoctorInputs<'_>) -> Value {
         "tui" => "unreachable",
         _ => "invalid",
     };
+    let host_tcc_ready = input.runtime_tcc_auth.as_ref().is_some_and(|auth| {
+        auth.get("ready").and_then(Value::as_bool) == Some(true)
+            && auth.get("authorization_state").and_then(Value::as_str) == Some("granted")
+    });
     let mut doc = json!({
         "active_runtime": active_runtime,
         "runtime_backend": backend_json,
@@ -3683,9 +3695,13 @@ pub(crate) fn build_hm_doctor_snapshot(input: HmDoctorInputs<'_>) -> Value {
         },
         "core_command_path": {
             "session_status": core_session_status,
-            "protected_roots": "refused_unverified",
-            "protected_roots_allowed": false,
-            "note": "protected (macOS TCC) root execution under herdr-core remains refused pre-launch; broker file access does not authorize Core command execution",
+            "protected_roots": if host_tcc_ready { "authorized" } else { "refused_unverified" },
+            "protected_roots_allowed": host_tcc_ready,
+            "note": if host_tcc_ready {
+                "managed host TCC authorization is verified for protected roots"
+            } else {
+                "protected (macOS TCC) root execution under herdr-core remains refused pre-launch; broker file access does not authorize Core command execution"
+            },
         },
         "core_identity_drift": { "state": admission_state, "drifted": drifted, "message": drift_message },
         "tcc_status": tcc_status,
@@ -3709,9 +3725,14 @@ pub(crate) fn build_hm_doctor_snapshot(input: HmDoctorInputs<'_>) -> Value {
 pub(crate) fn collect_hm_doctor_snapshot(paths: &RuntimePaths, config: &Config) -> Value {
     let report = collect(paths, config);
     let (admission, _) = probe_runtime_health(config.runtime_port);
-    let macos_permissions = crate::macos_permissions::collect_status();
-    let documents_permission = macos_privacy::probe_documents_permission(&paths.config_dir);
-    let runtime_tcc_auth = crate::tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, true);
+    let runtime_tcc_auth =
+        crate::tcc_auth::collect_managed_host_tcc_status(&paths.config_dir, config.runtime_port);
+    let macos_permissions = Ok(crate::macos_permissions::permission_report_from_snapshot(
+        &paths.config_dir,
+        &runtime_tcc_auth,
+    ));
+    let documents_permission =
+        crate::macos_permissions::documents_permission_from_snapshot(&runtime_tcc_auth);
     let link_status = collect_doctor_link_status_report(paths);
     let link_health = match link_status.as_ref() {
         Some(v) => match (

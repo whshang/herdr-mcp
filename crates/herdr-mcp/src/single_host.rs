@@ -114,7 +114,10 @@ pub struct SubsystemsHealth {
 pub enum TccAuthorizationState {
     Granted,
     Required,
+    PendingVerification,
+    AuthorizationLost,
     Unknown,
+    NotApplicable,
 }
 
 impl TccAuthorizationState {
@@ -122,8 +125,18 @@ impl TccAuthorizationState {
         match self {
             Self::Granted => "granted",
             Self::Required => "required",
+            Self::PendingVerification => "pending_verification",
+            Self::AuthorizationLost => "authorization_lost",
             Self::Unknown => "unknown",
+            Self::NotApplicable => "not_applicable",
         }
+    }
+
+    pub fn requires_authorization(self) -> bool {
+        matches!(
+            self,
+            Self::Required | Self::PendingVerification | Self::AuthorizationLost
+        )
     }
 }
 
@@ -160,6 +173,8 @@ pub struct TccInventory {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_identity_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probed_at_ms: Option<u64>,
@@ -167,6 +182,8 @@ pub struct TccInventory {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
 }
 
 /// Top-level read-only single-host inventory snapshot.
@@ -1319,20 +1336,32 @@ fn build_tcc_inventory_and_health(
         (is_single_host_service || probes.live_single_host.is_some()) && !broker.installed;
     let (authorization_state, auth_reason) =
         classify_tcc_authorization(config_dir, broker, single_host_tcc_active, probes);
-    let authorization_required = authorization_state == TccAuthorizationState::Required;
+    let authorization_required = authorization_state.requires_authorization();
     let ready = authorization_state == TccAuthorizationState::Granted;
+    let scope = probes
+        .runtime_tcc_auth
+        .map(|auth| auth.scope.clone())
+        .or_else(|| {
+            Some(
+                if cfg!(target_os = "macos") {
+                    "protected_roots"
+                } else {
+                    "not_applicable"
+                }
+                .to_owned(),
+            )
+        });
     let probe = probes.runtime_tcc_auth.map(|auth| auth.probe.clone());
     let probed_at_ms = probes.runtime_tcc_auth.and_then(|auth| auth.probed_at_ms);
-    let next_action = if ready {
+    let next_action = if ready || authorization_state == TccAuthorizationState::NotApplicable {
         None
     } else {
         probes
             .runtime_tcc_auth
-            .and_then(|auth| auth.next_action.clone())
-            .or_else(|| {
-                cfg!(target_os = "macos").then(|| tcc_auth::TCC_REAUTH_NEXT_STEP.to_owned())
-            })
+            .and_then(|auth| auth.next_step.clone().or_else(|| auth.next_action.clone()))
+            .or_else(|| cfg!(target_os = "macos").then(|| tcc_auth::TCC_GRANT_NEXT_STEP.to_owned()))
     };
+    let next_step = next_action.clone();
 
     let (owner, owned, loaded) = if single_host_tcc_active {
         (SubsystemOwner::SingleHost, Some(true), mcp.loaded)
@@ -1361,13 +1390,15 @@ fn build_tcc_inventory_and_health(
                 .clone()
                 .or_else(|| Some("tcc_owner_unverified".to_owned())),
         ),
-        TccAuthorizationState::Required => (
+        TccAuthorizationState::Required
+        | TccAuthorizationState::PendingVerification
+        | TccAuthorizationState::AuthorizationLost => (
             SubsystemHealthState::Degraded,
             auth_reason
                 .clone()
                 .or_else(|| Some("tcc_authorization_required".to_owned())),
         ),
-        TccAuthorizationState::Unknown => (
+        TccAuthorizationState::Unknown | TccAuthorizationState::NotApplicable => (
             SubsystemHealthState::Unknown,
             auth_reason
                 .clone()
@@ -1383,10 +1414,12 @@ fn build_tcc_inventory_and_health(
         code_identity,
         runtime_code_identity,
         code_identity_reason,
+        scope,
         probe,
         probed_at_ms,
         reason: auth_reason,
         next_action,
+        next_step,
     };
     let tcc_health = SubsystemHealth {
         state: health_state,
@@ -1421,7 +1454,7 @@ fn classify_tcc_authorization(
 ) -> (TccAuthorizationState, Option<String>) {
     if !cfg!(target_os = "macos") {
         return (
-            TccAuthorizationState::Unknown,
+            TccAuthorizationState::NotApplicable,
             Some(format!("tcc_not_applicable_on_{}", std::env::consts::OS)),
         );
     }
@@ -1449,18 +1482,20 @@ fn classify_tcc_authorization(
 
     if let Some(runtime_auth) = probes.runtime_tcc_auth {
         match runtime_auth.authorization_state {
-            TccAuthorizationState::Required => {
+            TccAuthorizationState::Required
+            | TccAuthorizationState::PendingVerification
+            | TccAuthorizationState::AuthorizationLost => {
                 return (
-                    TccAuthorizationState::Required,
+                    runtime_auth.authorization_state,
                     runtime_auth
                         .reason
                         .clone()
                         .or_else(|| Some("tcc_authorization_required".to_owned())),
                 );
             }
-            TccAuthorizationState::Unknown => {
+            TccAuthorizationState::Unknown | TccAuthorizationState::NotApplicable => {
                 return (
-                    TccAuthorizationState::Unknown,
+                    runtime_auth.authorization_state,
                     runtime_auth
                         .reason
                         .clone()

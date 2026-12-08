@@ -510,21 +510,6 @@ fn core_protected_root_exec_error(workspace: &str, root: &Path, command: &str) -
     }))
 }
 
-fn single_host_protected_root_exec_error(workspace: &str, root: &Path, command: &str) -> Value {
-    pre_start_rejection(json!({
-        "ok": false,
-        "code": "single_host_protected_root_exec_refused",
-        "operation": "herdr_exec",
-        "workspace": workspace,
-        "project_root": root.to_string_lossy(),
-        "command": command,
-        "delivery_state": "not_delivered",
-        "fallback_allowed": false,
-        "retryable": false,
-        "message": "protected (macOS TCC) root execution remains refused in single-host candidate mode; no command was started",
-    }))
-}
-
 pub fn run_durable(
     client: &HerdrClient,
     snapshot: &Value,
@@ -584,12 +569,23 @@ pub fn run_durable_for_none(
             requested_root,
         ))
     {
-        return crate::exec_tools::none_protected_root_error(
-            "herdr_exec",
-            Some(workspace_label),
-            Path::new(requested_root),
-            &command,
-        );
+        if crate::tcc_auth::is_managed_host_tcc_active() {
+            if let Err(refusal) = crate::tcc_auth::verify_managed_host_protected_root_exec(
+                "herdr_exec",
+                Some(workspace_label),
+                Path::new(requested_root),
+                &command,
+            ) {
+                return refusal;
+            }
+        } else {
+            return crate::exec_tools::none_protected_root_error(
+                "herdr_exec",
+                Some(workspace_label),
+                Path::new(requested_root),
+                &command,
+            );
+        }
     }
     let timeout_ms = match optional_u64(args, "timeout_ms", 1, MAX_TIMEOUT_MS) {
         Ok(value) => value.unwrap_or(DEFAULT_TIMEOUT_MS),
@@ -628,12 +624,23 @@ pub fn run_durable_for_none(
         }
     };
     if crate::macos_permissions::project_path_needs_protected_transport(&effective_root) {
-        return crate::exec_tools::none_protected_root_error(
-            "herdr_exec",
-            Some(workspace_label),
-            &effective_root,
-            &command,
-        );
+        if crate::tcc_auth::is_managed_host_tcc_active() {
+            if let Err(refusal) = crate::tcc_auth::verify_managed_host_protected_root_exec(
+                "herdr_exec",
+                Some(workspace_label),
+                &effective_root,
+                &command,
+            ) {
+                return refusal;
+            }
+        } else {
+            return crate::exec_tools::none_protected_root_error(
+                "herdr_exec",
+                Some(workspace_label),
+                &effective_root,
+                &command,
+            );
+        }
     }
 
     let empty_snapshot = json!({});
@@ -743,21 +750,29 @@ fn run_durable_inner(
         Ok(value) => value,
         Err(error) => return error,
     };
-    if (client.is_none() || crate::tcc_broker::in_process_readonly_enabled())
+    let managed_host_tcc = crate::tcc_auth::is_managed_host_tcc_active();
+    if (client.is_none() || managed_host_tcc)
         && let Some(requested_root) = project_root
         && crate::macos_permissions::project_path_needs_protected_transport(Path::new(
             requested_root,
         ))
     {
-        return if client.is_none() {
-            core_protected_root_exec_error(workspace_target, Path::new(requested_root), &command)
+        if managed_host_tcc {
+            if let Err(refusal) = crate::tcc_auth::verify_managed_host_protected_root_exec(
+                "herdr_exec",
+                Some(workspace_target),
+                Path::new(requested_root),
+                &command,
+            ) {
+                return refusal;
+            }
         } else {
-            single_host_protected_root_exec_error(
+            return core_protected_root_exec_error(
                 workspace_target,
                 Path::new(requested_root),
                 &command,
-            )
-        };
+            );
+        }
     }
     let timeout_ms = match optional_u64(args, "timeout_ms", 1, MAX_TIMEOUT_MS) {
         Ok(value) => value.unwrap_or(DEFAULT_TIMEOUT_MS),
@@ -783,6 +798,24 @@ fn run_durable_inner(
     let effective_root = match select_project_root(project_root, &roots) {
         Ok(Some(root)) => root,
         Ok(None) if roots.is_empty() && client.is_none() && workspace.protected_member_present => {
+            if managed_host_tcc {
+                if let Err(refusal) = crate::tcc_auth::verify_managed_host_protected_root_exec(
+                    "herdr_exec",
+                    Some(&workspace.id),
+                    Path::new(""),
+                    &command,
+                ) {
+                    return refusal;
+                }
+                return pre_start_rejection(json!({
+                    "ok": false,
+                    "reason": "project_root_required",
+                    "workspace": workspace.id,
+                    "candidates": [],
+                    "current_projects": detailed_project_views(snapshot, &workspace.id),
+                    "hint": "This workspace has no current project root; project_root requires a current attached project.",
+                }));
+            }
             return core_protected_root_exec_error(&workspace.id, Path::new(""), &command);
         }
         Ok(None) if roots.is_empty() => {
@@ -817,14 +850,21 @@ fn run_durable_inner(
             }));
         }
     };
-    if (client.is_none() || crate::tcc_broker::in_process_readonly_enabled())
+    if (client.is_none() || managed_host_tcc)
         && crate::macos_permissions::project_path_needs_protected_transport(&effective_root)
     {
-        return if client.is_none() {
-            core_protected_root_exec_error(&workspace.id, &effective_root, &command)
+        if managed_host_tcc {
+            if let Err(refusal) = crate::tcc_auth::verify_managed_host_protected_root_exec(
+                "herdr_exec",
+                Some(&workspace.id),
+                &effective_root,
+                &command,
+            ) {
+                return refusal;
+            }
         } else {
-            single_host_protected_root_exec_error(&workspace.id, &effective_root, &command)
-        };
+            return core_protected_root_exec_error(&workspace.id, &effective_root, &command);
+        }
     }
     // Opt-in durable idempotency, resolved and reserved before the live busy
     // gate. An already-settled replay and an existing pending/conflict outcome
@@ -852,7 +892,26 @@ fn run_durable_inner(
     // client. Under Core (`client.is_none()`), protected paths are refused
     // before launch above and never fall through here.
     if crate::macos_permissions::project_path_needs_protected_transport(&effective_root) {
-        if client.is_none() || crate::tcc_broker::in_process_readonly_enabled() {
+        if managed_host_tcc {
+            if let Err(refusal) = crate::tcc_auth::verify_managed_host_protected_root_exec(
+                "herdr_exec",
+                Some(&workspace.id),
+                &effective_root,
+                &command,
+            ) {
+                if let Some((key, fingerprint)) = reservation.as_ref()
+                    && let Err(release_error) = release_durable_exec(store, key, fingerprint)
+                {
+                    return idempotency_error(
+                        "idempotency_store_unavailable",
+                        format!(
+                            "protected-root refusal could not release its pending reservation ({release_error}); the command was not delivered"
+                        ),
+                    );
+                }
+                return refusal;
+            }
+        } else if client.is_none() {
             if let Some((key, fingerprint)) = reservation.as_ref()
                 && let Err(release_error) = release_durable_exec(store, key, fingerprint)
             {
@@ -863,63 +922,60 @@ fn run_durable_inner(
                     ),
                 );
             }
-            return if client.is_none() {
-                core_protected_root_exec_error(&workspace.id, &effective_root, &command)
-            } else {
-                single_host_protected_root_exec_error(&workspace.id, &effective_root, &command)
-            };
-        }
-        let client = client.expect("client checked above");
-        #[cfg(unix)]
-        {
-            let _ = cleanup_stale_scripts();
-            // #332 slice C: an independently declared read-only command must not
-            // queue behind (or hold) the shared utility pane. It runs in its own
-            // one-shot pane instead, so two parallel read-only executions never
-            // contend; the pane is reclaimed on completion, failure and timeout.
-            // Default/write/protected-path executions keep the existing utility
-            // pane, so interactive foreground contention still refuses exactly
-            // as before.
-            let run = if request.intent == Some(ExecIntent::ReadOnly) {
-                run_oneshot_readonly(
-                    client,
-                    registry,
-                    (&workspace.id, &effective_root),
-                    &command,
-                    timeout_ms,
-                    &working,
-                )
-            } else {
-                run_unix_durable(
-                    client,
-                    snapshot,
-                    registry,
-                    (&workspace.id, &effective_root),
-                    &command,
-                    timeout_ms,
-                    &working,
-                )
-            };
-            projects::invalidate_git_status_cache_for_path(&effective_root);
-            return finish_durable(store, reservation, request.intent, run);
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = client;
-            return finish_durable(
-                store,
-                reservation,
-                request.intent,
-                pre_start_rejection(json!({
-                    "ok": false,
-                    "code": "unsupported_platform",
-                    "message": "protected-path execution requires the macOS utility-pane transport",
-                    "workspace": workspace.id,
-                    "command": command,
-                    "effective_cwd": effective_root.to_string_lossy(),
-                    "project_root": effective_root.to_string_lossy(),
-                })),
-            );
+            return core_protected_root_exec_error(&workspace.id, &effective_root, &command);
+        } else {
+            let client = client.expect("client checked above");
+            #[cfg(unix)]
+            {
+                let _ = cleanup_stale_scripts();
+                // #332 slice C: an independently declared read-only command must not
+                // queue behind (or hold) the shared utility pane. It runs in its own
+                // one-shot pane instead, so two parallel read-only executions never
+                // contend; the pane is reclaimed on completion, failure and timeout.
+                // Default/write/protected-path executions keep the existing utility
+                // pane, so interactive foreground contention still refuses exactly
+                // as before.
+                let run = if request.intent == Some(ExecIntent::ReadOnly) {
+                    run_oneshot_readonly(
+                        client,
+                        registry,
+                        (&workspace.id, &effective_root),
+                        &command,
+                        timeout_ms,
+                        &working,
+                    )
+                } else {
+                    run_unix_durable(
+                        client,
+                        snapshot,
+                        registry,
+                        (&workspace.id, &effective_root),
+                        &command,
+                        timeout_ms,
+                        &working,
+                    )
+                };
+                projects::invalidate_git_status_cache_for_path(&effective_root);
+                return finish_durable(store, reservation, request.intent, run);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = client;
+                return finish_durable(
+                    store,
+                    reservation,
+                    request.intent,
+                    pre_start_rejection(json!({
+                        "ok": false,
+                        "code": "unsupported_platform",
+                        "message": "protected-path execution requires the macOS utility-pane transport",
+                        "workspace": workspace.id,
+                        "command": command,
+                        "effective_cwd": effective_root.to_string_lossy(),
+                        "project_root": effective_root.to_string_lossy(),
+                    })),
+                );
+            }
         }
     }
 

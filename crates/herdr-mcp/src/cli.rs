@@ -3250,7 +3250,17 @@ fn parse_permissions(args: &[String]) -> Result<Command, String> {
     use crate::macos_permissions::PermissionsCommand;
     match args {
         [subcommand] if subcommand == "status" => {
-            Ok(Command::Permissions(PermissionsCommand::Status))
+            Ok(Command::Permissions(PermissionsCommand::Status {
+                json: false,
+            }))
+        }
+        [subcommand, flag] if subcommand == "status" && flag == "--json" => {
+            Ok(Command::Permissions(PermissionsCommand::Status {
+                json: true,
+            }))
+        }
+        [subcommand] if subcommand == "grant" => {
+            Ok(Command::Permissions(PermissionsCommand::Grant))
         }
         [subcommand] if subcommand == "setup" => {
             Ok(Command::Permissions(PermissionsCommand::Setup {
@@ -3265,7 +3275,10 @@ fn parse_permissions(args: &[String]) -> Result<Command, String> {
         [subcommand] if subcommand == "verify" => {
             Ok(Command::Permissions(PermissionsCommand::Verify))
         }
-        [] => Err("permissions requires status, setup [--upgrade-broker], or verify".to_owned()),
+        [] => Err(
+            "permissions requires status [--json], grant, setup [--upgrade-broker], or verify"
+                .to_owned(),
+        ),
         [subcommand, ..] => Err(format!(
             "invalid permissions command or arguments for '{subcommand}'"
         )),
@@ -3571,7 +3584,7 @@ User path:\n\
   herdr-mcp doctor [--verbose|--json|--local]  (default is concise; exit 0 = no known failure in probed layers)\n\
   --local prints a read-only local snapshot: allow-listed processes, loopback ports and config file mtimes; metadata only - never file contents, environment values or secrets\n\
   herdr-mcp semantic <status|setup|remove> ...  (optional openai-chat semantic route)\n\
-  herdr-mcp permissions <status|setup [--upgrade-broker]|verify>\n\
+  herdr-mcp permissions <status [--json]|grant|setup [--upgrade-broker]|verify>\n\
   herdr-mcp scan [--json] [--refresh] [--probe]\n\
   herdr-mcp agent-skill <status|sync>  (repo-fetched user-global local-agent Skill; exact runtime source identity)\n\
   herdr-mcp continuity <search|resume> ...  (durable prior-work discovery for local coding agents)\n\
@@ -4875,7 +4888,21 @@ mod tests {
         assert!(parse(args(&["network", "repair", "--force"])).is_err());
         assert_eq!(
             parse(args(&["permissions", "status"])).unwrap().command,
-            Command::Permissions(crate::macos_permissions::PermissionsCommand::Status)
+            Command::Permissions(crate::macos_permissions::PermissionsCommand::Status {
+                json: false
+            })
+        );
+        assert_eq!(
+            parse(args(&["permissions", "status", "--json"]))
+                .unwrap()
+                .command,
+            Command::Permissions(crate::macos_permissions::PermissionsCommand::Status {
+                json: true
+            })
+        );
+        assert_eq!(
+            parse(args(&["permissions", "grant"])).unwrap().command,
+            Command::Permissions(crate::macos_permissions::PermissionsCommand::Grant)
         );
         assert_eq!(
             parse(args(&["permissions", "setup"])).unwrap().command,
@@ -4896,7 +4923,7 @@ mod tests {
             })
         );
         assert!(parse(args(&["permissions"])).is_err());
-        assert!(parse(args(&["permissions", "grant"])).is_err());
+        assert!(parse(args(&["permissions", "unknown-subcommand"])).is_err());
         assert_eq!(
             parse(args(&["herdr-supervisor", "status"]))
                 .unwrap()

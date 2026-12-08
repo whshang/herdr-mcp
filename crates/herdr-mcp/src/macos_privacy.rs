@@ -4,7 +4,6 @@ use std::process::ExitCode;
 #[cfg(target_os = "macos")]
 use std::time::Duration;
 
-#[cfg(target_os = "macos")]
 pub(crate) const STABLE_CODE_IDENTIFIER: &str = "dev.herdr.mcp";
 #[cfg(target_os = "macos")]
 const DOCUMENTS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
