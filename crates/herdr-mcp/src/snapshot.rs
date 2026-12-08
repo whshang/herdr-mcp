@@ -1,5 +1,7 @@
-use crate::herdr::HerdrClient;
+use crate::herdr::{HerdrClient, HerdrError};
 use serde_json::{Map, Value, json};
+#[cfg(test)]
+use std::path::Path;
 use std::time::Duration;
 
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -44,6 +46,13 @@ pub fn fetch(client: &HerdrClient) -> Result<SnapshotResult, String> {
                 source: SnapshotSource::Snapshot,
             })
         }
+        // A missing or refusing socket has no reachable server to ask for a
+        // list either: retrying `workspace.list` would only spend a second
+        // failed connect per backoff round. Report the transport error at once
+        // and let the caller's own backoff decide when to try again.
+        Err(snapshot_error) if transport_absent(&snapshot_error) => {
+            Err(format!("session.snapshot unavailable: {snapshot_error}"))
+        }
         Err(snapshot_error) => match assemble_from_lists(client) {
             Some(value) => Ok(SnapshotResult {
                 value,
@@ -56,6 +65,32 @@ pub fn fetch(client: &HerdrClient) -> Result<SnapshotResult, String> {
     }
 }
 
+fn transport_absent(error: &HerdrError) -> bool {
+    matches!(error.code.as_str(), "socket_missing" | "connection_refused")
+}
+
+/// Test-only evidence that the list fallback really ran for one socket path.
+/// It is the second failed connect per backoff round that this module must not
+/// spend when the socket is missing, so a test counts attempts for its own path
+/// instead of matching error text (a process-wide counter would count other
+/// tests' fixtures too).
+#[cfg(test)]
+pub(crate) fn list_fallback_attempts(socket: &Path) -> usize {
+    let attempts = list_fallback_attempts_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    attempts.get(socket).copied().unwrap_or(0)
+}
+
+#[cfg(test)]
+fn list_fallback_attempts_slot()
+-> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, usize>> {
+    static SLOT: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, usize>>,
+    > = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 fn reconcile_with_lists(client: &HerdrClient, snapshot: Value) -> Value {
     let mut output = snapshot.as_object().cloned().unwrap_or_default();
     let live = fetch_live_collections(client);
@@ -66,6 +101,15 @@ fn reconcile_with_lists(client: &HerdrClient, snapshot: Value) -> Value {
 }
 
 fn assemble_from_lists(client: &HerdrClient) -> Option<Value> {
+    #[cfg(test)]
+    {
+        let mut attempts = list_fallback_attempts_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *attempts
+            .entry(client.socket_path().to_path_buf())
+            .or_insert(0) += 1;
+    }
     let workspace_result = client
         .call_with_timeout("workspace.list", json!({}), SNAPSHOT_TIMEOUT)
         .ok()?;
