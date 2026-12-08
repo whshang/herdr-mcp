@@ -2055,6 +2055,55 @@ mod tests {
         }
     }
 
+    /// A killed or aborted fixture test process cannot run its Drop cleanup,
+    /// leaving `dev.herdr-mcp.p14f-<pid>-<seq>.*` jobs that keep respawning
+    /// fixture binaries under /tmp. The instance label carries the owning test
+    /// process PID, so a later fixture start reaps every p14f job whose owner
+    /// is dead. Never touches labels outside the p14f- namespace.
+    fn reap_stale_p14f_launchd_jobs() {
+        let Ok(output) = Command::new("/bin/launchctl").arg("list").output() else {
+            return;
+        };
+        if !output.status.success() {
+            return;
+        }
+        let pattern =
+            regex::Regex::new(r"^dev\.herdr-mcp\.(p14f-(\d+)-\d+)\.(server|watchdog|health-watchdog|link|link-prod|herdr-supervisor)$").unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            let Some(label) = line.split_whitespace().nth(2) else {
+                continue;
+            };
+            let Some(caps) = pattern.captures(label) else {
+                continue;
+            };
+            let owner_pid: u32 = match caps[2].parse() {
+                Ok(pid) if pid > 0 => pid,
+                _ => continue,
+            };
+            if std::process::id() == owner_pid || owner_alive(owner_pid) {
+                continue;
+            }
+            let job_pid = launchd_service_pid(label);
+            let _ = stop_launchd_job_and_wait(label);
+            if let Some(job_pid) = job_pid
+                && owner_alive(job_pid as u32)
+            {
+                // The respawned fixture process may survive bootout when it
+                // was started in another session; kill it so no orphan
+                // listener keeps squatting on a hash port.
+                unsafe {
+                    libc::kill(job_pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    fn owner_alive(pid: u32) -> bool {
+        let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
     struct IsolatedFourProcessFixture {
         _env_guard: crate::test_env::TestEnvGuard,
         _cleanup: FixtureCleanup,
@@ -2084,6 +2133,7 @@ mod tests {
                 eprintln!("SKIP {tag}: user launchd GUI domain is unavailable");
                 return None;
             }
+            reap_stale_p14f_launchd_jobs();
             let binary =
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/herdr-mcp");
             let binary = env::var_os("HERDR_TEST_UPDATE_BINARY")
@@ -2113,7 +2163,7 @@ mod tests {
                     .success()
             );
 
-            let paths = ServicePaths::for_values(
+            let mut paths = ServicePaths::for_values(
                 instance.clone(),
                 home,
                 config.clone(),
@@ -2121,6 +2171,15 @@ mod tests {
                 binary.clone(),
                 root.join("herdr.sock"),
             );
+            // Collision-free port selection: the hash-port space (8800..=8999)
+            // collides across parallel suites and orphan listeners. Bind the
+            // wildcard port and read back the kernel-assigned port. The
+            // bind-then-release window is unavoidable because the server is a
+            // launchd child that cannot inherit a pre-bound socket; the stale
+            // job reaper above removes the historical collision source.
+            let ephemeral = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            paths.port = ephemeral.local_addr().unwrap().port();
+            drop(ephemeral);
             let link_prod_label = instance.link_prod_label();
             let supervisor_label = instance.supervisor_label();
             let cleanup = FixtureCleanup {
@@ -2439,6 +2498,7 @@ mod tests {
                 .env("HERDR_MCP_CONFIG_DIR", &self.config)
                 .env("HERDR_MCP_STATE_DIR", &self.config)
                 .env("HERDR_MCP_INSTANCE", self.instance.name().unwrap())
+                .env("HERDR_MCP_PORT", self.paths.port.to_string())
                 .env("HERDR_SOCKET_PATH", &self.paths.herdr_socket)
                 .env("PATH", "/usr/bin:/bin")
                 .env("NO_PROXY", "127.0.0.1,localhost,::1")
