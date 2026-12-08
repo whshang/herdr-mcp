@@ -1042,6 +1042,9 @@ impl EventCache {
         self.shared.stream_connected.store(false, Ordering::Release);
         self.shared.stream_live.store(false, Ordering::Release);
         if let Some(worker) = self.worker.take() {
+            // Wake a worker parked in a backoff round instead of waiting for it
+            // to poll the stop flag.
+            worker.thread().unpark();
             let _ = worker.join();
         }
     }
@@ -1058,6 +1061,11 @@ fn run_loop(client: HerdrClient, shared: Arc<SharedCache>) {
     while !shared.stop.load(Ordering::Acquire) {
         shared.stream_connected.store(false, Ordering::Release);
         shared.stream_live.store(false, Ordering::Release);
+        // Bootstrap snapshot. A missing or refusing socket is the normal cold
+        // start before Herdr runs: `snapshot::fetch` reports that transport error
+        // without a second failed connect, so enter the existing backoff round
+        // directly. The capped 5 s retry keeps picking up a Herdr that starts
+        // later, and the subscription success below resets the backoff.
         match snapshot::fetch(&client) {
             Ok(snapshot) => {
                 if let Ok(mut state) = shared.state.write() {
@@ -1392,14 +1400,20 @@ fn clear_last_error(shared: &SharedCache) {
 }
 
 fn sleep_interruptible(stop: &AtomicBool, duration: Duration) {
+    wait_for_stop(stop, duration, thread::park_timeout);
+}
+
+/// Park once for the whole remaining backoff round. An idle cache therefore
+/// wakes only at its backoff deadline or on `unpark` (see `EventCache::shutdown`)
+/// instead of polling the stop flag every 10 ms.
+fn wait_for_stop(stop: &AtomicBool, duration: Duration, park: impl Fn(Duration)) {
     let deadline = Instant::now() + duration;
-    while Instant::now() < deadline {
-        if stop.load(Ordering::Acquire) {
+    while !stop.load(Ordering::Acquire) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return;
         }
-        thread::sleep(
-            Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
-        );
+        park(remaining);
     }
 }
 
@@ -1526,6 +1540,139 @@ fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn short_socket_path(name: &str) -> std::path::PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() % 1_000_000_000)
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("cs-{name}-{}-{unique}.sock", std::process::id()))
+    }
+
+    /// user pays one connect per backoff round | Given the TUI socket is missing
+    /// | When the event-cache worker backs off | Then a round spends no
+    /// `workspace.list` retry (no second failed connect) and the wait parks once
+    /// for the whole round instead of waking every 10 ms.
+    ///
+    /// The park shape uses a fake park, so this test sleeps no 10 ms tick.
+    #[test]
+    fn user_missing_socket_backs_off_once_per_round() {
+        // The 10 ms wake-up this replaces: a fake park records what the wait
+        // asks for, and one request per round proves there is no poll loop.
+        let stop = AtomicBool::new(false);
+        let requests = std::cell::RefCell::new(Vec::new());
+        wait_for_stop(&stop, Duration::from_secs(5), |requested| {
+            requests.borrow_mut().push(requested);
+            stop.store(true, Ordering::Release);
+        });
+        let requests = requests.into_inner();
+        assert_eq!(
+            requests.len(),
+            1,
+            "one park for the whole round, not 500 ten-millisecond wakes: {requests:?}"
+        );
+        assert!(
+            requests[0] > Duration::from_millis(4900),
+            "the single park must cover the whole round: {:?}",
+            requests[0]
+        );
+
+        // A real worker against a missing socket must not spend the list retry.
+        let socket = short_socket_path("missing");
+        let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
+        assert!(!socket.exists(), "the fixture starts without a socket");
+        let before = crate::snapshot::list_fallback_attempts(&socket);
+        let mut cache = EventCache::start(HerdrClient::new(&socket));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache.last_error().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the worker must surface the missing socket"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !cache.wait_ready(Duration::from_millis(100)),
+            "a missing socket must not look ready"
+        );
+        assert_eq!(
+            crate::snapshot::list_fallback_attempts(&socket),
+            before,
+            "a missing socket must not spend a second connect on workspace.list"
+        );
+        cache.shutdown();
+    }
+
+    /// user recovers as soon as Herdr starts | Given the worker is already
+    /// backing off on a missing socket | When the socket appears | Then the next
+    /// round bootstraps and the cache becomes ready.
+    #[cfg(unix)]
+    #[test]
+    fn user_socket_appearing_during_backoff_reconnects() {
+        let socket = short_socket_path("recover");
+        let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let _ = std::fs::remove_file(&socket);
+
+        let mut cache = EventCache::start(HerdrClient::new(&socket));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache.last_error().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the worker must report the missing socket first"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                use std::io::{BufRead, BufReader, Write};
+                // Subscribed streams stay open so the cache keeps a live peer.
+                let mut open = Vec::new();
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut request = String::new();
+                            if BufReader::new(stream.try_clone().unwrap())
+                                .read_line(&mut request)
+                                .is_err()
+                            {
+                                continue;
+                            }
+                            let request: Value = serde_json::from_str(&request).unwrap_or_default();
+                            let result = if request["method"] == json!("events.subscribe") {
+                                json!({"ok": true})
+                            } else {
+                                json!({"workspaces": [], "panes": [], "agents": [], "tabs": []})
+                            };
+                            let _ = writeln!(
+                                stream,
+                                "{}",
+                                json!({"id": request["id"], "result": result})
+                            );
+                            open.push(stream);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => return,
+                    }
+                }
+            })
+        };
+
+        assert!(
+            cache.wait_ready(Duration::from_secs(10)),
+            "a socket that appears during backoff must be picked up"
+        );
+        cache.shutdown();
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        drop(std::fs::remove_file(&socket));
+    }
 
     #[test]
     fn reconnect_backoff_is_exponential_and_capped() {
