@@ -10970,6 +10970,7 @@ for cmd in cmds:
         );
         let terminals_cfg = TerminalsConfig {
             tmux: tmux_map,
+            tmux_write_opt_in: BTreeSet::new(),
             rex: rex_map,
             remote_read_allowlist: BTreeMap::new(),
         };
@@ -11408,6 +11409,7 @@ for cmd in cmds:
         let ctx = HmLocalCoreContext::for_unified(
             TerminalsConfig {
                 tmux: tmux_map,
+                tmux_write_opt_in: BTreeSet::new(),
                 rex: rex_map,
                 remote_read_allowlist: BTreeMap::new(),
             },

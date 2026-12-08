@@ -30,7 +30,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -64,6 +64,20 @@ use crate::tui_terminal::{
 pub(crate) const TERMINAL_OVERALL_DEADLINE: Duration = Duration::from_secs(15);
 
 const LIST_DEFAULT_LIMIT: usize = 100;
+
+fn tmux_default_endpoint(socket_path: &str) -> bool {
+    Path::new(socket_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        == Some("default")
+}
+
+#[cfg(test)]
+#[test]
+fn tmux_default_endpoint_requires_opt_in_path_shape() {
+    assert!(tmux_default_endpoint("/tmp/tmux-501/default"));
+    assert!(!tmux_default_endpoint("/tmp/PAR4/tmux.sock"));
+}
 const LIST_MAX_LIMIT: usize = 200;
 const READ_DEFAULT_LINES: usize = 120;
 const READ_MAX_LINES: usize = 2000;
@@ -333,38 +347,49 @@ pub(crate) fn project_terminal_providers_summary(
         return Value::Array(providers);
     };
     let builtin_enabled = backend != crate::config::RuntimeBackend::None;
-    let mut rows: Vec<(TerminalBackendKind, String, bool)> = vec![
+    let mut rows: Vec<(TerminalBackendKind, String, bool, bool)> = vec![
         (
             TerminalBackendKind::Core,
             CORE_BUILTIN_ALIAS.to_owned(),
             builtin_enabled,
+            true,
         ),
         (
             TerminalBackendKind::Tui,
             TUI_BUILTIN_ALIAS.to_owned(),
             builtin_enabled,
+            true,
         ),
     ];
     for alias in config.terminals.tmux.keys() {
-        rows.push((TerminalBackendKind::Tmux, alias.clone(), true));
+        rows.push((
+            TerminalBackendKind::Tmux,
+            alias.clone(),
+            true,
+            config.terminals.tmux_write_opt_in.contains(alias),
+        ));
     }
     for alias in config.terminals.rex.keys() {
-        rows.push((TerminalBackendKind::Rex, alias.clone(), true));
+        rows.push((TerminalBackendKind::Rex, alias.clone(), true, true));
     }
     rows.sort_by(|a, b| {
         provider_kind_str(a.0)
             .cmp(provider_kind_str(b.0))
             .then_with(|| a.1.cmp(&b.1))
     });
-    providers.extend(rows.into_iter().map(|(kind, instance, enabled)| {
-        json!({
-            "kind": provider_kind_str(kind),
-            "instance": instance,
-            "enabled": enabled,
-            "capabilities": provider_capabilities_json(kind, enabled),
-            "delivery_state_max": provider_delivery_state_max_json(kind),
-        })
-    }));
+    providers.extend(
+        rows.into_iter()
+            .map(|(kind, instance, enabled, write_opt_in)| {
+                json!({
+                    "kind": provider_kind_str(kind),
+                    "instance": instance,
+                    "enabled": enabled,
+                    "write_opt_in": write_opt_in,
+                    "capabilities": provider_capabilities_json(kind, enabled),
+                    "delivery_state_max": provider_delivery_state_max_json(kind),
+                })
+            }),
+    );
     providers.sort_by(|a, b| {
         a["kind"]
             .as_str()
@@ -834,6 +859,12 @@ impl RemoteTerminalAllowlist {
             .collect();
         TerminalsConfig {
             tmux,
+            tmux_write_opt_in: terminals
+                .tmux_write_opt_in
+                .iter()
+                .filter(|alias| self.allows_endpoint(alias))
+                .cloned()
+                .collect(),
             rex,
             remote_read_allowlist: BTreeMap::new(),
         }
@@ -1700,6 +1731,15 @@ fn terminal_write_call_inner(
                     format!("endpoint alias '{alias}' is registered for multiple backends"),
                 );
             }
+            if tmux_default_endpoint(socket_path)
+                && !config.terminals.tmux_write_opt_in.contains(&alias)
+            {
+                return router_error_json(
+                    method,
+                    "write_opt_in_required",
+                    format!("tmux endpoint '{alias}' requires explicit write opt-in"),
+                );
+            }
             let tmux_bin = match resolve_tmux_binary_for_write() {
                 Ok(bin) => bin,
                 Err(err) => return err.into_json(method),
@@ -1824,6 +1864,27 @@ fn terminal_write_call_inner(
             }
         }
         Ok(SingleRoute::Tmux) => {
+            let alias = object
+                .get("backend_instance")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    object
+                        .get("terminal_ref")
+                        .and_then(Value::as_str)
+                        .and_then(|reference| reference.split('|').nth(1))
+                });
+            let default_endpoint = alias
+                .and_then(|alias| config.terminals.tmux.get(alias))
+                .is_some_and(|socket| tmux_default_endpoint(socket));
+            if default_endpoint
+                && alias.is_none_or(|alias| !config.terminals.tmux_write_opt_in.contains(alias))
+            {
+                return router_error_json(
+                    method,
+                    "write_opt_in_required",
+                    "tmux endpoint requires explicit write opt-in",
+                );
+            }
             let tmux_bin = match resolve_tmux_binary_for_write() {
                 Ok(bin) => bin,
                 Err(err) => return err.into_json(method),
