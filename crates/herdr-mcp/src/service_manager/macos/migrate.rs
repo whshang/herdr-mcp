@@ -419,13 +419,21 @@ fn public_rollback_backups(paths: &ServicePaths, rollback: &RollbackMarkers) -> 
 
 /// One evidence backup reference: `null` when absent, otherwise the bare file
 /// name plus the SHA-256 of its bytes. Never the absolute path. Only a file
-/// directly inside the managed backup directory is hashed.
+/// directly inside the managed backup directory contributes a name or hash.
 fn public_backup_ref(paths: &ServicePaths, backup: Option<&str>) -> Value {
     let Some(backup) = backup else {
         return Value::Null;
     };
     let path = PathBuf::from(backup);
-    let sha256 = if path.parent() == Some(paths.backups_dir.as_path()) {
+    let managed = path.parent() == Some(paths.backups_dir.as_path());
+    let file_name = if managed {
+        path.file_name()
+            .map(|name| Value::String(name.to_string_lossy().into_owned()))
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let sha256 = if managed {
         read_optional_bounded(&path, 256 * 1024)
             .ok()
             .flatten()
@@ -436,7 +444,7 @@ fn public_backup_ref(paths: &ServicePaths, backup: Option<&str>) -> Value {
     };
     json!({
         "present": true,
-        "file_name": path.file_name().map(|name| name.to_string_lossy().into_owned()),
+        "file_name": file_name,
         "sha256": sha256,
     })
 }
