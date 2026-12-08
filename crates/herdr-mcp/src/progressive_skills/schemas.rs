@@ -1472,7 +1472,7 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Send approved named keys to a runtime-created Herdr Core terminal or tmux pane verified by durable creation receipt. Rejects stale endpoint generations and user objects without a receipt (creation_receipt_missing), requires explicit allow_submit=true for submit keys (enter/return/ctrl+m/ctrl+j) and allow_interrupt=true for interrupt keys (ctrl+c/ctrl+d/ctrl+z/ctrl+\\), respects HERDR_MCP_READONLY. Other backends fail closed with write_refused. fallback_allowed=false.",
+            "description": "Send approved named keys to a runtime-created Herdr Core terminal, tmux pane, or registered Rex block (via block.event key events with explicit backend_instance and top-level client_request_id; full ACK settles as delivery_state='accepted' with ok=false and code='delivery_accepted') verified by durable creation receipt. Rejects stale endpoint generations and user objects without a receipt (creation_receipt_missing), requires explicit allow_submit=true for submit keys (enter/return/ctrl+m/ctrl+j) and allow_interrupt=true for interrupt keys (ctrl+c/ctrl+d/ctrl+z/ctrl+\\), respects HERDR_MCP_READONLY. Other backends fail closed with write_refused. fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
@@ -1512,6 +1512,11 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             }
         }),
     ];
+    // PTY-only schema surface: `herdr_mcp.terminal.get` and the PTY-specific
+    // descriptions exist only where the built-in PTY provider is supported.
+    // `delivery_state_max` is projected once below for every method, so the PTY
+    // provider's write limits come from the same `TERMINAL_VERB_DESCRIPTORS`
+    // table as the other providers instead of a second PTY-only list.
     if crate::pty_terminal::SUPPORTED {
         for schema in &mut schemas {
             let description = match schema["method"].as_str().unwrap_or_default() {
@@ -1538,8 +1543,13 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                 }
                 _ => continue,
             };
-            if schema["access"] == "write" {
-                schema["pty_delivery_state_max"] = json!("delivered");
+            if schema["access"] == "write"
+                && let Some(max) = crate::terminal_router::method_delivery_state_max_json(
+                    schema["method"].as_str().unwrap_or_default(),
+                )
+                .and_then(|max| max.get("pty").cloned())
+            {
+                schema["pty_delivery_state_max"] = max;
             }
             schema["pty_description"] = json!(description);
         }
@@ -1549,6 +1559,20 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "params":{"properties":{"target":{"type":"string"},"terminal_ref":{"type":"string"},
                 "backend_instance":{"type":"string"},"expected_generation":{"type":"string"}},"required":[],"empty":false}
         }));
+    }
+    // One `delivery_state_max` projection for every method, derived from
+    // `terminal_router::TERMINAL_VERB_DESCRIPTORS`.
+    for schema in &mut schemas {
+        if let Some(method) = schema
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            && let Some(delivery_max) =
+                crate::terminal_router::method_delivery_state_max_json(&method)
+            && let Some(object) = schema.as_object_mut()
+        {
+            object.insert("delivery_state_max".to_owned(), delivery_max);
+        }
     }
     let query = query.trim().to_ascii_lowercase();
     if query.is_empty() {

@@ -42,7 +42,7 @@ use sha2::Digest;
 #[cfg(unix)]
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::progressive_skills::{TERMINAL_RUN_METHOD, TERMINAL_SEND_METHOD};
+use crate::progressive_skills::{TERMINAL_KEYS_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEND_METHOD};
 use crate::runtime_adapter::{HC_TERMINAL_SEND_MAX_BYTES, validate_core_spawn_cwd};
 use crate::state_store::{OperationLedgerInput, StateStore};
 use crate::tmux_terminal::{
@@ -389,9 +389,9 @@ pub(crate) fn parse_terminal_ref(raw: &str) -> Result<ParsedRexTerminalRef, RexE
     })
 }
 
-/// Unified per-endpoint capability matrix for Rex (B5: `run` and
-/// unconditional text `send` on runtime-created blocks with durable creation
-/// receipts; `keys`, `send_keys`, resize, data channel and `exec` remain
+/// Unified per-endpoint capability matrix for Rex (`run`, unconditional text
+/// `send`, and `keys` via `block.event` on runtime-created blocks with durable
+/// creation receipts; `kill`, resize, data channel and `exec` remain
 /// unsupported).
 pub(crate) fn capabilities_json() -> Value {
     json!({
@@ -400,7 +400,7 @@ pub(crate) fn capabilities_json() -> Value {
         "search": "supported",
         "run": "supported",
         "send": "supported",
-        "keys": "unsupported",
+        "keys": "supported",
         "send_keys": "unsupported",
         "send_text": "supported",
         "exec": "unsupported",
@@ -3345,11 +3345,12 @@ const SEARCH_LINE_EXCERPT_MAX_BYTES: usize = 512;
 // Controlled Rex write path (Slice B5: self-created blocks only)
 // ---------------------------------------------------------------------------
 
-/// Three-state write receipt for Rex mutations (`sent` / `not_sent` / `unknown`).
-/// Maps cleanly onto the unified `delivery_state` (`delivered` / `not_delivered` / `unknown`).
+/// Four-state write receipt for Rex mutations (`sent` / `accepted` / `not_sent` / `unknown`).
+/// Maps onto the unified `delivery_state` (`delivered` / `accepted` / `not_delivered` / `unknown`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReceiptState {
     Sent,
+    Accepted,
     NotSent,
     Unknown,
 }
@@ -3358,6 +3359,7 @@ impl ReceiptState {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Sent => "sent",
+            Self::Accepted => "accepted",
             Self::NotSent => "not_sent",
             Self::Unknown => "unknown",
         }
@@ -3366,6 +3368,7 @@ impl ReceiptState {
     pub(crate) fn delivery_state(self) -> &'static str {
         match self {
             Self::Sent => "delivered",
+            Self::Accepted => "accepted",
             Self::NotSent => "not_delivered",
             Self::Unknown => "unknown",
         }
@@ -4473,14 +4476,413 @@ fn attach_lost_receipt_fields(mut payload: Value, op_id: &str) -> Value {
     payload
 }
 
-/// Handles `herdr_mcp.terminal.send` on a registered local Rex endpoint (Slice B5).
+#[cfg(unix)]
+struct ResolvedRexWriteTarget {
+    explicit_alias: String,
+    endpoint_identity: String,
+    session_id: String,
+    block_id: String,
+    parsed_ref: Option<ParsedRexTerminalRef>,
+    expected_generation: Option<String>,
+    receipt: RexCreationReceipt,
+}
+
+#[cfg(unix)]
+struct VerifiedRexWriteSession {
+    session: ReadSession,
+    live_endpoint_gen: String,
+    canonical: String,
+    terminal_ref: String,
+    object_generation: String,
+}
+
+#[cfg(unix)]
+fn optional_bool_default_false(
+    object: &Map<String, Value>,
+    key: &str,
+    method: &str,
+) -> Result<bool, RexWriteError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(RexWriteError::not_sent(
+            "invalid_params",
+            format!("{method} '{key}' must be a boolean"),
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn resolve_rex_write_target(
+    endpoint: &RexEndpoint,
+    store: &StateStore,
+    object: &Map<String, Value>,
+    method: &str,
+) -> Result<ResolvedRexWriteTarget, RexWriteError> {
+    let explicit_alias = match optional_endpoint_alias(object, "backend_instance") {
+        Ok(Some(alias)) if alias == endpoint.alias => alias,
+        Ok(Some(alias)) => {
+            return Err(RexWriteError::not_sent(
+                "invalid_params",
+                format!(
+                    "backend_instance '{alias}' does not match resolved rex endpoint '{}'",
+                    endpoint.alias
+                ),
+            ));
+        }
+        Ok(None) => {
+            let msg = if method == TERMINAL_SEND_METHOD {
+                "herdr_mcp.terminal.send on Rex is unconditional (no 'if' equivalent) and requires an explicit 'backend_instance' selector"
+            } else {
+                "herdr_mcp.terminal.keys on Rex requires an explicit 'backend_instance' selector"
+            };
+            return Err(RexWriteError::not_sent("invalid_params", msg));
+        }
+        Err(err) => return Err(RexWriteError::not_sent(err.code, err.message)),
+    };
+
+    let raw_ref = optional_non_empty_string(object, "terminal_ref", 512)
+        .map_err(|err| RexWriteError::not_sent(err.code, err.message))?;
+    let raw_target = optional_non_empty_string(object, "target", 256)
+        .map_err(|err| RexWriteError::not_sent(err.code, err.message))?;
+    let expected_generation = match optional_non_empty_string(object, "expected_generation", 256) {
+        Ok(Some(raw)) if !raw.starts_with("rexgen_") => {
+            return Err(RexWriteError::not_sent(
+                "invalid_params",
+                "expected_generation for Rex must start with 'rexgen_'",
+            ));
+        }
+        Ok(value) => value,
+        Err(err) => return Err(RexWriteError::not_sent(err.code, err.message)),
+    };
+
+    if raw_ref.is_none() && raw_target.is_none() {
+        return Err(RexWriteError::not_sent(
+            "invalid_params",
+            format!(
+                "{method} requires canonical 'target' ('rex:session:<uuid>/block:<uuid>') or 'terminal_ref'"
+            ),
+        ));
+    }
+
+    let parsed_ref = match raw_ref.as_deref() {
+        Some(raw) => {
+            Some(parse_terminal_ref(raw).map_err(RexWriteError::from_pre_write_rex_error)?)
+        }
+        None => None,
+    };
+
+    if let Some(ref parsed) = parsed_ref {
+        if parsed.backend_instance != explicit_alias {
+            return Err(RexWriteError::not_sent(
+                "invalid_target",
+                format!(
+                    "terminal_ref belongs to rex endpoint '{}', conflicting with backend_instance '{explicit_alias}'",
+                    parsed.backend_instance
+                ),
+            ));
+        }
+        if parsed.endpoint_identity != endpoint.hashed_endpoint_identity() {
+            return Err(RexWriteError::unknown(
+                "stale_generation",
+                "terminal_ref endpoint_identity no longer matches registered rex endpoint",
+            ));
+        }
+    }
+
+    // Labels never authorize writes: reject human label selectors and session-only targets.
+    let parsed_target = match raw_target.as_deref() {
+        Some(raw) => match parse_rex_target_selector(raw) {
+            Ok(RexTargetSelector::CanonicalBlock {
+                session_id,
+                block_id,
+            }) => Some((session_id, block_id)),
+            Ok(RexTargetSelector::CanonicalSession { .. }) => {
+                return Err(RexWriteError::not_sent(
+                    "invalid_target",
+                    format!("{method} requires a block target 'rex:session:<uuid>/block:<uuid>'"),
+                ));
+            }
+            Ok(RexTargetSelector::HumanSession { .. } | RexTargetSelector::HumanBlock { .. }) => {
+                return Err(RexWriteError::not_sent(
+                    "invalid_target",
+                    "human label selectors are discovery-only and never authorize writes; use canonical 'rex:session:<uuid>/block:<uuid>' or 'terminal_ref'",
+                ));
+            }
+            Err(err) => return Err(RexWriteError::from_pre_write_rex_error(err)),
+        },
+        None => None,
+    };
+
+    if let (Some(parsed), Some((target_sid, target_bid))) = (&parsed_ref, &parsed_target)
+        && (parsed.session_id != *target_sid || parsed.block_id != *target_bid)
+    {
+        return Err(RexWriteError::not_sent(
+            "invalid_target",
+            format!(
+                "target '{}' conflicts with terminal_ref object '{}'",
+                canonical_address(target_sid, target_bid),
+                canonical_address(&parsed.session_id, &parsed.block_id)
+            ),
+        ));
+    }
+
+    let (session_id, block_id) = match (&parsed_ref, &parsed_target) {
+        (Some(parsed), _) => (parsed.session_id.clone(), parsed.block_id.clone()),
+        (None, Some((sid, bid))) => (sid.clone(), bid.clone()),
+        (None, None) => unreachable!("checked above"),
+    };
+
+    check_readonly_guard(method)?;
+
+    // G3 ownership-by-receipt gate: refuse user blocks before opening any network connection.
+    let endpoint_identity = endpoint.hashed_endpoint_identity();
+    let receipt = match find_creation_receipt_for_block(
+        store,
+        &endpoint_identity,
+        &session_id,
+        &block_id,
+    ) {
+        Ok(Some(receipt)) => receipt,
+        Ok(None) => {
+            return Err(RexWriteError::not_sent(
+                "creation_receipt_missing",
+                format!(
+                    "refusing write to rex block '{}/{}': no matching runtime creation receipt on endpoint '{explicit_alias}'; labels never authorize writes",
+                    session_id, block_id
+                ),
+            ));
+        }
+        Err(error) => {
+            return Err(RexWriteError::not_sent(
+                "state_store_unavailable",
+                format!("cannot verify runtime creation receipt: {error}"),
+            ));
+        }
+    };
+
+    Ok(ResolvedRexWriteTarget {
+        explicit_alias,
+        endpoint_identity,
+        session_id,
+        block_id,
+        parsed_ref,
+        expected_generation,
+        receipt,
+    })
+}
+
+#[cfg(unix)]
+async fn open_and_verify_rex_write_block(
+    endpoint: &RexEndpoint,
+    target: &ResolvedRexWriteTarget,
+    deadline: Instant,
+) -> Result<VerifiedRexWriteSession, RexWriteError> {
+    let mut session = open_write_session(endpoint, deadline).await?;
+    let outcome = async {
+        let live_endpoint_gen = endpoint_generation_string(&session.generation);
+
+        if live_endpoint_gen != target.receipt.endpoint_generation
+            || session.generation.instance_id != target.receipt.instance_id
+        {
+            return Err(RexWriteError::unknown(
+                "server_restarted",
+                "rex server restarted since this block's creation receipt was recorded; refusing write with unknown delivery state",
+            ));
+        }
+
+        if let Some(ref parsed) = target.parsed_ref
+            && parsed.endpoint_generation != live_endpoint_gen
+        {
+            return Err(RexWriteError::unknown(
+                "stale_generation",
+                "rex terminal_ref endpoint_generation does not match live server generation",
+            ));
+        }
+
+        if let Some(expected) = target.expected_generation.as_deref() {
+            let live_obj_gen =
+                object_generation_string(&session.generation, &target.session_id, &target.block_id);
+            if expected != live_endpoint_gen && expected != live_obj_gen {
+                return Err(RexWriteError::unknown(
+                    "stale_generation",
+                    "expected_generation does not match the live rex endpoint/block generation",
+                ));
+            }
+        }
+
+        let list_timeout = deadline.saturating_duration_since(Instant::now());
+        let (blocks_payload, pre_event) = session
+            .conn
+            .call_with_timeout_observing(
+                "session.list_blocks",
+                json!({ "session_id": target.session_id }),
+                list_timeout,
+                Some((&target.session_id, &target.block_id)),
+            )
+            .await
+            .map_err(RexWriteError::from_pre_write_rex_error)?;
+
+        if let Some(event_code) = pre_event {
+            return Err(RexWriteError::unknown(
+                event_code,
+                format!(
+                    "target lifecycle event '{event_code}' arrived before write; refusing write with unknown state"
+                ),
+            ));
+        }
+
+        let blocks = blocks_payload
+            .get("blocks")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                RexWriteError::not_sent(
+                    "protocol_error",
+                    "session.list_blocks did not return a blocks array",
+                )
+            })?;
+        let block = blocks
+            .iter()
+            .find(|entry| {
+                entry.get("block_id").and_then(Value::as_str) == Some(target.block_id.as_str())
+            })
+            .ok_or_else(|| {
+                RexWriteError::not_sent(
+                    "target_not_found",
+                    format!(
+                        "block {} is not in session {}",
+                        target.block_id, target.session_id
+                    ),
+                )
+            })?;
+
+        ensure_terminal_block(&target.block_id, block)
+            .map_err(RexWriteError::from_pre_write_rex_error)?;
+        if let Some(live_flavor) = block.get("flavor").and_then(Value::as_str)
+            && live_flavor != target.receipt.flavor
+        {
+            return Err(RexWriteError::unknown(
+                "stale_target",
+                format!(
+                    "block {} flavor '{live_flavor}' disagrees with creation receipt flavor '{}'",
+                    target.block_id, target.receipt.flavor
+                ),
+            ));
+        }
+        if let Some(block_host_id) = block.get("host_id").and_then(Value::as_str)
+            && !session.host_id.is_empty()
+            && block_host_id != session.host_id
+        {
+            return Err(RexWriteError::not_sent(
+                "cross_machine_unsupported",
+                "refusing write to remote-hosted rex block",
+            ));
+        }
+
+        let placement = block.get("placement").and_then(Value::as_str);
+        if placement != Some("placed") {
+            return Err(RexWriteError::unknown(
+                "block_detached",
+                format!(
+                    "block {} is detached (placement={:?}); refusing write with unknown delivery state",
+                    target.block_id,
+                    placement.unwrap_or("missing")
+                ),
+            ));
+        }
+
+        let canonical = canonical_address(&target.session_id, &target.block_id);
+        let terminal_ref = terminal_ref_for(
+            endpoint,
+            &session.generation,
+            &target.session_id,
+            &target.block_id,
+        );
+        let object_generation =
+            object_generation_string(&session.generation, &target.session_id, &target.block_id);
+        Ok((
+            live_endpoint_gen,
+            canonical,
+            terminal_ref,
+            object_generation,
+        ))
+    }
+    .await;
+
+    match outcome {
+        Ok((live_endpoint_gen, canonical, terminal_ref, object_generation)) => {
+            Ok(VerifiedRexWriteSession {
+                session,
+                live_endpoint_gen,
+                canonical,
+                terminal_ref,
+                object_generation,
+            })
+        }
+        Err(err) => {
+            session.close().await;
+            Err(err)
+        }
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn rex_write_response_base(
+    endpoint: &RexEndpoint,
+    method: &str,
+    target: &ResolvedRexWriteTarget,
+    verified: &VerifiedRexWriteSession,
+    receipt_state: ReceiptState,
+    write_receipt: Value,
+) -> Value {
+    let ok = receipt_state == ReceiptState::Sent;
+    let mut obj = json!({
+        "ok": ok,
+        "method": method,
+        "runtime": "rex",
+        "backend_kind": "rex",
+        "backend_instance": target.explicit_alias,
+        "delivery_state": receipt_state.delivery_state(),
+        "receipt_state": receipt_state.as_str(),
+        "write_receipt": write_receipt,
+        "conditional": false,
+        "fallback_allowed": false,
+        "endpoint_identity": target.endpoint_identity,
+        "endpoint_generation": verified.live_endpoint_gen,
+        "session_id": target.session_id,
+        "pane_id": target.block_id,
+        "block_id": target.block_id,
+        "target": verified.canonical,
+        "terminal_ref": verified.terminal_ref,
+        "creation_receipt_op_id": target.receipt.op_id,
+        "identity": {
+            "backend_kind": "rex",
+            "backend_instance": endpoint.alias,
+            "endpoint_identity": target.endpoint_identity,
+            "endpoint_generation": verified.live_endpoint_gen,
+            "object_id": target.block_id,
+            "object_generation": verified.object_generation,
+        },
+        "capabilities": capabilities_json(),
+    });
+    if receipt_state == ReceiptState::Accepted
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("code".to_owned(), json!("delivery_accepted"));
+        map.insert("retryable".to_owned(), json!(false));
+    }
+    obj
+}
+
+/// Handles `herdr_mcp.terminal.send` (`mode: "write" | "paste"`) on a registered local Rex endpoint.
 ///
 /// Rex has no conditional `if` equivalent: sends are unconditional, require an
 /// explicit `backend_instance` selector, and are permitted ONLY on runtime-created
-/// blocks with a matching durable creation receipt. Verification of endpoint
-/// generation + live block identity + placement and the text `write` or `paste`
-/// call run on the exact same attach connection. Disconnect, server restart, or
-/// detached block always returns `unknown` (`retryable: false`) and never resends.
+/// blocks with a matching durable creation receipt. `mode: "write"` checks
+/// `bytes_written` for `delivered`; `mode: "paste"` only receives an upstream
+/// `block.event` ACK and therefore settles as `accepted` (`ok: false`,
+/// `code: "delivery_accepted"`, `retryable: false`).
 #[cfg(unix)]
 pub(crate) async fn op_send(
     endpoint: &RexEndpoint,
@@ -4534,28 +4936,6 @@ pub(crate) async fn op_send(
         .into_json(method);
     }
 
-    let explicit_alias = match optional_endpoint_alias(object, "backend_instance") {
-        Ok(Some(alias)) if alias == endpoint.alias => alias,
-        Ok(Some(alias)) => {
-            return RexWriteError::not_sent(
-                "invalid_params",
-                format!(
-                    "backend_instance '{alias}' does not match resolved rex endpoint '{}'",
-                    endpoint.alias
-                ),
-            )
-            .into_json(method);
-        }
-        Ok(None) => {
-            return RexWriteError::not_sent(
-                "invalid_params",
-                "herdr_mcp.terminal.send on Rex is unconditional (no 'if' equivalent) and requires an explicit 'backend_instance' selector",
-            )
-            .into_json(method);
-        }
-        Err(err) => return RexWriteError::not_sent(err.code, err.message).into_json(method),
-    };
-
     let Some(text) = object.get("text").and_then(Value::as_str) else {
         return RexWriteError::not_sent(
             "invalid_params",
@@ -4580,275 +4960,33 @@ pub(crate) async fn op_send(
         }
     };
 
-    let raw_ref = match optional_non_empty_string(object, "terminal_ref", 512) {
-        Ok(value) => value,
-        Err(err) => return RexWriteError::not_sent(err.code, err.message).into_json(method),
+    let target = match resolve_rex_write_target(endpoint, store, object, method) {
+        Ok(target) => target,
+        Err(err) => return err.into_json(method),
     };
-    let raw_target = match optional_non_empty_string(object, "target", 256) {
-        Ok(value) => value,
-        Err(err) => return RexWriteError::not_sent(err.code, err.message).into_json(method),
-    };
-    let expected_generation = match optional_non_empty_string(object, "expected_generation", 256) {
-        Ok(Some(raw)) if !raw.starts_with("rexgen_") => {
-            return RexWriteError::not_sent(
-                "invalid_params",
-                "expected_generation for Rex must start with 'rexgen_'",
-            )
-            .into_json(method);
-        }
-        Ok(value) => value,
-        Err(err) => return RexWriteError::not_sent(err.code, err.message).into_json(method),
-    };
-
-    if raw_ref.is_none() && raw_target.is_none() {
-        return RexWriteError::not_sent(
-            "invalid_params",
-            "herdr_mcp.terminal.send requires canonical 'target' ('rex:session:<uuid>/block:<uuid>') or 'terminal_ref'",
-        )
-        .into_json(method);
-    }
-
-    let parsed_ref = match raw_ref.as_deref() {
-        Some(raw) => match parse_terminal_ref(raw) {
-            Ok(parsed) => Some(parsed),
-            Err(err) => {
-                return RexWriteError::from_pre_write_rex_error(err).into_json(method);
-            }
-        },
-        None => None,
-    };
-
-    if let Some(ref parsed) = parsed_ref {
-        if parsed.backend_instance != explicit_alias {
-            return RexWriteError::not_sent(
-                "invalid_target",
-                format!(
-                    "terminal_ref belongs to rex endpoint '{}', conflicting with backend_instance '{explicit_alias}'",
-                    parsed.backend_instance
-                ),
-            )
-            .into_json(method);
-        }
-        if parsed.endpoint_identity != endpoint.hashed_endpoint_identity() {
-            return RexWriteError::unknown(
-                "stale_generation",
-                "terminal_ref endpoint_identity no longer matches registered rex endpoint",
-            )
-            .into_json(method);
-        }
-    }
-
-    // Labels never authorize writes: reject human label selectors and session-only targets.
-    let parsed_target = match raw_target.as_deref() {
-        Some(raw) => match parse_rex_target_selector(raw) {
-            Ok(RexTargetSelector::CanonicalBlock {
-                session_id,
-                block_id,
-            }) => Some((session_id, block_id)),
-            Ok(RexTargetSelector::CanonicalSession { .. }) => {
-                return RexWriteError::not_sent(
-                    "invalid_target",
-                    "herdr_mcp.terminal.send requires a block target 'rex:session:<uuid>/block:<uuid>'",
-                )
-                .into_json(method);
-            }
-            Ok(RexTargetSelector::HumanSession { .. } | RexTargetSelector::HumanBlock { .. }) => {
-                return RexWriteError::not_sent(
-                    "invalid_target",
-                    "human label selectors are discovery-only and never authorize writes; use canonical 'rex:session:<uuid>/block:<uuid>' or 'terminal_ref'",
-                )
-                .into_json(method);
-            }
-            Err(err) => {
-                return RexWriteError::from_pre_write_rex_error(err).into_json(method);
-            }
-        },
-        None => None,
-    };
-
-    if let (Some(parsed), Some((target_sid, target_bid))) = (&parsed_ref, &parsed_target)
-        && (parsed.session_id != *target_sid || parsed.block_id != *target_bid)
-    {
-        return RexWriteError::not_sent(
-            "invalid_target",
-            format!(
-                "target '{}' conflicts with terminal_ref object '{}'",
-                canonical_address(target_sid, target_bid),
-                canonical_address(&parsed.session_id, &parsed.block_id)
-            ),
-        )
-        .into_json(method);
-    }
-
-    let (session_id, block_id) = match (&parsed_ref, &parsed_target) {
-        (Some(parsed), _) => (parsed.session_id.clone(), parsed.block_id.clone()),
-        (None, Some((sid, bid))) => (sid.clone(), bid.clone()),
-        (None, None) => unreachable!("checked above"),
-    };
-
-    if let Err(err) = check_readonly_guard(method) {
-        return err.into_json(method);
-    }
-
-    // G3 ownership-by-receipt gate: refuse user blocks before opening any network connection.
-    let endpoint_identity = endpoint.hashed_endpoint_identity();
-    let receipt = match find_creation_receipt_for_block(
-        store,
-        &endpoint_identity,
-        &session_id,
-        &block_id,
-    ) {
-        Ok(Some(receipt)) => receipt,
-        Ok(None) => {
-            return RexWriteError::not_sent(
-                "creation_receipt_missing",
-                format!(
-                    "refusing write to rex block '{}/{}': no matching runtime creation receipt on endpoint '{explicit_alias}'; labels never authorize writes",
-                    session_id, block_id
-                ),
-            )
-            .into_json(method);
-        }
-        Err(error) => {
-            return RexWriteError::not_sent(
-                "state_store_unavailable",
-                format!("cannot verify runtime creation receipt: {error}"),
-            )
-            .into_json(method);
-        }
-    };
-
-    // Open ONE attach connection: verify endpoint generation + block identity + placement,
-    // then transmit write/paste on that exact same connection.
-    let mut session = match open_write_session(endpoint, deadline).await {
-        Ok(session) => session,
+    let mut verified = match open_and_verify_rex_write_block(endpoint, &target, deadline).await {
+        Ok(verified) => verified,
         Err(err) => return err.into_json(method),
     };
 
     let outcome = async {
-        let live_endpoint_gen = endpoint_generation_string(&session.generation);
-
-        // Server restart check: if live generation differs from the durable creation
-        // receipt, refuse without writing and report `unknown` (never resend).
-        if live_endpoint_gen != receipt.endpoint_generation
-            || session.generation.instance_id != receipt.instance_id
-        {
-            return Err(RexWriteError::unknown(
-                "server_restarted",
-                "rex server restarted since this block's creation receipt was recorded; refusing write with unknown delivery state",
-            ));
-        }
-
-        if let Some(ref parsed) = parsed_ref
-            && parsed.endpoint_generation != live_endpoint_gen
-        {
-            return Err(RexWriteError::unknown(
-                "stale_generation",
-                "rex terminal_ref endpoint_generation does not match live server generation",
-            ));
-        }
-
-        if let Some(expected) = expected_generation.as_deref() {
-            let live_obj_gen = object_generation_string(&session.generation, &session_id, &block_id);
-            if expected != live_endpoint_gen && expected != live_obj_gen {
-                return Err(RexWriteError::unknown(
-                    "stale_generation",
-                    "expected_generation does not match the live rex endpoint/block generation",
-                ));
-            }
-        }
-
-        // Verify live block identity and placement on THIS SAME attach connection.
-        let list_timeout = deadline.saturating_duration_since(Instant::now());
-        let (blocks_payload, pre_event) = session
-            .conn
-            .call_with_timeout_observing(
-                "session.list_blocks",
-                json!({ "session_id": session_id }),
-                list_timeout,
-                Some((&session_id, &block_id)),
-            )
-            .await
-            .map_err(RexWriteError::from_pre_write_rex_error)?;
-
-        if let Some(event_code) = pre_event {
-            return Err(RexWriteError::unknown(
-                event_code,
-                format!(
-                    "target lifecycle event '{event_code}' arrived before write; refusing send with unknown state"
-                ),
-            ));
-        }
-
-        let blocks = blocks_payload
-            .get("blocks")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                RexWriteError::not_sent(
-                    "protocol_error",
-                    "session.list_blocks did not return a blocks array",
-                )
-            })?;
-        let block = blocks
-            .iter()
-            .find(|entry| entry.get("block_id").and_then(Value::as_str) == Some(block_id.as_str()))
-            .ok_or_else(|| {
-                RexWriteError::not_sent(
-                    "target_not_found",
-                    format!("block {block_id} is not in session {session_id}"),
-                )
-            })?;
-
-        ensure_terminal_block(&block_id, block).map_err(RexWriteError::from_pre_write_rex_error)?;
-        if let Some(live_flavor) = block.get("flavor").and_then(Value::as_str)
-            && live_flavor != receipt.flavor
-        {
-            return Err(RexWriteError::unknown(
-                "stale_target",
-                format!(
-                    "block {block_id} flavor '{live_flavor}' disagrees with creation receipt flavor '{}'",
-                    receipt.flavor
-                ),
-            ));
-        }
-        if let Some(block_host_id) = block.get("host_id").and_then(Value::as_str)
-            && !session.host_id.is_empty()
-            && block_host_id != session.host_id
-        {
-            return Err(RexWriteError::not_sent(
-                "cross_machine_unsupported",
-                "refusing write to remote-hosted rex block",
-            ));
-        }
-
-        // Detached block check (per Rex schema: treat any unknown placement as detached).
-        let placement = block.get("placement").and_then(Value::as_str);
-        if placement != Some("placed") {
-            return Err(RexWriteError::unknown(
-                "block_detached",
-                format!(
-                    "block {block_id} is detached (placement={:?}); refusing write with unknown delivery state",
-                    placement.unwrap_or("missing")
-                ),
-            ));
-        }
-
         // Transmit on THIS EXACT SAME attach connection.
         let write_timeout = deadline.saturating_duration_since(Instant::now());
         let bytes_written = match send_mode {
             RexSendMode::Write => {
-                let reply = session
+                let reply = verified
+                    .session
                     .conn
                     .call_mutation(
                         "block.method",
                         json!({
-                            "session_id": session_id,
-                            "block_id": block_id,
+                            "session_id": target.session_id,
+                            "block_id": target.block_id,
                             "method": "write",
                             "args": { "data": text },
                         }),
                         write_timeout,
-                        Some((&session_id, &block_id)),
+                        Some((&target.session_id, &target.block_id)),
                     )
                     .await?;
                 let written = reply.get("bytes_written").and_then(Value::as_u64);
@@ -4864,68 +5002,559 @@ pub(crate) async fn op_send(
                 written
             }
             RexSendMode::Paste => {
-                let _reply = session
+                let reply = verified
+                    .session
                     .conn
                     .call_mutation(
                         "block.event",
                         json!({
-                            "session_id": session_id,
-                            "block_id": block_id,
+                            "session_id": target.session_id,
+                            "block_id": target.block_id,
                             "event": {
                                 "type": "paste",
                                 "payload": { "text": text },
                             },
                         }),
                         write_timeout,
-                        Some((&session_id, &block_id)),
+                        Some((&target.session_id, &target.block_id)),
                     )
                     .await?;
-                Some(text.len() as u64)
+                if !reply.is_object() {
+                    return Err(RexWriteError::unknown(
+                        "protocol_error",
+                        "rex paste returned a malformed response payload; delivery is unknown",
+                    ));
+                }
+                None
             }
         };
 
-        let canonical = canonical_address(&session_id, &block_id);
-        let terminal_ref = terminal_ref_for(endpoint, &session.generation, &session_id, &block_id);
-        let object_generation =
-            object_generation_string(&session.generation, &session_id, &block_id);
-        Ok(json!({
-            "ok": true,
-            "runtime": "rex",
-            "backend_kind": "rex",
-            "backend_instance": explicit_alias,
-            "delivery_state": ReceiptState::Sent.delivery_state(),
-            "receipt_state": ReceiptState::Sent.as_str(),
-            "write_receipt": {
-                "state": ReceiptState::Sent.as_str(),
-                "mode": send_mode.as_str(),
-                "bytes_written": bytes_written,
-            },
-            "conditional": false,
-            "fallback_allowed": false,
-            "endpoint_identity": endpoint_identity,
-            "endpoint_generation": live_endpoint_gen,
-            "session_id": session_id,
-            "pane_id": block_id,
-            "block_id": block_id,
-            "target": canonical,
-            "terminal_ref": terminal_ref,
-            "mode": send_mode.as_str(),
-            "bytes_written": bytes_written,
-            "creation_receipt_op_id": receipt.op_id,
-            "identity": {
-                "backend_kind": "rex",
-                "backend_instance": endpoint.alias,
-                "endpoint_identity": endpoint.hashed_endpoint_identity(),
-                "endpoint_generation": endpoint_generation_string(&session.generation),
-                "object_id": block_id,
-                "object_generation": object_generation,
-            },
-            "capabilities": capabilities_json(),
-        }))
+        let (receipt_state, write_receipt, extra_msg) = match send_mode {
+            RexSendMode::Write => (
+                ReceiptState::Sent,
+                json!({"state": ReceiptState::Sent.as_str(), "mode": send_mode.as_str(), "bytes_written": bytes_written}),
+                None,
+            ),
+            RexSendMode::Paste => (
+                ReceiptState::Accepted,
+                json!({"state": ReceiptState::Accepted.as_str(), "mode": send_mode.as_str(), "bytes_written": Value::Null}),
+                Some("rex acknowledged the paste event; terminal effect is not verified by the server ACK"),
+            ),
+        };
+        let mut resp = rex_write_response_base(
+            endpoint,
+            method,
+            &target,
+            &verified,
+            receipt_state,
+            write_receipt,
+        );
+        if let Some(map) = resp.as_object_mut() {
+            map.insert("mode".to_owned(), json!(send_mode.as_str()));
+            map.insert("bytes_written".to_owned(), json!(bytes_written));
+            if let Some(msg) = extra_msg {
+                map.insert("message".to_owned(), json!(msg));
+            }
+        }
+        Ok(resp)
     }
     .await;
 
-    session.close().await;
+    verified.session.close().await;
+    match outcome {
+        Ok(value) => value,
+        Err(err) => err.into_json(method),
+    }
+}
+
+const REX_KEYS_MAX_ITEMS: usize = 64;
+const REX_KEYS_MAX_TOKEN_BYTES: usize = 32;
+
+#[derive(Debug, Clone)]
+struct RexKeySpec {
+    key: &'static str,
+    mods: String,
+    press_consumed_mods: String,
+    press_text: String,
+    unshifted_codepoint: u32,
+}
+
+fn is_rex_submit_key(raw: &str) -> bool {
+    matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "enter" | "return" | "kp_enter" | "ctrl+m" | "ctrl+j"
+    )
+}
+
+fn is_rex_interrupt_key(raw: &str) -> bool {
+    matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "ctrl+c" | "ctrl+d" | "ctrl+z" | "ctrl+\\"
+    )
+}
+
+struct RexNamedKey {
+    key: &'static str,
+    implies_shift: bool,
+    printable: Option<(char, u32)>,
+}
+
+fn map_rex_named_key(token: &str) -> Option<RexNamedKey> {
+    let (key, implies_shift, printable) = match token {
+        "enter" | "return" => ("enter", false, None),
+        "kp_enter" => ("numpad_enter", false, None),
+        "tab" => ("tab", false, None),
+        "backtab" => ("tab", true, None),
+        "escape" | "esc" => ("escape", false, None),
+        "backspace" | "bspace" | "bs" => ("backspace", false, None),
+        "delete" | "del" | "dc" => ("delete", false, None),
+        "insert" | "ins" | "ic" => ("insert", false, None),
+        "space" => ("space", false, Some((' ', 32))),
+        "up" => ("arrow_up", false, None),
+        "down" => ("arrow_down", false, None),
+        "left" => ("arrow_left", false, None),
+        "right" => ("arrow_right", false, None),
+        "home" => ("home", false, None),
+        "end" => ("end", false, None),
+        "pageup" | "page_up" | "pgup" | "ppage" => ("page_up", false, None),
+        "pagedown" | "page_down" | "pgdn" | "npage" => ("page_down", false, None),
+        "f1" => ("f1", false, None),
+        "f2" => ("f2", false, None),
+        "f3" => ("f3", false, None),
+        "f4" => ("f4", false, None),
+        "f5" => ("f5", false, None),
+        "f6" => ("f6", false, None),
+        "f7" => ("f7", false, None),
+        "f8" => ("f8", false, None),
+        "f9" => ("f9", false, None),
+        "f10" => ("f10", false, None),
+        "f11" => ("f11", false, None),
+        "f12" => ("f12", false, None),
+        _ => return None,
+    };
+    Some(RexNamedKey {
+        key,
+        implies_shift,
+        printable,
+    })
+}
+
+fn map_rex_printable_ascii(ch: char) -> Option<(&'static str, bool, char, u32)> {
+    // Returns (rex_key_name, shifted_in_us_layout, typed_char, unshifted_codepoint)
+    const LETTERS: [&str; 26] = [
+        "key_a", "key_b", "key_c", "key_d", "key_e", "key_f", "key_g", "key_h", "key_i", "key_j",
+        "key_k", "key_l", "key_m", "key_n", "key_o", "key_p", "key_q", "key_r", "key_s", "key_t",
+        "key_u", "key_v", "key_w", "key_x", "key_y", "key_z",
+    ];
+    const DIGITS: [&str; 10] = [
+        "digit_0", "digit_1", "digit_2", "digit_3", "digit_4", "digit_5", "digit_6", "digit_7",
+        "digit_8", "digit_9",
+    ];
+    match ch {
+        'a'..='z' => Some((
+            LETTERS[(ch as usize) - ('a' as usize)],
+            false,
+            ch,
+            ch as u32,
+        )),
+        'A'..='Z' => {
+            let lower = ch.to_ascii_lowercase();
+            Some((
+                LETTERS[(lower as usize) - ('a' as usize)],
+                true,
+                ch,
+                lower as u32,
+            ))
+        }
+        '0'..='9' => Some((DIGITS[(ch as usize) - ('0' as usize)], false, ch, ch as u32)),
+        '-' => Some(("minus", false, ch, ch as u32)),
+        '_' => Some(("minus", true, ch, '-' as u32)),
+        '=' => Some(("equal", false, ch, ch as u32)),
+        '+' => Some(("equal", true, ch, '=' as u32)),
+        '[' => Some(("bracket_left", false, ch, ch as u32)),
+        '{' => Some(("bracket_left", true, ch, '[' as u32)),
+        ']' => Some(("bracket_right", false, ch, ch as u32)),
+        '}' => Some(("bracket_right", true, ch, ']' as u32)),
+        '\\' => Some(("backslash", false, ch, ch as u32)),
+        '|' => Some(("backslash", true, ch, '\\' as u32)),
+        ';' => Some(("semicolon", false, ch, ch as u32)),
+        ':' => Some(("semicolon", true, ch, ';' as u32)),
+        '\'' => Some(("quote", false, ch, ch as u32)),
+        '"' => Some(("quote", true, ch, '\'' as u32)),
+        '`' => Some(("backquote", false, ch, ch as u32)),
+        '~' => Some(("backquote", true, ch, '`' as u32)),
+        ',' => Some(("comma", false, ch, ch as u32)),
+        '<' => Some(("comma", true, ch, ',' as u32)),
+        '.' => Some(("period", false, ch, ch as u32)),
+        '>' => Some(("period", true, ch, '.' as u32)),
+        '/' => Some(("slash", false, ch, ch as u32)),
+        '?' => Some(("slash", true, ch, '/' as u32)),
+        '!' => Some(("digit_1", true, ch, '1' as u32)),
+        '@' => Some(("digit_2", true, ch, '2' as u32)),
+        '#' => Some(("digit_3", true, ch, '3' as u32)),
+        '$' => Some(("digit_4", true, ch, '4' as u32)),
+        '%' => Some(("digit_5", true, ch, '5' as u32)),
+        '^' => Some(("digit_6", true, ch, '6' as u32)),
+        '&' => Some(("digit_7", true, ch, '7' as u32)),
+        '*' => Some(("digit_8", true, ch, '8' as u32)),
+        '(' => Some(("digit_9", true, ch, '9' as u32)),
+        ')' => Some(("digit_0", true, ch, '0' as u32)),
+        _ => None,
+    }
+}
+
+fn format_rex_mods(ctrl: bool, alt: bool, shift: bool, sup: bool) -> String {
+    let mut parts = Vec::with_capacity(4);
+    if ctrl {
+        parts.push("ctrl");
+    }
+    if alt {
+        parts.push("alt");
+    }
+    if shift {
+        parts.push("shift");
+    }
+    if sup {
+        parts.push("super");
+    }
+    parts.join("+")
+}
+
+fn map_key_token_to_rex(raw: &str) -> Option<RexKeySpec> {
+    if raw.is_empty()
+        || raw.len() > REX_KEYS_MAX_TOKEN_BYTES
+        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    let mut chars = raw.chars();
+    if let Some(ch) = chars.next()
+        && chars.next().is_none()
+        && ch.is_ascii_graphic()
+    {
+        let (key, shifted, typed, unshifted_cp) = map_rex_printable_ascii(ch)?;
+        let mods = if shifted { "shift" } else { "" };
+        return Some(RexKeySpec {
+            key,
+            mods: mods.to_owned(),
+            press_consumed_mods: mods.to_owned(),
+            press_text: typed.to_string(),
+            unshifted_codepoint: unshifted_cp,
+        });
+    }
+
+    let lower = raw.to_ascii_lowercase();
+    let (prefix, base) = match lower.rsplit_once('+') {
+        Some((prefix, base)) => (Some(prefix), base),
+        None => (None, lower.as_str()),
+    };
+
+    let mut has_ctrl = false;
+    let mut has_alt = false;
+    let mut has_shift = false;
+    let mut has_super = false;
+    if let Some(prefix) = prefix {
+        if prefix.is_empty() {
+            return None;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for modifier in prefix.split('+') {
+            let canonical = match modifier {
+                "ctrl" => {
+                    has_ctrl = true;
+                    "ctrl"
+                }
+                "alt" => {
+                    has_alt = true;
+                    "alt"
+                }
+                "shift" => {
+                    has_shift = true;
+                    "shift"
+                }
+                "super" | "meta" => {
+                    has_super = true;
+                    "super"
+                }
+                _ => return None,
+            };
+            if !seen.insert(canonical) {
+                return None;
+            }
+        }
+        if seen.is_empty() {
+            return None;
+        }
+    }
+
+    if let Some(named) = map_rex_named_key(base) {
+        let shift = has_shift || named.implies_shift;
+        let mods = format_rex_mods(has_ctrl, has_alt, shift, has_super);
+        let (press_text, unshifted_codepoint) = match named.printable {
+            Some((ch, cp)) if !has_ctrl && !has_alt && !has_super => (ch.to_string(), cp),
+            Some((_, cp)) => (String::new(), cp),
+            None => (String::new(), 0),
+        };
+        return Some(RexKeySpec {
+            key: named.key,
+            mods,
+            press_consumed_mods: String::new(),
+            press_text,
+            unshifted_codepoint,
+        });
+    }
+
+    let mut base_chars = base.chars();
+    let base_ch = base_chars.next()?;
+    if base_chars.next().is_some() || !base_ch.is_ascii_graphic() {
+        return None;
+    }
+    let (key, _, _, unshifted_cp) = map_rex_printable_ascii(base_ch)?;
+    let mods = format_rex_mods(has_ctrl, has_alt, has_shift, has_super);
+    let non_shift_mod = has_ctrl || has_alt || has_super;
+    let press_text = if non_shift_mod {
+        String::new()
+    } else if has_shift {
+        base_ch.to_ascii_uppercase().to_string()
+    } else {
+        base_ch.to_string()
+    };
+    let press_consumed_mods = if has_shift && !non_shift_mod {
+        "shift".to_owned()
+    } else {
+        String::new()
+    };
+    Some(RexKeySpec {
+        key,
+        mods,
+        press_consumed_mods,
+        press_text,
+        unshifted_codepoint: unshifted_cp,
+    })
+}
+
+fn validate_and_map_rex_keys(
+    object: &Map<String, Value>,
+    allow_submit: bool,
+    allow_interrupt: bool,
+) -> Result<Vec<RexKeySpec>, RexWriteError> {
+    let Some(items) = object.get("keys").and_then(Value::as_array) else {
+        return Err(RexWriteError::not_sent(
+            "invalid_params",
+            "herdr_mcp.terminal.keys requires a non-empty 'keys' string array",
+        ));
+    };
+    if items.is_empty() || items.len() > REX_KEYS_MAX_ITEMS {
+        return Err(RexWriteError::not_sent(
+            "invalid_params",
+            format!("herdr_mcp.terminal.keys 'keys' must have 1..={REX_KEYS_MAX_ITEMS} entries"),
+        ));
+    }
+    let mut specs = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(token) = item.as_str() else {
+            return Err(RexWriteError::not_sent(
+                "invalid_params",
+                "every entry in 'keys' must be a string",
+            ));
+        };
+        let Some(spec) = map_key_token_to_rex(token) else {
+            return Err(RexWriteError::not_sent(
+                "invalid_params",
+                format!("unsupported or malformed rex key token '{token}'"),
+            ));
+        };
+        if is_rex_submit_key(token) && !allow_submit {
+            return Err(RexWriteError::not_sent(
+                "submit_key_authorization_required",
+                format!(
+                    "submit key '{token}' requires explicit allow_submit=true on herdr_mcp.terminal.keys"
+                ),
+            ));
+        }
+        if is_rex_interrupt_key(token) && !allow_interrupt {
+            return Err(RexWriteError::not_sent(
+                "interrupt_key_authorization_required",
+                format!(
+                    "interrupt key '{token}' requires explicit allow_interrupt=true on herdr_mcp.terminal.keys"
+                ),
+            ));
+        }
+        specs.push(spec);
+    }
+    Ok(specs)
+}
+
+fn rex_key_event_payload(
+    session_id: &str,
+    block_id: &str,
+    spec: &RexKeySpec,
+    action: &str,
+) -> Value {
+    let (consumed_mods, text) = if action == "press" {
+        (spec.press_consumed_mods.as_str(), spec.press_text.as_str())
+    } else {
+        ("", "")
+    };
+    json!({
+        "session_id": session_id,
+        "block_id": block_id,
+        "event": {
+            "type": "key",
+            "payload": {
+                "key": spec.key,
+                "mods": spec.mods,
+                "consumed_mods": consumed_mods,
+                "text": text,
+                "unshifted_codepoint": spec.unshifted_codepoint,
+                "composing": false,
+                "action": action,
+            },
+        },
+    })
+}
+
+/// Executes `herdr_mcp.terminal.keys` via `block.event` (`type: "key"`,
+/// `press` + `release` per key) on a runtime-created Rex block. Because Rex
+/// returns only `{}` ACK without PTY delivery confirmation, full-sequence ACK
+/// settles as `accepted` (`ok: false`, `code: "delivery_accepted"`,
+/// `retryable: false`); any dropped response or mid-batch failure stops
+/// sending remaining frames immediately and returns `unknown`.
+#[cfg(unix)]
+pub(crate) async fn op_keys(
+    endpoint: &RexEndpoint,
+    store: &StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_KEYS_METHOD;
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "keys",
+            "allow_submit",
+            "allow_interrupt",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_local_only(object.get("machine").and_then(Value::as_str)) {
+        return RexWriteError::from_pre_write_rex_error(err).into_json(method);
+    }
+
+    let allow_submit = match optional_bool_default_false(object, "allow_submit", method) {
+        Ok(value) => value,
+        Err(err) => return err.into_json(method),
+    };
+    let allow_interrupt = match optional_bool_default_false(object, "allow_interrupt", method) {
+        Ok(value) => value,
+        Err(err) => return err.into_json(method),
+    };
+    let specs = match validate_and_map_rex_keys(object, allow_submit, allow_interrupt) {
+        Ok(specs) => specs,
+        Err(err) => return err.into_json(method),
+    };
+
+    let target = match resolve_rex_write_target(endpoint, store, object, method) {
+        Ok(target) => target,
+        Err(err) => return err.into_json(method),
+    };
+    let mut verified = match open_and_verify_rex_write_block(endpoint, &target, deadline).await {
+        Ok(verified) => verified,
+        Err(err) => return err.into_json(method),
+    };
+
+    let key_count = specs.len();
+    let total_frames = key_count * 2;
+    let outcome = async {
+        let mut frames_acked = 0usize;
+        let mut frame_idx = 0usize;
+        for spec in &specs {
+            for action in ["press", "release"] {
+                let payload =
+                    rex_key_event_payload(&target.session_id, &target.block_id, spec, action);
+                let write_timeout = deadline.saturating_duration_since(Instant::now());
+                match verified
+                    .session
+                    .conn
+                    .call_mutation(
+                        "block.event",
+                        payload,
+                        write_timeout,
+                        Some((&target.session_id, &target.block_id)),
+                    )
+                    .await
+                {
+                    Ok(reply) => {
+                        if !reply.is_object() {
+                            return Err(RexWriteError::unknown(
+                                "protocol_error",
+                                format!(
+                                    "rex block.event key frame {frame_idx}/{total_frames} returned a malformed response; stopping remaining frames with unknown state"
+                                ),
+                            )
+                            .with_details(json!({
+                                "frames_acked": frames_acked,
+                                "frames_total": total_frames,
+                                "failed_frame_index": frame_idx,
+                            })));
+                        }
+                        frames_acked += 1;
+                    }
+                    Err(mut err) => {
+                        // Once any earlier frame was sent/ACKed, any subsequent
+                        // failure (even a definite server rejection or timeout)
+                        // is a partial commit -> `unknown`, and we stop
+                        // sending remaining frames immediately.
+                        if frame_idx > 0 {
+                            err.receipt_state = ReceiptState::Unknown;
+                            err.retryable = false;
+                        }
+                        err.details = json!({
+                            "frames_acked": frames_acked,
+                            "frames_total": total_frames,
+                            "failed_frame_index": frame_idx,
+                            "inner_details": err.details,
+                        });
+                        return Err(err);
+                    }
+                }
+                frame_idx += 1;
+            }
+        }
+
+        let mut resp = rex_write_response_base(
+            endpoint,
+            method,
+            &target,
+            &verified,
+            ReceiptState::Accepted,
+            json!({
+                "state": ReceiptState::Accepted.as_str(),
+                "mode": "key",
+                "frames_acked": frames_acked,
+                "frames_total": total_frames,
+            }),
+        );
+        if let Some(map) = resp.as_object_mut() {
+            map.insert("keys_sent".to_owned(), json!(key_count));
+            map.insert("frames_acked".to_owned(), json!(frames_acked));
+            map.insert(
+                "message".to_owned(),
+                json!("rex acknowledged all key event frames; PTY input delivery is not verified by the server ACK"),
+            );
+        }
+        Ok(resp)
+    }
+    .await;
+
+    verified.session.close().await;
     match outcome {
         Ok(value) => value,
         Err(err) => err.into_json(method),
@@ -4942,12 +5571,20 @@ fn resolve_default_state_dir() -> Result<PathBuf, String> {
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy)]
+enum RexWriteOp {
+    Run,
+    Send,
+    Keys,
+}
+
+#[cfg(unix)]
 fn run_rex_write_confined(
     method: &'static str,
     endpoint: RexEndpoint,
     object: Map<String, Value>,
     deadline: Instant,
-    is_run: bool,
+    op: RexWriteOp,
 ) -> Value {
     let state_dir = match resolve_default_state_dir() {
         Ok(dir) => dir,
@@ -4982,10 +5619,10 @@ fn run_rex_write_confined(
                 .into_json(method);
             }
         };
-        if is_run {
-            runtime.block_on(op_run(&endpoint, &mut store, &object, deadline))
-        } else {
-            runtime.block_on(op_send(&endpoint, &store, &object, deadline))
+        match op {
+            RexWriteOp::Run => runtime.block_on(op_run(&endpoint, &mut store, &object, deadline)),
+            RexWriteOp::Send => runtime.block_on(op_send(&endpoint, &store, &object, deadline)),
+            RexWriteOp::Keys => runtime.block_on(op_keys(&endpoint, &store, &object, deadline)),
         }
     });
 
@@ -5036,7 +5673,7 @@ pub(crate) fn handle_run(
         endpoint.clone(),
         object.clone(),
         deadline,
-        true,
+        RexWriteOp::Run,
     )
 }
 
@@ -5061,7 +5698,32 @@ pub(crate) fn handle_send(
         endpoint.clone(),
         object.clone(),
         deadline,
-        false,
+        RexWriteOp::Send,
+    )
+}
+
+/// Synchronous router entrypoint for `herdr_mcp.terminal.keys` on Rex.
+pub(crate) fn handle_keys(
+    endpoint: &RexEndpoint,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    #[cfg(not(unix))]
+    {
+        let _ = (endpoint, object, deadline);
+        return RexWriteError::not_sent(
+            "rex_unsupported_platform",
+            "local rex Unix sockets are only supported on Unix platforms",
+        )
+        .into_json(TERMINAL_KEYS_METHOD);
+    }
+    #[cfg(unix)]
+    run_rex_write_confined(
+        TERMINAL_KEYS_METHOD,
+        endpoint.clone(),
+        object.clone(),
+        deadline,
+        RexWriteOp::Keys,
     )
 }
 

@@ -489,7 +489,8 @@ fn run_durable_fs_mutation(
         if let Some(obj) = raw.as_object_mut() {
             let mode = match settled {
                 durable_request_ledger::DurableSettle::Completed => "none",
-                durable_request_ledger::DurableSettle::RecordedUnknown => "inspect_before_retry",
+                durable_request_ledger::DurableSettle::RecordedUnknown
+                | durable_request_ledger::DurableSettle::RecordedAccepted => "inspect_before_retry",
                 durable_request_ledger::DurableSettle::PersistFailed => {
                     obj.insert("idempotency_persisted".to_owned(), json!(false));
                     "inspect_before_retry"

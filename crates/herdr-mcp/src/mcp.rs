@@ -339,6 +339,13 @@ fn terminal_caller_admission_check(
     if terminal_caller_is_relay_write_eligible(context)
         && crate::progressive_skills::is_terminal_relay_write_method(method)
     {
+        if method == crate::progressive_skills::TERMINAL_KEYS_METHOD
+            && is_rex_terminal_keys_target(params, context.admitted_config)
+        {
+            return Err(crate::terminal_router::terminal_remote_caller_refusal(
+                method,
+            ));
+        }
         return Ok(Some("relay_write".to_owned()));
     }
     crate::terminal_router::terminal_remote_read_admission_check(
@@ -1422,6 +1429,25 @@ fn is_core_terminal_kill_target(params: &Value) -> bool {
         || field("expected_generation").is_some_and(|s| s.starts_with("unix:"))
 }
 
+fn is_rex_terminal_keys_target(
+    params: &Value,
+    admitted_config: Option<&crate::runtime_adapter::AdmittedBackendConfig>,
+) -> bool {
+    let Some(obj) = params.as_object() else {
+        return false;
+    };
+    let field = |k| obj.get(k).and_then(Value::as_str).map(str::trim);
+    field("target").is_some_and(|s| s.starts_with("rex:"))
+        || field("terminal_ref").is_some_and(|s| s.starts_with("rex_ref_v1|"))
+        || field("expected_generation").is_some_and(|s| s.starts_with("rexgen_"))
+        || field("backend_instance").is_some_and(|alias| {
+            alias != crate::core_terminal::CORE_BUILTIN_ALIAS
+                && alias != crate::tui_terminal::TUI_BUILTIN_ALIAS
+                && crate::terminal_router::load_terminals(admitted_config)
+                    .is_some_and(|t| t.rex.contains_key(alias) && !t.tmux.contains_key(alias))
+        })
+}
+
 fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, String> {
     let raw_name = request
         .pointer("/params/name")
@@ -1743,6 +1769,28 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
             true,
         ));
     }
+    if name == "herdr_call"
+        && arguments.get("method").and_then(Value::as_str)
+            == Some(crate::progressive_skills::TERMINAL_KEYS_METHOD)
+        && is_rex_terminal_keys_target(
+            herdr_call_params.as_ref().unwrap_or(&Value::Null),
+            context.admitted_config,
+        )
+    {
+        return Ok(tool_result(
+            json!({
+                "ok": false,
+                "code": "invalid_params",
+                "method": crate::progressive_skills::TERMINAL_KEYS_METHOD,
+                "runtime": "rex",
+                "retryable": false,
+                "delivery_state": "not_delivered",
+                "fallback_allowed": false,
+                "message": "herdr_mcp.terminal.keys on Rex requires a stable top-level 'client_request_id' for request-ledger deduplication",
+            }),
+            true,
+        ));
+    }
     // #1094 P0-a: the same durable `client_request_id` ledger guards the
     // first-class write tools — the contracts do not declare the field, so it
     // arrives undeclared inside `params.arguments` (option (b), no epoch/hash
@@ -2049,7 +2097,8 @@ fn execute_durable_ledgered_call(
         if let Some(object) = output.as_object_mut() {
             let mode = match settled {
                 crate::durable_request_ledger::DurableSettle::Completed => "none",
-                crate::durable_request_ledger::DurableSettle::RecordedUnknown => {
+                crate::durable_request_ledger::DurableSettle::RecordedUnknown
+                | crate::durable_request_ledger::DurableSettle::RecordedAccepted => {
                     "inspect_before_retry"
                 }
                 // The execution result is returned verbatim either way, but
@@ -2596,12 +2645,15 @@ fn admitted_tool_output(
                 );
             }
             if !terminal_caller_is_remote_or_relay(context)
-                && arguments["terminal_providers"] == true
+                && arguments.get("terminal_providers").and_then(Value::as_bool) == Some(true)
                 && let Some(object) = view.as_object_mut()
             {
                 object.insert(
                     "terminal_providers".to_owned(),
-                    crate::terminal_router::pty_provider_summary(),
+                    crate::terminal_router::project_terminal_providers_summary(
+                        context.admitted_config,
+                        route.selection().backend,
+                    ),
                 );
             }
             view
