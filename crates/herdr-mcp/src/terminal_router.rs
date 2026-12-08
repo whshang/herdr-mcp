@@ -1807,6 +1807,10 @@ fn terminal_write_call_inner(
             };
             return core_terminal::handle_run(&core_config, &mut store, object, deadline);
         }
+        if alias == TUI_BUILTIN_ALIAS {
+            let tui_config = resolve_builtin_tui_config();
+            return tui_terminal_write(&tui_config, method, object, deadline);
+        }
         if let Some(socket_path) = config.terminals.rex.get(&alias) {
             if config.terminals.tmux.contains_key(&alias) || alias == TUI_BUILTIN_ALIAS {
                 return router_error_json(
@@ -8911,6 +8915,164 @@ mod tests {
         );
         assert_eq!(missing_receipt["code"], json!("creation_receipt_missing"));
         assert_eq!(missing_receipt["delivery_state"], json!("not_delivered"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tui_write_main_path_and_replaced_pane_fence_have_zero_replacement_writes() {
+        use crate::hm::tests::fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+
+        let _env_guard = crate::test_env::lock();
+        let root = std::env::temp_dir().join(format!(
+            "hm-tui-write-{}-{}",
+            std::process::id(),
+            now_epoch_ms_i64()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let socket_path = root.join("tui.sock");
+        let staging_path = root.join("tui.sock.next");
+        let _socket_guard = crate::test_env::TempUnixSocketGuard::file(&socket_path);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let _socket_env = RestoreEnvVar::set("HERDR_SOCKET_PATH", &socket_path);
+
+        let fake = FakeTuiServer::start(
+            &socket_path,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_owned")],
+                read_text_by_pane: Vec::new(),
+            },
+        );
+        let config_path = root.join("config.json");
+        let config = Config {
+            runtime_backend: crate::config::RuntimeBackend::Tui,
+            ..Default::default()
+        };
+        std::fs::write(&config_path, config.render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "tui",
+                "workspace_id": "w1",
+                "argv": ["/bin/echo", "owned"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(
+            created["ok"],
+            json!(false),
+            "accepted writes settle ok=false: {created}"
+        );
+        assert_eq!(created["code"], json!("delivery_accepted"), "{created}");
+        assert_eq!(created["delivery_state"], json!("accepted"), "{created}");
+        let terminal_ref = created["creation_receipt_op_id"]
+            .as_str()
+            .expect("creation receipt op id");
+        assert!(terminal_ref.starts_with("tui_run_"), "{created}");
+
+        let receipt = crate::state_store::StateStore::open_in_dir(&state_dir, "state.db")
+            .unwrap()
+            .operation_ledgers_by_phase(TUI_CREATION_RECEIPT_KIND, "active")
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("TUI creation receipt");
+        let receipt_json: Value =
+            serde_json::from_str(receipt.result_json.as_deref().unwrap()).unwrap();
+        let owned_ref = tui_terminal::resolve_single_pane(
+            &socket_path,
+            &serde_json::from_value(json!({"target": "tui:w1:p1"})).unwrap(),
+            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+        )
+        .unwrap()
+        .record
+        .terminal_ref(&tui_terminal::TuiEndpointInfo {
+            endpoint_identity: tui_terminal::endpoint_identity_for_path(&socket_path),
+            endpoint_generation: receipt_json["endpoint_generation"]
+                .as_str()
+                .map(str::to_owned),
+            version: None,
+            protocol: None,
+        });
+        assert_ne!(terminal_ref, owned_ref);
+
+        for (method, params) in [
+            (
+                TERMINAL_SEND_METHOD,
+                json!({"terminal_ref": owned_ref, "text": "owned"}),
+            ),
+            (
+                TERMINAL_KEYS_METHOD,
+                json!({"terminal_ref": owned_ref, "keys": ["enter"]}),
+            ),
+            (TERMINAL_KILL_METHOD, json!({"terminal_ref": owned_ref})),
+        ] {
+            let response = terminal_namespace_call(Some(&admitted), method, &params);
+            assert_eq!(
+                response["code"],
+                json!("delivery_accepted"),
+                "{method}: {response}"
+            );
+            assert_eq!(
+                response["delivery_state"],
+                json!("accepted"),
+                "{method}: {response}"
+            );
+        }
+        let writes_before_replacement = fake.write_rpc_count();
+        assert_eq!(writes_before_replacement, 4, "run + send + keys + kill");
+
+        drop(fake);
+        let replacement = FakeTuiServer::start_replacing(
+            &socket_path,
+            &staging_path,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_replaced")],
+                read_text_by_pane: Vec::new(),
+            },
+        );
+        for (method, params) in [
+            (
+                TERMINAL_SEND_METHOD,
+                json!({"terminal_ref": owned_ref, "text": "must-not-land"}),
+            ),
+            (
+                TERMINAL_KEYS_METHOD,
+                json!({"terminal_ref": owned_ref, "keys": ["enter"]}),
+            ),
+            (TERMINAL_KILL_METHOD, json!({"terminal_ref": owned_ref})),
+        ] {
+            let response = terminal_namespace_call(Some(&admitted), method, &params);
+            assert_eq!(response["ok"], json!(false), "{method}: {response}");
+            assert_eq!(
+                response["delivery_state"],
+                json!("not_delivered"),
+                "{method}: {response}"
+            );
+            assert_eq!(
+                response["code"],
+                json!("creation_receipt_missing"),
+                "{method}: {response}"
+            );
+        }
+        assert_eq!(
+            replacement.write_rpc_count(),
+            0,
+            "replacement pane must receive zero write RPCs"
+        );
+        drop(replacement);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Key-failure-path & G6 isolation test for built-in Herdr TUI:
