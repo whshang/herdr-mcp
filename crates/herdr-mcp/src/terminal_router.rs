@@ -4538,7 +4538,10 @@ fn selector_object_id_part(object: &Map<String, Value>) -> Option<String> {
         }
     }
     if target.starts_with("rex:session:") && target.contains("/block:") {
-        return target.rsplit("/block:").next().map(str::to_owned);
+        // The provider object id keeps the `block:` prefix (it is the full
+        // canonical block id), so the trailing path component is extracted
+        // verbatim — never stripped — to match cursor/observation object_id.
+        return target.rsplit('/').next().map(str::to_owned);
     }
     None
 }
@@ -4582,6 +4585,39 @@ fn project_managed_label(method: &str, projected: &mut Value) -> Result<(), Valu
         .map_err(|error| terminal_observation_error(method, "state_store_unavailable", error))
 }
 
+/// PTY output capture for observation. On platforms without the built-in PTY
+/// host the provider is unavailable: reads fail closed as unsupported instead
+/// of fabricating output.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn pty_observation_read(
+    selector: &Map<String, Value>,
+    source: tmux_terminal::ReadSource,
+    lines: usize,
+    max_bytes: usize,
+) -> Value {
+    pty_terminal::read(selector, source, lines, max_bytes)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn pty_observation_read(
+    _selector: &Map<String, Value>,
+    _source: tmux_terminal::ReadSource,
+    _lines: usize,
+    _max_bytes: usize,
+) -> Value {
+    json!({"ok": false, "code": "unsupported_capability", "message": "built-in PTY is not available on this platform", "retryable": false, "fallback_allowed": false})
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn pty_observation_get(method: &str, selector: &Map<String, Value>) -> Value {
+    pty_terminal::get(method, selector)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn pty_observation_get(method: &str, _selector: &Map<String, Value>) -> Value {
+    json!({"ok": false, "code": "unsupported_capability", "method": method, "message": "built-in PTY is not available on this platform", "retryable": false, "fallback_allowed": false})
+}
+
 /// Shared read+metadata observation capture for `terminal.wait` and
 /// `terminal.events` across every provider. The read proves current output;
 /// the metadata projection proves state, generation identity and managed
@@ -4604,7 +4640,7 @@ fn capture_observation(
     let selector = terminal_selector_object(object);
     let selector_value = Value::Object(selector.clone());
     let read = if matches!(route, SingleRoute::Pty) {
-        pty_terminal::read(&selector, source, lines, max_bytes)
+        pty_observation_read(&selector, source, lines, max_bytes)
     } else {
         let mut params = selector_value.clone();
         if let Some(obj) = params.as_object_mut() {
@@ -4627,7 +4663,7 @@ fn capture_observation(
         return Err(read);
     }
     let get = if matches!(route, SingleRoute::Pty) {
-        pty_terminal::get(method, &selector)
+        pty_observation_get(method, &selector)
     } else {
         handle_get_with_options(
             terminals,
@@ -4644,7 +4680,6 @@ fn capture_observation(
         return Err(get);
     }
     Ok((read, get))
-    }
 }
 
 fn terminal_wait_cancelled(request_cancellation: Option<&AtomicBool>) -> bool {
@@ -9692,9 +9727,11 @@ mod tests {
             TERMINAL_READ_METHOD,
             &json!({"terminal_ref": missing_ref}),
         );
+        // A pane positively absent within the verified same server generation
+        // is confirmed removal, not a generation gap.
         assert_eq!(
             missing_ref_res["code"],
-            json!("stale_target"),
+            json!("target_not_found"),
             "{missing_ref_res}"
         );
 
@@ -17318,6 +17355,10 @@ mod tests {
         let (root, state_dir, work_dir) = b7_setup_dir("hselcur");
         let sock_path = root.join("hselcur.sock");
         let sock = B7TmuxSocketFixture::new(&tmux_bin, sock_path.clone());
+        // A second keeper session must outlive `human`: tmux servers exit when
+        // their last session dies, so deleting the only session would surface
+        // as an endpoint outage (observation gap) instead of positive absence.
+        sock.start_user_pane("holder");
         sock.start_user_pane("human");
         let admitted = b7_write_config(&root, &[("hselcur", &sock_path)]);
         let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
@@ -17340,6 +17381,46 @@ mod tests {
             json!(true),
             "human selector follow-up must not be a false stale_cursor: {followed}"
         );
+
+        // Canonical identity table: the same canonical object continues, a
+        // different canonical object fails closed before any observation.
+        let prior = terminal_decode_cursor(TERMINAL_EVENTS_METHOD, &cursor).unwrap();
+        let pane_id = prior["object_id"].as_str().unwrap().to_owned();
+        let canonical_target = format!("tmux:{pane_id}");
+        let same_canonical = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EVENTS_METHOD,
+            &json!({"backend_instance": "hselcur", "target": canonical_target, "cursor": cursor}),
+        );
+        assert_eq!(
+            same_canonical["ok"],
+            json!(true),
+            "canonical target + its own cursor must continue: {same_canonical}"
+        );
+        let wrong_canonical = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EVENTS_METHOD,
+            &json!({"backend_instance": "hselcur", "target": "tmux:%999999", "cursor": cursor}),
+        );
+        assert_eq!(wrong_canonical["ok"], json!(false), "{wrong_canonical}");
+        assert_eq!(
+            wrong_canonical["code"],
+            json!("stale_cursor"),
+            "{wrong_canonical}"
+        );
+
+        // Positive absence on terminal_ref: after the pane is killed, events
+        // must report exactly one removal — never a stale_target failure.
+        let terminal_ref = baseline["terminal_ref"].as_str().unwrap().to_owned();
+        sock.run_setup(&["kill-session", "-t", "human"]);
+        let removed = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EVENTS_METHOD,
+            &json!({"backend_instance": "hselcur", "terminal_ref": terminal_ref, "cursor": cursor}),
+        );
+        assert_eq!(removed["ok"], json!(true), "{removed}");
+        assert_eq!(removed["observation_gap"], json!(false), "{removed}");
+        assert_eq!(removed["events"][0]["kind"], json!("removed"), "{removed}");
         drop(sock);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -17381,6 +17462,13 @@ mod tests {
             TERMINAL_EVENTS_METHOD,
             &json!({"backend_instance": "rex-work", "terminal_ref": terminal_ref, "cursor": cursor}),
         );
+        assert_eq!(followed["ok"], json!(true), "{followed}");
+        assert_eq!(followed["observation_gap"], json!(true), "{followed}");
+        assert_eq!(
+            followed["next_cursor"].as_str().unwrap(),
+            cursor,
+            "the gap must keep the caller's cursor byte-identical: {followed}"
+        );
         let has_removed = followed
             .get("events")
             .and_then(Value::as_array)
@@ -17391,5 +17479,183 @@ mod tests {
         );
         drop(server);
         drop(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rex_canonical_target_cursor_continues_and_deletion_removes_exactly_once() {
+        // Cursor binding on a canonical rex target: the same object keeps
+        // tracking (the static extraction must produce the provider's full
+        // `block:<id>` object id), and a terminal_ref followed into a real
+        // deletion yields exactly one positive `removed` event — after the
+        // removal marker is bound into the cursor, no further removal events.
+        let _env_guard = crate::test_env::lock();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(B5MockRexState::new()));
+        let server = b5_start_stateful_mock_rex(std::sync::Arc::clone(&state)).await;
+        let endpoint = server.endpoint();
+        let (root, admitted, state_dir, work_dir) = b5_setup_env(
+            "rexcanoncur",
+            "rex-work",
+            &endpoint.socket_path,
+            crate::config::RuntimeBackend::Tui,
+        );
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let canonical = crate::rex_terminal::canonical_address(
+            crate::rex_terminal::mock::SESSION_ID,
+            crate::rex_terminal::mock::BLOCK_ID,
+        );
+        let baseline = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EVENTS_METHOD,
+            &json!({"backend_instance": "rex-work", "target": canonical}),
+        );
+        assert_eq!(baseline["ok"], json!(true), "{baseline}");
+        let terminal_ref = baseline["terminal_ref"].as_str().unwrap().to_owned();
+        let cursor = baseline["next_cursor"].as_str().unwrap().to_owned();
+
+        // Same canonical target + own cursor: continuity, not stale_cursor.
+        let continued = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EVENTS_METHOD,
+            &json!({"backend_instance": "rex-work", "target": canonical, "cursor": cursor}),
+        );
+        assert_eq!(
+            continued["ok"],
+            json!(true),
+            "canonical target + its own cursor must continue the same object: {continued}"
+        );
+
+        // A cursor on a different canonical object is stale before any observation.
+        let other = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EVENTS_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "target": canonical.replace(
+                    crate::rex_terminal::mock::BLOCK_ID,
+                    "block:01b50000-0000-7000-8000-00000000ffff"
+                ),
+                "cursor": cursor,
+            }),
+        );
+        assert_eq!(other["ok"], json!(false), "{other}");
+        assert_eq!(other["code"], json!("stale_cursor"), "{other}");
+
+        // Real deletion: the user block id rotates, so the ref's block is
+        // positively absent within the unchanged endpoint generation.
+        state.lock().unwrap().user_block_id =
+            "block:01b50000-0000-7000-8000-00000000ffff".to_owned();
+        let removed = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EVENTS_METHOD,
+            &json!({"backend_instance": "rex-work", "terminal_ref": terminal_ref, "cursor": cursor}),
+        );
+        assert_eq!(removed["ok"], json!(true), "{removed}");
+        assert_eq!(removed["observation_gap"], json!(false), "{removed}");
+        assert_eq!(removed["events"][0]["kind"], json!("removed"), "{removed}");
+        assert_eq!(removed["event_count"], json!(1), "{removed}");
+        let removed_cursor = terminal_decode_cursor(
+            TERMINAL_EVENTS_METHOD,
+            removed["next_cursor"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(removed_cursor["removed"], json!(true), "{removed}");
+
+        // The removal is reported exactly once: the cursor carrying the
+        // removal marker must not emit it again.
+        let after = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EVENTS_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": terminal_ref,
+                "cursor": removed["next_cursor"].as_str().unwrap(),
+            }),
+        );
+        assert_eq!(after["ok"], json!(true), "{after}");
+        assert!(
+            after["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|event| event["kind"] != json!("removed")),
+            "removal must be reported exactly once: {after}"
+        );
+        drop(server);
+        drop(root);
+    }
+
+    /// Cross-provider cursor-binding identity table: for every cheaply
+    /// fixturable provider, a canonical target followed with its own cursor
+    /// continues the same object, while a different canonical object is
+    /// rejected as `stale_cursor` before any observation.
+    #[cfg(unix)]
+    #[test]
+    fn cross_provider_canonical_cursor_identity_table() {
+        use crate::hm::tests::fake_core::{
+            FakeCoreServer, FakeCoreState, full_readonly_methods, sample_t7_terminal,
+            temp_socket_dir,
+        };
+        use crate::hm::tests::fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("xidtable");
+        std::fs::create_dir_all(&root).unwrap();
+        let core_sock = root.join("core.sock");
+        let _core_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let tui_sock = root.join("tui.sock");
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _core = FakeCoreServer::start(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: full_readonly_methods(),
+                terminals: vec![sample_t7_terminal(1_796_354_951_470)],
+                hidden_finished: 0,
+                screen_by_addr: vec![("t7".to_owned(), "XID_CORE\n".to_owned())],
+            },
+        );
+        let _tui = FakeTuiServer::start(
+            &tui_sock,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_xid")],
+                read_text_by_pane: vec![("w1:p1".to_owned(), "XID_TUI\n".to_owned())],
+            },
+        );
+        let core_cfg = CoreEndpointConfig::Configured(core_sock);
+        let tui_cfg = TuiEndpointConfig::Configured(tui_sock);
+        let call = |params: Value| {
+            terminal_readonly_call_with_access_and_deadline(
+                &TerminalsConfig::default(),
+                &core_cfg,
+                &tui_cfg,
+                TerminalReadAccess::LoopbackUnrestricted,
+                TERMINAL_EVENTS_METHOD,
+                &params,
+                Instant::now() + TERMINAL_OVERALL_DEADLINE,
+            )
+        };
+        for (target, wrong_target) in [("core:t7", "core:t99"), ("tui:w1:p1", "tui:w1:p99")] {
+            let baseline = call(json!({"target": target}));
+            assert_eq!(baseline["ok"], json!(true), "{target}: {baseline}");
+            let cursor = baseline["next_cursor"].as_str().unwrap().to_owned();
+            let continued = call(json!({"target": target, "cursor": cursor}));
+            assert_eq!(
+                continued["ok"],
+                json!(true),
+                "{target}: canonical target + its own cursor must continue: {continued}"
+            );
+            let wrong = call(json!({"target": wrong_target, "cursor": cursor}));
+            assert_eq!(wrong["ok"], json!(false), "{target}: {wrong}");
+            assert_eq!(
+                wrong["code"],
+                json!("stale_cursor"),
+                "{target}: a different canonical object must be stale_cursor: {wrong}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

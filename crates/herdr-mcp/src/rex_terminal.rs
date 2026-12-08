@@ -2626,25 +2626,16 @@ pub(crate) async fn resolve_rex_target(
                 "rex server generation changed since terminal_ref was issued (server restarted or recreated)",
             ));
         }
+        // Generation and identity checks above passed: at this point a missing
+        // block is positive proof of absence within the verified generation,
+        // so `target_not_found` must surface unchanged — rewriting it to
+        // `stale_target` would hide confirmed removal from terminal.events.
         let block = resolve_block(
             session,
             &parsed.session_id,
             &RexLabelOrId::Id(parsed.block_id.clone()),
         )
-        .await
-        .map_err(|error| {
-            if error.kind == "target_not_found" {
-                RexError::new(
-                    "stale_target",
-                    format!(
-                        "block {} no longer exists on rex endpoint '{}'",
-                        parsed.block_id, endpoint.alias
-                    ),
-                )
-            } else {
-                error
-            }
-        })?;
+        .await?;
         // A canonical target supplied alongside the ref must agree with it,
         // never be silently ignored.
         if let Some(target) = raw_target {

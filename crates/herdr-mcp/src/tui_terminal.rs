@@ -833,8 +833,37 @@ pub(crate) fn resolve_single_pane(
 
     let from_terminal_ref = parsed_ref.is_some();
     let client = HerdrClient::new(socket_path);
-    let (record, live_generation) =
-        fetch_single_pane_record(&client, socket_path, pane_id, deadline, from_terminal_ref)?;
+    let (record, live_generation) = match fetch_single_pane_record(
+        &client,
+        socket_path,
+        pane_id,
+        deadline,
+        from_terminal_ref,
+    ) {
+        Ok(resolved) => resolved,
+        Err(err) if err.code == "stale_target" && parsed_ref.is_some() => {
+            // `stale_target` from the fetch only means "absent"; whether that
+            // absence is a confirmed removal depends on the generation. Probe
+            // the endpoint: same generation proves positive absence
+            // (`target_not_found`), a drifted generation proves nothing.
+            let probed = tui_rpc(&client, socket_path, "ping", json!({}), deadline, false)
+                .map(|(_, generation)| generation)
+                .unwrap_or(None);
+            let ref_generation = parsed_ref
+                .as_ref()
+                .and_then(|r| r.endpoint_generation.as_deref());
+            if probed.is_some() && probed.as_deref() == ref_generation {
+                return Err(TuiError::new(
+                    "target_not_found",
+                    format!(
+                        "pane '{pane_id}' is confirmed absent within the verified tui generation"
+                    ),
+                ));
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
 
     let info = TuiEndpointInfo {
         endpoint_identity: current_endpoint_identity,

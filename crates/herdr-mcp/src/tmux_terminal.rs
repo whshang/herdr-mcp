@@ -651,12 +651,15 @@ pub(crate) fn resolve_single_pane(
     }
 
     let pane = if let Some(tref) = parsed_ref.as_ref() {
+        // The endpoint generation check above already passed, so a pane missing
+        // from the verified-generation listing is positive proof of absence:
+        // `target_not_found` (confirmed removal) rather than `stale_target`.
         let found = panes
             .into_iter()
             .find(|pane| pane.pane_id == tref.pane_id)
             .ok_or_else(|| {
                 TmuxError::new(
-                    "stale_target",
+                    "target_not_found",
                     format!(
                         "pane '{}' no longer exists on tmux endpoint '{}'",
                         tref.pane_id, probe.alias

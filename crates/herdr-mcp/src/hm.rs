@@ -10401,11 +10401,13 @@ pub(crate) mod tests {
         assert_eq!(stale_created.payload["code"], json!("stale_target"));
         assert_eq!(stale_created.payload["fallback_allowed"], json!(false));
 
-        // 2. Stale terminal_ref: terminal removed (not_found) -> `stale_target`, exit 1.
+        // 2. terminal_ref to a removed terminal: herdr-core addresses are
+        //    permanent within their core.id, so not_found is positive proof of
+        //    removal -> `target_not_found`, exit 1.
         let missing_ref = valid_ref.replace("|t7|", "|t99|");
         let stale_missing = execute_with_context(&args(&["read", &missing_ref]), false, &ctx);
         assert_eq!(stale_missing.exit_code, exit_code::FAILED);
-        assert_eq!(stale_missing.payload["code"], json!("stale_target"));
+        assert_eq!(stale_missing.payload["code"], json!("target_not_found"));
         assert_eq!(stale_missing.payload["fallback_allowed"], json!(false));
 
         // 3. Stale terminal_ref: core.id changed -> `stale_generation`, exit 1.

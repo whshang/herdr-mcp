@@ -439,12 +439,7 @@ fn sanitize_socket_from_message(message: &str, socket_path: &Path) -> String {
     message.replace(raw_path.as_ref(), "<core-socket>")
 }
 
-fn map_core_rpc_error(
-    resp: &Value,
-    socket_path: &Path,
-    deadline: Instant,
-    from_terminal_ref: bool,
-) -> CoreError {
+fn map_core_rpc_error(resp: &Value, socket_path: &Path, deadline: Instant) -> CoreError {
     let raw_code = resp
         .get("code")
         .and_then(Value::as_str)
@@ -474,12 +469,11 @@ fn map_core_rpc_error(
         };
     }
 
+    // herdr-core terminal addresses are permanent identity within their
+    // core.id, so `not_found` is positive proof of removal regardless of
+    // whether the caller followed a plain target or a generation-bound ref.
     if raw_code == "herdr_core_not_found" || kind == Some("not_found") {
-        let code = if from_terminal_ref {
-            "stale_target"
-        } else {
-            "target_not_found"
-        };
+        let code = "target_not_found";
         return CoreError {
             code: code.to_owned(),
             message,
@@ -667,7 +661,7 @@ pub(crate) fn list_endpoint_with_all(
         &Value::Object(params),
     );
     if resp.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(map_core_rpc_error(&resp, socket_path, deadline, false));
+        return Err(map_core_rpc_error(&resp, socket_path, deadline));
     }
     let info = extract_endpoint_info(&resp)?;
     let raw_terminals = resp
@@ -783,12 +777,7 @@ pub(crate) fn resolve_single_terminal(
         &json!({ "terminal": address }),
     );
     if resp.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(map_core_rpc_error(
-            &resp,
-            socket_path,
-            deadline,
-            parsed_ref.is_some(),
-        ));
+        return Err(map_core_rpc_error(&resp, socket_path, deadline));
     }
     let info = extract_endpoint_info(&resp)?;
     let raw_terminal = resp.get("terminal").ok_or_else(|| {
@@ -877,12 +866,7 @@ fn read_snapshot_for_record(
         }),
     );
     if resp.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(map_core_rpc_error(
-            &resp,
-            socket_path,
-            options.deadline,
-            pin.previous_endpoint_generation.is_some(),
-        ));
+        return Err(map_core_rpc_error(&resp, socket_path, options.deadline));
     }
     let read_info = extract_endpoint_info(&resp)?;
     if read_info.endpoint_identity != expected_core_id {
@@ -2466,7 +2450,7 @@ fn verify_owned_terminal_receipt(
 }
 
 fn map_core_write_rpc_error(resp: &Value, socket_path: &Path, deadline: Instant) -> CoreError {
-    let mut err = map_core_rpc_error(resp, socket_path, deadline, false);
+    let mut err = map_core_rpc_error(resp, socket_path, deadline);
     let kind = resp.get("kind").and_then(Value::as_str);
     if kind == Some("status_mismatch") {
         err.code = "status_mismatch".to_owned();
