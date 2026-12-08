@@ -74,7 +74,7 @@
 | `rm` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` | `write: delivered` |
 | `get` | `read` | `read` | `read` | `read` | `read` |
 | `put` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
-| `exec` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
+| `exec` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` |
 | `dispatch_agent` | `write: delivered` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` |
 
 ### プロバイダ別の詳細と安全境界

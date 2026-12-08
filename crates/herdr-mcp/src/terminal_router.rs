@@ -281,11 +281,14 @@ const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
     TerminalVerbDescriptor {
         verb: "exec",
         method: TERMINAL_EXEC_METHOD,
-        core: VerbSupport::Write("delivered"),
-        tui: VerbSupport::Write("delivered"),
-        tmux: VerbSupport::Write("delivered"),
-        rex: VerbSupport::Write("delivered"),
-        pty: VerbSupport::Write("delivered"),
+        // The `.started` proof file is written by the same-UID shell the
+        // caller controls and is therefore forgeable, so exec can never
+        // settle above accepted for any provider (PAR7 identity rule).
+        core: VerbSupport::Write("accepted"),
+        tui: VerbSupport::Write("accepted"),
+        tmux: VerbSupport::Write("accepted"),
+        rex: VerbSupport::Write("accepted"),
+        pty: VerbSupport::Write("accepted"),
     },
     TerminalVerbDescriptor {
         verb: "dispatch_agent",
@@ -16744,13 +16747,20 @@ mod tests {
                     json!("unsupported"),
                     "dispatch_agent: {row}"
                 );
-                for verb in ["run", "send", "keys", "kill", "label", "rm", "put", "exec"] {
+                for verb in ["run", "send", "keys", "kill", "label", "rm", "put"] {
                     assert_eq!(
                         row["delivery_state_max"][verb],
                         json!("delivered"),
                         "{verb}: {row}"
                     );
                 }
+                // exec can never exceed accepted: the .started proof is
+                // forgeable by same-UID code (PAR7 identity rule).
+                assert_eq!(
+                    row["delivery_state_max"]["exec"],
+                    json!("accepted"),
+                    "exec: {row}"
+                );
                 assert!(
                     row["delivery_state_max"].get("dispatch_agent").is_none(),
                     "unsupported dispatch_agent carries no delivery grade: {row}"
@@ -19307,28 +19317,22 @@ mod tests {
                 "confirm_timeout_ms": 3000,
             }),
         );
-        assert_eq!(exec1["ok"], json!(true), "{exec1}");
-        assert_eq!(exec1["delivery_state"], json!("delivered"), "{exec1}");
-        assert!(
-            matches!(exec1["exec_state"].as_str(), Some("exited" | "running")),
-            "{exec1}"
-        );
+        assert_eq!(exec1["ok"], json!(false), "{exec1}");
+        assert_eq!(exec1["code"], json!("delivery_accepted"), "{exec1}");
+        assert_eq!(exec1["delivery_state"], json!("accepted"), "{exec1}");
+        assert_eq!(exec1["exec_state"], json!("unconfirmed"), "{exec1}");
         wait_for_file_prefix_for_test(
             &state_file,
             &format!("ready:{}:2:", shell_rec.shell_token),
             4000,
         );
-        if exec1["exec_state"] == json!("exited") {
-            assert_eq!(exec1["exit_code"], json!(0), "{exec1}");
-        } else {
-            let exit1 = std::fs::read_to_string(
-                std::path::PathBuf::from(&shell_rec.ctrl_dir)
-                    .join("jobs")
-                    .join(format!("{}.exit", exec1["exec_token"].as_str().unwrap())),
-            )
-            .unwrap();
-            assert_eq!(exit1.trim(), "0");
-        }
+        let exit1 = std::fs::read_to_string(
+            std::path::PathBuf::from(&shell_rec.ctrl_dir)
+                .join("jobs")
+                .join(format!("{}.exit", exec1["exec_token"].as_str().unwrap())),
+        )
+        .unwrap();
+        assert_eq!(exit1.trim(), "0");
         let stdout1 = std::fs::read_to_string(exec1["stdout_path"].as_str().unwrap()).unwrap();
         assert!(stdout1.contains("PTY_EXEC_OK"), "stdout={stdout1}");
 
@@ -19342,8 +19346,8 @@ mod tests {
                 "confirm_timeout_ms": 3000,
             }),
         );
-        assert_eq!(exec2["ok"], json!(true), "{exec2}");
-        assert_eq!(exec2["delivery_state"], json!("delivered"), "{exec2}");
+        assert_eq!(exec2["ok"], json!(false), "{exec2}");
+        assert_eq!(exec2["delivery_state"], json!("accepted"), "{exec2}");
         wait_for_file_prefix_for_test(
             &state_file,
             &format!("ready:{}:3:", shell_rec.shell_token),
@@ -19367,7 +19371,7 @@ mod tests {
                 "confirm_timeout_ms": 3000,
             }),
         );
-        assert_eq!(sleep_exec["ok"], json!(true), "{sleep_exec}");
+        assert_eq!(sleep_exec["ok"], json!(false), "{sleep_exec}");
         wait_for_file_prefix_for_test(&state_file, "busy:", 2000);
         let busy = terminal_namespace_call(
             Some(&admitted),
@@ -19484,12 +19488,10 @@ mod tests {
                 "confirm_timeout_ms": 4000,
             }),
         );
-        assert_eq!(exec_ok["ok"], json!(true), "{exec_ok}");
-        assert_eq!(exec_ok["delivery_state"], json!("delivered"), "{exec_ok}");
-        assert!(
-            matches!(exec_ok["exec_state"].as_str(), Some("exited" | "running")),
-            "{exec_ok}"
-        );
+        assert_eq!(exec_ok["ok"], json!(false), "{exec_ok}");
+        assert_eq!(exec_ok["code"], json!("delivery_accepted"), "{exec_ok}");
+        assert_eq!(exec_ok["delivery_state"], json!("accepted"), "{exec_ok}");
+        assert_eq!(exec_ok["exec_state"], json!("unconfirmed"), "{exec_ok}");
 
         // Failure 1: busy state refuses without sending keys
         wait_for_file_prefix_for_test(
@@ -19497,17 +19499,13 @@ mod tests {
             &format!("ready:{}:2:", shell_rec.shell_token),
             4000,
         );
-        if exec_ok["exec_state"] == json!("exited") {
-            assert_eq!(exec_ok["exit_code"], json!(0), "{exec_ok}");
-        } else {
-            let exit1 = std::fs::read_to_string(
-                std::path::PathBuf::from(&shell_rec.ctrl_dir)
-                    .join("jobs")
-                    .join(format!("{}.exit", exec_ok["exec_token"].as_str().unwrap())),
-            )
-            .unwrap();
-            assert_eq!(exit1.trim(), "0");
-        }
+        let exit1 = std::fs::read_to_string(
+            std::path::PathBuf::from(&shell_rec.ctrl_dir)
+                .join("jobs")
+                .join(format!("{}.exit", exec_ok["exec_token"].as_str().unwrap())),
+        )
+        .unwrap();
+        assert_eq!(exit1.trim(), "0");
         let stdout = std::fs::read_to_string(exec_ok["stdout_path"].as_str().unwrap()).unwrap();
         assert!(stdout.contains("TMUX_EXEC_OK"), "stdout={stdout}");
         std::fs::write(&state_file, "busy:fake:999\n").unwrap();
@@ -19628,9 +19626,9 @@ mod tests {
         assert_eq!(accepted["delivery_state"], json!("accepted"), "{accepted}");
         assert_eq!(accepted["exec_state"], json!("unconfirmed"), "{accepted}");
 
-        // Main path 2: the REAL managed shell executes the forwarded launch
-        // line and writes .started itself with its own live pid; only then is
-        // the delivered grade justified.
+        // Main path 2: even when the REAL managed shell executes the forwarded
+        // launch line and writes .started itself with its own live pid, the
+        // proof is same-UID forgeable, so the grade stays accepted.
         harness.start_forwarder();
         harness.wait_job_exit(accepted["exec_token"].as_str().unwrap(), 5000);
         let delivered = terminal_namespace_call(
@@ -19642,10 +19640,10 @@ mod tests {
                 "confirm_timeout_ms": 500,
             }),
         );
-        assert_eq!(delivered["ok"], json!(true), "{delivered}");
+        assert_eq!(delivered["ok"], json!(false), "{delivered}");
         assert_eq!(
             delivered["delivery_state"],
-            json!("delivered"),
+            json!("accepted"),
             "{delivered}"
         );
 
@@ -19784,8 +19782,8 @@ mod tests {
         assert_eq!(accepted["ok"], json!(false), "{accepted}");
         assert_eq!(accepted["code"], json!("delivery_accepted"), "{accepted}");
 
-        // Main path 2: the REAL managed shell writes .started itself ->
-        // delivered.
+        // Main path 2: even when the REAL managed shell writes .started itself,
+        // the proof is same-UID forgeable, so the grade stays accepted.
         harness.start_forwarder();
         harness.wait_job_exit(accepted["exec_token"].as_str().unwrap(), 5000);
         let delivered = terminal_namespace_call(
@@ -19797,10 +19795,10 @@ mod tests {
                 "confirm_timeout_ms": 500,
             }),
         );
-        assert_eq!(delivered["ok"], json!(true), "{delivered}");
+        assert_eq!(delivered["ok"], json!(false), "{delivered}");
         assert_eq!(
             delivered["delivery_state"],
-            json!("delivered"),
+            json!("accepted"),
             "{delivered}"
         );
 
@@ -19904,8 +19902,8 @@ mod tests {
         assert_eq!(accepted["ok"], json!(false), "{accepted}");
         assert_eq!(accepted["code"], json!("delivery_accepted"), "{accepted}");
 
-        // Main path 2: the REAL managed shell writes .started itself ->
-        // delivered.
+        // Main path 2: even when the REAL managed shell writes .started itself,
+        // the proof is same-UID forgeable, so the grade stays accepted.
         harness.start_forwarder();
         harness.wait_job_exit(accepted["exec_token"].as_str().unwrap(), 5000);
         let delivered = terminal_namespace_call(
@@ -19918,10 +19916,10 @@ mod tests {
                 "confirm_timeout_ms": 500,
             }),
         );
-        assert_eq!(delivered["ok"], json!(true), "{delivered}");
+        assert_eq!(delivered["ok"], json!(false), "{delivered}");
         assert_eq!(
             delivered["delivery_state"],
-            json!("delivered"),
+            json!("accepted"),
             "{delivered}"
         );
 
@@ -20722,7 +20720,7 @@ mod tests {
             );
             assert_eq!(
                 row["delivery_state_max"]["exec"],
-                json!("delivered"),
+                json!("accepted"),
                 "{row}"
             );
             if identity_backed {
@@ -20751,11 +20749,11 @@ mod tests {
             ),
             (
                 TERMINAL_EXEC_METHOD,
-                "delivered",
-                "delivered",
-                "delivered",
-                "delivered",
-                "delivered",
+                "accepted",
+                "accepted",
+                "accepted",
+                "accepted",
+                "accepted",
             ),
             (
                 TERMINAL_DISPATCH_AGENT_METHOD,

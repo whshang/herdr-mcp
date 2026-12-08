@@ -6131,10 +6131,10 @@ pub(crate) async fn op_exec(
     }
 
     let conf = crate::terminal_ops::await_exec_start_confirmation(&job, confirm_timeout, deadline);
-    let receipt_state = match conf {
-        crate::terminal_ops::ExecConfirmation::Confirmed { .. } => ReceiptState::Sent,
-        crate::terminal_ops::ExecConfirmation::AcceptedOnly => ReceiptState::Accepted,
-    };
+    // The `.started` proof is same-UID forgeable, so a rex write ACK plus
+    // observed job start still settles only at the accepted receipt grade.
+    let _ = conf;
+    let receipt_state = ReceiptState::Accepted;
     let mut resp = rex_write_response_base(
         endpoint,
         method,

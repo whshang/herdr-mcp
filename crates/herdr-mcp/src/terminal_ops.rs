@@ -649,7 +649,6 @@ pub(crate) struct StagedExecJob {
     pub(crate) started_path: PathBuf,
     pub(crate) stdout_path: PathBuf,
     pub(crate) stderr_path: PathBuf,
-    pub(crate) exit_path: PathBuf,
     pub(crate) shell_pid: u32,
     pub(crate) launch_line: String,
 }
@@ -662,10 +661,11 @@ impl StagedExecJob {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExecConfirmation {
-    Confirmed {
-        exec_state: &'static str,
-        exit_code: Option<i32>,
-    },
+    /// The only settlement grade `exec` can honestly reach: the `.started`
+    /// proof file is written by the same-UID shell the caller controls, so a
+    /// regular file carrying the exact token and live shell pid is forgeable
+    /// and can never prove delivery (PAR7 identity rule). A well-formed proof
+    /// only confirms the command was accepted for execution.
     AcceptedOnly,
 }
 
@@ -1057,7 +1057,6 @@ pub(crate) fn stage_exec_job(
         let started_path = jobs_dir.join(format!("{exec_token}.started"));
         let stdout_path = jobs_dir.join(format!("{exec_token}.stdout"));
         let stderr_path = jobs_dir.join(format!("{exec_token}.stderr"));
-        let exit_path = jobs_dir.join(format!("{exec_token}.exit"));
 
         let quoted_cmd = argv
             .iter()
@@ -1090,7 +1089,6 @@ pub(crate) fn stage_exec_job(
             started_path,
             stdout_path,
             stderr_path,
-            exit_path,
             launch_line,
         })
     }
@@ -1124,10 +1122,10 @@ fn read_private_proof_file(path: &Path) -> Option<String> {
     Some(raw)
 }
 
-/// `started:<token>:<pid>` proof is trusted only when the pid both belongs to
-/// the verified managed shell this job was staged for and is still alive.
-/// A same-uid process that never launched the job cannot satisfy this binding
-/// without impersonating the exact verified shell process.
+/// `started:<token>:<pid>` proof entries are parsed strictly so malformed or
+/// foreign proof objects are rejected outright. Even a well-formed proof only
+/// carries `accepted` weight: it is written by the same-UID shell the caller
+/// controls and therefore cannot prove delivery.
 fn pid_is_verified_live_shell(raw: &str, job: &StagedExecJob) -> bool {
     let expected_prefix = format!("started:{}:", job.exec_token);
     let trimmed = raw.trim();
@@ -1144,6 +1142,11 @@ fn pid_is_verified_live_shell(raw: &str, job: &StagedExecJob) -> bool {
         || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+/// Waits for the `.started` observation up to the confirm deadline. Every
+/// outcome settles as `AcceptedOnly`: a valid proof merely shortens the wait,
+/// and because the proof is forgeable by same-UID code it can never upgrade
+/// the delivery grade beyond accepted. Malformed, symlink, foreign-owned,
+/// wrong-token, or wrong-pid proofs are rejected as before.
 pub(crate) fn await_exec_start_confirmation(
     job: &StagedExecJob,
     confirm_timeout: Duration,
@@ -1160,30 +1163,7 @@ pub(crate) fn await_exec_start_confirmation(
             false
         };
         if started_ok {
-            let exit_until = (Instant::now() + Duration::from_millis(250)).min(wait_until);
-            let exit_code = loop {
-                #[cfg(unix)]
-                let exit_read = read_private_proof_file(&job.exit_path)
-                    .and_then(|raw| raw.trim().parse::<i32>().ok());
-                #[cfg(not(unix))]
-                let exit_read: Option<i32> = None;
-                if let Some(code) = exit_read {
-                    break Some(code);
-                }
-                if Instant::now() >= exit_until {
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            };
-            let exec_state = if exit_code.is_some() {
-                "exited"
-            } else {
-                "running"
-            };
-            return ExecConfirmation::Confirmed {
-                exec_state,
-                exit_code,
-            };
+            return ExecConfirmation::AcceptedOnly;
         }
         if Instant::now() >= wait_until {
             return ExecConfirmation::AcceptedOnly;
@@ -1210,15 +1190,6 @@ pub(crate) fn apply_exec_confirmation(
         json!(job.stderr_path.to_string_lossy()),
     );
     match conf {
-        ExecConfirmation::Confirmed {
-            exec_state,
-            exit_code,
-        } => {
-            obj.insert("ok".to_owned(), json!(true));
-            obj.insert("delivery_state".to_owned(), json!("delivered"));
-            obj.insert("exec_state".to_owned(), json!(exec_state));
-            obj.insert("exit_code".to_owned(), json!(exit_code));
-        }
         ExecConfirmation::AcceptedOnly => {
             obj.insert("ok".to_owned(), json!(false));
             obj.insert("code".to_owned(), json!("delivery_accepted"));
@@ -1692,10 +1663,11 @@ mod par7_sec_regression_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // PAR7 fix1 defect 2: a forged .started file (symlink, wrong pid, dead pid,
-    // wrong token, or non-regular file) must never grade Confirmed; only a
-    // regular file owned by us inside the jobs dir with the exact token and the
-    // live verified shell pid proves delivery.
+    // PAR7 fix1 defect 2 + fix2 identity rule: a forged .started file
+    // (symlink, wrong pid, dead pid, wrong token, or non-regular file) must
+    // never confirm, AND even a well-formed same-UID regular file carrying the
+    // exact token and live shell pid cannot grade above accepted because the
+    // caller-controlled shell writes it — the proof is forgeable.
     #[test]
     fn sec7_regression_forged_started_never_confirms() {
         let _env_guard = crate::test_env::lock();
@@ -1784,6 +1756,22 @@ mod par7_sec_regression_tests {
         assert!(
             matches!(conf, ExecConfirmation::AcceptedOnly),
             "wrong-token .started must not confirm: {conf:?}"
+        );
+        let _ = fs::remove_file(&job.started_path);
+
+        // PAR7 fix2 regression: the strongest forgeable shape — a same-UID
+        // regular file in the private jobs dir with the exact execution token
+        // and the exact live shell pid — still yields accepted, never
+        // delivered. There is no Confirmed grade left for file-based proof.
+        fs::write(
+            &job.started_path,
+            format!("started:{}:{shell_pid}\n", job.exec_token),
+        )
+        .unwrap();
+        let conf = quick(&job);
+        assert!(
+            matches!(conf, ExecConfirmation::AcceptedOnly),
+            "exact-pid same-UID regular .started must never exceed accepted: {conf:?}"
         );
         let _ = fs::remove_file(&job.started_path);
 

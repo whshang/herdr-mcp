@@ -1590,7 +1590,7 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Execute a bounded non-shell argv array inside the same verified managed_shell=true shell bound to a runtime-created terminal receipt across Core, TUI, tmux, Rex, or built-in PTY. Busy or unknown shell state refuses before sending any input; RPC/write ACK alone settles accepted while confirmed .started receipt settles delivered. Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
+            "description": "Execute a bounded non-shell argv array inside the same verified managed_shell=true shell bound to a runtime-created terminal receipt across Core, TUI, tmux, Rex, or built-in PTY. Busy or unknown shell state refuses before sending any input; the result always settles accepted — the .started proof is written by the same-UID shell the caller controls and is forgeable, so delivery can never be proven. Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
