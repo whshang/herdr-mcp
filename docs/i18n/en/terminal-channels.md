@@ -73,6 +73,8 @@ This matrix reflects `TERMINAL_VERB_DESCRIPTORS` in `crates/herdr-mcp/src/termin
 | `label` | `write: delivered` | `unsupported` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `rm` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` | `write: delivered` |
 | `get` | `read` | `read` | `read` | `read` | `read` |
+| `put` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
+| `exec` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
 
 ### Provider details & safety boundaries
 

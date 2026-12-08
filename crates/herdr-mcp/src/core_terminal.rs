@@ -56,9 +56,9 @@ use sha2::{Digest as _, Sha256};
 use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
     CORE_TERMINALS_GET_METHOD, CORE_TERMINALS_LIST_METHOD, CORE_TERMINALS_READ_METHOD,
-    CORE_TERMINALS_SEND_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD,
-    TERMINAL_PUT_METHOD, TERMINAL_READ_METHOD, TERMINAL_RM_METHOD, TERMINAL_RUN_METHOD,
-    TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
+    CORE_TERMINALS_SEND_METHOD, TERMINAL_EXEC_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD,
+    TERMINAL_LABEL_METHOD, TERMINAL_PUT_METHOD, TERMINAL_READ_METHOD, TERMINAL_RM_METHOD,
+    TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
 };
 use crate::runtime_adapter::{
     HC_TERMINAL_SEND_MAX_BYTES, HC_TERMINALS_LIST_MAX_ITEMS, HERDR_CORE_PROTOCOL_GENERATION,
@@ -171,7 +171,7 @@ pub(crate) fn capabilities_json() -> Value {
         "put": "supported",
         "send_keys": "unsupported",
         "send_text": "unsupported",
-        "exec": "unsupported",
+        "exec": "supported",
     })
 }
 
@@ -2494,6 +2494,7 @@ pub(crate) fn handle_run(
             "expected_generation",
             "wait",
             "keep",
+            "managed_shell",
         ],
         method,
     ) {
@@ -2516,55 +2517,10 @@ pub(crate) fn handle_run(
         return err.into_json(method);
     }
 
-    let Some(argv_items) = object.get("argv").and_then(Value::as_array) else {
-        return CoreError::new(
-            "invalid_params",
-            "herdr_mcp.terminal.run requires a non-empty 'argv' string array",
-        )
-        .into_json(method);
+    let managed_shell = match crate::terminal_ops::parse_managed_shell_flag(object) {
+        Ok(v) => v,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
     };
-    if argv_items.is_empty() || argv_items.len() > CORE_RUN_MAX_ARGV_ITEMS {
-        return CoreError::new(
-            "invalid_params",
-            format!("herdr_mcp.terminal.run 'argv' must have 1..={CORE_RUN_MAX_ARGV_ITEMS} items"),
-        )
-        .into_json(method);
-    }
-    let mut argv = Vec::with_capacity(argv_items.len());
-    let mut total_argv_bytes = 0usize;
-    for (idx, item) in argv_items.iter().enumerate() {
-        let Some(arg) = item.as_str() else {
-            return CoreError::new("invalid_params", "every 'argv' entry must be a string")
-                .into_json(method);
-        };
-        if idx == 0 && arg.trim().is_empty() {
-            return CoreError::new("invalid_params", "'argv[0]' must be a non-empty executable")
-                .into_json(method);
-        }
-        if arg.contains('\0') {
-            return CoreError::new(
-                "invalid_params",
-                "'argv' entries must not contain NUL bytes",
-            )
-            .into_json(method);
-        }
-        if arg.len() > CORE_RUN_MAX_ARG_BYTES {
-            return CoreError::new(
-                "invalid_params",
-                format!("'argv' entry exceeds {CORE_RUN_MAX_ARG_BYTES} bytes"),
-            )
-            .into_json(method);
-        }
-        total_argv_bytes = total_argv_bytes.saturating_add(arg.len());
-        if total_argv_bytes > CORE_RUN_MAX_TOTAL_ARGV_BYTES {
-            return CoreError::new(
-                "invalid_params",
-                format!("total 'argv' size exceeds {CORE_RUN_MAX_TOTAL_ARGV_BYTES} bytes"),
-            )
-            .into_json(method);
-        }
-        argv.push(arg.to_owned());
-    }
 
     let Some(raw_cwd) = object.get("cwd").and_then(Value::as_str) else {
         return CoreError::new(
@@ -2586,6 +2542,80 @@ pub(crate) fn handle_run(
                 .unwrap_or("invalid cwd for herdr_mcp.terminal.run");
             return CoreError::new(code, message).into_json(method);
         }
+    };
+
+    let mut managed_spec: Option<crate::terminal_ops::ManagedShellSpec> = None;
+    let argv: Vec<String> = if managed_shell {
+        if object.get("argv").is_some_and(|v| !v.is_null()) {
+            return CoreError::new(
+                "invalid_params",
+                "argv must be omitted when managed_shell=true",
+            )
+            .into_json(method);
+        }
+        let spec = match crate::terminal_ops::prepare_managed_shell(&canonical_cwd) {
+            Ok(spec) => spec,
+            Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+        };
+        let argv = spec.argv.clone();
+        managed_spec = Some(spec);
+        argv
+    } else {
+        let Some(argv_items) = object.get("argv").and_then(Value::as_array) else {
+            return CoreError::new(
+                "invalid_params",
+                "herdr_mcp.terminal.run requires a non-empty 'argv' string array",
+            )
+            .into_json(method);
+        };
+        if argv_items.is_empty() || argv_items.len() > CORE_RUN_MAX_ARGV_ITEMS {
+            return CoreError::new(
+                "invalid_params",
+                format!(
+                    "herdr_mcp.terminal.run 'argv' must have 1..={CORE_RUN_MAX_ARGV_ITEMS} items"
+                ),
+            )
+            .into_json(method);
+        }
+        let mut argv = Vec::with_capacity(argv_items.len());
+        let mut total_argv_bytes = 0usize;
+        for (idx, item) in argv_items.iter().enumerate() {
+            let Some(arg) = item.as_str() else {
+                return CoreError::new("invalid_params", "every 'argv' entry must be a string")
+                    .into_json(method);
+            };
+            if idx == 0 && arg.trim().is_empty() {
+                return CoreError::new(
+                    "invalid_params",
+                    "'argv[0]' must be a non-empty executable",
+                )
+                .into_json(method);
+            }
+            if arg.contains('\0') {
+                return CoreError::new(
+                    "invalid_params",
+                    "'argv' entries must not contain NUL bytes",
+                )
+                .into_json(method);
+            }
+            if arg.len() > CORE_RUN_MAX_ARG_BYTES {
+                return CoreError::new(
+                    "invalid_params",
+                    format!("'argv' entry exceeds {CORE_RUN_MAX_ARG_BYTES} bytes"),
+                )
+                .into_json(method);
+            }
+            total_argv_bytes = total_argv_bytes.saturating_add(arg.len());
+            if total_argv_bytes > CORE_RUN_MAX_TOTAL_ARGV_BYTES {
+                return CoreError::new(
+                    "invalid_params",
+                    format!("total 'argv' size exceeds {CORE_RUN_MAX_TOTAL_ARGV_BYTES} bytes"),
+                )
+                .into_json(method);
+            }
+            argv.push(arg.to_owned());
+        }
+        argv
     };
 
     let name = match object.get("name") {
@@ -2822,10 +2852,25 @@ pub(crate) fn handle_run(
             return payload;
         }
 
+        if let Some(spec) = managed_spec.as_ref()
+            && let Err(error) =
+                crate::terminal_ops::persist_managed_shell(store, &receipt.op_id, spec)
+        {
+            return CoreError {
+                code: "state_store_unavailable".to_owned(),
+                message: format!(
+                    "Core terminal started, but managed shell metadata failed to persist: {error}"
+                ),
+                retryable: false,
+                delivery_state: "unknown",
+            }
+            .into_json(method);
+        }
+
         let target = format!("core:{}", record.address);
         let terminal_ref = record.terminal_ref(&session.info);
         let object_generation = record.object_generation(&session.info.endpoint_identity);
-        json!({
+        let mut resp = json!({
             "ok": true,
             "runtime": "core",
             "backend_kind": "core",
@@ -2861,8 +2906,177 @@ pub(crate) fn handle_run(
                 "object_generation": object_generation,
             },
             "capabilities": capabilities_json(),
-        })
+        });
+        if managed_shell {
+            resp["managed_shell"] = json!(true);
+        }
+        resp
     }
+}
+
+/// Receipt-gated `herdr_mcp.terminal.exec` for Core: launches bounded `argv`
+/// inside a verified `managed_shell=true` Core terminal only when both native
+/// OSC 7501 (`reported && idle`) and the shell state file prove readiness.
+pub(crate) fn handle_exec(
+    core_config: &CoreEndpointConfig,
+    store: &StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_EXEC_METHOD;
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "argv",
+            "cwd",
+            "confirm_timeout_ms",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+    let argv = match crate::terminal_ops::validate_exec_argv(object) {
+        Ok(argv) => argv,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+    };
+    let confirm_timeout = match crate::terminal_ops::parse_exec_confirm_timeout(object) {
+        Ok(t) => t,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+    };
+
+    let socket_path = match core_config {
+        CoreEndpointConfig::Configured(path) => path.as_path(),
+        CoreEndpointConfig::Unconfigured(reason) => {
+            return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
+        }
+        CoreEndpointConfig::Disabled => {
+            return CoreError::new(
+                "endpoint_not_registered",
+                "built-in core endpoint is not enabled in this router context",
+            )
+            .into_json(method);
+        }
+    };
+
+    let resolved = match resolve_single_terminal_for_write(socket_path, object, deadline) {
+        Ok(resolved) => resolved,
+        Err(err) => return err.into_json(method),
+    };
+    let receipt = match verify_owned_terminal_receipt(store, &resolved) {
+        Ok(receipt) => receipt,
+        Err(err) => return err.into_json(method),
+    };
+
+    if resolved.record.status.as_deref() == Some("blocked") {
+        return CoreError::new(
+            "human_boundary_blocked",
+            format!(
+                "core terminal '{}' is in blocked state; refusing exec",
+                resolved.record.address
+            ),
+        )
+        .into_json(method);
+    }
+    if resolved.record.status.as_deref() == Some("working") {
+        return CoreError::new(
+            "shell_busy",
+            format!(
+                "core terminal '{}' is busy (status=working); refusing exec",
+                resolved.record.address
+            ),
+        )
+        .into_json(method);
+    }
+    if !resolved.record.reported || resolved.record.status.as_deref() != Some("idle") {
+        return CoreError::new(
+            "shell_state_unknown",
+            format!(
+                "core terminal '{}' does not report idle shell readiness (reported={}, status={:?})",
+                resolved.record.address, resolved.record.reported, resolved.record.status
+            ),
+        )
+        .into_json(method);
+    }
+
+    let shell = match crate::terminal_ops::verify_managed_shell_ready(store, &receipt.op_id) {
+        Ok(shell) => shell,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+    };
+    let exec_cwd = match crate::terminal_ops::resolve_exec_cwd(object, Some(&receipt.cwd)) {
+        Ok(cwd) => cwd,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+    };
+    if Instant::now() >= deadline {
+        return CoreError::deadline_exceeded(
+            "overall deadline exceeded before executing command in core terminal",
+        )
+        .into_json(method);
+    }
+    let job = match crate::terminal_ops::stage_exec_job(&shell, &argv, &exec_cwd) {
+        Ok(job) => job,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+    };
+
+    let selection = core_selection(socket_path);
+    let expected_target = json!(resolved.info.endpoint_generation);
+    let send_text = job.launch_line.trim_end_matches('\n');
+    let send_resp = send_core_terminal_rpc(
+        &selection,
+        &resolved.record.address,
+        send_text,
+        Some(&expected_target),
+        Some("idle"),
+    );
+    if send_resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        let mapped = map_core_write_rpc_error(&send_resp, socket_path, deadline);
+        if mapped.delivery_state == "not_delivered" {
+            job.cleanup_before_send();
+        }
+        return mapped.into_json(method);
+    }
+
+    let conf = crate::terminal_ops::await_exec_start_confirmation(&job, confirm_timeout, deadline);
+    let target = format!("core:{}", resolved.record.address);
+    let terminal_ref = resolved.record.terminal_ref(&resolved.info);
+    let object_generation = resolved
+        .record
+        .object_generation(&resolved.info.endpoint_identity);
+    let mut response = json!({
+        "ok": true,
+        "method": method,
+        "runtime": "core",
+        "backend_kind": "core",
+        "backend_instance": CORE_BUILTIN_ALIAS,
+        "fallback_allowed": false,
+        "creation_receipt_op_id": receipt.op_id,
+        "endpoint_identity": resolved.info.endpoint_identity,
+        "endpoint_generation": resolved.info.endpoint_generation,
+        "pane_id": resolved.record.address,
+        "address": resolved.record.address,
+        "target": target,
+        "terminal_ref": terminal_ref,
+        "cwd": exec_cwd.to_string_lossy(),
+        "turn": send_resp.get("turn").cloned().unwrap_or(Value::Null),
+        "identity": {
+            "backend_kind": "core",
+            "backend_instance": CORE_BUILTIN_ALIAS,
+            "endpoint_identity": resolved.info.endpoint_identity,
+            "endpoint_generation": resolved.info.endpoint_generation,
+            "object_id": resolved.record.address,
+            "object_generation": object_generation,
+        },
+        "capabilities": capabilities_json(),
+    });
+    crate::terminal_ops::apply_exec_confirmation(&mut response, &job, conf);
+    response
 }
 
 /// Handles `herdr_mcp.terminal.send` for a runtime-created Core terminal.

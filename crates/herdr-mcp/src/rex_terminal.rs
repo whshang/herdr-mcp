@@ -46,8 +46,8 @@ use sha2::Digest;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::progressive_skills::{
-    TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD, TERMINAL_PUT_METHOD,
-    TERMINAL_RUN_METHOD, TERMINAL_SEND_METHOD,
+    TERMINAL_EXEC_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD,
+    TERMINAL_PUT_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEND_METHOD,
 };
 use crate::runtime_adapter::{HC_TERMINAL_SEND_MAX_BYTES, validate_core_spawn_cwd};
 use crate::state_store::{OperationLedgerInput, StateStore};
@@ -415,7 +415,7 @@ pub(crate) fn capabilities_json() -> Value {
         "put": "supported",
         "send_keys": "unsupported",
         "send_text": "supported",
-        "exec": "unsupported",
+        "exec": "supported",
     })
 }
 
@@ -4034,6 +4034,7 @@ pub(crate) async fn op_run(
             "expected_generation",
             "wait",
             "keep",
+            "managed_shell",
         ],
         method,
     ) {
@@ -4080,62 +4081,10 @@ pub(crate) async fn op_run(
         return err.into_json(method);
     }
 
-    let Some(argv_items) = object.get("argv").and_then(Value::as_array) else {
-        return RexWriteError::not_sent(
-            "invalid_params",
-            "herdr_mcp.terminal.run requires a non-empty 'argv' string array",
-        )
-        .into_json(method);
+    let managed_shell = match crate::terminal_ops::parse_managed_shell_flag(object) {
+        Ok(v) => v,
+        Err(err) => return RexWriteError::not_sent(err.code, err.message).into_json(method),
     };
-    if argv_items.is_empty() || argv_items.len() > REX_RUN_MAX_ARGV_ITEMS {
-        return RexWriteError::not_sent(
-            "invalid_params",
-            format!("herdr_mcp.terminal.run 'argv' must have 1..={REX_RUN_MAX_ARGV_ITEMS} items"),
-        )
-        .into_json(method);
-    }
-    let mut argv = Vec::with_capacity(argv_items.len());
-    let mut total_argv_bytes = 0usize;
-    for (idx, item) in argv_items.iter().enumerate() {
-        let Some(arg) = item.as_str() else {
-            return RexWriteError::not_sent(
-                "invalid_params",
-                "every 'argv' entry must be a string",
-            )
-            .into_json(method);
-        };
-        if idx == 0 && arg.trim().is_empty() {
-            return RexWriteError::not_sent(
-                "invalid_params",
-                "'argv[0]' must be a non-empty executable",
-            )
-            .into_json(method);
-        }
-        if arg.contains('\0') {
-            return RexWriteError::not_sent(
-                "invalid_params",
-                "'argv' entries must not contain NUL bytes",
-            )
-            .into_json(method);
-        }
-        if arg.len() > REX_RUN_MAX_ARG_BYTES {
-            return RexWriteError::not_sent(
-                "invalid_params",
-                format!("'argv' entry exceeds {REX_RUN_MAX_ARG_BYTES} bytes"),
-            )
-            .into_json(method);
-        }
-        total_argv_bytes = total_argv_bytes.saturating_add(arg.len());
-        if total_argv_bytes > REX_RUN_MAX_TOTAL_ARGV_BYTES {
-            return RexWriteError::not_sent(
-                "invalid_params",
-                format!("total 'argv' size exceeds {REX_RUN_MAX_TOTAL_ARGV_BYTES} bytes"),
-            )
-            .into_json(method);
-        }
-        argv.push(arg.to_owned());
-    }
-
     let Some(raw_cwd) = object.get("cwd").and_then(Value::as_str) else {
         return RexWriteError::not_sent(
             "invalid_params",
@@ -4156,6 +4105,83 @@ pub(crate) async fn op_run(
                 .unwrap_or("invalid cwd for herdr_mcp.terminal.run");
             return RexWriteError::not_sent(code, message).into_json(method);
         }
+    };
+
+    let mut managed_spec: Option<crate::terminal_ops::ManagedShellSpec> = None;
+    let argv: Vec<String> = if managed_shell {
+        if object.get("argv").is_some_and(|v| !v.is_null()) {
+            return RexWriteError::not_sent(
+                "invalid_params",
+                "argv must be omitted when managed_shell=true",
+            )
+            .into_json(method);
+        }
+        let spec = match crate::terminal_ops::prepare_managed_shell(&canonical_cwd) {
+            Ok(spec) => spec,
+            Err(err) => return RexWriteError::not_sent(err.code, err.message).into_json(method),
+        };
+        let argv = spec.argv.clone();
+        managed_spec = Some(spec);
+        argv
+    } else {
+        let Some(argv_items) = object.get("argv").and_then(Value::as_array) else {
+            return RexWriteError::not_sent(
+                "invalid_params",
+                "herdr_mcp.terminal.run requires a non-empty 'argv' string array",
+            )
+            .into_json(method);
+        };
+        if argv_items.is_empty() || argv_items.len() > REX_RUN_MAX_ARGV_ITEMS {
+            return RexWriteError::not_sent(
+                "invalid_params",
+                format!(
+                    "herdr_mcp.terminal.run 'argv' must have 1..={REX_RUN_MAX_ARGV_ITEMS} items"
+                ),
+            )
+            .into_json(method);
+        }
+        let mut argv = Vec::with_capacity(argv_items.len());
+        let mut total_argv_bytes = 0usize;
+        for (idx, item) in argv_items.iter().enumerate() {
+            let Some(arg) = item.as_str() else {
+                return RexWriteError::not_sent(
+                    "invalid_params",
+                    "every 'argv' entry must be a string",
+                )
+                .into_json(method);
+            };
+            if idx == 0 && arg.trim().is_empty() {
+                return RexWriteError::not_sent(
+                    "invalid_params",
+                    "'argv[0]' must be a non-empty executable",
+                )
+                .into_json(method);
+            }
+            if arg.contains('\0') {
+                return RexWriteError::not_sent(
+                    "invalid_params",
+                    "'argv' entries must not contain NUL bytes",
+                )
+                .into_json(method);
+            }
+            if arg.len() > REX_RUN_MAX_ARG_BYTES {
+                return RexWriteError::not_sent(
+                    "invalid_params",
+                    format!("'argv' entry exceeds {REX_RUN_MAX_ARG_BYTES} bytes"),
+                )
+                .into_json(method);
+            }
+            total_argv_bytes = total_argv_bytes.saturating_add(arg.len());
+            if total_argv_bytes > REX_RUN_MAX_TOTAL_ARGV_BYTES {
+                return RexWriteError::not_sent(
+                    "invalid_params",
+                    format!("total 'argv' size exceeds {REX_RUN_MAX_TOTAL_ARGV_BYTES} bytes"),
+                )
+                .into_json(method);
+            }
+            argv.push(arg.to_owned());
+        }
+        argv
     };
 
     let raw_label = match object.get("label") {
@@ -4443,11 +4469,23 @@ pub(crate) async fn op_run(
             return Ok(attach_lost_receipt_fields(err.into_json(method), &op_id));
         }
 
+        if let Some(spec) = managed_spec.as_ref()
+            && let Err(error) =
+                crate::terminal_ops::persist_managed_shell(store, &receipt.op_id, spec)
+        {
+            return Err(RexWriteError::unknown(
+                "state_store_unavailable",
+                format!(
+                    "rex block '{block_id}' started, but managed shell metadata failed to persist: {error}"
+                ),
+            ));
+        }
+
         let canonical = canonical_address(&session_id, &block_id);
         let terminal_ref = terminal_ref_for(endpoint, &session.generation, &session_id, &block_id);
         let object_generation =
             object_generation_string(&session.generation, &session_id, &block_id);
-        Ok(json!({
+        let mut resp = json!({
             "ok": true,
             "runtime": "rex",
             "backend_kind": "rex",
@@ -4490,7 +4528,11 @@ pub(crate) async fn op_run(
                 "object_generation": object_generation,
             },
             "capabilities": capabilities_json(),
-        }))
+        });
+        if managed_shell {
+            resp["managed_shell"] = json!(true);
+        }
+        Ok(resp)
     }
     .await;
 
@@ -4597,6 +4639,9 @@ fn resolve_rex_write_target(
                 }
                 TERMINAL_PUT_METHOD => {
                     "herdr_mcp.terminal.put on Rex requires an explicit 'backend_instance' selector"
+                }
+                TERMINAL_EXEC_METHOD => {
+                    "herdr_mcp.terminal.exec on Rex requires an explicit 'backend_instance' selector"
                 }
                 _ => {
                     "herdr_mcp.terminal.keys on Rex requires an explicit 'backend_instance' selector"
@@ -5936,6 +5981,164 @@ pub(crate) fn handle_put(
     )
 }
 
+#[cfg(unix)]
+pub(crate) async fn op_exec(
+    endpoint: &RexEndpoint,
+    store: &StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_EXEC_METHOD;
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "argv",
+            "cwd",
+            "confirm_timeout_ms",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_local_only(object.get("machine").and_then(Value::as_str)) {
+        return RexWriteError::from_pre_write_rex_error(err).into_json(method);
+    }
+    let argv = match crate::terminal_ops::validate_exec_argv(object) {
+        Ok(argv) => argv,
+        Err(err) => return RexWriteError::not_sent(err.code, err.message).into_json(method),
+    };
+    let confirm_timeout = match crate::terminal_ops::parse_exec_confirm_timeout(object) {
+        Ok(t) => t,
+        Err(err) => return RexWriteError::not_sent(err.code, err.message).into_json(method),
+    };
+
+    let target = match resolve_rex_write_target(endpoint, store, object, method) {
+        Ok(target) => target,
+        Err(err) => return err.into_json(method),
+    };
+    if target.receipt_phase != "active" {
+        return RexWriteError::unknown(
+            "rm_outcome_unknown",
+            "this rex block's creation receipt is not in the active phase; refusing exec",
+        )
+        .into_json(method);
+    }
+    let shell = match crate::terminal_ops::verify_managed_shell_ready(store, &target.receipt.op_id)
+    {
+        Ok(shell) => shell,
+        Err(err) => return RexWriteError::not_sent(err.code, err.message).into_json(method),
+    };
+    let exec_cwd = match crate::terminal_ops::resolve_exec_cwd(object, Some(&target.receipt.cwd)) {
+        Ok(cwd) => cwd,
+        Err(err) => return RexWriteError::not_sent(err.code, err.message).into_json(method),
+    };
+    let mut verified = match open_and_verify_rex_write_block(endpoint, &target, deadline).await {
+        Ok(verified) => verified,
+        Err(err) => return err.into_json(method),
+    };
+    let job = match crate::terminal_ops::stage_exec_job(&shell, &argv, &exec_cwd) {
+        Ok(job) => job,
+        Err(err) => {
+            verified.session.close().await;
+            return RexWriteError::not_sent(err.code, err.message).into_json(method);
+        }
+    };
+
+    let write_timeout = deadline.saturating_duration_since(Instant::now());
+    let send_res = verified
+        .session
+        .conn
+        .call_mutation(
+            "block.method",
+            json!({
+                "session_id": target.session_id,
+                "block_id": target.block_id,
+                "method": "write",
+                "args": { "data": job.launch_line },
+            }),
+            write_timeout,
+            Some((&target.session_id, &target.block_id)),
+        )
+        .await;
+    let reply = match send_res {
+        Ok(reply) => reply,
+        Err(err) => {
+            if err.receipt_state == ReceiptState::NotSent {
+                job.cleanup_before_send();
+            }
+            verified.session.close().await;
+            return err.into_json(method);
+        }
+    };
+    let expected_bytes = job.launch_line.len() as u64;
+    if reply.get("bytes_written").and_then(Value::as_u64) != Some(expected_bytes) {
+        verified.session.close().await;
+        return RexWriteError::unknown(
+            "partial_write",
+            format!(
+                "rex write reported bytes_written={:?} for {expected_bytes} byte exec launch",
+                reply.get("bytes_written")
+            ),
+        )
+        .into_json(method);
+    }
+
+    let conf = crate::terminal_ops::await_exec_start_confirmation(&job, confirm_timeout, deadline);
+    let receipt_state = match conf {
+        crate::terminal_ops::ExecConfirmation::Confirmed { .. } => ReceiptState::Sent,
+        crate::terminal_ops::ExecConfirmation::AcceptedOnly => ReceiptState::Accepted,
+    };
+    let mut resp = rex_write_response_base(
+        endpoint,
+        method,
+        &target,
+        &verified,
+        receipt_state,
+        json!({
+            "state": receipt_state.as_str(),
+            "op": "exec",
+            "bytes_written": expected_bytes,
+            "exec_token": job.exec_token,
+        }),
+    );
+    verified.session.close().await;
+    if let Some(map) = resp.as_object_mut() {
+        map.insert("cwd".to_owned(), json!(exec_cwd.to_string_lossy()));
+    }
+    crate::terminal_ops::apply_exec_confirmation(&mut resp, &job, conf);
+    resp
+}
+
+/// Synchronous router entrypoint for `herdr_mcp.terminal.exec` on Rex.
+pub(crate) fn handle_exec(
+    endpoint: &RexEndpoint,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    #[cfg(not(unix))]
+    {
+        let _ = (endpoint, object, deadline);
+        return RexWriteError::not_sent(
+            "rex_unsupported_platform",
+            "local rex Unix sockets are only supported on Unix platforms",
+        )
+        .into_json(TERMINAL_EXEC_METHOD);
+    }
+    #[cfg(unix)]
+    run_rex_write_confined(
+        TERMINAL_EXEC_METHOD,
+        endpoint.clone(),
+        object.clone(),
+        deadline,
+        RexWriteOp::Exec,
+    )
+}
+
 /// Synchronous router entrypoint for `herdr_mcp.terminal.label` on Rex.
 pub(crate) fn handle_label(
     endpoint: &RexEndpoint,
@@ -6167,6 +6370,7 @@ enum RexWriteOp {
     Kill,
     Label,
     Put,
+    Exec,
 }
 
 #[cfg(unix)]
@@ -6219,6 +6423,7 @@ fn run_rex_write_confined(
                 runtime.block_on(op_label(&endpoint, &mut store, &object, deadline))
             }
             RexWriteOp::Put => runtime.block_on(op_put(&endpoint, &store, &object, deadline)),
+            RexWriteOp::Exec => runtime.block_on(op_exec(&endpoint, &store, &object, deadline)),
         }
     });
 

@@ -423,25 +423,19 @@ mod unix {
     pub(crate) fn run(params: &Value) -> Value {
         let method = TERMINAL_RUN_METHOD;
         let result = (|| -> Result<Value, Error> {
-            let object =
-                validate_params_object(params, &["machine", "backend_instance", "argv", "cwd"])?;
+            let object = validate_params_object(
+                params,
+                &[
+                    "machine",
+                    "backend_instance",
+                    "argv",
+                    "cwd",
+                    "managed_shell",
+                ],
+            )?;
             crate::tmux_terminal::reject_cross_machine(object)?;
-            let argv = object
-                .get("argv")
-                .and_then(Value::as_array)
-                .filter(|items| !items.is_empty() && items.len() <= 64)
-                .and_then(|items| items.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
-                .filter(|args| {
-                    !args[0].trim().is_empty()
-                        && args.iter().all(|arg| !arg.contains('\0'))
-                        && args.iter().map(|arg| arg.len()).sum::<usize>() <= 32 * 1024
-                })
-                .ok_or_else(|| {
-                    Error::new(
-                        "invalid_params",
-                        "argv must contain 1–64 strings without NUL bytes, up to 32 KiB total",
-                    )
-                })?;
+            let managed_shell = crate::terminal_ops::parse_managed_shell_flag(object)
+                .map_err(|err| Error::new(err.code, err.message))?;
             let cwd = object
                 .get("cwd")
                 .and_then(Value::as_str)
@@ -456,9 +450,49 @@ mod unix {
                     value["message"].as_str().unwrap_or("cwd is not authorized"),
                 )
             })?;
+            let mut managed_spec: Option<crate::terminal_ops::ManagedShellSpec> = None;
+            let argv_owned: Vec<String> = if managed_shell {
+                if object.get("argv").is_some_and(|v| !v.is_null()) {
+                    return Err(Error::new(
+                        "invalid_params",
+                        "argv must be omitted when managed_shell=true",
+                    ));
+                }
+                let spec = crate::terminal_ops::prepare_managed_shell(&cwd)
+                    .map_err(|err| Error::new(err.code, err.message))?;
+                let argv = spec.argv.clone();
+                managed_spec = Some(spec);
+                argv
+            } else {
+                object
+                    .get("argv")
+                    .and_then(Value::as_array)
+                    .filter(|items| !items.is_empty() && items.len() <= 64)
+                    .and_then(|items| {
+                        items
+                            .iter()
+                            .map(|v| v.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .filter(|args| {
+                        !args[0].trim().is_empty()
+                            && args.iter().all(|arg| !arg.contains('\0'))
+                            && args.iter().map(|arg| arg.len()).sum::<usize>() <= 32 * 1024
+                    })
+                    .ok_or_else(|| {
+                        Error::new(
+                            "invalid_params",
+                            "argv must contain 1–64 strings without NUL bytes, up to 32 KiB total",
+                        )
+                    })?
+            };
+            let argv: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
             let mut slot = HOST.lock().unwrap();
             let host = host(&mut slot)?;
             if host.closing || host.terminals.len() == MAX_TERMINALS {
+                if let Some(spec) = managed_spec.as_ref() {
+                    spec.cleanup();
+                }
                 return Err(Error::new(
                     "pty_unavailable",
                     "PTY host is closing or at capacity",
@@ -466,26 +500,45 @@ mod unix {
             }
             let id = nonce()?;
             if host.terminals.contains_key(&id) {
+                if let Some(spec) = managed_spec.as_ref() {
+                    spec.cleanup();
+                }
                 return Err(Error::new("pty_unavailable", "PTY identity collision"));
             }
-            let mut store = crate::core_terminal::open_default_state_store()
-                .map_err(|error| Error::new("state_store_unavailable", error))?;
-            let session =
-                Arc::new(Mutex::new(spawn(&argv, &cwd).map_err(|error| {
-                    Error::new("spawn_failed", error.to_string())
-                })?));
+            let mut store = match crate::core_terminal::open_default_state_store() {
+                Ok(store) => store,
+                Err(error) => {
+                    if let Some(spec) = managed_spec.as_ref() {
+                        spec.cleanup();
+                    }
+                    return Err(Error::new("state_store_unavailable", error));
+                }
+            };
+            let session = match spawn(&argv, &cwd) {
+                Ok(s) => Arc::new(Mutex::new(s)),
+                Err(error) => {
+                    if let Some(spec) = managed_spec.as_ref() {
+                        spec.cleanup();
+                    }
+                    return Err(Error::new("spawn_failed", error.to_string()));
+                }
+            };
             let reader = {
                 let session = Arc::clone(&session);
                 thread::Builder::new()
                     .name("builtin-pty".into())
                     .spawn(move || consume(&session))
             };
+            let receipt_op_id = format!("pty_receipt:{id}");
             let mut response = metadata(host, &id, &session.lock().unwrap());
             response["cwd"] = json!(cwd.to_string_lossy());
+            if managed_shell {
+                response["managed_shell"] = json!(true);
+            }
             let durable = reader.as_ref().ok().is_some_and(|_| {
                 store
                     .put_operation_ledger(crate::state_store::OperationLedgerInput {
-                        op_id: &format!("pty_receipt:{id}"),
+                        op_id: &receipt_op_id,
                         kind: "pty_creation_receipt",
                         idempotency_key: None,
                         request_hash: None,
@@ -498,6 +551,9 @@ mod unix {
                     .is_ok()
             });
             if !durable {
+                if let Some(spec) = managed_spec.as_ref() {
+                    spec.cleanup();
+                }
                 let mut state = session.lock().unwrap();
                 let _ = state.stop();
                 let deadline = Instant::now() + STOP_TIMEOUT;
@@ -510,6 +566,15 @@ mod unix {
                 return Ok(unknown(
                     method,
                     "child started but creation could not be committed",
+                ));
+            }
+            if let Some(spec) = managed_spec.as_ref()
+                && let Err(error) =
+                    crate::terminal_ops::persist_managed_shell(&mut store, &receipt_op_id, spec)
+            {
+                return Ok(unknown(
+                    method,
+                    &format!("managed shell PTY started but metadata failed to persist: {error}"),
                 ));
             }
             host.terminals.insert(
@@ -734,6 +799,111 @@ mod unix {
             projected["path"] = json!(published.to_string_lossy());
             projected["bytes"] = json!(payload.bytes.len());
             projected["sha256"] = json!(payload.sha256);
+            Ok(projected)
+        })();
+        result.unwrap_or_else(|err| error(method, err))
+    }
+
+    pub(crate) fn exec(method: &str, params: &Value, deadline: Instant) -> Value {
+        let result = (|| -> Result<Value, Error> {
+            let object = validate_params_object(
+                params,
+                &[
+                    "machine",
+                    "backend_instance",
+                    "target",
+                    "terminal_ref",
+                    "expected_generation",
+                    "argv",
+                    "cwd",
+                    "confirm_timeout_ms",
+                ],
+            )?;
+            crate::tmux_terminal::reject_cross_machine(object)?;
+            let argv = crate::terminal_ops::validate_exec_argv(object)
+                .map_err(|err| Error::new(err.code, err.message))?;
+            let confirm_timeout = crate::terminal_ops::parse_exec_confirm_timeout(object)
+                .map_err(|err| Error::new(err.code, err.message))?;
+
+            let (session, mut projected, receipt_op_id, receipt) = {
+                let mut slot = HOST.lock().unwrap();
+                let host = host(&mut slot)?;
+                if host.closing {
+                    return Err(Error::new("pty_unavailable", "PTY host is closing"));
+                }
+                let (id, terminal) = resolve(host, object, true)?;
+                let store = crate::core_terminal::open_default_state_store()
+                    .map_err(|error| Error::new("state_store_unavailable", error))?;
+                let (receipt_op_id, receipt) = verify_creation_receipt(&store, id)?;
+                let session = Arc::clone(&terminal.session);
+                let state = session.lock().unwrap();
+                let projected = metadata(host, id, &state);
+                drop(state);
+                (session, projected, receipt_op_id, receipt)
+            };
+
+            let store = crate::core_terminal::open_default_state_store()
+                .map_err(|error| Error::new("state_store_unavailable", error))?;
+            let shell = crate::terminal_ops::verify_managed_shell_ready(&store, &receipt_op_id)
+                .map_err(|err| Error::new(err.code, err.message))?;
+            let exec_cwd = crate::terminal_ops::resolve_exec_cwd(
+                object,
+                receipt
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .or(Some(shell.record.cwd.as_str())),
+            )
+            .map_err(|err| Error::new(err.code, err.message))?;
+
+            let job = crate::terminal_ops::stage_exec_job(&shell, &argv, &exec_cwd)
+                .map_err(|err| Error::new(err.code, err.message))?;
+            let bytes = job.launch_line.as_bytes();
+            {
+                let mut state = session.lock().unwrap();
+                state
+                    .refresh_exit()
+                    .map_err(|err| Error::new("pty_unavailable", err.to_string()))?;
+                if state.stopping || state.exit.is_some() {
+                    job.cleanup_before_send();
+                    return Err(Error::new(
+                        "terminal_not_running",
+                        "PTY terminal is stopping or has exited",
+                    ));
+                }
+                let Some(master) = state.master.as_mut() else {
+                    job.cleanup_before_send();
+                    return Err(Error::new("terminal_not_running", "PTY master is closed"));
+                };
+                let mut written = 0;
+                while written < bytes.len() && Instant::now() < deadline {
+                    match master.write(&bytes[written..]) {
+                        Ok(0) => break,
+                        Ok(count) => written += count,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                if written == 0 {
+                    job.cleanup_before_send();
+                    return Err(Error::new(
+                        "pty_write_failed",
+                        "no bytes were written to the PTY",
+                    ));
+                }
+                if written != bytes.len() {
+                    state.stopping = true;
+                    return Ok(unknown(
+                        method,
+                        "only part of the exec launch reached the PTY",
+                    ));
+                }
+            }
+
+            let conf =
+                crate::terminal_ops::await_exec_start_confirmation(&job, confirm_timeout, deadline);
+            projected["creation_receipt_op_id"] = json!(receipt_op_id);
+            projected["cwd"] = json!(exec_cwd.to_string_lossy());
+            crate::terminal_ops::apply_exec_confirmation(&mut projected, &job, conf);
             Ok(projected)
         })();
         result.unwrap_or_else(|err| error(method, err))

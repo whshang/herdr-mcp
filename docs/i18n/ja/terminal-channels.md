@@ -73,6 +73,8 @@
 | `label` | `write: delivered` | `unsupported` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `rm` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` | `write: delivered` |
 | `get` | `read` | `read` | `read` | `read` | `read` |
+| `put` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
+| `exec` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
 
 ### プロバイダ別の詳細と安全境界
 

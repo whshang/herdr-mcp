@@ -1,10 +1,13 @@
 use crate::fs_security::{denied_home_credential_path, denied_secret_path};
 use crate::runtime_adapter::validate_core_spawn_cwd;
-use serde_json::{Map, Value};
+use crate::state_store::{OperationLedgerInput, StateStore};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub(crate) const TERMINAL_PUT_MAX_BYTES: usize = crate::core_terminal::CORE_TERMINAL_PUT_MAX_BYTES;
 
@@ -504,5 +507,567 @@ pub(crate) fn publish_put_to_receipt_inbox(
             ));
         }
         Ok(final_path)
+    }
+}
+
+pub(crate) const TERMINAL_MANAGED_SHELL_KIND: &str = "terminal_managed_shell_v1";
+const EXEC_DEFAULT_CONFIRM_TIMEOUT_MS: u64 = 1500;
+const EXEC_MAX_CONFIRM_TIMEOUT_MS: u64 = 5000;
+const EXEC_MAX_ARGV_ITEMS: usize = 64;
+const EXEC_MAX_ARG_BYTES: usize = 16 * 1024;
+const EXEC_MAX_TOTAL_ARGV_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ManagedShellSpec {
+    pub(crate) shell_token: String,
+    pub(crate) ctrl_dir: PathBuf,
+    pub(crate) cwd: PathBuf,
+    pub(crate) argv: Vec<String>,
+}
+
+impl ManagedShellSpec {
+    pub(crate) fn cleanup(&self) {
+        let _ = fs::remove_dir_all(&self.ctrl_dir);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ManagedShellRecord {
+    pub(crate) schema_version: u32,
+    pub(crate) receipt_op_id: String,
+    pub(crate) shell_token: String,
+    pub(crate) ctrl_dir: String,
+    pub(crate) cwd: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedManagedShell {
+    pub(crate) record: ManagedShellRecord,
+    pub(crate) ctrl_dir: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StagedExecJob {
+    pub(crate) exec_token: String,
+    pub(crate) script_path: PathBuf,
+    pub(crate) started_path: PathBuf,
+    pub(crate) stdout_path: PathBuf,
+    pub(crate) stderr_path: PathBuf,
+    pub(crate) exit_path: PathBuf,
+    pub(crate) launch_line: String,
+}
+
+impl StagedExecJob {
+    pub(crate) fn cleanup_before_send(&self) {
+        let _ = fs::remove_file(&self.script_path);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExecConfirmation {
+    Confirmed {
+        exec_state: &'static str,
+        exit_code: Option<i32>,
+    },
+    AcceptedOnly,
+}
+
+pub(crate) fn parse_managed_shell_flag(object: &Map<String, Value>) -> Result<bool, PutError> {
+    match object.get("managed_shell") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(v)) => Ok(*v),
+        Some(_) => Err(PutError::not_delivered(
+            "invalid_params",
+            "managed_shell must be a boolean",
+        )),
+    }
+}
+
+pub(crate) fn validate_exec_argv(object: &Map<String, Value>) -> Result<Vec<String>, PutError> {
+    let Some(items) = object.get("argv").and_then(Value::as_array) else {
+        return Err(PutError::not_delivered(
+            "invalid_params",
+            "herdr_mcp.terminal.exec requires a non-empty 'argv' string array",
+        ));
+    };
+    if items.is_empty() || items.len() > EXEC_MAX_ARGV_ITEMS {
+        return Err(PutError::not_delivered(
+            "invalid_params",
+            format!("herdr_mcp.terminal.exec 'argv' must have 1..={EXEC_MAX_ARGV_ITEMS} items"),
+        ));
+    }
+    let mut argv = Vec::with_capacity(items.len());
+    let mut total = 0usize;
+    for (idx, item) in items.iter().enumerate() {
+        let Some(arg) = item.as_str() else {
+            return Err(PutError::not_delivered(
+                "invalid_params",
+                "every 'argv' entry must be a string",
+            ));
+        };
+        if idx == 0 && arg.trim().is_empty() {
+            return Err(PutError::not_delivered(
+                "invalid_params",
+                "'argv[0]' must be a non-empty executable",
+            ));
+        }
+        if arg.contains('\0') {
+            return Err(PutError::not_delivered(
+                "invalid_params",
+                "'argv' entries must not contain NUL bytes",
+            ));
+        }
+        if arg.len() > EXEC_MAX_ARG_BYTES {
+            return Err(PutError::not_delivered(
+                "invalid_params",
+                format!("'argv' entry exceeds {EXEC_MAX_ARG_BYTES} bytes"),
+            ));
+        }
+        total = total.saturating_add(arg.len());
+        if total > EXEC_MAX_TOTAL_ARGV_BYTES {
+            return Err(PutError::not_delivered(
+                "invalid_params",
+                format!("total 'argv' size exceeds {EXEC_MAX_TOTAL_ARGV_BYTES} bytes"),
+            ));
+        }
+        argv.push(arg.to_owned());
+    }
+    Ok(argv)
+}
+
+pub(crate) fn parse_exec_confirm_timeout(
+    object: &Map<String, Value>,
+) -> Result<Duration, PutError> {
+    match object.get("confirm_timeout_ms") {
+        None | Some(Value::Null) => Ok(Duration::from_millis(EXEC_DEFAULT_CONFIRM_TIMEOUT_MS)),
+        Some(Value::Number(num)) => {
+            let Some(ms) = num.as_u64() else {
+                return Err(PutError::not_delivered(
+                    "invalid_params",
+                    "confirm_timeout_ms must be an integer between 10 and 5000",
+                ));
+            };
+            if !(10..=EXEC_MAX_CONFIRM_TIMEOUT_MS).contains(&ms) {
+                return Err(PutError::not_delivered(
+                    "invalid_params",
+                    "confirm_timeout_ms must be between 10 and 5000",
+                ));
+            }
+            Ok(Duration::from_millis(ms))
+        }
+        Some(_) => Err(PutError::not_delivered(
+            "invalid_params",
+            "confirm_timeout_ms must be an integer between 10 and 5000",
+        )),
+    }
+}
+
+pub(crate) fn resolve_exec_cwd(
+    object: &Map<String, Value>,
+    fallback_cwd: Option<&str>,
+) -> Result<PathBuf, PutError> {
+    let raw = match object.get("cwd") {
+        None | Some(Value::Null) => fallback_cwd.ok_or_else(|| {
+            PutError::not_delivered("invalid_params", "terminal.exec requires an authorized cwd")
+        })?,
+        Some(Value::String(s)) if !s.trim().is_empty() => s.as_str(),
+        Some(_) => {
+            return Err(PutError::not_delivered(
+                "invalid_params",
+                "cwd must be a non-empty directory path",
+            ));
+        }
+    };
+    validate_core_spawn_cwd(raw).map_err(validate_allowed_root_err)
+}
+
+pub(crate) fn default_state_dir() -> Result<PathBuf, PutError> {
+    if let Some(dir) = std::env::var_os("HERDR_MCP_STATE_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    let paths = crate::paths::RuntimePaths::discover()
+        .map_err(|err| PutError::not_delivered("state_store_unavailable", err))?;
+    Ok(paths.dev_state_dir.join("candidate"))
+}
+
+fn posix_shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn random_hex(bytes_len: usize) -> Result<String, PutError> {
+    let mut buf = vec![0u8; bytes_len];
+    getrandom::fill(&mut buf)
+        .map_err(|_| PutError::not_delivered("exec_failed", "cannot generate random token"))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(unix)]
+fn create_private_subdir(parent: &Path, name: &str) -> Result<PathBuf, PutError> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let path = parent.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let mut b = fs::DirBuilder::new();
+            b.mode(0o700);
+            b.create(&path)
+                .map_err(|e| map_io_put_error("create exec dir", &e))?;
+        }
+        Err(err) => return Err(map_io_put_error("stat exec dir", &err)),
+    }
+    let meta = fs::symlink_metadata(&path).map_err(|e| map_io_put_error("stat exec dir", &e))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(PutError::not_delivered(
+            "symlink_not_allowed",
+            format!(
+                "exec directory '{}' must be a real directory",
+                path.display()
+            ),
+        ));
+    }
+    if meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(PutError::not_delivered(
+            "permission_denied",
+            format!(
+                "exec directory '{}' is not owned by current user",
+                path.display()
+            ),
+        ));
+    }
+    fs::canonicalize(&path).map_err(|e| map_io_put_error("canonicalize exec dir", &e))
+}
+
+pub(crate) fn prepare_managed_shell(cwd: &Path) -> Result<ManagedShellSpec, PutError> {
+    #[cfg(not(unix))]
+    {
+        let _ = cwd;
+        Err(PutError::not_delivered(
+            "exec_unsupported_platform",
+            "managed shell is only supported on Unix platforms",
+        ))
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let state_dir = default_state_dir()?;
+        fs::create_dir_all(&state_dir).map_err(|e| map_io_put_error("create state dir", &e))?;
+        let state_canon = fs::canonicalize(&state_dir)
+            .map_err(|e| map_io_put_error("canonicalize state dir", &e))?;
+        let exec_root = create_private_subdir(&state_canon, "terminal-exec")?;
+        let shell_id = format!("sh_{}", random_hex(12)?);
+        let shell_token = random_hex(16)?;
+        let ctrl_dir = create_private_subdir(&exec_root, &shell_id)?;
+        let _jobs_dir = create_private_subdir(&ctrl_dir, "jobs")?;
+
+        let shell_sh = ctrl_dir.join("shell.sh");
+        let script = format!(
+            "#!/bin/sh\nCTRL_DIR={}\nTOKEN={}\nSEQ=0\nCR=$(printf '\\r')\ncd {} || exit 1\nwhile true; do\n  SEQ=$((SEQ + 1))\n  printf 'ready:%s:%s:%s\\n' \"$TOKEN\" \"$SEQ\" \"$$\" > \"$CTRL_DIR/state.tmp\" && mv -f \"$CTRL_DIR/state.tmp\" \"$CTRL_DIR/state\"\n  printf '\\033]7501;idle\\007'\n  IFS=' ' read -r CMD TAG SCRIPT || exit 0\n  SCRIPT=${{SCRIPT%\"$CR\"}}\n  [ \"$CMD\" = \"HERDR_EXEC\" ] || continue\n  case \"$TAG\" in *[!a-zA-Z0-9_-]*|'') continue ;; esac\n  EXPECTED=\"$CTRL_DIR/jobs/$TAG.sh\"\n  [ \"$SCRIPT\" = \"$EXPECTED\" ] && [ -f \"$SCRIPT\" ] || continue\n  printf 'busy:%s:%s\\n' \"$TAG\" \"$$\" > \"$CTRL_DIR/state.tmp\" && mv -f \"$CTRL_DIR/state.tmp\" \"$CTRL_DIR/state\"\n  printf 'started:%s:%s\\n' \"$TAG\" \"$$\" > \"$CTRL_DIR/jobs/$TAG.started\"\n  printf '\\033]7501;working\\007'\n  /bin/sh \"$SCRIPT\" > \"$CTRL_DIR/jobs/$TAG.stdout\" 2> \"$CTRL_DIR/jobs/$TAG.stderr\"\n  EC=$?\n  printf '%s\\n' \"$EC\" > \"$CTRL_DIR/jobs/$TAG.exit.tmp\" && mv -f \"$CTRL_DIR/jobs/$TAG.exit.tmp\" \"$CTRL_DIR/jobs/$TAG.exit\"\ndone\n",
+            posix_shell_quote(&ctrl_dir.to_string_lossy()),
+            posix_shell_quote(&shell_token),
+            posix_shell_quote(&cwd.to_string_lossy()),
+        );
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&shell_sh)
+            .map_err(|e| map_io_put_error("write managed shell script", &e))?;
+        f.write_all(script.as_bytes())
+            .and_then(|()| f.sync_all())
+            .map_err(|e| map_io_put_error("sync managed shell script", &e))?;
+
+        Ok(ManagedShellSpec {
+            shell_token,
+            ctrl_dir,
+            cwd: cwd.to_path_buf(),
+            argv: vec![
+                "/bin/sh".to_owned(),
+                shell_sh.to_string_lossy().into_owned(),
+            ],
+        })
+    }
+}
+
+pub(crate) fn managed_shell_ledger_id(receipt_op_id: &str) -> String {
+    format!("managed_shell:{receipt_op_id}")
+}
+
+pub(crate) fn persist_managed_shell(
+    store: &mut StateStore,
+    receipt_op_id: &str,
+    spec: &ManagedShellSpec,
+) -> Result<(), String> {
+    let record = ManagedShellRecord {
+        schema_version: 1,
+        receipt_op_id: receipt_op_id.to_owned(),
+        shell_token: spec.shell_token.clone(),
+        ctrl_dir: spec.ctrl_dir.to_string_lossy().into_owned(),
+        cwd: spec.cwd.to_string_lossy().into_owned(),
+    };
+    let encoded = serde_json::to_string(&record).map_err(|e| e.to_string())?;
+    store.put_operation_ledger(OperationLedgerInput {
+        op_id: &managed_shell_ledger_id(receipt_op_id),
+        kind: TERMINAL_MANAGED_SHELL_KIND,
+        idempotency_key: None,
+        request_hash: None,
+        phase: "active",
+        state: "ready",
+        result_json: &encoded,
+        now_ms: crate::mcp::mutation_lease_now_ms(),
+        expires_at: None,
+    })
+}
+
+pub(crate) fn verify_managed_shell_ready(
+    store: &StateStore,
+    receipt_op_id: &str,
+) -> Result<VerifiedManagedShell, PutError> {
+    let row = store
+        .operation_ledger(&managed_shell_ledger_id(receipt_op_id))
+        .map_err(|e| PutError::not_delivered("state_store_unavailable", e))?
+        .ok_or_else(|| {
+            PutError::not_delivered(
+                "shell_not_managed",
+                "terminal was not started with managed_shell=true; refusing exec",
+            )
+        })?;
+    if row.kind != TERMINAL_MANAGED_SHELL_KIND || row.phase.as_deref() != Some("active") {
+        return Err(PutError::not_delivered(
+            "shell_not_managed",
+            "managed shell record is not active",
+        ));
+    }
+    let record: ManagedShellRecord =
+        serde_json::from_str(row.result_json.as_deref().unwrap_or("null")).map_err(|_| {
+            PutError::not_delivered("shell_state_unknown", "managed shell record is invalid")
+        })?;
+    let ctrl_dir = PathBuf::from(&record.ctrl_dir);
+
+    #[cfg(not(unix))]
+    {
+        let _ = ctrl_dir;
+        Err(PutError::not_delivered(
+            "exec_unsupported_platform",
+            "managed shell is only supported on Unix platforms",
+        ))
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = rustix::process::geteuid().as_raw();
+        let dir_meta = fs::symlink_metadata(&ctrl_dir).map_err(|_| {
+            PutError::not_delivered("shell_state_unknown", "managed shell control dir is absent")
+        })?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            return Err(PutError::not_delivered(
+                "symlink_not_allowed",
+                "managed shell control dir must not be a symlink",
+            ));
+        }
+        if dir_meta.uid() != euid {
+            return Err(PutError::not_delivered(
+                "permission_denied",
+                "managed shell control dir is not owned by current user",
+            ));
+        }
+        let state_path = ctrl_dir.join("state");
+        let state_meta = fs::symlink_metadata(&state_path).map_err(|_| {
+            PutError::not_delivered("shell_state_unknown", "managed shell state is not ready")
+        })?;
+        if state_meta.file_type().is_symlink() || !state_meta.file_type().is_file() {
+            return Err(PutError::not_delivered(
+                "shell_state_unknown",
+                "managed shell state file is invalid",
+            ));
+        }
+        if state_meta.uid() != euid {
+            return Err(PutError::not_delivered(
+                "permission_denied",
+                "managed shell state file is not owned by current user",
+            ));
+        }
+        let raw = fs::read_to_string(&state_path).map_err(|_| {
+            PutError::not_delivered("shell_state_unknown", "cannot read managed shell state")
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.starts_with("busy:") {
+            return Err(PutError::not_delivered(
+                "shell_busy",
+                "managed shell is currently executing another command",
+            ));
+        }
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        let ["ready", token, _seq, pid_str] = parts.as_slice() else {
+            return Err(PutError::not_delivered(
+                "shell_state_unknown",
+                "managed shell state is unknown or malformed",
+            ));
+        };
+        if *token != record.shell_token {
+            return Err(PutError::not_delivered(
+                "shell_state_unknown",
+                "managed shell handshake token mismatch",
+            ));
+        }
+        let shell_pid = pid_str
+            .parse::<u32>()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| {
+                PutError::not_delivered("shell_state_unknown", "managed shell pid is invalid")
+            })?;
+        let alive = unsafe { libc::kill(shell_pid as libc::pid_t, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if !alive {
+            return Err(PutError::not_delivered(
+                "shell_state_unknown",
+                "managed shell process is no longer alive",
+            ));
+        }
+        Ok(VerifiedManagedShell { record, ctrl_dir })
+    }
+}
+
+pub(crate) fn stage_exec_job(
+    shell: &VerifiedManagedShell,
+    argv: &[String],
+    exec_cwd: &Path,
+) -> Result<StagedExecJob, PutError> {
+    #[cfg(not(unix))]
+    {
+        let _ = (shell, argv, exec_cwd);
+        Err(PutError::not_delivered(
+            "exec_unsupported_platform",
+            "terminal.exec is only supported on Unix platforms",
+        ))
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let exec_token = format!("exec_{}", random_hex(8)?);
+        let jobs_dir = create_private_subdir(&shell.ctrl_dir, "jobs")?;
+        let script_path = jobs_dir.join(format!("{exec_token}.sh"));
+        let started_path = jobs_dir.join(format!("{exec_token}.started"));
+        let stdout_path = jobs_dir.join(format!("{exec_token}.stdout"));
+        let stderr_path = jobs_dir.join(format!("{exec_token}.stderr"));
+        let exit_path = jobs_dir.join(format!("{exec_token}.exit"));
+
+        let quoted_cmd = argv
+            .iter()
+            .map(|a| posix_shell_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let body = format!(
+            "#!/bin/sh\ncd {} || exit 126\n{quoted_cmd}\n",
+            posix_shell_quote(&exec_cwd.to_string_lossy()),
+        );
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&script_path)
+            .map_err(|e| map_io_put_error("stage exec script", &e))?;
+        f.write_all(body.as_bytes())
+            .and_then(|()| f.sync_all())
+            .map_err(|e| map_io_put_error("sync exec script", &e))?;
+
+        let launch_line = format!(
+            "HERDR_EXEC {exec_token} {}\n",
+            script_path.to_string_lossy()
+        );
+        Ok(StagedExecJob {
+            exec_token,
+            script_path,
+            started_path,
+            stdout_path,
+            stderr_path,
+            exit_path,
+            launch_line,
+        })
+    }
+}
+
+pub(crate) fn await_exec_start_confirmation(
+    job: &StagedExecJob,
+    confirm_timeout: Duration,
+    deadline: Instant,
+) -> ExecConfirmation {
+    let wait_until = (Instant::now() + confirm_timeout).min(deadline);
+    let expected_prefix = format!("started:{}:", job.exec_token);
+    loop {
+        if let Ok(raw) = fs::read_to_string(&job.started_path)
+            && raw.trim().starts_with(&expected_prefix)
+        {
+            let exit_until = (Instant::now() + Duration::from_millis(50)).min(deadline);
+            let exit_code = loop {
+                if let Ok(exit_raw) = fs::read_to_string(&job.exit_path)
+                    && let Ok(code) = exit_raw.trim().parse::<i32>()
+                {
+                    break Some(code);
+                }
+                if Instant::now() >= exit_until {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let exec_state = if exit_code.is_some() {
+                "exited"
+            } else {
+                "running"
+            };
+            return ExecConfirmation::Confirmed {
+                exec_state,
+                exit_code,
+            };
+        }
+        if Instant::now() >= wait_until {
+            return ExecConfirmation::AcceptedOnly;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+pub(crate) fn apply_exec_confirmation(
+    response: &mut Value,
+    job: &StagedExecJob,
+    conf: ExecConfirmation,
+) {
+    let Some(obj) = response.as_object_mut() else {
+        return;
+    };
+    obj.insert("exec_token".to_owned(), json!(job.exec_token));
+    obj.insert(
+        "stdout_path".to_owned(),
+        json!(job.stdout_path.to_string_lossy()),
+    );
+    obj.insert(
+        "stderr_path".to_owned(),
+        json!(job.stderr_path.to_string_lossy()),
+    );
+    match conf {
+        ExecConfirmation::Confirmed {
+            exec_state,
+            exit_code,
+        } => {
+            obj.insert("ok".to_owned(), json!(true));
+            obj.insert("delivery_state".to_owned(), json!("delivered"));
+            obj.insert("exec_state".to_owned(), json!(exec_state));
+            obj.insert("exit_code".to_owned(), json!(exit_code));
+        }
+        ExecConfirmation::AcceptedOnly => {
+            obj.insert("ok".to_owned(), json!(false));
+            obj.insert("code".to_owned(), json!("delivery_accepted"));
+            obj.insert("delivery_state".to_owned(), json!("accepted"));
+            obj.insert("retryable".to_owned(), json!(false));
+            obj.insert("exec_state".to_owned(), json!("unconfirmed"));
+            obj.insert("exit_code".to_owned(), Value::Null);
+        }
     }
 }
