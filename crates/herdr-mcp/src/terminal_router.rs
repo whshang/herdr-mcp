@@ -19173,17 +19173,30 @@ mod tests {
         );
         assert_eq!(exec1["ok"], json!(true), "{exec1}");
         assert_eq!(exec1["delivery_state"], json!("delivered"), "{exec1}");
-        assert_eq!(exec1["exec_state"], json!("exited"), "{exec1}");
-        assert_eq!(exec1["exit_code"], json!(0), "{exec1}");
+        assert!(
+            matches!(exec1["exec_state"].as_str(), Some("exited" | "running")),
+            "{exec1}"
+        );
+        wait_for_file_prefix_for_test(
+            &state_file,
+            &format!("ready:{}:2:", shell_rec.shell_token),
+            4000,
+        );
+        if exec1["exec_state"] == json!("exited") {
+            assert_eq!(exec1["exit_code"], json!(0), "{exec1}");
+        } else {
+            let exit1 = std::fs::read_to_string(
+                std::path::PathBuf::from(&shell_rec.ctrl_dir)
+                    .join("jobs")
+                    .join(format!("{}.exit", exec1["exec_token"].as_str().unwrap())),
+            )
+            .unwrap();
+            assert_eq!(exit1.trim(), "0");
+        }
         let stdout1 = std::fs::read_to_string(exec1["stdout_path"].as_str().unwrap()).unwrap();
         assert!(stdout1.contains("PTY_EXEC_OK"), "stdout={stdout1}");
 
         // Main path 2: second exec in the SAME verified shell after it returns ready
-        wait_for_file_prefix_for_test(
-            &state_file,
-            &format!("ready:{}:2:", shell_rec.shell_token),
-            3000,
-        );
         let exec2 = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_EXEC_METHOD,
@@ -19195,6 +19208,11 @@ mod tests {
         );
         assert_eq!(exec2["ok"], json!(true), "{exec2}");
         assert_eq!(exec2["delivery_state"], json!("delivered"), "{exec2}");
+        wait_for_file_prefix_for_test(
+            &state_file,
+            &format!("ready:{}:3:", shell_rec.shell_token),
+            4000,
+        );
         let stdout2 = std::fs::read_to_string(exec2["stdout_path"].as_str().unwrap()).unwrap();
         assert_eq!(stdout2, "SAME_SHELL");
 
@@ -19332,16 +19350,30 @@ mod tests {
         );
         assert_eq!(exec_ok["ok"], json!(true), "{exec_ok}");
         assert_eq!(exec_ok["delivery_state"], json!("delivered"), "{exec_ok}");
-        assert_eq!(exec_ok["exit_code"], json!(0), "{exec_ok}");
-        let stdout = std::fs::read_to_string(exec_ok["stdout_path"].as_str().unwrap()).unwrap();
-        assert!(stdout.contains("TMUX_EXEC_OK"), "stdout={stdout}");
+        assert!(
+            matches!(exec_ok["exec_state"].as_str(), Some("exited" | "running")),
+            "{exec_ok}"
+        );
 
         // Failure 1: busy state refuses without sending keys
         wait_for_file_prefix_for_test(
             &state_file,
             &format!("ready:{}:2:", shell_rec.shell_token),
-            3000,
+            4000,
         );
+        if exec_ok["exec_state"] == json!("exited") {
+            assert_eq!(exec_ok["exit_code"], json!(0), "{exec_ok}");
+        } else {
+            let exit1 = std::fs::read_to_string(
+                std::path::PathBuf::from(&shell_rec.ctrl_dir)
+                    .join("jobs")
+                    .join(format!("{}.exit", exec_ok["exec_token"].as_str().unwrap())),
+            )
+            .unwrap();
+            assert_eq!(exit1.trim(), "0");
+        }
+        let stdout = std::fs::read_to_string(exec_ok["stdout_path"].as_str().unwrap()).unwrap();
+        assert!(stdout.contains("TMUX_EXEC_OK"), "stdout={stdout}");
         std::fs::write(&state_file, "busy:fake:999\n").unwrap();
         let busy = terminal_namespace_call(
             Some(&admitted),

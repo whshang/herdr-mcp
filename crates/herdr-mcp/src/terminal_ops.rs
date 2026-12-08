@@ -1005,7 +1005,7 @@ pub(crate) fn await_exec_start_confirmation(
         if let Ok(raw) = fs::read_to_string(&job.started_path)
             && raw.trim().starts_with(&expected_prefix)
         {
-            let exit_until = (Instant::now() + Duration::from_millis(50)).min(deadline);
+            let exit_until = (Instant::now() + Duration::from_millis(250)).min(wait_until);
             let exit_code = loop {
                 if let Ok(exit_raw) = fs::read_to_string(&job.exit_path)
                     && let Ok(code) = exit_raw.trim().parse::<i32>()
