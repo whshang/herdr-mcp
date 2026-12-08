@@ -272,6 +272,7 @@ pub struct RuntimeContext<'a> {
     /// the envelope; absent for direct `tool_call` paths, which fall back to
     /// the generated `req_*` id.
     pub wire_request_id: Option<&'a str>,
+    pub request_cancellation: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 fn terminal_caller_is_remote_or_relay(context: &RuntimeContext<'_>) -> bool {
@@ -1719,6 +1720,8 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
             crate::progressive_skills::TERMINAL_GET_METHOD
                 | crate::progressive_skills::TERMINAL_READ_METHOD
                 | crate::progressive_skills::TERMINAL_SEARCH_METHOD
+                | crate::progressive_skills::TERMINAL_WAIT_METHOD
+                | crate::progressive_skills::TERMINAL_EVENTS_METHOD
                 | crate::progressive_skills::TERMINAL_SEND_METHOD
                 | crate::progressive_skills::TERMINAL_KEYS_METHOD
                 | crate::progressive_skills::TERMINAL_KILL_METHOD
@@ -2180,6 +2183,8 @@ pub(crate) fn is_read_only_client_request_method(method: &str) -> bool {
             | skills::TERMINAL_GET_METHOD
             | skills::TERMINAL_READ_METHOD
             | skills::TERMINAL_SEARCH_METHOD
+            | skills::TERMINAL_WAIT_METHOD
+            | skills::TERMINAL_EVENTS_METHOD
     )
 }
 
@@ -2756,12 +2761,13 @@ fn admitted_tool_output(
                 match terminal_caller_admission_check(method, &params, context) {
                     Err(refusal) => refusal,
                     Ok(remote_scope) => {
-                        crate::terminal_router::terminal_namespace_call_for_caller_with_backend(
+                        crate::terminal_router::terminal_namespace_call_for_caller_with_backend_and_cancellation(
                             context.admitted_config,
                             Some(route.selection().backend),
                             method,
                             &params,
                             remote_scope.is_some(),
+                            context.request_cancellation,
                         )
                     }
                 }
@@ -30964,6 +30970,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
 
         let resp = handle(
@@ -31068,6 +31075,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
 
         let tui_resp = handle(
@@ -31338,6 +31346,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
 
         let request = json!({
@@ -31462,6 +31471,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
 
         let body = |response: Value| -> Value {
@@ -31808,6 +31818,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
         let relay_ctx = RuntimeContext {
             caller_transport_is_relay: true,
@@ -32138,6 +32149,46 @@ mod tests {
         assert_eq!(connections.load(Ordering::SeqCst), conns_before_get_revoked);
         write_config(vec!["t1"]);
 
+        // PTY read observability verbs use the same object admission path as
+        // `get`. Core does not implement them, so the positive admission signal
+        // is `unsupported_capability` rather than a transport/object refusal;
+        // revoking the object must still win before settled-key replay.
+        for (method, params, key) in [
+            (
+                crate::progressive_skills::TERMINAL_WAIT_METHOD,
+                json!({"target": "core:t1", "text": "needle", "timeout_ms": 1}),
+                "cr-b6-wait-a",
+            ),
+            (
+                crate::progressive_skills::TERMINAL_EVENTS_METHOD,
+                json!({"target": "core:t1"}),
+                "cr-b6-events-a",
+            ),
+        ] {
+            let admitted = invoke(&relay_ctx, method, params.clone(), Some(key));
+            assert_eq!(
+                admitted["code"],
+                json!("unsupported_capability"),
+                "{method}: {admitted}"
+            );
+            write_config(vec!["t9"]);
+            let conns_before_revoked_read = connections.load(Ordering::SeqCst);
+            let revoked = invoke(&relay_ctx, method, params, Some(key));
+            assert_eq!(revoked["ok"], json!(false), "{method}: {revoked}");
+            assert_eq!(
+                revoked["code"],
+                json!("remote_object_not_allowed"),
+                "{method}: {revoked}"
+            );
+            assert!(revoked.get("deduplicated").is_none());
+            assert_eq!(
+                connections.load(Ordering::SeqCst),
+                conns_before_revoked_read,
+                "{method}: revoked object admission ran after backend contact"
+            );
+            write_config(vec!["t1"]);
+        }
+
         // Remote caller presenting loopback's settled `list` key must never
         // receive loopback's B-containing summary.
         let remote_local_list_key = invoke(
@@ -32161,6 +32212,14 @@ mod tests {
                 ),
                 (
                     crate::progressive_skills::TERMINAL_GET_METHOD,
+                    json!({"backend_instance": alias, "target": "tmux:%0"}),
+                ),
+                (
+                    crate::progressive_skills::TERMINAL_WAIT_METHOD,
+                    json!({"backend_instance": alias, "target": "tmux:%0", "text": "x"}),
+                ),
+                (
+                    crate::progressive_skills::TERMINAL_EVENTS_METHOD,
                     json!({"backend_instance": alias, "target": "tmux:%0"}),
                 ),
                 (
@@ -32390,6 +32449,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: true,
             wire_request_id: None,
+            request_cancellation: None,
         };
 
         let invoke = |method: &str, params: Value| -> Value {
@@ -32601,6 +32661,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: true,
             wire_request_id: None,
+            request_cancellation: None,
         };
 
         let invoke = |method: &str, params: Value| -> Value {
@@ -36205,6 +36266,7 @@ mod client_request_shape_matrix_tests {
             trusted_local_ipc: false,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
 
         // 1. herdr_call params as JSON object vs JSON string vs null/omitted
@@ -36580,6 +36642,7 @@ mod client_request_shape_matrix_tests {
                     trusted_local_ipc: false,
                     caller_transport_is_relay: false,
                     wire_request_id: None,
+                    request_cancellation: None,
                 }
             };
 
@@ -37765,6 +37828,7 @@ mod text_transfer_safety_tests {
             trusted_local_ipc: false,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
         let call = |method: &str, params: Value| -> Value {
             let response = handle(&json!({
@@ -38261,6 +38325,7 @@ mod durable_client_request_tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         }
     }
 
@@ -39599,6 +39664,7 @@ mod durable_client_request_tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
 
         let call = |name: &str, arguments: Value| -> Value {
@@ -39839,6 +39905,7 @@ mod durable_client_request_tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
 
         let call = |name: &str, arguments: Value| -> Value {
@@ -40162,6 +40229,7 @@ mod mp3b_legacy_core_acceptance_tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         }
     }
 

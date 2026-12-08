@@ -43,7 +43,7 @@ use std::convert::Infallible;
 use std::env;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
@@ -113,6 +113,14 @@ static NEXT_SESSION: AtomicU64 = AtomicU64::new(0);
 /// #629: identifies one `/push/events` SSE stream in the lifecycle log so an
 /// open/close pair can be matched without logging any stream content.
 static NEXT_PUSH_STREAM: AtomicU64 = AtomicU64::new(0);
+
+struct RequestCancellationOnDrop(Arc<AtomicBool>);
+
+impl Drop for RequestCancellationOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
 
 const SETTLED_AGENT_STATES: &[&str] = &["idle", "done", "blocked"];
 
@@ -3833,6 +3841,10 @@ async fn post_mcp(
 
     let blocking_state = state.clone();
     let blocking_request = request.clone();
+    let request_cancellation = Arc::new(AtomicBool::new(false));
+    let _request_cancellation_on_drop =
+        RequestCancellationOnDrop(Arc::clone(&request_cancellation));
+    let blocking_cancellation = Arc::clone(&request_cancellation);
     // Tool work runs on the blocking pool (`tokio-rt-worker`), not on the
     // thread that holds `test_env::lock()`. Capture that test's token here,
     // where the HTTP task is still on the test thread, and adopt it inside
@@ -3871,6 +3883,7 @@ async fn post_mcp(
             browser_mutation_gate: Some(&blocking_state.browser_mutation_gate),
             browser_mutation_admission: Some(&blocking_state.browser_mutation_admission),
             wire_request_id: context_request_id.as_deref(),
+            request_cancellation: Some(blocking_cancellation.as_ref()),
             runtime_backend: &blocking_state.runtime_backend,
             admitted_config: Some(&blocking_state.admitted_config),
             trusted_local_ipc: blocking_state.trusted_extension_ipc,

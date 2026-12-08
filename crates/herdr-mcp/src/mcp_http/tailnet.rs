@@ -15,11 +15,11 @@
 //!   from the entire runtime serve path; DG-1 option B).
 
 use super::{
-    AppState, MAX_REQUEST_BYTES, McpActivityRecord, REQUEST_ID_HEADER, admitted_backend_gate,
-    admitted_backend_is_core, admitted_backend_is_none, attach_runtime_generation_header,
-    caller_mutation_lease_headers, constant_time_eq, epoch_ms, expected_runtime_identity_fence,
-    is_stateless_client, json_response, json_response_with_session, session_id, sse_response,
-    wants_sse,
+    AppState, MAX_REQUEST_BYTES, McpActivityRecord, REQUEST_ID_HEADER, RequestCancellationOnDrop,
+    admitted_backend_gate, admitted_backend_is_core, admitted_backend_is_none,
+    attach_runtime_generation_header, caller_mutation_lease_headers, constant_time_eq, epoch_ms,
+    expected_runtime_identity_fence, is_stateless_client, json_response,
+    json_response_with_session, session_id, sse_response, wants_sse,
 };
 use crate::config::{TailnetConfig, normalize_device_id};
 use crate::mcp::{self, RuntimeContext};
@@ -1303,6 +1303,10 @@ async fn post_tailnet_mcp(
     let blocking_state = state.app.clone();
     let blocking_request = request.clone();
     let caller_device_id = admitted.caller_device_id;
+    let request_cancellation = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _request_cancellation_on_drop =
+        RequestCancellationOnDrop(std::sync::Arc::clone(&request_cancellation));
+    let blocking_cancellation = std::sync::Arc::clone(&request_cancellation);
 
     #[cfg(test)]
     let lock_token = crate::test_env::lock_token_if_owned();
@@ -1334,6 +1338,7 @@ async fn post_tailnet_mcp(
             browser_mutation_gate: Some(&blocking_state.browser_mutation_gate),
             browser_mutation_admission: Some(&blocking_state.browser_mutation_admission),
             wire_request_id: context_request_id.as_deref(),
+            request_cancellation: Some(blocking_cancellation.as_ref()),
             runtime_backend: &blocking_state.runtime_backend,
             admitted_config: Some(&blocking_state.admitted_config),
             trusted_local_ipc: false,

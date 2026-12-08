@@ -111,6 +111,7 @@ mod tailnet_sync;
 mod tcc_auth;
 mod tcc_broker;
 mod terminal_candidates;
+mod terminal_metadata;
 mod terminal_router;
 #[cfg(test)]
 mod test_env;

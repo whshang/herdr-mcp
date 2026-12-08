@@ -220,7 +220,7 @@ export function classifyOp(op: string): OpClass {
 
 /**
  * Read-only `herdr_call` methods that may be retried after connection
- * ambiguity. All terminal write/mutation verbs (`run`, `send`, `keys`, etc.)
+ * ambiguity. All terminal write/mutation verbs (`run`, `send`, `keys`, `label`, `rm`, etc.)
  * and unknown `herdr_call` methods stay conservatively classified as
  * `mutating`.
  *
@@ -240,6 +240,8 @@ const READ_HERDR_CALL_METHODS: ReadonlySet<string> = new Set([
   "herdr_mcp.terminal.get",
   "herdr_mcp.terminal.read",
   "herdr_mcp.terminal.search",
+  "herdr_mcp.terminal.wait",
+  "herdr_mcp.terminal.events",
 ]);
 
 export function classifyRequestOp(op: string, args: unknown): OpClass {

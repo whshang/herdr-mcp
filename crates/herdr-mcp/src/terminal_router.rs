@@ -28,6 +28,8 @@
 //!   before any endpoint is touched. Cross-machine routing is issue #1122 scope, not this slice.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -40,9 +42,9 @@ use crate::config::{
 use crate::core_terminal::{self, CORE_BUILTIN_ALIAS, CORE_REF_PREFIX, CoreEndpointConfig};
 use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
-    TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LIST_METHOD,
-    TERMINAL_READ_METHOD, TERMINAL_RM_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD,
-    TERMINAL_SEND_METHOD,
+    TERMINAL_EVENTS_METHOD, TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD,
+    TERMINAL_LABEL_METHOD, TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD, TERMINAL_RM_METHOD,
+    TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD, TERMINAL_WAIT_METHOD,
 };
 use crate::pty_terminal;
 use crate::rex_terminal::{self, RexEndpoint};
@@ -72,6 +74,10 @@ const SEARCH_DEFAULT_MAX_MATCHES: usize = 50;
 const SEARCH_MAX_PANES: usize = 50;
 const SEARCH_DEFAULT_MAX_PANES: usize = 25;
 const SEARCH_LINE_EXCERPT_MAX_BYTES: usize = 512;
+// The synchronous wait implementation deliberately has no worker/task queue.
+// Serialization makes the one-outstanding-read rule explicit even when two
+// callers wait on the same object concurrently.
+static TERMINAL_WAIT_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Bounded pool for rex endpoint fan-out: parallel enough for realistic
 /// registries, small enough to never pressure a 16GB developer machine.
 const REX_FANOUT_MAX_THREADS: usize = 8;
@@ -214,13 +220,40 @@ const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
         pty: VerbSupport::Write("delivered"),
     },
     TerminalVerbDescriptor {
+        verb: "wait",
+        method: TERMINAL_WAIT_METHOD,
+        core: VerbSupport::Unsupported,
+        tui: VerbSupport::Unsupported,
+        tmux: VerbSupport::Unsupported,
+        rex: VerbSupport::Unsupported,
+        pty: VerbSupport::Read,
+    },
+    TerminalVerbDescriptor {
+        verb: "events",
+        method: TERMINAL_EVENTS_METHOD,
+        core: VerbSupport::Unsupported,
+        tui: VerbSupport::Unsupported,
+        tmux: VerbSupport::Unsupported,
+        rex: VerbSupport::Unsupported,
+        pty: VerbSupport::Read,
+    },
+    TerminalVerbDescriptor {
+        verb: "label",
+        method: TERMINAL_LABEL_METHOD,
+        core: VerbSupport::Unsupported,
+        tui: VerbSupport::Unsupported,
+        tmux: VerbSupport::Unsupported,
+        rex: VerbSupport::Unsupported,
+        pty: VerbSupport::Write("delivered"),
+    },
+    TerminalVerbDescriptor {
         verb: "rm",
         method: TERMINAL_RM_METHOD,
         core: VerbSupport::Write("delivered"),
         tui: VerbSupport::Unsupported,
         tmux: VerbSupport::Unsupported,
         rex: VerbSupport::Unsupported,
-        pty: VerbSupport::Unsupported,
+        pty: VerbSupport::Write("delivered"),
     },
     TerminalVerbDescriptor {
         verb: "get",
@@ -1322,6 +1355,7 @@ fn terminal_readonly_call_for_caller(
     method: &str,
     params: &Value,
     is_remote_caller: bool,
+    request_cancellation: Option<&AtomicBool>,
 ) -> Value {
     let config = match load_config(admitted_config) {
         Ok(config) => config,
@@ -1349,19 +1383,23 @@ fn terminal_readonly_call_for_caller(
         )
     };
     if !is_remote_caller {
-        return terminal_readonly_call_with_builtins(
+        return terminal_readonly_call_with_access_and_options(
             &config.terminals,
             &core_config,
             &tui_config,
+            TerminalReadAccess::LoopbackUnrestricted,
             method,
             params,
+            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+            None,
+            request_cancellation,
         );
     }
     let allowlist = match RemoteTerminalAllowlist::from_config(&config.terminals) {
         Ok(allowlist) => allowlist,
         Err(error) => return router_error_json(method, "config_load_failed", error),
     };
-    terminal_readonly_call_with_access_and_deadline(
+    terminal_readonly_call_with_access_and_options(
         &config.terminals,
         &core_config,
         &tui_config,
@@ -1369,6 +1407,8 @@ fn terminal_readonly_call_for_caller(
         method,
         params,
         Instant::now() + TERMINAL_OVERALL_DEADLINE,
+        None,
+        request_cancellation,
     )
 }
 
@@ -1408,6 +1448,24 @@ pub fn terminal_namespace_call_for_caller_with_backend(
     method: &str,
     params: &Value,
     is_remote_caller: bool,
+) -> Value {
+    terminal_namespace_call_for_caller_with_backend_and_cancellation(
+        admitted_config,
+        backend,
+        method,
+        params,
+        is_remote_caller,
+        None,
+    )
+}
+
+pub fn terminal_namespace_call_for_caller_with_backend_and_cancellation(
+    admitted_config: Option<&AdmittedBackendConfig>,
+    backend: Option<crate::config::RuntimeBackend>,
+    method: &str,
+    params: &Value,
+    is_remote_caller: bool,
+    request_cancellation: Option<&AtomicBool>,
 ) -> Value {
     if pty_terminal::selected(params) {
         if is_remote_caller {
@@ -1454,7 +1512,16 @@ pub fn terminal_namespace_call_for_caller_with_backend(
                 if method == TERMINAL_RUN_METHOD && alias.as_deref() == Some(pty_terminal::ALIAS) {
                     return pty_terminal::run(params);
                 }
-                if method != TERMINAL_RUN_METHOD {
+                if method == TERMINAL_LABEL_METHOD {
+                    return pty_terminal::label(method, params);
+                }
+                if method == TERMINAL_RM_METHOD {
+                    return pty_terminal::rm(method, params);
+                }
+                if matches!(
+                    method,
+                    TERMINAL_SEND_METHOD | TERMINAL_KEYS_METHOD | TERMINAL_KILL_METHOD
+                ) {
                     return pty_terminal::write(
                         method,
                         params,
@@ -1476,6 +1543,7 @@ pub fn terminal_namespace_call_for_caller_with_backend(
                 method,
                 params,
                 true,
+                request_cancellation,
             );
         }
         if crate::progressive_skills::is_terminal_relay_write_method(method) {
@@ -1484,7 +1552,14 @@ pub fn terminal_namespace_call_for_caller_with_backend(
         return terminal_remote_caller_refusal(method);
     }
     if crate::progressive_skills::is_terminal_readonly_method(method) {
-        return terminal_readonly_call_for_caller(admitted_config, backend, method, params, false);
+        return terminal_readonly_call_for_caller(
+            admitted_config,
+            backend,
+            method,
+            params,
+            false,
+            request_cancellation,
+        );
     }
     if crate::progressive_skills::is_terminal_write_method(method) {
         return terminal_write_call(admitted_config, backend, method, params, false);
@@ -1862,7 +1937,7 @@ pub fn terminal_write_refusal(method: &str) -> Value {
         "fallback_allowed": false,
         "delivery_state": "not_delivered",
         "retryable": false,
-        "message": format!("terminal writes are open only for runtime-created Core terminals (terminal.run/send/keys/kill/rm), Rex blocks (terminal.run/send/keys/kill), and tmux panes (terminal.run/send/keys/kill) bound to a durable creation receipt; refusing '{sanitized}'. Other backends and write verbs (kill on TUI, input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
+        "message": format!("terminal writes are open only for runtime-created Core terminals (terminal.run/send/keys/kill/rm), Rex blocks (terminal.run/send/keys/kill), tmux panes (terminal.run/send/keys/kill), and built-in PTY terminals (terminal.run/send/keys/kill/label/rm) bound to a durable creation receipt; refusing '{sanitized}'. Other backends and write verbs (kill on TUI, input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
         "incomplete": false,
         "deadline_exceeded": false,
         "capabilities": capabilities_json(),
@@ -1935,6 +2010,7 @@ pub(crate) fn terminal_readonly_call_with_core_and_deadline(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn terminal_readonly_call_with_builtins(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
@@ -1952,6 +2028,7 @@ pub(crate) fn terminal_readonly_call_with_builtins(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn terminal_readonly_call_with_builtins_and_deadline(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
@@ -1971,6 +2048,7 @@ pub(crate) fn terminal_readonly_call_with_builtins_and_deadline(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn terminal_readonly_call_with_access_and_deadline(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
@@ -1989,6 +2067,7 @@ pub(crate) fn terminal_readonly_call_with_access_and_deadline(
         params,
         deadline,
         None,
+        None,
     )
 }
 
@@ -2002,6 +2081,7 @@ fn terminal_readonly_call_with_access_and_options(
     params: &Value,
     deadline: Instant,
     tmux_bin_override: Option<&std::path::Path>,
+    request_cancellation: Option<&AtomicBool>,
 ) -> Value {
     let projected_terminals;
     let (effective_terminals, effective_core, effective_tui) = match access {
@@ -2061,6 +2141,17 @@ fn terminal_readonly_call_with_access_and_options(
             params,
             deadline,
         ),
+        TERMINAL_WAIT_METHOD => handle_wait(
+            effective_terminals,
+            effective_core,
+            effective_tui,
+            params,
+            deadline,
+            request_cancellation,
+        ),
+        TERMINAL_EVENTS_METHOD => {
+            handle_events(effective_terminals, effective_core, effective_tui, params)
+        }
         _ => router_error_json(
             method,
             "unknown_terminal_method",
@@ -3809,7 +3900,12 @@ fn handle_list_with_builtins_and_options(
 
     let total_count = all_panes.len();
     let truncated = upstream_truncated || total_count > limit;
-    let returned: Vec<Value> = all_panes.into_iter().take(limit).collect();
+    let mut returned: Vec<Value> = all_panes.into_iter().take(limit).collect();
+    for row in &mut returned {
+        if row.get("label").is_none() {
+            row["label"] = Value::Null;
+        }
+    }
     let returned_count = returned.len();
     let incomplete = deadline_exceeded || partial_failures > 0 || truncated;
 
@@ -3826,6 +3922,568 @@ fn handle_list_with_builtins_and_options(
         "returned_count": returned_count,
         "total_count": total_count,
         "limit": limit,
+        "truncated": truncated,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// terminal.wait / terminal.events shared observation surface
+// ---------------------------------------------------------------------------
+
+fn terminal_selector_object(object: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    for key in [
+        "machine",
+        "backend_instance",
+        "target",
+        "terminal_ref",
+        "expected_generation",
+    ] {
+        if let Some(value) = object.get(key) {
+            out.insert(key.to_owned(), value.clone());
+        }
+    }
+    out
+}
+
+fn terminal_observation_error(
+    method: &str,
+    code: &'static str,
+    message: impl Into<String>,
+) -> Value {
+    router_error_json(method, code, message.into())
+}
+
+fn terminal_observation_state(get: &Value) -> String {
+    if get.get("exit").is_some_and(|v| !v.is_null())
+        || get.get("status").and_then(Value::as_str) == Some("exited")
+        || get.get("state").and_then(Value::as_str) == Some("finished")
+    {
+        "exited".to_owned()
+    } else if get.get("status").and_then(Value::as_str) == Some("running")
+        || get.get("state").and_then(Value::as_str) == Some("running")
+    {
+        "running".to_owned()
+    } else {
+        "unknown".to_owned()
+    }
+}
+
+fn terminal_observation_cursor_payload(read: &Value, get: &Value) -> Value {
+    json!({
+        "schema_version": 1,
+        "backend_kind": get.get("backend_kind").cloned().unwrap_or(Value::Null),
+        "backend_instance": get.get("backend_instance").cloned().unwrap_or(Value::Null),
+        "endpoint_identity": get.get("endpoint_identity").cloned().unwrap_or(Value::Null),
+        "endpoint_generation": get.get("endpoint_generation").cloned().unwrap_or(Value::Null),
+        "object_id": get.get("object_id").cloned()
+            .or_else(|| get.get("pane_id").cloned())
+            .unwrap_or(Value::Null),
+        "object_generation": get.get("object_generation").cloned().unwrap_or(Value::Null),
+        "state": terminal_observation_state(get),
+        "output_revision": read.get("snapshot_id").cloned().unwrap_or(Value::Null),
+        "label": get.get("label").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn terminal_encode_cursor(payload: &Value) -> String {
+    use base64::Engine as _;
+    format!(
+        "toc1.{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(payload).unwrap_or_default())
+    )
+}
+
+fn terminal_decode_cursor(method: &str, cursor: &str) -> Result<Value, Value> {
+    use base64::Engine as _;
+    let Some(encoded) = cursor.strip_prefix("toc1.") else {
+        return Err(terminal_observation_error(
+            method,
+            "invalid_cursor",
+            "terminal events cursor must use the toc1 schema",
+        ));
+    };
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| {
+            terminal_observation_error(
+                method,
+                "invalid_cursor",
+                "terminal events cursor is not valid base64url",
+            )
+        })?;
+    let payload: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        terminal_observation_error(
+            method,
+            "invalid_cursor",
+            "terminal events cursor is not valid JSON",
+        )
+    })?;
+    if payload.get("schema_version").and_then(Value::as_u64) != Some(1) {
+        return Err(terminal_observation_error(
+            method,
+            "invalid_cursor",
+            "terminal events cursor schema_version is unsupported",
+        ));
+    }
+    Ok(payload)
+}
+
+fn pty_selector_object_parts(object: &Map<String, Value>) -> Option<(String, String)> {
+    if let Some(reference) = object.get("terminal_ref").and_then(Value::as_str)
+        && let Some(rest) = reference.strip_prefix(pty_terminal::REF_PREFIX)
+    {
+        let parts: Vec<&str> = rest.split('|').collect();
+        if let [_, _, _, object_id, object_generation] = parts.as_slice() {
+            return Some(((*object_id).to_owned(), (*object_generation).to_owned()));
+        }
+    }
+    object
+        .get("target")
+        .and_then(Value::as_str)
+        .and_then(|target| target.strip_prefix("pty:"))
+        .map(|id| (id.to_owned(), id.to_owned()))
+}
+
+fn unsupported_observation_provider(method: &str, verb: &str, route: &SingleRoute) -> Value {
+    let kind = match route {
+        SingleRoute::Core => TerminalBackendKind::Core,
+        SingleRoute::Tui => TerminalBackendKind::Tui,
+        SingleRoute::Tmux => TerminalBackendKind::Tmux,
+        SingleRoute::Rex(_) => TerminalBackendKind::Rex,
+        SingleRoute::Pty => TerminalBackendKind::Pty,
+    };
+    router_error_json(
+        method,
+        "unsupported_capability",
+        format!(
+            "terminal.{verb} is not opened for provider '{}'; the verb table marks this pair unsupported",
+            provider_kind_str(kind)
+        ),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_pty_observation(
+    method: &str,
+    object: &Map<String, Value>,
+    source: tmux_terminal::ReadSource,
+    lines: usize,
+    max_bytes: usize,
+) -> Result<(Value, Value), Value> {
+    let selector = terminal_selector_object(object);
+    let mut read = pty_terminal::read(&selector, source, lines, max_bytes);
+    if read.get("ok") != Some(&json!(true)) {
+        read["method"] = json!(method);
+        return Err(read);
+    }
+    let get = pty_terminal::get(method, &selector);
+    if get.get("ok") != Some(&json!(true)) {
+        return Err(get);
+    }
+    Ok((read, get))
+}
+
+fn terminal_wait_cancelled(request_cancellation: Option<&AtomicBool>) -> bool {
+    request_cancellation.is_some_and(|cancelled| cancelled.load(Ordering::SeqCst))
+}
+
+fn terminal_wait_cancelled_response(method: &str) -> Value {
+    terminal_observation_error(
+        method,
+        "request_cancelled",
+        "terminal wait was cancelled by the caller",
+    )
+}
+
+fn handle_wait(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
+    params: &Value,
+    deadline: Instant,
+    request_cancellation: Option<&AtomicBool>,
+) -> Value {
+    let method = TERMINAL_WAIT_METHOD;
+    let object = match validate_params_object(
+        params,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "text",
+            "state",
+            "timeout_ms",
+            "source",
+            "lines",
+            "max_bytes",
+        ],
+    ) {
+        Ok(obj) => obj,
+        Err(err) => return err.into_json(method),
+    };
+    if let Err(err) = reject_cross_machine(object) {
+        return err.into_json(method);
+    }
+    let text = match object.get("text") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text))
+            if !text.is_empty() && text.len() <= 512 && !text.contains('\0') =>
+        {
+            Some(text.clone())
+        }
+        _ => {
+            return terminal_observation_error(
+                method,
+                "invalid_params",
+                "wait text must be a non-empty string of at most 512 bytes without NUL",
+            );
+        }
+    };
+    let wait_for_exit = match object.get("state") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(state)) if state == "exited" => true,
+        _ => {
+            return terminal_observation_error(
+                method,
+                "invalid_params",
+                "wait state currently supports only 'exited'",
+            );
+        }
+    };
+    if text.is_none() && !wait_for_exit {
+        return terminal_observation_error(
+            method,
+            "invalid_params",
+            "wait requires a text condition or state:'exited'",
+        );
+    }
+    let timeout_ms = match object.get("timeout_ms") {
+        None | Some(Value::Null) => 1_000,
+        Some(Value::Number(n)) if n.as_u64().is_some_and(|v| v <= 15_000) => n.as_u64().unwrap(),
+        _ => {
+            return terminal_observation_error(
+                method,
+                "invalid_params",
+                "timeout_ms must be an integer in 0..=15000",
+            );
+        }
+    };
+    let source = match optional_read_source(object) {
+        Ok(source) => source,
+        Err(err) => return err.into_json(method),
+    };
+    let lines =
+        match optional_usize_in_range(object, "lines", 1, READ_MAX_LINES, READ_DEFAULT_LINES) {
+            Ok(lines) => lines,
+            Err(err) => return err.into_json(method),
+        };
+    let max_bytes = match optional_usize_in_range(
+        object,
+        "max_bytes",
+        1,
+        READ_MAX_BYTES,
+        READ_DEFAULT_MAX_BYTES,
+    ) {
+        Ok(max_bytes) => max_bytes,
+        Err(err) => return err.into_json(method),
+    };
+    let route = match discriminate_single_route(terminals, core_config, tui_config, object) {
+        Ok(route) => route,
+        Err(err) => return err.into_json(method),
+    };
+    if !matches!(route, SingleRoute::Pty) {
+        return unsupported_observation_provider(method, "wait", &route);
+    }
+
+    if terminal_wait_cancelled(request_cancellation) {
+        return terminal_wait_cancelled_response(method);
+    }
+    let _wait_serial = loop {
+        if terminal_wait_cancelled(request_cancellation) {
+            return terminal_wait_cancelled_response(method);
+        }
+        match TERMINAL_WAIT_SERIAL.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(std::sync::TryLockError::Poisoned(err)) => break err.into_inner(),
+        }
+    };
+    let started = Instant::now();
+    let wait_deadline = started
+        + Duration::from_millis(timeout_ms).min(deadline.saturating_duration_since(Instant::now()));
+    let mut polls = 0u64;
+    loop {
+        if terminal_wait_cancelled(request_cancellation) {
+            return terminal_wait_cancelled_response(method);
+        }
+        polls += 1;
+        let (read, get) = match capture_pty_observation(method, object, source, lines, max_bytes) {
+            Ok(observed) => observed,
+            Err(err) => return err,
+        };
+        let state = terminal_observation_state(&get);
+        let truncated = read
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || read
+                .get("observation_gap")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || read.get("complete").and_then(Value::as_bool) == Some(false);
+        let visible_match = text.as_deref().is_some_and(|needle| {
+            read.get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .contains(needle)
+        });
+        let text_matched = visible_match && !truncated;
+        let state_matched = wait_for_exit && state == "exited";
+        let outcome = if text_matched || state_matched {
+            Some(if text_matched {
+                "matched"
+            } else {
+                "state_reached"
+            })
+        } else if state == "exited" {
+            Some("exited")
+        } else if Instant::now() >= wait_deadline {
+            Some("checkpoint")
+        } else {
+            None
+        };
+        if let Some(outcome) = outcome {
+            let mut response = read;
+            response["method"] = json!(method);
+            response["wait"] = json!({
+                "outcome": outcome,
+                "text_matched": text_matched,
+                "state_matched": state_matched,
+                "state": state,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "timeout_ms": timeout_ms,
+                "polls": polls,
+                "observation_gap": truncated,
+                "gap_reason": if truncated { json!("snapshot_truncated_or_incomplete") } else { Value::Null },
+            });
+            response["state"] = json!(state);
+            response["label"] = get.get("label").cloned().unwrap_or(Value::Null);
+            return response;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn handle_events(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
+    params: &Value,
+) -> Value {
+    let method = TERMINAL_EVENTS_METHOD;
+    let object = match validate_params_object(
+        params,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "cursor",
+            "limit",
+        ],
+    ) {
+        Ok(obj) => obj,
+        Err(err) => return err.into_json(method),
+    };
+    if let Err(err) = reject_cross_machine(object) {
+        return err.into_json(method);
+    }
+    let limit = match optional_usize_in_range(object, "limit", 1, 100, 50) {
+        Ok(limit) => limit,
+        Err(err) => return err.into_json(method),
+    };
+    let prior = match object.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(cursor)) if cursor.len() <= 2048 => {
+            match terminal_decode_cursor(method, cursor) {
+                Ok(cursor) => Some(cursor),
+                Err(err) => return err,
+            }
+        }
+        _ => {
+            return terminal_observation_error(
+                method,
+                "invalid_params",
+                "cursor must be a string of at most 2048 bytes",
+            );
+        }
+    };
+    let route = match discriminate_single_route(terminals, core_config, tui_config, object) {
+        Ok(route) => route,
+        Err(err) => return err.into_json(method),
+    };
+    if !matches!(route, SingleRoute::Pty) {
+        return unsupported_observation_provider(method, "events", &route);
+    }
+    if let Some(prior) = prior.as_ref() {
+        if prior.get("backend_kind").and_then(Value::as_str) != Some("pty") {
+            return terminal_observation_error(
+                method,
+                "invalid_cursor",
+                "terminal events cursor belongs to a different provider",
+            );
+        }
+        if let Some((object_id, object_generation)) = pty_selector_object_parts(object)
+            && (prior.get("object_id").and_then(Value::as_str) != Some(object_id.as_str())
+                || prior.get("object_generation").and_then(Value::as_str)
+                    != Some(object_generation.as_str()))
+        {
+            return terminal_observation_error(
+                method,
+                "stale_cursor",
+                "terminal events cursor belongs to a different object generation",
+            );
+        }
+    }
+
+    let observed = capture_pty_observation(
+        method,
+        object,
+        tmux_terminal::ReadSource::History,
+        READ_MAX_LINES,
+        READ_MAX_BYTES,
+    );
+    let (read, get) = match observed {
+        Ok(observed) => observed,
+        Err(err) => {
+            let code = err.get("code").and_then(Value::as_str).unwrap_or_default();
+            if matches!(
+                code,
+                "invalid_params" | "invalid_target" | "stale_generation" | "stale_target"
+            ) {
+                return err;
+            }
+            if let Some(prior) = prior.as_ref()
+                && code == "target_not_found"
+            {
+                let already_removed = prior.get("removed").and_then(Value::as_bool) == Some(true);
+                let mut removed_cursor = prior.clone();
+                removed_cursor["removed"] = json!(true);
+                let events = if already_removed {
+                    Vec::new()
+                } else {
+                    vec![json!({"kind":"removed","reason":code})]
+                };
+                let event_count = events.len();
+                return json!({
+                    "ok": true,
+                    "method": method,
+                    "fallback_allowed": false,
+                    "events": events,
+                    "event_count": event_count,
+                    "next_cursor": terminal_encode_cursor(&removed_cursor),
+                    "observation_gap": false,
+                    "truncated": false,
+                });
+            }
+            if prior.is_some() {
+                return json!({
+                    "ok": true,
+                    "method": method,
+                    "fallback_allowed": false,
+                    "events": [{"kind":"observation_gap","reason":"endpoint_observation_failed","code":code}],
+                    "event_count": 1,
+                    "next_cursor": object.get("cursor").cloned().unwrap_or(Value::Null),
+                    "observation_gap": true,
+                    "truncated": false,
+                });
+            }
+            return err;
+        }
+    };
+    let current = terminal_observation_cursor_payload(&read, &get);
+    let next_cursor = terminal_encode_cursor(&current);
+    let truncated = read
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || read
+            .get("observation_gap")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || read.get("complete").and_then(Value::as_bool) == Some(false);
+    let mut events = Vec::new();
+    if let Some(prior) = prior {
+        for key in [
+            "object_id",
+            "object_generation",
+            "backend_instance",
+            "endpoint_identity",
+        ] {
+            if prior.get(key) != current.get(key) {
+                return terminal_observation_error(
+                    method,
+                    "stale_cursor",
+                    format!("terminal events cursor does not match current {key}"),
+                );
+            }
+        }
+        if prior.get("endpoint_generation") != current.get("endpoint_generation") {
+            events.push(json!({"kind":"observation_gap","reason":"endpoint_generation_changed"}));
+        }
+        if prior.get("state") != current.get("state") {
+            events.push(json!({
+                "kind":"state_changed",
+                "from": prior.get("state").cloned().unwrap_or(Value::Null),
+                "to": current.get("state").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        if prior.get("output_revision") != current.get("output_revision") {
+            events.push(json!({
+                "kind":"output_changed",
+                "from": prior.get("output_revision").cloned().unwrap_or(Value::Null),
+                "to": current.get("output_revision").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        if prior.get("label") != current.get("label") {
+            events.push(json!({
+                "kind":"label_changed",
+                "from": prior.get("label").cloned().unwrap_or(Value::Null),
+                "to": current.get("label").cloned().unwrap_or(Value::Null),
+            }));
+        }
+    } else {
+        events.push(
+            json!({"kind":"baseline","state":current.get("state").cloned().unwrap_or(Value::Null)}),
+        );
+    }
+    if truncated {
+        events.push(json!({"kind":"observation_gap","reason":"snapshot_truncated_or_incomplete"}));
+    }
+    let total = events.len();
+    let events: Vec<Value> = events.into_iter().take(limit).collect();
+    let events_truncated = total > events.len();
+    json!({
+        "ok": true,
+        "method": method,
+        "fallback_allowed": false,
+        "backend_kind": "pty",
+        "backend_instance": get.get("backend_instance").cloned().unwrap_or(json!(pty_terminal::ALIAS)),
+        "target": get.get("target").cloned().unwrap_or(Value::Null),
+        "terminal_ref": get.get("terminal_ref").cloned().unwrap_or(Value::Null),
+        "object_generation": current.get("object_generation").cloned().unwrap_or(Value::Null),
+        "events": events,
+        "event_count": events.len(),
+        "events_truncated": events_truncated,
+        "next_cursor": next_cursor,
+        "observation_gap": truncated || events_truncated,
         "truncated": truncated,
     })
 }
@@ -8980,6 +9638,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
         let call_body = |req: Value| -> Value {
             let resp = crate::mcp::handle(&req, &ctx).unwrap();
@@ -9876,6 +10535,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
         let call = |id: u64, tool: &str, arguments: Value| -> Value {
             let request = json!({
@@ -10534,6 +11194,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
         let call_body = |req: Value| -> Value {
             let resp = crate::mcp::handle(&req, &ctx).unwrap();
@@ -11542,6 +12203,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
         let call_mcp = |id: u64, method: &str, key: &str, params: Value| -> Value {
             let req = json!({
@@ -12042,6 +12704,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         };
         let req = json!({
             "jsonrpc": "2.0",
@@ -12307,19 +12970,19 @@ mod tests {
         }
         assert_eq!(
             providers[0]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "rm": "supported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "unsupported", "events": "unsupported", "label": "unsupported", "rm": "supported"})
         );
         assert_eq!(
             providers[1]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "rm": "unsupported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "unsupported", "events": "unsupported", "label": "unsupported", "rm": "unsupported"})
         );
         assert_eq!(
             providers[2]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "rm": "unsupported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "unsupported", "events": "unsupported", "label": "unsupported", "rm": "unsupported"})
         );
         assert_eq!(
             providers[3]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "unsupported", "send": "unsupported", "keys": "unsupported", "kill": "unsupported", "rm": "unsupported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "unsupported", "send": "unsupported", "keys": "unsupported", "kill": "unsupported", "wait": "unsupported", "events": "unsupported", "label": "unsupported", "rm": "unsupported"})
         );
 
         let listed_terminals = listed["terminals"].as_array().expect("terminals");
@@ -12455,6 +13118,7 @@ mod tests {
                 &json!({"target": target}),
                 Instant::now() + TERMINAL_OVERALL_DEADLINE,
                 Some(&fx.tmux_wrapper),
+                None,
             );
             assert_eq!(got["ok"], json!(true), "{target}: {got}");
             assert_eq!(got["fallback_allowed"], json!(false), "{target}: {got}");
@@ -12530,6 +13194,7 @@ mod tests {
             &json!({"terminal_ref": core_ref}),
             Instant::now() + TERMINAL_OVERALL_DEADLINE,
             Some(&fx.tmux_wrapper),
+            None,
         );
         assert_eq!(by_ref["ok"], json!(true), "{by_ref}");
         assert_eq!(by_ref["target"], json!("core:t7"), "{by_ref}");
@@ -12574,7 +13239,7 @@ mod tests {
         assert!(dead_provider["generation"].is_null());
         assert_eq!(
             dead_provider["capabilities"],
-            json!({"list": "unavailable", "get": "unavailable", "read": "unavailable", "search": "unavailable", "run": "unavailable", "send": "unavailable", "keys": "unavailable", "kill": "unavailable", "rm": "unsupported"})
+            json!({"list": "unavailable", "get": "unavailable", "read": "unavailable", "search": "unavailable", "run": "unavailable", "send": "unavailable", "keys": "unavailable", "kill": "unavailable", "wait": "unsupported", "events": "unsupported", "label": "unsupported", "rm": "unsupported"})
         );
 
         let disabled_list = terminal_readonly_list_for_cli(
@@ -12865,6 +13530,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         }
     }
 
@@ -13576,6 +14242,7 @@ mod tests {
             trusted_local_ipc: true,
             caller_transport_is_relay: false,
             wire_request_id: None,
+            request_cancellation: None,
         }
     }
 
@@ -14452,14 +15119,16 @@ mod tests {
                 pty_row(&inspect_local["terminal_providers"]).expect("pty row in herdr_inspect");
             for row in [&listed_pty, &inspect_pty] {
                 assert_eq!(row["kind"], json!("pty"), "{row}");
-                for verb in ["get", "keys", "kill", "run", "send"] {
+                for verb in [
+                    "events", "get", "keys", "kill", "label", "rm", "run", "send", "wait",
+                ] {
                     assert_eq!(
                         row["capabilities"][verb],
                         json!("supported"),
                         "{verb}: {row}"
                     );
                 }
-                for verb in ["run", "send", "keys", "kill"] {
+                for verb in ["run", "send", "keys", "kill", "label", "rm"] {
                     assert_eq!(
                         row["delivery_state_max"][verb],
                         json!("delivered"),

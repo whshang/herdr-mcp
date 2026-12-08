@@ -1,0 +1,165 @@
+//! Shared managed metadata projection for unified terminal objects.
+//!
+//! `terminal.label` is runtime-owned metadata, not a provider-native window or
+//! pane rename. One canonical object key is used by every provider so list,
+//! get, events, and label responses project the same value.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::state_store::{OperationLedgerInput, StateStore};
+
+pub(crate) const TERMINAL_MANAGED_METADATA_KIND: &str = "terminal_managed_metadata";
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) struct TerminalObjectKey {
+    pub(crate) backend_kind: String,
+    pub(crate) backend_instance: String,
+    pub(crate) endpoint_identity: String,
+    pub(crate) object_id: String,
+    pub(crate) object_generation: String,
+}
+
+impl TerminalObjectKey {
+    pub(crate) fn from_terminal_json(value: &Value) -> Option<Self> {
+        let identity = value.get("identity");
+        let string = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .or_else(|| identity?.get(key).and_then(Value::as_str))
+                .map(str::to_owned)
+        };
+        Some(Self {
+            backend_kind: string("backend_kind")?,
+            backend_instance: string("backend_instance")?,
+            endpoint_identity: string("endpoint_identity")?,
+            object_id: string("object_id")
+                .or_else(|| string("pane_id"))
+                .or_else(|| string("address"))?,
+            object_generation: string("object_generation")?,
+        })
+    }
+
+    fn canonical(&self) -> String {
+        format!(
+            "{}\n{}\n{}\n{}\n{}",
+            self.backend_kind,
+            self.backend_instance,
+            self.endpoint_identity,
+            self.object_id,
+            self.object_generation
+        )
+    }
+
+    pub(crate) fn row_id(&self) -> String {
+        let digest = Sha256::digest(self.canonical().as_bytes());
+        let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+        format!("terminal_managed_metadata:{hex}")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub(crate) struct TerminalManagedMetadata {
+    pub(crate) schema_version: u32,
+    pub(crate) backend_kind: String,
+    pub(crate) backend_instance: String,
+    pub(crate) endpoint_identity: String,
+    pub(crate) object_id: String,
+    pub(crate) object_generation: String,
+    pub(crate) label: Option<String>,
+    pub(crate) creation_receipt_op_id: String,
+    pub(crate) updated_at_ms: i64,
+}
+
+impl TerminalManagedMetadata {
+    fn new(
+        key: &TerminalObjectKey,
+        label: Option<String>,
+        creation_receipt_op_id: &str,
+        updated_at_ms: i64,
+    ) -> Self {
+        Self {
+            schema_version: 1,
+            backend_kind: key.backend_kind.clone(),
+            backend_instance: key.backend_instance.clone(),
+            endpoint_identity: key.endpoint_identity.clone(),
+            object_id: key.object_id.clone(),
+            object_generation: key.object_generation.clone(),
+            label,
+            creation_receipt_op_id: creation_receipt_op_id.to_owned(),
+            updated_at_ms,
+        }
+    }
+}
+
+pub(crate) fn read_label(
+    store: &StateStore,
+    key: &TerminalObjectKey,
+) -> Result<Option<String>, String> {
+    let Some(row) = store.operation_ledger(&key.row_id())? else {
+        return Ok(None);
+    };
+    if row.kind != TERMINAL_MANAGED_METADATA_KIND {
+        return Err("terminal managed metadata row kind mismatch".to_owned());
+    }
+    let Some(raw) = row.result_json.as_deref() else {
+        return Ok(None);
+    };
+    let metadata: TerminalManagedMetadata = serde_json::from_str(raw)
+        .map_err(|error| format!("cannot decode terminal managed metadata: {error}"))?;
+    if metadata.backend_kind != key.backend_kind
+        || metadata.backend_instance != key.backend_instance
+        || metadata.endpoint_identity != key.endpoint_identity
+        || metadata.object_id != key.object_id
+        || metadata.object_generation != key.object_generation
+    {
+        return Err("terminal managed metadata identity mismatch".to_owned());
+    }
+    Ok(metadata.label)
+}
+
+pub(crate) fn write_label(
+    store: &mut StateStore,
+    key: &TerminalObjectKey,
+    label: Option<String>,
+    creation_receipt_op_id: &str,
+    now_ms: i64,
+) -> Result<(), String> {
+    let metadata = TerminalManagedMetadata::new(key, label, creation_receipt_op_id, now_ms);
+    let encoded = serde_json::to_string(&metadata)
+        .map_err(|error| format!("cannot encode terminal managed metadata: {error}"))?;
+    store.put_operation_ledger(OperationLedgerInput {
+        op_id: &key.row_id(),
+        kind: TERMINAL_MANAGED_METADATA_KIND,
+        idempotency_key: None,
+        request_hash: None,
+        phase: "active",
+        state: if metadata.label.is_some() {
+            "labeled"
+        } else {
+            "cleared"
+        },
+        result_json: &encoded,
+        now_ms,
+        expires_at: None,
+    })
+}
+
+/// Adds the uniform `label` field to one terminal metadata projection. Rows
+/// without a managed label receive `null`, making absence explicit rather than
+/// confusing it with provider-native titles/labels.
+pub(crate) fn apply_label_projection(store: &StateStore, value: &mut Value) -> Result<(), String> {
+    let Some(key) = TerminalObjectKey::from_terminal_json(value) else {
+        return Ok(());
+    };
+    let label = read_label(store, &key)?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "label".to_owned(),
+            label.map_or(Value::Null, |text| json!(text)),
+        );
+    }
+    Ok(())
+}

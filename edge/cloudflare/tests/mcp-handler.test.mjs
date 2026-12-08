@@ -415,7 +415,7 @@ test("tool timeout gets transport settlement grace instead of racing the Edge de
   assert.equal(d.calls[0].deadlineMs, 66_000);
 });
 
-test("user keeps long pane waits bounded | Given a remote read wait longer than the Edge budget | When Herdr forwards it | Then the wait stays read-only and is capped before Link delivery", async () => {
+test("user keeps long terminal waits bounded | Given a remote read wait longer than the Edge budget | When Herdr forwards it | Then the wait stays read-only and is capped before Link delivery", async () => {
   const d = deps();
   const r = await handleMcp(req(700, "tools/call", {
     name: "herdr_call",
@@ -442,6 +442,19 @@ test("user keeps long pane waits bounded | Given a remote read wait longer than 
   const forwardedParams = JSON.parse(d.calls[0].args.params);
   assert.equal(forwardedParams.timeout_ms, 20_000);
   assert.equal(forwardedParams.pane_id, "w1:p1");
+
+  const terminalWait = await handleMcp(req(706, "tools/call", {
+    name: "herdr_call",
+    arguments: {
+      method: "herdr_mcp.terminal.wait",
+      params: '{"terminal_ref":"pty_ref_v1|pty|endpoint|generation|object|object","text":"done","timeout_ms":180000}',
+    },
+  }), "w1", d.value);
+  assert.equal(terminalWait.body.result.isError, undefined);
+  assert.equal(d.calls.length, 2);
+  assert.equal(d.calls[1].opClass, "read");
+  assert.equal(d.calls[1].args.params, '{"terminal_ref":"pty_ref_v1|pty|endpoint|generation|object|object","text":"done","timeout_ms":15000}',
+    "terminal.wait uses its own 15s Edge wait budget and rewrites only the timeout literal");
 });
 
 test("user keeps long waits bounded without losing integer precision | Given a string-params pane wait carrying a cursor beyond 2^53 plus an over-budget timeout | When the timeout is clamped | Then the cursor digits survive verbatim", async () => {

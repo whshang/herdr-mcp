@@ -83,11 +83,14 @@ pub const TERMINAL_LIST_METHOD: &str = "herdr_mcp.terminal.list";
 pub const TERMINAL_GET_METHOD: &str = "herdr_mcp.terminal.get";
 pub const TERMINAL_READ_METHOD: &str = "herdr_mcp.terminal.read";
 pub const TERMINAL_SEARCH_METHOD: &str = "herdr_mcp.terminal.search";
+pub const TERMINAL_WAIT_METHOD: &str = "herdr_mcp.terminal.wait";
+pub const TERMINAL_EVENTS_METHOD: &str = "herdr_mcp.terminal.events";
 pub const TERMINAL_RUN_METHOD: &str = "herdr_mcp.terminal.run";
 pub const TERMINAL_SEND_METHOD: &str = "herdr_mcp.terminal.send";
 pub const TERMINAL_KEYS_METHOD: &str = "herdr_mcp.terminal.keys";
 pub const TERMINAL_KILL_METHOD: &str = "herdr_mcp.terminal.kill";
 pub const TERMINAL_RM_METHOD: &str = "herdr_mcp.terminal.rm";
+pub const TERMINAL_LABEL_METHOD: &str = "herdr_mcp.terminal.label";
 
 /// Read-only terminal methods. Their admission is local-loopback only, and
 /// that admission runs before any request-ledger replay so a relayed caller
@@ -95,13 +98,18 @@ pub const TERMINAL_RM_METHOD: &str = "herdr_mcp.terminal.rm";
 pub fn is_terminal_readonly_method(method: &str) -> bool {
     matches!(
         method,
-        TERMINAL_LIST_METHOD | TERMINAL_GET_METHOD | TERMINAL_READ_METHOD | TERMINAL_SEARCH_METHOD
+        TERMINAL_LIST_METHOD
+            | TERMINAL_GET_METHOD
+            | TERMINAL_READ_METHOD
+            | TERMINAL_SEARCH_METHOD
+            | TERMINAL_WAIT_METHOD
+            | TERMINAL_EVENTS_METHOD
     )
 }
 
 /// Controlled write verbs opened in the `herdr_mcp.terminal.*` namespace
-/// (Core `run`/`send`/`keys`/`kill`; Rex `run`/`send`/`keys`/`kill`; Core `rm`;
-/// tmux `run`/`send`/`keys`/`kill` on runtime-created panes).
+/// (Core `run`/`send`/`keys`/`kill`/`rm`; Rex `run`/`send`/`keys`/`kill`;
+/// tmux `run`/`send`/`keys`/`kill`; BuiltinPTY `run`/`send`/`keys`/`kill`/`label`/`rm`).
 /// Unsupported backends and every other write-shaped verb in this namespace
 /// continue to fail closed with `write_refused`.
 pub fn is_terminal_write_method(method: &str) -> bool {
@@ -112,6 +120,7 @@ pub fn is_terminal_write_method(method: &str) -> bool {
             | TERMINAL_KEYS_METHOD
             | TERMINAL_KILL_METHOD
             | TERMINAL_RM_METHOD
+            | TERMINAL_LABEL_METHOD
     )
 }
 
