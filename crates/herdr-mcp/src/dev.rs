@@ -2065,7 +2065,11 @@ mod tests {
 
         // A linked worktree whose `.git` marker points into the protected main
         // repository must take the broker path too, and never shell `git`.
-        let root = env::temp_dir().join(format!("herdr-mcp-dev-gitdir-test-{}", now_ms()));
+        let root = env::temp_dir().join(format!(
+            "herdr-mcp-dev-gitdir-test-{}-{}",
+            now_ms(),
+            std::process::id()
+        ));
         let worktree = root.join("checkout");
         fs::create_dir_all(&worktree).unwrap();
         fs::write(
@@ -2114,7 +2118,11 @@ mod tests {
 
     #[test]
     fn finds_native_checkout_from_nested_directory() {
-        let root = env::temp_dir().join(format!("herdr-mcp-dev-test-{}", now_ms()));
+        let root = env::temp_dir().join(format!(
+            "herdr-mcp-dev-test-{}-{}",
+            now_ms(),
+            std::process::id()
+        ));
         let nested = root.join("a").join("b");
         fs::create_dir_all(root.join("crates/herdr-mcp")).unwrap();
         fs::create_dir_all(&nested).unwrap();
@@ -2485,7 +2493,11 @@ mod tests {
 
     #[test]
     fn legacy_schema_one_state_without_transaction_remains_readable() {
-        let root = env::temp_dir().join(format!("herdr-mcp-dev-legacy-state-{}", now_ms()));
+        let root = env::temp_dir().join(format!(
+            "herdr-mcp-dev-legacy-state-{}-{}",
+            now_ms(),
+            std::process::id()
+        ));
         fs::create_dir_all(&root).unwrap();
         let path = root.join("channel.json");
         fs::write(
@@ -2624,7 +2636,11 @@ mod tests {
     fn compensation_is_rolled_back_only_after_exact_generation_readback() {
         use std::cell::Cell;
 
-        let root = env::temp_dir().join(format!("herdr-mcp-dev-tx-test-{}", now_ms()));
+        let root = env::temp_dir().join(format!(
+            "herdr-mcp-dev-tx-test-{}-{}",
+            now_ms(),
+            std::process::id()
+        ));
         let state_path = root.join("runtime/channel.json");
         let base = DevRuntimeState {
             schema_version: STATE_SCHEMA_VERSION,
@@ -2726,7 +2742,11 @@ mod tests {
 
     #[test]
     fn stale_dev_resync_requires_managed_valid_prod_snapshot_without_rewriting_provenance() {
-        let root = env::temp_dir().join(format!("herdr-mcp-dev-drift-test-{}", now_ms()));
+        let root = env::temp_dir().join(format!(
+            "herdr-mcp-dev-drift-test-{}-{}",
+            now_ms(),
+            std::process::id()
+        ));
         let prod_dir = root.join("channels/prod");
         fs::create_dir_all(&prod_dir).unwrap();
         let prod_binary = prod_dir.join(executable_name("herdr-mcp"));

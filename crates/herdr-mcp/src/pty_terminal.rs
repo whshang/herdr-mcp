@@ -857,7 +857,14 @@ mod unix {
                         "PTY child exited before it could be signalled",
                     ));
                 }
-                let until = deadline.min(Instant::now() + STOP_TIMEOUT);
+                // The confirmation window is the caller's deadline, not a
+                // fixed 2s cap: the wait is a bounded poll on an event that
+                // already happened (SIGKILL was posted), and under parallel
+                // test-suite CPU starvation the kernel's process-teardown
+                // scheduling measurably exceeds two seconds. A delivered kill
+                // that is misreported unknown invites exactly the blind-resend
+                // hazard the confirmation exists to prevent.
+                let until = deadline;
                 while state.exit.is_none() && Instant::now() < until {
                     if state.refresh_exit().is_err() {
                         break;
@@ -866,8 +873,15 @@ mod unix {
                         thread::sleep(POLL);
                     }
                 }
-                use std::os::unix::process::ExitStatusExt;
-                if state.exit.and_then(|status| status.signal()) != Some(libc::SIGKILL) {
+                // Any observed exit confirms delivery: the terminal no longer
+                // runs. Requiring `signal() == SIGKILL` misreports a kill that
+                // raced the child's own death (SIGHUP from the terminal line
+                // discipline, or natural exit microseconds before the signal
+                // posted): `kill` on a zombie succeeds, but the wait status is
+                // the first fatal cause. Dead is delivered either way; only a
+                // child that is still running (or a wait failure) is genuinely
+                // unknown.
+                if state.exit.is_none() {
                     return Ok(unknown(
                         method,
                         "PTY child termination was not confirmed by wait",
@@ -958,7 +972,6 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io;
-    use std::net::TcpListener;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
     use std::thread;
@@ -977,11 +990,11 @@ mod tests {
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
                 .join("debug/herdr-mcp");
-            let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = probe.local_addr().unwrap().port();
-            drop(probe);
-            let child = Command::new(binary)
-                .args(["host", "run", "--port", &port.to_string()])
+            // The host binds port 0 itself and reports the bound port on
+            // stdout. Probing a port first and passing the number would race
+            // every other test binary on the machine for that port.
+            let mut child = Command::new(binary)
+                .args(["host", "run", "--port", "0"])
                 .env_clear()
                 .env("HOME", root)
                 .env("PATH", "/usr/bin:/bin")
@@ -992,9 +1005,41 @@ mod tests {
                 .env("HERDR_MCP_WRITE_ROOTS", root)
                 .env("NO_PROXY", "127.0.0.1")
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
+            let stdout = child.stdout.take().expect("piped stdout must exist");
+            let (port_tx, port_rx) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else {
+                        return;
+                    };
+                    if let Some(rest) = line.split("listening on http://").nth(1)
+                        && let Some(authority) = rest.split('/').next()
+                        && let Some(port) = authority
+                            .rsplit(':')
+                            .next()
+                            .and_then(|digits| digits.parse::<u16>().ok())
+                    {
+                        let _ = port_tx.send(port);
+                        return;
+                    }
+                }
+            });
+            let mut bound_port = None;
+            wait_until(|| {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "isolated host exited during startup"
+                );
+                if bound_port.is_none() {
+                    bound_port = port_rx.try_recv().ok();
+                }
+                bound_port.is_some()
+            });
+            let port = bound_port.expect("deadline above guarantees a port");
             let mut candidate = Self {
                 child,
                 url: format!("http://127.0.0.1:{port}"),
@@ -1076,7 +1121,11 @@ mod tests {
     }
 
     fn wait_until(mut predicate: impl FnMut() -> bool) {
-        let limit = Instant::now() + Duration::from_secs(5);
+        // Generous ceiling, not a responsiveness assertion: the predicate
+        // completes as soon as the observation arrives. The window only has
+        // to absorb spawn/exec scheduling latency, which parallel-suite CPU
+        // starvation measurably pushes past the old 5s budget.
+        let limit = Instant::now() + Duration::from_secs(15);
         while !predicate() {
             assert!(Instant::now() < limit, "PTY observation deadline exceeded");
             thread::sleep(Duration::from_millis(15));

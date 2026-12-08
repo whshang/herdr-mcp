@@ -3142,9 +3142,7 @@ fn parse_host(args: &[String]) -> Result<Command, String> {
                             .ok_or_else(|| "host run --port requires a value".to_owned())?;
                         port = value
                             .parse::<u16>()
-                            .ok()
-                            .filter(|value| *value > 0)
-                            .ok_or_else(|| "host run --port must be 1..65535".to_owned())?;
+                            .map_err(|_| "host run --port must be 0..65535".to_owned())?;
                         index += 2;
                     }
                     value => return Err(format!("unknown host run argument '{value}'")),

@@ -3411,9 +3411,13 @@ mod tests {
             .sessions
             .lock()
             .unwrap()
-            .insert(id.clone(), session);
+            .insert(id.clone(), Arc::clone(&session));
 
-        for _ in 0..500 {
+        // The poll window must absorb spawn-to-reap scheduling latency, not
+        // just the reap itself: under parallel-suite CPU contention a trivial
+        // child's exec-to-exit latency measurably spikes past one second, and
+        // the per-iteration cost stacks on top.
+        for _ in 0..1500 {
             let view = registry.read(&id, "both", 0, 64);
             if view["running"] == false {
                 assert_eq!(view["exit_code"], 9);
@@ -3421,7 +3425,24 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        panic!("read did not reap completed session without monitor thread");
+        // On failure, capture the reaping state — alive process vs zombie vs
+        // lagging output readers — so the panic message is diagnostic on its own.
+        let readers = match &session.backend {
+            SessionBackend::Native { output_readers, .. } => output_readers.load(Ordering::SeqCst),
+            _ => usize::MAX,
+        };
+        let child_state = match &session.backend {
+            SessionBackend::Native { child, .. } => {
+                let mut locked = child.lock().unwrap();
+                format!("try_wait={:?}", locked.try_wait())
+            }
+            _ => "non-native".to_owned(),
+        };
+        let proc_exists = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+        let stat_line = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        panic!(
+            "read did not reap completed session without monitor thread; pid={pid} readers={readers} {child_state} proc_exists={proc_exists} proc_stat={stat_line:?}"
+        );
     }
 
     #[test]
@@ -3430,7 +3451,7 @@ mod tests {
         let started = registry.start(&session_cwd(), "sleep 30").unwrap();
         let id = started["session_id"].as_str().unwrap().to_owned();
         assert_eq!(registry.kill(&id)["killed"], true);
-        for _ in 0..100 {
+        for _ in 0..750 {
             let view = registry.read(&id, "both", 0, 64);
             if view["running"] == false {
                 return;
@@ -4559,7 +4580,7 @@ mod tests {
         let started = registry.start(&cwd, "printf native-output").unwrap();
         let session_id = started["session_id"].as_str().unwrap();
         let mut view = Value::Null;
-        for _ in 0..100 {
+        for _ in 0..750 {
             view = registry.read(session_id, "stdout", 0, 64);
             if view["phase"] == "completed" {
                 break;
@@ -5091,7 +5112,7 @@ mod tests {
         let started = registry.start(&cwd, "printf native-saved").unwrap();
         let session_id = started["session_id"].as_str().unwrap().to_owned();
         let mut completed = false;
-        for _ in 0..100 {
+        for _ in 0..750 {
             let view = registry.read(&session_id, "stdout", 0, 64);
             if view["phase"] == "completed" {
                 completed = true;

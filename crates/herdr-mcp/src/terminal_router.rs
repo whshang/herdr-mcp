@@ -12903,7 +12903,12 @@ mod tests {
         terminal_ref: &str,
         needle: &str,
     ) -> String {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Same ceiling rationale as the other observation loops: pane text
+        // appears asynchronously through the tmux server, and spawn/command
+        // latency under parallel-suite load measurably exceeds 5s in bursts.
+        // A match returns immediately; the window only bounds the miss case.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut interval = Duration::from_millis(10);
         let mut last = String::new();
         while Instant::now() < deadline {
             let read = terminal_namespace_call(
@@ -12917,7 +12922,13 @@ mod tests {
                     return last;
                 }
             }
-            std::thread::yield_now();
+            // Bounded backoff instead of a busy yield loop: every iteration
+            // spawns at least one tmux CLI process per endpoint, and parallel
+            // test binaries polling at full rate multiply into a fork/exec
+            // storm that degrades the tmux servers under test past their own
+            // command deadlines.
+            thread::sleep(interval);
+            interval = (interval * 2).min(Duration::from_millis(100));
         }
         last
     }

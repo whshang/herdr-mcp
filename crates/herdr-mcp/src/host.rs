@@ -1667,15 +1667,18 @@ pub(crate) mod tests {
     fn single_host_failure_path_task_budget_and_readonly_tcc_refusal() {
         let _env_guard = crate::test_env::lock();
 
-        // 1. CLI rejects invalid host subcommand / port 0.
+        // 1. CLI rejects invalid host subcommand; `--port 0` is valid and asks
+        // the OS for a free port, which the host reports on stdout.
         assert!(parse(["host", "stop"].into_iter().map(str::to_owned)).is_err());
-        assert!(
+        assert_eq!(
             parse(
                 ["host", "run", "--port", "0"]
                     .into_iter()
                     .map(str::to_owned)
             )
-            .is_err()
+            .unwrap()
+            .command,
+            Command::Host(HostCommand::Run { port: 0 })
         );
 
         // 2. In-process TCC refuses mutating ops, unknown ops, and oversized payloads.

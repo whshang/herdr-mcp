@@ -2235,6 +2235,12 @@ mod tests {
 
     #[test]
     fn derive_routing_for_backend_none_fails_closed_on_invalid_or_unsafe_roots() {
+        // Validation verdicts for HOME-ancestry roots are computed against the
+        // process-wide HOME env var. Parallel tests mutate HOME under the test
+        // lock (e.g. runtime_adapter's herdr-core fixtures), so this test must
+        // serialize on the same lock or its `home` bad-root verdict flips when
+        // HOME transiently points elsewhere.
+        let _guard = crate::test_env::lock();
         let base = temp_dir();
         let file_path = base.join("not-a-dir.txt");
         let ssh_dir = base.join(".ssh");
