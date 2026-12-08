@@ -147,6 +147,23 @@ pub(crate) fn write_label(
     })
 }
 
+/// Shared `terminal.label` argument validation for every provider: `null`
+/// clears the managed label, a 1..=128 byte string without control characters
+/// sets it. Everything else is rejected before any state-store write.
+pub(crate) fn validate_label_arg(
+    object: &serde_json::Map<String, Value>,
+) -> Result<Option<String>, &'static str> {
+    match object.get("label") {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(label))
+            if !label.is_empty() && label.len() <= 128 && !label.chars().any(char::is_control) =>
+        {
+            Ok(Some(label.clone()))
+        }
+        _ => Err("label must be null or a 1..=128 byte string without control characters"),
+    }
+}
+
 /// Adds the uniform `label` field to one terminal metadata projection. Rows
 /// without a managed label receive `null`, making absence explicit rather than
 /// confusing it with provider-native titles/labels.

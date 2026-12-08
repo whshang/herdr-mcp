@@ -660,24 +660,6 @@ mod unix {
         }
         Ok(row_id)
     }
-
-    fn validate_label_arg(object: &Map<String, Value>) -> Result<Option<String>, Error> {
-        match object.get("label") {
-            Some(Value::Null) => Ok(None),
-            Some(Value::String(label))
-                if !label.is_empty()
-                    && label.len() <= 128
-                    && !label.chars().any(char::is_control) =>
-            {
-                Ok(Some(label.clone()))
-            }
-            _ => Err(Error::new(
-                "invalid_params",
-                "label must be null or a 1..=128 byte string without control characters",
-            )),
-        }
-    }
-
     pub(crate) fn label(method: &str, params: &Value) -> Value {
         let result = (|| -> Result<Value, Error> {
             let object = validate_params_object(
@@ -692,7 +674,8 @@ mod unix {
                 ],
             )?;
             crate::tmux_terminal::reject_cross_machine(object)?;
-            let label = validate_label_arg(object)?;
+            let label = crate::terminal_metadata::validate_label_arg(object)
+                .map_err(|message| Error::new("invalid_params", message))?;
             let mut slot = HOST.lock().unwrap();
             let host = host(&mut slot)?;
             let (id, terminal) = resolve(host, object, true)?;

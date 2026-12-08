@@ -30407,10 +30407,11 @@ mod tests {
         assert_eq!(connections.load(Ordering::SeqCst), conns_before_get_revoked);
         write_config(vec!["t1"]);
 
-        // PTY read observability verbs use the same object admission path as
-        // `get`. Core does not implement them, so the positive admission signal
-        // is `unsupported_capability` rather than a transport/object refusal;
-        // revoking the object must still win before settled-key replay.
+        // PTY-era read observability verbs use the same object admission path as
+        // `get`. Core serves them since the parity slice-6 completion, so the
+        // positive admission signal is a served response (neither a transport
+        // refusal nor an object admission refusal); revoking the object must
+        // still win before settled-key replay.
         for (method, params, key) in [
             (
                 crate::progressive_skills::TERMINAL_WAIT_METHOD,
@@ -30424,9 +30425,15 @@ mod tests {
             ),
         ] {
             let admitted = invoke(&relay_ctx, method, params.clone(), Some(key));
-            assert_eq!(
+            assert_eq!(admitted["ok"], json!(true), "{method}: {admitted}");
+            assert_ne!(
                 admitted["code"],
-                json!("unsupported_capability"),
+                json!("remote_object_not_allowed"),
+                "{method}: {admitted}"
+            );
+            assert_ne!(
+                admitted["code"],
+                json!("remote_endpoint_not_allowed"),
                 "{method}: {admitted}"
             );
             write_config(vec!["t9"]);

@@ -127,6 +127,8 @@ pub(crate) fn capabilities_json() -> Value {
         "get": "supported",
         "read": "supported",
         "search": "supported",
+        "wait": "supported",
+        "events": "supported",
         "send_keys": "unsupported",
         "send_text": "unsupported",
         "run": "unsupported",

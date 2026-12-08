@@ -777,9 +777,20 @@ pub(super) fn migrate_to(
         if current >= version {
             continue;
         }
+        // BEGIN IMMEDIATE takes the write lock at transaction start, so two
+        // concurrent first-opens of the same store serialize here instead of
+        // both applying the same migration (duplicate column). The version is
+        // re-read inside the lock: a peer that committed migrations while we
+        // waited makes this transaction a no-op, not a duplicate-column error.
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| format!("cannot begin migration transaction: {error}"))?;
+        let in_tx = i64_schema_version(&tx)?;
+        if in_tx >= version {
+            tx.commit()
+                .map_err(|error| format!("cannot finish migration v{version} check: {error}"))?;
+            continue;
+        }
         tx.execute_batch(migration)
             .map_err(|error| format!("migration v{version} failed: {error}"))?;
         tx.execute(
