@@ -4945,13 +4945,18 @@ fn handle_events(
             ) {
                 return err;
             }
-            if code == "stale_target"
-                && (matches!(route, SingleRoute::Pty) || caller_expected_generation)
-            {
+            if code == "stale_target" && caller_expected_generation {
+                // The caller pinned the generation explicitly: the mismatch is
+                // a caller-visible contract violation, never a silent removal.
                 return err;
             }
+            // Confirmed removal only: the provider positively reported the
+            // object absent. `stale_target` is a generation mismatch — it
+            // proves nothing about the object's existence, so it falls
+            // through to the observation_gap branch below with the cursor
+            // kept, identically for every provider.
             if let Some(prior) = prior.as_ref()
-                && matches!(code, "target_not_found" | "stale_target")
+                && code == "target_not_found"
             {
                 let already_removed = prior.get("removed").and_then(Value::as_bool) == Some(true);
                 let mut removed_cursor = prior.clone();

@@ -867,6 +867,31 @@ struct UnregisteredSourceTurn {
     recorded_at: i64,
 }
 
+/// Numbered migrations plus the additive auxiliary schema chain executed on
+/// every store open. `migrate` serializes its own write transactions; the
+/// auxiliary `ensure_*` steps are probe-then-ALTER, so they run inside one
+/// IMMEDIATE transaction here: concurrent first-opens of the same fresh store
+/// serialize at the write lock instead of racing the probe/ALTER window into
+/// duplicate-column errors.
+fn run_first_open_schema_chain(conn: &mut Connection) -> Result<(), String> {
+    migrate(conn)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("cannot begin auxiliary schema transaction: {error}"))?;
+    ensure_browser_archive_auxiliary_schema(&tx)?;
+    ensure_browser_dispatch_auxiliary_schema(&tx)?;
+    ensure_browser_source_turn_auxiliary_schema(&tx)?;
+    ensure_work_journal_auxiliary_schema(&tx)?;
+    ensure_mutation_leases_auxiliary_schema(&tx)?;
+    ensure_agent_tasks_auxiliary_schema(&tx)?;
+    // Durable residue from an account identity change is cleaned before this
+    // process serves any canonical-URL lookup.
+    retire_stale_browser_session_locators_in(&tx)?;
+    tx.commit()
+        .map_err(|error| format!("cannot commit auxiliary schema transaction: {error}"))?;
+    Ok(())
+}
+
 impl StateStore {
     /// Open (creating and migrating as needed) a database at `path`.
     ///
@@ -877,16 +902,7 @@ impl StateStore {
         let path = path.as_ref();
         if path.as_os_str() == ":memory:" {
             let mut conn = open_connection(None)?;
-            migrate(&mut conn)?;
-            ensure_browser_archive_auxiliary_schema(&conn)?;
-            ensure_browser_dispatch_auxiliary_schema(&conn)?;
-            ensure_browser_source_turn_auxiliary_schema(&conn)?;
-            ensure_work_journal_auxiliary_schema(&conn)?;
-            ensure_mutation_leases_auxiliary_schema(&conn)?;
-            ensure_agent_tasks_auxiliary_schema(&conn)?;
-            // Durable residue from an account identity change is cleaned before
-            // this process serves any canonical-URL lookup.
-            retire_stale_browser_session_locators_in(&conn)?;
+            run_first_open_schema_chain(&mut conn)?;
             return Ok(Self {
                 path: None,
                 conn,
@@ -901,14 +917,7 @@ impl StateStore {
         let mut conn = open_connection(Some(path))?;
         #[cfg(unix)]
         set_mode(path, 0o600)?;
-        migrate(&mut conn)?;
-        ensure_browser_archive_auxiliary_schema(&conn)?;
-        ensure_browser_dispatch_auxiliary_schema(&conn)?;
-        ensure_browser_source_turn_auxiliary_schema(&conn)?;
-        ensure_work_journal_auxiliary_schema(&conn)?;
-        ensure_mutation_leases_auxiliary_schema(&conn)?;
-        ensure_agent_tasks_auxiliary_schema(&conn)?;
-        retire_stale_browser_session_locators_in(&conn)?;
+        run_first_open_schema_chain(&mut conn)?;
         Ok(Self {
             path: Some(path.to_path_buf()),
             conn,
@@ -1010,14 +1019,7 @@ impl StateStore {
         let mut conn = open_connection(Some(&path))?;
         #[cfg(unix)]
         set_mode(&path, 0o600)?;
-        migrate(&mut conn)?;
-        ensure_browser_archive_auxiliary_schema(&conn)?;
-        ensure_browser_dispatch_auxiliary_schema(&conn)?;
-        ensure_browser_source_turn_auxiliary_schema(&conn)?;
-        ensure_work_journal_auxiliary_schema(&conn)?;
-        ensure_mutation_leases_auxiliary_schema(&conn)?;
-        ensure_agent_tasks_auxiliary_schema(&conn)?;
-        retire_stale_browser_session_locators_in(&conn)?;
+        run_first_open_schema_chain(&mut conn)?;
         Ok(Self {
             path: Some(path),
             conn,
@@ -17522,5 +17524,40 @@ mod tests {
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    #[test]
+    fn concurrent_first_open_of_fresh_store_serializes_wal_and_migrations() {
+        // A fresh on-disk store opened by several threads at once must not
+        // race: the journal_mode=WAL transition and the migration chain both
+        // have to serialize. Looped with a fresh DB each round because a
+        // single round only sometimes exposes the WAL-enable window.
+        for round in 0..20 {
+            let path = temp_db_path();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let path = path.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    StateStore::open(&path).and_then(|store| store.schema_version())
+                }));
+            }
+            let mut errors = Vec::new();
+            for handle in handles {
+                match handle.join().expect("first-open thread joins") {
+                    Ok(version) => assert_eq!(version, SCHEMA_VERSION),
+                    Err(error) => errors.push(error),
+                }
+            }
+            assert!(
+                errors.is_empty(),
+                "concurrent first-open errors in round {round}: {errors:?}"
+            );
+            std::fs::remove_file(&path).ok();
+            std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
+            std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+        }
     }
 }
