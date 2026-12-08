@@ -1,6 +1,9 @@
 use crate::cli::ServiceCommand;
 use crate::config::Config;
+use crate::migration_journal::{self, executor};
 use crate::paths::RuntimePaths;
+use crate::single_host::{HostOwnerMode, MigrationStepKind};
+use crate::tcc_auth::unix_now_ms;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -35,8 +38,7 @@ const PROCESS_RECORD_MAX_BYTES: u64 = 16 * 1024;
 const STARTUP_LOG_TAIL_BYTES: u64 = 8 * 1024;
 const HEALTH_BUDGET: Duration = Duration::from_secs(12);
 const PROCESS_STOP_BUDGET_MS: u32 = 5_000;
-const RUNTIME_KIND: &str = "runtime";
-const LINK_KIND: &str = "link";
+const HOST_KIND: &str = "host";
 
 #[derive(Debug, Clone)]
 struct WindowsPaths {
@@ -46,10 +48,8 @@ struct WindowsPaths {
     current_dir: PathBuf,
     current_binary: PathBuf,
     current_generation: PathBuf,
-    runtime_process: PathBuf,
-    link_process: PathBuf,
-    runtime_log: PathBuf,
-    link_log: PathBuf,
+    host_process: PathBuf,
+    host_log: PathBuf,
     link_enabled: PathBuf,
     startup_shortcut: PathBuf,
     port: u16,
@@ -57,6 +57,15 @@ struct WindowsPaths {
     run_value_name: String,
     link_label: String,
     instance_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct WindowsMigrationSnapshot {
+    current_generation: Option<Vec<u8>>,
+    runtime_record: Option<Vec<u8>>,
+    link_record: Option<Vec<u8>>,
+    link_enabled: Option<Vec<u8>>,
+    startup_shortcut: Option<Vec<u8>>,
 }
 
 impl WindowsPaths {
@@ -87,10 +96,8 @@ impl WindowsPaths {
             generations_dir: runtime_root.join("generations"),
             current_binary: current_dir.join("herdr-mcp.exe"),
             current_generation: current_dir.join("generation"),
-            runtime_process: runtime_root.join("windows-runtime-process.json"),
-            link_process: runtime_root.join("windows-link-process.json"),
-            runtime_log: runtime_root.join("windows-runtime-startup.log"),
-            link_log: runtime_root.join("windows-link-startup.log"),
+            host_process: runtime_root.join("windows-host-process.json"),
+            host_log: runtime_root.join("windows-host-startup.log"),
             link_enabled: runtime_root.join("windows-link-enabled"),
             startup_shortcut,
             current_dir,
@@ -102,6 +109,20 @@ impl WindowsPaths {
             link_label: format!("Herdr MCP Link{suffix}"),
             instance_name: runtime.instance.name().map(str::to_owned),
         })
+    }
+
+    fn legacy_runtime_process(&self) -> PathBuf {
+        self.current_dir
+            .parent()
+            .unwrap()
+            .join("windows-runtime-process.json")
+    }
+
+    fn legacy_link_process(&self) -> PathBuf {
+        self.current_dir
+            .parent()
+            .unwrap()
+            .join("windows-link-process.json")
     }
 }
 
@@ -151,22 +172,18 @@ pub fn run(command: ServiceCommand) -> Result<ExitCode, String> {
             let paths = WindowsPaths::discover()?;
             require_autostart(&paths)?;
             start_runtime(&paths)?;
-            start_enabled_link(&paths)?;
             print_json(&status_value()?)?;
         }
         ServiceCommand::Stop => {
             let paths = WindowsPaths::discover()?;
-            stop_managed_process(&paths.link_process, LINK_KIND)?;
-            stop_managed_process(&paths.runtime_process, RUNTIME_KIND)?;
+            stop_managed_process(&paths.host_process, HOST_KIND)?;
             print_json(&status_value()?)?;
         }
         ServiceCommand::Restart => {
             let paths = WindowsPaths::discover()?;
             require_autostart(&paths)?;
-            stop_managed_process(&paths.link_process, LINK_KIND)?;
-            stop_managed_process(&paths.runtime_process, RUNTIME_KIND)?;
+            stop_managed_process(&paths.host_process, HOST_KIND)?;
             start_runtime(&paths)?;
-            start_enabled_link(&paths)?;
             print_json(&status_value()?)?;
         }
         ServiceCommand::Uninstall => uninstall()?,
@@ -186,10 +203,10 @@ pub fn run(command: ServiceCommand) -> Result<ExitCode, String> {
 pub fn doctor_status() -> Result<Value, String> {
     let paths = WindowsPaths::discover()?;
     let autostart_registered = autostart_registered(&paths)?;
-    let loaded = managed_process_active(&paths.runtime_process, RUNTIME_KIND)?;
+    let loaded = managed_process_active(&paths.host_process, HOST_KIND)?;
     let healthy = health_once(paths.port);
     let link_enabled = link_enabled(&paths)?;
-    let link_loaded = managed_process_active(&paths.link_process, LINK_KIND)?;
+    let link_loaded = loaded && health_link_ready(paths.port);
     let generation = current_generation(&paths);
     let link_healthy = !link_enabled || link_loaded;
     Ok(json!({
@@ -208,6 +225,8 @@ pub fn doctor_status() -> Result<Value, String> {
         "link_enabled": link_enabled,
         "link_loaded": link_loaded,
         "link_label": paths.link_label,
+        "service_layout": "single_host_v1",
+        "owner": "windows-host",
     }))
 }
 
@@ -261,18 +280,19 @@ pub fn install_link() -> Result<(), String> {
 
 pub fn uninstall_link() -> Result<(), String> {
     let paths = WindowsPaths::discover()?;
-    stop_managed_process(&paths.link_process, LINK_KIND)?;
     set_link_enabled(&paths, false)
 }
 
 pub fn print_link_status() -> Result<ExitCode, String> {
     let paths = WindowsPaths::discover()?;
     let enabled = link_enabled(&paths)?;
-    let loaded = managed_process_active(&paths.link_process, LINK_KIND)?;
+    let loaded = managed_process_active(&paths.host_process, HOST_KIND)?;
+    let link_loaded = loaded && health_link_ready(paths.port);
     print_json(&json!({
-        "ok": !enabled || loaded,
+        "ok": !enabled || link_loaded,
         "implementation": IMPLEMENTATION,
-        "loaded": loaded,
+        "loaded": link_loaded,
+        "host_loaded": loaded,
         "enabled": enabled,
         "label": paths.link_label,
         "generation": current_generation(&paths),
@@ -372,9 +392,22 @@ fn install() -> Result<(), String> {
         ));
     }
     let previous_link_enabled = link_enabled(&paths)?;
+    let migration = legacy_migration(&paths, &generation_id, previous_generation.as_deref())?;
 
-    stop_managed_process(&paths.link_process, LINK_KIND)?;
-    stop_managed_process(&paths.runtime_process, RUNTIME_KIND)?;
+    if let Some((lease, _, journal)) = &migration {
+        executor::begin_step(
+            &paths.config_dir,
+            lease,
+            &journal.journal.migration_id,
+            MigrationStepKind::CutoverServices,
+            None,
+            unix_now_ms(),
+        )?;
+        stop_managed_process(&paths.legacy_link_process(), "link")?;
+        stop_managed_process(&paths.legacy_runtime_process(), "runtime")?;
+    } else {
+        stop_managed_process(&paths.host_process, HOST_KIND)?;
+    }
     activate_generation(&paths, &generation_binary, &generation_id, &sha)?;
 
     let activation = (|| -> Result<(), String> {
@@ -387,22 +420,59 @@ fn install() -> Result<(), String> {
         Ok(())
     })();
     if let Err(error) = activation {
-        stop_managed_process(&paths.link_process, LINK_KIND).ok();
-        stop_managed_process(&paths.runtime_process, RUNTIME_KIND).ok();
+        stop_managed_process(&paths.host_process, HOST_KIND).ok();
+        if let Some((lease, snapshot, journal)) = &migration {
+            restore_windows_migration(&paths, snapshot)?;
+            let _ = executor::fail_step(
+                &paths.config_dir,
+                lease,
+                &journal.journal.migration_id,
+                MigrationStepKind::CutoverServices,
+                "pre-commit activation failed".to_owned(),
+                unix_now_ms(),
+            );
+        }
         restore_generation(&paths, previous_generation.as_deref())?;
         restore_startup_shortcut(&paths, previous_startup_shortcut)?;
         restore_run_value(&paths.run_value_name, previous_run_value.as_deref())?;
         set_link_enabled(&paths, previous_link_enabled)?;
         if previous_generation.is_some() {
             start_runtime(&paths)?;
-            start_enabled_link(&paths)?;
         } else {
-            remove_process_record(&paths.runtime_process).ok();
-            remove_process_record(&paths.link_process).ok();
+            remove_process_record(&paths.host_process).ok();
         }
         return Err(format!(
             "Windows service install failed and the previous active generation was restored: {error}"
         ));
+    }
+
+    if let Some((lease, _, journal)) = migration {
+        executor::complete_step(
+            &paths.config_dir,
+            &lease,
+            &journal.journal.migration_id,
+            MigrationStepKind::CutoverServices,
+            Some("Windows host owner activated".to_owned()),
+            unix_now_ms(),
+        )?;
+        executor::begin_step(
+            &paths.config_dir,
+            &lease,
+            &journal.journal.migration_id,
+            MigrationStepKind::VerifyPostCutover,
+            None,
+            unix_now_ms(),
+        )?;
+        executor::complete_step(
+            &paths.config_dir,
+            &lease,
+            &journal.journal.migration_id,
+            MigrationStepKind::VerifyPostCutover,
+            Some("single host owner verified".to_owned()),
+            unix_now_ms(),
+        )?;
+        remove_process_record(&paths.legacy_runtime_process())?;
+        remove_process_record(&paths.legacy_link_process())?;
     }
 
     print_json(&json!({
@@ -414,10 +484,119 @@ fn install() -> Result<(), String> {
         "autostart": paths.startup_shortcut,
         "autostart_method": "startup-folder-shortcut",
         "legacy_run_removed": previous_run_value.is_some(),
-        "link_reconciled": managed_process_active(&paths.link_process, LINK_KIND)?,
+        "link_reconciled": health_link_ready(paths.port),
         "runtime_token_printed": false,
         "user_cli": ensure_windows_user_cli(&paths)?,
     }))
+}
+
+fn read_snapshot_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(format!(
+            "Windows migration artifact is not a regular file: {}",
+            path.display()
+        )),
+        Ok(_) => fs::read(path).map(Some).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn legacy_migration(
+    paths: &WindowsPaths,
+    target_generation: &str,
+    previous_generation: Option<&str>,
+) -> Result<
+    Option<(
+        crate::service_manager::ServiceMutationLease,
+        WindowsMigrationSnapshot,
+        migration_journal::PersistedMigrationJournal,
+    )>,
+    String,
+> {
+    let Some(previous_generation) = previous_generation else {
+        return Ok(None);
+    };
+    let runtime = read_snapshot_file(&paths.legacy_runtime_process())?;
+    let link = read_snapshot_file(&paths.legacy_link_process())?;
+    if runtime.is_none() && link.is_none() {
+        return Ok(None);
+    }
+    let lease = crate::service_manager::ServiceMutationLease::acquire(&paths.config_dir)?;
+    let snapshot = WindowsMigrationSnapshot {
+        current_generation: read_snapshot_file(&paths.current_generation)?,
+        runtime_record: runtime,
+        link_record: link,
+        link_enabled: read_snapshot_file(&paths.link_enabled)?,
+        startup_shortcut: read_snapshot_file(&paths.startup_shortcut)?,
+    };
+    let journal = executor::open_windows(
+        &lease,
+        target_generation,
+        previous_generation.to_owned(),
+        HostOwnerMode::SeparateWindowsOwners,
+    )?;
+    for step in [
+        MigrationStepKind::Inventory,
+        MigrationStepKind::StageGeneration,
+        MigrationStepKind::StageHostService,
+        MigrationStepKind::VerifyTccAuthorization,
+    ] {
+        executor::begin_step(
+            &paths.config_dir,
+            &lease,
+            &journal.journal.migration_id,
+            step,
+            None,
+            unix_now_ms(),
+        )?;
+        executor::complete_step(
+            &paths.config_dir,
+            &lease,
+            &journal.journal.migration_id,
+            step,
+            Some("not_applicable_on_windows".to_owned()),
+            unix_now_ms(),
+        )?;
+    }
+    Ok(Some((lease, snapshot, journal)))
+}
+
+fn restore_windows_migration(
+    paths: &WindowsPaths,
+    snapshot: &WindowsMigrationSnapshot,
+) -> Result<(), String> {
+    stop_managed_process(&paths.host_process, HOST_KIND).ok();
+    restore_artifact_bytes([
+        (
+            paths.current_generation.as_path(),
+            &snapshot.current_generation,
+        ),
+        (
+            paths.legacy_runtime_process().as_path(),
+            &snapshot.runtime_record,
+        ),
+        (paths.legacy_link_process().as_path(), &snapshot.link_record),
+        (paths.link_enabled.as_path(), &snapshot.link_enabled),
+        (paths.startup_shortcut.as_path(), &snapshot.startup_shortcut),
+    ])
+}
+
+fn restore_artifact_bytes<'a, I>(artifacts: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = (&'a Path, &'a Option<Vec<u8>>)>,
+{
+    for (path, contents) in artifacts {
+        match contents {
+            Some(bytes) => {
+                fs::write(path, bytes).map_err(|e| e.to_string())?;
+            }
+            None => {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Maintain the stable per-user `herdr-mcp` PATH entry after a successful
@@ -440,8 +619,7 @@ fn remove_windows_user_cli(paths: &WindowsPaths) -> Result<bool, String> {
 
 fn uninstall() -> Result<(), String> {
     let paths = WindowsPaths::discover()?;
-    stop_managed_process(&paths.link_process, LINK_KIND)?;
-    stop_managed_process(&paths.runtime_process, RUNTIME_KIND)?;
+    stop_managed_process(&paths.host_process, HOST_KIND)?;
     remove_autostart_if_owned(&paths)?;
     set_link_enabled(&paths, false)?;
     let user_cli_removed = remove_windows_user_cli(&paths)?;
@@ -460,10 +638,10 @@ fn uninstall() -> Result<(), String> {
 fn status_value() -> Result<Value, String> {
     let paths = WindowsPaths::discover()?;
     let autostart_registered = autostart_registered(&paths)?;
-    let loaded = managed_process_active(&paths.runtime_process, RUNTIME_KIND)?;
+    let loaded = managed_process_active(&paths.host_process, HOST_KIND)?;
     let healthy = health_once(paths.port);
     let link_enabled = link_enabled(&paths)?;
-    let link_loaded = managed_process_active(&paths.link_process, LINK_KIND)?;
+    let link_loaded = loaded && health_link_ready(paths.port);
     Ok(json!({
         "ok": autostart_registered && loaded && healthy && (!link_enabled || link_loaded),
         "implementation": IMPLEMENTATION,
@@ -479,6 +657,8 @@ fn status_value() -> Result<Value, String> {
         "runtime_current": paths.current_binary,
         "link_enabled": link_enabled,
         "link_loaded": link_loaded,
+        "service_layout": "single_host_v1",
+        "owner": "windows-host",
         "link_label": paths.link_label,
     }))
 }
@@ -487,14 +667,14 @@ fn start_runtime(paths: &WindowsPaths) -> Result<(), String> {
     let port = paths.port.to_string();
     let spawned = start_managed_process(
         paths,
-        RUNTIME_KIND,
-        &["candidate", "--port", &port],
-        &paths.runtime_process,
-        &paths.runtime_log,
+        HOST_KIND,
+        &["host", "run", "--port", &port],
+        &paths.host_process,
+        &paths.host_log,
     )?;
     if let Err(error) = wait_for_health(paths) {
         if spawned {
-            stop_managed_process(&paths.runtime_process, RUNTIME_KIND).ok();
+            stop_managed_process(&paths.host_process, HOST_KIND).ok();
         }
         return Err(error);
     }
@@ -534,6 +714,7 @@ fn ensure_herdr_dependency_running(paths: &WindowsPaths) -> Result<bool, String>
         .env_remove("HERDR_LINK_TOKEN")
         .env_remove("HERDR_MCP_CLIENT_SECRET")
         .env_remove("HERDR_MCP_TOKEN")
+        .env("HERDR_MCP_SERVICE_LAYOUT", "single_host_v1")
         .env_remove("LINK_SHARED_SECRET")
         .env_remove("STATIC_MCP_BEARER_SECRET")
         .spawn()
@@ -579,36 +760,15 @@ fn record_herdr_dependency_warning(paths: &WindowsPaths, error: &str) {
     if let Ok(mut log) = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&paths.runtime_log)
+        .open(&paths.host_log)
     {
         let _ = writeln!(log, "{message}");
     }
 }
 
 fn start_link(paths: &WindowsPaths) -> Result<(), String> {
-    if !health_once(paths.port) {
-        return Err("Windows Link activation requires a healthy local runtime".to_owned());
-    }
-    start_managed_process(
-        paths,
-        LINK_KIND,
-        &["link", "run"],
-        &paths.link_process,
-        &paths.link_log,
-    )?;
-    thread::sleep(Duration::from_millis(250));
-    if managed_process_active(&paths.link_process, LINK_KIND)? {
-        Ok(())
-    } else {
-        Err("Windows Link process exited during startup".to_owned())
-    }
-}
-
-fn start_enabled_link(paths: &WindowsPaths) -> Result<(), String> {
-    if link_enabled(paths)? {
-        start_link(paths)?;
-    }
-    Ok(())
+    stop_managed_process(&paths.host_process, HOST_KIND)?;
+    start_runtime(paths)
 }
 
 fn start_managed_process(
@@ -1438,11 +1598,11 @@ fn wait_for_health(paths: &WindowsPaths) -> Result<(), String> {
         if health_once(paths.port) {
             return Ok(());
         }
-        if !managed_process_active(&paths.runtime_process, RUNTIME_KIND)? {
+        if !managed_process_active(&paths.host_process, HOST_KIND)? {
             return Err(format!(
                 "Windows Herdr MCP runtime exited before becoming healthy on 127.0.0.1:{}{}",
                 paths.port,
-                startup_log_diagnostic(&paths.runtime_log)
+                startup_log_diagnostic(&paths.host_log)
             ));
         }
         thread::sleep(Duration::from_millis(250));
@@ -1450,7 +1610,7 @@ fn wait_for_health(paths: &WindowsPaths) -> Result<(), String> {
     Err(format!(
         "Windows Herdr MCP runtime did not become healthy on 127.0.0.1:{}{}",
         paths.port,
-        startup_log_diagnostic(&paths.runtime_log)
+        startup_log_diagnostic(&paths.host_log)
     ))
 }
 
@@ -1498,6 +1658,20 @@ fn health_once(port: u16) -> bool {
         .build()
         .and_then(|client| client.get(format!("http://127.0.0.1:{port}/health")).send())
         .is_ok_and(|response| response.status().is_success())
+}
+
+fn health_link_ready(port: u16) -> bool {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .and_then(|client| client.get(format!("http://127.0.0.1:{port}/health")).send())
+        .and_then(|response| response.error_for_status())
+        .and_then(|response| response.json::<Value>())
+        .is_ok_and(|body| {
+            body.pointer("/single_host/subsystems/link/state")
+                .and_then(Value::as_str)
+                .is_some_and(|state| state == "ready")
+        })
 }
 
 fn copy_verified(source: &Path, target: &Path, expected_sha: &str) -> Result<(), String> {
@@ -1553,6 +1727,68 @@ fn print_json(value: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_snapshot_restore_preserves_artifact_bytes() {
+        let root = env::temp_dir().join(unique_test_name("herdr-mcp-migration-snapshot"));
+        fs::create_dir_all(&root).unwrap();
+        let paths = [
+            "generation",
+            "runtime.json",
+            "link.json",
+            "enabled",
+            "startup.lnk",
+        ]
+        .map(|name| root.join(name));
+        let contents = [
+            b"rust-old".as_slice(),
+            b"runtime-old",
+            b"link-old",
+            b"1\n",
+            b"shortcut",
+        ];
+        for (path, bytes) in paths.iter().zip(contents) {
+            fs::write(path, bytes).unwrap();
+        }
+        let snapshot = paths
+            .iter()
+            .map(|path| fs::read(path).unwrap())
+            .collect::<Vec<_>>();
+        for path in &paths {
+            fs::write(path, b"new").unwrap();
+        }
+        let snapshot = paths
+            .iter()
+            .zip(snapshot)
+            .map(|(path, bytes)| (path.as_path(), Some(bytes)))
+            .collect::<Vec<_>>();
+        restore_artifact_bytes(snapshot.iter().map(|(path, bytes)| (*path, bytes))).unwrap();
+        for (path, expected) in paths.iter().zip(contents) {
+            assert_eq!(fs::read(path).unwrap(), expected);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_single_host_record_is_idempotent() {
+        let root = env::temp_dir().join(unique_test_name("herdr-mcp-single-host"));
+        fs::create_dir_all(&root).unwrap();
+        let record = root.join("host.json");
+        let value = ManagedProcessRecord {
+            schema_version: PROCESS_RECORD_SCHEMA,
+            kind: HOST_KIND.to_owned(),
+            pid: 1,
+            creation_time_100ns: 1,
+            generation: "rust-test".to_owned(),
+        };
+        write_process_record(&record, &value).unwrap();
+        let first = fs::read(&record).unwrap();
+        write_process_record(&record, &value).unwrap();
+        assert_eq!(fs::read(&record).unwrap(), first);
+        assert!(!root.join("windows-link-process.json").exists());
+        let _ = fs::remove_dir_all(root);
+    }
 
     fn unique_test_name(prefix: &str) -> String {
         format!("{prefix}-{}", std::process::id())

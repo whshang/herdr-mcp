@@ -4,7 +4,7 @@ import test from "node:test";
 
 const source = fs.readFileSync(new URL("../crates/herdr-mcp/src/windows_service_manager.rs", import.meta.url), "utf8");
 
-test("Windows Link reconciles durable runtime-control before restart", () => {
+test("user starts one Windows Link | Given stale runtime-control | When reconcile_link runs | Then reconciliation precedes Link startup", () => {
   const start = source.indexOf("pub fn reconcile_link()");
   const end = source.indexOf("\nfn reconcile_runtime_control", start);
   assert.ok(start >= 0 && end > start, "Windows reconcile_link body must remain discoverable");
@@ -15,7 +15,7 @@ test("Windows Link reconciles durable runtime-control before restart", () => {
   assert.ok(startLink > reconcile, "runtime-control reconciliation must happen before Link starts");
 });
 
-test("Windows managed children are pinned to the active generation", () => {
+test("user pins Windows children | Given an active generation | When managed processes start | Then children inherit that generation", () => {
   const start = source.indexOf("fn start_managed_process(");
   assert.ok(start >= 0);
   const body = source.slice(start, source.indexOf("\nfn open_startup_log", start));

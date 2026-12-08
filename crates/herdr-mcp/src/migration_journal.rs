@@ -1,7 +1,8 @@
 #![cfg_attr(not(unix), allow(dead_code))]
 
 //! Durable migration journal executor, preflight inventory, and read-only
-//! doctor projection for the 4-process -> single-host migration (P1-4B).
+//! doctor projection for the 4-process -> single-host migration (P1-4B),
+//! including the Windows split-owner migration.
 //!
 //! Scope & invariants:
 //! - Owns durable journal persistence (`<config_dir>/migration/`), unique
@@ -1151,9 +1152,9 @@ pub(crate) mod preflight {
             HostOwnerMode::SingleHost => Some("owner_mode_already_single_host"),
             HostOwnerMode::Mixed => Some("owner_mode_mixed"),
             HostOwnerMode::Absent => Some("owner_mode_absent"),
-            HostOwnerMode::Unknown | HostOwnerMode::SeparateLinuxOwners => {
-                Some("owner_mode_unknown")
-            }
+            HostOwnerMode::Unknown
+            | HostOwnerMode::SeparateLinuxOwners
+            | HostOwnerMode::SeparateWindowsOwners => Some("owner_mode_unknown"),
         } {
             issues.push(code.to_owned());
         }
@@ -1338,6 +1339,39 @@ pub(crate) mod executor {
             None,
             crate::tcc_auth::unix_now_ms(),
             HostOwnerMode::SeparateLaunchAgents,
+        )
+    }
+
+    /// Plan a Windows owner-mode transaction. `to_mode` is the other side of the
+    /// single-host/separate-owners pair, mirroring `open_linux`.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn open_windows(
+        lease: &ServiceMutationLease,
+        target_generation: &str,
+        previous_generation: String,
+        previous_owner_mode: HostOwnerMode,
+    ) -> Result<PersistedMigrationJournal, String> {
+        open(
+            lease.config_dir(),
+            lease,
+            target_generation,
+            RollbackMarkers {
+                previous_generation,
+                previous_owner_mode,
+                previous_server_plist_backup: None,
+                previous_link_plist_backup: None,
+                previous_supervisor_plist_backup: None,
+                previous_broker_revision: None,
+                reauthorization_may_be_required: false,
+                legacy_four_process_restore_allowed: true,
+            },
+            None,
+            crate::tcc_auth::unix_now_ms(),
+            if previous_owner_mode == HostOwnerMode::SingleHost {
+                HostOwnerMode::SeparateWindowsOwners
+            } else {
+                HostOwnerMode::SingleHost
+            },
         )
     }
 
