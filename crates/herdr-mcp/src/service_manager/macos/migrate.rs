@@ -2067,41 +2067,96 @@ mod tests {
         if !output.status.success() {
             return;
         }
-        let pattern =
-            regex::Regex::new(r"^dev\.herdr-mcp\.(p14f-(\d+)-\d+)\.(server|watchdog|health-watchdog|link|link-prod|herdr-supervisor)$").unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         for line in stdout.lines() {
             let Some(label) = line.split_whitespace().nth(2) else {
                 continue;
             };
-            let Some(caps) = pattern.captures(label) else {
-                continue;
-            };
-            let owner_pid: u32 = match caps[2].parse() {
-                Ok(pid) if pid > 0 => pid,
-                _ => continue,
-            };
-            if std::process::id() == owner_pid || owner_alive(owner_pid) {
+            let alive = |pid: u32| pid == std::process::id() || owner_alive(pid);
+            if stale_p14f_owner_pid(label, alive).is_none() {
                 continue;
             }
-            let job_pid = launchd_service_pid(label);
-            let _ = stop_launchd_job_and_wait(label);
-            if let Some(job_pid) = job_pid
-                && owner_alive(job_pid as u32)
-            {
-                // The respawned fixture process may survive bootout when it
-                // was started in another session; kill it so no orphan
-                // listener keeps squatting on a hash port.
-                unsafe {
-                    libc::kill(job_pid as libc::pid_t, libc::SIGKILL);
-                }
+            // Only the stale fixture job is removed, by bootout of its exact
+            // label. No signal is ever sent to a PID: a PID read before bootout
+            // may be reused, so killing it could hit an unrelated process. If
+            // bootout fails or the label survives, log it and leave the job
+            // alone; the starting fixture picks a collision-free ephemeral port.
+            if let Err(error) = stop_launchd_job_and_wait(label) {
+                eprintln!("p14f reaper: skip stale launchd job {label}: {error}");
             }
         }
+    }
+
+    /// `Some(owner_pid)` when `label` is a fixture-scoped
+    /// `dev.herdr-mcp.p14f-<pid>-<seq>.<kind>` label whose owning test process is
+    /// dead. Anything outside that namespace (the production `dev.herdr-mcp.*`
+    /// jobs, `dev.herdr.headless-server`, other `dev.herdr-mcp.p14fx-*` labels,
+    /// live owners, malformed pid/seq) never matches.
+    fn stale_p14f_owner_pid(label: &str, owner_alive: impl Fn(u32) -> bool) -> Option<u32> {
+        let pattern = regex::Regex::new(
+            r"^dev\.herdr-mcp\.p14f-(\d+)-\d+\.(server|watchdog|health-watchdog|link|link-prod|herdr-supervisor)$",
+        )
+        .ok()?;
+        let caps = pattern.captures(label)?;
+        let owner_pid: u32 = caps[1].parse().ok().filter(|pid| *pid > 0)?;
+        if owner_alive(owner_pid) {
+            return None;
+        }
+        Some(owner_pid)
     }
 
     fn owner_alive(pid: u32) -> bool {
         let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
         result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    #[test]
+    fn p14f_reaper_matches_jobs_whose_owner_is_dead() {
+        for label in [
+            "dev.herdr-mcp.p14f-4242-7.server",
+            "dev.herdr-mcp.p14f-4242-7.link-prod",
+            "dev.herdr-mcp.p14f-4242-7.herdr-supervisor",
+        ] {
+            assert_eq!(
+                stale_p14f_owner_pid(label, |_| false),
+                Some(4242),
+                "{label} must be reapable"
+            );
+        }
+    }
+
+    #[test]
+    fn p14f_reaper_never_matches_production_or_live_jobs() {
+        for label in [
+            "dev.herdr-mcp.server",
+            "dev.herdr-mcp.link-prod",
+            "dev.herdr-mcp.herdr-supervisor",
+            "dev.herdr-mcp.auto-update",
+            "dev.herdr.headless-server",
+            "dev.herdr-mcp.p14fx-4242-7.server",
+        ] {
+            assert_eq!(
+                stale_p14f_owner_pid(label, |_| false),
+                None,
+                "{label} must never be reaped"
+            );
+        }
+        assert_eq!(
+            stale_p14f_owner_pid("dev.herdr-mcp.p14f-4242-7.server", |_| true),
+            None,
+            "a live owner pid must never be reaped"
+        );
+        for label in [
+            "dev.herdr-mcp.p14f-abc-7.server",
+            "dev.herdr-mcp.p14f-4242-x.server",
+            "dev.herdr-mcp.p14f-0-7.server",
+        ] {
+            assert_eq!(
+                stale_p14f_owner_pid(label, |_| false),
+                None,
+                "{label} has a malformed pid/seq"
+            );
+        }
     }
 
     struct IsolatedFourProcessFixture {
