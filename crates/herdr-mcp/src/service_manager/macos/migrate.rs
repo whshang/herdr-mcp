@@ -1611,7 +1611,7 @@ fn redact_evidence_paths(paths: &ServicePaths, text: &str) -> String {
 
 fn reverse_evidence_checklist() -> Value {
     json!([
-        {"item":"owner online; run from an independent terminal, never herdr_exec or launchctl submit","status":"implementation_only_not_executed"},
+        {"item":"owner online; run from an independent terminal, never herdr_exec or a launchd one-shot submission","status":"implementation_only_not_executed"},
         {"item":"capture read-only service status, doctor JSON, launchd state, generation target, Link status, and TCC status","status":"implementation_only_not_executed"},
         {"item":"confirm reverse command and stop conditions with the owner before mutation","status":"implementation_only_not_executed"},
         {"item":"stop the single host before any external Link may start; verify at most one Edge owner","status":"implementation_only_not_executed"},
