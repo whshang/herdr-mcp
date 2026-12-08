@@ -1,5 +1,8 @@
 use super::*;
 use crate::instance::InstanceId;
+use crate::local_signing_identity::app_bundle::{
+    APP_BUNDLE_NAME, APP_EXECUTABLE_NAME, validate_app_bundle_layout,
+};
 use crate::paths::RuntimePaths;
 use crate::state_store::{
     GenerationTransitionRecord, RuntimeGenerationRecord, ServiceRollbackRecord, StateStore,
@@ -80,6 +83,9 @@ struct ServicePaths {
     generations_dir: PathBuf,
     current_link: PathBuf,
     current_binary: PathBuf,
+    applications_dir: PathBuf,
+    stable_app_bundle: PathBuf,
+    stable_app_executable: PathBuf,
     service_label: String,
     watchdog_label: String,
     health_watchdog_label: String,
@@ -496,6 +502,12 @@ impl ServicePaths {
         let generations_dir = runtime_root.join("generations");
         let current_link = runtime_root.join("current");
         let current_binary = current_link.join("herdr-mcp");
+        let applications_dir = home.join("Applications");
+        let stable_app_bundle = applications_dir.join(APP_BUNDLE_NAME);
+        let stable_app_executable = stable_app_bundle
+            .join("Contents")
+            .join("MacOS")
+            .join(APP_EXECUTABLE_NAME);
         let service_label = instance.service_label();
         let watchdog_label = instance.watchdog_label();
         let health_watchdog_label = instance.health_watchdog_label();
@@ -527,12 +539,33 @@ impl ServicePaths {
             generations_dir,
             current_link,
             current_binary,
+            applications_dir,
+            stable_app_bundle,
+            stable_app_executable,
             service_label,
             watchdog_label,
             health_watchdog_label,
             port,
             herdr_socket,
         }
+    }
+
+    #[allow(dead_code)]
+    fn generation_dir(&self, generation_id: &str) -> PathBuf {
+        self.generations_dir.join(generation_id)
+    }
+
+    #[allow(dead_code)]
+    fn generation_app_bundle(&self, generation_id: &str) -> PathBuf {
+        self.generation_dir(generation_id).join(APP_BUNDLE_NAME)
+    }
+
+    #[allow(dead_code)]
+    fn generation_app_executable(&self, generation_id: &str) -> PathBuf {
+        self.generation_app_bundle(generation_id)
+            .join("Contents")
+            .join("MacOS")
+            .join(APP_EXECUTABLE_NAME)
     }
 }
 
@@ -1583,7 +1616,7 @@ where
     }
     let existing_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?;
     let existing = describe_service(existing_bytes.as_deref(), paths)?;
-    let existing_host = existing.layout == Some(ServiceLayout::SingleHostV1);
+    let existing_host = existing.layout.is_some_and(ServiceLayout::is_single_host);
     if existing_host && !host_update {
         return Err(
             "installed service is the single-host layout; service install must not rewrite it to the split candidate layout (returning to the four-process topology requires an explicit reverse migration)"
@@ -2400,7 +2433,7 @@ fn rollback(paths: &ServicePaths, mutation_lock: &ServiceMutationLease) -> Resul
     }
     let current_was_loaded = is_loaded(&paths.service_label);
     let current_host_pid =
-        if current_was_loaded && current.layout == Some(ServiceLayout::SingleHostV1) {
+        if current_was_loaded && current.layout.is_some_and(ServiceLayout::is_single_host) {
             Some(
                 launchd_service_pid(&paths.service_label)
                     .ok_or("cannot verify the running host PID for rollback")?,
@@ -2447,7 +2480,8 @@ fn rollback(paths: &ServicePaths, mutation_lock: &ServiceMutationLease) -> Resul
         Ok(source) => source,
         Err(error) => return reject_ready(error),
     };
-    if current.layout == Some(ServiceLayout::SingleHostV1) && source.layout != current.layout {
+    if current.layout.is_some_and(ServiceLayout::is_single_host) && source.layout != current.layout
+    {
         return reject_ready(
             "returning from single host to split requires an explicit reverse migration".to_owned(),
         );
@@ -2926,6 +2960,78 @@ fn update_host_plist(bytes: &[u8], generation: &str) -> Result<Vec<u8>, String> 
     Ok(updated)
 }
 
+const SYSTEM_TEMP_PREFIXES: [&str; 6] = [
+    "/tmp",
+    "/private/tmp",
+    "/var/tmp",
+    "/private/var/tmp",
+    "/var/folders",
+    "/private/var/folders",
+];
+
+fn is_normalized_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+}
+
+fn is_bare_system_temp_root(path: &Path) -> bool {
+    SYSTEM_TEMP_PREFIXES
+        .iter()
+        .any(|prefix| path == Path::new(prefix))
+}
+
+fn is_system_temp_path(path: &Path) -> bool {
+    SYSTEM_TEMP_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
+
+fn validate_stable_app_program(program: &str, paths: &ServicePaths) -> bool {
+    let program_path = Path::new(program);
+    if !is_normalized_absolute(program_path) || is_bare_system_temp_root(&paths.home) {
+        return false;
+    }
+    if program_path != paths.stable_app_executable {
+        return false;
+    }
+    let expected_rel_bundle = PathBuf::from("Applications").join(APP_BUNDLE_NAME);
+    if paths.stable_app_bundle.strip_prefix(&paths.home).ok() != Some(expected_rel_bundle.as_path())
+    {
+        return false;
+    }
+    let Ok(apps_meta) = fs::symlink_metadata(&paths.applications_dir) else {
+        return false;
+    };
+    if apps_meta.file_type().is_symlink() || !apps_meta.is_dir() {
+        return false;
+    }
+    if validate_app_bundle_layout(&paths.stable_app_bundle).is_err() {
+        return false;
+    }
+    let (Ok(canonical_home), Ok(canonical_bundle), Ok(canonical_exec)) = (
+        fs::canonicalize(&paths.home),
+        fs::canonicalize(&paths.stable_app_bundle),
+        fs::canonicalize(&paths.stable_app_executable),
+    ) else {
+        return false;
+    };
+    let expected_rel_exec = PathBuf::from("Contents")
+        .join("MacOS")
+        .join(APP_EXECUTABLE_NAME);
+    if canonical_exec.strip_prefix(&canonical_bundle).ok() != Some(expected_rel_exec.as_path()) {
+        return false;
+    }
+    if canonical_bundle.strip_prefix(&canonical_home).ok() != Some(expected_rel_bundle.as_path()) {
+        return false;
+    }
+    if !is_system_temp_path(&paths.home) && is_system_temp_path(&canonical_exec) {
+        return false;
+    }
+    true
+}
+
 /// Encode a managed plist for an explicit layout. Split output is byte-identical
 /// to the historical production plist; the host shape is only reachable through
 /// this internal option until a migration slice activates it.
@@ -2935,12 +3041,31 @@ fn encode_service_plist_for_layout(
     layout: ServiceLayout,
 ) -> Result<Vec<u8>, String> {
     let port = paths.port.to_string();
-    let arguments = match layout {
-        ServiceLayout::SplitCandidateV1 => vec!["candidate", "--port", port.as_str()],
-        ServiceLayout::SingleHostV1 => vec!["host", "run", "--port", port.as_str()],
+    let (program, arguments) = match layout {
+        ServiceLayout::SplitCandidateV1 => (
+            &paths.current_binary,
+            vec!["candidate", "--port", port.as_str()],
+        ),
+        ServiceLayout::SingleHostV1 => (
+            &paths.current_binary,
+            vec!["host", "run", "--port", port.as_str()],
+        ),
+        ServiceLayout::SingleHostAppV1 => {
+            if is_bare_system_temp_root(&paths.home)
+                || !is_normalized_absolute(&paths.stable_app_executable)
+            {
+                return Err(
+                    "stable app executable path is not valid for single_host_app_v1".to_owned(),
+                );
+            }
+            (
+                &paths.stable_app_executable,
+                vec!["host", "run", "--port", port.as_str()],
+            )
+        }
     };
     let mut env = env.clone();
-    if layout == ServiceLayout::SingleHostV1 {
+    if layout.is_single_host() {
         // The host owns TCC in-process; never persist the external broker mode
         // or broker expectation into a single-host plist.
         env.remove("HERDR_MCP_TCC_BROKER");
@@ -2957,7 +3082,7 @@ fn encode_service_plist_for_layout(
     root.insert(
         "ProgramArguments".to_owned(),
         PlistValue::Array(
-            std::iter::once(paths.current_binary.to_string_lossy().into_owned())
+            std::iter::once(program.to_string_lossy().into_owned())
                 .chain(arguments.iter().map(|value| (*value).to_owned()))
                 .map(PlistValue::String)
                 .collect(),
@@ -3045,28 +3170,41 @@ fn describe_service(
                 .collect::<BTreeMap<_, _>>()
         })
         .unwrap_or_default();
-    let rust_binary_owned = label == Some(paths.service_label.as_str())
-        && program_arguments.first().map(String::as_str)
-            == Some(paths.current_binary.to_string_lossy().as_ref())
+    let header_owned = label == Some(paths.service_label.as_str())
         && env.get("HERDR_MCP_SERVICE_IMPL").map(String::as_str) == Some(SERVICE_IMPL);
-    let shape = program_arguments.get(1).map(String::as_str);
-    let shape_layout = match (shape, program_arguments.get(2).map(String::as_str)) {
-        (Some("candidate"), _) => Some(ServiceLayout::SplitCandidateV1),
-        (Some("host"), Some("run")) => Some(ServiceLayout::SingleHostV1),
-        _ => None,
+    let program = program_arguments.first().map(String::as_str);
+    let current_binary = paths.current_binary.to_string_lossy();
+    let arg1 = program_arguments.get(1).map(String::as_str);
+    let arg2 = program_arguments.get(2).map(String::as_str);
+    let raw_layout = env.get(SERVICE_LAYOUT_ENV_KEY).map(String::as_str);
+    let declared_layout = raw_layout.and_then(ServiceLayout::parse);
+    // A declared marker must agree with the command shape and binary path. A
+    // missing marker is accepted only for the split shape, which predates the
+    // marker; host shapes are always explicit so a hand-edited plist cannot
+    // promote itself.
+    let layout = if !header_owned || (raw_layout.is_some() && declared_layout.is_none()) {
+        None
+    } else {
+        match (declared_layout, program, arg1, arg2) {
+            (None | Some(ServiceLayout::SplitCandidateV1), Some(prog), Some("candidate"), _)
+                if prog == current_binary.as_ref() =>
+            {
+                Some(ServiceLayout::SplitCandidateV1)
+            }
+            (Some(ServiceLayout::SingleHostV1), Some(prog), Some("host"), Some("run"))
+                if prog == current_binary.as_ref() =>
+            {
+                Some(ServiceLayout::SingleHostV1)
+            }
+            (Some(ServiceLayout::SingleHostAppV1), Some(prog), Some("host"), Some("run"))
+                if validate_stable_app_program(prog, paths) =>
+            {
+                Some(ServiceLayout::SingleHostAppV1)
+            }
+            _ => None,
+        }
     };
-    let declared_layout = env
-        .get(SERVICE_LAYOUT_ENV_KEY)
-        .and_then(|value| ServiceLayout::parse(value));
-    // A declared marker must agree with the command shape. A missing marker is
-    // accepted only for the split shape, which predates the marker; the host
-    // shape is always explicit so a hand-edited plist cannot promote itself.
-    let layout = match (declared_layout, shape_layout) {
-        (Some(declared), Some(shape)) if declared == shape => Some(shape),
-        (None, Some(ServiceLayout::SplitCandidateV1)) => shape_layout,
-        _ => None,
-    };
-    let rust_owned = rust_binary_owned && layout.is_some();
+    let rust_owned = layout.is_some();
     let node_owned = label == Some(paths.service_label.as_str())
         && program_arguments
             .first()
@@ -3938,7 +4076,7 @@ fn wait_for_service_health(
     let deadline = Instant::now() + HEALTH_BUDGET;
     while Instant::now() < deadline {
         let healthy = match descriptor.kind {
-            ServiceKind::Rust if descriptor.layout == Some(ServiceLayout::SingleHostV1) => {
+            ServiceKind::Rust if descriptor.layout.is_some_and(ServiceLayout::is_single_host) => {
                 descriptor
                     .env
                     .get("HERDR_MCP_RUNTIME_GENERATION")
@@ -4988,6 +5126,246 @@ mod tests {
         let error = install_with_noop_checks(&paths, false, &lock, || false, || false).unwrap_err();
         assert!(error.contains("single-host layout"));
         assert_eq!(fs::read(&paths.plist).unwrap(), host);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn single_host_app_layout_uses_stable_app_bundle_and_keeps_legacy_plists() {
+        let (root, paths) = fixture();
+        assert_eq!(
+            paths.stable_app_bundle,
+            paths.home.join("Applications").join("Herdr MCP.app")
+        );
+        assert_eq!(
+            paths.stable_app_executable,
+            paths
+                .home
+                .join("Applications")
+                .join("Herdr MCP.app/Contents/MacOS/herdr-mcp")
+        );
+        assert_eq!(
+            paths.generation_app_bundle("rust-abc"),
+            paths.generations_dir.join("rust-abc/Herdr MCP.app")
+        );
+        assert_eq!(
+            paths.generation_app_executable("rust-abc"),
+            paths
+                .generations_dir
+                .join("rust-abc/Herdr MCP.app/Contents/MacOS/herdr-mcp")
+        );
+
+        let generation = prepare_generation(&paths).unwrap();
+        let env = service_environment(&paths, &BTreeMap::new(), &generation).unwrap();
+
+        // Build the stable ~/Applications/Herdr MCP.app bundle.
+        fs::create_dir_all(&paths.applications_dir).unwrap();
+        crate::local_signing_identity::app_bundle::build_app_bundle(
+            &paths.source_binary,
+            &paths.stable_app_bundle,
+            "1.5.0",
+        )
+        .unwrap();
+
+        let app_plist =
+            encode_service_plist_for_layout(&paths, &env, ServiceLayout::SingleHostAppV1).unwrap();
+        let app_descriptor = describe_service(Some(&app_plist), &paths).unwrap();
+        assert_eq!(app_descriptor.kind, ServiceKind::Rust);
+        assert_eq!(app_descriptor.layout, Some(ServiceLayout::SingleHostAppV1));
+        let (app_args, app_env) = plist_arguments_and_env(&app_plist);
+        assert_eq!(
+            app_args,
+            vec![
+                paths.stable_app_executable.to_string_lossy().into_owned(),
+                "host".to_owned(),
+                "run".to_owned(),
+                "--port".to_owned(),
+                paths.port.to_string(),
+            ]
+        );
+        assert_eq!(
+            app_env.get(SERVICE_LAYOUT_ENV_KEY).map(String::as_str),
+            Some("single_host_app_v1")
+        );
+        assert!(!app_env.contains_key("HERDR_MCP_TCC_BROKER"));
+        assert!(!layout_needs_separate_sidecars(Some(
+            ServiceLayout::SingleHostAppV1
+        )));
+
+        // Legacy split and current single-host plists remain recognized without rewriting.
+        let split = encode_service_plist(&paths, &env).unwrap();
+        let split_desc = describe_service(Some(&split), &paths).unwrap();
+        assert_eq!(split_desc.kind, ServiceKind::Rust);
+        assert_eq!(split_desc.layout, Some(ServiceLayout::SplitCandidateV1));
+
+        let host =
+            encode_service_plist_for_layout(&paths, &env, ServiceLayout::SingleHostV1).unwrap();
+        let host_desc = describe_service(Some(&host), &paths).unwrap();
+        assert_eq!(host_desc.kind, ServiceKind::Rust);
+        assert_eq!(host_desc.layout, Some(ServiceLayout::SingleHostV1));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn single_host_app_layout_fails_closed_on_missing_bundle_temp_path_symlink_and_mismatch() {
+        let (root, paths) = fixture();
+        let generation = prepare_generation(&paths).unwrap();
+        let env = service_environment(&paths, &BTreeMap::new(), &generation).unwrap();
+
+        let app_plist =
+            encode_service_plist_for_layout(&paths, &env, ServiceLayout::SingleHostAppV1).unwrap();
+
+        // 1. Missing stable bundle on disk fails closed.
+        let missing_desc = describe_service(Some(&app_plist), &paths).unwrap();
+        assert_eq!(missing_desc.kind, ServiceKind::Other);
+        assert_eq!(missing_desc.layout, None);
+
+        // Build valid bundle for subsequent mismatch/path checks.
+        fs::create_dir_all(&paths.applications_dir).unwrap();
+        crate::local_signing_identity::app_bundle::build_app_bundle(
+            &paths.source_binary,
+            &paths.stable_app_bundle,
+            "1.5.0",
+        )
+        .unwrap();
+        assert_eq!(
+            describe_service(Some(&app_plist), &paths).unwrap().layout,
+            Some(ServiceLayout::SingleHostAppV1)
+        );
+
+        // 2. Marker / ProgramArguments / command shape mismatches fail closed.
+        let mut wrong_marker_on_current = env.clone();
+        wrong_marker_on_current.insert(
+            SERVICE_LAYOUT_ENV_KEY.to_owned(),
+            ServiceLayout::SingleHostAppV1.as_str().to_owned(),
+        );
+        let split_with_app_marker = encode_service_plist(&paths, &wrong_marker_on_current).unwrap();
+        assert_eq!(
+            describe_service(Some(&split_with_app_marker), &paths)
+                .unwrap()
+                .kind,
+            ServiceKind::Other
+        );
+        let host_plist =
+            encode_service_plist_for_layout(&paths, &env, ServiceLayout::SingleHostV1).unwrap();
+        let host_with_app_marker = String::from_utf8(host_plist)
+            .unwrap()
+            .replace("single_host_v1", "single_host_app_v1");
+        let host_with_app_desc =
+            describe_service(Some(host_with_app_marker.as_bytes()), &paths).unwrap();
+        assert_eq!(host_with_app_desc.kind, ServiceKind::Other);
+        assert_eq!(host_with_app_desc.layout, None);
+        let app_plist_str = String::from_utf8(app_plist.clone()).unwrap();
+        let app_args_with_host_marker =
+            app_plist_str.replace("single_host_app_v1", "single_host_v1");
+        assert_eq!(
+            describe_service(Some(app_args_with_host_marker.as_bytes()), &paths)
+                .unwrap()
+                .kind,
+            ServiceKind::Other
+        );
+        let mut bad_cmd_plist = PlistValue::from_reader(Cursor::new(&app_plist)).unwrap();
+        bad_cmd_plist.as_dictionary_mut().unwrap().insert(
+            "ProgramArguments".to_owned(),
+            PlistValue::Array(vec![
+                PlistValue::String(paths.stable_app_executable.to_string_lossy().into_owned()),
+                PlistValue::String("candidate".to_owned()),
+                PlistValue::String("--port".to_owned()),
+                PlistValue::String(paths.port.to_string()),
+            ]),
+        );
+        let mut app_args_with_candidate = Vec::new();
+        bad_cmd_plist
+            .to_writer_xml(&mut app_args_with_candidate)
+            .unwrap();
+        assert_eq!(
+            describe_service(Some(&app_args_with_candidate), &paths)
+                .unwrap()
+                .kind,
+            ServiceKind::Other
+        );
+
+        // 3. Temporary / staging / generation paths fail closed even when marker matches.
+        let stable_exec_str = paths.stable_app_executable.to_string_lossy().into_owned();
+        for bad_program in [
+            "/tmp/Herdr MCP.app/Contents/MacOS/herdr-mcp".to_owned(),
+            paths
+                .applications_dir
+                .join(".Herdr MCP.app.tx1.new/Contents/MacOS/herdr-mcp")
+                .to_string_lossy()
+                .into_owned(),
+            paths
+                .stable_app_bundle
+                .join("herdr-mcp")
+                .to_string_lossy()
+                .into_owned(),
+            paths
+                .generation_app_executable(&generation.generation_id)
+                .to_string_lossy()
+                .into_owned(),
+        ] {
+            let bad_plist = app_plist_str.replace(&stable_exec_str, &bad_program);
+            let bad_desc = describe_service(Some(bad_plist.as_bytes()), &paths).unwrap();
+            assert_eq!(
+                bad_desc.kind,
+                ServiceKind::Other,
+                "bad program path must fail closed: {bad_program}"
+            );
+            assert_eq!(bad_desc.layout, None);
+        }
+
+        // Bare /tmp home is rejected by both encoder and describe_service.
+        let tmp_home_paths = ServicePaths::for_values(
+            InstanceId::default_instance(),
+            PathBuf::from("/tmp"),
+            paths.config_dir.clone(),
+            paths.source_binary.clone(),
+            paths.orchestrator_binary.clone(),
+            paths.herdr_socket.clone(),
+        );
+        assert!(
+            encode_service_plist_for_layout(&tmp_home_paths, &env, ServiceLayout::SingleHostAppV1)
+                .is_err()
+        );
+
+        // 4. Symlinked executable or symlinked app bundle inside ~/Applications fails closed.
+        let exec_path = paths.stable_app_executable.clone();
+        fs::remove_file(&exec_path).unwrap();
+        std::os::unix::fs::symlink(&paths.source_binary, &exec_path).unwrap();
+        assert_eq!(
+            describe_service(Some(&app_plist), &paths).unwrap().kind,
+            ServiceKind::Other
+        );
+
+        fs::remove_dir_all(&paths.stable_app_bundle).unwrap();
+        let outside_bundle = root.join("outside.app");
+        crate::local_signing_identity::app_bundle::build_app_bundle(
+            &paths.source_binary,
+            &outside_bundle,
+            "1.5.0",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_bundle, &paths.stable_app_bundle).unwrap();
+        assert_eq!(
+            describe_service(Some(&app_plist), &paths).unwrap().kind,
+            ServiceKind::Other
+        );
+
+        // 5. `service install` must never silently rewrite an installed single_host_app_v1 plist.
+        fs::remove_file(&paths.stable_app_bundle).unwrap();
+        crate::local_signing_identity::app_bundle::build_app_bundle(
+            &paths.source_binary,
+            &paths.stable_app_bundle,
+            "1.5.0",
+        )
+        .unwrap();
+        fs::create_dir_all(paths.plist.parent().unwrap()).unwrap();
+        fs::write(&paths.plist, &app_plist).unwrap();
+        let lock = ServiceMutationLease::acquire(&paths.config_dir).unwrap();
+        let error = install_with_noop_checks(&paths, false, &lock, || false, || false).unwrap_err();
+        assert!(error.contains("single-host layout"));
+        assert_eq!(fs::read(&paths.plist).unwrap(), app_plist);
 
         fs::remove_dir_all(root).unwrap();
     }

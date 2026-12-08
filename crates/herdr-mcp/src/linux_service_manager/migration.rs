@@ -92,7 +92,7 @@ impl Snapshot {
                         3,
                         format!(
                             "ExecStart={binary} {} --port {}",
-                            service_shape(installed_layout(paths)?).0,
+                            service_shape(installed_layout(paths)?)?.0,
                             paths.port
                         ),
                     ),

@@ -324,13 +324,16 @@ pub fn rollback_target_runtime_binary() -> Result<Option<std::path::PathBuf>, St
 /// `SplitCandidateV1` is the historical four-process topology (a `candidate`
 /// launchd job plus separate supervisor and production Link owners).
 /// `SingleHostV1` is the single host that owns every subsystem in one process.
+/// `SingleHostAppV1` runs the single host from the stable macOS
+/// `~/Applications/Herdr MCP.app` bundle.
 /// The layout is recorded in the managed plist so read-only inspection can
-/// distinguish the two shapes without guessing from process or health state.
+/// distinguish the shapes without guessing from process or health state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) enum ServiceLayout {
     SplitCandidateV1,
     SingleHostV1,
+    SingleHostAppV1,
 }
 
 impl ServiceLayout {
@@ -339,6 +342,7 @@ impl ServiceLayout {
         match self {
             Self::SplitCandidateV1 => "split_candidate_v1",
             Self::SingleHostV1 => "single_host_v1",
+            Self::SingleHostAppV1 => "single_host_app_v1",
         }
     }
 
@@ -346,8 +350,14 @@ impl ServiceLayout {
         match raw {
             "split_candidate_v1" => Some(Self::SplitCandidateV1),
             "single_host_v1" => Some(Self::SingleHostV1),
+            "single_host_app_v1" => Some(Self::SingleHostAppV1),
             _ => None,
         }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn is_single_host(self) -> bool {
+        matches!(self, Self::SingleHostV1 | Self::SingleHostAppV1)
     }
 }
 
@@ -361,7 +371,7 @@ pub(crate) const SERVICE_LAYOUT_ENV_KEY: &str = "HERDR_MCP_SERVICE_LAYOUT";
 /// shape today is always split.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn layout_needs_separate_sidecars(layout: Option<ServiceLayout>) -> bool {
-    layout != Some(ServiceLayout::SingleHostV1)
+    !layout.is_some_and(ServiceLayout::is_single_host)
 }
 
 /// Read-only layout of the installed managed service artifact. `None` means
@@ -394,7 +404,8 @@ pub(crate) fn installed_single_host(paths: &crate::paths::RuntimePaths) -> bool 
             std::path::Path::new(&home),
             &paths.config_dir,
             &paths.instance,
-        ) == Some(ServiceLayout::SingleHostV1)
+        )
+        .is_some_and(ServiceLayout::is_single_host)
     })
 }
 

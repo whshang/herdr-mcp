@@ -885,7 +885,7 @@ fn service_unit_contents(
     layout: ServiceLayout,
 ) -> Result<String, String> {
     let current = quote(&paths.current_binary)?;
-    let (command, marker) = service_shape(layout);
+    let (command, marker) = service_shape(layout)?;
     let env_file = systemd_env_value(&paths.runtime_env)?;
     let extension_socket = systemd_env_value(&extension_ipc_socket(&paths.config_dir))?;
     // D11A: no `HERDR_MCP_CONTRACT_PROFILE` / `HERDR_SKILL_NETWORK` pin. The
@@ -911,20 +911,24 @@ fn installed_layout(paths: &LinuxPaths) -> Result<ServiceLayout, String> {
         Some(bytes) => std::str::from_utf8(&bytes)
             .ok()
             .and_then(|value| ServiceLayout::parse(value.trim()))
+            .filter(|layout| *layout != ServiceLayout::SingleHostAppV1)
             .ok_or_else(|| "invalid Linux service layout marker".into()),
     }
 }
 
-fn service_shape(layout: ServiceLayout) -> (&'static str, String) {
+fn service_shape(layout: ServiceLayout) -> Result<(&'static str, String), String> {
     match layout {
-        ServiceLayout::SplitCandidateV1 => ("candidate", String::new()),
-        ServiceLayout::SingleHostV1 => (
+        ServiceLayout::SplitCandidateV1 => Ok(("candidate", String::new())),
+        ServiceLayout::SingleHostV1 => Ok((
             "host run",
             format!(
                 "Environment=\"{SERVICE_LAYOUT_ENV_KEY}={}\"\n",
                 layout.as_str()
             ),
-        ),
+        )),
+        ServiceLayout::SingleHostAppV1 => {
+            Err("single_host_app_v1 is unsupported on Linux".to_owned())
+        }
     }
 }
 
@@ -1013,7 +1017,7 @@ fn start_service_process(paths: &LinuxPaths) -> Result<(), String> {
     let generation = current_generation(paths)
         .ok_or_else(|| "Linux runtime/current is missing before process activation".to_owned())?;
     let layout = installed_layout(paths)?;
-    let mut command = service_process_command(paths, &generation, &token, layout);
+    let mut command = service_process_command(paths, &generation, &token, layout)?;
     let mut child = spawn_managed_process(&mut command, &paths.service_process, "service")?;
     let deadline = Instant::now() + HEALTH_BUDGET;
     while Instant::now() < deadline {
@@ -1079,10 +1083,11 @@ fn service_process_command(
     generation: &str,
     token: &str,
     layout: ServiceLayout,
-) -> Command {
+) -> Result<Command, String> {
+    let (command_args, _) = service_shape(layout)?;
     let mut command = Command::new(&paths.current_binary);
     command
-        .args(service_shape(layout).0.split_ascii_whitespace())
+        .args(command_args.split_ascii_whitespace())
         .arg("--port")
         .arg(paths.port.to_string())
         .current_dir(&paths.config_dir)
@@ -1111,7 +1116,7 @@ fn service_process_command(
     } else {
         command.env_remove(SERVICE_LAYOUT_ENV_KEY);
     }
-    command
+    Ok(command)
 }
 
 fn link_process_command(paths: &LinuxPaths, generation: &str) -> Command {
@@ -2008,7 +2013,8 @@ mod tests {
             "rust-deadbeef",
             "token-value",
             ServiceLayout::SingleHostV1,
-        );
+        )
+        .unwrap();
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
             ["host", "run", "--port", "8772"]
