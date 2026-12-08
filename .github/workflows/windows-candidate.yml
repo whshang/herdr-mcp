@@ -2,18 +2,6 @@ name: Windows Candidate
 
 on:
   pull_request:
-    paths:
-      - ".cargo/**"
-      - ".github/workflows/windows-candidate.yml"
-      - "Cargo.lock"
-      - "Cargo.toml"
-      - "rust-toolchain.toml"
-      - "crates/**"
-      - "contracts/**"
-      - "assets/**"
-      - "edge/cloudflare/**"
-      - "package-lock.json"
-      - "package.json"
   push:
     branches: [main]
     paths:

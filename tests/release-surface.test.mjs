@@ -394,7 +394,7 @@ test("user gets a trusted-main-only shared compiler cache | Given the CI rust jo
   );
 });
 
-test("user changes unrelated code | Given the Windows candidate workflow | When CI selects jobs | Then Windows runs only for relevant inputs and reuses trusted compiler cache", async () => {
+test("user changes unrelated code | Given the Windows candidate workflow | When CI selects jobs | Then every PR reports Windows and main pushes stay path filtered", async () => {
   const ci = await readFile(join(ROOT, ".github/workflows/ci.yml"), "utf8");
   const windows = await readFile(join(ROOT, ".github/workflows/windows-candidate.yml"), "utf8");
   assert.doesNotMatch(ci, /^\s{2}windows:\s*$/m, "ordinary CI must not unconditionally schedule Windows");
@@ -411,6 +411,7 @@ test("user changes unrelated code | Given the Windows candidate workflow | When 
   ]) {
     assert.ok(windows.includes(path), "missing Windows impact path: " + path);
   }
+  assert.match(windows, /pull_request:\n  push:\n    branches: \[main\]\n    paths:/);
   assert.equal(windows.includes("extension/**"), false);
   assert.equal(windows.includes("docs/**"), false);
   assert.match(windows, /RUSTC_WRAPPER:\s*sccache/);
