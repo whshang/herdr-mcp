@@ -2531,4 +2531,115 @@ pub(crate) mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    /// user Linux journal ownership | Given the Linux service manager's own
+    /// journal helpers | When a cutover is uncommitted and then committed
+    /// | Then `open_linux` records the Linux owner transition, abort is
+    /// allowed only before commit, and `latest_linux_cutover` exposes the
+    /// committed journal the reverse migration reads.
+    #[cfg(unix)]
+    #[test]
+    fn linux_journal_helpers_refuse_abort_after_commit() {
+        let root = unique_temp_dir("herdr-p15l-linux-journal");
+        let config_dir = root.join("cfg");
+        fs::create_dir_all(&config_dir).unwrap();
+        let lease = ServiceMutationLease::acquire(&config_dir).unwrap();
+
+        let opened = executor::open_linux(
+            &lease,
+            "rust-fedcba9876543210",
+            "rust-0123456789abcdef".to_owned(),
+            HostOwnerMode::SeparateLinuxOwners,
+        )
+        .unwrap();
+        assert_eq!(opened.journal.from_mode, HostOwnerMode::SeparateLinuxOwners);
+        assert_eq!(opened.journal.to_mode, HostOwnerMode::SingleHost);
+        assert_eq!(
+            opened.journal.rollback.previous_generation,
+            "rust-0123456789abcdef"
+        );
+        assert!(!opened.journal.rollback.reauthorization_may_be_required);
+        assert!(opened.preflight_inventory.is_none());
+        let abortable = opened.journal.migration_id.clone();
+
+        executor::linux_abort_state(&lease, &abortable, false).unwrap();
+        assert_eq!(
+            inspect_resume_state(&config_dir)
+                .journal
+                .unwrap()
+                .journal
+                .state,
+            MigrationJournalState::RollingBack
+        );
+        executor::linux_abort_state(&lease, &abortable, true).unwrap();
+        assert_eq!(
+            inspect_resume_state(&config_dir).outcome,
+            ResumeOutcome::RolledBack
+        );
+
+        let reopened = executor::open_linux(
+            &lease,
+            "rust-0123456789abcdef",
+            "rust-fedcba9876543210".to_owned(),
+            HostOwnerMode::SingleHost,
+        )
+        .unwrap();
+        assert_eq!(reopened.journal.to_mode, HostOwnerMode::SeparateLinuxOwners);
+        let committed_id = reopened.journal.migration_id.clone();
+        for step in CANONICAL_STEPS {
+            executor::begin_step(
+                &config_dir,
+                &lease,
+                &committed_id,
+                step,
+                None,
+                1_700_000_000_000,
+            )
+            .unwrap();
+            executor::complete_step(
+                &config_dir,
+                &lease,
+                &committed_id,
+                step,
+                None,
+                1_700_000_000_001,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            inspect_resume_state(&config_dir).outcome,
+            ResumeOutcome::AlreadyCommitted
+        );
+        assert!(
+            executor::linux_abort_state(&lease, &committed_id, true)
+                .unwrap_err()
+                .contains("only an uncommitted Linux migration can be aborted")
+        );
+        assert_eq!(
+            executor::latest_linux_cutover(&config_dir)
+                .unwrap()
+                .unwrap()
+                .migration_id,
+            committed_id
+        );
+
+        let planned_dir = root.join("cfg-planned");
+        fs::create_dir_all(&planned_dir).unwrap();
+        let planned_lease = ServiceMutationLease::acquire(&planned_dir).unwrap();
+        let planned = executor::open_planned(
+            &planned_dir,
+            &planned_lease,
+            "rust-fedcba9876543210",
+            &synthetic_valid_inventory("rust-0123456789abcdef"),
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert!(
+            executor::linux_abort_state(&planned_lease, &planned.journal.migration_id, true)
+                .unwrap_err()
+                .contains("only an uncommitted Linux migration can be aborted")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

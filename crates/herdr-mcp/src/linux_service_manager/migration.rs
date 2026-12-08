@@ -510,3 +510,644 @@ pub(super) fn reverse(paths: &LinuxPaths, lease: &ServiceMutationLease) -> Resul
         },
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SPLIT_GENERATION: &str = "rust-0123456789abcdef";
+    const HOST_GENERATION: &str = "rust-fedcba9876543210";
+    const ENROLLED_DEVICE: &str = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const OTHER_DEVICE: &str = "dev_01BX5ZZKBKACTAV9WEVGEMMVRZ";
+
+    struct Fixture {
+        root: PathBuf,
+        paths: LinuxPaths,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir()
+                .join(format!("herdr-p15l-{name}-{}-{unique}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let home = root.join("home");
+            fs::create_dir_all(home.join(".config")).unwrap();
+            let config_dir = home.join(".config/herdr-mcp");
+            let runtime_root = config_dir.join("runtime");
+            let systemd_dir = home.join(".config/systemd/user");
+            let paths = LinuxPaths {
+                home: home.clone(),
+                runtime_env: config_dir.join("runtime.env"),
+                config_dir,
+                generations_dir: runtime_root.join("generations"),
+                current_link: runtime_root.join("current"),
+                current_binary: runtime_root.join("current/herdr-mcp"),
+                backend_file: runtime_root.join("linux-service-backend"),
+                service_process: runtime_root.join("service-process.json"),
+                link_process: runtime_root.join("link-process.json"),
+                service_unit: systemd_dir.join("herdr-mcp.service"),
+                link_unit: systemd_dir.join("herdr-mcp-link.service"),
+                systemd_dir,
+                runtime_root,
+                port: 8772,
+                herdr_socket: home.join(".config/herdr/herdr.sock"),
+            };
+            let fixture = Self { root, paths };
+            fixture.install_generation(SPLIT_GENERATION, b"split-binary");
+            fixture.install_generation(HOST_GENERATION, b"host-binary");
+            fixture
+        }
+
+        fn install_generation(&self, generation: &str, bytes: &[u8]) {
+            let dir = self.paths.generations_dir.join(generation);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("herdr-mcp"), bytes).unwrap();
+        }
+
+        fn pointer(&self, generation: &str) {
+            switch_current(
+                &self.paths.current_link,
+                &self.paths.generations_dir.join(generation),
+            )
+            .unwrap();
+        }
+
+        fn marker(&self, path: &Path, contents: &str) {
+            atomic_write_fsynced(path, contents.as_bytes(), 0o600).unwrap();
+        }
+
+        fn clear(&self, paths: [&PathBuf; 4]) {
+            for path in paths {
+                remove_regular_if_exists(path).unwrap();
+            }
+        }
+
+        fn as_split_layout(&self) {
+            self.marker(
+                &self.paths.backend_file,
+                LinuxBackend::DetachedProcess.implementation(),
+            );
+            self.marker(
+                &self.paths.layout_file(),
+                ServiceLayout::SplitCandidateV1.as_str(),
+            );
+            self.marker(&self.paths.rollback_file(), SPLIT_GENERATION);
+            for (index, name) in CONTROL_FILES.iter().enumerate() {
+                self.marker(&self.paths.config_dir.join(name), &format!("split-{index}"));
+            }
+            self.clear([
+                &self.paths.service_unit,
+                &self.paths.link_unit,
+                &self.paths.service_process,
+                &self.paths.link_process,
+            ]);
+            self.pointer(SPLIT_GENERATION);
+        }
+
+        fn as_single_host_layout(&self) {
+            self.marker(
+                &self.paths.backend_file,
+                LinuxBackend::DetachedProcess.implementation(),
+            );
+            self.marker(
+                &self.paths.layout_file(),
+                ServiceLayout::SingleHostV1.as_str(),
+            );
+            for (index, name) in CONTROL_FILES.iter().enumerate() {
+                self.marker(&self.paths.config_dir.join(name), &format!("host-{index}"));
+            }
+            self.clear([
+                &self.paths.rollback_file(),
+                &self.paths.service_unit,
+                &self.paths.link_unit,
+                &self.paths.service_process,
+            ]);
+            self.pointer(HOST_GENERATION);
+        }
+
+        fn artifact_bytes(&self) -> Vec<Option<Vec<u8>>> {
+            artifact_paths(&self.paths)
+                .iter()
+                .map(|path| fs::read(path).ok())
+                .collect()
+        }
+
+        fn current_target(&self) -> PathBuf {
+            fs::read_link(&self.paths.current_link).unwrap()
+        }
+
+        fn split_snapshot(&self) -> Snapshot {
+            Snapshot::capture(
+                &self.paths,
+                LinuxBackend::DetachedProcess,
+                Some(ENROLLED_DEVICE.to_owned()),
+            )
+            .unwrap()
+        }
+
+        fn lease(&self) -> ServiceMutationLease {
+            ServiceMutationLease::acquire(&self.paths.config_dir).unwrap()
+        }
+
+        /// Commit a forward split -> single host Linux migration exactly like
+        /// `activate` does, so `reverse` has the journal and backup it consumes.
+        fn commit_forward_migration(&self, lease: &ServiceMutationLease) {
+            let bytes = serde_json::to_vec(&self.split_snapshot()).unwrap();
+            let opened = executor::open_linux(
+                lease,
+                HOST_GENERATION,
+                SPLIT_GENERATION.to_owned(),
+                HostOwnerMode::SeparateLinuxOwners,
+            )
+            .unwrap();
+            let id = opened.journal.migration_id.clone();
+            atomic_write_fsynced(
+                &migration_journal::linux_backup_path(&self.paths.config_dir, &id),
+                &bytes,
+                0o600,
+            )
+            .unwrap();
+            let mut now = 1_700_000_000_000u64;
+            for step in [
+                MigrationStepKind::Inventory,
+                MigrationStepKind::StageGeneration,
+                MigrationStepKind::StageHostService,
+                MigrationStepKind::VerifyTccAuthorization,
+                MigrationStepKind::CutoverServices,
+                MigrationStepKind::VerifyPostCutover,
+            ] {
+                executor::begin_step(&self.paths.config_dir, lease, &id, step, None, now).unwrap();
+                let detail = (step == MigrationStepKind::Inventory)
+                    .then(|| format!("sha256:{:x}", Sha256::digest(&bytes)));
+                executor::complete_step(&self.paths.config_dir, lease, &id, step, detail, now + 1)
+                    .unwrap();
+                now += 2;
+            }
+            assert_eq!(
+                migration_journal::inspect_resume_state(&self.paths.config_dir).outcome,
+                ResumeOutcome::AlreadyCommitted
+            );
+        }
+
+        /// Isolate the runtime config the reverse migration reads for enrollment.
+        fn isolate_runtime_env(&self, device: &str) -> RuntimeEnvGuard {
+            let guard = RuntimeEnvGuard::new();
+            unsafe {
+                std::env::set_var("HOME", &self.paths.home);
+                std::env::set_var("HERDR_MCP_CONFIG_DIR", &self.paths.config_dir);
+                std::env::set_var("HERDR_SOCKET_PATH", &self.paths.herdr_socket);
+            }
+            let config = Config {
+                edge_device_id: Some(device.to_owned()),
+                ..Config::default()
+            };
+            config
+                .save(&self.paths.config_dir.join("config.json"))
+                .unwrap();
+            guard
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    struct RuntimeEnvGuard {
+        home: Option<std::ffi::OsString>,
+        config_dir: Option<std::ffi::OsString>,
+        socket: Option<std::ffi::OsString>,
+        _lock: crate::test_env::TestEnvGuard,
+    }
+
+    impl RuntimeEnvGuard {
+        fn new() -> Self {
+            let lock = crate::test_env::lock();
+            Self {
+                home: std::env::var_os("HOME"),
+                config_dir: std::env::var_os("HERDR_MCP_CONFIG_DIR"),
+                socket: std::env::var_os("HERDR_SOCKET_PATH"),
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for RuntimeEnvGuard {
+        fn drop(&mut self) {
+            restore_env("HOME", &self.home);
+            restore_env("HERDR_MCP_CONFIG_DIR", &self.config_dir);
+            restore_env("HERDR_SOCKET_PATH", &self.socket);
+        }
+    }
+
+    fn restore_env(name: &str, previous: &Option<std::ffi::OsString>) {
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+
+    fn set_step_detail(
+        journal: &mut MigrationJournal,
+        step: MigrationStepKind,
+        detail: Option<String>,
+    ) {
+        journal
+            .steps
+            .iter_mut()
+            .find(|record| record.step == step)
+            .unwrap()
+            .detail = detail;
+    }
+
+    /// user pre-cutover rollback | Given split service artifacts, a captured
+    /// backup, and artifacts partially rewritten by an aborted cutover | When
+    /// the snapshot is restored | Then every artifact, the generation pointer,
+    /// and the stale process record return to the captured split state, and a
+    /// generation whose bytes no longer match the backup is refused.
+    #[test]
+    fn snapshot_restore_returns_split_artifacts_and_the_generation_pointer() {
+        let fixture = Fixture::new("snapshot");
+        fixture.as_split_layout();
+        let expected = fixture.artifact_bytes();
+        let snapshot = fixture.split_snapshot();
+        assert_eq!(snapshot.generation(), Some(SPLIT_GENERATION));
+
+        fixture.pointer(HOST_GENERATION);
+        fixture.marker(
+            &fixture.paths.layout_file(),
+            ServiceLayout::SingleHostV1.as_str(),
+        );
+        fixture.marker(
+            &fixture.paths.config_dir.join("runtime-control.json"),
+            "host-control",
+        );
+        fixture.marker(
+            &fixture.paths.service_process,
+            "{\"schema\":1,\"kind\":\"service\",\"pid\":2000000000,\"start_time\":1}",
+        );
+        fs::remove_file(fixture.paths.config_dir.join("runtime-status.json")).unwrap();
+
+        let mut verified = false;
+        snapshot
+            .restore(&fixture.paths, LinuxBackend::DetachedProcess, || {
+                verified = true;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(verified, "the restore verification callback must run");
+        assert_eq!(fixture.artifact_bytes(), expected);
+        assert_eq!(
+            fixture.current_target(),
+            Path::new("generations").join(SPLIT_GENERATION)
+        );
+        assert!(
+            !fixture.paths.service_process.exists(),
+            "stale process records are never restored byte for byte"
+        );
+
+        fs::write(
+            fixture
+                .paths
+                .generations_dir
+                .join(SPLIT_GENERATION)
+                .join("herdr-mcp"),
+            b"tampered",
+        )
+        .unwrap();
+        let error = snapshot
+            .restore(&fixture.paths, LinuxBackend::DetachedProcess, || Ok(()))
+            .unwrap_err();
+        assert!(error.contains("no longer matches the backup"), "{error}");
+
+        // Unit slots are restored from the backup too, even though the split
+        // detached layout itself never writes a systemd unit.
+        fs::write(
+            fixture
+                .paths
+                .generations_dir
+                .join(SPLIT_GENERATION)
+                .join("herdr-mcp"),
+            b"split-binary",
+        )
+        .unwrap();
+        let units = Snapshot {
+            current: Some(PathBuf::from(format!("generations/{SPLIT_GENERATION}"))),
+            generation_sha256: Some(file_sha256(&fixture.paths.current_binary).unwrap()),
+            service_active: false,
+            link_active: false,
+            service_enabled: true,
+            link_enabled: false,
+            enrolled_device: None,
+            files: vec![
+                Some(LinuxBackend::DetachedProcess.implementation().to_owned()),
+                Some(ServiceLayout::SplitCandidateV1.as_str().to_owned()),
+                None,
+                Some("[Unit]\nDescription=split server\n".to_owned()),
+                Some("[Unit]\nDescription=split link\n".to_owned()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+        };
+        units
+            .restore(&fixture.paths, LinuxBackend::DetachedProcess, || Ok(()))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&fixture.paths.service_unit).unwrap(),
+            "[Unit]\nDescription=split server\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&fixture.paths.link_unit).unwrap(),
+            "[Unit]\nDescription=split link\n"
+        );
+    }
+
+    /// user backup integrity | Given a journal and its backup file | When the
+    /// backup bytes, the recorded sha256, or the recorded previous generation
+    /// stop matching | Then the backup is refused instead of being restored.
+    #[test]
+    fn migration_backup_identity_is_verified_before_restore() {
+        let fixture = Fixture::new("backup");
+        fixture.as_split_layout();
+        let lease = fixture.lease();
+        let bytes = serde_json::to_vec(&fixture.split_snapshot()).unwrap();
+        let opened = executor::open_linux(
+            &lease,
+            HOST_GENERATION,
+            SPLIT_GENERATION.to_owned(),
+            HostOwnerMode::SeparateLinuxOwners,
+        )
+        .unwrap();
+        let path = migration_journal::linux_backup_path(
+            &fixture.paths.config_dir,
+            &opened.journal.migration_id,
+        );
+        atomic_write_fsynced(&path, &bytes, 0o600).unwrap();
+        let sha = format!("sha256:{:x}", Sha256::digest(&bytes));
+        let mut journal = opened.journal;
+
+        set_step_detail(
+            &mut journal,
+            MigrationStepKind::Inventory,
+            Some(sha.clone()),
+        );
+        assert!(backup(&fixture.paths, &journal).is_ok());
+
+        set_step_detail(
+            &mut journal,
+            MigrationStepKind::Inventory,
+            Some("sha256:00".to_owned()),
+        );
+        assert!(
+            backup(&fixture.paths, &journal)
+                .err()
+                .unwrap()
+                .contains("identity does not match the journal")
+        );
+
+        set_step_detail(&mut journal, MigrationStepKind::Inventory, Some(sha));
+        journal.rollback.previous_generation = HOST_GENERATION.to_owned();
+        assert!(
+            backup(&fixture.paths, &journal)
+                .err()
+                .unwrap()
+                .contains("identity does not match the journal")
+        );
+
+        journal.rollback.previous_generation = SPLIT_GENERATION.to_owned();
+        let tampered = String::from_utf8(bytes)
+            .unwrap()
+            .replace("\"service_active\":false", "\"service_active\":true");
+        atomic_write_fsynced(&path, tampered.as_bytes(), 0o600).unwrap();
+        assert!(
+            backup(&fixture.paths, &journal)
+                .err()
+                .unwrap()
+                .contains("identity does not match the journal")
+        );
+    }
+
+    /// user failed cutover | Given a split install migrated to a single host
+    /// | When the cutover fails before commit or after commit | Then an
+    /// uncommitted failure restores the split topology and marks the journal
+    /// rolled_back, while a committed failure is returned untouched.
+    #[test]
+    fn cutover_failure_restores_split_topology_and_commit_is_not_rolled_back() {
+        let fixture = Fixture::new("cutover");
+        fixture.as_split_layout();
+        let lease = fixture.lease();
+        let expected = fixture.artifact_bytes();
+        let before = fixture.split_snapshot();
+
+        let error = cutover(
+            &fixture.paths,
+            &lease,
+            &before,
+            HOST_GENERATION,
+            HostOwnerMode::SeparateLinuxOwners,
+            || {
+                switch_current(
+                    &fixture.paths.current_link,
+                    &fixture.paths.generations_dir.join(HOST_GENERATION),
+                )?;
+                atomic_write_fsynced(
+                    &fixture.paths.layout_file(),
+                    ServiceLayout::SingleHostV1.as_str().as_bytes(),
+                    0o600,
+                )?;
+                atomic_write_fsynced(
+                    &fixture.paths.service_unit,
+                    b"[Service]\nExecStart=host run\n",
+                    0o600,
+                )?;
+                Err::<(), String>("simulated Linux host startup failure".to_owned())
+            },
+        )
+        .unwrap_err();
+
+        assert!(
+            error.contains("simulated Linux host startup failure"),
+            "{error}"
+        );
+        assert!(
+            error.contains("restored prior Linux owner topology"),
+            "{error}"
+        );
+        assert_eq!(fixture.artifact_bytes(), expected);
+        assert_eq!(
+            fixture.current_target(),
+            Path::new("generations").join(SPLIT_GENERATION)
+        );
+        assert_eq!(
+            migration_journal::inspect_resume_state(&fixture.paths.config_dir).outcome,
+            ResumeOutcome::RolledBack
+        );
+
+        let before = fixture.split_snapshot();
+        let error = cutover(
+            &fixture.paths,
+            &lease,
+            &before,
+            HOST_GENERATION,
+            HostOwnerMode::SeparateLinuxOwners,
+            || {
+                let id = migration_journal::inspect_resume_state(&fixture.paths.config_dir)
+                    .journal
+                    .ok_or_else(|| "active Linux migration journal is missing".to_owned())?
+                    .journal
+                    .migration_id;
+                executor::complete_step(
+                    &fixture.paths.config_dir,
+                    &lease,
+                    &id,
+                    MigrationStepKind::CutoverServices,
+                    None,
+                    unix_now_ms(),
+                )?;
+                executor::begin_step(
+                    &fixture.paths.config_dir,
+                    &lease,
+                    &id,
+                    MigrationStepKind::VerifyPostCutover,
+                    None,
+                    unix_now_ms(),
+                )?;
+                executor::complete_step(
+                    &fixture.paths.config_dir,
+                    &lease,
+                    &id,
+                    MigrationStepKind::VerifyPostCutover,
+                    None,
+                    unix_now_ms(),
+                )?;
+                switch_current(
+                    &fixture.paths.current_link,
+                    &fixture.paths.generations_dir.join(HOST_GENERATION),
+                )?;
+                atomic_write_fsynced(
+                    &fixture.paths.layout_file(),
+                    ServiceLayout::SingleHostV1.as_str().as_bytes(),
+                    0o600,
+                )?;
+                Err::<(), String>("simulated post-commit verification failure".to_owned())
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(error, "simulated post-commit verification failure");
+        assert_eq!(
+            installed_layout(&fixture.paths).unwrap(),
+            ServiceLayout::SingleHostV1
+        );
+        assert_eq!(
+            fixture.current_target(),
+            Path::new("generations").join(HOST_GENERATION)
+        );
+        assert_eq!(
+            migration_journal::inspect_resume_state(&fixture.paths.config_dir).outcome,
+            ResumeOutcome::AlreadyCommitted
+        );
+    }
+
+    /// user explicit split restore | Given a committed Linux split -> single
+    /// host migration | When the operator runs `--restore-split` | Then the
+    /// split topology and generation pointer return, and a second reverse is
+    /// refused because the install is no longer single host.
+    #[test]
+    fn reverse_restores_the_split_topology_only_with_a_committed_cutover() {
+        let fixture = Fixture::new("reverse");
+        fixture.as_split_layout();
+        let lease = fixture.lease();
+
+        fixture.as_single_host_layout();
+        let error = reverse(&fixture.paths, &lease).unwrap_err();
+        assert!(
+            error.contains("no committed Linux split-to-host migration to reverse"),
+            "{error}"
+        );
+
+        fixture.as_split_layout();
+        let expected = fixture.artifact_bytes();
+        fixture.commit_forward_migration(&lease);
+        fixture.as_single_host_layout();
+        let _env = fixture.isolate_runtime_env(ENROLLED_DEVICE);
+
+        reverse(&fixture.paths, &lease).unwrap();
+
+        assert_eq!(
+            installed_layout(&fixture.paths).unwrap(),
+            ServiceLayout::SplitCandidateV1
+        );
+        assert_eq!(
+            fixture.current_target(),
+            Path::new("generations").join(SPLIT_GENERATION)
+        );
+        assert_eq!(fixture.artifact_bytes(), expected);
+        let reversed = migration_journal::executor::latest_linux_cutover(&fixture.paths.config_dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reversed.from_mode, HostOwnerMode::SingleHost);
+        assert_eq!(reversed.to_mode, HostOwnerMode::SeparateLinuxOwners);
+        assert!(reversed.cutover_committed);
+
+        let error = reverse(&fixture.paths, &lease).unwrap_err();
+        assert!(
+            error.contains("requires an installed Linux single host"),
+            "{error}"
+        );
+    }
+
+    /// user stale enrollment | Given a committed cutover whose backup was
+    /// captured for one device | When the installed enrollment changed | Then
+    /// `--restore-split` is refused before any artifact is mutated.
+    #[test]
+    fn reverse_refuses_a_stale_enrollment_before_mutating() {
+        let fixture = Fixture::new("reverse-enrollment");
+        fixture.as_split_layout();
+        let lease = fixture.lease();
+        fixture.commit_forward_migration(&lease);
+        fixture.as_single_host_layout();
+        let expected = fixture.artifact_bytes();
+        let _env = fixture.isolate_runtime_env(OTHER_DEVICE);
+
+        let error = reverse(&fixture.paths, &lease).unwrap_err();
+        assert!(
+            error.contains("Linux enrollment changed since cutover"),
+            "{error}"
+        );
+        assert_eq!(fixture.artifact_bytes(), expected);
+        assert_eq!(
+            installed_layout(&fixture.paths).unwrap(),
+            ServiceLayout::SingleHostV1
+        );
+    }
+
+    /// user interrupted cutover recovery | Given an unreadable migration
+    /// journal | When recovery runs | Then it fails closed and mutates nothing.
+    #[test]
+    fn interrupted_recovery_fails_closed_on_an_unreadable_journal() {
+        let fixture = Fixture::new("recovery");
+        fixture.as_split_layout();
+        let lease = fixture.lease();
+        let expected = fixture.artifact_bytes();
+        let migration_dir = fixture.paths.config_dir.join("migration");
+        fs::create_dir_all(&migration_dir).unwrap();
+        fs::write(migration_dir.join("active-journal.json"), b"{corrupt").unwrap();
+
+        let error = recover_interrupted(&fixture.paths, &lease).unwrap_err();
+        assert!(error.contains("unreadable"), "{error}");
+        assert_eq!(fixture.artifact_bytes(), expected);
+    }
+}
