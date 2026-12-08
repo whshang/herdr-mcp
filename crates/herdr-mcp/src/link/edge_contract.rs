@@ -362,9 +362,7 @@ mod tests {
     /// qualified Relay route can defer the contract fence to the hello.
     #[test]
     fn refused_edge_connection_is_transport_unavailable() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let port: u16 = 1;
 
         let error = fetch_health_body(&format!("http://127.0.0.1:{port}/health"))
             .expect_err("a refused connection must fail the probe");

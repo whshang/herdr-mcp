@@ -542,9 +542,12 @@ fn build_loopback_client() -> Result<reqwest::blocking::Client, String> {
 }
 
 fn build_edge_client() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
+    let builder = reqwest::blocking::Client::builder()
         .timeout(EDGE_TIMEOUT)
-        .redirect(Policy::none())
+        .redirect(Policy::none());
+    #[cfg(all(test, windows))]
+    let builder = builder.no_proxy();
+    builder
         .build()
         .map_err(|error| format!("cannot create shim Edge HTTP client: {error}"))
 }
@@ -3880,9 +3883,7 @@ mod tests {
     #[test]
     fn transport_outcomes_and_upstream_jsonrpc_envelope_validation() {
         // 1. Definite not_delivered: refused connection on closed port.
-        let unused = TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed_port = unused.local_addr().unwrap().port();
-        drop(unused);
+        let closed_port: u16 = 1;
 
         let loopback_client = build_loopback_client().unwrap();
         let edge_client = build_edge_client().unwrap();
@@ -4102,6 +4103,7 @@ mod tests {
     fn read_http_request_and_body(
         stream: &mut std::net::TcpStream,
     ) -> Option<(Vec<String>, Vec<u8>)> {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let mut reader = BufReader::new(stream.try_clone().ok()?);
         let mut headers = Vec::new();
         let mut content_length = 0usize;
@@ -5239,10 +5241,7 @@ mod tests {
         });
 
         // Closed port for TCP connect refused test.
-        let closed_port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let closed_port: u16 = 1;
 
         // Remote peer fake tailnet listener (instance B).
         let mode_srv = Arc::clone(&peer_mode);
@@ -5527,7 +5526,7 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(r3["result"]["via"], json!("edge-fallback"));
+        assert_eq!(r3["result"]["via"], json!("edge-fallback"), "r3={r3}");
 
         // 4) Peer identity mismatch (herdr_device_id) -> Edge fallback.
         *peer_mode.lock().unwrap() = PeerMode::WrongDeviceId;

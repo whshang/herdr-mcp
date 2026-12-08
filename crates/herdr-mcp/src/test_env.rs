@@ -442,6 +442,11 @@ impl TempUnixSocketGuard {
             "test unix socket path exceeds the SUN_LEN budget: {}",
             path.display()
         );
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
         Self {
             path,
             remove_dir: false,
@@ -632,7 +637,9 @@ mod tests {
 
     fn short_temp_path(name: &str) -> PathBuf {
         // `/tmp` keeps sockets below SUN_LEN, exactly like the real fixtures.
-        std::env::temp_dir().join(format!(
+        let dir = std::env::temp_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join(format!(
             "herdr-guard-{}-{}-{name}.sock",
             std::process::id(),
             std::time::SystemTime::now()

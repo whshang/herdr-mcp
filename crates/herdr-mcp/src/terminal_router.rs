@@ -2428,7 +2428,7 @@ pub(crate) fn terminal_readonly_call_with_core_and_deadline(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn terminal_readonly_call_with_builtins(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
