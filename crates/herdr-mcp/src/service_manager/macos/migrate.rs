@@ -16,7 +16,7 @@ use crate::migration_journal::{
     self, MigrationJournalSummary, ResumeOutcome, executor,
     preflight::{self, PreflightInventory},
 };
-use crate::single_host::{MigrationStepKind, SingleHostLiveProbes};
+use crate::single_host::{MigrationStepKind, RollbackMarkers, SingleHostLiveProbes};
 use crate::tcc_auth::{self, TCC_REAUTH_NEXT_STEP, TccUpdateGateDecision};
 
 const BROKER_RETENTION_STATE: &str = "retained_compatibility";
@@ -398,6 +398,47 @@ fn capture_four_process_backup(
 
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Public (evidence) projection of `journal.rollback`. The journal itself keeps
+/// real backup paths because rollback must restore them; evidence is a
+/// shareable record, so it carries only presence, a controlled file name inside
+/// the managed backup directory, and the backup's SHA-256.
+fn public_rollback_backups(paths: &ServicePaths, rollback: &RollbackMarkers) -> Value {
+    json!({
+        "previous_generation": rollback.previous_generation,
+        "previous_owner_mode": rollback.previous_owner_mode,
+        "previous_broker_revision": rollback.previous_broker_revision,
+        "reauthorization_may_be_required": rollback.reauthorization_may_be_required,
+        "legacy_four_process_restore_allowed": rollback.legacy_four_process_restore_allowed,
+        "previous_server_plist_backup": public_backup_ref(paths, rollback.previous_server_plist_backup.as_deref()),
+        "previous_link_plist_backup": public_backup_ref(paths, rollback.previous_link_plist_backup.as_deref()),
+        "previous_supervisor_plist_backup": public_backup_ref(paths, rollback.previous_supervisor_plist_backup.as_deref()),
+    })
+}
+
+/// One evidence backup reference: `null` when absent, otherwise the bare file
+/// name plus the SHA-256 of its bytes. Never the absolute path. Only a file
+/// directly inside the managed backup directory is hashed.
+fn public_backup_ref(paths: &ServicePaths, backup: Option<&str>) -> Value {
+    let Some(backup) = backup else {
+        return Value::Null;
+    };
+    let path = PathBuf::from(backup);
+    let sha256 = if path.parent() == Some(paths.backups_dir.as_path()) {
+        read_optional_bounded(&path, 256 * 1024)
+            .ok()
+            .flatten()
+            .map(|bytes| Value::String(sha256_hex(&bytes)))
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    json!({
+        "present": true,
+        "file_name": path.file_name().map(|name| name.to_string_lossy().into_owned()),
+        "sha256": sha256,
+    })
 }
 
 fn verify_inventory_matches_backup(
@@ -1181,7 +1222,9 @@ pub(super) fn execute_host_migration(
         "plist_hashes_before": backup.plist_hashes_before,
         "plist_hashes_after": plist_hashes_after,
         "phase_durations_ms": phase_durations_ms,
-        "rollback_backups": journal_after.as_ref().map(|j| &j.rollback),
+        "rollback_backups": journal_after
+            .as_ref()
+            .map(|j| public_rollback_backups(paths, &j.rollback)),
         "single_host_health": health.get("single_host"),
         "post_commit_cleanup_ok": cleanup_res.is_ok(),
         "post_commit_cleanup_error": cleanup_res.as_ref().err(),
@@ -1784,6 +1827,67 @@ mod tests {
         let evidence_path = PathBuf::from(apply_json["evidence_path"].as_str().unwrap());
         let evidence_text = fs::read_to_string(&evidence_path).unwrap();
         assert!(!evidence_text.contains("isolated-link-token"));
+        // Evidence is a shareable record: no absolute backup paths, no home
+        // directory, no credential fields.
+        assert!(!evidence_text.contains("/Users/"));
+        assert!(!evidence_text.contains(&fx.paths.home.to_string_lossy().into_owned()));
+        assert!(!evidence_text.contains(&fx.config.to_string_lossy().into_owned()));
+        for forbidden in [
+            "HERDR_MCP_TOKEN",
+            "HERDR_LINK_TOKEN",
+            "token",
+            "credential",
+            "secret",
+        ] {
+            assert!(
+                !evidence_text
+                    .to_lowercase()
+                    .contains(&forbidden.to_lowercase()),
+                "evidence must not mention {forbidden}"
+            );
+        }
+        let evidence: Value = serde_json::from_str(&evidence_text).unwrap();
+        let backups = &evidence["rollback_backups"];
+        let journal = migration_journal::inspect_resume_state(&fx.config)
+            .journal
+            .unwrap()
+            .journal;
+        assert_eq!(
+            backups["previous_generation"],
+            json!(journal.rollback.previous_generation)
+        );
+        for (key, journal_path) in [
+            (
+                "previous_server_plist_backup",
+                journal.rollback.previous_server_plist_backup.clone(),
+            ),
+            (
+                "previous_link_plist_backup",
+                journal.rollback.previous_link_plist_backup.clone(),
+            ),
+            (
+                "previous_supervisor_plist_backup",
+                journal.rollback.previous_supervisor_plist_backup.clone(),
+            ),
+        ] {
+            let entry = &backups[key];
+            assert_eq!(entry["present"], json!(true), "{key} must report presence");
+            let file_name = entry["file_name"].as_str().unwrap();
+            assert!(
+                !file_name.contains('/'),
+                "{key} must expose only a bare file name: {file_name}"
+            );
+            let sha256 = entry["sha256"].as_str().unwrap();
+            assert_eq!(sha256.len(), 64, "{key} must carry a sha256 digest");
+            assert!(sha256.chars().all(|c| c.is_ascii_hexdigit()));
+            // The journal itself keeps the real path rollback needs.
+            let journal_path = journal_path.unwrap();
+            assert_eq!(
+                PathBuf::from(&journal_path),
+                fx.paths.backups_dir.join(file_name)
+            );
+            assert_eq!(sha256, sha256_hex(&fs::read(&journal_path).unwrap()));
+        }
 
         let migration_id = apply_json["migration_id"].as_str().unwrap();
         let lease = ServiceMutationLease::acquire(&fx.config).unwrap();
