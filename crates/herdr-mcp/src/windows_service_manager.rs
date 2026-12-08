@@ -331,7 +331,7 @@ pub fn reconcile_link() -> Result<(), String> {
 
     let was_enabled = link_enabled(&paths)?;
     set_link_enabled(&paths, true)?;
-    if let Err(error) = restart_host(&paths) {
+    if let Err(error) = start_link(&paths) {
         if !was_enabled {
             set_link_enabled(&paths, false).ok();
         }
@@ -398,7 +398,7 @@ fn install() -> Result<(), String> {
         executor::begin_step(
             &paths.config_dir,
             lease,
-            &journal.migration_id,
+            &journal.journal.migration_id,
             MigrationStepKind::CutoverServices,
             None,
             unix_now_ms(),
@@ -426,7 +426,7 @@ fn install() -> Result<(), String> {
             let _ = executor::fail_step(
                 &paths.config_dir,
                 lease,
-                &journal.migration_id,
+                &journal.journal.migration_id,
                 MigrationStepKind::CutoverServices,
                 "pre-commit activation failed".to_owned(),
                 unix_now_ms(),
@@ -450,7 +450,7 @@ fn install() -> Result<(), String> {
         executor::complete_step(
             &paths.config_dir,
             &lease,
-            &journal.migration_id,
+            &journal.journal.migration_id,
             MigrationStepKind::CutoverServices,
             Some("Windows host owner activated".to_owned()),
             unix_now_ms(),
@@ -458,7 +458,7 @@ fn install() -> Result<(), String> {
         executor::begin_step(
             &paths.config_dir,
             &lease,
-            &journal.migration_id,
+            &journal.journal.migration_id,
             MigrationStepKind::VerifyPostCutover,
             None,
             unix_now_ms(),
@@ -466,7 +466,7 @@ fn install() -> Result<(), String> {
         executor::complete_step(
             &paths.config_dir,
             &lease,
-            &journal.migration_id,
+            &journal.journal.migration_id,
             MigrationStepKind::VerifyPostCutover,
             Some("single host owner verified".to_owned()),
             unix_now_ms(),
@@ -568,11 +568,17 @@ fn restore_windows_migration(
 ) -> Result<(), String> {
     stop_managed_process(&paths.host_process, HOST_KIND).ok();
     restore_artifact_bytes([
-        (&paths.current_generation, &snapshot.current_generation),
-        (&paths.legacy_runtime_process(), &snapshot.runtime_record),
-        (&paths.legacy_link_process(), &snapshot.link_record),
-        (&paths.link_enabled, &snapshot.link_enabled),
-        (&paths.startup_shortcut, &snapshot.startup_shortcut),
+        (
+            paths.current_generation.as_path(),
+            &snapshot.current_generation,
+        ),
+        (
+            paths.legacy_runtime_process().as_path(),
+            &snapshot.runtime_record,
+        ),
+        (paths.legacy_link_process().as_path(), &snapshot.link_record),
+        (paths.link_enabled.as_path(), &snapshot.link_enabled),
+        (paths.startup_shortcut.as_path(), &snapshot.startup_shortcut),
     ])
 }
 
@@ -760,7 +766,7 @@ fn record_herdr_dependency_warning(paths: &WindowsPaths, error: &str) {
     }
 }
 
-fn restart_host(paths: &WindowsPaths) -> Result<(), String> {
+fn start_link(paths: &WindowsPaths) -> Result<(), String> {
     stop_managed_process(&paths.host_process, HOST_KIND)?;
     start_runtime(paths)
 }

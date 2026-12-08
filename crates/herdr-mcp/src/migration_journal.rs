@@ -1,7 +1,8 @@
 #![cfg_attr(not(unix), allow(dead_code))]
 
 //! Durable migration journal executor, preflight inventory, and read-only
-//! doctor projection for the 4-process -> single-host migration (P1-4B).
+//! doctor projection for the 4-process -> single-host migration (P1-4B),
+//! including the Windows split-owner migration.
 //!
 //! Scope & invariants:
 //! - Owns durable journal persistence (`<config_dir>/migration/`), unique
@@ -1153,9 +1154,7 @@ pub(crate) mod preflight {
             HostOwnerMode::Absent => Some("owner_mode_absent"),
             HostOwnerMode::Unknown
             | HostOwnerMode::SeparateLinuxOwners
-            | HostOwnerMode::SeparateWindowsOwners => {
-                Some("owner_mode_unknown")
-            }
+            | HostOwnerMode::SeparateWindowsOwners => Some("owner_mode_unknown"),
         } {
             issues.push(code.to_owned());
         }
