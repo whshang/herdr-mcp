@@ -36,13 +36,13 @@
 - 禁止配置 `HOME` 根目录及其祖先目录、敏感目录，以及 macOS TCC 受保护目录（`Documents`、`Desktop`、`Downloads`）；
 - **15 / 18 个公共工具直接本地可用**：`herdr_methods`、`herdr_inspect`、`herdr_call`、`herdr_fs_read`、`herdr_fs_list`、`herdr_fs_grep`、`herdr_fs_image`、`herdr_fs_write`、`herdr_fs_edit`、`herdr_fs_patch`、`herdr_git`、`herdr_exec`、`herdr_exec_start`、`herdr_exec_read`、`herdr_exec_kill`；
 - 仅面向旧式终端代理生命周期的 3 个工具（`herdr_prompt`、`herdr_since`、`herdr_skill`）会返回 `terminal_runtime_not_configured`；
-- 即使在 `none` 模式下，如果 `terminals.tmux` 或 `terminals.rex` 登记了本地端点，`herdr_call` 仍支持只读 `herdr_mcp.terminal.list`、`herdr_mcp.terminal.read` 和 `herdr_mcp.terminal.search`。
+- 即使在 `none` 模式下，如果 `terminals.tmux` 或 `terminals.rex` 登记了本地端点，`herdr_call` 仍支持只读 `herdr_mcp.terminal.list`、`herdr_mcp.terminal.get`、`herdr_mcp.terminal.read` 和 `herdr_mcp.terminal.search`。
 
 ## 提供商中立入口：`herdr_mcp.terminal.*`
 
 所有终端渠道共用一套以动词和显式目标前缀为核心的统一路由器，位于 `herdr_mcp.terminal.*` 命名空间：
 
-- **只读动词**：`herdr_mcp.terminal.list`、`herdr_mcp.terminal.read`、`herdr_mcp.terminal.search`（跨端点聚合共享 `15` 秒总截止时间，单端点故障降级为部分结果，单目标调用失败关闭）；
+- **只读动词**：`herdr_mcp.terminal.list`、`herdr_mcp.terminal.get`、`herdr_mcp.terminal.read`、`herdr_mcp.terminal.search`（跨端点聚合共享 `15` 秒总截止时间，单端点故障降级为部分结果，单目标调用失败关闭；`terminal.get` 只返回单个目标的元数据与代际，不读正文）；
 - **带回执写入动词**：`herdr_mcp.terminal.run`、`herdr_mcp.terminal.send`、`herdr_mcp.terminal.keys`、`herdr_mcp.terminal.kill`；
 - **显式目标前缀**：`core:<address>`、`tui:<w:p>`、`rex:<session>/<block>`、`tmux:%<pane>` 或 `tmux:<session>:<window>.<pane>`；
 - **代际绑定引用**：`core_ref_v1|*`、`tui_ref_v1|*`、`rex_ref_v1|*`、`tmux_ref_v1|*`，在写入前验证端点身份与代际，避免重启或重建后误写入旧窗格；
@@ -53,7 +53,7 @@
 
 能力取决于目标渠道本身的协议与回执证明。未具备可靠回执的写入动词一律拒绝（`write_refused`），绝不假装等价：
 
-| 终端渠道 | 目标前缀 / 登记方式 | `list` / `read` / `search` | `run` | `send` | `keys` | `kill` |
+| 终端渠道 | 目标前缀 / 登记方式 | `list` / `get` / `read` / `search` | `run` | `send` | `keys` | `kill` |
 | --- | --- | --- | --- | --- | --- | --- |
 | **Herdr App / `herdr-core` (`hc`)** | `core:<address>`（内置 Core socket 自动发现） | 支持 | 支持（显式 `argv` 与 `cwd`，写创建回执） | 支持（仅限本 runtime 经 `terminal.run` 创建且带创建回执的终端，否则 `creation_receipt_missing`；且需带 `if` 条件） | 支持（仅限带创建回执的受管终端；提交键需 `allow_submit: true`，中断键需 `allow_interrupt: true`） | 支持（仅限带创建回执的受管终端；仅本机回环，需 `client_request_id`） |
 | **Herdr TUI** | `tui:<w:p>`（内置 `herdr.sock`） | 支持 | `write_refused` | `write_refused` | `write_refused` | `write_refused` |
@@ -95,7 +95,7 @@
 远程与 Edge 调用方准入规则：
 
 - **本机回环调用方**：对 `herdr_mcp.terminal.*` 全部已支持动词默认放行；
-- **非回环 / Edge 转发的只读调用**（`terminal.list`、`terminal.read`、`terminal.search`）：必须匹配 `terminals.remote_read_allowlist`；该字段默认为空，未配置时一律以 `local_loopback_required` 拒绝；
+- **非回环 / Edge 转发的只读调用**（`terminal.list`、`terminal.get`、`terminal.read`、`terminal.search`）：必须匹配 `terminals.remote_read_allowlist`；该字段默认为空，未配置时一律以 `local_loopback_required` 拒绝；
 - **Edge 转发的可写调用**：允许调用带创建回执门禁的 `terminal.run`、`terminal.send`、`terminal.keys`；`terminal.kill` 始终仅限本机回环调用；
 - **显式 Core 观测路径**：`herdr_mcp.core.status`、`herdr_mcp.core.terminals.list`、`herdr_mcp.core.terminals.get` 与 `herdr_mcp.core.terminals.read` 可由 Edge 调用方免 `remote_read_allowlist` 执行只读观测；
 - **`none` 模式与写动词**：当 `runtime.backend` 为 `none` 时，`terminal.run`、`terminal.send`、`terminal.keys`、`terminal.kill` 返回 `terminal_runtime_not_configured`，而已登记 `tmux` / `rex` 端点的只读查询仍可正常执行。

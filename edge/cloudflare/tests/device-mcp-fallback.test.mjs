@@ -232,7 +232,7 @@ test("user reads same-device and peer same-registry devices with a device creden
   assert.equal(h.forwarded[2].payload.executionFence.authorization, "active");
   assert.equal(h.forwarded[2].payload.executionFence.scheduling, "enabled");
 
-  for (const method of ["herdr_mcp.terminal.list", "herdr_mcp.terminal.read", "herdr_mcp.terminal.search"]) {
+  for (const method of ["herdr_mcp.terminal.list", "herdr_mcp.terminal.get", "herdr_mcp.terminal.read", "herdr_mcp.terminal.search"]) {
     const before = h.forwarded.length;
     const res = await deviceCallJson(h.env, deviceA, 104, "herdr_call", {
       device: deviceB.device_id,

@@ -79,6 +79,7 @@ const REX_FANOUT_MAX_THREADS: usize = 8;
 fn capabilities_json() -> Value {
     json!({
         "list": "supported",
+        "get": "supported",
         "read": "supported",
         "search": "supported",
         "send_keys": "unsupported",
@@ -148,9 +149,6 @@ impl TerminalVerbDescriptor {
 /// Single authoritative static verb matrix shared by `terminal.list`
 /// (`providers[].capabilities` & `delivery_state_max`), `herdr_methods`
 /// (`delivery_state_max`), and `herdr_inspect` (`terminal_providers`).
-///
-/// `get` is declared only by the built-in PTY provider, so every other provider
-/// uses `Undeclared` to keep its capability surface byte-identical to before.
 const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
     TerminalVerbDescriptor {
         verb: "list",
@@ -227,10 +225,10 @@ const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
     TerminalVerbDescriptor {
         verb: "get",
         method: TERMINAL_GET_METHOD,
-        core: VerbSupport::Undeclared,
-        tui: VerbSupport::Undeclared,
-        tmux: VerbSupport::Undeclared,
-        rex: VerbSupport::Undeclared,
+        core: VerbSupport::Read,
+        tui: VerbSupport::Read,
+        tmux: VerbSupport::Read,
+        rex: VerbSupport::Read,
         pty: VerbSupport::Read,
     },
 ];
@@ -853,6 +851,9 @@ pub(crate) fn admit_remote_terminal_read_request(
     params: &Value,
 ) -> Result<(), Value> {
     if !crate::progressive_skills::is_terminal_readonly_method(method) {
+        return Err(terminal_remote_caller_refusal(method));
+    }
+    if pty_terminal::selected(params) {
         return Err(terminal_remote_caller_refusal(method));
     }
     if allowlist.is_empty() {
@@ -1979,6 +1980,29 @@ pub(crate) fn terminal_readonly_call_with_access_and_deadline(
     params: &Value,
     deadline: Instant,
 ) -> Value {
+    terminal_readonly_call_with_access_and_options(
+        terminals,
+        core_config,
+        tui_config,
+        access,
+        method,
+        params,
+        deadline,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn terminal_readonly_call_with_access_and_options(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
+    access: TerminalReadAccess<'_>,
+    method: &str,
+    params: &Value,
+    deadline: Instant,
+    tmux_bin_override: Option<&std::path::Path>,
+) -> Value {
     let projected_terminals;
     let (effective_terminals, effective_core, effective_tui) = match access {
         TerminalReadAccess::LoopbackUnrestricted => (terminals, core_config, tui_config),
@@ -2010,6 +2034,16 @@ pub(crate) fn terminal_readonly_call_with_access_and_deadline(
             access,
             params,
             deadline,
+        ),
+        TERMINAL_GET_METHOD => handle_get_with_options(
+            effective_terminals,
+            effective_core,
+            effective_tui,
+            access,
+            TERMINAL_GET_METHOD,
+            params,
+            deadline,
+            tmux_bin_override,
         ),
         TERMINAL_READ_METHOD => handle_read(
             effective_terminals,
@@ -2116,7 +2150,32 @@ pub(crate) fn terminal_readonly_get_for_cli(
     deadline: Instant,
     tmux_bin_override: Option<&std::path::Path>,
 ) -> Value {
-    let method = crate::progressive_skills::CORE_TERMINALS_GET_METHOD;
+    handle_get_with_options(
+        terminals,
+        core_config,
+        tui_config,
+        TerminalReadAccess::LoopbackUnrestricted,
+        crate::progressive_skills::CORE_TERMINALS_GET_METHOD,
+        params,
+        deadline,
+        tmux_bin_override,
+    )
+}
+
+/// Shared single-target metadata (`get`) implementation for the legacy
+/// `herdr_mcp.core.terminals.get` CLI entrypoint and the unified
+/// `herdr_mcp.terminal.get` verb.
+#[allow(clippy::too_many_arguments)]
+fn handle_get_with_options(
+    terminals: &TerminalsConfig,
+    core_config: &CoreEndpointConfig,
+    tui_config: &TuiEndpointConfig,
+    access: TerminalReadAccess<'_>,
+    method: &str,
+    params: &Value,
+    deadline: Instant,
+    tmux_bin_override: Option<&std::path::Path>,
+) -> Value {
     let object = match validate_params_object(
         params,
         &[
@@ -2158,6 +2217,13 @@ pub(crate) fn terminal_readonly_get_for_cli(
                     Ok(resolved) => resolved,
                     Err(err) => return err.into_json(method),
                 };
+            if !access.allows_object(CORE_BUILTIN_ALIAS, &resolved.record.address) {
+                return remote_object_not_allowed_json(
+                    method,
+                    CORE_BUILTIN_ALIAS,
+                    &resolved.record.address,
+                );
+            }
             let mut projected = resolved.record.to_list_json(&resolved.info);
             if let Some(obj) = projected.as_object_mut() {
                 obj.insert("ok".to_owned(), json!(true));
@@ -2181,7 +2247,12 @@ pub(crate) fn terminal_readonly_get_for_cli(
             }
             projected
         }
-        SingleRoute::Pty => pty_get(method, params),
+        SingleRoute::Pty => {
+            if access != TerminalReadAccess::LoopbackUnrestricted {
+                return terminal_remote_caller_refusal(method);
+            }
+            pty_get(method, params)
+        }
         SingleRoute::Tui => {
             let socket_path = match tui_config {
                 TuiEndpointConfig::Configured(path) => path.as_path(),
@@ -2201,6 +2272,13 @@ pub(crate) fn terminal_readonly_get_for_cli(
                 Ok(resolved) => resolved,
                 Err(err) => return err.into_json(method),
             };
+            if !access.allows_object(TUI_BUILTIN_ALIAS, &resolved.record.pane_id) {
+                return remote_object_not_allowed_json(
+                    method,
+                    TUI_BUILTIN_ALIAS,
+                    &resolved.record.pane_id,
+                );
+            }
             let mut projected = resolved.record.to_list_json(&resolved.info);
             if let Some(obj) = projected.as_object_mut() {
                 obj.insert("ok".to_owned(), json!(true));
@@ -2232,6 +2310,9 @@ pub(crate) fn terminal_readonly_get_for_cli(
                 Ok(resolved) => resolved,
                 Err(err) => return err.into_json(method),
             };
+            if !access.allows_object(&probe.alias, &pane.pane_id) {
+                return remote_object_not_allowed_json(method, &probe.alias, &pane.pane_id);
+            }
             let mut projected = pane.to_json(&probe);
             if let Some(obj) = projected.as_object_mut() {
                 obj.insert("ok".to_owned(), json!(true));
@@ -2250,7 +2331,7 @@ pub(crate) fn terminal_readonly_get_for_cli(
             projected
         }
         SingleRoute::Rex(alias) => {
-            let (_alias, endpoint, rex_params) =
+            let (resolved_alias, endpoint, rex_params) =
                 match resolve_rex_single_endpoint(method, terminals, object, &alias) {
                     Ok(resolved) => resolved,
                     Err(err_json) => return err_json,
@@ -2269,7 +2350,13 @@ pub(crate) fn terminal_readonly_get_for_cli(
                 response["deadline_exceeded"] = json!(true);
                 return response;
             }
-            run_rex_get_single(method, endpoint, rex_params, budget)
+            run_rex_get_single(
+                method,
+                endpoint,
+                rex_params,
+                budget,
+                access.explicit_objects_for(&resolved_alias).cloned(),
+            )
         }
     }
 }
@@ -2903,10 +2990,11 @@ fn run_rex_get_single(
     endpoint: RexEndpoint,
     params: Value,
     budget: Duration,
+    allowed_objects: Option<BTreeSet<String>>,
 ) -> Value {
     #[cfg(not(unix))]
     {
-        let _ = (endpoint, params, budget, method);
+        let _ = (endpoint, params, budget, method, allowed_objects);
         return rex_unsupported_json();
     }
     #[cfg(unix)]
@@ -2933,7 +3021,12 @@ fn run_rex_get_single(
                     ));
                 }
             };
-            runtime.block_on(rex_terminal::get_single_block(&endpoint, &params, budget))
+            runtime.block_on(rex_terminal::get_single_block(
+                &endpoint,
+                &params,
+                budget,
+                allowed_objects.as_ref(),
+            ))
         });
         let grace = deadline + Duration::from_secs(2);
         let alias_display = endpoint.alias.clone();
@@ -11084,20 +11177,45 @@ mod tests {
         let access = TerminalReadAccess::RemoteAllowlist(&allowlist);
         let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
 
-        // Remote read of B is refused before any WebSocket frame is sent.
+        // Remote read & get of B are refused before any WebSocket frame is sent.
         let frames_before_b = work_server.received.lock().unwrap().len();
-        let refused_b = terminal_readonly_call_with_access_and_deadline(
+        for method in [TERMINAL_READ_METHOD, TERMINAL_GET_METHOD] {
+            let refused_b = terminal_readonly_call_with_access_and_deadline(
+                &terminals,
+                &CoreEndpointConfig::Disabled,
+                &TuiEndpointConfig::Disabled,
+                access,
+                method,
+                &json!({"target": format!("rex:{SESSION_ID}/{BLOCK_B_ID}")}),
+                deadline,
+            );
+            assert_eq!(refused_b["ok"], json!(false), "{method}: {refused_b}");
+            assert_eq!(
+                refused_b["code"],
+                json!("remote_object_not_allowed"),
+                "{method}: {refused_b}"
+            );
+        }
+        assert_eq!(work_server.received.lock().unwrap().len(), frames_before_b);
+
+        // Remote get of A resolves metadata without formatting any block body.
+        let get_a = terminal_readonly_call_with_access_and_deadline(
             &terminals,
             &CoreEndpointConfig::Disabled,
             &TuiEndpointConfig::Disabled,
             access,
-            TERMINAL_READ_METHOD,
-            &json!({"target": format!("rex:{SESSION_ID}/{BLOCK_B_ID}")}),
+            TERMINAL_GET_METHOD,
+            &json!({"target": format!("rex:{SESSION_ID}/{BLOCK_ID}")}),
             deadline,
         );
-        assert_eq!(refused_b["ok"], json!(false), "{refused_b}");
-        assert_eq!(refused_b["code"], json!("remote_object_not_allowed"));
-        assert_eq!(work_server.received.lock().unwrap().len(), frames_before_b);
+        assert_eq!(get_a["ok"], json!(true), "{get_a}");
+        assert_eq!(
+            get_a["canonical"],
+            json!(format!("rex:{SESSION_ID}/{BLOCK_ID}"))
+        );
+        assert!(get_a.get("content").is_none() && get_a.get("text").is_none());
+        assert!(format_blocks.lock().unwrap().is_empty());
+        assert_eq!(secret_server.received.lock().unwrap().len(), 0);
 
         // Remote bare list & bare search (max_panes=1) include only A on `work`,
         // never read B, and never touch `secret_rex`.
@@ -12189,19 +12307,19 @@ mod tests {
         }
         assert_eq!(
             providers[0]["capabilities"],
-            json!({"list": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "rm": "supported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "rm": "supported"})
         );
         assert_eq!(
             providers[1]["capabilities"],
-            json!({"list": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "rm": "unsupported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "rm": "unsupported"})
         );
         assert_eq!(
             providers[2]["capabilities"],
-            json!({"list": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "rm": "unsupported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "rm": "unsupported"})
         );
         assert_eq!(
             providers[3]["capabilities"],
-            json!({"list": "supported", "read": "supported", "search": "supported", "run": "unsupported", "send": "unsupported", "keys": "unsupported", "kill": "unsupported", "rm": "unsupported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "unsupported", "send": "unsupported", "keys": "unsupported", "kill": "unsupported", "rm": "unsupported"})
         );
 
         let listed_terminals = listed["terminals"].as_array().expect("terminals");
@@ -12308,6 +12426,113 @@ mod tests {
         );
         assert!(after_search.2 - before_search.2 > 0, "tmux not searched");
         assert!(after_search.3 - before_search.3 > 0, "rex not searched");
+
+        // 4. R15-Parity slice 1: `terminal.get` resolves one target's metadata
+        // on all four providers and never reads a body.
+        let pick = |kind: &str| -> Value {
+            listed_terminals
+                .iter()
+                .find(|t| {
+                    t["backend_kind"] == json!(kind)
+                        && (kind != "rex" || t["is_terminal"] == json!(true))
+                })
+                .unwrap_or_else(|| panic!("missing {kind} entry: {listed}"))
+                .clone()
+        };
+        for (idx, entry) in [pick("core"), pick("tui"), pick("tmux"), pick("rex")]
+            .iter()
+            .enumerate()
+        {
+            let tui_reads_before = fx.tui.read_rpc_count();
+            let target = entry["target"].as_str().expect("target");
+            let before = fx.counts();
+            let got = terminal_readonly_call_with_access_and_options(
+                &terminals,
+                &fx.core_cfg,
+                &fx.tui_cfg,
+                TerminalReadAccess::LoopbackUnrestricted,
+                crate::progressive_skills::TERMINAL_GET_METHOD,
+                &json!({"target": target}),
+                Instant::now() + TERMINAL_OVERALL_DEADLINE,
+                Some(&fx.tmux_wrapper),
+            );
+            assert_eq!(got["ok"], json!(true), "{target}: {got}");
+            assert_eq!(got["fallback_allowed"], json!(false), "{target}: {got}");
+            assert_eq!(got["terminal_ref"], entry["terminal_ref"], "{target}");
+            let expected_obj_gen = entry
+                .get("object_generation")
+                .filter(|v| !v.is_null())
+                .or_else(|| entry.pointer("/identity/object_generation"))
+                .expect("object_generation in list entry");
+            assert_eq!(got["object_generation"], *expected_obj_gen, "{target}");
+            assert_eq!(
+                got["identity"]["object_generation"], *expected_obj_gen,
+                "{target}"
+            );
+            assert_eq!(
+                got["endpoint_generation"], entry["endpoint_generation"],
+                "{target}"
+            );
+            assert!(
+                got.get("text").is_none()
+                    && got.get("content").is_none()
+                    && got.get("body").is_none()
+                    && got.get("preview").is_none(),
+                "{target}: get must never read a body: {got}"
+            );
+            let serialized_got = got.to_string();
+            for needle in [
+                "CORE_MP1_NEEDLE",
+                "TUI_MP1_NEEDLE",
+                "TMUX_MP1_NEEDLE",
+                "REX_MP1_NEEDLE",
+            ] {
+                assert!(
+                    !serialized_got.contains(needle),
+                    "{target}: get leaked body text {needle}: {got}"
+                );
+            }
+            let after = fx.counts();
+            let deltas = [
+                after.0 - before.0,
+                after.1 - before.1,
+                after.2 - before.2,
+                after.3 - before.3,
+            ];
+            for (hit, delta) in deltas.iter().enumerate() {
+                if hit == idx {
+                    assert!(
+                        *delta > 0,
+                        "{target}: expected provider {hit} RPC > 0 ({deltas:?})"
+                    );
+                    if hit == 0 {
+                        assert_eq!(*delta, 1, "{target}: expected single Core metadata RPC");
+                    }
+                } else {
+                    assert_eq!(*delta, 0, "{target}: untouched provider {hit} ({deltas:?})");
+                }
+            }
+            assert_eq!(
+                fx.tui.read_rpc_count(),
+                tui_reads_before,
+                "{target}: get must never issue a TUI body read"
+            );
+        }
+
+        // A generation-bound ref re-resolves to the same object through `get`.
+        let core_ref = pick("core")["terminal_ref"].clone();
+        let by_ref = terminal_readonly_call_with_access_and_options(
+            &terminals,
+            &fx.core_cfg,
+            &fx.tui_cfg,
+            TerminalReadAccess::LoopbackUnrestricted,
+            crate::progressive_skills::TERMINAL_GET_METHOD,
+            &json!({"terminal_ref": core_ref}),
+            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+            Some(&fx.tmux_wrapper),
+        );
+        assert_eq!(by_ref["ok"], json!(true), "{by_ref}");
+        assert_eq!(by_ref["target"], json!("core:t7"), "{by_ref}");
     }
 
     #[cfg(all(test, unix))]
@@ -12349,7 +12574,7 @@ mod tests {
         assert!(dead_provider["generation"].is_null());
         assert_eq!(
             dead_provider["capabilities"],
-            json!({"list": "unavailable", "read": "unavailable", "search": "unavailable", "run": "unavailable", "send": "unavailable", "keys": "unavailable", "kill": "unavailable", "rm": "unsupported"})
+            json!({"list": "unavailable", "get": "unavailable", "read": "unavailable", "search": "unavailable", "run": "unavailable", "send": "unavailable", "keys": "unavailable", "kill": "unavailable", "rm": "unsupported"})
         );
 
         let disabled_list = terminal_readonly_list_for_cli(
@@ -14202,10 +14427,18 @@ mod tests {
         assert_eq!(inspect_rex["capabilities"]["keys"], json!("supported"));
         assert_eq!(inspect_rex["delivery_state_max"]["keys"], json!("accepted"));
 
-        // 6. The built-in PTY provider comes from the same table as every other
-        //    provider: `get` exists only for PTY, and its write limits are the
-        //    table's `delivered`. This test is `#[cfg(unix)]`, so the platform
-        //    gate is asserted explicitly rather than assumed.
+        // 6. All providers share the same table: `get` is supported across all
+        //    providers (and PTY on supported platforms), and PTY's write limits
+        //    are the table's `delivered`. This test is `#[cfg(unix)]`, so the
+        //    platform gate is asserted explicitly rather than assumed.
+        let get_schema = crate::progressive_skills::local_method_schemas("terminal.get")
+            .into_iter()
+            .find(|s| s["method"] == json!(crate::progressive_skills::TERMINAL_GET_METHOD))
+            .expect("terminal.get schema must be advertised on all platforms");
+        assert!(
+            get_schema.get("delivery_state_max").is_none(),
+            "{get_schema}"
+        );
         let pty_row = |rows: &Value| -> Option<Value> {
             rows.as_array()
                 .expect("provider rows")
@@ -14246,24 +14479,12 @@ mod tests {
             assert_eq!(listed_pty["generation"], inspect_pty["generation"]);
             // `herdr_methods` carries the PTY limit for the same verb.
             assert_eq!(keys_schema["delivery_state_max"]["pty"], json!("delivered"));
-            let get_schema = crate::progressive_skills::local_method_schemas("terminal.get")
-                .into_iter()
-                .find(|s| s["method"] == json!(crate::progressive_skills::TERMINAL_GET_METHOD))
-                .expect("terminal.get schema on supported platforms");
-            assert!(
-                get_schema.get("delivery_state_max").is_none(),
-                "{get_schema}"
-            );
         } else {
-            // Unsupported platforms expose neither the PTY row nor the schema.
+            // Unsupported platforms expose no PTY provider row.
             assert!(pty_row(&listed["providers"]).is_none(), "{listed}");
             assert!(
                 pty_row(&inspect_local["terminal_providers"]).is_none(),
                 "{inspect_local}"
-            );
-            assert!(
-                crate::progressive_skills::local_method_schemas("terminal.get").is_empty(),
-                "terminal.get must not be advertised without the PTY provider"
             );
         }
 

@@ -355,7 +355,7 @@ herdr-mcp update apply
 | `workspace_roots` | `none` 模式下允许访问的绝对规范目录数组（排除 `$HOME` 根目录、敏感路径与 macOS TCC 受保护目录） |
 | `terminals.tmux` | `alias -> socket_path` 映射，显式登记本地 `tmux`（`3.3`+）端点 |
 | `terminals.rex` | `alias -> socket_path` 映射，显式登记本地 Superlogical `Rex` socket |
-| `terminals.remote_read_allowlist` | 非回环 / Edge 只读 `herdr_mcp.terminal.{list,read,search}` 授权表（默认空，未授权一律 `local_loopback_required`） |
+| `terminals.remote_read_allowlist` | 非回环 / Edge 只读 `herdr_mcp.terminal.{list,get,read,search}` 授权表（默认空，未授权一律 `local_loopback_required`） |
 
 ## 常用环境变量
 

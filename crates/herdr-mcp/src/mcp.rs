@@ -329,9 +329,7 @@ fn terminal_caller_admission_check(
     if !terminal_caller_is_remote_or_relay(context) {
         return Ok(None);
     }
-    if crate::pty_terminal::selected(params)
-        || method == crate::progressive_skills::TERMINAL_GET_METHOD
-    {
+    if crate::pty_terminal::selected(params) {
         return Err(crate::terminal_router::terminal_remote_caller_refusal(
             method,
         ));
@@ -32073,6 +32071,73 @@ mod tests {
         assert!(remote_revoked_replay.get("text").is_none());
         assert_eq!(connections.load(Ordering::SeqCst), conns_before_revoked);
 
+        // R15-Parity slice 1: `terminal.get` obeys the same endpoint/object
+        // intersection, never reads a body, and a settled `get` key stops
+        // replaying once the object grant is revoked.
+        let remote_get_a = invoke(
+            &relay_ctx,
+            crate::progressive_skills::TERMINAL_GET_METHOD,
+            json!({"target": "core:t1"}),
+            Some("cr-b6-get-a"),
+        );
+        assert_eq!(remote_get_a["ok"], json!(true), "{remote_get_a}");
+        assert_eq!(remote_get_a["target"], json!("core:t1"), "{remote_get_a}");
+        assert_eq!(remote_get_a["terminal_ref"], json!(ref_a), "{remote_get_a}");
+        assert!(
+            remote_get_a.get("text").is_none()
+                && remote_get_a.get("body").is_none()
+                && remote_get_a.get("preview").is_none(),
+            "get must never read a body: {remote_get_a}"
+        );
+        let get_a_replay = invoke(
+            &relay_ctx,
+            crate::progressive_skills::TERMINAL_GET_METHOD,
+            json!({"target": "core:t1"}),
+            Some("cr-b6-get-a"),
+        );
+        assert_eq!(get_a_replay["deduplicated"], json!(true), "{get_a_replay}");
+
+        // Never-granted ID is refused before any backend contact.
+        let conns_before_get_b = connections.load(Ordering::SeqCst);
+        for params in [json!({"target": "core:t2"}), json!({"terminal_ref": ref_b})] {
+            let refused_get = invoke(
+                &relay_ctx,
+                crate::progressive_skills::TERMINAL_GET_METHOD,
+                params.clone(),
+                None,
+            );
+            assert_eq!(refused_get["ok"], json!(false), "{params}: {refused_get}");
+            assert_eq!(
+                refused_get["code"],
+                json!("remote_object_not_allowed"),
+                "{params}: {refused_get}"
+            );
+            assert_eq!(refused_get["fallback_allowed"], json!(false));
+            assert!(refused_get.get("deduplicated").is_none());
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), conns_before_get_b);
+
+        // Revoking the object grant also refuses the same settled `get` key:
+        // the endpoint stays allowlisted, only the object grant is withdrawn.
+        write_config(vec!["t9"]);
+        let conns_before_get_revoked = connections.load(Ordering::SeqCst);
+        let get_revoked = invoke(
+            &relay_ctx,
+            crate::progressive_skills::TERMINAL_GET_METHOD,
+            json!({"target": "core:t1"}),
+            Some("cr-b6-get-a"),
+        );
+        assert_eq!(get_revoked["ok"], json!(false), "{get_revoked}");
+        assert_eq!(
+            get_revoked["code"],
+            json!("remote_object_not_allowed"),
+            "{get_revoked}"
+        );
+        assert!(get_revoked.get("deduplicated").is_none());
+        assert!(get_revoked.get("terminal_ref").is_none());
+        assert_eq!(connections.load(Ordering::SeqCst), conns_before_get_revoked);
+        write_config(vec!["t1"]);
+
         // Remote caller presenting loopback's settled `list` key must never
         // receive loopback's B-containing summary.
         let remote_local_list_key = invoke(
@@ -32093,6 +32158,10 @@ mod tests {
                 (
                     crate::progressive_skills::TERMINAL_LIST_METHOD,
                     json!({"backend_instance": alias}),
+                ),
+                (
+                    crate::progressive_skills::TERMINAL_GET_METHOD,
+                    json!({"backend_instance": alias, "target": "tmux:%0"}),
                 ),
                 (
                     crate::progressive_skills::TERMINAL_READ_METHOD,

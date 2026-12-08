@@ -394,7 +394,7 @@ updater は `api.github.com` から release メタデータと attestation を�
 | エラーコード | 原因 | 対処法 |
 | --- | --- | --- |
 | `terminal_runtime_not_configured` | `runtime.backend` が `none` の状態で `herdr_prompt`/`herdr_since`/`herdr_skill` または `terminal.{run,send,keys,kill}` を呼んだ | ファイル／Git／exec だけなら `config.json` に `workspace_roots` を設定し、ペイン書き込みが必要な場合は `runtime.backend` を `herdr-core` または `tui` に切り替えます |
-| `local_loopback_required` | 非ループバック／Edge 呼び出しが `remote_read_allowlist` 未設定で `terminal.{list,read,search}` を呼んだか、ループバック限定の `terminal.kill` を呼んだ | リモート読み取りには `terminals.remote_read_allowlist` を明示設定してください。`kill` は常にループバック限定です |
+| `local_loopback_required` | 非ループバック／Edge 呼び出しが `remote_read_allowlist` 未設定で `terminal.{list,get,read,search}` を呼んだか、ループバック限定の `terminal.kill` を呼んだ | リモート読み取りには `terminals.remote_read_allowlist` を明示設定してください。`kill` は常にループバック限定です |
 | `write_refused` | 対象チャネルがその書き込み動詞に未対応（例：TUI 書き込みや Rex の `keys`/`kill`）、または作成受領証が不足している | [端末チャネルと単体動作モード](terminal-channels.md)の機能マトリクスを確認してください。暗黙フォールバックは行われません |
 | `tmux_hooks_present` | 登録済み `tmux` エンドポイントに禁止された `after-*` hook が設定されている | 対象 tmux サーバーの `after-*` hook を除去してから再試行してください |
 | `cross_machine_unsupported` | `herdr_mcp.terminal.*` に空でない `machine` パラメータを渡した | マシン間のルーティングには `machine` ではなく Edge 層の `device_id` を使用してください |

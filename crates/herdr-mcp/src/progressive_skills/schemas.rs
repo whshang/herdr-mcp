@@ -1369,6 +1369,24 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             }
         }),
         json!({
+            "method": TERMINAL_GET_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Explicit read-only single-target metadata for one terminal on the built-in Core ('core'), built-in Herdr TUI ('tui'), a registered local tmux endpoint, or a registered local Rex endpoint. Resolves the same generation-bound identity as terminal.list (endpoint_identity/endpoint_generation/object_generation/terminal_ref) and never reads terminal bodies, history, or previews. Mixed or ambiguous target hints fail closed before any backend I/O; stale refs and mismatched expected_generation are refused. Remote callers are restricted to the same terminals.remote_read_allowlist endpoint/object scope as terminal.read. fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"], "description": "Cross-machine routing is unsupported in this read-only slice and fails closed if provided."},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64, "description": "Optional endpoint alias: 'core', 'tui', a registered config.terminals.tmux alias, or a registered config.terminals.rex alias."},
+                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'core:<terminal>', 'tui:<workspace>:<pane>', 'tmux:%<pane_id>', 'rex:<session-id>/<block-id>', or an exact human selector. Unknown prefixes and cross-backend mismatches fail closed."},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Stable generation-bound reference returned by herdr_mcp.terminal.list ('core_ref_v1:*', 'tui_ref_v1:*', 'tmux_ref_v1:*', or 'rex_ref_v1:*')."},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256}
+                },
+                "required": [],
+                "empty": false
+            }
+        }),
+        json!({
             "method": TERMINAL_READ_METHOD,
             "source": "herdr_mcp_local",
             "schema_version": 1,
@@ -1542,6 +1560,9 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                 TERMINAL_LIST_METHOD => {
                     "List terminal metadata; local calls also include built-in macOS/Linux PTYs. Use backend_instance=pty to select only PTY."
                 }
+                TERMINAL_GET_METHOD => {
+                    "For built-in PTY, read metadata for an explicit local PTY target or terminal_ref without reading output."
+                }
                 TERMINAL_READ_METHOD => {
                     "Read a bounded terminal snapshot. Built-in PTY returns normalized output history, with no screen emulation or stdout/stderr separation."
                 }
@@ -1572,12 +1593,6 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             }
             schema["pty_description"] = json!(description);
         }
-        schemas.push(json!({
-            "method": TERMINAL_GET_METHOD, "source":"herdr_mcp_local", "schema_version":1, "access":"read_only",
-            "description":"Read metadata for an explicit local built-in PTY without reading output.",
-            "params":{"properties":{"target":{"type":"string"},"terminal_ref":{"type":"string"},
-                "backend_instance":{"type":"string"},"expected_generation":{"type":"string"}},"required":[],"empty":false}
-        }));
     }
     // One `delivery_state_max` projection for every method, derived from
     // `terminal_router::TERMINAL_VERB_DESCRIPTORS`.
@@ -1679,6 +1694,7 @@ mod tests {
     fn explicit_terminal_readonly_methods_are_advertised_with_read_only_access() {
         for method in [
             TERMINAL_LIST_METHOD,
+            TERMINAL_GET_METHOD,
             TERMINAL_READ_METHOD,
             TERMINAL_SEARCH_METHOD,
         ] {

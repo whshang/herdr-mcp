@@ -328,7 +328,7 @@ Production Link is owned by the Rust runtime and is service-managed through the 
 | `workspace_roots` | Array of existing canonical absolute directories for `none` mode (excludes `$HOME` root, secret paths, and macOS TCC folders) |
 | `terminals.tmux` | `alias -> socket_path` map registering local `tmux` (`3.3`+) endpoints |
 | `terminals.rex` | `alias -> socket_path` map registering local Superlogical `Rex` sockets |
-| `terminals.remote_read_allowlist` | Allowlist for non-loopback / Edge read-only `herdr_mcp.terminal.{list,read,search}` (empty by default; fails closed with `local_loopback_required`) |
+| `terminals.remote_read_allowlist` | Allowlist for non-loopback / Edge read-only `herdr_mcp.terminal.{list,get,read,search}` (empty by default; fails closed with `local_loopback_required`) |
 
 ## Common environment variables
 

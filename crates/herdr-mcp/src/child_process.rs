@@ -1,14 +1,22 @@
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::process::Stdio;
 use std::process::{Child, Command, ExitStatus};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const TERMINATE_GRACE: Duration = Duration::from_millis(250);
+const DRAIN_RUNNING: u8 = 0;
+const DRAIN_EXITED: u8 = 1;
+const DRAIN_STOP_NOW: u8 = 2;
+const DRAIN_POLL_STEP: Duration = Duration::from_millis(25);
 /// Bounded exponential micro-backoff for child exit polling. Short commands
 /// finish within the first few sub-millisecond steps instead of paying a fixed
 /// 10ms floor; long-running children settle at the `POLL_INTERVAL` cap.
@@ -154,8 +162,15 @@ fn run_bounded_output_with_stdin_inner<R>(
             payload.fill(0);
         })
     });
-    let stdout_reader = thread::spawn(move || read_capped_and_drain(&mut stdout, max_bytes));
-    let stderr_reader = thread::spawn(move || read_capped_and_drain(&mut stderr, max_bytes));
+    let drain_state = Arc::new(AtomicU8::new(DRAIN_RUNNING));
+    let stdout_reader = {
+        let state = Arc::clone(&drain_state);
+        thread::spawn(move || read_capped_and_drain_bounded(&mut stdout, max_bytes, &state))
+    };
+    let stderr_reader = {
+        let state = Arc::clone(&drain_state);
+        thread::spawn(move || read_capped_and_drain_bounded(&mut stderr, max_bytes, &state))
+    };
     let wait = match registration {
         Some((grace, register)) => wait_with_deferred_registration(
             &SystemClock,
@@ -178,14 +193,20 @@ fn run_bounded_output_with_stdin_inner<R>(
         Ok(result) => result,
         Err(error) => {
             terminate_and_reap(&mut child);
+            drain_state.store(DRAIN_STOP_NOW, Ordering::Release);
             if let Some(writer) = stdin_writer {
                 let _ = writer.join();
             }
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
             return Err(error);
         }
     };
     if status.is_none() {
         terminate_and_reap(&mut child);
+        drain_state.store(DRAIN_STOP_NOW, Ordering::Release);
+    } else {
+        drain_state.store(DRAIN_EXITED, Ordering::Release);
     }
     if let Some(writer) = stdin_writer {
         let _ = writer.join();
@@ -200,6 +221,97 @@ fn run_bounded_output_with_stdin_inner<R>(
     }))
 }
 
+fn append_capped_chunk(
+    retained: &mut Vec<u8>,
+    truncated: &mut bool,
+    chunk: &[u8],
+    max_bytes: usize,
+) {
+    if retained.len() < max_bytes {
+        let keep = chunk.len().min(max_bytes - retained.len());
+        retained.extend_from_slice(&chunk[..keep]);
+        *truncated |= keep < chunk.len();
+    } else {
+        *truncated = true;
+    }
+}
+
+#[cfg(unix)]
+fn read_capped_and_drain_bounded(
+    reader: &mut (impl Read + AsRawFd),
+    max_bytes: usize,
+    state: &AtomicU8,
+) -> (Vec<u8>, bool) {
+    let mut retained = Vec::with_capacity(max_bytes.min(64 * 1024));
+    let mut buffer = [0_u8; 8192];
+    let mut truncated = false;
+    let mut post_exit_deadline: Option<Instant> = None;
+    loop {
+        let current = state.load(Ordering::Acquire);
+        if current == DRAIN_STOP_NOW {
+            break;
+        }
+        if current == DRAIN_EXITED && post_exit_deadline.is_none() {
+            post_exit_deadline = Some(Instant::now() + TERMINATE_GRACE);
+        }
+        let (timeout_ms, expired_now) = if let Some(deadline) = post_exit_deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                (0_i32, true)
+            } else {
+                (
+                    remaining.min(DRAIN_POLL_STEP).as_millis().max(1) as i32,
+                    false,
+                )
+            }
+        } else {
+            (DRAIN_POLL_STEP.as_millis() as i32, false)
+        };
+        let mut pfd = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 {
+            if expired_now || post_exit_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                break;
+            }
+            continue;
+        }
+        if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    append_capped_chunk(&mut retained, &mut truncated, &buffer[..count], max_bytes);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        } else if (pfd.revents & libc::POLLNVAL) != 0 {
+            break;
+        }
+    }
+    (retained, truncated)
+}
+
+#[cfg(not(unix))]
+fn read_capped_and_drain_bounded(
+    reader: &mut impl Read,
+    max_bytes: usize,
+    _state: &AtomicU8,
+) -> (Vec<u8>, bool) {
+    read_capped_and_drain(reader, max_bytes)
+}
+
+#[cfg_attr(unix, allow(dead_code))]
 fn read_capped_and_drain(reader: &mut impl Read, max_bytes: usize) -> (Vec<u8>, bool) {
     let mut retained = Vec::with_capacity(max_bytes.min(64 * 1024));
     let mut buffer = [0_u8; 8192];
@@ -208,13 +320,7 @@ fn read_capped_and_drain(reader: &mut impl Read, max_bytes: usize) -> (Vec<u8>, 
         match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => {
-                if retained.len() < max_bytes {
-                    let keep = count.min(max_bytes - retained.len());
-                    retained.extend_from_slice(&buffer[..keep]);
-                    truncated |= keep < count;
-                } else {
-                    truncated = true;
-                }
+                append_capped_chunk(&mut retained, &mut truncated, &buffer[..count], max_bytes);
             }
             Err(_) => break,
         }
@@ -1371,5 +1477,26 @@ mod tests {
             gone
         });
         assert!(group_gone, "process group {pid} still has members");
+    }
+
+    #[test]
+    fn drain_reader_returns_within_bound_when_write_end_remains_open() {
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"partial-output").unwrap();
+        let state = Arc::new(AtomicU8::new(DRAIN_EXITED));
+        let start = Instant::now();
+        let (retained, truncated) = read_capped_and_drain_bounded(&mut reader, 1024, &state);
+        assert_eq!(retained, b"partial-output");
+        assert!(!truncated);
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let (mut reader2, writer2) = std::io::pipe().unwrap();
+        let state2 = Arc::new(AtomicU8::new(DRAIN_STOP_NOW));
+        let start2 = Instant::now();
+        let (retained2, truncated2) = read_capped_and_drain_bounded(&mut reader2, 1024, &state2);
+        assert!(retained2.is_empty());
+        assert!(!truncated2);
+        assert!(start2.elapsed() < Duration::from_millis(200));
+        drop(writer2);
     }
 }

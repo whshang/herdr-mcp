@@ -36,13 +36,13 @@
 - `HOME` ルートやその上位ディレクトリ、機密ディレクトリ、macOS TCC 保護フォルダ（`Documents`、`Desktop`、`Downloads`）は拒否されます；
 - **18 個の公開ツールのうち 15 個が端末なしでローカル動作**：`herdr_methods`、`herdr_inspect`、`herdr_call`、`herdr_fs_read`、`herdr_fs_list`、`herdr_fs_grep`、`herdr_fs_image`、`herdr_fs_write`、`herdr_fs_edit`、`herdr_fs_patch`、`herdr_git`、`herdr_exec`、`herdr_exec_start`、`herdr_exec_read`、`herdr_exec_kill`；
 - 従来型ペイン／Agent ライフサイクル向けの 3 ツール（`herdr_prompt`、`herdr_since`、`herdr_skill`）のみ `terminal_runtime_not_configured` を返します；
-- `none` モードでも、`terminals.tmux` または `terminals.rex` にローカルエンドポイントが登録されていれば、`herdr_call` 経由の読み取り専用 `herdr_mcp.terminal.list`、`herdr_mcp.terminal.read`、`herdr_mcp.terminal.search` は利用できます。
+- `none` モードでも、`terminals.tmux` または `terminals.rex` にローカルエンドポイントが登録されていれば、`herdr_call` 経由の読み取り専用 `herdr_mcp.terminal.list`、`herdr_mcp.terminal.get`、`herdr_mcp.terminal.read`、`herdr_mcp.terminal.search` は利用できます。
 
 ## プロバイダ中立エントリ：`herdr_mcp.terminal.*`
 
 すべての端末チャネルは `herdr_mcp.terminal.*` 名前空間の単一ルータと明示的なターゲットプレフィックスを共有します：
 
-- **読み取り専用動詞**：`herdr_mcp.terminal.list`、`herdr_mcp.terminal.read`、`herdr_mcp.terminal.search`（集約ファンアウトは `15` 秒の共通デッドラインを持ち、単一エンドポイント障害時は部分結果を返し、単一ターゲット呼び出しは fail-closed で失敗します）；
+- **読み取り専用動詞**：`herdr_mcp.terminal.list`、`herdr_mcp.terminal.get`、`herdr_mcp.terminal.read`、`herdr_mcp.terminal.search`（集約ファンアウトは `15` 秒の共通デッドラインを持ち、単一エンドポイント障害時は部分結果を返し、単一ターゲット呼び出しは fail-closed で失敗します。`terminal.get` は本文を読まず単一ターゲットのメタデータと世代のみを返します）；
 - **受領証ゲート付き書き込み動詞**：`herdr_mcp.terminal.run`、`herdr_mcp.terminal.send`、`herdr_mcp.terminal.keys`、`herdr_mcp.terminal.kill`；
 - **明示的ターゲットプレフィックス**：`core:<address>`、`tui:<w:p>`、`rex:<session>/<block>`、`tmux:%<pane>` または `tmux:<session>:<window>.<pane>`；
 - **世代バインド参照**：`core_ref_v1|*`、`tui_ref_v1|*`、`rex_ref_v1|*`、`tmux_ref_v1|*` により書き込み前にエンドポイントと世代を検証し、再起動や置換後の誤爆を防止します；
@@ -53,7 +53,7 @@
 
 利用可能な動詞は各プロバイダのプロトコルと受領証証明に基づきます。確証のない書き込み動詞は `write_refused` で拒否されます：
 
-| 端末チャネル | ターゲット形式 / 登録 | `list` / `read` / `search` | `run` | `send` | `keys` | `kill` |
+| 端末チャネル | ターゲット形式 / 登録 | `list` / `get` / `read` / `search` | `run` | `send` | `keys` | `kill` |
 | --- | --- | --- | --- | --- | --- | --- |
 | **Herdr App / `herdr-core` (`hc`)** | `core:<address>`（組み込み Core ソケット自動検出） | 対応 | 対応（明示的 `argv` と `cwd`、作成受領証を記録） | 対応（本ランタイムが `terminal.run` で作成し作成受領証を持つ端末限定、なければ `creation_receipt_missing`；`if` 条件必須） | 対応（作成受領証付き端末限定；送信キーは `allow_submit: true`、割り込みキーは `allow_interrupt: true` 必須） | 対応（作成受領証付き端末限定；ローカルループバック限定、`client_request_id` 必須） |
 | **Herdr TUI** | `tui:<w:p>`（組み込み `herdr.sock`） | 対応 | `write_refused` | `write_refused` | `write_refused` | `write_refused` |
@@ -95,7 +95,7 @@
 リモートおよび Edge 呼び出しのアドミッション規則：
 
 - **ローカルループバック呼び出し**：対応するすべての `herdr_mcp.terminal.*` 動詞が許可されます；
-- **非ループバック / Edge 経由の読み取り呼び出し**（`terminal.list`・`terminal.read`・`terminal.search`）：`terminals.remote_read_allowlist` への明示一致が必要です（既定は空で `local_loopback_required` により fail-closed）；
+- **非ループバック / Edge 経由の読み取り呼び出し**（`terminal.list`・`terminal.get`・`terminal.read`・`terminal.search`）：`terminals.remote_read_allowlist` への明示一致が必要です（既定は空で `local_loopback_required` により fail-closed）；
 - **Edge 経由の書き込み呼び出し**：受領証ゲート付きの `terminal.run`・`terminal.send`・`terminal.keys` のみ許可され、`terminal.kill` は常にローカルループバック限定です（`local_loopback_required`）；
 - **明示的 Core 観測読み取り**：`herdr_mcp.core.status`、`herdr_mcp.core.terminals.list`、`herdr_mcp.core.terminals.get`、`herdr_mcp.core.terminals.read` は `remote_read_allowlist` なしで Edge 呼び出しから観測可能です；
 - **`none` モードと書き込み動詞**：`runtime.backend` が `none` のとき、`terminal.run`・`terminal.send`・`terminal.keys`・`terminal.kill` は `terminal_runtime_not_configured` を返し、登録済み `tmux` / `rex` への読み取りクエリのみ利用できます。

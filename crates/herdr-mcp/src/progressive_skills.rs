@@ -95,7 +95,7 @@ pub const TERMINAL_RM_METHOD: &str = "herdr_mcp.terminal.rm";
 pub fn is_terminal_readonly_method(method: &str) -> bool {
     matches!(
         method,
-        TERMINAL_LIST_METHOD | TERMINAL_READ_METHOD | TERMINAL_SEARCH_METHOD
+        TERMINAL_LIST_METHOD | TERMINAL_GET_METHOD | TERMINAL_READ_METHOD | TERMINAL_SEARCH_METHOD
     )
 }
 
