@@ -39,12 +39,12 @@ If `~/.local/bin/herdr-mcp` exists but the shell cannot resolve it, classify `in
 
 On macOS, run `herdr-mcp permissions status` before Cloudflare work. If it reports `needs_setup`, grant Full Disk Access to the stable Herdr-MCP broker, then run `herdr-mcp permissions verify`; do not probe protected paths first or use `sudo`. Linux and Windows use their normal user-level service/process paths. Normal install needs no Node.js, Wrangler, npm or Cargo.
 
-### Optional fast semantic decisions
+### Optional semantic chat judge
 
-Fast semantic decisions are optional and must not block installation; [TypeSafe.ai](https://typesafe.ai/) is the reference provider. After the core runtime is healthy, the user may run:
+Semantic chat routing (`openai-chat`) is optional for browser Auto, Goal Supervisor, Work Compactor, and handoff summaries, and must not block installation. After the core runtime is healthy, the user may configure an OpenAI-compatible route with:
 
 ```bash
-herdr-mcp semantic setup
+herdr-mcp semantic setup --name chat --protocol openai-chat --url https://api.openai.com/v1/chat/completions --model gpt-4.1-mini
 herdr-mcp semantic status
 ```
 

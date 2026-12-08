@@ -10,7 +10,7 @@
  *   POST /devices/credential-rebind      fleet-admin verifier-only credential repair
  *   POST /devices/pairings               fleet-admin pairing session creation
  *   POST /devices/pairings/consume       one-time pairing consumption by a new device
- *   GET  /semantic/status  POST /semantic/systemone|chat  optional enrolled-device semantic proxy
+ *   GET  /semantic/status  POST /semantic/chat  optional enrolled-device semantic proxy
  *   GET  /ws/:workstationId               workstation link WSS upgrade (auth)
  *   POST /artifacts  GET|DELETE /artifacts/:id   private R2 generic artifact relay
  *   GET  /mcp  POST /mcp                  public MCP transport
@@ -189,18 +189,13 @@ export default {
     const oauthResponse = await handleEdgeOAuthPublic(request, env);
     if (oauthResponse) return oauthResponse;
 
-    // ---- Optional semantic fast path. The Worker keeps the provider secret;
+    // ---- Optional semantic proxy. The Worker keeps the provider secret;
     // enrolled workstations only receive the bounded semantic result.
     if (
       (request.method === "GET" && url.pathname === "/semantic/status")
-      || (request.method === "POST" && url.pathname === "/semantic/systemone")
       || (request.method === "POST" && url.pathname === "/semantic/chat")
     ) {
-      return handleSemanticProxy(
-        request,
-        env,
-        url.pathname === "/semantic/chat" ? "chat" : "evaluate",
-      );
+      return handleSemanticProxy(request, env);
     }
 
     // ---- /health: stable edge role, no DO dependency.
@@ -256,7 +251,6 @@ export default {
           { path: "/devices/pairings", stage: "fleet-admin device pairing creation" },
           { path: "/devices/pairings/consume", stage: "one-time device pairing consumption" },
           { path: "/semantic/status", stage: "optional semantic provider capability probe" },
-          { path: "/semantic/systemone", stage: "optional enrolled-device semantic proxy" },
           { path: "/semantic/chat", stage: "optional enrolled-device semantic chat proxy" },
           { path: "/mcp", stage: `public MCP epoch-${identity.contractEpoch} + sessionless ChatGPT SSE` },
           { path: "/artifacts", stage: "private R2 generic artifact relay (auth + capability)" },

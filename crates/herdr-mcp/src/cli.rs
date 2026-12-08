@@ -160,19 +160,6 @@ pub enum ConfigCommand {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum SemanticState {
-    Text(String),
-    Json(String),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum SemanticQuestionSpec {
-    Decide { yes: String, no: String },
-    Choose { options: Vec<String> },
-    Score { criteria: Vec<String> },
-}
-
-#[derive(Debug, PartialEq, Eq)]
 pub enum SemanticCommand {
     Status {
         json: bool,
@@ -185,12 +172,6 @@ pub enum SemanticCommand {
     },
     Remove {
         name: String,
-    },
-    Evaluate {
-        state: SemanticState,
-        question: String,
-        spec: SemanticQuestionSpec,
-        json: bool,
     },
 }
 
@@ -444,7 +425,6 @@ pub enum AgentGateCommand {
 pub enum BrowserPageCommand {
     Lifecycle { params_json: String },
     Action { params_json: String },
-    FastPath { params_json: String },
     Unknown(BrowserPageUnknownCommand),
 }
 
@@ -1458,7 +1438,7 @@ fn parse_agent(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_browser_page(args: &[String]) -> Result<Command, String> {
-    const USAGE: &str = "usage: herdr-mcp browser-page <lifecycle|action|fast-path> --params-json JSON | herdr-mcp browser-page unknown <list|reconcile|archive> ...";
+    const USAGE: &str = "usage: herdr-mcp browser-page <lifecycle|action> --params-json JSON | herdr-mcp browser-page unknown <list|reconcile|archive> ...";
     let Some(kind) = args.first().map(String::as_str) else {
         return Err(USAGE.to_owned());
     };
@@ -1476,9 +1456,6 @@ fn parse_browser_page(args: &[String]) -> Result<Command, String> {
             params_json: args[2].clone(),
         })),
         "action" => Ok(Command::BrowserPage(BrowserPageCommand::Action {
-            params_json: args[2].clone(),
-        })),
-        "fast-path" => Ok(Command::BrowserPage(BrowserPageCommand::FastPath {
             params_json: args[2].clone(),
         })),
         _ => Err(USAGE.to_owned()),
@@ -2984,11 +2961,8 @@ fn parse_semantic(args: &[String]) -> Result<Command, String> {
             })),
             _ => Err("usage: herdr-mcp semantic remove <route-name>".to_owned()),
         },
-        Some("decide") => parse_semantic_evaluate(&args[1..], "decide"),
-        Some("choose") => parse_semantic_evaluate(&args[1..], "choose"),
-        Some("score") => parse_semantic_evaluate(&args[1..], "score"),
         Some(value) => Err(format!(
-            "unknown semantic command '{value}' (expected status, setup, remove, decide, choose, or score)"
+            "unknown semantic command '{value}' (expected status, setup, or remove)"
         )),
         None => Ok(Command::Help {
             section: HelpSection::Semantic,
@@ -3031,87 +3005,6 @@ fn parse_semantic_setup(args: &[String]) -> Result<Command, String> {
         protocol,
         url,
         model,
-    }))
-}
-
-fn parse_semantic_evaluate(args: &[String], kind: &str) -> Result<Command, String> {
-    let mut state = None;
-    let mut question = None;
-    let mut yes = None;
-    let mut no = None;
-    let mut options = Vec::new();
-    let mut criteria = Vec::new();
-    let mut json = false;
-    let mut index = 0;
-
-    while index < args.len() {
-        let flag = args[index].as_str();
-        if flag == "--json" {
-            if json {
-                return Err("duplicate semantic --json".to_owned());
-            }
-            json = true;
-            index += 1;
-            continue;
-        }
-        let value = args
-            .get(index + 1)
-            .ok_or_else(|| format!("{flag} requires a value"))?
-            .clone();
-        match flag {
-            "--state" => {
-                if state.replace(SemanticState::Text(value)).is_some() {
-                    return Err("provide exactly one --state or --state-json".to_owned());
-                }
-            }
-            "--state-json" => {
-                if state.replace(SemanticState::Json(value)).is_some() {
-                    return Err("provide exactly one --state or --state-json".to_owned());
-                }
-            }
-            "--question" => {
-                if question.replace(value).is_some() {
-                    return Err("duplicate semantic --question".to_owned());
-                }
-            }
-            "--yes" if kind == "decide" => {
-                if yes.replace(value).is_some() {
-                    return Err("duplicate semantic --yes".to_owned());
-                }
-            }
-            "--no" if kind == "decide" => {
-                if no.replace(value).is_some() {
-                    return Err("duplicate semantic --no".to_owned());
-                }
-            }
-            "--option" if kind == "choose" => options.push(value),
-            "--criterion" if kind == "score" => criteria.push(value),
-            _ => return Err(format!("unknown semantic {kind} option '{flag}'")),
-        }
-        index += 2;
-    }
-
-    let state = state
-        .ok_or_else(|| format!("semantic {kind} requires --state TEXT or --state-json JSON"))?;
-    let question = question.ok_or_else(|| format!("semantic {kind} requires --question TEXT"))?;
-    let spec = match kind {
-        "decide" => SemanticQuestionSpec::Decide {
-            yes: yes.ok_or_else(|| "semantic decide requires --yes TEXT".to_owned())?,
-            no: no.ok_or_else(|| "semantic decide requires --no TEXT".to_owned())?,
-        },
-        "choose" if options.len() >= 2 => SemanticQuestionSpec::Choose { options },
-        "choose" => return Err("semantic choose requires at least two --option values".to_owned()),
-        "score" if criteria.len() >= 2 => SemanticQuestionSpec::Score { criteria },
-        "score" => {
-            return Err("semantic score requires at least two --criterion values".to_owned());
-        }
-        _ => unreachable!(),
-    };
-    Ok(Command::Semantic(SemanticCommand::Evaluate {
-        state,
-        question,
-        spec,
-        json,
     }))
 }
 
@@ -3678,7 +3571,7 @@ User path:\n\
   herdr-mcp status [--verbose]\n\
   herdr-mcp doctor [--verbose|--json|--local]  (default is concise; exit 0 = no known failure in probed layers)\n\
   --local prints a read-only local snapshot: allow-listed processes, loopback ports and config file mtimes; metadata only - never file contents, environment values or secrets\n\
-  herdr-mcp semantic <status|setup|remove|decide|choose|score> ...  (optional fast semantic decisions; provider-neutral)\n\
+  herdr-mcp semantic <status|setup|remove> ...  (optional openai-chat semantic route)\n\
   herdr-mcp permissions <status|setup [--upgrade-broker]|verify>\n\
   herdr-mcp scan [--json] [--refresh] [--probe]\n\
   herdr-mcp agent-skill <status|sync>  (repo-fetched user-global local-agent Skill; exact runtime source identity)\n\
@@ -3744,7 +3637,7 @@ Advanced / internal:\n\
   herdr-mcp link cutover [--dry-run|--execute|--rollback]\n\
   herdr-mcp link seal [status|record --dual-uat|record --rollback-uat|adopt-existing-rust --ack --reason REASON|--dry-run|--execute]\n\
   herdr-mcp link migrate-runtime-control [--dry-run|--write-staging|--apply]\n\
-  herdr-mcp browser-page <lifecycle|action|fast-path> --params-json JSON  (advanced trusted-local Generic Web control; Runtime validates typed params)\n\
+  herdr-mcp browser-page <lifecycle|action> --params-json JSON  (advanced trusted-local Generic Web control; Runtime validates typed params)\n\
   herdr-mcp tcc-broker <install [--force]|status|uninstall>\n\
   herdr-mcp native-host install [--user-data-dir PATH]...\n\
   herdr-mcp native-host <status|uninstall|rollback>\n\
@@ -3780,19 +3673,14 @@ HERDR_LINK_MIGRATE_RUNTIME_CONTROL=1) and never mutates LaunchAgents.\n"
 }
 
 pub fn semantic_help() -> &'static str {
-    "Herdr-MCP semantic decisions\n\n\
-Fast semantic decisions are optional. Herdr keeps deterministic behavior when no route is configured.\n\
-TypeSafe.ai is the recommended setup reference, while the route schema remains provider-neutral.\n\n\
+    "Herdr-MCP semantic chat\n\n\
+Optional openai-chat routes power Work Memory compaction, browser Goal Supervisor, Auto LLM judge, and handoff fallback summaries.\n\
+Herdr keeps deterministic behavior when no route is configured.\n\n\
 Usage:\n\
   herdr-mcp semantic status [--json]\n\
-  herdr-mcp semantic setup [--name NAME] [--protocol decision|decision-vercel|openai-chat] [--url URL] [--model MODEL]\n\
-  herdr-mcp semantic remove <route-name>\n\
-  herdr-mcp semantic decide --state TEXT --question TEXT --yes TEXT --no TEXT [--json]\n\
-  herdr-mcp semantic choose --state TEXT --question TEXT --option KEY[=DESCRIPTION] --option KEY[=DESCRIPTION] ... [--json]\n\
-  herdr-mcp semantic score --state TEXT --question TEXT --criterion TEXT --criterion TEXT ... [--json]\n\n\
-Use --state-json JSON instead of --state TEXT when the decision input is structured JSON.\n\
-semantic setup never accepts an API key on argv. It reads the key privately from the terminal, or one line from stdin for automation.\n\
-The zero-option setup reference is TypeSafe.ai System One (decision / jev-latest). For a custom provider, pass --name, --protocol, --url and --model together.\n"
+  herdr-mcp semantic setup --name NAME [--protocol openai-chat] --url URL --model MODEL\n\
+  herdr-mcp semantic remove <route-name>\n\n\
+semantic setup never accepts an API key on argv. It reads the key privately from the terminal, or one line from stdin for automation.\n"
 }
 
 pub fn continuity_help() -> &'static str {
@@ -4321,24 +4209,10 @@ mod tests {
             })
         );
 
-        let fast_path = r#"{"endpoint_ref":"bep_test","page_ref":"bp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","objective":"Reach Goal Complete","idempotency_key":"fast-1"}"#;
-        assert_eq!(
-            parse(args(&[
-                "browser-page",
-                "fast-path",
-                "--params-json",
-                fast_path,
-            ]))
-            .unwrap()
-            .command,
-            Command::BrowserPage(BrowserPageCommand::FastPath {
-                params_json: fast_path.to_owned(),
-            })
-        );
-
         for invalid in [
             vec!["browser-page"],
             vec!["browser-page", "action"],
+            vec!["browser-page", "fast-path", "--params-json", "{}"],
             vec!["browser-page", "unknown", "--params-json", "{}"],
             vec!["browser-page", "action", "--params-json", ""],
         ] {
@@ -4982,33 +4856,9 @@ mod tests {
                 model: None,
             })
         );
-        assert_eq!(
-            parse(args(&[
-                "semantic",
-                "choose",
-                "--state",
-                "deploy result",
-                "--question",
-                "What should happen next?",
-                "--option",
-                "continue=more work remains",
-                "--option",
-                "done=acceptance is complete",
-            ]))
-            .unwrap()
-            .command,
-            Command::Semantic(SemanticCommand::Evaluate {
-                state: SemanticState::Text("deploy result".to_owned()),
-                question: "What should happen next?".to_owned(),
-                spec: SemanticQuestionSpec::Choose {
-                    options: vec![
-                        "continue=more work remains".to_owned(),
-                        "done=acceptance is complete".to_owned(),
-                    ],
-                },
-                json: false,
-            })
-        );
+        for retired in ["decide", "choose", "score"] {
+            assert!(parse(args(&["semantic", retired])).is_err());
+        }
         assert!(
             parse(args(&[
                 "semantic",

@@ -6311,7 +6311,6 @@ fn write_config_atomic(paths: &RuntimePaths, config: &Config) -> Result<(), Stri
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct SemanticProxyCapabilities {
-    pub evaluate: bool,
     pub chat: bool,
 }
 
@@ -6356,15 +6355,7 @@ pub(crate) fn semantic_proxy_capabilities() -> SemanticProxyCapabilities {
     let Ok(payload) = response.json::<Value>() else {
         return SemanticProxyCapabilities::default();
     };
-    let legacy_available = payload
-        .get("available")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     SemanticProxyCapabilities {
-        evaluate: payload
-            .get("evaluate_available")
-            .and_then(Value::as_bool)
-            .unwrap_or(legacy_available),
         chat: payload
             .get("chat_available")
             .and_then(Value::as_bool)
@@ -6378,29 +6369,12 @@ pub(crate) fn semantic_proxy_capabilities() -> SemanticProxyCapabilities {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub(crate) fn semantic_proxy_request(
-    payload: &Value,
-    timeout: std::time::Duration,
-) -> Result<Value, String> {
-    semantic_proxy_request_to("/semantic/systemone", payload, timeout, |payload| {
-        // Current Workers always send a non-empty model string, but a legacy
-        // Worker's `sanitizeSemanticModel` could null it out, so a null model is
-        // still accepted here as optional metadata.
-        payload
-            .get("model")
-            .is_some_and(|model| model.is_null() || model.as_str().is_some())
-            && payload.get("answers").and_then(Value::as_object).is_some()
-    })
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) fn semantic_proxy_chat_request(
     payload: &Value,
     timeout: std::time::Duration,
 ) -> Result<Value, String> {
     semantic_proxy_request_to("/semantic/chat", payload, timeout, |payload| {
-        // Same tolerance as the evaluate path: a null model is optional
-        // metadata, never a reason to reject usable content.
+        // A null model is optional metadata, never a reason to reject usable content.
         payload
             .get("model")
             .is_some_and(|model| model.is_null() || model.as_str().is_some())
@@ -6454,14 +6428,6 @@ fn semantic_proxy_request_to(
         return Err("semantic proxy returned an invalid response".to_owned());
     }
     Ok(payload)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-pub(crate) fn semantic_proxy_request(
-    _payload: &Value,
-    _timeout: std::time::Duration,
-) -> Result<Value, String> {
-    Err("semantic proxy is unsupported on this platform".to_owned())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

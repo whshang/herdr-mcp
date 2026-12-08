@@ -2,7 +2,7 @@
  * semantic-proxy.ts — optional enrolled-device semantic provider proxy.
  *
  * Owner of the Worker-wide semantic route pool and its HTTP surface:
- * `GET /semantic/status` plus `POST /semantic/systemone|chat`. The Worker holds
+ * `GET /semantic/status` plus `POST /semantic/chat`. The Worker holds
  * the provider credentials from the `HERDR_SEMANTIC_ROUTES` secret; enrolled
  * workstations authenticate with their device credential and receive only the
  * bounded semantic result. index.ts stays the Worker composition/router and
@@ -35,7 +35,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-type SemanticProtocol = "decision" | "decision-vercel" | "openai-chat";
+type SemanticProtocol = "openai-chat";
+type RetiredSemanticProtocol = "decision" | "decision-vercel";
+
+type RetiredSemanticRoute = {
+  name: string;
+  protocol: RetiredSemanticProtocol;
+};
 
 type EdgeSemanticRoute = {
   name: string;
@@ -64,7 +70,6 @@ type SemanticRouteResult =
 
 const SEMANTIC_ROUTE_LIMIT = 8;
 const SEMANTIC_ATTEMPT_LIMIT = 3;
-const SEMANTIC_BUDGET_MS = 3_000;
 const SEMANTIC_CHAT_BUDGET_MS = 15_000;
 const SEMANTIC_BACKGROUND_CHAT_BUDGET_MS = 60_000;
 const SEMANTIC_CHAT_MAX_TOKENS = 32_768;
@@ -80,16 +85,6 @@ const SEMANTIC_COOLDOWN_AUTH_MS = 5 * 60_000;
 // crates/herdr-mcp/src/semantic.rs.
 const SEMANTIC_DEFAULT_MAX_REQUESTS_PER_SECOND = 80;
 const SEMANTIC_DEFAULT_MAX_TOKENS_PER_SECOND = 100_000;
-// Batch-size guard (characters). Mirrors `MAX_REQUEST_CHARS` /
-// `MAX_STATE_PLUS_QUESTION_CHARS` in crates/herdr-mcp/src/semantic.rs.
-const SEMANTIC_MAX_REQUEST_CHARS = 64 * 1024;
-const SEMANTIC_MAX_STATE_PLUS_QUESTION_CHARS = 32 * 1024;
-// Byte budget for the serialized evaluate body the local runtime sends here.
-// Mirrors `MAX_REQUEST_BYTES` in crates/herdr-mcp/src/semantic.rs: the runtime
-// trims its state until the body fits 88 KiB, safely under this handler's
-// unchanged 96 KiB `readBodyBounded` cap. A body at or below this budget must
-// be accepted, never rejected with 413.
-export const SEMANTIC_MAX_REQUEST_BYTES = 88 * 1024;
 // The only `usage` fields a provider response may contribute. Everything else
 // (strings, nested objects, provider diagnostics) is dropped so a provider
 // cannot smuggle a credential into a log line or a response payload. Mirrors
@@ -159,15 +154,11 @@ const semanticRouteWindows = new Map<string, { second: number; requests: number;
 const semanticWarnedModels = new Set<string>();
 
 function semanticProtocol(value: unknown): SemanticProtocol | null {
-  return value === "decision"
-    || value === "decision-vercel"
-    || value === "openai-chat"
-    ? value
-    : null;
+  return value === "openai-chat" ? value : null;
 }
 
-function semanticModeForProtocol(protocol: SemanticProtocol): "evaluate" | "chat" {
-  return protocol === "openai-chat" ? "chat" : "evaluate";
+function isRetiredSemanticProtocol(value: unknown): value is RetiredSemanticProtocol {
+  return value === "decision" || value === "decision-vercel";
 }
 
 function validSemanticValue(value: unknown, max: number): value is string {
@@ -193,9 +184,11 @@ function semanticUrl(value: string): string | null {
   }
 }
 
-function semanticRoutes(env: Env): { ok: true; routes: EdgeSemanticRoute[] } | { ok: false } {
+function semanticRoutes(
+  env: Env,
+): { ok: true; routes: EdgeSemanticRoute[]; retiredRoutes: RetiredSemanticRoute[] } | { ok: false } {
   const raw = env.HERDR_SEMANTIC_ROUTES?.trim() ?? "";
-  if (!raw) return { ok: true, routes: [] };
+  if (!raw) return { ok: true, routes: [], retiredRoutes: [] };
 
   try {
     const parsed = JSON.parse(raw);
@@ -204,6 +197,7 @@ function semanticRoutes(env: Env): { ok: true; routes: EdgeSemanticRoute[] } | {
     }
     const names = new Set<string>();
     const routes: EdgeSemanticRoute[] = [];
+    const retiredRoutes: RetiredSemanticRoute[] = [];
     for (const value of parsed) {
       if (!isRecord(value)) return { ok: false };
       // `max_requests_per_second` / `max_tokens_per_second` are optional:
@@ -218,6 +212,14 @@ function semanticRoutes(env: Env): { ok: true; routes: EdgeSemanticRoute[] } | {
         "max_tokens_per_second",
       ]);
       if (Object.keys(value).some((key) => !allowed.has(key))) return { ok: false };
+      if (isRetiredSemanticProtocol(value.protocol)) {
+        const retiredName = typeof value.name === "string" ? value.name.trim() : "";
+        retiredRoutes.push({
+          name: retiredName || "retired",
+          protocol: value.protocol,
+        });
+        continue;
+      }
       const name = typeof value.name === "string" ? value.name.trim() : "";
       if (!/^[A-Za-z0-9_-]{1,64}$/.test(name) || names.has(name)) return { ok: false };
       const budget = (raw: unknown, fallback: number): number | null => {
@@ -258,29 +260,10 @@ function semanticRoutes(env: Env): { ok: true; routes: EdgeSemanticRoute[] } | {
       }
       routes.push({ name, protocol, url, model, apiKey, maxRequestsPerSecond, maxTokensPerSecond });
     }
-    return { ok: true, routes };
+    return { ok: true, routes, retiredRoutes };
   } catch {
     return { ok: false };
   }
-}
-
-function semanticQuestionsForRoute(
-  route: EdgeSemanticRoute,
-  questions: Record<string, unknown>,
-): Record<string, unknown> | null {
-  const converted: Record<string, unknown> = {};
-  if (semanticModeForProtocol(route.protocol) !== "evaluate") return null;
-  for (const [id, raw] of Object.entries(questions)) {
-    if (!isRecord(raw)) return null;
-    const type = raw.type;
-    if (type !== "noul" && type !== "choice" && type !== "score") return null;
-    if (route.protocol === "decision-vercel" && type === "noul") {
-      converted[id] = { ...raw, type: "boolean" };
-    } else {
-      converted[id] = raw;
-    }
-  }
-  return converted;
 }
 
 /**
@@ -334,55 +317,6 @@ export function semanticResponseModel(providerModel: unknown, route: EdgeSemanti
   return sanitizeSemanticModel(providerModel, route.apiKey)
     ?? sanitizeSemanticModel(route.model, route.apiKey)
     ?? SEMANTIC_UNKNOWN_MODEL;
-}
-
-function normalizeSemanticPayload(
-  route: EdgeSemanticRoute,
-  raw: unknown,
-): Record<string, unknown> | null {
-  if (!isRecord(raw) || !isRecord(raw.answers)) return null;
-  // Provider-supplied model and usage reach the runtime's traces, status JSON,
-  // and log lines, so both are sanitized here instead of passed through.
-  const usage = projectSemanticUsage(raw.usage);
-  const usageField = usage ? { usage } : {};
-  if (route.protocol !== "decision-vercel") {
-    if (typeof raw.model !== "string") return null;
-    return {
-      // A provider name that carries the key or sanitizes to nothing falls
-      // back to the configured model instead of reaching the runtime as null.
-      model: semanticResponseModel(raw.model, route),
-      answers: raw.answers,
-      ...usageField,
-    };
-  }
-  const answers: Record<string, unknown> = {};
-  for (const [id, value] of Object.entries(raw.answers)) {
-    if (!isRecord(value) || typeof value.type !== "string") return null;
-    if (value.type === "boolean") {
-      if (typeof value.probability !== "number") return null;
-      answers[id] = { type: "noul", noul: value.probability };
-    } else if (value.type === "choice" || value.type === "score") {
-      answers[id] = value;
-    } else {
-      return null;
-    }
-  }
-  return {
-    model: semanticResponseModel(route.model, route),
-    answers,
-    ...usageField,
-  };
-}
-
-/**
- * Counts Unicode code points instead of UTF-16 code units, mirroring Rust
- * `str::chars().count()` so both sides of the semantic contract measure an
- * emoji or other astral character as one character.
- */
-function semanticCharCount(value: string): number {
-  let count = 0;
-  for (const _ of value) count += 1;
-  return count;
 }
 
 /**
@@ -471,79 +405,6 @@ export function semanticRouteHealthSnapshot(name: string): {
 
 function semanticRetryClassForStatus(status: number): SemanticRetryClass {
   return status === 401 || status === 403 ? "fixed" : "backoff";
-}
-
-/**
- * Builds the typed-decision provider request. Kept separate from the call so
- * the pool can charge the route's rate budget (which needs the serialized body)
- * before it counts an attempt. Returns null for an invalid question set.
- */
-function semanticEvaluateRequest(
-  route: EdgeSemanticRoute,
-  state: unknown,
-  questions: Record<string, unknown>,
-): SemanticRouteRequest | null {
-  const routeQuestions = semanticQuestionsForRoute(route, questions);
-  if (!routeQuestions) return null;
-
-  const headers: Record<string, string> = {
-    authorization: "Bearer " + route.apiKey,
-    "content-type": "application/json",
-  };
-  let body: Record<string, unknown>;
-  if (route.protocol === "decision-vercel") {
-    headers["ai-evaluation-model-specification-version"] = "4";
-    headers["ai-model-id"] = route.model;
-    body = { state, questions: routeQuestions };
-  } else {
-    body = { state, questions: routeQuestions, model: route.model };
-  }
-  return { headers, body: JSON.stringify(body) };
-}
-
-async function callSemanticRoute(
-  route: EdgeSemanticRoute,
-  prepared: SemanticRouteRequest,
-  timeoutMs: number,
-): Promise<SemanticRouteResult> {
-  try {
-    const upstream = await fetch(route.url, {
-      method: "POST",
-      headers: prepared.headers,
-      body: prepared.body,
-      signal: AbortSignal.timeout(Math.max(1, timeoutMs)),
-    });
-    if (!upstream.ok) {
-      return {
-        ok: false,
-        fatal: upstream.status === 400 || upstream.status === 422,
-        status: upstream.status,
-        code: "semantic_provider_unavailable",
-        retry: semanticRetryClassForStatus(upstream.status),
-      };
-    }
-    const text = await upstream.text();
-    if (text.length > 256 * 1024) {
-      return {
-        ok: false,
-        fatal: false,
-        code: "semantic_provider_invalid_response",
-        retry: "backoff",
-      };
-    }
-    const normalized = normalizeSemanticPayload(route, JSON.parse(text));
-    if (!normalized) {
-      return {
-        ok: false,
-        fatal: false,
-        code: "semantic_provider_invalid_response",
-        retry: "backoff",
-      };
-    }
-    return { ok: true, payload: normalized };
-  } catch {
-    return { ok: false, fatal: false, code: "semantic_provider_unavailable", retry: "backoff" };
-  }
 }
 
 /**
@@ -639,7 +500,7 @@ async function callSemanticChatRoute(
     return {
       ok: true,
       payload: {
-        model: semanticResponseModel(route.model, route),
+        model: semanticResponseModel(payload.model, route),
         content,
         ...(usage ? { usage } : {}),
       },
@@ -652,7 +513,6 @@ async function callSemanticChatRoute(
 export async function handleSemanticProxy(
   request: Request,
   env: Env,
-  mode: "evaluate" | "chat" = "evaluate",
 ): Promise<Response> {
   const workstationId = request.headers.get("x-herdr-workstation")?.trim() ?? "";
   if (!/^[A-Za-z0-9_.-]{1,64}$/.test(workstationId)) {
@@ -673,13 +533,13 @@ export async function handleSemanticProxy(
     return noStoreJsonResponse({ ok: false, code: "semantic_provider_misconfigured" }, 503);
   }
   const routes = configured.routes;
+  const retiredRoutes = configured.retiredRoutes;
   if (request.method === "GET") {
-    const evaluateAvailable = routes.some((route) => semanticModeForProtocol(route.protocol) === "evaluate");
-    const chatAvailable = routes.some((route) => semanticModeForProtocol(route.protocol) === "chat");
+    const chatAvailable = routes.length > 0;
     return noStoreJsonResponse({
       ok: true,
-      available: evaluateAvailable || chatAvailable,
-      evaluate_available: evaluateAvailable,
+      available: chatAvailable,
+      evaluate_available: false,
       chat_available: chatAvailable,
       routes: routes.map((route) => ({
         // Status reports the configured route model, not a provider response.
@@ -688,6 +548,7 @@ export async function handleSemanticProxy(
         model: route.model,
         pinned: semanticModelPinned(route.model),
       })),
+      ...(retiredRoutes.length > 0 ? { retired_routes: retiredRoutes } : {}),
     });
   }
   if (routes.length === 0) {
@@ -702,53 +563,18 @@ export async function handleSemanticProxy(
       !parsed.ok && parsed.code === "payload_too_large" ? 413 : 400,
     );
   }
-  if (mode === "evaluate") {
-    const keys = Object.keys(parsed.value);
-    if (
-      keys.some((key) => key !== "state" && key !== "questions")
-      || !Object.prototype.hasOwnProperty.call(parsed.value, "state")
-      || !isRecord(parsed.value.questions)
-    ) {
-      return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
-    }
-    const questionCount = Object.keys(parsed.value.questions).length;
-    if (questionCount < 1 || questionCount > 32) {
-      return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
-    }
-    // Batch-size guard. The local runtime trims its state before sending, so
-    // anything still over budget here fails closed with a stable code instead
-    // of reaching a provider. Counted in Unicode code points, not UTF-16 code
-    // units, to match Rust `str::chars().count()`: an emoji costs one character
-    // on both sides.
-    const stateChars = semanticCharCount(JSON.stringify(parsed.value.state));
-    let questionsChars = 0;
-    let longestQuestionChars = 0;
-    for (const [id, question] of Object.entries(parsed.value.questions)) {
-      const chars = semanticCharCount(id) + semanticCharCount(JSON.stringify(question));
-      questionsChars += chars;
-      longestQuestionChars = Math.max(longestQuestionChars, chars);
-    }
-    if (
-      stateChars + questionsChars > SEMANTIC_MAX_REQUEST_CHARS
-      || stateChars + longestQuestionChars > SEMANTIC_MAX_STATE_PLUS_QUESTION_CHARS
-    ) {
-      return noStoreJsonResponse({ ok: false, code: "semantic_state_too_large" }, 413);
-    }
-  } else if (
+  if (
     Object.keys(parsed.value).some((key) => !SEMANTIC_CHAT_KEYS.has(key))
     || !Array.isArray(parsed.value.messages)
   ) {
     return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
   }
-  const chatOptions = mode === "chat" ? parseSemanticChatOptions(parsed.value) : null;
-  if (mode === "chat" && !chatOptions) {
+  const chatOptions = parseSemanticChatOptions(parsed.value);
+  if (!chatOptions) {
     return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
   }
 
-  const eligibleRoutes = routes.filter((route) => semanticModeForProtocol(route.protocol) === mode);
-  if (eligibleRoutes.length === 0) {
-    return noStoreJsonResponse({ ok: false, code: "semantic_provider_unavailable" }, 503);
-  }
+  const eligibleRoutes = routes;
   const now = Date.now();
   for (const [name, state] of semanticRouteHealth) {
     if (state.cooldownUntil <= now) {
@@ -759,11 +585,9 @@ export async function handleSemanticProxy(
     }
   }
   const start = semanticRouteCursor++ % eligibleRoutes.length;
-  const budgetMs = mode !== "chat"
-    ? SEMANTIC_BUDGET_MS
-    : chatOptions?.tier === "background"
-      ? SEMANTIC_BACKGROUND_CHAT_BUDGET_MS
-      : SEMANTIC_CHAT_BUDGET_MS;
+  const budgetMs = chatOptions.tier === "background"
+    ? SEMANTIC_BACKGROUND_CHAT_BUDGET_MS
+    : SEMANTIC_CHAT_BUDGET_MS;
   const deadline = Date.now() + budgetMs;
   let attempted = 0;
   let lastCode = "semantic_provider_unavailable";
@@ -773,13 +597,7 @@ export async function handleSemanticProxy(
     // Prepared before the attempt is counted: an over-budget route must not
     // spend one of the attempt-limit attempts, or it would starve every healthy
     // route behind it.
-    const prepared = mode === "chat"
-      ? semanticChatRequest(route, parsed.value.messages, chatOptions ?? undefined)
-      : semanticEvaluateRequest(
-        route,
-        parsed.value.state,
-        parsed.value.questions as Record<string, unknown>,
-      );
+    const prepared = semanticChatRequest(route, parsed.value.messages, chatOptions);
     if (!prepared) {
       return noStoreJsonResponse({ ok: false, code: "semantic_request_invalid" }, 400);
     }
@@ -790,22 +608,18 @@ export async function handleSemanticProxy(
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     attempted++;
-    const result = mode === "chat"
-      ? await callSemanticChatRoute(route, prepared, remaining)
-      : await callSemanticRoute(route, prepared, remaining);
+    const result = await callSemanticChatRoute(route, prepared, remaining);
     if (result.ok) {
       semanticRouteHealth.delete(route.name);
-      if (mode === "evaluate") {
-        // One structured line per successful evaluate call: route name,
-        // requested model, returned model, and provider usage. Never a key.
-        console.log(JSON.stringify({
-          event: "semantic_evaluate",
-          route: route.name,
-          requested_model: route.model,
-          returned_model: semanticResponseModel(result.payload.model, route),
-          usage: result.payload.usage ?? null,
-        }));
-      }
+      // One structured line per successful chat call: route name,
+      // requested model, returned model, and provider usage. Never a key.
+      console.log(JSON.stringify({
+        event: "semantic_chat",
+        route: route.name,
+        requested_model: route.model,
+        returned_model: semanticResponseModel(result.payload.model, route),
+        usage: result.payload.usage ?? null,
+      }));
       return noStoreJsonResponse(result.payload);
     }
     lastCode = result.code;

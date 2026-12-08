@@ -87,7 +87,7 @@ The MCP method catalog is already provider-neutral — the coupling is in the ha
 `crates/herdr-mcp/src/progressive_skills.rs:52-65`
 (`browser_session.create|open|archive|archive_status|inspect`,
 `browser_message.append`, `browser_dispatch.submit|status|stop`,
-`browser_composer.set_reasoning|set_apps`, `browser_page.lifecycle|action|fast_path`).
+`browser_composer.set_reasoning|set_apps`, `browser_page.lifecycle|action`).
 
 Two facts keep the Rust side cheap to decouple:
 

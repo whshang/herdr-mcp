@@ -246,7 +246,7 @@ current assistant turn ends
 queued content? ── yes ──► merge and send the next user message
        │ no
        ▼
-then consider semantic Auto: Jev -> LLM -> bounded script fallback
+then consider semantic Auto: LLM -> bounded script fallback
 ```
 
 この優先順位は意図的です。**明示的な次 turn のユーザー指示は、続けるかどうかをモデル自身が決めることより優先されます。**
@@ -284,9 +284,9 @@ z.ai と DeepSeek の Auto は Herdr の progress/settled wake 挙動だけを�
 
 ### Agent task の非同期 parent wake
 
-ChatGPT が `herdr_prompt` で長時間のローカル Agent task を dispatch すると、安定した browser session identity がリクエストと一緒に Runtime へ渡ります。Runtime は直ちに `task_id / dispatch_id / turn_id` を返し、その後 terminal result を durable parent inbox に保存します。拡張は Herdr settled event を低コストな trigger として使い続けますが、task ownership、`completed / blocked / failed`、Jev advisory、HUD task counter の権威は session-scoped inbox です。現在の `browser_session_ref` が所有する task だけがその conversation を wake できます。wake 配送が成功した後だけ acknowledge するため、拡張のオフラインや wake 失敗時も durable result は inbox に残ります。
+ChatGPT が `herdr_prompt` で長時間のローカル Agent task を dispatch すると、安定した browser session identity がリクエストと一緒に Runtime へ渡ります。Runtime は直ちに `task_id / dispatch_id / turn_id` を返し、その後 terminal result を durable parent inbox に保存します。拡張は Herdr settled event を低コストな trigger として使い続けますが、task ownership、`completed / blocked / failed`、決定論的 attention ガイド、HUD task counter の権威は session-scoped inbox です。現在の `browser_session_ref` が所有する task だけがその conversation を wake できます。wake 配送が成功した後だけ acknowledge するため、拡張のオフラインや wake 失敗時も durable result は inbox に残ります。
 
-inbox に未 acknowledge の terminal work がある場合、Runtime は scope 内の child summary を最大 16 件 freeze し、active sibling も含めて一度だけ `agent.attention.advise` を評価できます。結果は Parent 向け guidance として inbox に添付され、`verify_completion` は deterministic validation へ、`continue_unobserved` は独立して running 中の sibling をそのままにし、human/blocker/drift state は次の観測方向だけを決めます。terminal fact はそのまま Parent を wake し、Browser は二重の semantic grace 待ちや独自 probability threshold を持ちません。Jev が未設定、遅延、malformed、error の場合も同じ deterministic terminal wake を続行します。
+inbox に未 acknowledge の terminal work がある場合、Runtime は決定論的なタスクライフサイクルに基づき Parent guidance を添付します。`verify_completion` は deterministic validation へ、`continue_unobserved` は独立して running 中の sibling をそのままにし、human/blocker/drift state は次の観測方向だけを決めます。terminal fact はそのまま Parent を wake し、Browser は二重の semantic grace 待ちや独自 probability threshold を持ちません。
 
 この会話自身が dispatch した task はその会話の durable work であり、Auto による自動継続ではありません。したがって terminal wake は Auto 設定に依存せず、Auto が off でも配送されます。バイパスされるのは Auto の on/off だけです。runtime gate、handoff 中の block、ブラウザ identity / generation の検証、配送成功後のみ acknowledge する規律はそのまま適用され、pane 単位の settle / progress / rollover wake は引き続き Auto を要求します。所有判定は Runtime が行い、拡張は自分自身の `browser_session_ref` の session-scoped inbox を読むだけです。
 
@@ -308,20 +308,17 @@ ChatGPT の返信は、構文的には終わっていても意味的には未完
 deterministic safety / scope gates
         |
         v
-TypeSafe Jev / System One（設定済みの場合）
-        |
-        v uncertain / unavailable
 OpenAI-compatible LLM judge（設定済みの場合）
         |
         v ambiguous / unavailable
 bounded mechanical script fallback
 ```
 
-Jev は最初に狭い意味判定を行い、通常の Auto では高信頼の continue/done を最終結果として扱います。Jev が確定できない場合のみ LLM に進み、LLM も確定できない場合のみ精度の低い機械的な script fallback を使います。この fallback により Jev/LLM API を持たないユーザーでも基本 Auto を利用できますが、script が Jev/LLM の結果を上書きすることはありません。
+設定済みの場合は LLM judge が曖昧な応答を判定し、利用できない場合は有界な機械的 script fallback が基本 Auto を維持します。script が LLM judge の結果を上書きすることはありません。
 
-ブラウザ拡張は Provider の endpoint、model、API key を設定せず、ローカル Herdr Runtime の統一 semantic service だけを呼び出します。Provider 設定は 2 層だけで、単一マシンでは mode-`0600` の `config.json`、全体共有では認証済み Cloudflare Worker route pool を使います。同じ typed/chat capability にローカル route があればローカルを優先します。両方の層で `name / protocol / url / model / api_key` の共通 route JSON object を使い、`decision` と `decision-vercel` は typed evaluation、`openai-chat` は chat として protocol から自動判定します。shell/process environment は Provider 設定には使いません。設定順が route の優先順位で、最初の healthy route が primary、後続 route は failure/cooldown 時の bounded fallback です。route ごとの timeout と pool 全体の deadline は分離されています。
+ブラウザ拡張は Provider の endpoint、model、API key を設定せず、ローカル Herdr Runtime の `openai-chat` semantic service だけを呼び出します。Provider 設定は 2 層だけで、単一マシンでは mode-`0600` の `config.json`、全体共有では認証済み Cloudflare Worker route pool を使い、ローカル chat route がある場合はローカルを優先します。両方の層で `name / protocol / url / model / api_key` の共通 route JSON object を使い、`openai-chat` が有効です（従来の `decision` と `decision-vercel` エントリは互換のため読み込まれますが廃止済みとして無視されます）。shell/process environment は Provider 設定には使いません。設定順が route の優先順位で、最初の healthy route が primary、後続 route は failure/cooldown 時の bounded fallback です。
 
-Goal-aware automation ではさらに強い境界を維持します。Jev は既存の LLM Goal Supervisor に、`can_continue`、`needs_human`、`waiting_external`、`task_completed`、`needs_handoff` の 5 つの有界 semantic prior を一度に提供できます。これらの確率は advisory にすぎず、完了・待機・handoff・人間の判断境界・uncertain delivery については Work Memory/TODO evidence と deterministic runtime guard が引き続き authoritative です。
+Goal-aware automation は、完了・待機・handoff・人間の判断境界・uncertain delivery に関して Work Memory/TODO evidence と deterministic runtime guard のもとで LLM Goal Supervisor を直接実行します。
 
 ## 復旧は evidence-first
 

@@ -70,7 +70,7 @@ test("Simplified Chinese editable automation prompts use Chinese prose", () => {
   }
 });
 
-test("user configures semantic providers outside the extension | Given Runtime owns LLM and Jev routing | When Options is inspected | Then no provider credential controls remain", () => {
+test("user configures semantic providers outside the extension | Given Runtime owns LLM routing | When Options is inspected | Then no provider credential controls remain", () => {
   for (const retired of [
     "llmJudgeBaseUrl",
     "llmJudgeApiKey",

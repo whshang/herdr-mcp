@@ -483,9 +483,7 @@ globalThis.chrome = {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             available: Boolean(llmHandoffResponder),
-            evaluate_available: false,
             chat_available: Boolean(llmHandoffResponder),
-            providers: [],
             chat_providers: llmHandoffResponder ? ["test-runtime-chat"] : [],
             policy: "advisory_only",
             fallback: "existing_behavior",
@@ -517,16 +515,6 @@ globalThis.chrome = {
             model: "handoff-test",
             content: llmHandoffResponder(body),
           }),
-        });
-        return;
-      }
-      if (message.path === "/extension/semantic/evaluate") {
-        callback({
-          ok: true,
-          transport: "ipc",
-          status: 503,
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ ok: false, code: "not_configured" }),
         });
         return;
       }

@@ -287,7 +287,7 @@ ChatGPT composer 旁的 **排队** 和 HUD 的“手动继续”不是同一种�
 有排队内容？ ── yes ──► 合并并发送下一条用户消息
        │ no
        ▼
-再考虑语义 Auto：Jev -> LLM -> 有界脚本兜底
+再考虑语义 Auto：LLM -> 有界脚本兜底
 ```
 
 这条优先级很重要：**明确的用户下一轮意图优先于模型自己判断“要不要继续”。**
@@ -325,9 +325,9 @@ z.ai / DeepSeek 的 Auto 只负责 Herdr progress / settled 回推；ChatGPT 专
 
 ### Agent task 的异步 parent wake
 
-ChatGPT 通过 `herdr_prompt` 派出本地 Agent 长任务时，当前 WebChat 的稳定 browser session identity 会跟随请求进入 Runtime。Runtime 立即返回 `task_id / dispatch_id / turn_id`，并把后续 terminal 写入 durable parent inbox。扩展仍以 Herdr settled event 作为低成本触发信号，但真正的任务归属、`completed / blocked / failed`、Jev advisory 和 HUD task counters 都从 session-scoped inbox 读取；只有属于当前 `browser_session_ref` 的 task 才能唤醒当前会话。成功发送 wake 后才 acknowledge 对应 task，扩展离线或 wake 失败时结果继续留在 inbox。
+ChatGPT 通过 `herdr_prompt` 派出本地 Agent 长任务时，当前 WebChat 的稳定 browser session identity 会跟随请求进入 Runtime。Runtime 立即返回 `task_id / dispatch_id / turn_id`，并把后续 terminal 写入 durable parent inbox。扩展仍以 Herdr settled event 作为低成本触发信号，但真正的任务归属、`completed / blocked / failed`、确定性 attention 提示和 HUD task counters 都从 session-scoped inbox 读取；只有属于当前 `browser_session_ref` 的 task 才能唤醒当前会话。成功发送 wake 后才 acknowledge 对应 task，扩展离线或 wake 失败时结果继续留在 inbox。
 
-当 inbox 出现未 acknowledge 的 terminal work 时，Runtime 可以把当前 scope 内最多 16 个 child summary 连同仍在运行的 sibling 一次冻结，并只做一次 `agent.attention.advise`。结果作为 Parent guidance 附在 inbox 上：`verify_completion` 进入确定性 validation，`continue_unobserved` 让独立运行的 sibling 继续，human/blocker/drift 状态只决定下一步观察方向。terminal fact 本身仍立即触发 Parent wake；Browser 不再增加第二次 semantic grace 等待，也不维护自己的概率阈值。Jev 未配置、超时、返回异常或 provider 失败时，继续走同一条确定性 terminal wake。
+当 inbox 出现未 acknowledge 的 terminal work 时，Runtime 基于确定性任务生命周期附上 Parent guidance：`verify_completion` 进入确定性 validation，`continue_unobserved` 让独立运行的 sibling 继续，human/blocker/drift 状态只决定下一步观察方向。terminal fact 本身仍立即触发 Parent wake；Browser 不再增加第二次 semantic grace 等待，也不维护概率阈值。
 
 本会话自己派出的任务属于它自己的 durable work，不是 Auto 的自动续写，因此它的 terminal wake 不依赖 Auto 开关：即使 Auto 关闭也会送达。被绕过的只有 Auto 开关本身——runtime 门禁、handoff 进行中的阻断、浏览器身份/代际校验，以及「成功送达后才 acknowledge」全部保留；所有 pane 级 settle、progress 与 rollover 唤醒仍然需要 Auto。归属由 Runtime 判定：扩展不自行判断任务归属，只读取自己 `browser_session_ref` 的 session-scoped inbox。
 
@@ -353,20 +353,17 @@ ChatGPT 通过 `herdr_prompt` 派出本地 Agent 长任务时，当前 WebChat �
 确定性的安全 / 作用域门
         |
         v
-已配置时先用 TypeSafe Jev / System One
-        |
-        v 不确定 / 不可用
-已配置时再用 OpenAI-compatible LLM judge
+已配置时使用 OpenAI-compatible LLM judge
         |
         v 含糊 / 不可用
 有界机械脚本兜底
 ```
 
-Jev 先回答窄化的语义问题；普通 Auto 中，高置信度的 continue/done 结果直接生效。Jev 无法确定时才交给 LLM；LLM 仍无法明确判断时才退到精度较低的机械脚本。脚本的作用是保证没有 Jev/LLM API 的用户仍有基础 Auto，不能反向推翻 Jev/LLM 已经作出的判断。
+已配置时由 LLM judge 回答是否继续；LLM 不可用或含糊时退到有界机械脚本，保证未配置 Provider 时仍有基础 Auto。机械脚本不推翻 LLM judge 的判断。
 
-浏览器扩展不配置 Provider endpoint、model 或 API key，只调用本机 Herdr Runtime 的统一语义服务。Provider 配置只有两层：单机使用 mode-`0600` 的 `config.json`，全局使用已认证 Cloudflare Worker 的共享 route pool；同一 typed/chat 能力有本机 route 时优先本机。两层都使用统一的 `name / protocol / url / model / api_key` route JSON 对象；`decision` 与 `decision-vercel` 自动归为 typed evaluation，`openai-chat` 自动归为 chat；shell/process environment 不作为 Provider 配置来源。route 的配置顺序就是优先级：第一个健康 route 为 primary，后续 route 只在失败或 cooldown 后有界接替；Jev 与 LLM route 的单次 timeout 与整个 pool 的总 deadline 分开。
+浏览器扩展不配置 Provider endpoint、model 或 API key，只调用本机 Herdr Runtime 的 `openai-chat` 语义服务。Provider 配置只有两层：单机使用 mode-`0600` 的 `config.json`，全局使用已认证 Cloudflare Worker 的共享 route pool；有本机 chat route 时优先本机。两层都使用统一的 `name / protocol / url / model / api_key` route JSON 对象（`openai-chat` 生效；遗留的 `decision` 与 `decision-vercel` 保持兼容加载但已退役并忽略）；shell/process environment 不作为 Provider 配置来源。route 的配置顺序就是优先级：第一个健康 route 为 primary，后续 route 只在失败或 cooldown 后有界接替。
 
-Goal 模式使用更强的边界。Jev 可以一次向现有 LLM Goal Supervisor 提供五个有界语义 prior：`can_continue`、`needs_human`、`waiting_external`、`task_completed`、`needs_handoff`。这些概率只用于辅助判断；Work Memory/TODO evidence 与确定性的 runtime guard 仍是完成、等待、接力、人工边界和 uncertain delivery 的权威。
+Goal 模式直接由 LLM Goal Supervisor 在 Work Memory/TODO evidence 与确定性 runtime guard 约束下负责完成、等待、接力、人工边界与 uncertain delivery 权威。
 
 ## 页面卡住：先判断发生了什么
 

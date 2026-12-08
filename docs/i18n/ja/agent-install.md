@@ -39,16 +39,16 @@ herdr-mcp doctor
 
 macOS は Cloudflare の作業の前に `herdr-mcp permissions status` を実行。`needs_setup` の時だけ安定 broker に Full Disk Access を付与し `herdr-mcp permissions verify`。保護パスを探査せず `sudo` も使わない。broker は MCP ファイル/Git の TCC のみ。Linux は user-service / process backend、Windows は Startup フォルダ + Credential Manager。Node.js 等は不要。
 
-### 任意：高速セマンティック判断
+### 任意：セマンティック Chat 判定
 
-コア runtime が正常になった後、高速 decision モデルは任意であることを案内する。推奨例は [TypeSafe.ai](https://typesafe.ai/)（必須ではなく、インストールを妨げない）。ユーザーは API Key を作成し、次を実行できる。
+`openai-chat` ルートはブラウザ Auto、Goal Supervisor、Work Compactor、handoff 要約向けの任意機能であり、インストールを妨げない。コア runtime が正常になった後、ユーザーは次を実行できる。
 
 ```bash
-herdr-mcp semantic setup
+herdr-mcp semantic setup --name chat --protocol openai-chat --url https://api.openai.com/v1/chat/completions --model gpt-4.1-mini
 herdr-mcp semantic status
 ```
 
-`semantic setup` は API Key を非表示入力から読む。他の Provider は `--name`、`--protocol`、`--url`、`--model` で設定可能。省略しても決定論的動作を維持する。
+`semantic setup` は API Key を非表示入力から読む。省略しても決定論的動作を維持する。
 
 ## 4. 最初の Worker：Cloudflare + bootstrap
 
