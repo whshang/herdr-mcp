@@ -1071,3 +1071,373 @@ pub(crate) fn apply_exec_confirmation(
         }
     }
 }
+
+pub(crate) const TERMINAL_AGENT_BINDING_KIND: &str = "terminal_agent_binding_v1";
+pub(crate) const TERMINAL_AGENT_DISPATCH_KIND: &str = "terminal_agent_dispatch_v1";
+
+#[derive(Debug, Clone)]
+pub(crate) struct AgentBindingSpec {
+    pub(crate) agent_kind: String,
+    pub(crate) token: String,
+    pub(crate) dir: PathBuf,
+    pub(crate) state_file: PathBuf,
+}
+
+impl AgentBindingSpec {
+    pub(crate) fn cleanup(&self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct AgentBindingRecord {
+    pub(crate) schema_version: u32,
+    pub(crate) receipt_op_id: String,
+    pub(crate) agent_kind: String,
+    pub(crate) token: String,
+    pub(crate) state_file: String,
+}
+
+pub(crate) fn parse_and_validate_agent_kind(
+    object: &Map<String, Value>,
+) -> Result<Option<String>, PutError> {
+    match object.get("agent_kind") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 64
+                || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(PutError::not_delivered(
+                    "invalid_params",
+                    "agent_kind must be a valid non-empty agent identifier",
+                ));
+            }
+            if !crate::capability_probe::is_supported_agent_kind(trimmed) {
+                return Err(PutError::not_delivered(
+                    "unsupported_agent_kind",
+                    format!("agent kind '{trimmed}' is not in the supported agent allowlist"),
+                ));
+            }
+            let visibility = crate::agent_visibility::AgentVisibility::from_env();
+            if !visibility.is_visible(None, Some(trimmed)) {
+                return Err(PutError::not_delivered(
+                    "agent_not_allowed",
+                    format!("agent kind '{trimmed}' is not visible under HERDR_MCP_AGENT_ALLOW"),
+                ));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        Some(_) => Err(PutError::not_delivered(
+            "invalid_params",
+            "agent_kind must be a string",
+        )),
+    }
+}
+
+pub(crate) fn prepare_agent_binding(agent_kind: &str) -> Result<AgentBindingSpec, PutError> {
+    #[cfg(not(unix))]
+    {
+        let _ = agent_kind;
+        Err(PutError::not_delivered(
+            "dispatch_unsupported_platform",
+            "agent binding is only supported on Unix platforms",
+        ))
+    }
+
+    #[cfg(unix)]
+    {
+        let state_dir = default_state_dir()?;
+        fs::create_dir_all(&state_dir).map_err(|e| map_io_put_error("create state dir", &e))?;
+        let state_canon = fs::canonicalize(&state_dir)
+            .map_err(|e| map_io_put_error("canonicalize state dir", &e))?;
+        let agent_root = create_private_subdir(&state_canon, "terminal-agent")?;
+        let dir_id = format!("ag_{}", random_hex(12)?);
+        let token = random_hex(16)?;
+        let dir = create_private_subdir(&agent_root, &dir_id)?;
+        let state_file = dir.join("agent_state");
+        Ok(AgentBindingSpec {
+            agent_kind: agent_kind.to_owned(),
+            token,
+            dir,
+            state_file,
+        })
+    }
+}
+
+pub(crate) fn agent_binding_ledger_id(receipt_op_id: &str) -> String {
+    format!("agent_binding:{receipt_op_id}")
+}
+
+pub(crate) fn persist_agent_binding(
+    store: &mut StateStore,
+    receipt_op_id: &str,
+    spec: &AgentBindingSpec,
+) -> Result<(), String> {
+    let record = AgentBindingRecord {
+        schema_version: 1,
+        receipt_op_id: receipt_op_id.to_owned(),
+        agent_kind: spec.agent_kind.clone(),
+        token: spec.token.clone(),
+        state_file: spec.state_file.to_string_lossy().into_owned(),
+    };
+    let encoded = serde_json::to_string(&record).map_err(|e| e.to_string())?;
+    store.put_operation_ledger(OperationLedgerInput {
+        op_id: &agent_binding_ledger_id(receipt_op_id),
+        kind: TERMINAL_AGENT_BINDING_KIND,
+        idempotency_key: None,
+        request_hash: None,
+        phase: "active",
+        state: "bound",
+        result_json: &encoded,
+        now_ms: crate::mcp::mutation_lease_now_ms(),
+        expires_at: None,
+    })
+}
+
+pub(crate) fn load_and_verify_agent_binding(
+    store: &StateStore,
+    receipt_op_id: &str,
+    requested_kind: Option<&str>,
+) -> Result<AgentBindingRecord, PutError> {
+    let row = store
+        .operation_ledger(&agent_binding_ledger_id(receipt_op_id))
+        .map_err(|e| PutError::not_delivered("state_store_unavailable", e))?
+        .ok_or_else(|| {
+            PutError::not_delivered(
+                "agent_not_bound",
+                "terminal has no bound supported agent; pass agent_kind on terminal.run",
+            )
+        })?;
+    if row.kind != TERMINAL_AGENT_BINDING_KIND || row.phase.as_deref() != Some("active") {
+        return Err(PutError::not_delivered(
+            "agent_not_bound",
+            "terminal agent binding is not active",
+        ));
+    }
+    let record: AgentBindingRecord =
+        serde_json::from_str(row.result_json.as_deref().unwrap_or("null")).map_err(|_| {
+            PutError::not_delivered("agent_state_unknown", "agent binding record is invalid")
+        })?;
+    if !crate::capability_probe::is_supported_agent_kind(&record.agent_kind) {
+        return Err(PutError::not_delivered(
+            "unsupported_agent_kind",
+            format!("bound agent kind '{}' is unsupported", record.agent_kind),
+        ));
+    }
+    let visibility = crate::agent_visibility::AgentVisibility::from_env();
+    if !visibility.is_visible(None, Some(&record.agent_kind)) {
+        return Err(PutError::not_delivered(
+            "agent_not_allowed",
+            format!(
+                "bound agent kind '{}' is excluded by HERDR_MCP_AGENT_ALLOW",
+                record.agent_kind
+            ),
+        ));
+    }
+    if let Some(req) = requested_kind
+        && req != record.agent_kind
+    {
+        return Err(PutError::not_delivered(
+            "agent_kind_mismatch",
+            format!(
+                "requested agent_kind '{req}' does not match bound agent '{}'",
+                record.agent_kind
+            ),
+        ));
+    }
+    Ok(record)
+}
+
+pub(crate) fn classify_agent_readiness(status: &str) -> Result<(), (&'static str, &'static str)> {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "blocked"
+        | "waiting_approval"
+        | "waiting_for_approval"
+        | "needs_approval"
+        | "human_approval"
+        | "approval_required" => Err((
+            "human_boundary_blocked",
+            "agent is in human-approval or blocked state; dispatch_agent write forbidden",
+        )),
+        "working" | "running" | "busy" => {
+            Err(("target_busy", "agent is busy and not ready for dispatch"))
+        }
+        "idle" | "done" => Ok(()),
+        _ => Err((
+            "agent_state_unknown",
+            "agent readiness state is unknown; refusing dispatch",
+        )),
+    }
+}
+
+pub(crate) fn verify_agent_state_file_ready(binding: &AgentBindingRecord) -> Result<(), PutError> {
+    #[cfg(not(unix))]
+    {
+        let _ = binding;
+        Err(PutError::not_delivered(
+            "dispatch_unsupported_platform",
+            "agent dispatch state verification is only supported on Unix platforms",
+        ))
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let state_path = Path::new(&binding.state_file);
+        let dir = state_path.parent().ok_or_else(|| {
+            PutError::not_delivered("agent_state_unknown", "invalid agent state path")
+        })?;
+        let euid = rustix::process::geteuid().as_raw();
+        let dir_meta = fs::symlink_metadata(dir).map_err(|_| {
+            PutError::not_delivered("agent_state_unknown", "agent state directory is absent")
+        })?;
+        if dir_meta.file_type().is_symlink()
+            || !dir_meta.file_type().is_dir()
+            || dir_meta.uid() != euid
+        {
+            return Err(PutError::not_delivered(
+                "agent_state_unknown",
+                "agent state directory failed ownership/symlink verification",
+            ));
+        }
+        let meta = fs::symlink_metadata(state_path).map_err(|_| {
+            PutError::not_delivered("agent_state_unknown", "agent state file is absent")
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.uid() != euid {
+            return Err(PutError::not_delivered(
+                "agent_state_unknown",
+                "agent state file failed ownership/symlink verification",
+            ));
+        }
+        let raw = fs::read_to_string(state_path).map_err(|_| {
+            PutError::not_delivered("agent_state_unknown", "cannot read agent state file")
+        })?;
+        let parts: Vec<&str> = raw.trim().split(':').collect();
+        let [status, token, pid_str] = parts.as_slice() else {
+            return Err(PutError::not_delivered(
+                "agent_state_unknown",
+                "agent state file format is invalid",
+            ));
+        };
+        if *token != binding.token {
+            return Err(PutError::not_delivered(
+                "agent_state_unknown",
+                "agent state token mismatch",
+            ));
+        }
+        let pid = pid_str
+            .parse::<u32>()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| PutError::not_delivered("agent_state_unknown", "invalid agent pid"))?;
+        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if !alive {
+            return Err(PutError::not_delivered(
+                "agent_state_unknown",
+                "bound agent process is not alive",
+            ));
+        }
+        classify_agent_readiness(status).map_err(|(code, msg)| PutError::not_delivered(code, msg))
+    }
+}
+
+pub(crate) fn validate_dispatch_prompt(object: &Map<String, Value>) -> Result<String, PutError> {
+    let Some(prompt) = object.get("prompt").and_then(Value::as_str) else {
+        return Err(PutError::not_delivered(
+            "invalid_params",
+            "herdr_mcp.terminal.dispatch_agent requires a non-empty string 'prompt'",
+        ));
+    };
+    if prompt.trim().is_empty() {
+        return Err(PutError::not_delivered(
+            "invalid_params",
+            "herdr_mcp.terminal.dispatch_agent 'prompt' must not be empty",
+        ));
+    }
+    if prompt.len() > crate::runtime_adapter::HC_TERMINAL_SEND_MAX_BYTES {
+        return Err(PutError::not_delivered(
+            "invalid_params",
+            format!(
+                "herdr_mcp.terminal.dispatch_agent 'prompt' exceeds {} bytes",
+                crate::runtime_adapter::HC_TERMINAL_SEND_MAX_BYTES
+            ),
+        ));
+    }
+    if prompt.chars().any(char::is_control) {
+        return Err(PutError::not_delivered(
+            "invalid_params",
+            "herdr_mcp.terminal.dispatch_agent 'prompt' must not contain control characters",
+        ));
+    }
+    Ok(prompt.to_owned())
+}
+
+pub(crate) fn optional_parent_session_ref(
+    object: &Map<String, Value>,
+) -> Result<Option<String>, PutError> {
+    match object.get("parent_session_ref") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+                return Err(PutError::not_delivered(
+                    "invalid_params",
+                    "parent_session_ref must be a bounded non-empty string without control chars",
+                ));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        Some(_) => Err(PutError::not_delivered(
+            "invalid_params",
+            "parent_session_ref must be a string",
+        )),
+    }
+}
+
+pub(crate) struct AgentDispatchRecordInput<'a> {
+    pub(crate) receipt_op_id: &'a str,
+    pub(crate) backend_kind: &'a str,
+    pub(crate) backend_instance: &'a str,
+    pub(crate) target: &'a str,
+    pub(crate) agent_kind: &'a str,
+    pub(crate) parent_session_ref: Option<&'a str>,
+    pub(crate) delivery_state: &'a str,
+    pub(crate) task_state: &'a str,
+}
+
+pub(crate) fn record_agent_dispatch(
+    store: &mut StateStore,
+    input: AgentDispatchRecordInput<'_>,
+) -> Result<String, String> {
+    let hex = random_hex(12).map_err(|e| e.message)?;
+    let dispatch_id = format!("tdisp_{hex}");
+    let payload = json!({
+        "schema_version": 1,
+        "dispatch_id": dispatch_id,
+        "receipt_op_id": input.receipt_op_id,
+        "backend_kind": input.backend_kind,
+        "backend_instance": input.backend_instance,
+        "target": input.target,
+        "agent_kind": input.agent_kind,
+        "parent_session_ref": input.parent_session_ref,
+        "delivery_state": input.delivery_state,
+        "task_state": input.task_state,
+        "task_terminal_state": Value::Null,
+        "task_completed": false,
+    });
+    store.put_operation_ledger(OperationLedgerInput {
+        op_id: &format!("agent_dispatch:{dispatch_id}"),
+        kind: TERMINAL_AGENT_DISPATCH_KIND,
+        idempotency_key: None,
+        request_hash: None,
+        phase: "active",
+        state: input.task_state,
+        result_json: &payload.to_string(),
+        now_ms: crate::mcp::mutation_lease_now_ms(),
+        expires_at: None,
+    })?;
+    Ok(dispatch_id)
+}

@@ -42,10 +42,10 @@ use crate::config::{
 use crate::core_terminal::{self, CORE_BUILTIN_ALIAS, CORE_REF_PREFIX, CoreEndpointConfig};
 use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
-    TERMINAL_EVENTS_METHOD, TERMINAL_EXEC_METHOD, TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD,
-    TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD, TERMINAL_LIST_METHOD, TERMINAL_PUT_METHOD,
-    TERMINAL_READ_METHOD, TERMINAL_RM_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD,
-    TERMINAL_SEND_METHOD, TERMINAL_WAIT_METHOD,
+    TERMINAL_DISPATCH_AGENT_METHOD, TERMINAL_EVENTS_METHOD, TERMINAL_EXEC_METHOD,
+    TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD,
+    TERMINAL_LIST_METHOD, TERMINAL_PUT_METHOD, TERMINAL_READ_METHOD, TERMINAL_RM_METHOD,
+    TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD, TERMINAL_WAIT_METHOD,
 };
 use crate::pty_terminal;
 use crate::rex_terminal::{self, RexEndpoint};
@@ -96,6 +96,7 @@ fn capabilities_json() -> Value {
         "send_text": "unsupported",
         "run": "unsupported",
         "exec": "supported",
+        "dispatch_agent": "supported",
     })
 }
 
@@ -285,6 +286,15 @@ const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
         tmux: VerbSupport::Write("delivered"),
         rex: VerbSupport::Write("delivered"),
         pty: VerbSupport::Write("delivered"),
+    },
+    TerminalVerbDescriptor {
+        verb: "dispatch_agent",
+        method: TERMINAL_DISPATCH_AGENT_METHOD,
+        core: VerbSupport::Write("delivered"),
+        tui: VerbSupport::Write("delivered"),
+        tmux: VerbSupport::Write("accepted"),
+        rex: VerbSupport::Write("accepted"),
+        pty: VerbSupport::Write("accepted"),
     },
 ];
 
@@ -1669,6 +1679,13 @@ pub fn terminal_namespace_call_for_caller_with_backend_and_cancellation(
                         Instant::now() + TERMINAL_OVERALL_DEADLINE,
                     );
                 }
+                if method == TERMINAL_DISPATCH_AGENT_METHOD {
+                    return pty_terminal::dispatch_agent(
+                        method,
+                        params,
+                        Instant::now() + TERMINAL_OVERALL_DEADLINE,
+                    );
+                }
                 if matches!(
                     method,
                     TERMINAL_SEND_METHOD | TERMINAL_KEYS_METHOD | TERMINAL_KILL_METHOD
@@ -1940,6 +1957,9 @@ fn terminal_write_call_inner(
                 TERMINAL_EXEC_METHOD => {
                     core_terminal::handle_exec(&core_config, &store, object, deadline)
                 }
+                TERMINAL_DISPATCH_AGENT_METHOD => {
+                    core_terminal::handle_dispatch_agent(&core_config, &mut store, object, deadline)
+                }
                 _ => terminal_write_refusal(method),
             }
         }
@@ -1952,6 +1972,7 @@ fn terminal_write_call_inner(
                     | TERMINAL_LABEL_METHOD
                     | TERMINAL_PUT_METHOD
                     | TERMINAL_EXEC_METHOD
+                    | TERMINAL_DISPATCH_AGENT_METHOD
             ) {
                 return terminal_write_refusal(method);
             }
@@ -1978,6 +1999,9 @@ fn terminal_write_call_inner(
                         }
                         TERMINAL_EXEC_METHOD => {
                             "herdr_mcp.terminal.exec on Rex requires an explicit 'backend_instance' selector"
+                        }
+                        TERMINAL_DISPATCH_AGENT_METHOD => {
+                            "herdr_mcp.terminal.dispatch_agent on Rex requires an explicit 'backend_instance' selector"
                         }
                         _ => {
                             "herdr_mcp.terminal.keys on Rex requires an explicit 'backend_instance' selector"
@@ -2008,6 +2032,9 @@ fn terminal_write_call_inner(
                 TERMINAL_LABEL_METHOD => rex_terminal::handle_label(&endpoint, object, deadline),
                 TERMINAL_PUT_METHOD => rex_terminal::handle_put(&endpoint, object, deadline),
                 TERMINAL_EXEC_METHOD => rex_terminal::handle_exec(&endpoint, object, deadline),
+                TERMINAL_DISPATCH_AGENT_METHOD => {
+                    rex_terminal::handle_dispatch_agent(&endpoint, object, deadline)
+                }
                 _ => terminal_write_refusal(method),
             }
         }
@@ -2106,6 +2133,21 @@ fn terminal_write_call_inner(
                         &config.terminals,
                         &tmux_bin,
                         &store,
+                        object,
+                        deadline,
+                    )
+                }
+                TERMINAL_DISPATCH_AGENT_METHOD => {
+                    let mut store = match core_terminal::open_default_state_store() {
+                        Ok(store) => store,
+                        Err(error) => {
+                            return router_error_json(method, "state_store_unavailable", error);
+                        }
+                    };
+                    tmux_terminal::handle_dispatch_agent(
+                        &config.terminals,
+                        &tmux_bin,
+                        &mut store,
                         object,
                         deadline,
                     )
@@ -2360,6 +2402,207 @@ fn tui_terminal_write(
         crate::terminal_ops::apply_exec_confirmation(&mut resp, &job, conf);
         return resp;
     }
+    if method == TERMINAL_DISPATCH_AGENT_METHOD {
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "machine"
+                    | "backend_instance"
+                    | "target"
+                    | "terminal_ref"
+                    | "expected_generation"
+                    | "prompt"
+                    | "agent_kind"
+                    | "parent_session_ref"
+            ) {
+                return tui_terminal::TuiError::new(
+                    "invalid_params",
+                    format!("{method} does not accept parameter '{key}'"),
+                )
+                .into_json(method);
+            }
+        }
+        let prompt = match crate::terminal_ops::validate_dispatch_prompt(object) {
+            Ok(p) => p,
+            Err(err) => {
+                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            }
+        };
+        let requested_kind = match crate::terminal_ops::parse_and_validate_agent_kind(object) {
+            Ok(k) => k,
+            Err(err) => {
+                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            }
+        };
+        let parent_session_ref = match crate::terminal_ops::optional_parent_session_ref(object) {
+            Ok(p) => p,
+            Err(err) => {
+                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            }
+        };
+        let receipt = match tui_creation_receipt(&mut store, socket_path, object, method, deadline)
+        {
+            Ok(receipt) => receipt,
+            Err(error) => return error,
+        };
+        let receipt_op_id = receipt["op_id"].as_str().unwrap_or("tui_run");
+        let binding = match crate::terminal_ops::load_and_verify_agent_binding(
+            &store,
+            receipt_op_id,
+            requested_kind.as_deref(),
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            }
+        };
+        let pane_id = receipt["pane_id"].as_str().unwrap_or_default();
+        let client = crate::herdr::HerdrClient::new(socket_path);
+        let agent_info = match client.call_with_timeout(
+            "agent.get",
+            json!({"pane_id": pane_id}),
+            deadline.saturating_duration_since(Instant::now()),
+        ) {
+            Ok(info) => info,
+            Err(err) => {
+                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            }
+        };
+        let Some(agent_obj) = agent_info.get("agent").and_then(Value::as_object) else {
+            return tui_terminal::TuiError::new(
+                "agent_state_unknown",
+                format!("TUI agent.get on '{pane_id}' returned no agent object"),
+            )
+            .into_json(method);
+        };
+        let live_kind = agent_obj
+            .get("kind")
+            .or_else(|| agent_obj.get("agent_kind"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(kind) = live_kind {
+            if !crate::capability_probe::is_supported_agent_kind(kind) {
+                return tui_terminal::TuiError::new(
+                    "unsupported_agent_kind",
+                    format!("live TUI agent kind '{kind}' is not in the supported agent allowlist"),
+                )
+                .into_json(method);
+            }
+            if !kind.eq_ignore_ascii_case(&binding.agent_kind) {
+                return tui_terminal::TuiError::new(
+                    "agent_kind_mismatch",
+                    format!(
+                        "live TUI agent kind '{kind}' does not match bound agent '{}'",
+                        binding.agent_kind
+                    ),
+                )
+                .into_json(method);
+            }
+        }
+        let visibility = crate::agent_visibility::AgentVisibility::from_env();
+        if !visibility.is_visible(
+            agent_obj.get("name").and_then(Value::as_str),
+            live_kind.or(Some(binding.agent_kind.as_str())),
+        ) {
+            return tui_terminal::TuiError::new(
+                "agent_not_allowed",
+                "agent on target TUI pane is hidden by HERDR_MCP_AGENT_ALLOW",
+            )
+            .into_json(method);
+        }
+        let live_status = agent_obj
+            .get("status")
+            .or_else(|| agent_obj.get("state"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if let Err((code, msg)) = crate::terminal_ops::classify_agent_readiness(live_status) {
+            return tui_terminal::TuiError::new(code, msg).into_json(method);
+        }
+        if Instant::now() >= deadline {
+            return tui_terminal::TuiError::deadline_exceeded(
+                "overall deadline exceeded before dispatching to TUI agent",
+            )
+            .into_json(method);
+        }
+        let prompt_resp = match client.call_with_timeout(
+            "agent.prompt",
+            json!({"pane_id": pane_id, "text": prompt, "prompt": prompt}),
+            deadline.saturating_duration_since(Instant::now()),
+        ) {
+            Ok(resp) => resp,
+            Err(err) => {
+                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            }
+        };
+        let has_prompt_receipt = prompt_resp
+            .get("prompt")
+            .and_then(Value::as_object)
+            .is_some_and(|p| {
+                p.get("prompt_id")
+                    .or_else(|| p.get("turn_id"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || p.get("accepted").and_then(Value::as_bool) == Some(true)
+            });
+        let (delivery_state, task_state, ok) = if has_prompt_receipt {
+            ("delivered", "submitted", true)
+        } else {
+            ("accepted", "accepted", false)
+        };
+        let target = format!("tui:{pane_id}");
+        let dispatch_id = match crate::terminal_ops::record_agent_dispatch(
+            &mut store,
+            crate::terminal_ops::AgentDispatchRecordInput {
+                receipt_op_id,
+                backend_kind: "tui",
+                backend_instance: TUI_BUILTIN_ALIAS,
+                target: &target,
+                agent_kind: &binding.agent_kind,
+                parent_session_ref: parent_session_ref.as_deref(),
+                delivery_state,
+                task_state,
+            },
+        ) {
+            Ok(id) => id,
+            Err(error) => {
+                return json!({
+                    "ok": false,
+                    "code": "state_store_unavailable",
+                    "method": method,
+                    "runtime": "tui",
+                    "delivery_state": "unknown",
+                    "retryable": false,
+                    "fallback_allowed": false,
+                    "message": format!("dispatched to TUI agent, but task ledger persist failed: {error}"),
+                });
+            }
+        };
+        let mut resp = json!({
+            "ok": ok,
+            "method": method,
+            "runtime": "tui",
+            "backend_kind": "tui",
+            "backend_instance": TUI_BUILTIN_ALIAS,
+            "delivery_state": delivery_state,
+            "fallback_allowed": false,
+            "creation_receipt_op_id": receipt_op_id,
+            "dispatch_id": dispatch_id,
+            "agent_kind": binding.agent_kind,
+            "parent_session_ref": parent_session_ref,
+            "task_state": task_state,
+            "task_terminal_state": Value::Null,
+            "task_completed": false,
+            "pane_id": pane_id,
+            "target": target,
+            "prompt": prompt_resp.get("prompt").cloned().unwrap_or(Value::Null),
+        });
+        if delivery_state == "accepted" {
+            resp["code"] = json!("delivery_accepted");
+            resp["retryable"] = json!(false);
+        }
+        return resp;
+    }
     let receipt = match tui_creation_receipt(&mut store, socket_path, object, method, deadline) {
         Ok(receipt) => receipt,
         Err(error) => return error,
@@ -2398,7 +2641,11 @@ fn tui_terminal_write(
             json!({"pane_id": receipt["pane_id"], "text": format!("{command}\n")}),
             deadline.saturating_duration_since(Instant::now()),
         );
-        return tui_write_response(method, &receipt, response, "run");
+        let mut resp = tui_write_response(method, &receipt, response, "run");
+        if let Some(kind) = receipt.get("agent_kind").and_then(Value::as_str) {
+            resp["agent_kind"] = json!(kind);
+        }
+        return resp;
     }
     let pane_id = receipt["pane_id"].as_str().unwrap_or_default();
     let response = match method {
@@ -2501,6 +2748,28 @@ fn tui_creation_receipt(
                 return Err(tui_terminal::TuiError::new(err.code, err.message).into_json(method));
             }
         };
+        let agent_kind = match crate::terminal_ops::parse_and_validate_agent_kind(object) {
+            Ok(v) => v,
+            Err(err) => {
+                return Err(tui_terminal::TuiError::new(err.code, err.message).into_json(method));
+            }
+        };
+        if managed_shell && agent_kind.is_some() {
+            return Err(tui_terminal::TuiError::new(
+                "invalid_params",
+                "managed_shell and agent_kind are mutually exclusive on terminal.run",
+            )
+            .into_json(method));
+        }
+        let mut agent_binding = if let Some(ref kind) = agent_kind {
+            Some(
+                crate::terminal_ops::prepare_agent_binding(kind).map_err(|err| {
+                    tui_terminal::TuiError::new(err.code, err.message).into_json(method)
+                })?,
+            )
+        } else {
+            None
+        };
         let mut managed_spec: Option<crate::terminal_ops::ManagedShellSpec> = None;
         let managed_shell_command = if managed_shell {
             if object.get("argv").is_some_and(|v| !v.is_null()) {
@@ -2534,37 +2803,71 @@ fn tui_creation_receipt(
         };
         let client = crate::herdr::HerdrClient::new(socket_path);
         let params = json!({"workspace_id": workspace_id, "focus": false});
-        let created = client
-            .call_with_timeout(
-                "tab.create",
-                params,
-                deadline.saturating_duration_since(Instant::now()),
-            )
-            .map_err(|error| {
-                tui_terminal::TuiError::new(error.code, error.message).into_json(method)
-            })?;
+        let created = match client.call_with_timeout(
+            "tab.create",
+            params,
+            deadline.saturating_duration_since(Instant::now()),
+        ) {
+            Ok(c) => c,
+            Err(error) => {
+                if let Some(spec) = managed_spec.take() {
+                    spec.cleanup();
+                }
+                if let Some(binding) = agent_binding.take() {
+                    binding.cleanup();
+                }
+                return Err(
+                    tui_terminal::TuiError::new(error.code, error.message).into_json(method)
+                );
+            }
+        };
         let pane = created
             .get("root_pane")
             .or_else(|| created.get("pane"))
             .unwrap_or(&created);
-        let pane_id = pane.get("pane_id").and_then(Value::as_str).ok_or_else(|| {
-            tui_terminal::TuiError::new("run_unconfirmed", "tab.create returned no pane id")
-                .into_json(method)
-        })?;
+        let Some(pane_id) = pane.get("pane_id").and_then(Value::as_str) else {
+            if let Some(spec) = managed_spec.take() {
+                spec.cleanup();
+            }
+            if let Some(binding) = agent_binding.take() {
+                binding.cleanup();
+            }
+            return Err(tui_terminal::TuiError::new(
+                "run_unconfirmed",
+                "tab.create returned no pane id",
+            )
+            .into_json(method));
+        };
         let terminal_id = pane
             .get("terminal_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let resolved = tui_terminal::resolve_single_pane(
+        let resolved = match tui_terminal::resolve_single_pane(
             socket_path,
             &serde_json::from_value(json!({"target": format!("tui:{pane_id}")})).map_err(|_| {
                 tui_terminal::TuiError::new("run_unconfirmed", "invalid created pane target")
                     .into_json(method)
             })?,
             deadline,
-        )
-        .map_err(|error| error.into_json(method))?;
+        ) {
+            Ok(r) => r,
+            Err(error) => {
+                if let Some(spec) = managed_spec.take() {
+                    spec.cleanup();
+                }
+                if let Some(binding) = agent_binding.take() {
+                    binding.cleanup();
+                }
+                return Err(error.into_json(method));
+            }
+        };
         let Some(endpoint_generation) = resolved.info.endpoint_generation.clone() else {
+            if let Some(spec) = managed_spec.take() {
+                spec.cleanup();
+            }
+            if let Some(binding) = agent_binding.take() {
+                binding.cleanup();
+            }
             return Err(tui_terminal::TuiError::new(
                 "run_unconfirmed",
                 "TUI endpoint generation could not be established",
@@ -2572,26 +2875,38 @@ fn tui_creation_receipt(
             .into_json(method));
         };
         let Some(terminal_id) = terminal_id.or_else(|| resolved.record.terminal_id.clone()) else {
+            if let Some(spec) = managed_spec.take() {
+                spec.cleanup();
+            }
+            if let Some(binding) = agent_binding.take() {
+                binding.cleanup();
+            }
             return Err(tui_terminal::TuiError::new(
                 "run_unconfirmed",
                 "created TUI pane has no terminal identity",
             )
             .into_json(method));
         };
-        let object_generation = resolved
-            .record
-            .object_generation(&resolved.info)
-            .ok_or_else(|| {
-                tui_terminal::TuiError::new(
-                    "run_unconfirmed",
-                    "created TUI pane has no object generation",
-                )
-                .into_json(method)
-            })?;
+        let Some(object_generation) = resolved.record.object_generation(&resolved.info) else {
+            if let Some(spec) = managed_spec.take() {
+                spec.cleanup();
+            }
+            if let Some(binding) = agent_binding.take() {
+                binding.cleanup();
+            }
+            return Err(tui_terminal::TuiError::new(
+                "run_unconfirmed",
+                "created TUI pane has no object generation",
+            )
+            .into_json(method));
+        };
         let op_id = format!("tui_run_{}", now_epoch_ms_i64());
         let mut receipt = json!({"op_id": op_id, "pane_id": pane_id, "terminal_id": terminal_id, "socket": tui_terminal::endpoint_identity_for_path(socket_path), "endpoint_generation": endpoint_generation, "object_generation": object_generation});
         if let Some(cwd) = validated_cwd {
             receipt["cwd"] = json!(cwd);
+        }
+        if let Some(ref kind) = agent_kind {
+            receipt["agent_kind"] = json!(kind);
         }
         if let Some(cmd) = managed_shell_command {
             receipt["managed_shell"] = json!(true);
@@ -2612,6 +2927,9 @@ fn tui_creation_receipt(
             if let Some(spec) = managed_spec.as_ref() {
                 spec.cleanup();
             }
+            if let Some(binding) = agent_binding.as_ref() {
+                binding.cleanup();
+            }
             return Err(router_error_json(
                 method,
                 "creation_receipt_persist_failed",
@@ -2621,6 +2939,12 @@ fn tui_creation_receipt(
         if let Some(spec) = managed_spec.as_ref()
             && let Err(error) = crate::terminal_ops::persist_managed_shell(store, &op_id, spec)
         {
+            return Err(router_error_json(method, "state_store_unavailable", error));
+        }
+        if let Some(binding) = agent_binding.as_ref()
+            && let Err(error) = crate::terminal_ops::persist_agent_binding(store, &op_id, binding)
+        {
+            binding.cleanup();
             return Err(router_error_json(method, "state_store_unavailable", error));
         }
         return Ok(receipt);
@@ -14248,19 +14572,19 @@ mod tests {
         }
         assert_eq!(
             providers[0]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "supported", "put": "supported", "exec": "supported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "supported", "put": "supported", "exec": "supported", "dispatch_agent": "supported"})
         );
         assert_eq!(
             providers[1]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "unsupported", "put": "supported", "exec": "supported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "unsupported", "put": "supported", "exec": "supported", "dispatch_agent": "supported"})
         );
         assert_eq!(
             providers[2]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "unsupported", "put": "supported", "exec": "supported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "unsupported", "put": "supported", "exec": "supported", "dispatch_agent": "supported"})
         );
         assert_eq!(
             providers[3]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "unsupported", "rm": "unsupported", "put": "supported", "exec": "supported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "unsupported", "rm": "unsupported", "put": "supported", "exec": "supported", "dispatch_agent": "supported"})
         );
 
         let listed_terminals = listed["terminals"].as_array().expect("terminals");
@@ -14521,7 +14845,7 @@ mod tests {
         assert!(dead_provider["generation"].is_null());
         assert_eq!(
             dead_provider["capabilities"],
-            json!({"list": "unavailable", "get": "unavailable", "read": "unavailable", "search": "unavailable", "run": "unavailable", "send": "unavailable", "keys": "unavailable", "kill": "unavailable", "wait": "unavailable", "events": "unavailable", "label": "unavailable", "rm": "unsupported", "put": "unavailable", "exec": "unavailable"})
+            json!({"list": "unavailable", "get": "unavailable", "read": "unavailable", "search": "unavailable", "run": "unavailable", "send": "unavailable", "keys": "unavailable", "kill": "unavailable", "wait": "unavailable", "events": "unavailable", "label": "unavailable", "rm": "unsupported", "put": "unavailable", "exec": "unavailable", "dispatch_agent": "unavailable"})
         );
 
         let disabled_list = terminal_readonly_list_for_cli(
@@ -18749,6 +19073,19 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn load_agent_binding_for_test(
+        state_dir: &std::path::Path,
+        receipt_op_id: &str,
+    ) -> crate::terminal_ops::AgentBindingRecord {
+        let store = crate::state_store::StateStore::open_in_dir(state_dir, "state").unwrap();
+        let row = store
+            .operation_ledger(&crate::terminal_ops::agent_binding_ledger_id(receipt_op_id))
+            .unwrap()
+            .expect("agent binding ledger row");
+        serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
     fn wait_for_file_prefix_for_test(path: &std::path::Path, prefix: &str, timeout_ms: u64) {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         while Instant::now() < deadline {
@@ -19503,6 +19840,695 @@ mod tests {
             json!("creation_receipt_missing"),
             "{foreign}"
         );
+
+        drop(server);
+        drop(root);
+    }
+
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn parity7_dispatch_agent_pty_main_and_failure_paths() {
+        let _env_guard = crate::test_env::lock();
+        let root = crate::hm::tests::fake_core::temp_socket_dir("p7dagpty");
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+
+        let config_path = root.join("config.json");
+        std::fs::write(&config_path, Config::default().render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "pty",
+                "agent_kind": "codex",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(created["agent_kind"], json!("codex"), "{created}");
+        let pty_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let pty_id = created["pane_id"].as_str().unwrap().to_owned();
+        let binding = load_agent_binding_for_test(&state_dir, &format!("pty_receipt:{pty_id}"));
+        std::fs::write(
+            &binding.state_file,
+            format!("idle:{}:{}\n", binding.token, std::process::id()),
+        )
+        .unwrap();
+
+        // Main path: byte-write ACK settles honestly as accepted, separate from task completion
+        let dispatched = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": pty_ref,
+                "prompt": "PTY_DISPATCH_PROMPT",
+                "parent_session_ref": "parent_sess_pty_1",
+            }),
+        );
+        assert_eq!(dispatched["ok"], json!(false), "{dispatched}");
+        assert_eq!(
+            dispatched["code"],
+            json!("delivery_accepted"),
+            "{dispatched}"
+        );
+        assert_eq!(
+            dispatched["delivery_state"],
+            json!("accepted"),
+            "{dispatched}"
+        );
+        assert_eq!(dispatched["task_state"], json!("accepted"), "{dispatched}");
+        assert!(dispatched["task_terminal_state"].is_null(), "{dispatched}");
+        assert_eq!(dispatched["task_completed"], json!(false), "{dispatched}");
+        assert_eq!(dispatched["agent_kind"], json!("codex"), "{dispatched}");
+        assert_eq!(
+            dispatched["parent_session_ref"],
+            json!("parent_sess_pty_1"),
+            "{dispatched}"
+        );
+
+        // Failure 1: human-approval / blocked state forbids write
+        std::fs::write(
+            &binding.state_file,
+            format!("blocked:{}:{}\n", binding.token, std::process::id()),
+        )
+        .unwrap();
+        let blocked = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": pty_ref,
+                "prompt": "NEVER_SEND_BLOCKED",
+            }),
+        );
+        assert_eq!(blocked["ok"], json!(false), "{blocked}");
+        assert_eq!(
+            blocked["code"],
+            json!("human_boundary_blocked"),
+            "{blocked}"
+        );
+        assert_eq!(
+            blocked["delivery_state"],
+            json!("not_delivered"),
+            "{blocked}"
+        );
+
+        // Failure 2: missing state file -> agent_state_unknown
+        let _ = std::fs::remove_file(&binding.state_file);
+        let unknown = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": pty_ref,
+                "prompt": "NEVER_SEND_UNKNOWN",
+            }),
+        );
+        assert_eq!(unknown["ok"], json!(false), "{unknown}");
+        assert_eq!(unknown["code"], json!("agent_state_unknown"), "{unknown}");
+
+        // Failure 3: unsupported agent kind refused at run time
+        let bad_kind = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "pty",
+                "agent_kind": "unsupported_custom_bot",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(bad_kind["ok"], json!(false), "{bad_kind}");
+        assert_eq!(
+            bad_kind["code"],
+            json!("unsupported_agent_kind"),
+            "{bad_kind}"
+        );
+
+        // Failure 4: plain PTY without agent binding -> agent_not_bound
+        let plain = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "pty",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(plain["ok"], json!(true), "{plain}");
+        let plain_ref = plain["terminal_ref"].as_str().unwrap().to_owned();
+        let unbound = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": plain_ref,
+                "prompt": "NEVER_UNBOUND",
+            }),
+        );
+        assert_eq!(unbound["ok"], json!(false), "{unbound}");
+        assert_eq!(unbound["code"], json!("agent_not_bound"), "{unbound}");
+
+        for r in [pty_ref, plain_ref] {
+            let _ = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_KILL_METHOD,
+                &json!({"terminal_ref": r}),
+            );
+            let _ = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_RM_METHOD,
+                &json!({"terminal_ref": r}),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parity7_dispatch_agent_core_main_and_failure_paths() {
+        use crate::hm::tests::fake_core::{
+            FakeCoreServer, FakeCoreState, sample_t7_terminal, temp_socket_dir,
+        };
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("p7dagcore");
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+        let _sock_env = RestoreEnvVar::set("HC_SOCKET", &core_sock);
+
+        let fake = FakeCoreServer::start(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: vec![
+                    "server.status".to_owned(),
+                    "terminal.list".to_owned(),
+                    "terminal.get".to_owned(),
+                    "terminal.read".to_owned(),
+                    "terminal.run".to_owned(),
+                    "terminal.send".to_owned(),
+                ],
+                terminals: vec![sample_t7_terminal(1_796_354_951_470)],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+        );
+        let config_path = root.join("config.json");
+        let config = Config {
+            runtime_backend: crate::config::RuntimeBackend::HerdrCore,
+            ..Default::default()
+        };
+        std::fs::write(&config_path, config.render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "agent_kind": "claude",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(created["agent_kind"], json!("claude"), "{created}");
+        let core_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let addr = created["address"].as_str().unwrap().to_owned();
+
+        // Main path: Core idle + turn receipt -> delivered, task_terminal_state remains null
+        let delivered = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": core_ref,
+                "prompt": "CORE_AGENT_TASK",
+                "parent_session_ref": "parent_core_1",
+            }),
+        );
+        assert_eq!(delivered["ok"], json!(true), "{delivered}");
+        assert_eq!(
+            delivered["delivery_state"],
+            json!("delivered"),
+            "{delivered}"
+        );
+        assert_eq!(delivered["task_state"], json!("submitted"), "{delivered}");
+        assert!(delivered["task_terminal_state"].is_null(), "{delivered}");
+        assert_eq!(delivered["task_completed"], json!(false), "{delivered}");
+        assert_eq!(delivered["agent_kind"], json!("claude"), "{delivered}");
+        assert_eq!(
+            delivered["parent_session_ref"],
+            json!("parent_core_1"),
+            "{delivered}"
+        );
+
+        // Failure 1: Core human-approval/blocked state -> human_boundary_blocked with zero sends
+        let sends_before = fake.write.lock().unwrap().recorded_sends.len();
+        {
+            let mut st = fake.state.lock().unwrap();
+            let term = st
+                .terminals
+                .iter_mut()
+                .find(|t| t["address"] == json!(addr))
+                .unwrap();
+            term["status"] = json!({"state": "waiting_approval"});
+        }
+        let blocked = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": core_ref,
+                "prompt": "NEVER_APPROVAL",
+            }),
+        );
+        assert_eq!(blocked["ok"], json!(false), "{blocked}");
+        assert_eq!(
+            blocked["code"],
+            json!("human_boundary_blocked"),
+            "{blocked}"
+        );
+        assert_eq!(
+            fake.write.lock().unwrap().recorded_sends.len(),
+            sends_before
+        );
+
+        // Failure 2: Core foreign terminal t7 without creation receipt -> creation_receipt_missing
+        let foreign = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "target": "core:t7",
+                "prompt": "NEVER_FOREIGN",
+            }),
+        );
+        assert_eq!(foreign["ok"], json!(false), "{foreign}");
+        assert_eq!(
+            foreign["code"],
+            json!("creation_receipt_missing"),
+            "{foreign}"
+        );
+        assert_eq!(
+            fake.write.lock().unwrap().recorded_sends.len(),
+            sends_before
+        );
+
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parity7_dispatch_agent_tui_main_and_failure_paths() {
+        use crate::hm::tests::fake_core::temp_socket_dir;
+        use crate::hm::tests::fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("p7dagtui");
+        let tui_sock = root.join("tui.sock");
+        let staging_sock = root.join("tui.sock.next");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let _staging_guard = crate::test_env::TempUnixSocketGuard::file(&staging_sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+        let _sock_env = RestoreEnvVar::set("HERDR_SOCKET_PATH", &tui_sock);
+
+        let mut pane = sample_tui_pane("term_tui_ag");
+        pane["agent"] = json!({"kind": "codex", "name": "codex", "status": "idle"});
+        let fake = FakeTuiServer::start(
+            &tui_sock,
+            FakeTuiState {
+                panes: vec![pane],
+                read_text_by_pane: vec![],
+            },
+        );
+        let config_path = root.join("config.json");
+        std::fs::write(&config_path, Config::default().render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "tui",
+                "workspace_id": "w1",
+                "agent_kind": "codex",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["delivery_state"], json!("accepted"), "{created}");
+        assert_eq!(created["agent_kind"], json!("codex"), "{created}");
+        let resolved = tui_terminal::resolve_single_pane(
+            &tui_sock,
+            &serde_json::from_value(json!({"target": "tui:w1:p1"})).unwrap(),
+            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+        )
+        .unwrap();
+        let tui_ref = resolved.record.terminal_ref(&resolved.info);
+
+        // Main path 1: correlated prompt receipt -> delivered + submitted, task_terminal_state null
+        let delivered = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": tui_ref,
+                "prompt": "TUI_AGENT_TASK",
+                "parent_session_ref": "parent_tui_1",
+            }),
+        );
+        assert_eq!(delivered["ok"], json!(true), "{delivered}");
+        assert_eq!(
+            delivered["delivery_state"],
+            json!("delivered"),
+            "{delivered}"
+        );
+        assert_eq!(delivered["task_state"], json!("submitted"), "{delivered}");
+        assert!(delivered["task_terminal_state"].is_null(), "{delivered}");
+        assert_eq!(delivered["task_completed"], json!(false), "{delivered}");
+        assert_eq!(
+            delivered["prompt"]["prompt_id"],
+            json!("fake_prompt_1"),
+            "{delivered}"
+        );
+
+        // Main path 2: plain ACK without prompt receipt -> settles honestly as accepted
+        {
+            let mut st = fake.state.lock().unwrap();
+            st.panes[0]["prompt_ack_only"] = json!(true);
+        }
+        let accepted = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": tui_ref,
+                "prompt": "TUI_ACK_ONLY",
+            }),
+        );
+        assert_eq!(accepted["ok"], json!(false), "{accepted}");
+        assert_eq!(accepted["code"], json!("delivery_accepted"), "{accepted}");
+        assert_eq!(accepted["delivery_state"], json!("accepted"), "{accepted}");
+        assert_eq!(accepted["task_state"], json!("accepted"), "{accepted}");
+        assert!(accepted["task_terminal_state"].is_null(), "{accepted}");
+
+        // Failure 1: human-approval / blocked state -> human_boundary_blocked with zero write RPCs
+        let writes_before = fake.write_rpc_count();
+        {
+            let mut st = fake.state.lock().unwrap();
+            st.panes[0]["agent"]["status"] = json!("blocked");
+        }
+        let blocked = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": tui_ref,
+                "prompt": "NEVER_BLOCKED",
+            }),
+        );
+        assert_eq!(blocked["ok"], json!(false), "{blocked}");
+        assert_eq!(
+            blocked["code"],
+            json!("human_boundary_blocked"),
+            "{blocked}"
+        );
+        assert_eq!(fake.write_rpc_count(), writes_before);
+
+        // Failure 2: replaced pane -> creation_receipt_missing with zero write RPCs
+        drop(fake);
+        let mut rep_pane = sample_tui_pane("term_tui_replaced");
+        rep_pane["agent"] = json!({"kind": "codex", "name": "codex", "status": "idle"});
+        let replacement = FakeTuiServer::start_replacing(
+            &tui_sock,
+            &staging_sock,
+            FakeTuiState {
+                panes: vec![rep_pane],
+                read_text_by_pane: vec![],
+            },
+        );
+        let replaced = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": tui_ref,
+                "prompt": "NEVER_REPLACED",
+            }),
+        );
+        assert_eq!(replaced["ok"], json!(false), "{replaced}");
+        assert_eq!(
+            replaced["code"],
+            json!("creation_receipt_missing"),
+            "{replaced}"
+        );
+        assert_eq!(replacement.write_rpc_count(), 0);
+        drop(replacement);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parity7_dispatch_agent_tmux_main_and_failure_paths() {
+        let Some(tmux_bin) = b7_tmux_binary_or_skip() else {
+            return;
+        };
+        let _env_guard = crate::test_env::lock();
+        let (root, state_dir, work_dir) = b7_setup_dir("p7dagtm");
+        let sock_path = root.join("p7dag.sock");
+        let sock = B7TmuxSocketFixture::new(&tmux_bin, sock_path.clone());
+        sock.start_user_pane("userp7dag");
+        let admitted = b7_write_config(&root, &[("p7dagtm", &sock_path)]);
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "p7dagtm",
+                "agent_kind": "claude",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(created["agent_kind"], json!("claude"), "{created}");
+        let tm_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let op_id = created["op_id"].as_str().unwrap().to_owned();
+        let binding = load_agent_binding_for_test(&state_dir, &op_id);
+        std::fs::write(
+            &binding.state_file,
+            format!("idle:{}:{}\n", binding.token, std::process::id()),
+        )
+        .unwrap();
+
+        // Main path: settles accepted (byte write cannot prove agent ingestion)
+        let dispatched = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": tm_ref,
+                "prompt": "TMUX_DISPATCH_PROMPT",
+                "parent_session_ref": "parent_tmux_1",
+            }),
+        );
+        assert_eq!(dispatched["ok"], json!(false), "{dispatched}");
+        assert_eq!(
+            dispatched["code"],
+            json!("delivery_accepted"),
+            "{dispatched}"
+        );
+        assert_eq!(
+            dispatched["delivery_state"],
+            json!("accepted"),
+            "{dispatched}"
+        );
+        assert_eq!(dispatched["task_state"], json!("accepted"), "{dispatched}");
+        assert!(dispatched["task_terminal_state"].is_null(), "{dispatched}");
+        assert_eq!(dispatched["task_completed"], json!(false), "{dispatched}");
+
+        // Failure 1: blocked -> human_boundary_blocked
+        std::fs::write(
+            &binding.state_file,
+            format!(
+                "waiting_approval:{}:{}\n",
+                binding.token,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        let blocked = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": tm_ref,
+                "prompt": "NEVER_BLOCKED",
+            }),
+        );
+        assert_eq!(blocked["ok"], json!(false), "{blocked}");
+        assert_eq!(
+            blocked["code"],
+            json!("human_boundary_blocked"),
+            "{blocked}"
+        );
+
+        // Failure 2: foreign pane %0 -> creation_receipt_missing
+        let foreign = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "backend_instance": "p7dagtm",
+                "target": "tmux:%0",
+                "prompt": "NEVER_FOREIGN",
+            }),
+        );
+        assert_eq!(foreign["ok"], json!(false), "{foreign}");
+        assert_eq!(
+            foreign["code"],
+            json!("creation_receipt_missing"),
+            "{foreign}"
+        );
+
+        let _ = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KILL_METHOD,
+            &json!({"terminal_ref": tm_ref}),
+        );
+        drop(sock);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parity7_dispatch_agent_rex_main_and_failure_paths() {
+        let _env_guard = crate::test_env::lock();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(B5MockRexState::new()));
+        let server = b5_start_stateful_mock_rex(std::sync::Arc::clone(&state)).await;
+        let endpoint = server.endpoint();
+        let (root, admitted, state_dir, work_dir) = b5_setup_env(
+            "p7dagrex",
+            "rex-work",
+            &endpoint.socket_path,
+            crate::config::RuntimeBackend::Tui,
+        );
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "agent_kind": "codex",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(created["agent_kind"], json!("codex"), "{created}");
+        let rex_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let op_id = created["op_id"].as_str().unwrap().to_owned();
+        let binding = load_agent_binding_for_test(&state_dir, &op_id);
+        std::fs::write(
+            &binding.state_file,
+            format!("idle:{}:{}\n", binding.token, std::process::id()),
+        )
+        .unwrap();
+
+        // Main path: settles accepted (mock/raw input cannot confirm agent ingestion)
+        let dispatched = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": rex_ref,
+                "prompt": "REX_DISPATCH_PROMPT",
+                "parent_session_ref": "parent_rex_1",
+            }),
+        );
+        assert_eq!(dispatched["ok"], json!(false), "{dispatched}");
+        assert_eq!(
+            dispatched["code"],
+            json!("delivery_accepted"),
+            "{dispatched}"
+        );
+        assert_eq!(
+            dispatched["delivery_state"],
+            json!("accepted"),
+            "{dispatched}"
+        );
+        assert_eq!(dispatched["task_state"], json!("accepted"), "{dispatched}");
+        assert!(dispatched["task_terminal_state"].is_null(), "{dispatched}");
+        assert_eq!(dispatched["task_completed"], json!(false), "{dispatched}");
+
+        // Failure 1: blocked -> human_boundary_blocked with zero write calls
+        let writes_before = state.lock().unwrap().write_calls;
+        std::fs::write(
+            &binding.state_file,
+            format!("blocked:{}:{}\n", binding.token, std::process::id()),
+        )
+        .unwrap();
+        let blocked = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": rex_ref,
+                "prompt": "NEVER_BLOCKED",
+            }),
+        );
+        assert_eq!(blocked["ok"], json!(false), "{blocked}");
+        assert_eq!(
+            blocked["code"],
+            json!("human_boundary_blocked"),
+            "{blocked}"
+        );
+        assert_eq!(state.lock().unwrap().write_calls, writes_before);
+
+        // Failure 2: foreign block -> creation_receipt_missing with zero write calls
+        let user_canonical = crate::rex_terminal::canonical_address(
+            crate::rex_terminal::mock::SESSION_ID,
+            crate::rex_terminal::mock::BLOCK_ID,
+        );
+        let foreign = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "target": user_canonical,
+                "prompt": "NEVER_FOREIGN",
+            }),
+        );
+        assert_eq!(foreign["ok"], json!(false), "{foreign}");
+        assert_eq!(
+            foreign["code"],
+            json!("creation_receipt_missing"),
+            "{foreign}"
+        );
+        assert_eq!(state.lock().unwrap().write_calls, writes_before);
 
         drop(server);
         drop(root);

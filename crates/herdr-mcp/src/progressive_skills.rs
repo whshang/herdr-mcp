@@ -85,6 +85,7 @@ pub const TERMINAL_RM_METHOD: &str = "herdr_mcp.terminal.rm";
 pub const TERMINAL_LABEL_METHOD: &str = "herdr_mcp.terminal.label";
 pub const TERMINAL_PUT_METHOD: &str = "herdr_mcp.terminal.put";
 pub const TERMINAL_EXEC_METHOD: &str = "herdr_mcp.terminal.exec";
+pub const TERMINAL_DISPATCH_AGENT_METHOD: &str = "herdr_mcp.terminal.dispatch_agent";
 
 /// Read-only terminal methods. Their admission is local-loopback only, and
 /// that admission runs before any request-ledger replay so a relayed caller
@@ -117,6 +118,7 @@ pub fn is_terminal_write_method(method: &str) -> bool {
             | TERMINAL_LABEL_METHOD
             | TERMINAL_PUT_METHOD
             | TERMINAL_EXEC_METHOD
+            | TERMINAL_DISPATCH_AGENT_METHOD
     )
 }
 

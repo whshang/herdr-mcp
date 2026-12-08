@@ -133,6 +133,7 @@ pub(crate) fn capabilities_json() -> Value {
         "send_text": "unsupported",
         "run": "unsupported",
         "exec": "supported",
+        "dispatch_agent": "supported",
     })
 }
 

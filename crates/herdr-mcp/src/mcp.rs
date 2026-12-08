@@ -1723,6 +1723,7 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
                 | crate::progressive_skills::TERMINAL_KILL_METHOD
                 | crate::progressive_skills::TERMINAL_PUT_METHOD
                 | crate::progressive_skills::TERMINAL_EXEC_METHOD
+                | crate::progressive_skills::TERMINAL_DISPATCH_AGENT_METHOD
         )
         && let Some(params) = herdr_call_params
             .as_ref()
@@ -1776,6 +1777,7 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
             arguments.get("method").and_then(Value::as_str),
             Some(crate::progressive_skills::TERMINAL_PUT_METHOD)
                 | Some(crate::progressive_skills::TERMINAL_EXEC_METHOD)
+                | Some(crate::progressive_skills::TERMINAL_DISPATCH_AGENT_METHOD)
         )
         && herdr_call_params
             .as_ref()
@@ -1795,7 +1797,7 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
                 "retryable": false,
                 "delivery_state": "not_delivered",
                 "fallback_allowed": false,
-                "message": "herdr_mcp.terminal.{put,exec} requires a stable top-level 'client_request_id' for request-ledger deduplication",
+                "message": "herdr_mcp.terminal.{put,exec,dispatch_agent} requires a stable top-level 'client_request_id' for request-ledger deduplication",
             }),
             true,
         ));

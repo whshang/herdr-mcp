@@ -10772,6 +10772,62 @@ pub(crate) mod tests {
                                 write_bg.fetch_add(1, Ordering::SeqCst);
                                 json!({"id": id, "result": {"ok": true}})
                             }
+                            "agent.get" => {
+                                let pane_id = params
+                                    .get("pane_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                if let Some(pane) = snapshot.panes.iter().find(|p| {
+                                    p.get("pane_id").and_then(Value::as_str) == Some(pane_id)
+                                }) && let Some(agent) =
+                                    pane.get("agent").filter(|a| a.is_object())
+                                {
+                                    let mut payload = agent.clone();
+                                    if let Some(obj) = payload.as_object_mut() {
+                                        obj.entry("pane_id".to_owned())
+                                            .or_insert_with(|| json!(pane_id));
+                                    }
+                                    json!({"id": id, "result": {"agent": payload}})
+                                } else {
+                                    json!({
+                                        "id": id,
+                                        "error": {
+                                            "code": "agent_not_found",
+                                            "message": format!("no agent on pane '{pane_id}'")
+                                        }
+                                    })
+                                }
+                            }
+                            "agent.prompt" => {
+                                write_bg.fetch_add(1, Ordering::SeqCst);
+                                let pane_id = params
+                                    .get("pane_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let ack_only = snapshot
+                                    .panes
+                                    .iter()
+                                    .find(|p| {
+                                        p.get("pane_id").and_then(Value::as_str) == Some(pane_id)
+                                    })
+                                    .and_then(|p| p.get("prompt_ack_only"))
+                                    .and_then(Value::as_bool)
+                                    == Some(true);
+                                if ack_only {
+                                    json!({"id": id, "result": {"ok": true}})
+                                } else {
+                                    json!({
+                                        "id": id,
+                                        "result": {
+                                            "prompt": {
+                                                "prompt_id": "fake_prompt_1",
+                                                "status": "submitted",
+                                                "accepted": true,
+                                            }
+                                        }
+                                    })
+                                }
+                            }
                             other => json!({
                                 "id": id,
                                 "error": {

@@ -56,9 +56,10 @@ use sha2::{Digest as _, Sha256};
 use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
     CORE_TERMINALS_GET_METHOD, CORE_TERMINALS_LIST_METHOD, CORE_TERMINALS_READ_METHOD,
-    CORE_TERMINALS_SEND_METHOD, TERMINAL_EXEC_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD,
-    TERMINAL_LABEL_METHOD, TERMINAL_PUT_METHOD, TERMINAL_READ_METHOD, TERMINAL_RM_METHOD,
-    TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
+    CORE_TERMINALS_SEND_METHOD, TERMINAL_DISPATCH_AGENT_METHOD, TERMINAL_EXEC_METHOD,
+    TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD, TERMINAL_PUT_METHOD,
+    TERMINAL_READ_METHOD, TERMINAL_RM_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD,
+    TERMINAL_SEND_METHOD,
 };
 use crate::runtime_adapter::{
     HC_TERMINAL_SEND_MAX_BYTES, HC_TERMINALS_LIST_MAX_ITEMS, HERDR_CORE_PROTOCOL_GENERATION,
@@ -172,6 +173,7 @@ pub(crate) fn capabilities_json() -> Value {
         "send_keys": "unsupported",
         "send_text": "unsupported",
         "exec": "supported",
+        "dispatch_agent": "supported",
     })
 }
 
@@ -2495,6 +2497,7 @@ pub(crate) fn handle_run(
             "wait",
             "keep",
             "managed_shell",
+            "agent_kind",
         ],
         method,
     ) {
@@ -2521,6 +2524,17 @@ pub(crate) fn handle_run(
         Ok(v) => v,
         Err(err) => return CoreError::new(err.code, err.message).into_json(method),
     };
+    let agent_kind = match crate::terminal_ops::parse_and_validate_agent_kind(object) {
+        Ok(v) => v,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+    };
+    if managed_shell && agent_kind.is_some() {
+        return CoreError::new(
+            "invalid_params",
+            "managed_shell=true and agent_kind cannot be combined",
+        )
+        .into_json(method);
+    }
 
     let Some(raw_cwd) = object.get("cwd").and_then(Value::as_str) else {
         return CoreError::new(
@@ -2724,6 +2738,8 @@ pub(crate) fn handle_run(
             labels,
             expected_target,
             socket_path,
+            managed_spec,
+            agent_kind,
         );
         CoreError::new(
             "herdr_core_windows_ipc_unverified",
@@ -2852,14 +2868,40 @@ pub(crate) fn handle_run(
             return payload;
         }
 
+        let agent_binding = if let Some(ref kind) = agent_kind {
+            match crate::terminal_ops::prepare_agent_binding(kind) {
+                Ok(spec) => Some(spec),
+                Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+            }
+        } else {
+            None
+        };
+
         if let Some(spec) = managed_spec.as_ref()
             && let Err(error) =
                 crate::terminal_ops::persist_managed_shell(store, &receipt.op_id, spec)
         {
+            if let Some(binding) = agent_binding.as_ref() {
+                binding.cleanup();
+            }
             return CoreError {
                 code: "state_store_unavailable".to_owned(),
                 message: format!(
                     "Core terminal started, but managed shell metadata failed to persist: {error}"
+                ),
+                retryable: false,
+                delivery_state: "unknown",
+            }
+            .into_json(method);
+        }
+        if let Some(binding) = agent_binding.as_ref()
+            && let Err(error) =
+                crate::terminal_ops::persist_agent_binding(store, &receipt.op_id, binding)
+        {
+            return CoreError {
+                code: "state_store_unavailable".to_owned(),
+                message: format!(
+                    "Core terminal started, but agent binding metadata failed to persist: {error}"
                 ),
                 retryable: false,
                 delivery_state: "unknown",
@@ -2910,8 +2952,194 @@ pub(crate) fn handle_run(
         if managed_shell {
             resp["managed_shell"] = json!(true);
         }
+        if let Some(kind) = agent_kind {
+            resp["agent_kind"] = json!(kind);
+        }
         resp
     }
+}
+
+/// Receipt-gated `herdr_mcp.terminal.dispatch_agent` for Core: dispatches a
+/// prompt only to a receipt-owned, supported, visible agent when OSC 7501
+/// reports idle/done (forbidding writes in human-approval/blocked or busy states).
+/// Keeps delivery grade strictly separate from `task_terminal_state`.
+pub(crate) fn handle_dispatch_agent(
+    core_config: &CoreEndpointConfig,
+    store: &mut StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_DISPATCH_AGENT_METHOD;
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "prompt",
+            "agent_kind",
+            "parent_session_ref",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+    let prompt = match crate::terminal_ops::validate_dispatch_prompt(object) {
+        Ok(p) => p,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+    };
+    let requested_kind = match crate::terminal_ops::parse_and_validate_agent_kind(object) {
+        Ok(k) => k,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+    };
+    let parent_session_ref = match crate::terminal_ops::optional_parent_session_ref(object) {
+        Ok(p) => p,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+    };
+
+    let socket_path = match core_config {
+        CoreEndpointConfig::Configured(path) => path.as_path(),
+        CoreEndpointConfig::Unconfigured(reason) => {
+            return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
+        }
+        CoreEndpointConfig::Disabled => {
+            return CoreError::new(
+                "endpoint_not_registered",
+                "built-in core endpoint is not enabled in this router context",
+            )
+            .into_json(method);
+        }
+    };
+
+    let resolved = match resolve_single_terminal_for_write(socket_path, object, deadline) {
+        Ok(resolved) => resolved,
+        Err(err) => return err.into_json(method),
+    };
+    let receipt = match verify_owned_terminal_receipt(store, &resolved) {
+        Ok(receipt) => receipt,
+        Err(err) => return err.into_json(method),
+    };
+    let binding = match crate::terminal_ops::load_and_verify_agent_binding(
+        store,
+        &receipt.op_id,
+        requested_kind.as_deref(),
+    ) {
+        Ok(b) => b,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+    };
+
+    if !resolved.record.reported {
+        return CoreError::new(
+            "agent_state_unknown",
+            format!(
+                "core terminal '{}' does not report OSC 7501 status; refusing dispatch_agent",
+                resolved.record.address
+            ),
+        )
+        .into_json(method);
+    }
+    let live_status = resolved.record.status.as_deref().unwrap_or("unknown");
+    if let Err((code, msg)) = crate::terminal_ops::classify_agent_readiness(live_status) {
+        return CoreError::new(code, msg).into_json(method);
+    }
+    if Instant::now() >= deadline {
+        return CoreError::deadline_exceeded(
+            "overall deadline exceeded before dispatching to core agent terminal",
+        )
+        .into_json(method);
+    }
+
+    let selection = core_selection(socket_path);
+    let expected_target = json!(resolved.info.endpoint_generation);
+    let send_resp = send_core_terminal_rpc(
+        &selection,
+        &resolved.record.address,
+        &prompt,
+        Some(&expected_target),
+        Some("idle"),
+    );
+    if send_resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        return map_core_write_rpc_error(&send_resp, socket_path, deadline).into_json(method);
+    }
+
+    let has_turn = send_resp.get("turn").is_some_and(|v| !v.is_null());
+    let (delivery_state, task_state, ok) = if has_turn {
+        ("delivered", "submitted", true)
+    } else {
+        ("accepted", "accepted", false)
+    };
+    let target = format!("core:{}", resolved.record.address);
+    let dispatch_id = match crate::terminal_ops::record_agent_dispatch(
+        store,
+        crate::terminal_ops::AgentDispatchRecordInput {
+            receipt_op_id: &receipt.op_id,
+            backend_kind: "core",
+            backend_instance: CORE_BUILTIN_ALIAS,
+            target: &target,
+            agent_kind: &binding.agent_kind,
+            parent_session_ref: parent_session_ref.as_deref(),
+            delivery_state,
+            task_state,
+        },
+    ) {
+        Ok(id) => id,
+        Err(err) => {
+            return CoreError {
+                code: "state_store_unavailable".to_owned(),
+                message: format!("dispatched to core agent, but task ledger persist failed: {err}"),
+                retryable: false,
+                delivery_state: "unknown",
+            }
+            .into_json(method);
+        }
+    };
+
+    let terminal_ref = resolved.record.terminal_ref(&resolved.info);
+    let object_generation = resolved
+        .record
+        .object_generation(&resolved.info.endpoint_identity);
+    let mut response = json!({
+        "ok": ok,
+        "method": method,
+        "runtime": "core",
+        "backend_kind": "core",
+        "backend_instance": CORE_BUILTIN_ALIAS,
+        "delivery_state": delivery_state,
+        "fallback_allowed": false,
+        "creation_receipt_op_id": receipt.op_id,
+        "dispatch_id": dispatch_id,
+        "agent_kind": binding.agent_kind,
+        "parent_session_ref": parent_session_ref,
+        "task_state": task_state,
+        "task_terminal_state": Value::Null,
+        "task_completed": false,
+        "endpoint_identity": resolved.info.endpoint_identity,
+        "endpoint_generation": resolved.info.endpoint_generation,
+        "pane_id": resolved.record.address,
+        "address": resolved.record.address,
+        "target": target,
+        "terminal_ref": terminal_ref,
+        "turn": send_resp.get("turn").cloned().unwrap_or(Value::Null),
+        "identity": {
+            "backend_kind": "core",
+            "backend_instance": CORE_BUILTIN_ALIAS,
+            "endpoint_identity": resolved.info.endpoint_identity,
+            "endpoint_generation": resolved.info.endpoint_generation,
+            "object_id": resolved.record.address,
+            "object_generation": object_generation,
+        },
+        "capabilities": capabilities_json(),
+    });
+    if delivery_state == "accepted" {
+        response["code"] = json!("delivery_accepted");
+        response["retryable"] = json!(false);
+    }
+    response
 }
 
 /// Receipt-gated `herdr_mcp.terminal.exec` for Core: launches bounded `argv`

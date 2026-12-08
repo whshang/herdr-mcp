@@ -176,7 +176,11 @@ mod unix {
         Ok(slot.as_mut().expect("initialized above"))
     }
 
-    fn spawn(argv: &[&str], cwd: &std::path::Path) -> io::Result<Session> {
+    fn spawn(
+        argv: &[&str],
+        cwd: &std::path::Path,
+        agent_binding: Option<&crate::terminal_ops::AgentBindingSpec>,
+    ) -> io::Result<Session> {
         use rustix::fs::{Mode, OFlags, open};
         use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 
@@ -208,6 +212,11 @@ mod unix {
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave));
+        if let Some(binding) = agent_binding {
+            command
+                .env("HERDR_AGENT_KIND", &binding.agent_kind)
+                .env("HERDR_AGENT_STATE_FILE", &binding.state_file);
+        }
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() == -1
@@ -431,11 +440,20 @@ mod unix {
                     "argv",
                     "cwd",
                     "managed_shell",
+                    "agent_kind",
                 ],
             )?;
             crate::tmux_terminal::reject_cross_machine(object)?;
             let managed_shell = crate::terminal_ops::parse_managed_shell_flag(object)
                 .map_err(|err| Error::new(err.code, err.message))?;
+            let agent_kind = crate::terminal_ops::parse_and_validate_agent_kind(object)
+                .map_err(|err| Error::new(err.code, err.message))?;
+            if managed_shell && agent_kind.is_some() {
+                return Err(Error::new(
+                    "invalid_params",
+                    "managed_shell=true and agent_kind cannot be combined",
+                ));
+            }
             let cwd = object
                 .get("cwd")
                 .and_then(Value::as_str)
@@ -487,10 +505,22 @@ mod unix {
                     })?
             };
             let argv: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+            let mut agent_binding: Option<crate::terminal_ops::AgentBindingSpec> =
+                if let Some(ref kind) = agent_kind {
+                    Some(
+                        crate::terminal_ops::prepare_agent_binding(kind)
+                            .map_err(|err| Error::new(err.code, err.message))?,
+                    )
+                } else {
+                    None
+                };
             let mut slot = HOST.lock().unwrap();
             let host = host(&mut slot)?;
             if host.closing || host.terminals.len() == MAX_TERMINALS {
                 if let Some(spec) = managed_spec.as_ref() {
+                    spec.cleanup();
+                }
+                if let Some(spec) = agent_binding.as_ref() {
                     spec.cleanup();
                 }
                 return Err(Error::new(
@@ -503,6 +533,9 @@ mod unix {
                 if let Some(spec) = managed_spec.as_ref() {
                     spec.cleanup();
                 }
+                if let Some(spec) = agent_binding.as_ref() {
+                    spec.cleanup();
+                }
                 return Err(Error::new("pty_unavailable", "PTY identity collision"));
             }
             let mut store = match crate::core_terminal::open_default_state_store() {
@@ -511,13 +544,19 @@ mod unix {
                     if let Some(spec) = managed_spec.as_ref() {
                         spec.cleanup();
                     }
+                    if let Some(spec) = agent_binding.as_ref() {
+                        spec.cleanup();
+                    }
                     return Err(Error::new("state_store_unavailable", error));
                 }
             };
-            let session = match spawn(&argv, &cwd) {
+            let session = match spawn(&argv, &cwd, agent_binding.as_ref()) {
                 Ok(s) => Arc::new(Mutex::new(s)),
                 Err(error) => {
                     if let Some(spec) = managed_spec.as_ref() {
+                        spec.cleanup();
+                    }
+                    if let Some(spec) = agent_binding.as_ref() {
                         spec.cleanup();
                     }
                     return Err(Error::new("spawn_failed", error.to_string()));
@@ -534,6 +573,9 @@ mod unix {
             response["cwd"] = json!(cwd.to_string_lossy());
             if managed_shell {
                 response["managed_shell"] = json!(true);
+            }
+            if let Some(spec) = agent_binding.as_ref() {
+                response["agent_kind"] = json!(spec.agent_kind);
             }
             let durable = reader.as_ref().ok().is_some_and(|_| {
                 store
@@ -552,6 +594,9 @@ mod unix {
             });
             if !durable {
                 if let Some(spec) = managed_spec.as_ref() {
+                    spec.cleanup();
+                }
+                if let Some(spec) = agent_binding.take() {
                     spec.cleanup();
                 }
                 let mut state = session.lock().unwrap();
@@ -575,6 +620,15 @@ mod unix {
                 return Ok(unknown(
                     method,
                     &format!("managed shell PTY started but metadata failed to persist: {error}"),
+                ));
+            }
+            if let Some(spec) = agent_binding.as_ref()
+                && let Err(error) =
+                    crate::terminal_ops::persist_agent_binding(&mut store, &receipt_op_id, spec)
+            {
+                return Ok(unknown(
+                    method,
+                    &format!("agent PTY started but binding metadata failed to persist: {error}"),
                 ));
             }
             host.terminals.insert(
@@ -904,6 +958,116 @@ mod unix {
             projected["creation_receipt_op_id"] = json!(receipt_op_id);
             projected["cwd"] = json!(exec_cwd.to_string_lossy());
             crate::terminal_ops::apply_exec_confirmation(&mut projected, &job, conf);
+            Ok(projected)
+        })();
+        result.unwrap_or_else(|err| error(method, err))
+    }
+
+    pub(crate) fn dispatch_agent(method: &str, params: &Value, deadline: Instant) -> Value {
+        let result = (|| -> Result<Value, Error> {
+            let object = validate_params_object(
+                params,
+                &[
+                    "machine",
+                    "backend_instance",
+                    "target",
+                    "terminal_ref",
+                    "expected_generation",
+                    "prompt",
+                    "agent_kind",
+                    "parent_session_ref",
+                ],
+            )?;
+            crate::tmux_terminal::reject_cross_machine(object)?;
+            let prompt = crate::terminal_ops::validate_dispatch_prompt(object)
+                .map_err(|err| Error::new(err.code, err.message))?;
+            let requested_kind = crate::terminal_ops::parse_and_validate_agent_kind(object)
+                .map_err(|err| Error::new(err.code, err.message))?;
+            let parent_session_ref = crate::terminal_ops::optional_parent_session_ref(object)
+                .map_err(|err| Error::new(err.code, err.message))?;
+
+            let mut slot = HOST.lock().unwrap();
+            let host = host(&mut slot)?;
+            if host.closing {
+                return Err(Error::new("pty_unavailable", "PTY host is closing"));
+            }
+            let (id, terminal) = resolve(host, object, true)?;
+            let mut store = crate::core_terminal::open_default_state_store()
+                .map_err(|error| Error::new("state_store_unavailable", error))?;
+            let (receipt_op_id, _) = verify_creation_receipt(&store, id)?;
+            let binding = crate::terminal_ops::load_and_verify_agent_binding(
+                &store,
+                &receipt_op_id,
+                requested_kind.as_deref(),
+            )
+            .map_err(|err| Error::new(err.code, err.message))?;
+            crate::terminal_ops::verify_agent_state_file_ready(&binding)
+                .map_err(|err| Error::new(err.code, err.message))?;
+
+            let line = format!("{prompt}\n");
+            let bytes = line.as_bytes();
+            let mut state = terminal.session.lock().unwrap();
+            state
+                .refresh_exit()
+                .map_err(|err| Error::new("pty_unavailable", err.to_string()))?;
+            if state.stopping || state.exit.is_some() {
+                return Err(Error::new(
+                    "terminal_not_running",
+                    "PTY terminal is stopping or has exited",
+                ));
+            }
+            let master = state
+                .master
+                .as_mut()
+                .ok_or_else(|| Error::new("terminal_not_running", "PTY master is closed"))?;
+            let mut written = 0;
+            while written < bytes.len() && Instant::now() < deadline {
+                match master.write(&bytes[written..]) {
+                    Ok(0) => break,
+                    Ok(count) => written += count,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if written == 0 {
+                return Err(Error::new(
+                    "pty_write_failed",
+                    "no bytes were written to the PTY",
+                ));
+            }
+            if written != bytes.len() {
+                state.stopping = true;
+                return Ok(unknown(method, "only part of the prompt reached the PTY"));
+            }
+
+            let mut projected = metadata(host, id, &state);
+            let target_str = projected["target"].as_str().unwrap_or_default().to_owned();
+            let dispatch_id = crate::terminal_ops::record_agent_dispatch(
+                &mut store,
+                crate::terminal_ops::AgentDispatchRecordInput {
+                    receipt_op_id: &receipt_op_id,
+                    backend_kind: ALIAS,
+                    backend_instance: ALIAS,
+                    target: &target_str,
+                    agent_kind: &binding.agent_kind,
+                    parent_session_ref: parent_session_ref.as_deref(),
+                    delivery_state: "accepted",
+                    task_state: "accepted",
+                },
+            )
+            .map_err(|e| Error::unknown("state_store_unavailable", e))?;
+            projected["ok"] = json!(false);
+            projected["code"] = json!("delivery_accepted");
+            projected["delivery_state"] = json!("accepted");
+            projected["retryable"] = json!(false);
+            projected["creation_receipt_op_id"] = json!(receipt_op_id);
+            projected["dispatch_id"] = json!(dispatch_id);
+            projected["agent_kind"] = json!(binding.agent_kind);
+            projected["parent_session_ref"] = json!(parent_session_ref);
+            projected["bytes_written"] = json!(bytes.len());
+            projected["task_state"] = json!("accepted");
+            projected["task_terminal_state"] = Value::Null;
+            projected["task_completed"] = json!(false);
             Ok(projected)
         })();
         result.unwrap_or_else(|err| error(method, err))

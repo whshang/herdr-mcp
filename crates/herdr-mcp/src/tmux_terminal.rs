@@ -42,8 +42,8 @@
 use crate::child_process;
 use crate::config::{TerminalsConfig, validate_terminal_endpoint_alias};
 use crate::progressive_skills::{
-    TERMINAL_EXEC_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_PUT_METHOD,
-    TERMINAL_RUN_METHOD, TERMINAL_SEND_METHOD,
+    TERMINAL_DISPATCH_AGENT_METHOD, TERMINAL_EXEC_METHOD, TERMINAL_KEYS_METHOD,
+    TERMINAL_KILL_METHOD, TERMINAL_PUT_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEND_METHOD,
 };
 #[cfg(test)]
 use crate::progressive_skills::{
@@ -268,6 +268,7 @@ pub(crate) fn capabilities_json() -> Value {
         "send_keys": "unsupported",
         "send_text": "unsupported",
         "exec": "supported",
+        "dispatch_agent": "supported",
     })
 }
 
@@ -3538,6 +3539,7 @@ pub(crate) fn handle_run(
             "wait",
             "keep",
             "managed_shell",
+            "agent_kind",
         ],
         method,
     ) {
@@ -3567,6 +3569,17 @@ pub(crate) fn handle_run(
         Ok(v) => v,
         Err(err) => return TmuxError::new(err.code, err.message).into_json(method),
     };
+    let agent_kind = match crate::terminal_ops::parse_and_validate_agent_kind(object) {
+        Ok(v) => v,
+        Err(err) => return TmuxError::new(err.code, err.message).into_json(method),
+    };
+    if managed_shell && agent_kind.is_some() {
+        return TmuxError::new(
+            "invalid_params",
+            "managed_shell=true and agent_kind cannot be combined",
+        )
+        .into_json(method);
+    }
     let Some(raw_cwd) = object.get("cwd").and_then(Value::as_str) else {
         return TmuxError::new(
             "invalid_params",
@@ -3657,6 +3670,7 @@ pub(crate) fn handle_run(
             deadline,
             managed_shell,
             managed_spec,
+            agent_kind,
         );
         TmuxError::new(
             "tmux_unsupported_platform",
@@ -3872,14 +3886,38 @@ pub(crate) fn handle_run(
             );
         }
 
+        let agent_binding = if let Some(ref kind) = agent_kind {
+            match crate::terminal_ops::prepare_agent_binding(kind) {
+                Ok(spec) => Some(spec),
+                Err(err) => return TmuxError::new(err.code, err.message).into_json(method),
+            }
+        } else {
+            None
+        };
         if let Some(spec) = managed_spec.as_ref()
             && let Err(error) =
                 crate::terminal_ops::persist_managed_shell(store, &receipt.op_id, spec)
         {
+            if let Some(binding) = agent_binding.as_ref() {
+                binding.cleanup();
+            }
             return TmuxError::unknown(
                 "state_store_unavailable",
                 format!(
                     "pane '{}' started on tmux, but managed shell metadata failed to persist: {error}",
+                    created.pane_id
+                ),
+            )
+            .into_json(method);
+        }
+        if let Some(binding) = agent_binding.as_ref()
+            && let Err(error) =
+                crate::terminal_ops::persist_agent_binding(store, &receipt.op_id, binding)
+        {
+            return TmuxError::unknown(
+                "state_store_unavailable",
+                format!(
+                    "pane '{}' started on tmux, but agent binding metadata failed to persist: {error}",
                     created.pane_id
                 ),
             )
@@ -3940,6 +3978,9 @@ pub(crate) fn handle_run(
         });
         if managed_shell {
             resp["managed_shell"] = json!(true);
+        }
+        if let Some(kind) = agent_kind {
+            resp["agent_kind"] = json!(kind);
         }
         resp
     }
@@ -4646,6 +4687,179 @@ pub(crate) fn handle_exec(
         });
         crate::terminal_ops::apply_exec_confirmation(&mut response, &job, conf);
         response
+    }
+}
+
+/// Receipt-gated `herdr_mcp.terminal.dispatch_agent` for a runtime-created tmux
+/// pane bound to a supported agent kind. Byte-level `send-keys` ACK settles as
+/// `accepted` (never `delivered`), with `task_terminal_state: null` separate
+/// from delivery grade, and refuses human-approval/blocked or busy states.
+pub(crate) fn handle_dispatch_agent(
+    terminals: &TerminalsConfig,
+    tmux_bin: &Path,
+    store: &mut StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_DISPATCH_AGENT_METHOD;
+    if let Err(err) = validate_write_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "prompt",
+            "agent_kind",
+            "parent_session_ref",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = reject_cross_machine(object) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+    let prompt = match crate::terminal_ops::validate_dispatch_prompt(object) {
+        Ok(p) => p,
+        Err(err) => return TmuxError::new(err.code, err.message).into_json(method),
+    };
+    if let Err(err) = validate_tmux_send_text(&prompt) {
+        return err.into_json(method);
+    }
+    let requested_kind = match crate::terminal_ops::parse_and_validate_agent_kind(object) {
+        Ok(k) => k,
+        Err(err) => return TmuxError::new(err.code, err.message).into_json(method),
+    };
+    let parent_session_ref = match crate::terminal_ops::optional_parent_session_ref(object) {
+        Ok(p) => p,
+        Err(err) => return TmuxError::new(err.code, err.message).into_json(method),
+    };
+
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            terminals,
+            tmux_bin,
+            store,
+            requested_kind,
+            parent_session_ref,
+            deadline,
+        );
+        return TmuxError::new(
+            "tmux_unsupported_platform",
+            "local tmux Unix sockets are only supported on Unix platforms",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(unix)]
+    {
+        let owned = match resolve_owned_pane_for_write(
+            terminals, tmux_bin, store, object, deadline, true,
+        ) {
+            Ok(owned) => owned,
+            Err(err) => return err.into_json(method),
+        };
+        let binding = match crate::terminal_ops::load_and_verify_agent_binding(
+            store,
+            &owned.receipt.op_id,
+            requested_kind.as_deref(),
+        ) {
+            Ok(b) => b,
+            Err(err) => return TmuxError::new(err.code, err.message).into_json(method),
+        };
+        if let Err(err) = crate::terminal_ops::verify_agent_state_file_ready(&binding) {
+            return TmuxError::new(err.code, err.message).into_json(method);
+        }
+        let (ok_tag, mismatch_tag) = match generate_atomic_outcome_tags() {
+            Ok(tags) => tags,
+            Err(err) => return err.into_json(method),
+        };
+        let true_cmd = format!(
+            "send-keys -l -t {} -- {} ; send-keys -t {} Enter ; display-message -p {}",
+            owned.pane.pane_id,
+            tmux_single_quote(&prompt),
+            owned.pane.pane_id,
+            tmux_single_quote(&ok_tag),
+        );
+        if let Err(err) = execute_atomic_guarded_tmux_command(
+            tmux_bin,
+            &owned,
+            true,
+            &true_cmd,
+            &ok_tag,
+            &mismatch_tag,
+            deadline,
+        ) {
+            return err.into_json(method);
+        }
+
+        let target = format!("tmux:{}", owned.pane.pane_id);
+        let dispatch_id = match crate::terminal_ops::record_agent_dispatch(
+            store,
+            crate::terminal_ops::AgentDispatchRecordInput {
+                receipt_op_id: &owned.receipt.op_id,
+                backend_kind: "tmux",
+                backend_instance: &owned.probe.alias,
+                target: &target,
+                agent_kind: &binding.agent_kind,
+                parent_session_ref: parent_session_ref.as_deref(),
+                delivery_state: "accepted",
+                task_state: "accepted",
+            },
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                return TmuxError::unknown(
+                    "state_store_unavailable",
+                    format!("tmux dispatch sent, but task ledger persist failed: {err}"),
+                )
+                .into_json(method);
+            }
+        };
+
+        let terminal_ref = owned.pane.terminal_ref(&owned.probe);
+        let object_generation = owned
+            .pane
+            .object_generation(&owned.probe.endpoint_generation);
+        json!({
+            "ok": false,
+            "code": "delivery_accepted",
+            "method": method,
+            "runtime": "tmux",
+            "backend_kind": "tmux",
+            "backend_instance": owned.probe.alias,
+            "delivery_state": "accepted",
+            "retryable": false,
+            "fallback_allowed": false,
+            "creation_receipt_op_id": owned.receipt.op_id,
+            "dispatch_id": dispatch_id,
+            "agent_kind": binding.agent_kind,
+            "parent_session_ref": parent_session_ref,
+            "task_state": "accepted",
+            "task_terminal_state": Value::Null,
+            "task_completed": false,
+            "endpoint_identity": owned.probe.endpoint_identity,
+            "endpoint_generation": owned.probe.endpoint_generation,
+            "pane_id": owned.pane.pane_id,
+            "pane_pid": owned.pane.pane_pid,
+            "target": target,
+            "terminal_ref": terminal_ref,
+            "identity": {
+                "backend_kind": "tmux",
+                "backend_instance": owned.probe.alias,
+                "endpoint_identity": owned.probe.endpoint_identity,
+                "endpoint_generation": owned.probe.endpoint_generation,
+                "object_id": owned.pane.pane_id,
+                "object_generation": object_generation,
+            },
+            "capabilities": capabilities_json(),
+        })
     }
 }
 

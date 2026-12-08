@@ -75,6 +75,7 @@
 | `get` | `read` | `read` | `read` | `read` | `read` |
 | `put` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `exec` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
+| `dispatch_agent` | `write: delivered` | `write: delivered` | `write: accepted` | `write: accepted` | `write: accepted` |
 
 ### プロバイダ別の詳細と安全境界
 

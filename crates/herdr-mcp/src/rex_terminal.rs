@@ -46,8 +46,9 @@ use sha2::Digest;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::progressive_skills::{
-    TERMINAL_EXEC_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD,
-    TERMINAL_PUT_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEND_METHOD,
+    TERMINAL_DISPATCH_AGENT_METHOD, TERMINAL_EXEC_METHOD, TERMINAL_KEYS_METHOD,
+    TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD, TERMINAL_PUT_METHOD, TERMINAL_RUN_METHOD,
+    TERMINAL_SEND_METHOD,
 };
 use crate::runtime_adapter::{HC_TERMINAL_SEND_MAX_BYTES, validate_core_spawn_cwd};
 use crate::state_store::{OperationLedgerInput, StateStore};
@@ -416,6 +417,7 @@ pub(crate) fn capabilities_json() -> Value {
         "send_keys": "unsupported",
         "send_text": "supported",
         "exec": "supported",
+        "dispatch_agent": "supported",
     })
 }
 
@@ -4035,6 +4037,7 @@ pub(crate) async fn op_run(
             "wait",
             "keep",
             "managed_shell",
+            "agent_kind",
         ],
         method,
     ) {
@@ -4085,6 +4088,17 @@ pub(crate) async fn op_run(
         Ok(v) => v,
         Err(err) => return RexWriteError::not_sent(err.code, err.message).into_json(method),
     };
+    let agent_kind = match crate::terminal_ops::parse_and_validate_agent_kind(object) {
+        Ok(v) => v,
+        Err(err) => return RexWriteError::not_sent(err.code, err.message).into_json(method),
+    };
+    if managed_shell && agent_kind.is_some() {
+        return RexWriteError::not_sent(
+            "invalid_params",
+            "managed_shell=true and agent_kind cannot be combined",
+        )
+        .into_json(method);
+    }
     let Some(raw_cwd) = object.get("cwd").and_then(Value::as_str) else {
         return RexWriteError::not_sent(
             "invalid_params",
@@ -4469,14 +4483,36 @@ pub(crate) async fn op_run(
             return Ok(attach_lost_receipt_fields(err.into_json(method), &op_id));
         }
 
+        let agent_binding = if let Some(ref kind) = agent_kind {
+            match crate::terminal_ops::prepare_agent_binding(kind) {
+                Ok(spec) => Some(spec),
+                Err(err) => return Err(RexWriteError::not_sent(err.code, err.message)),
+            }
+        } else {
+            None
+        };
         if let Some(spec) = managed_spec.as_ref()
             && let Err(error) =
                 crate::terminal_ops::persist_managed_shell(store, &receipt.op_id, spec)
         {
+            if let Some(binding) = agent_binding.as_ref() {
+                binding.cleanup();
+            }
             return Err(RexWriteError::unknown(
                 "state_store_unavailable",
                 format!(
                     "rex block '{block_id}' started, but managed shell metadata failed to persist: {error}"
+                ),
+            ));
+        }
+        if let Some(binding) = agent_binding.as_ref()
+            && let Err(error) =
+                crate::terminal_ops::persist_agent_binding(store, &receipt.op_id, binding)
+        {
+            return Err(RexWriteError::unknown(
+                "state_store_unavailable",
+                format!(
+                    "rex block '{block_id}' started, but agent binding metadata failed to persist: {error}"
                 ),
             ));
         }
@@ -4531,6 +4567,9 @@ pub(crate) async fn op_run(
         });
         if managed_shell {
             resp["managed_shell"] = json!(true);
+        }
+        if let Some(kind) = agent_kind {
+            resp["agent_kind"] = json!(kind);
         }
         Ok(resp)
     }
@@ -4642,6 +4681,9 @@ fn resolve_rex_write_target(
                 }
                 TERMINAL_EXEC_METHOD => {
                     "herdr_mcp.terminal.exec on Rex requires an explicit 'backend_instance' selector"
+                }
+                TERMINAL_DISPATCH_AGENT_METHOD => {
+                    "herdr_mcp.terminal.dispatch_agent on Rex requires an explicit 'backend_instance' selector"
                 }
                 _ => {
                     "herdr_mcp.terminal.keys on Rex requires an explicit 'backend_instance' selector"
@@ -6139,6 +6181,184 @@ pub(crate) fn handle_exec(
     )
 }
 
+#[cfg(unix)]
+pub(crate) async fn op_dispatch_agent(
+    endpoint: &RexEndpoint,
+    store: &mut StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_DISPATCH_AGENT_METHOD;
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "prompt",
+            "agent_kind",
+            "parent_session_ref",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_local_only(object.get("machine").and_then(Value::as_str)) {
+        return RexWriteError::from_pre_write_rex_error(err).into_json(method);
+    }
+    let prompt = match crate::terminal_ops::validate_dispatch_prompt(object) {
+        Ok(p) => p,
+        Err(err) => return RexWriteError::not_sent(err.code, err.message).into_json(method),
+    };
+    let requested_kind = match crate::terminal_ops::parse_and_validate_agent_kind(object) {
+        Ok(k) => k,
+        Err(err) => return RexWriteError::not_sent(err.code, err.message).into_json(method),
+    };
+    let parent_session_ref = match crate::terminal_ops::optional_parent_session_ref(object) {
+        Ok(p) => p,
+        Err(err) => return RexWriteError::not_sent(err.code, err.message).into_json(method),
+    };
+
+    let target = match resolve_rex_write_target(endpoint, store, object, method) {
+        Ok(target) => target,
+        Err(err) => return err.into_json(method),
+    };
+    if target.receipt_phase != "active" {
+        return RexWriteError::unknown(
+            "rm_outcome_unknown",
+            "this rex block's creation receipt is not in the active phase; refusing dispatch_agent",
+        )
+        .into_json(method);
+    }
+    let binding = match crate::terminal_ops::load_and_verify_agent_binding(
+        store,
+        &target.receipt.op_id,
+        requested_kind.as_deref(),
+    ) {
+        Ok(b) => b,
+        Err(err) => return RexWriteError::not_sent(err.code, err.message).into_json(method),
+    };
+    if let Err(err) = crate::terminal_ops::verify_agent_state_file_ready(&binding) {
+        return RexWriteError::not_sent(err.code, err.message).into_json(method);
+    }
+
+    let mut verified = match open_and_verify_rex_write_block(endpoint, &target, deadline).await {
+        Ok(verified) => verified,
+        Err(err) => return err.into_json(method),
+    };
+    let data = format!("{prompt}\n");
+    let write_timeout = deadline.saturating_duration_since(Instant::now());
+    let reply = match verified
+        .session
+        .conn
+        .call_mutation(
+            "block.method",
+            json!({
+                "session_id": target.session_id,
+                "block_id": target.block_id,
+                "method": "write",
+                "args": { "data": data },
+            }),
+            write_timeout,
+            Some((&target.session_id, &target.block_id)),
+        )
+        .await
+    {
+        Ok(reply) => reply,
+        Err(err) => {
+            verified.session.close().await;
+            return err.into_json(method);
+        }
+    };
+    let expected_bytes = data.len() as u64;
+    if reply.get("bytes_written").and_then(Value::as_u64) != Some(expected_bytes) {
+        verified.session.close().await;
+        return RexWriteError::unknown(
+            "partial_write",
+            format!(
+                "rex write reported bytes_written={:?} for {expected_bytes} byte agent prompt",
+                reply.get("bytes_written")
+            ),
+        )
+        .into_json(method);
+    }
+
+    let dispatch_id = match crate::terminal_ops::record_agent_dispatch(
+        store,
+        crate::terminal_ops::AgentDispatchRecordInput {
+            receipt_op_id: &target.receipt.op_id,
+            backend_kind: "rex",
+            backend_instance: &target.explicit_alias,
+            target: &verified.canonical,
+            agent_kind: &binding.agent_kind,
+            parent_session_ref: parent_session_ref.as_deref(),
+            delivery_state: "accepted",
+            task_state: "accepted",
+        },
+    ) {
+        Ok(id) => id,
+        Err(err) => {
+            verified.session.close().await;
+            return RexWriteError::unknown(
+                "state_store_unavailable",
+                format!("rex dispatch sent, but task ledger persist failed: {err}"),
+            )
+            .into_json(method);
+        }
+    };
+
+    let mut resp = rex_write_response_base(
+        endpoint,
+        method,
+        &target,
+        &verified,
+        ReceiptState::Accepted,
+        json!({
+            "state": ReceiptState::Accepted.as_str(),
+            "op": "dispatch_agent",
+            "bytes_written": expected_bytes,
+            "dispatch_id": dispatch_id,
+        }),
+    );
+    verified.session.close().await;
+    if let Some(map) = resp.as_object_mut() {
+        map.insert("dispatch_id".to_owned(), json!(dispatch_id));
+        map.insert("agent_kind".to_owned(), json!(binding.agent_kind));
+        map.insert("parent_session_ref".to_owned(), json!(parent_session_ref));
+        map.insert("task_state".to_owned(), json!("accepted"));
+        map.insert("task_terminal_state".to_owned(), Value::Null);
+        map.insert("task_completed".to_owned(), json!(false));
+    }
+    resp
+}
+
+/// Synchronous router entrypoint for `herdr_mcp.terminal.dispatch_agent` on Rex.
+pub(crate) fn handle_dispatch_agent(
+    endpoint: &RexEndpoint,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    #[cfg(not(unix))]
+    {
+        let _ = (endpoint, object, deadline);
+        return RexWriteError::not_sent(
+            "rex_unsupported_platform",
+            "local rex Unix sockets are only supported on Unix platforms",
+        )
+        .into_json(TERMINAL_DISPATCH_AGENT_METHOD);
+    }
+    #[cfg(unix)]
+    run_rex_write_confined(
+        TERMINAL_DISPATCH_AGENT_METHOD,
+        endpoint.clone(),
+        object.clone(),
+        deadline,
+        RexWriteOp::DispatchAgent,
+    )
+}
+
 /// Synchronous router entrypoint for `herdr_mcp.terminal.label` on Rex.
 pub(crate) fn handle_label(
     endpoint: &RexEndpoint,
@@ -6371,6 +6591,7 @@ enum RexWriteOp {
     Label,
     Put,
     Exec,
+    DispatchAgent,
 }
 
 #[cfg(unix)]
@@ -6424,6 +6645,9 @@ fn run_rex_write_confined(
             }
             RexWriteOp::Put => runtime.block_on(op_put(&endpoint, &store, &object, deadline)),
             RexWriteOp::Exec => runtime.block_on(op_exec(&endpoint, &store, &object, deadline)),
+            RexWriteOp::DispatchAgent => {
+                runtime.block_on(op_dispatch_agent(&endpoint, &mut store, &object, deadline))
+            }
         }
     });
 
