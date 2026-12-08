@@ -210,54 +210,160 @@ pub(crate) fn extract_and_validate_put_payload(
                     "source_path must be an absolute path",
                 ));
             }
-            let meta = fs::symlink_metadata(src_path).map_err(|err| {
-                if err.kind() == ErrorKind::NotFound {
-                    PutError::not_delivered(
-                        "path_not_found",
-                        format!("source_path not found: {err}"),
-                    )
-                } else {
-                    map_io_put_error("stat source_path", &err)
-                }
-            })?;
-            if meta.file_type().is_symlink() {
-                return Err(PutError::not_delivered(
-                    "symlink_not_allowed",
-                    "source_path must not be a symbolic link",
-                ));
-            }
-            if !meta.file_type().is_file() {
-                return Err(PutError::not_delivered(
-                    "path_not_file",
-                    "source_path must be a regular file",
-                ));
-            }
-            let Some(parent) = src_path.parent() else {
+            if raw_src.split('/').any(|part| part == "..") {
                 return Err(PutError::not_delivered(
                     "invalid_params",
-                    "source_path must have a parent directory",
-                ));
-            };
-            let parent_meta = fs::symlink_metadata(parent)
-                .map_err(|err| map_io_put_error("stat source_path parent", &err))?;
-            if parent_meta.file_type().is_symlink() {
-                return Err(PutError::not_delivered(
-                    "symlink_not_allowed",
-                    "source_path parent directory must not be a symbolic link",
+                    "source_path must not contain '..' components",
                 ));
             }
-            let canonical_parent = validate_core_spawn_cwd(&parent.to_string_lossy())
-                .map_err(validate_allowed_root_err)?;
-            let orig_name = src_path
+            // Open the caller-supplied path with a component-wise O_NOFOLLOW
+            // walk from the filesystem root: any symlink at any depth fails
+            // the walk inside the kernel (ELOOP), so validation and open are
+            // one race-free operation on the exact inode chain the user named.
+            #[cfg(unix)]
+            let (file, opened_meta) = {
+                use rustix::fs::{Mode, OFlags, openat};
+                use std::os::unix::ffi::OsStrExt;
+
+                fn open_no_follow(
+                    dirfd: &std::fs::File,
+                    name: &std::ffi::OsStr,
+                    final_leaf: bool,
+                ) -> Result<std::fs::File, PutError> {
+                    let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+                    if final_leaf {
+                        flags |= OFlags::NONBLOCK;
+                    } else {
+                        flags |= OFlags::DIRECTORY;
+                    }
+                    openat(dirfd, name.as_bytes(), flags, Mode::empty())
+                        .map(std::fs::File::from)
+                        .map_err(|err| {
+                            if err == rustix::io::Errno::LOOP {
+                                PutError::not_delivered(
+                                    "symlink_not_allowed",
+                                    "source_path must not traverse symbolic links",
+                                )
+                            } else if err == rustix::io::Errno::NOENT {
+                                PutError::not_delivered(
+                                    "path_not_found",
+                                    format!("source_path not found: {err}"),
+                                )
+                            } else if err == rustix::io::Errno::NOTDIR {
+                                if final_leaf {
+                                    PutError::not_delivered(
+                                        "path_not_file",
+                                        "source_path has a non-directory component",
+                                    )
+                                } else {
+                                    PutError::not_delivered(
+                                        "symlink_not_allowed",
+                                        "source_path must not traverse symbolic links or non-directories",
+                                    )
+                                }
+                            } else {
+                                PutError::not_delivered(
+                                    "open_failed",
+                                    format!("cannot open source_path component: {err}"),
+                                )
+                            }
+                        })
+                }
+
+                let components: Vec<&std::ffi::OsStr> = src_path
+                    .components()
+                    .filter_map(|c| match c {
+                        std::path::Component::Normal(name) => Some(name),
+                        _ => None,
+                    })
+                    .collect();
+                if components.is_empty() {
+                    return Err(PutError::not_delivered(
+                        "invalid_params",
+                        "source_path must name a file below the root directory",
+                    ));
+                }
+                // The first openat is absolute: with an absolute target the
+                // dirfd is ignored, so CWD is a correct anchor for the walk.
+                let mut dir = openat(
+                    rustix::fs::CWD,
+                    "/",
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map(std::fs::File::from)
+                .map_err(|err| {
+                    PutError::not_delivered(
+                        "open_failed",
+                        format!("cannot open filesystem root: {err}"),
+                    )
+                })?;
+                let mut file: Option<std::fs::File> = None;
+                let last = components.len() - 1;
+                for (idx, name) in components.iter().enumerate() {
+                    if idx == last {
+                        file = Some(open_no_follow(&dir, name, true)?);
+                        break;
+                    }
+                    dir = open_no_follow(&dir, name, false)?;
+                }
+                let Some(file) = file else {
+                    return Err(PutError::not_delivered(
+                        "invalid_params",
+                        "source_path must name a file below the root directory",
+                    ));
+                };
+                let opened_meta = file
+                    .metadata()
+                    .map_err(|err| map_io_put_error("stat opened source_path", &err))?;
+                if !opened_meta.is_file() {
+                    return Err(PutError::not_delivered(
+                        "path_not_file",
+                        "source_path must be a regular file",
+                    ));
+                }
+                (file, opened_meta)
+            };
+            #[cfg(not(unix))]
+            let (file, opened_meta) = {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .open(src_path)
+                    .map_err(|err| map_io_put_error("open source_path", &err))?;
+                let opened_meta = file
+                    .metadata()
+                    .map_err(|err| map_io_put_error("stat opened source_path", &err))?;
+                if !opened_meta.is_file() {
+                    return Err(PutError::not_delivered(
+                        "path_not_file",
+                        "source_path must be a regular file",
+                    ));
+                }
+                (file, opened_meta)
+            };
+            // Authorization: canonicalize the parent once and gate on the
+            // canonical write-root tree. The bytes are already pinned to the
+            // inode the walk opened, so this canonicalization cannot be raced
+            // into reading a different file.
+            let leaf_name = src_path
                 .file_name()
-                .and_then(|s| s.to_str())
+                .and_then(|n| n.to_str())
                 .ok_or_else(|| {
                     PutError::not_delivered(
                         "invalid_params",
                         "source_path must have a valid UTF-8 file name",
                     )
                 })?;
-            let canonical_file = canonical_parent.join(orig_name);
+            let parent_display = src_path.parent().map(|p| p.to_string_lossy().into_owned());
+            let Some(parent_raw) = parent_display else {
+                return Err(PutError::not_delivered(
+                    "invalid_params",
+                    "source_path must have a parent directory",
+                ));
+            };
+            let canonical_parent =
+                validate_core_spawn_cwd(&parent_raw).map_err(validate_allowed_root_err)?;
+            let canonical_file = canonical_parent.join(leaf_name);
             if denied_secret_path(src_path)
                 || denied_home_credential_path(src_path)
                 || denied_secret_path(&canonical_file)
@@ -272,30 +378,10 @@ pub(crate) fn extract_and_validate_put_payload(
             let name = match explicit_name {
                 Some(n) => n,
                 None => {
-                    validate_put_file_name(orig_name)?;
-                    orig_name.to_owned()
+                    validate_put_file_name(leaf_name)?;
+                    leaf_name.to_owned()
                 }
             };
-
-            let mut options = OpenOptions::new();
-            options.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-            }
-            let file = options
-                .open(src_path)
-                .map_err(|err| map_io_put_error("open source_path", &err))?;
-            let opened_meta = file
-                .metadata()
-                .map_err(|err| map_io_put_error("stat opened source_path", &err))?;
-            if !opened_meta.is_file() {
-                return Err(PutError::not_delivered(
-                    "path_not_file",
-                    "source_path must be a regular file",
-                ));
-            }
             if opened_meta.len() > TERMINAL_PUT_MAX_BYTES as u64 {
                 return Err(PutError::not_delivered(
                     "file_too_large",
@@ -359,6 +445,15 @@ fn verify_owned_non_symlink_dir(
             "permission_denied",
             format!(
                 "inbox directory '{}' is not owned by current user",
+                dir.display()
+            ),
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(PutError::not_delivered(
+            "insecure_permissions",
+            format!(
+                "inbox directory '{}' has group/other permission bits; refusing to use a non-private directory",
                 dir.display()
             ),
         ));
@@ -544,6 +639,7 @@ pub(crate) struct ManagedShellRecord {
 pub(crate) struct VerifiedManagedShell {
     pub(crate) record: ManagedShellRecord,
     pub(crate) ctrl_dir: PathBuf,
+    pub(crate) shell_pid: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -554,6 +650,7 @@ pub(crate) struct StagedExecJob {
     pub(crate) stdout_path: PathBuf,
     pub(crate) stderr_path: PathBuf,
     pub(crate) exit_path: PathBuf,
+    pub(crate) shell_pid: u32,
     pub(crate) launch_line: String,
 }
 
@@ -928,7 +1025,11 @@ pub(crate) fn verify_managed_shell_ready(
                 "managed shell process is no longer alive",
             ));
         }
-        Ok(VerifiedManagedShell { record, ctrl_dir })
+        Ok(VerifiedManagedShell {
+            record,
+            ctrl_dir,
+            shell_pid,
+        })
     }
 }
 
@@ -984,6 +1085,7 @@ pub(crate) fn stage_exec_job(
         );
         Ok(StagedExecJob {
             exec_token,
+            shell_pid: shell.shell_pid,
             script_path,
             started_path,
             stdout_path,
@@ -994,22 +1096,78 @@ pub(crate) fn stage_exec_job(
     }
 }
 
+/// Read a proof file inside the private jobs dir without following any
+/// symlink: the path must resolve to a regular file owned by the current user.
+/// A forged symlink, foreign object, or foreign-owned file yields `None`, so
+/// delivery can never be graded from evidence the runtime cannot trust.
+#[cfg(unix)]
+fn read_private_proof_file(path: &Path) -> Option<String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    if meta.uid() != rustix::process::geteuid().as_raw() {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+        return None;
+    }
+    let mut raw = String::new();
+    file.take(4096).read_to_string(&mut raw).ok()?;
+    Some(raw)
+}
+
+/// `started:<token>:<pid>` proof is trusted only when the pid both belongs to
+/// the verified managed shell this job was staged for and is still alive.
+/// A same-uid process that never launched the job cannot satisfy this binding
+/// without impersonating the exact verified shell process.
+fn pid_is_verified_live_shell(raw: &str, job: &StagedExecJob) -> bool {
+    let expected_prefix = format!("started:{}:", job.exec_token);
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix(&expected_prefix) else {
+        return false;
+    };
+    let Some(pid) = rest.parse::<u32>().ok().filter(|p| *p > 0) else {
+        return false;
+    };
+    if pid != job.shell_pid {
+        return false;
+    }
+    (unsafe { libc::kill(pid as libc::pid_t, 0) }) == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 pub(crate) fn await_exec_start_confirmation(
     job: &StagedExecJob,
     confirm_timeout: Duration,
     deadline: Instant,
 ) -> ExecConfirmation {
     let wait_until = (Instant::now() + confirm_timeout).min(deadline);
-    let expected_prefix = format!("started:{}:", job.exec_token);
     loop {
-        if let Ok(raw) = fs::read_to_string(&job.started_path)
-            && raw.trim().starts_with(&expected_prefix)
-        {
+        #[cfg(unix)]
+        let started_ok = read_private_proof_file(&job.started_path)
+            .is_some_and(|raw| pid_is_verified_live_shell(&raw, job));
+        #[cfg(not(unix))]
+        let started_ok = {
+            let _ = job;
+            false
+        };
+        if started_ok {
             let exit_until = (Instant::now() + Duration::from_millis(250)).min(wait_until);
             let exit_code = loop {
-                if let Ok(exit_raw) = fs::read_to_string(&job.exit_path)
-                    && let Ok(code) = exit_raw.trim().parse::<i32>()
-                {
+                #[cfg(unix)]
+                let exit_read = read_private_proof_file(&job.exit_path)
+                    .and_then(|raw| raw.trim().parse::<i32>().ok());
+                #[cfg(not(unix))]
+                let exit_read: Option<i32> = None;
+                if let Some(code) = exit_read {
                     break Some(code);
                 }
                 if Instant::now() >= exit_until {
@@ -1272,78 +1430,6 @@ pub(crate) fn classify_agent_readiness(status: &str) -> Result<(), (&'static str
     }
 }
 
-pub(crate) fn verify_agent_state_file_ready(binding: &AgentBindingRecord) -> Result<(), PutError> {
-    #[cfg(not(unix))]
-    {
-        let _ = binding;
-        Err(PutError::not_delivered(
-            "dispatch_unsupported_platform",
-            "agent dispatch state verification is only supported on Unix platforms",
-        ))
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let state_path = Path::new(&binding.state_file);
-        let dir = state_path.parent().ok_or_else(|| {
-            PutError::not_delivered("agent_state_unknown", "invalid agent state path")
-        })?;
-        let euid = rustix::process::geteuid().as_raw();
-        let dir_meta = fs::symlink_metadata(dir).map_err(|_| {
-            PutError::not_delivered("agent_state_unknown", "agent state directory is absent")
-        })?;
-        if dir_meta.file_type().is_symlink()
-            || !dir_meta.file_type().is_dir()
-            || dir_meta.uid() != euid
-        {
-            return Err(PutError::not_delivered(
-                "agent_state_unknown",
-                "agent state directory failed ownership/symlink verification",
-            ));
-        }
-        let meta = fs::symlink_metadata(state_path).map_err(|_| {
-            PutError::not_delivered("agent_state_unknown", "agent state file is absent")
-        })?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.uid() != euid {
-            return Err(PutError::not_delivered(
-                "agent_state_unknown",
-                "agent state file failed ownership/symlink verification",
-            ));
-        }
-        let raw = fs::read_to_string(state_path).map_err(|_| {
-            PutError::not_delivered("agent_state_unknown", "cannot read agent state file")
-        })?;
-        let parts: Vec<&str> = raw.trim().split(':').collect();
-        let [status, token, pid_str] = parts.as_slice() else {
-            return Err(PutError::not_delivered(
-                "agent_state_unknown",
-                "agent state file format is invalid",
-            ));
-        };
-        if *token != binding.token {
-            return Err(PutError::not_delivered(
-                "agent_state_unknown",
-                "agent state token mismatch",
-            ));
-        }
-        let pid = pid_str
-            .parse::<u32>()
-            .ok()
-            .filter(|p| *p > 0)
-            .ok_or_else(|| PutError::not_delivered("agent_state_unknown", "invalid agent pid"))?;
-        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
-            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-        if !alive {
-            return Err(PutError::not_delivered(
-                "agent_state_unknown",
-                "bound agent process is not alive",
-            ));
-        }
-        classify_agent_readiness(status).map_err(|(code, msg)| PutError::not_delivered(code, msg))
-    }
-}
-
 pub(crate) fn validate_dispatch_prompt(object: &Map<String, Value>) -> Result<String, PutError> {
     let Some(prompt) = object.get("prompt").and_then(Value::as_str) else {
         return Err(PutError::not_delivered(
@@ -1440,4 +1526,268 @@ pub(crate) fn record_agent_dispatch(
         expires_at: None,
     })?;
     Ok(dispatch_id)
+}
+
+#[cfg(all(test, unix))]
+mod par7_sec_regression_tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct EnvRestore {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvRestore {
+        fn set(key: &'static str, value: &Path) -> Self {
+            let prev = std::env::var_os(key);
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    fn sec_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "par7secfix-{tag}-{}-{}",
+            std::process::id(),
+            random_hex(4).unwrap()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::canonicalize(&root).unwrap()
+    }
+
+    fn payload(bytes: &[u8], name: &str) -> PutPayload {
+        PutPayload {
+            name: name.to_owned(),
+            bytes: bytes.to_vec(),
+            sha256: sha256_hex(bytes),
+            source_root: None,
+        }
+    }
+
+    // PAR7 fix1 defect 1: a pre-existing inbox or op directory with any
+    // group/other permission bit must be refused (fail closed), never used.
+    #[test]
+    fn sec7_regression_insecure_inbox_dirs_are_refused() {
+        let _env_guard = crate::test_env::lock();
+        let root = sec_root("modes");
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let _roots = EnvRestore::set("HERDR_MCP_WRITE_ROOTS", &root);
+
+        for (tag, inbox_mode, op_mode) in [
+            ("inbox777", 0o777, 0o700),
+            ("inbox750", 0o750, 0o700),
+            ("op775", 0o700, 0o775),
+        ] {
+            let cwd = root.join(tag);
+            fs::create_dir_all(&cwd).unwrap();
+            let inbox = cwd.join(".herdr-mcp-inbox");
+            let op = inbox.join("openop");
+            fs::create_dir_all(&op).unwrap();
+            fs::set_permissions(&inbox, fs::Permissions::from_mode(inbox_mode)).unwrap();
+            fs::set_permissions(&op, fs::Permissions::from_mode(op_mode)).unwrap();
+            let p = payload(b"attack", "open.txt");
+            let result = publish_put_to_receipt_inbox(&cwd.to_string_lossy(), "openop", &p);
+            assert!(
+                result.is_err(),
+                "insecure pre-existing inbox accepted for {tag}: {result:?}"
+            );
+            assert!(
+                !op.join("open.txt").exists(),
+                "insecure inbox must receive zero files for {tag}"
+            );
+        }
+
+        // Control: freshly created inbox dirs are mode 0700 and publish succeeds.
+        let cwd_ok = root.join("fresh");
+        fs::create_dir_all(&cwd_ok).unwrap();
+        let p = payload(b"fine", "fine.txt");
+        let published =
+            publish_put_to_receipt_inbox(&cwd_ok.to_string_lossy(), "freshop", &p).unwrap();
+        assert_eq!(
+            fs::metadata(&published).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let inbox = cwd_ok.join(".herdr-mcp-inbox");
+        assert_eq!(
+            fs::metadata(&inbox).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(inbox.join("freshop"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // PAR7 fix1 defect 3: a symlink at any component depth in source_path must
+    // be rejected; only a genuinely symlink-free regular file may be read.
+    #[test]
+    fn sec7_regression_source_path_rejects_symlink_at_any_depth() {
+        let _env_guard = crate::test_env::lock();
+        let root = sec_root("symlinks");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let _roots = EnvRestore::set("HERDR_MCP_WRITE_ROOTS", &root);
+        let source = src.join("payload.bin");
+        fs::write(&source, b"payload").unwrap();
+
+        // Control: a plain regular file with no symlink components is accepted.
+        let object = json!({"source_path": source.to_string_lossy()});
+        let extracted = extract_and_validate_put_payload(object.as_object().unwrap());
+        assert!(
+            extracted.is_ok(),
+            "plain file must be accepted: {extracted:?}"
+        );
+        assert_eq!(extracted.unwrap().bytes, b"payload");
+
+        // Symlink leaf is rejected.
+        let leaf_link = src.join("leaf-link");
+        symlink(&source, &leaf_link).unwrap();
+        let object = json!({"source_path": leaf_link.to_string_lossy()});
+        let err = extract_and_validate_put_payload(object.as_object().unwrap()).unwrap_err();
+        assert_eq!(err.code, "symlink_not_allowed", "leaf symlink: {err:?}");
+
+        // Immediate parent symlink is rejected.
+        let real_parent = root.join("realparent");
+        fs::create_dir_all(&real_parent).unwrap();
+        fs::write(real_parent.join("inner.bin"), b"inner").unwrap();
+        let parent_link = root.join("parentlink");
+        symlink(&real_parent, &parent_link).unwrap();
+        let object = json!({"source_path": parent_link.join("inner.bin").to_string_lossy()});
+        let err = extract_and_validate_put_payload(object.as_object().unwrap()).unwrap_err();
+        assert_eq!(err.code, "symlink_not_allowed", "parent symlink: {err:?}");
+
+        // A symlink deeper than the immediate parent is rejected too.
+        let real = root.join("real");
+        fs::create_dir_all(real.join("sub")).unwrap();
+        fs::write(real.join("sub/file"), b"deep").unwrap();
+        let linkroot = root.join("linkroot");
+        symlink(&real, &linkroot).unwrap();
+        let object = json!({"source_path": linkroot.join("sub/file").to_string_lossy()});
+        let err = extract_and_validate_put_payload(object.as_object().unwrap()).unwrap_err();
+        assert_eq!(
+            err.code, "symlink_not_allowed",
+            "deep symlink component must be refused: {err:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // PAR7 fix1 defect 2: a forged .started file (symlink, wrong pid, dead pid,
+    // wrong token, or non-regular file) must never grade Confirmed; only a
+    // regular file owned by us inside the jobs dir with the exact token and the
+    // live verified shell pid proves delivery.
+    #[test]
+    fn sec7_regression_forged_started_never_confirms() {
+        let _env_guard = crate::test_env::lock();
+        let root = sec_root("started");
+        let state = root.join("state");
+        let work = root.join("work");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let _state_env = EnvRestore::set("HERDR_MCP_STATE_DIR", &state);
+        let _roots = EnvRestore::set("HERDR_MCP_WRITE_ROOTS", &root);
+
+        let spec = prepare_managed_shell(&work).unwrap();
+        let shell_pid = std::process::id();
+        let shell = VerifiedManagedShell {
+            record: ManagedShellRecord {
+                schema_version: 1,
+                receipt_op_id: "receipt".to_owned(),
+                shell_token: spec.shell_token.clone(),
+                ctrl_dir: spec.ctrl_dir.to_string_lossy().into_owned(),
+                cwd: spec.cwd.to_string_lossy().into_owned(),
+            },
+            ctrl_dir: spec.ctrl_dir.clone(),
+            shell_pid,
+        };
+        let argv = vec!["/bin/echo".to_owned(), "hi".to_owned()];
+        let job = stage_exec_job(&shell, &argv, &work).unwrap();
+        let quick = |job: &StagedExecJob| {
+            await_exec_start_confirmation(
+                job,
+                Duration::from_millis(30),
+                Instant::now() + Duration::from_millis(300),
+            )
+        };
+
+        // Symlink to an external forged file: never accepted, even with a
+        // plausibly live pid and the exact token.
+        let forged = root.join("forged-started");
+        fs::write(&forged, format!("started:{}:{shell_pid}\n", job.exec_token)).unwrap();
+        symlink(&forged, &job.started_path).unwrap();
+        let conf = quick(&job);
+        assert!(
+            matches!(conf, ExecConfirmation::AcceptedOnly),
+            "symlink .started must not confirm: {conf:?}"
+        );
+        let _ = fs::remove_file(&job.started_path);
+
+        // Regular file with the shell's own token but a pid that is not the
+        // verified shell pid: not proof the launcher ran the job.
+        let other_pid = if shell_pid > 1 {
+            shell_pid - 1
+        } else {
+            shell_pid + 1
+        };
+        fs::write(
+            &job.started_path,
+            format!("started:{}:{other_pid}\n", job.exec_token),
+        )
+        .unwrap();
+        let conf = quick(&job);
+        assert!(
+            matches!(conf, ExecConfirmation::AcceptedOnly),
+            "foreign-pid .started must not confirm: {conf:?}"
+        );
+        let _ = fs::remove_file(&job.started_path);
+
+        // Regular file with a dead pid equal to no live process.
+        fs::write(
+            &job.started_path,
+            format!("started:{}:99999999\n", job.exec_token),
+        )
+        .unwrap();
+        let conf = quick(&job);
+        assert!(
+            matches!(conf, ExecConfirmation::AcceptedOnly),
+            "dead-pid .started must not confirm: {conf:?}"
+        );
+        let _ = fs::remove_file(&job.started_path);
+
+        // Regular file with the wrong token.
+        fs::write(
+            &job.started_path,
+            format!("started:exec_wrong:{shell_pid}\n"),
+        )
+        .unwrap();
+        let conf = quick(&job);
+        assert!(
+            matches!(conf, ExecConfirmation::AcceptedOnly),
+            "wrong-token .started must not confirm: {conf:?}"
+        );
+        let _ = fs::remove_file(&job.started_path);
+
+        spec.cleanup();
+        let _ = fs::remove_dir_all(&root);
+    }
 }

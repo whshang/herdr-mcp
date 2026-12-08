@@ -75,14 +75,14 @@
 | `get` | `read` | `read` | `read` | `read` | `read` |
 | `put` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `exec` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
-| `dispatch_agent` | `write: delivered` | `write: delivered` | `write: accepted` | `write: accepted` | `write: accepted` |
+| `dispatch_agent` | `write: delivered` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` |
 
 ### プロバイダ別の詳細と安全境界
 
 - **組み込み PTY（`pty`、macOS / Linux 限定）**：
   - macOS と Linux でのみ利用可能（`pty_terminal::SUPPORTED`）。**Windows は `pty_unsupported_platform` で fail-closed 拒否**されます（ConPTY は後日対応）。ローカルループバック専用です（リモート/Edge 呼び出しは `local_loopback_required`）。
   - 境界付きインプロセスホスト：最大 `32` 端末、各端末 `2000` 行 / `256 KiB` 履歴バッファ。ホスト終了時に子プロセスを停止し、再起動ごとに `ptygen_*` をローテーションするため旧 `pty_ref_v1|*` は `stale_target` で失敗します。
-  - `run` は `backend_instance: "pty"`、`argv`（`1`〜`64` 個の NUL なし文字列、合計 `32 KiB` 以下、`managed_shell: true` 時は省略）、認可済み `cwd` が必須で `pty_creation_receipt` を永続化します。書き込み（`send`・`keys`・`kill`、`label`、`rm`、`put`、`exec`、`dispatch_agent`）は世代バインド `terminal_ref` が必須で、`keys` では `Enter` に `allow_submit: true`（`submit_key_authorization_required`）、`C-c` / `Ctrl+C` に `allow_interrupt: true`（`interrupt_key_authorization_required`）が必要です。`put` は受領証固有インボックスへ `O_NOFOLLOW` で原子配信し、`exec` は検証済み `managed_shell=true` シェル内でのみ境界付き `argv` を実行（`shell_busy`/`shell_state_unknown` で事前拒否）、`dispatch_agent` は自建かつ許可済みエージェント種別のみに限定されます（承認待ち・ブロック状態は `human_boundary_blocked` で書き込み禁止、`task_terminal_state: null` として完了扱いしません）。
+  - `run` は `backend_instance: "pty"`、`argv`（`1`〜`64` 個の NUL なし文字列、合計 `32 KiB` 以下、`managed_shell: true` 時は省略）、認可済み `cwd` が必須で `pty_creation_receipt` を永続化します。書き込み（`send`・`keys`・`kill`、`label`、`rm`、`put`、`exec`、`dispatch_agent`）は世代バインド `terminal_ref` が必須で、`keys` では `Enter` に `allow_submit: true`（`submit_key_authorization_required`）、`C-c` / `Ctrl+C` に `allow_interrupt: true`（`interrupt_key_authorization_required`）が必要です。`put` は受領証固有インボックスへ `O_NOFOLLOW` で原子配信し、`exec` は検証済み `managed_shell=true` シェル内でのみ境界付き `argv` を実行（`shell_busy`/`shell_state_unknown` で事前拒否）、`dispatch_agent` は非対応です（`agent_identity_unverifiable`）：PTY 子プロセスは呼び出し側が制御する任意コードであり、宣言されたサポート対象エージェントであることを証明する OS の事実が存在しません。
   - `wait`：`text`（NUL なし `1`〜`512` バイト）および/または `state: "exited"` を `timeout_ms`（`0`〜`15000`、既定 `1000`）で待機します。同時 1 件の直列実行・キャンセル対応（`request_cancelled`）・`wait.outcome`（`matched` / `state_reached` / `exited` / `checkpoint`）返却・切り詰め時の `observation_gap: true` 通知を行い、切り詰め履歴で偽陽性 `matched` を返しません。
   - `events`：共有 `toc1.<base64url>` カーソル（`schema_version: 1`、最大 `2048` バイト、`limit` `1`〜`100`、既定 `50`）で `baseline`・`state_changed`・`output_changed`・`label_changed`・`removed`・`observation_gap` を返します。他プロバイダカーソルは `invalid_cursor`、世代不一致は `stale_cursor` を返します。
   - `label`：作成受領証ゲート（`creation_receipt_missing`）付きで永続ラベル（`null` または `1`〜`128` バイトの非制御文字）を設定・消去し、`list`・`get`・`wait`・`events` に投影します。

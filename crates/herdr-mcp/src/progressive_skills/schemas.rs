@@ -1616,7 +1616,7 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Dispatch a bounded task prompt exclusively to a self-created supported-allowlist agent terminal bound to a durable creation receipt. Refuses human-approval/blocked states (human_boundary_blocked) and foreign/unregistered agents. Delivery grade (delivered on Core/TUI with turn/prompt receipt; accepted on TUI ACK-only, tmux, Rex, and PTY) is kept strictly separate from task_terminal_state (null). Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
+            "description": "Dispatch a bounded task prompt exclusively to a self-created supported-allowlist agent terminal bound to a durable creation receipt. Open only on Core and TUI, where the backend provides live verifiable agent identity; on PTY, tmux, and Rex the verb is unsupported (agent_identity_unverifiable) because a caller-supplied agent_kind label is not evidence of a real supported agent. Refuses human-approval/blocked states (human_boundary_blocked), missing live agent identity (agent_state_unknown), and foreign/unregistered agents. Delivery grade (delivered with turn/prompt receipt; accepted on ACK-only) is kept strictly separate from task_terminal_state (null). Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
@@ -1684,7 +1684,7 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                     "For built-in PTY, execute bounded argv inside the same verified managed_shell=true PTY shell."
                 }
                 TERMINAL_DISPATCH_AGENT_METHOD => {
-                    "For built-in PTY, dispatch a task prompt only to a self-created supported-allowlist agent PTY; settles accepted (byte write ACK only, task_terminal_state=null)."
+                    "For built-in PTY, dispatch_agent is unsupported (agent_identity_unverifiable): the PTY child is arbitrary caller-controlled code and no OS fact proves it is the declared supported agent."
                 }
                 _ => continue,
             };

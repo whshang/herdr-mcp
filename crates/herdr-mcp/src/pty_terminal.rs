@@ -963,115 +963,23 @@ mod unix {
         result.unwrap_or_else(|err| error(method, err))
     }
 
-    pub(crate) fn dispatch_agent(method: &str, params: &Value, deadline: Instant) -> Value {
-        let result = (|| -> Result<Value, Error> {
-            let object = validate_params_object(
-                params,
-                &[
-                    "machine",
-                    "backend_instance",
-                    "target",
-                    "terminal_ref",
-                    "expected_generation",
-                    "prompt",
-                    "agent_kind",
-                    "parent_session_ref",
-                ],
-            )?;
-            crate::tmux_terminal::reject_cross_machine(object)?;
-            let prompt = crate::terminal_ops::validate_dispatch_prompt(object)
-                .map_err(|err| Error::new(err.code, err.message))?;
-            let requested_kind = crate::terminal_ops::parse_and_validate_agent_kind(object)
-                .map_err(|err| Error::new(err.code, err.message))?;
-            let parent_session_ref = crate::terminal_ops::optional_parent_session_ref(object)
-                .map_err(|err| Error::new(err.code, err.message))?;
-
-            let mut slot = HOST.lock().unwrap();
-            let host = host(&mut slot)?;
-            if host.closing {
-                return Err(Error::new("pty_unavailable", "PTY host is closing"));
-            }
-            let (id, terminal) = resolve(host, object, true)?;
-            let mut store = crate::core_terminal::open_default_state_store()
-                .map_err(|error| Error::new("state_store_unavailable", error))?;
-            let (receipt_op_id, _) = verify_creation_receipt(&store, id)?;
-            let binding = crate::terminal_ops::load_and_verify_agent_binding(
-                &store,
-                &receipt_op_id,
-                requested_kind.as_deref(),
-            )
-            .map_err(|err| Error::new(err.code, err.message))?;
-            crate::terminal_ops::verify_agent_state_file_ready(&binding)
-                .map_err(|err| Error::new(err.code, err.message))?;
-
-            let line = format!("{prompt}\n");
-            let bytes = line.as_bytes();
-            let mut state = terminal.session.lock().unwrap();
-            state
-                .refresh_exit()
-                .map_err(|err| Error::new("pty_unavailable", err.to_string()))?;
-            if state.stopping || state.exit.is_some() {
-                return Err(Error::new(
-                    "terminal_not_running",
-                    "PTY terminal is stopping or has exited",
-                ));
-            }
-            let master = state
-                .master
-                .as_mut()
-                .ok_or_else(|| Error::new("terminal_not_running", "PTY master is closed"))?;
-            let mut written = 0;
-            while written < bytes.len() && Instant::now() < deadline {
-                match master.write(&bytes[written..]) {
-                    Ok(0) => break,
-                    Ok(count) => written += count,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-            if written == 0 {
-                return Err(Error::new(
-                    "pty_write_failed",
-                    "no bytes were written to the PTY",
-                ));
-            }
-            if written != bytes.len() {
-                state.stopping = true;
-                return Ok(unknown(method, "only part of the prompt reached the PTY"));
-            }
-
-            let mut projected = metadata(host, id, &state);
-            let target_str = projected["target"].as_str().unwrap_or_default().to_owned();
-            let dispatch_id = crate::terminal_ops::record_agent_dispatch(
-                &mut store,
-                crate::terminal_ops::AgentDispatchRecordInput {
-                    receipt_op_id: &receipt_op_id,
-                    backend_kind: ALIAS,
-                    backend_instance: ALIAS,
-                    target: &target_str,
-                    agent_kind: &binding.agent_kind,
-                    parent_session_ref: parent_session_ref.as_deref(),
-                    delivery_state: "accepted",
-                    task_state: "accepted",
-                },
-            )
-            .map_err(|e| Error::unknown("state_store_unavailable", e))?;
-            projected["ok"] = json!(false);
-            projected["code"] = json!("delivery_accepted");
-            projected["delivery_state"] = json!("accepted");
-            projected["retryable"] = json!(false);
-            projected["creation_receipt_op_id"] = json!(receipt_op_id);
-            projected["dispatch_id"] = json!(dispatch_id);
-            projected["agent_kind"] = json!(binding.agent_kind);
-            projected["parent_session_ref"] = json!(parent_session_ref);
-            projected["bytes_written"] = json!(bytes.len());
-            projected["task_state"] = json!("accepted");
-            projected["task_terminal_state"] = Value::Null;
-            projected["task_completed"] = json!(false);
-            Ok(projected)
-        })();
-        result.unwrap_or_else(|err| error(method, err))
+    /// `dispatch_agent` is closed for built-in PTY terminals: the child process
+    /// is caller-controlled arbitrary code, and the only state channel (the
+    /// binding state file) is trivially forgeable by that child. There is no OS
+    /// fact available here that proves the live process is the declared
+    /// supported agent, so the verb is `agent_identity_unverifiable` with zero
+    /// writes instead of a caller-supplied `agent_kind` label being trusted.
+    pub(crate) fn dispatch_agent(method: &str, params: &Value, _deadline: Instant) -> Value {
+        let _ = params;
+        error(
+            method,
+            Error::new(
+                "agent_identity_unverifiable",
+                "terminal.dispatch_agent is unsupported on PTY terminals: the live process identity cannot be verified as a supported agent through OS facts, and a caller-supplied agent_kind is not evidence",
+            ),
+        )
     }
+
     pub(crate) fn label(method: &str, params: &Value) -> Value {
         let result = (|| -> Result<Value, Error> {
             let object = validate_params_object(

@@ -292,9 +292,9 @@ const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
         method: TERMINAL_DISPATCH_AGENT_METHOD,
         core: VerbSupport::Write("delivered"),
         tui: VerbSupport::Write("delivered"),
-        tmux: VerbSupport::Write("accepted"),
-        rex: VerbSupport::Write("accepted"),
-        pty: VerbSupport::Write("accepted"),
+        tmux: VerbSupport::Unsupported,
+        rex: VerbSupport::Unsupported,
+        pty: VerbSupport::Unsupported,
     },
 ];
 
@@ -2481,30 +2481,34 @@ fn tui_terminal_write(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if let Some(kind) = live_kind {
-            if !crate::capability_probe::is_supported_agent_kind(kind) {
-                return tui_terminal::TuiError::new(
-                    "unsupported_agent_kind",
-                    format!("live TUI agent kind '{kind}' is not in the supported agent allowlist"),
-                )
-                .into_json(method);
-            }
-            if !kind.eq_ignore_ascii_case(&binding.agent_kind) {
-                return tui_terminal::TuiError::new(
-                    "agent_kind_mismatch",
-                    format!(
-                        "live TUI agent kind '{kind}' does not match bound agent '{}'",
-                        binding.agent_kind
-                    ),
-                )
-                .into_json(method);
-            }
+        let Some(kind) = live_kind else {
+            return tui_terminal::TuiError::new(
+                "agent_state_unknown",
+                format!(
+                    "TUI agent.get on '{pane_id}' reports no live agent kind; refusing dispatch_agent with zero writes"
+                ),
+            )
+            .into_json(method);
+        };
+        if !crate::capability_probe::is_supported_agent_kind(kind) {
+            return tui_terminal::TuiError::new(
+                "unsupported_agent_kind",
+                format!("live TUI agent kind '{kind}' is not in the supported agent allowlist"),
+            )
+            .into_json(method);
+        }
+        if !kind.eq_ignore_ascii_case(&binding.agent_kind) {
+            return tui_terminal::TuiError::new(
+                "agent_kind_mismatch",
+                format!(
+                    "live TUI agent kind '{kind}' does not match bound agent '{}'",
+                    binding.agent_kind
+                ),
+            )
+            .into_json(method);
         }
         let visibility = crate::agent_visibility::AgentVisibility::from_env();
-        if !visibility.is_visible(
-            agent_obj.get("name").and_then(Value::as_str),
-            live_kind.or(Some(binding.agent_kind.as_str())),
-        ) {
+        if !visibility.is_visible(agent_obj.get("name").and_then(Value::as_str), Some(kind)) {
             return tui_terminal::TuiError::new(
                 "agent_not_allowed",
                 "agent on target TUI pane is hidden by HERDR_MCP_AGENT_ALLOW",
@@ -14576,11 +14580,11 @@ mod tests {
         );
         assert_eq!(
             providers[1]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "unsupported", "put": "supported", "exec": "supported", "dispatch_agent": "supported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "unsupported", "put": "supported", "exec": "supported", "dispatch_agent": "unsupported"})
         );
         assert_eq!(
             providers[2]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "unsupported", "put": "supported", "exec": "supported", "dispatch_agent": "supported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "unsupported", "put": "supported", "exec": "supported", "dispatch_agent": "unsupported"})
         );
         assert_eq!(
             providers[3]["capabilities"],
@@ -14845,7 +14849,7 @@ mod tests {
         assert!(dead_provider["generation"].is_null());
         assert_eq!(
             dead_provider["capabilities"],
-            json!({"list": "unavailable", "get": "unavailable", "read": "unavailable", "search": "unavailable", "run": "unavailable", "send": "unavailable", "keys": "unavailable", "kill": "unavailable", "wait": "unavailable", "events": "unavailable", "label": "unavailable", "rm": "unsupported", "put": "unavailable", "exec": "unavailable", "dispatch_agent": "unavailable"})
+            json!({"list": "unavailable", "get": "unavailable", "read": "unavailable", "search": "unavailable", "run": "unavailable", "send": "unavailable", "keys": "unavailable", "kill": "unavailable", "wait": "unavailable", "events": "unavailable", "label": "unavailable", "rm": "unsupported", "put": "unavailable", "exec": "unavailable", "dispatch_agent": "unsupported"})
         );
 
         let disabled_list = terminal_readonly_list_for_cli(
@@ -16726,18 +16730,8 @@ mod tests {
             for row in [&listed_pty, &inspect_pty] {
                 assert_eq!(row["kind"], json!("pty"), "{row}");
                 for verb in [
-                    "events",
-                    "get",
-                    "keys",
-                    "kill",
-                    "label",
-                    "rm",
-                    "run",
-                    "send",
-                    "wait",
-                    "put",
+                    "events", "get", "keys", "kill", "label", "rm", "run", "send", "wait", "put",
                     "exec",
-                    "dispatch_agent",
                 ] {
                     assert_eq!(
                         row["capabilities"][verb],
@@ -16745,6 +16739,11 @@ mod tests {
                         "{verb}: {row}"
                     );
                 }
+                assert_eq!(
+                    row["capabilities"]["dispatch_agent"],
+                    json!("unsupported"),
+                    "dispatch_agent: {row}"
+                );
                 for verb in ["run", "send", "keys", "kill", "label", "rm", "put", "exec"] {
                     assert_eq!(
                         row["delivery_state_max"][verb],
@@ -16752,10 +16751,9 @@ mod tests {
                         "{verb}: {row}"
                     );
                 }
-                assert_eq!(
-                    row["delivery_state_max"]["dispatch_agent"],
-                    json!("accepted"),
-                    "dispatch_agent: {row}"
+                assert!(
+                    row["delivery_state_max"].get("dispatch_agent").is_none(),
+                    "unsupported dispatch_agent carries no delivery grade: {row}"
                 );
                 assert!(
                     row["delivery_state_max"].get("get").is_none(),
@@ -19101,6 +19099,144 @@ mod tests {
         serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap()
     }
 
+    /// Test harness that runs the REAL managed shell (`shell.sh`) as a child
+    /// process with a piped stdin. Delivery evidence (`.started`) can then only
+    /// come from the shell itself executing a forwarded launch line, matching
+    /// the production trust model: a same-uid writer that is not the verified
+    /// shell cannot satisfy the pid binding. Tests that need a genuine
+    /// `delivered` grade must use this harness instead of writing proof files
+    /// out of band.
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    struct RealManagedShellHarness {
+        child: std::process::Child,
+        jobs_dir: std::path::PathBuf,
+        shell_token: String,
+        forwarder_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        forwarder_handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    impl RealManagedShellHarness {
+        fn start(shell_rec: &crate::terminal_ops::ManagedShellRecord) -> Self {
+            let ctrl = std::path::PathBuf::from(&shell_rec.ctrl_dir);
+            let script = ctrl.join("shell.sh");
+            let child = std::process::Command::new("/bin/sh")
+                .arg(&script)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn real managed shell");
+            let harness = Self {
+                child,
+                jobs_dir: ctrl.join("jobs"),
+                shell_token: shell_rec.shell_token.clone(),
+                forwarder_stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                forwarder_handle: None,
+            };
+            // The real shell must reach its first ready state carrying its own
+            // pid; anything else means the launcher never started.
+            let state_file = ctrl.join("state");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(raw) = std::fs::read_to_string(&state_file) {
+                    let trimmed = raw.trim().to_owned();
+                    let expected_prefix = format!("ready:{}:", harness.shell_token);
+                    let expected_suffix = format!(":{}", harness.child.id());
+                    if trimmed.starts_with(&expected_prefix) && trimmed.ends_with(&expected_suffix)
+                    {
+                        break;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "real managed shell never reached ready state with pid {}",
+                    harness.child.id()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            harness
+        }
+
+        /// Wait until the shell has provably completed job `token`: `.started`
+        /// proves the shell consumed the launch line, `.exit` proves the loop
+        /// iteration ended and the shell is back at its input `read`. Waiting
+        /// on the state file alone is racy because the shell re-writes `ready`
+        /// before blocking on `read` and the file content can be stale.
+        fn wait_job_exit(&self, token: &str, timeout_ms: u64) {
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            let started = self.jobs_dir.join(format!("{token}.started"));
+            let exit = self.jobs_dir.join(format!("{token}.exit"));
+            while !started.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "real managed shell never started job {token}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            while !exit.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "real managed shell never finished job {token}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Start forwarding staged `jobs/<token>.sh` files as launch lines into
+        /// the real shell's stdin. Only call this after any assertions that
+        /// rely on the shell NOT having started a job (the honest `accepted`
+        /// grade when no start evidence exists yet).
+        fn start_forwarder(&mut self) {
+            if self.forwarder_handle.is_some() {
+                return;
+            }
+            let Some(mut stdin) = self.child.stdin.take() else {
+                panic!("forwarder requires the shell stdin pipe");
+            };
+            let jobs = self.jobs_dir.clone();
+            let stop = std::sync::Arc::clone(&self.forwarder_stop);
+            let handle = std::thread::spawn(move || {
+                use std::io::Write as _;
+                let mut forwarded = std::collections::BTreeSet::new();
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Ok(entries) = std::fs::read_dir(&jobs) {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name();
+                            let name_text = name.to_string_lossy().into_owned();
+                            let Some(tok) = name_text.strip_suffix(".sh").map(str::to_owned) else {
+                                continue;
+                            };
+                            if forwarded.contains(&tok) {
+                                continue;
+                            }
+                            let line = format!("HERDR_EXEC {tok} {}\n", entry.path().display());
+                            if stdin.write_all(line.as_bytes()).is_err() {
+                                return;
+                            }
+                            forwarded.insert(tok);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            self.forwarder_handle = Some(handle);
+        }
+    }
+
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    impl Drop for RealManagedShellHarness {
+        fn drop(&mut self) {
+            self.forwarder_stop
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(handle) = self.forwarder_handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     #[cfg(unix)]
     fn wait_for_file_prefix_for_test(path: &std::path::Path, prefix: &str, timeout_ms: u64) {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -19473,15 +19609,11 @@ mod tests {
         let addr = created["address"].as_str().unwrap().to_owned();
         let op_id = created["op_id"].as_str().unwrap().to_owned();
         let shell_rec = load_managed_shell_record_for_test(&state_dir, &op_id);
-        let state_file = std::path::PathBuf::from(&shell_rec.ctrl_dir).join("state");
-        let jobs_dir = std::path::PathBuf::from(&shell_rec.ctrl_dir).join("jobs");
-        std::fs::write(
-            &state_file,
-            format!("ready:{}:1:{}\n", shell_rec.shell_token, std::process::id()),
-        )
-        .unwrap();
+        let mut harness = RealManagedShellHarness::start(&shell_rec);
 
-        // Main path 1: RPC ACK without .started -> settles honestly as accepted
+        // Main path 1: RPC ACK without any start evidence -> settles honestly
+        // as accepted. The forwarder is deliberately not running yet, so the
+        // real shell cannot have executed the job inside the confirm window.
         let accepted = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_EXEC_METHOD,
@@ -19496,30 +19628,11 @@ mod tests {
         assert_eq!(accepted["delivery_state"], json!("accepted"), "{accepted}");
         assert_eq!(accepted["exec_state"], json!("unconfirmed"), "{accepted}");
 
-        // Main path 2: simulate shell writing .started -> settles delivered
-        let stop_watch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_flag = std::sync::Arc::clone(&stop_watch);
-        let jobs_bg = jobs_dir.clone();
-        let watcher = std::thread::spawn(move || {
-            while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                if let Ok(entries) = std::fs::read_dir(&jobs_bg) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name();
-                        let s = name.to_string_lossy();
-                        if let Some(tok) = s.strip_suffix(".sh") {
-                            let started = jobs_bg.join(format!("{tok}.started"));
-                            if !started.exists() {
-                                let _ = std::fs::write(
-                                    &started,
-                                    format!("started:{tok}:{}\n", std::process::id()),
-                                );
-                            }
-                        }
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        });
+        // Main path 2: the REAL managed shell executes the forwarded launch
+        // line and writes .started itself with its own live pid; only then is
+        // the delivered grade justified.
+        harness.start_forwarder();
+        harness.wait_job_exit(accepted["exec_token"].as_str().unwrap(), 5000);
         let delivered = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_EXEC_METHOD,
@@ -19529,8 +19642,6 @@ mod tests {
                 "confirm_timeout_ms": 500,
             }),
         );
-        stop_watch.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = watcher.join();
         assert_eq!(delivered["ok"], json!(true), "{delivered}");
         assert_eq!(
             delivered["delivery_state"],
@@ -19656,13 +19767,11 @@ mod tests {
 
         let shell_rec = load_managed_shell_record_for_test(&state_dir, &op_id);
         let state_file = std::path::PathBuf::from(&shell_rec.ctrl_dir).join("state");
-        std::fs::write(
-            &state_file,
-            format!("ready:{}:1:{}\n", shell_rec.shell_token, std::process::id()),
-        )
-        .unwrap();
+        let mut harness = RealManagedShellHarness::start(&shell_rec);
 
-        // Main path 1: ACK without .started -> accepted
+        // Main path 1: ACK without any start evidence -> accepted. The
+        // forwarder is not running yet, so the real shell cannot start the job
+        // inside the confirm window.
         let accepted = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_EXEC_METHOD,
@@ -19675,29 +19784,10 @@ mod tests {
         assert_eq!(accepted["ok"], json!(false), "{accepted}");
         assert_eq!(accepted["code"], json!("delivery_accepted"), "{accepted}");
 
-        // Main path 2: .started confirmed -> delivered
-        let jobs_dir = std::path::PathBuf::from(&shell_rec.ctrl_dir).join("jobs");
-        let stop_watch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_flag = std::sync::Arc::clone(&stop_watch);
-        let jobs_bg = jobs_dir.clone();
-        let watcher = std::thread::spawn(move || {
-            while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                if let Ok(entries) = std::fs::read_dir(&jobs_bg) {
-                    for entry in entries.flatten() {
-                        if let Some(tok) = entry.file_name().to_string_lossy().strip_suffix(".sh") {
-                            let started = jobs_bg.join(format!("{tok}.started"));
-                            if !started.exists() {
-                                let _ = std::fs::write(
-                                    &started,
-                                    format!("started:{tok}:{}\n", std::process::id()),
-                                );
-                            }
-                        }
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        });
+        // Main path 2: the REAL managed shell writes .started itself ->
+        // delivered.
+        harness.start_forwarder();
+        harness.wait_job_exit(accepted["exec_token"].as_str().unwrap(), 5000);
         let delivered = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_EXEC_METHOD,
@@ -19707,8 +19797,6 @@ mod tests {
                 "confirm_timeout_ms": 500,
             }),
         );
-        stop_watch.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = watcher.join();
         assert_eq!(delivered["ok"], json!(true), "{delivered}");
         assert_eq!(
             delivered["delivery_state"],
@@ -19716,7 +19804,15 @@ mod tests {
             "{delivered}"
         );
 
-        // Failure 1: busy state -> shell_busy with zero write RPCs
+        // Failure 1: busy state -> shell_busy with zero write RPCs. Wait for
+        // the shell's final post-exit ready write first: the `.exit` file is
+        // written one loop step before `ready`, so without this wait the shell
+        // can still overwrite the injected busy line.
+        wait_for_file_prefix_for_test(
+            &state_file,
+            &format!("ready:{}:3:", shell_rec.shell_token),
+            4000,
+        );
         let writes_before = fake.write_rpc_count();
         std::fs::write(&state_file, "busy:exec_x:999\n").unwrap();
         let busy = terminal_namespace_call(
@@ -19790,13 +19886,11 @@ mod tests {
         let op_id = created["op_id"].as_str().unwrap().to_owned();
         let shell_rec = load_managed_shell_record_for_test(&state_dir, &op_id);
         let state_file = std::path::PathBuf::from(&shell_rec.ctrl_dir).join("state");
-        std::fs::write(
-            &state_file,
-            format!("ready:{}:1:{}\n", shell_rec.shell_token, std::process::id()),
-        )
-        .unwrap();
+        let mut harness = RealManagedShellHarness::start(&shell_rec);
 
-        // Main path 1: ACK without .started -> accepted
+        // Main path 1: ACK without any start evidence -> accepted. The
+        // forwarder is not running yet, so the real shell cannot start the job
+        // inside the confirm window.
         let accepted = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_EXEC_METHOD,
@@ -19810,29 +19904,10 @@ mod tests {
         assert_eq!(accepted["ok"], json!(false), "{accepted}");
         assert_eq!(accepted["code"], json!("delivery_accepted"), "{accepted}");
 
-        // Main path 2: .started confirmed -> delivered
-        let jobs_dir = std::path::PathBuf::from(&shell_rec.ctrl_dir).join("jobs");
-        let stop_watch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_flag = std::sync::Arc::clone(&stop_watch);
-        let jobs_bg = jobs_dir.clone();
-        let watcher = std::thread::spawn(move || {
-            while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                if let Ok(entries) = std::fs::read_dir(&jobs_bg) {
-                    for entry in entries.flatten() {
-                        if let Some(tok) = entry.file_name().to_string_lossy().strip_suffix(".sh") {
-                            let started = jobs_bg.join(format!("{tok}.started"));
-                            if !started.exists() {
-                                let _ = std::fs::write(
-                                    &started,
-                                    format!("started:{tok}:{}\n", std::process::id()),
-                                );
-                            }
-                        }
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        });
+        // Main path 2: the REAL managed shell writes .started itself ->
+        // delivered.
+        harness.start_forwarder();
+        harness.wait_job_exit(accepted["exec_token"].as_str().unwrap(), 5000);
         let delivered = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_EXEC_METHOD,
@@ -19843,8 +19918,6 @@ mod tests {
                 "confirm_timeout_ms": 500,
             }),
         );
-        stop_watch.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = watcher.join();
         assert_eq!(delivered["ok"], json!(true), "{delivered}");
         assert_eq!(
             delivered["delivery_state"],
@@ -19852,7 +19925,13 @@ mod tests {
             "{delivered}"
         );
 
-        // Failure 1: busy state -> shell_busy, zero write calls
+        // Failure 1: busy state -> shell_busy, zero write calls. Same post-exit
+        // ready race as the TUI case: wait for the shell's final write first.
+        wait_for_file_prefix_for_test(
+            &state_file,
+            &format!("ready:{}:3:", shell_rec.shell_token),
+            4000,
+        );
         let writes_before = state.lock().unwrap().write_calls;
         std::fs::write(&state_file, "busy:exec_x:999\n").unwrap();
         let busy = terminal_namespace_call(
@@ -19913,6 +19992,9 @@ mod tests {
             EnvOverrides::default(),
         );
 
+        // Even a fully bound PTY (agent_kind accepted at run time) must refuse
+        // dispatch: /bin/cat proves that the declared kind is a caller label,
+        // and no OS fact binds the live process to a supported agent identity.
         let created = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_RUN_METHOD,
@@ -19934,8 +20016,8 @@ mod tests {
         )
         .unwrap();
 
-        // Main path: byte-write ACK settles honestly as accepted, separate from task completion
-        let dispatched = terminal_namespace_call(
+        // Main path: refused before any write with agent_identity_unverifiable.
+        let refused = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_DISPATCH_AGENT_METHOD,
             &json!({
@@ -19944,34 +20026,27 @@ mod tests {
                 "parent_session_ref": "parent_sess_pty_1",
             }),
         );
-        assert_eq!(dispatched["ok"], json!(false), "{dispatched}");
+        assert_eq!(refused["ok"], json!(false), "{refused}");
         assert_eq!(
-            dispatched["code"],
-            json!("delivery_accepted"),
-            "{dispatched}"
+            refused["code"],
+            json!("agent_identity_unverifiable"),
+            "{refused}"
         );
         assert_eq!(
-            dispatched["delivery_state"],
-            json!("accepted"),
-            "{dispatched}"
+            refused["delivery_state"],
+            json!("not_delivered"),
+            "{refused}"
         );
-        assert_eq!(dispatched["task_state"], json!("accepted"), "{dispatched}");
-        assert!(dispatched["task_terminal_state"].is_null(), "{dispatched}");
-        assert_eq!(dispatched["task_completed"], json!(false), "{dispatched}");
-        assert_eq!(dispatched["agent_kind"], json!("codex"), "{dispatched}");
-        assert_eq!(
-            dispatched["parent_session_ref"],
-            json!("parent_sess_pty_1"),
-            "{dispatched}"
-        );
+        assert_eq!(refused["retryable"], json!(false), "{refused}");
 
-        // Failure 1: human-approval / blocked state forbids write
+        // The refusal is uniform: state file contents (idle or blocked) never
+        // re-open the verb, because the state channel is forgeable by the child.
         std::fs::write(
             &binding.state_file,
             format!("blocked:{}:{}\n", binding.token, std::process::id()),
         )
         .unwrap();
-        let blocked = terminal_namespace_call(
+        let still_refused = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_DISPATCH_AGENT_METHOD,
             &json!({
@@ -19979,32 +20054,13 @@ mod tests {
                 "prompt": "NEVER_SEND_BLOCKED",
             }),
         );
-        assert_eq!(blocked["ok"], json!(false), "{blocked}");
         assert_eq!(
-            blocked["code"],
-            json!("human_boundary_blocked"),
-            "{blocked}"
-        );
-        assert_eq!(
-            blocked["delivery_state"],
-            json!("not_delivered"),
-            "{blocked}"
+            still_refused["code"],
+            json!("agent_identity_unverifiable"),
+            "{still_refused}"
         );
 
-        // Failure 2: missing state file -> agent_state_unknown
-        let _ = std::fs::remove_file(&binding.state_file);
-        let unknown = terminal_namespace_call(
-            Some(&admitted),
-            TERMINAL_DISPATCH_AGENT_METHOD,
-            &json!({
-                "terminal_ref": pty_ref,
-                "prompt": "NEVER_SEND_UNKNOWN",
-            }),
-        );
-        assert_eq!(unknown["ok"], json!(false), "{unknown}");
-        assert_eq!(unknown["code"], json!("agent_state_unknown"), "{unknown}");
-
-        // Failure 3: unsupported agent kind refused at run time
+        // Unsupported agent kinds are still refused at run time.
         let bad_kind = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_RUN_METHOD,
@@ -20022,41 +20078,33 @@ mod tests {
             "{bad_kind}"
         );
 
-        // Failure 4: plain PTY without agent binding -> agent_not_bound
-        let plain = terminal_namespace_call(
+        // PTY dispatch is unsupported in the provider capability projection.
+        let listed = terminal_namespace_call(
             Some(&admitted),
-            TERMINAL_RUN_METHOD,
-            &json!({
-                "backend_instance": "pty",
-                "argv": ["/bin/cat"],
-                "cwd": work_dir.to_string_lossy(),
-            }),
+            TERMINAL_LIST_METHOD,
+            &json!({"backend_instance": "pty"}),
         );
-        assert_eq!(plain["ok"], json!(true), "{plain}");
-        let plain_ref = plain["terminal_ref"].as_str().unwrap().to_owned();
-        let unbound = terminal_namespace_call(
-            Some(&admitted),
-            TERMINAL_DISPATCH_AGENT_METHOD,
-            &json!({
-                "terminal_ref": plain_ref,
-                "prompt": "NEVER_UNBOUND",
-            }),
+        let providers = listed["providers"].as_array().expect("providers array");
+        let pty_row = providers
+            .iter()
+            .find(|p| p["instance"] == json!(crate::pty_terminal::ALIAS))
+            .expect("pty row");
+        assert_eq!(
+            pty_row["capabilities"]["dispatch_agent"],
+            json!("unsupported"),
+            "{pty_row}"
         );
-        assert_eq!(unbound["ok"], json!(false), "{unbound}");
-        assert_eq!(unbound["code"], json!("agent_not_bound"), "{unbound}");
 
-        for r in [pty_ref, plain_ref] {
-            let _ = terminal_namespace_call(
-                Some(&admitted),
-                TERMINAL_KILL_METHOD,
-                &json!({"terminal_ref": r}),
-            );
-            let _ = terminal_namespace_call(
-                Some(&admitted),
-                TERMINAL_RM_METHOD,
-                &json!({"terminal_ref": r}),
-            );
-        }
+        let _ = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KILL_METHOD,
+            &json!({"terminal_ref": pty_ref}),
+        );
+        let _ = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RM_METHOD,
+            &json!({"terminal_ref": pty_ref}),
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -20304,6 +20352,39 @@ mod tests {
         assert_eq!(accepted["task_state"], json!("accepted"), "{accepted}");
         assert!(accepted["task_terminal_state"].is_null(), "{accepted}");
 
+        // Failure 0: live agent omits kind identity -> agent_state_unknown with
+        // zero write RPCs (the creation-time binding must never fill in for a
+        // live identity the backend cannot verify).
+        let writes_before_missing = fake.write_rpc_count();
+        {
+            let mut st = fake.state.lock().unwrap();
+            st.panes[0]["agent"] = json!({"name": "unknown-or-foreign", "status": "idle"});
+        }
+        let missing_kind = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": tui_ref,
+                "prompt": "NEVER_MISSING_KIND",
+            }),
+        );
+        assert_eq!(missing_kind["ok"], json!(false), "{missing_kind}");
+        assert_eq!(
+            missing_kind["code"],
+            json!("agent_state_unknown"),
+            "{missing_kind}"
+        );
+        assert_eq!(
+            missing_kind["delivery_state"],
+            json!("not_delivered"),
+            "{missing_kind}"
+        );
+        assert_eq!(fake.write_rpc_count(), writes_before_missing);
+        {
+            let mut st = fake.state.lock().unwrap();
+            st.panes[0]["agent"] = json!({"kind": "codex", "name": "codex", "status": "idle"});
+        }
+
         // Failure 1: human-approval / blocked state -> human_boundary_blocked with zero write RPCs
         let writes_before = fake.write_rpc_count();
         {
@@ -20393,8 +20474,10 @@ mod tests {
         )
         .unwrap();
 
-        // Main path: settles accepted (byte write cannot prove agent ingestion)
-        let dispatched = terminal_namespace_call(
+        // Main path: refused before any tmux write. A tmux pane is arbitrary
+        // caller-controlled code and the state file is forgeable by that same
+        // process, so no verifiable supported-agent identity exists here.
+        let refused = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_DISPATCH_AGENT_METHOD,
             &json!({
@@ -20403,22 +20486,20 @@ mod tests {
                 "parent_session_ref": "parent_tmux_1",
             }),
         );
-        assert_eq!(dispatched["ok"], json!(false), "{dispatched}");
+        assert_eq!(refused["ok"], json!(false), "{refused}");
         assert_eq!(
-            dispatched["code"],
-            json!("delivery_accepted"),
-            "{dispatched}"
+            refused["code"],
+            json!("agent_identity_unverifiable"),
+            "{refused}"
         );
         assert_eq!(
-            dispatched["delivery_state"],
-            json!("accepted"),
-            "{dispatched}"
+            refused["delivery_state"],
+            json!("not_delivered"),
+            "{refused}"
         );
-        assert_eq!(dispatched["task_state"], json!("accepted"), "{dispatched}");
-        assert!(dispatched["task_terminal_state"].is_null(), "{dispatched}");
-        assert_eq!(dispatched["task_completed"], json!(false), "{dispatched}");
 
-        // Failure 1: blocked -> human_boundary_blocked
+        // Blocked or foreign selectors change nothing: the refusal happens
+        // before target resolution, so zero tmux write commands can ever run.
         std::fs::write(
             &binding.state_file,
             format!(
@@ -20428,7 +20509,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let blocked = terminal_namespace_call(
+        let still_refused = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_DISPATCH_AGENT_METHOD,
             &json!({
@@ -20436,14 +20517,11 @@ mod tests {
                 "prompt": "NEVER_BLOCKED",
             }),
         );
-        assert_eq!(blocked["ok"], json!(false), "{blocked}");
         assert_eq!(
-            blocked["code"],
-            json!("human_boundary_blocked"),
-            "{blocked}"
+            still_refused["code"],
+            json!("agent_identity_unverifiable"),
+            "{still_refused}"
         );
-
-        // Failure 2: foreign pane %0 -> creation_receipt_missing
         let foreign = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_DISPATCH_AGENT_METHOD,
@@ -20453,10 +20531,9 @@ mod tests {
                 "prompt": "NEVER_FOREIGN",
             }),
         );
-        assert_eq!(foreign["ok"], json!(false), "{foreign}");
         assert_eq!(
             foreign["code"],
-            json!("creation_receipt_missing"),
+            json!("agent_identity_unverifiable"),
             "{foreign}"
         );
 
@@ -20506,8 +20583,9 @@ mod tests {
         )
         .unwrap();
 
-        // Main path: settles accepted (mock/raw input cannot confirm agent ingestion)
-        let dispatched = terminal_namespace_call(
+        // Main path: refused before any write with zero block.method calls.
+        let writes_before = state.lock().unwrap().write_calls;
+        let refused = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_DISPATCH_AGENT_METHOD,
             &json!({
@@ -20517,29 +20595,21 @@ mod tests {
                 "parent_session_ref": "parent_rex_1",
             }),
         );
-        assert_eq!(dispatched["ok"], json!(false), "{dispatched}");
+        assert_eq!(refused["ok"], json!(false), "{refused}");
         assert_eq!(
-            dispatched["code"],
-            json!("delivery_accepted"),
-            "{dispatched}"
+            refused["code"],
+            json!("agent_identity_unverifiable"),
+            "{refused}"
         );
-        assert_eq!(
-            dispatched["delivery_state"],
-            json!("accepted"),
-            "{dispatched}"
-        );
-        assert_eq!(dispatched["task_state"], json!("accepted"), "{dispatched}");
-        assert!(dispatched["task_terminal_state"].is_null(), "{dispatched}");
-        assert_eq!(dispatched["task_completed"], json!(false), "{dispatched}");
+        assert_eq!(state.lock().unwrap().write_calls, writes_before);
 
-        // Failure 1: blocked -> human_boundary_blocked with zero write calls
-        let writes_before = state.lock().unwrap().write_calls;
+        // State file contents and target shape never re-open the verb.
         std::fs::write(
             &binding.state_file,
             format!("blocked:{}:{}\n", binding.token, std::process::id()),
         )
         .unwrap();
-        let blocked = terminal_namespace_call(
+        let still_refused = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_DISPATCH_AGENT_METHOD,
             &json!({
@@ -20548,15 +20618,11 @@ mod tests {
                 "prompt": "NEVER_BLOCKED",
             }),
         );
-        assert_eq!(blocked["ok"], json!(false), "{blocked}");
         assert_eq!(
-            blocked["code"],
-            json!("human_boundary_blocked"),
-            "{blocked}"
+            still_refused["code"],
+            json!("agent_identity_unverifiable"),
+            "{still_refused}"
         );
-        assert_eq!(state.lock().unwrap().write_calls, writes_before);
-
-        // Failure 2: foreign block -> creation_receipt_missing with zero write calls
         let user_canonical = crate::rex_terminal::canonical_address(
             crate::rex_terminal::mock::SESSION_ID,
             crate::rex_terminal::mock::BLOCK_ID,
@@ -20570,10 +20636,9 @@ mod tests {
                 "prompt": "NEVER_FOREIGN",
             }),
         );
-        assert_eq!(foreign["ok"], json!(false), "{foreign}");
         assert_eq!(
             foreign["code"],
-            json!("creation_receipt_missing"),
+            json!("agent_identity_unverifiable"),
             "{foreign}"
         );
         assert_eq!(state.lock().unwrap().write_calls, writes_before);
@@ -20633,13 +20698,23 @@ mod tests {
         };
         for kind in ["herdr-core", "tui", "tmux", "rex", "pty"] {
             let row = find_kind(kind);
-            for verb in ["put", "exec", "dispatch_agent"] {
+            for verb in ["put", "exec"] {
                 assert_eq!(
                     row["capabilities"][verb],
                     json!("supported"),
                     "{kind} capability mismatch for {verb}: {row}"
                 );
             }
+            let identity_backed = matches!(kind, "herdr-core" | "tui");
+            assert_eq!(
+                row["capabilities"]["dispatch_agent"],
+                json!(if identity_backed {
+                    "supported"
+                } else {
+                    "unsupported"
+                }),
+                "{kind} dispatch_agent capability mismatch: {row}"
+            );
             assert_eq!(
                 row["delivery_state_max"]["put"],
                 json!("delivered"),
@@ -20650,16 +20725,18 @@ mod tests {
                 json!("delivered"),
                 "{row}"
             );
-            let expected_dispatch_max = match kind {
-                "herdr-core" | "tui" => "delivered",
-                "tmux" | "rex" | "pty" => "accepted",
-                _ => unreachable!(),
-            };
-            assert_eq!(
-                row["delivery_state_max"]["dispatch_agent"],
-                json!(expected_dispatch_max),
-                "{kind} dispatch_agent delivery_state_max mismatch: {row}"
-            );
+            if identity_backed {
+                assert_eq!(
+                    row["delivery_state_max"]["dispatch_agent"],
+                    json!("delivered"),
+                    "{kind} dispatch_agent delivery_state_max mismatch: {row}"
+                );
+            } else {
+                assert!(
+                    row["delivery_state_max"].get("dispatch_agent").is_none(),
+                    "{kind} unsupported dispatch_agent must carry no delivery grade: {row}"
+                );
+            }
         }
 
         // 2. progressive_skills::local_method_schemas projects put/exec/dispatch_agent + delivery_state_max.
@@ -20684,9 +20761,9 @@ mod tests {
                 TERMINAL_DISPATCH_AGENT_METHOD,
                 "delivered",
                 "delivered",
-                "accepted",
-                "accepted",
-                "accepted",
+                "",
+                "",
+                "",
             ),
         ] {
             let schemas = crate::progressive_skills::local_method_schemas(method);
@@ -20705,21 +20782,24 @@ mod tests {
                 json!(expected_tui),
                 "{schema}"
             );
-            assert_eq!(
-                schema["delivery_state_max"]["tmux"],
-                json!(expected_tmux),
-                "{schema}"
-            );
-            assert_eq!(
-                schema["delivery_state_max"]["rex"],
-                json!(expected_rex),
-                "{schema}"
-            );
-            assert_eq!(
-                schema["delivery_state_max"]["pty"],
-                json!(expected_pty),
-                "{schema}"
-            );
+            for (provider, expected) in [
+                ("tmux", expected_tmux),
+                ("rex", expected_rex),
+                ("pty", expected_pty),
+            ] {
+                if expected.is_empty() {
+                    assert!(
+                        schema["delivery_state_max"].get(provider).is_none(),
+                        "unsupported provider must project no delivery grade: {schema}"
+                    );
+                } else {
+                    assert_eq!(
+                        schema["delivery_state_max"][provider],
+                        json!(expected),
+                        "{schema}"
+                    );
+                }
+            }
         }
         let run_schema = crate::progressive_skills::local_method_schemas(TERMINAL_RUN_METHOD)
             .into_iter()
