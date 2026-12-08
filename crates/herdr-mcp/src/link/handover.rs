@@ -74,6 +74,8 @@ pub(crate) struct LegacyLinkHandoverProbe {
     /// production split Link labels, so it does not require migration proof.
     require_stop_proof: bool,
     stop_proof: Option<SplitLinkStopProof>,
+    #[cfg(target_os = "linux")]
+    linux_service: bool,
 }
 
 impl LegacyLinkHandoverProbe {
@@ -89,14 +91,25 @@ impl LegacyLinkHandoverProbe {
                 launchd_loaded: Box::new(|_label| Some(false)),
                 require_stop_proof: false,
                 stop_proof,
+                #[cfg(target_os = "linux")]
+                linux_service: false,
             }
         } else {
             Self {
                 launchd_loaded: Box::new(super::ownership::launchd_label_loaded_state),
                 require_stop_proof: true,
                 stop_proof,
+                #[cfg(target_os = "linux")]
+                linux_service: false,
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_linux_service() -> Self {
+        let mut probe = Self::for_instance(true, None);
+        probe.linux_service = true;
+        probe
     }
 
     #[cfg(test)]
@@ -108,11 +121,22 @@ impl LegacyLinkHandoverProbe {
             launchd_loaded: Box::new(launchd_loaded),
             require_stop_proof: true,
             stop_proof,
+            #[cfg(target_os = "linux")]
+            linux_service: false,
         }
     }
 
     /// Prove (or fail to prove) that every external Link owner is stopped.
     pub(crate) fn assess(&self) -> SplitToSingleHandover {
+        #[cfg(target_os = "linux")]
+        if self.linux_service {
+            return match crate::linux_service_manager::external_link_absent() {
+                Ok(()) => SplitToSingleHandover::Clear,
+                Err(_) => SplitToSingleHandover::Blocked(vec![
+                    "linux_external_link_not_proven_absent".into(),
+                ]),
+            };
+        }
         let mut evidence = Vec::new();
         if self.require_stop_proof
             && !self
