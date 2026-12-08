@@ -36,6 +36,8 @@ pub enum HostOwnerMode {
     /// Legacy 4-process topology: separate LaunchAgents plus stable TCC broker.
     SeparateLaunchAgents,
     SeparateLinuxOwners,
+    /// Legacy Windows topology: separate runtime and Link process records.
+    SeparateWindowsOwners,
     /// Target P1 topology: one long-lived host owns all four subsystems.
     SingleHost,
     /// Partial or split ownership (e.g. mid-migration or mixed legacy/host).
@@ -357,7 +359,9 @@ impl MigrationJournal {
         if !matches!(
             (self.from_mode, self.to_mode),
             (
-                HostOwnerMode::SeparateLaunchAgents | HostOwnerMode::SeparateLinuxOwners,
+                HostOwnerMode::SeparateLaunchAgents
+                    | HostOwnerMode::SeparateLinuxOwners
+                    | HostOwnerMode::SeparateWindowsOwners,
                 HostOwnerMode::SingleHost
             ) | (
                 HostOwnerMode::SingleHost,

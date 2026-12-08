@@ -40,9 +40,7 @@ pub fn run(command: ServiceCommand) -> Result<ExitCode, String> {
     }
 }
 
-/// Only the macOS lifecycle and the (currently test-covered) migration
-/// journal executor acquire this lease; other platforms use their own managed
-/// service artifacts.
+/// Service lifecycle and migration journal mutations acquire this lease.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MUTATION_LOCK_FILE: &str = "service-mutation.lock";
 
@@ -100,8 +98,18 @@ impl ServiceMutationLease {
         }
         #[cfg(not(unix))]
         {
-            let _ = config_dir;
-            Err("service mutation lock is unsupported on this platform".to_owned())
+            ensure_secure_dir(config_dir)?;
+            let lock_path = config_dir.join(MUTATION_LOCK_FILE);
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(&lock_path)
+                .map_err(|error| format!("cannot open service mutation lock: {error}"))?;
+            Ok(Self {
+                config_dir: config_dir.to_path_buf(),
+                file,
+            })
         }
     }
 
