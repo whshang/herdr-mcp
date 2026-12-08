@@ -17,7 +17,7 @@ herdr --version
 herdr api schema >/dev/null
 ```
 
-但这不再属于首次安装的前置条件。`herdr-mcp install` 不会下载、安装、升级或启动任何终端运行时，只安装并启动 herdr-mcp。Herdr App（`herdr-core` / `hc`）、Herdr TUI（`herdr`）、Superlogical Rex 与 tmux 都是可选渠道，由用户自行决定是否接入。写入新配置时，只有本机已存在 `herdr` 可执行文件才会记为 `runtime.backend` = `tui`，否则默认记为 `none`。在 `none` 模式下，只需在 `config.json` 配置 `workspace_roots` 即可直接本地使用 18 个公共工具中的 15 个（文件读写编辑、Git、原生 `herdr_exec*`、WebChat、continuity 与 Edge/设备管理）；仅面向旧式终端代理生命周期的 `herdr_prompt`、`herdr_since`、`herdr_skill` 会返回 `terminal_runtime_not_configured`，而已登记的 `tmux` / `rex` 端点仍可通过 `herdr_call` 走 `herdr_mcp.terminal.*` 只读查询。
+但这不再属于首次安装的前置条件。`herdr-mcp install` 不会下载、安装、升级或启动任何终端运行时，只安装并启动 herdr-mcp。Herdr App（`herdr-core` / `hc`）、Herdr TUI（`herdr`）、Superlogical Rex 与 tmux 都是可选渠道，由用户自行决定是否接入。写入新配置时，只有本机已存在 `herdr` 可执行文件才会记为 `runtime.backend` = `tui`，否则默认记为 `none`。在 `none` 模式下，只需在 `config.json` 配置 `workspace_roots` 即可直接本地使用 18 个公共工具中的 15 个（文件读写编辑、Git、原生 `herdr_exec*`、WebChat、continuity 与 Edge/设备管理）；仅面向旧式终端代理生命周期的 `herdr_prompt`、`herdr_since`、`herdr_skill` 会返回 `terminal_runtime_not_configured`，而内置 `pty`（macOS/Linux）及显式登记的 `tmux` / `rex` 端点仍可通过 `herdr_call`（`herdr_mcp.terminal.*`）保留各自能力（其中 `tmux` 写入默认关闭，须在 `terminals.tmux_write_opt_in` 显式授权）。
 
 需要独立模式之外的实时窗格或终端能力时，可按需选择终端渠道：
 

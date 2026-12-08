@@ -22,7 +22,7 @@ herdr_inspect
 answer grounded in live local facts
 ```
 
-In standalone `none` mode, `herdr_inspect` surfaces your validated `workspace_roots` topology; if `herdr-core`, `tui`, or registered `tmux` / `rex` endpoints are enabled, `herdr_call` with `herdr_mcp.terminal.list` lists available channels. If you hit `workstation_offline`, 0 tools, an OAuth loop, or `terminal_runtime_not_configured`, check [Troubleshooting](troubleshooting.md) first.
+In standalone `none` mode, `herdr_inspect` surfaces your validated `workspace_roots` topology; `herdr_call` with `herdr_mcp.terminal.list` lists built-in `pty` (macOS/Linux) plus any enabled `herdr-core`, `tui`, `tmux`, or `rex` channels. If you hit `workstation_offline`, 0 tools, an OAuth loop, or `terminal_runtime_not_configured`, check [Troubleshooting](troubleshooting.md) first.
 
 ## 2. Make a deterministic small edit
 
@@ -44,7 +44,7 @@ Reading files, checking `git status`, applying small patches, and running unit t
 
 Only reach for optional terminal channels when a task needs live interactive panes, parallel investigation, or long-running background execution (see [Terminal channels & standalone mode](terminal-channels.md)):
 
-- Use `herdr_mcp.terminal.read` / `search` across `core:`, `tui:`, `rex:`, or `tmux:`, or receipt-gated `run` / `send` where that channel supports writes;
+- Use `herdr_mcp.terminal.read` / `search` across `core:`, `tui:`, `rex:`, `tmux:`, or `pty:`, or receipt-gated `run` / `send` where supported (noting honest grades `delivered` vs `accepted` and that `tmux` writes require `tmux_write_opt_in`);
 - Use `herdr_prompt` to dispatch independent local coding agents when a `tui` or `herdr-core` backend is active, isolating parallel work in separate Git worktrees.
 
 A worker's summary text is never the source of truth—the Web planner should always re-verify repository state via `herdr_git` and test results before accepting work.

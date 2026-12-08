@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md) · [日本語](README.ja.md)
 
-独立运行的通用本地开发服务：无需绑定单一终端，即可让 ChatGPT、Claude、Grok 等 Web AI 在你自己的电脑上读写文件、使用 Git、运行命令和测试，并按需兼容 Herdr App（`herdr-core`）、Herdr TUI、Rex、tmux 等现代终端渠道与多机浏览器闭环。
+独立运行的通用本地开发服务：无需绑定单一终端，即可让 ChatGPT、Claude、Grok 等 Web AI 在你自己的电脑上读写文件、使用 Git、运行命令和测试，并按需接入内置 `pty`（macOS/Linux）、Herdr App（`herdr-core`）、Herdr TUI、Rex、tmux 等现代终端渠道与多机浏览器闭环。
 
 **[文档站](https://whshang.github.io/herdr-mcp/zh-CN/)**
 
@@ -16,7 +16,7 @@
 请按 https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/zh-CN/agent-install.md 安装并配置 herdr-mcp；使用最新 Stable GitHub Release，自动完成所有可安全自动执行的步骤，只在 Cloudflare 登录/授权、macOS 完全磁盘访问和 ChatGPT OAuth/Connector 审批需要我操作时暂停。
 ```
 
-Agent 会检查环境、安装 herdr-mcp、部署 Worker、连接工作站并完成验证。Herdr（TUI）、herdr-core、rex、tmux 都是可选的终端运行时，装不装完全由你自己决定；一个都不装也能独立使用，只是窗格类工具会返回 `terminal_runtime_not_configured`。
+Agent 会检查环境、安装 herdr-mcp、部署 Worker、连接工作站并完成验证。Herdr（TUI）、herdr-core、rex、tmux 都是可选的终端运行时，装不装完全由你自己决定；一个都不装也能独立使用（macOS/Linux 下内置 `pty` 也可本地工作，仅旧式窗格工具 `herdr_prompt`/`herdr_since`/`herdr_skill` 会返回 `terminal_runtime_not_configured`）。
 
 普通用户不需要 git clone、npm、Cargo、Wrangler，也不需要手动安装 Runtime。
 
@@ -157,15 +157,23 @@ Cloudflare 同时承担公网 MCP/OAuth 地址、设备路由、重连协调，�
 
 私网 IP 或仅 Tailscale 可见的地址无法直接被 ChatGPT 云端访问；裸端口映射会扩大暴露面。Cloudflare 是当前公网远程访问正式支持并完成验证的方案。本机客户端已可通过回环 `/mcp` 直连当前主机（`loopback_open`），而 LAN / Tailscale 跨机直连仍在 `#1094` 演进中，尚未成为正式能力；面向 ChatGPT 云端时仍需可访问的公网入口。
 
-### 支持哪个 Herdr？
+### 支持哪些终端渠道？
 
-终端运行时是可选的：`herdr-mcp install` 不下载、不安装、不升级也不启动任何终端运行时。本机没有 `herdr` 时，新配置写入 `runtime.backend` = `none`，窗格、workspace、agent 与 PTY 类工具返回 `terminal_runtime_not_configured`，WebChat、memory、continuity 与 Edge/设备照常；需要窗格能力时，从 Herdr 官方渠道自行安装 Herdr TUI，把 `runtime.backend` 设为 `tui`，再重启 runtime。
+终端运行时是可选的：`herdr-mcp install` 不下载、不安装、不升级也不启动任何终端运行时。本机没有 `herdr` 时，新配置写入 `runtime.backend` = `none`：仅 `herdr_prompt`、`herdr_since`、`herdr_skill`、保留前缀 `core:`/`tui:` 与未选择目标的调用返回 `terminal_runtime_not_configured`；通过 `workspace_roots` 可直接读写文件/Git/执行命令，macOS/Linux 下内置 `pty`（`pty:`）可直接本地使用，显式登记在 `terminals.rex` / `terminals.tmux` 的端点也保留完整支持能力。
 
-默认全能力主后端为 **Herdr TUI**（`herdr` CLI 与 `herdr server`，CI 固定 `0.9.5`，支持 `--machine=<label>` 原生远端转发）。自 `v1.3.0` / `v1.4.0` 起，已通过显式寻址（`tui:` / `core:`，错配失败关闭、不静默回退）支持 **Herdr app / `herdr-core`（`hc`）** 的观测、跨机派发、OSC 7501 状态完结与受控模板拉起/回收，并支持本机 `tmux` / `Rex` 的只读终端聚合（写路径与跨机聚合由 `#1120` / `#1122` 跟踪；纯 Core 完整隔离由 `#768` / `#935` 跟踪）。Herdr TUI 文档位于 <https://herdr.dev/tui/docs/>，详见[平台支持矩阵](docs/i18n/zh-CN/platform-support-matrix.md)。
+通过统一的 `herdr_mcp.terminal.*` 路由，五个终端提供者（`pty:`、`core:`、`tui:`、`rex:`、`tmux:`）共用同一套动作合同并诚实区分 `delivered` 与 `accepted` 结果等级：
+
+- **内置 `pty`**：macOS 与 Linux 本地回环可用，支持全套 `12` 个动词（含 `wait`、`events`、`label`、`rm` 及统一 `toc1.` 游标）；Windows 报 `pty_unsupported_platform`。
+- **Herdr App / `herdr-core`（`hc`）**：支持读写、`run`/`send`/`keys`/`kill`/`rm`（`delivered` 级）。
+- **Herdr TUI（`tui:`）**：除传统 `herdr_prompt`/`--machine=<label>` 外，在 `terminal.*` 中支持 `list`/`get`/`read`/`search` 及 `run`（须传 `workspace_id`）/`send`/`keys`/`kill`（最高 `accepted` 级，带五项替换窗格围栏）。
+- **Superlogical Rex（`terminals.rex`）**：支持读写、`run`/`send`（`delivered`）与 `keys`/`kill`（`accepted`）。
+- **tmux（`terminals.tmux`，`3.3`+）**：写入默认关闭（`write_opt_in_required`），须在 `terminals.tmux_write_opt_in` 按别名显式开启；开启后支持带创建回执的 `run`/`send`/`keys`/`kill`。
+
+详见[终端渠道与独立模式](docs/i18n/zh-CN/terminal-channels.md)和[平台支持矩阵](docs/i18n/zh-CN/platform-support-matrix.md)。
 
 ### 窗格类工具返回 `terminal_runtime_not_configured` 怎么办？
 
-这表示当前 `runtime.backend` 为 `none`：herdr-mcp 可以独立运行，WebChat、memory、continuity 与 Edge/设备都正常，但没有终端运行时就没有窗格、workspace 与本地 agent。需要时从 Herdr 官方渠道自行安装 Herdr TUI，把 `runtime.backend` 设为 `tui`（或显式配置 herdr-core），再重启 runtime。
+这表示当前 `runtime.backend` 为 `none`：herdr-mcp 可以独立运行，WebChat、memory、continuity、Edge/设备、`workspace_roots`、macOS/Linux 内置 `pty` 以及已登记的 `tmux`/`rex` 都照常工作，但没有传统主终端运行时就不会启用 `herdr_prompt`、`herdr_since`、`herdr_skill` 或 `core:`/`tui:`。需要时可自行安装 Herdr TUI 或 Herdr App，把 `runtime.backend` 设为 `tui` 或 `herdr-core` 后重启 runtime。
 
 装好后如果仍异常，先运行：
 

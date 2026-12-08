@@ -22,7 +22,7 @@ herdr_inspect
 ローカルの事実に基づく回答
 ```
 
-単体 `none` モードでは、`herdr_inspect` が検証済み `workspace_roots` の構成を返します。`herdr-core`、`tui`、または登録済み `tmux` / `rex` が有効な場合は、`herdr_call` で `herdr_mcp.terminal.list` を呼んでチャネル一覧を確認できます。`workstation_offline`、0 tools、OAuth ループ、`terminal_runtime_not_configured` が出た場合は先に[トラブルシューティング](troubleshooting.md)を確認してください。
+単体 `none` モードでは、`herdr_inspect` が検証済み `workspace_roots` の構成を返します。`herdr_call` で `herdr_mcp.terminal.list` を呼ぶと、組み込み `pty`（macOS/Linux）や有効な `herdr-core`・`tui`・登録済み `tmux` / `rex` エンドポイントを一覧できます。`workstation_offline`、0 tools、OAuth ループ、`terminal_runtime_not_configured` が出た場合は先に[トラブルシューティング](troubleshooting.md)を確認してください。
 
 ## 2. 決定的で小さな修正を行う
 
@@ -44,7 +44,7 @@ herdr_inspect → 対象読み取り → herdr_fs_patch → herdr_exec + herdr_g
 
 ライブ対話ペイン、並列調査、長時間のバックグラウンド実装が必要な場合だけ、任意の端末チャネルを使用します（[端末チャネルと単体動作モード](terminal-channels.md)を参照）：
 
-- `herdr_mcp.terminal.read` / `search` で `core:`・`tui:`・`rex:`・`tmux:` のペインを観測し、対応チャネルでは受領証付きの `run` / `send` を利用します；
+- `herdr_mcp.terminal.read` / `search` で `core:`・`tui:`・`rex:`・`tmux:`・`pty:` を観測し、対応チャネルでは受領証付きの `run` / `send` を利用します（誠実なグレード `delivered` と `accepted`、および `tmux` 書き込みには `tmux_write_opt_in` が必要な点に留意してください）；
 - `tui` または `herdr-core` バックエンドが有効な場合のみ、`herdr_prompt` で独立したローカル Coding Agent にタスクを委譲し、並行作業は Git worktree で分離します。
 
 Agent の最終テキストは事実の根拠になりません。Web プランナーは受け入れ前に必ず `herdr_git` とテスト結果で実状態を再確認してください。

@@ -393,9 +393,13 @@ updater は `api.github.com` から release メタデータと attestation を�
 
 | エラーコード | 原因 | 対処法 |
 | --- | --- | --- |
-| `terminal_runtime_not_configured` | `runtime.backend` が `none` の状態で `herdr_prompt`/`herdr_since`/`herdr_skill` または `terminal.{run,send,keys,kill}` を呼んだ | ファイル／Git／exec だけなら `config.json` に `workspace_roots` を設定し、ペイン書き込みが必要な場合は `runtime.backend` を `herdr-core` または `tui` に切り替えます |
-| `local_loopback_required` | 非ループバック／Edge 呼び出しが `remote_read_allowlist` 未設定で `terminal.{list,get,read,search}` を呼んだか、ループバック限定の `terminal.kill` を呼んだ | リモート読み取りには `terminals.remote_read_allowlist` を明示設定してください。`kill` は常にループバック限定です |
-| `write_refused` | 対象チャネルがその書き込み動詞に未対応（例：TUI 書き込みや Rex の `keys`/`kill`）、または作成受領証が不足している | [端末チャネルと単体動作モード](terminal-channels.md)の機能マトリクスを確認してください。暗黙フォールバックは行われません |
+| `terminal_runtime_not_configured` | `runtime.backend` が `none` の状態で `herdr_prompt`/`herdr_since`/`herdr_skill`、予約済み `core:`/`tui:` ターゲット、または未選択・未登録の端末呼び出しを実行した | ファイル／Git／exec だけなら `config.json` に `workspace_roots` を設定します。`none` 下でも組み込み `pty`（macOS/Linux）や登録済み `tmux`/`rex` は利用でき、必要なら `runtime.backend` を `herdr-core` または `tui` に切り替えます |
+| `local_loopback_required` | 非ループバック／Edge 呼び出しが `remote_read_allowlist` 未設定で `terminal.{list,get,read,search}` を呼んだか、ループバック限定の `terminal.kill`・`terminal.rm`・`pty` を呼んだ | リモート読み取りには `terminals.remote_read_allowlist` を明示設定してください。`kill`・`rm`・`pty` は常にループバック限定です |
+| `write_opt_in_required` | オプトイン未設定の `terminals.tmux` エンドポイントに書き込み（`run`/`send`/`keys`/`kill`）を実行した | 1.5 では tmux 書き込みが既定で無効です。書き込みを許可する場合のみ `config.json` の `terminals.tmux_write_opt_in` にエイリアスを追加してください |
+| `delivery_accepted` | 上限グレードが `accepted` のプロバイダ（TUI 書き込み、または Rex の `keys`/`kill`）で書き込みが受理された | 誠実な結果グレード（`ok: false`、`delivery_state: "accepted"`）です。盲目的に再試行せず、live 状態／出力を確認してください |
+| `pty_unsupported_platform` | Windows 上で組み込み `pty` プロバイダを指定した | 組み込み `pty` は現在 macOS と Linux のみ対応しています（ConPTY は後日対応）。`workspace_roots`・`herdr-core`・`tui`・`herdr_exec*` を利用してください |
+| `creation_receipt_missing` | 既存または置換済みのペイン／ブロック／端末に対し、有効な作成受領証なしで `send`/`keys`/`kill`/`label`/`rm` を実行した | 本ランタイムが `terminal.run` で作成した対象のみ操作できます。TUI では同じ `pane_id` を再利用する置換後ペインも拒否されます |
+| `write_refused` | 対象プロバイダがその動詞に未対応（非 `pty` での `wait`/`events`/`label`、または `tui`/`tmux`/`rex` での `rm` 等）、または書き込みセレクタが未指定 | [端末チャネルと単体動作モード](terminal-channels.md)の `TERMINAL_VERB_DESCRIPTORS` マトリクスを確認してください。暗黙フォールバックは行われません |
 | `tmux_hooks_present` | 登録済み `tmux` エンドポイントに禁止された `after-*` hook が設定されている | 対象 tmux サーバーの `after-*` hook を除去してから再試行してください |
 | `cross_machine_unsupported` | `herdr_mcp.terminal.*` に空でない `machine` パラメータを渡した | マシン間のルーティングには `machine` ではなく Edge 層の `device_id` を使用してください |
 

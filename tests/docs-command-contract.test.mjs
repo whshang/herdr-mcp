@@ -109,3 +109,93 @@ test("user continues a browser task by hand | Given every locale's browser conti
     assert.match(read(rel), /browser-continuity\.md/);
   }
 });
+
+function normalizeVerbSupport(raw) {
+  if (raw === "VerbSupport::Read") return "read";
+  if (raw === "VerbSupport::Unsupported") return "unsupported";
+  const writeMatch = raw.match(/^VerbSupport::Write\("([^"]+)"\)$/);
+  assert.ok(writeMatch, `unexpected VerbSupport variant: ${raw}`);
+  return `write: ${writeMatch[1]}`;
+}
+
+function parseTerminalVerbDescriptors(source) {
+  const blockMatch = source.match(
+    /const TERMINAL_VERB_DESCRIPTORS:\s*&\[TerminalVerbDescriptor\]\s*=\s*&\[([\s\S]*?)\n\];/,
+  );
+  assert.ok(blockMatch, "missing TERMINAL_VERB_DESCRIPTORS in terminal_router.rs");
+  const entries = [];
+  const entryRe = /TerminalVerbDescriptor\s*\{([\s\S]*?)\}/g;
+  for (const match of blockMatch[1].matchAll(entryRe)) {
+    const body = match[1];
+    const verb = body.match(/verb:\s*"([^"]+)"/)?.[1];
+    assert.ok(verb, `missing verb in descriptor: ${body}`);
+    const row = { verb };
+    for (const provider of ["core", "tui", "tmux", "rex", "pty"]) {
+      const expr = body.match(new RegExp(`${provider}:\\s*(VerbSupport::[^,\\n]+)`))?.[1]?.trim();
+      assert.ok(expr, `missing ${provider} support for verb ${verb}`);
+      row[provider] = normalizeVerbSupport(expr);
+    }
+    entries.push(row);
+  }
+  assert.ok(entries.length > 0, "parsed zero entries from TERMINAL_VERB_DESCRIPTORS");
+  return entries;
+}
+
+function parseDocCapabilityMatrix(markdown, expectedVerbs) {
+  const rows = [];
+  for (const line of markdown.split(/\r?\n/)) {
+    if (!line.startsWith("| `")) continue;
+    const cells = line
+      .split("|")
+      .slice(1, -1)
+      .map((cell) => cell.trim());
+    if (cells.length !== 6) continue;
+    const verbMatch = cells[0].match(/^`([a-z_]+)`$/);
+    if (!verbMatch || !expectedVerbs.has(verbMatch[1])) continue;
+    const values = cells.slice(1).map((cell) => {
+      const code = cell.match(/^`([^`]+)`$/);
+      assert.ok(code, `capability cell must be a backticked grade for ${verbMatch[1]}: ${cell}`);
+      return code[1];
+    });
+    rows.push({
+      verb: verbMatch[1],
+      core: values[0],
+      tui: values[1],
+      tmux: values[2],
+      rex: values[3],
+      pty: values[4],
+    });
+  }
+  return rows;
+}
+
+test("user checks the terminal provider capability matrix | Given TERMINAL_VERB_DESCRIPTORS in terminal_router.rs | When every locale's terminal-channels and upgrade docs are read | Then every provider x verb cell matches Rust and key 1.5 boundaries are present", () => {
+  const descriptors = parseTerminalVerbDescriptors(read("crates/herdr-mcp/src/terminal_router.rs"));
+  const expectedVerbs = new Set(descriptors.map((entry) => entry.verb));
+
+  for (const locale of LOCALES) {
+    const channels = read(`docs/i18n/${locale}/terminal-channels.md`);
+    const rows = parseDocCapabilityMatrix(channels, expectedVerbs);
+    assert.deepEqual(rows, descriptors, `${locale}/terminal-channels.md capability matrix drifted from TERMINAL_VERB_DESCRIPTORS`);
+    for (const token of [
+      "tmux_write_opt_in",
+      "write_opt_in_required",
+      "pty_unsupported_platform",
+      "workspace_id",
+      "toc1.",
+    ]) {
+      assert.ok(channels.includes(token), `${locale}/terminal-channels.md must document ${token}`);
+    }
+
+    const upgrade = read(`docs/i18n/${locale}/runtime-self-upgrade.md`);
+    for (const token of [
+      "tmux_write_opt_in",
+      "host migrate --dry-run",
+      "host migrate --execute",
+      "host migrate --restore-split",
+      "service rollback --restore-split",
+    ]) {
+      assert.ok(upgrade.includes(token), `${locale}/runtime-self-upgrade.md must document ${token}`);
+    }
+  }
+});

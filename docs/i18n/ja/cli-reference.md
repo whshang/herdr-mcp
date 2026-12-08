@@ -312,16 +312,29 @@ Rust runtime 内の監視付き updater は generation の activation を再利�
 
 Production Link は Rust runtime が担当し、active installed runtime generation のシステムサービスから管理されます。退役した Node `bin/herdr-link` エントリポイントは出荷されません。
 
+## 単一プロセスホスト移行
+
+```bash
+herdr-mcp host migrate --dry-run
+herdr-mcp host migrate --execute
+herdr-mcp host migrate --execute --force
+herdr-mcp host migrate --restore-split
+herdr-mcp service rollback --restore-split
+```
+
+macOS では、`herdr-mcp host migrate` が従来の分割 LaunchAgent を単一の保護ホストプロセス（`herdr-mcp host run`）へ統合します。`--dry-run`（または引数なしの `host migrate`）はサービスを変更せず事前確認インベントリのみ表示し、`--execute` はジャーナル付き切替を実行し（`--force` は TCC 一時停止を上書き）、`--restore-split` はコミット済み単一ホスト構成を明示的に分割構成へ戻します。Linux では `host migrate` は非対応で、`herdr-mcp service rollback --restore-split` が分割構成への明示的ロールバックを行います。本番移行はオーナーが独立した端末から実行する必要があります（`herdr_exec` 内は拒否）。詳細は[自己更新ガイド](runtime-self-upgrade.md)を参照してください。
+
 ## `config.json` 主要設定（1.5 単体モードと端末チャネル）
 
 `~/.config/herdr-mcp/config.json` で単体動作、プロジェクトルート、任意の端末チャネルを設定します（[端末チャネルと単体動作モード](terminal-channels.md)を参照）：
 
 | フィールド | 説明 |
 | --- | --- |
-| `runtime.backend` | `none`（`herdr` 未検出時の既定）\| `herdr-core` \| `tui`（`herdr` 検出時の既定）。暗黙フォールバックなし |
+| `runtime.backend` | `none`（`herdr` 未検出時の既定；macOS/Linux の組み込み `pty` と登録済み `tmux`/`rex` を維持）\| `herdr-core` \| `tui`（`herdr` 検出時の既定）。暗黙フォールバックなし |
 | `runtime.herdr_core_socket` | 任意：明示的な `herdr-core` ソケットパス |
 | `workspace_roots` | `none` モード用の既存正規絶対ディレクトリ配列（`$HOME` ルート、機密パス、macOS TCC 保護フォルダを除外） |
 | `terminals.tmux` | `alias -> socket_path` 形式のローカル `tmux`（`3.3`+）登録マップ |
+| `terminals.tmux_write_opt_in` | 書き込み（`run`/`send`/`keys`/`kill`）を許可する登録済み `tmux` エイリアスの配列（既定は空で `write_opt_in_required`） |
 | `terminals.rex` | `alias -> socket_path` 形式のローカル Superlogical `Rex` ソケット登録マップ |
 | `terminals.remote_read_allowlist` | 非ループバック／Edge 読み取り `herdr_mcp.terminal.{list,get,read,search}` 許可リスト（既定は空で `local_loopback_required`） |
 

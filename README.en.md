@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English** · [日本語](README.ja.md)
 
-A standalone general-purpose local service for Web AI: let ChatGPT, Claude, Grok, and other Web AI read/write files, use Git, and run commands on your own computers without tying your setup to any single terminal, while optionally connecting Herdr App (`herdr-core`), Herdr TUI, Rex, or tmux across your fleet.
+A standalone general-purpose local service for Web AI: let ChatGPT, Claude, Grok, and other Web AI read/write files, use Git, and run commands on your own computers without tying your setup to any single terminal, while optionally connecting built-in `pty` (macOS/Linux), Herdr App (`herdr-core`), Herdr TUI, Rex, or tmux across your fleet.
 
 **[Documentation](https://whshang.github.io/herdr-mcp/)**
 
@@ -16,7 +16,7 @@ Send this to a coding agent on the computer:
 Install and configure herdr-mcp by following https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/en/agent-install.md; use the latest Stable GitHub Release, automate every safe step, and pause only when I must sign in or authorize Cloudflare, macOS Full Disk Access, or ChatGPT OAuth/Connector approval.
 ```
 
-The agent checks the machine, installs herdr-mcp, deploys the Worker, connects the workstation, and verifies the result. Herdr (TUI), herdr-core, rex and tmux are optional terminal runtimes that you choose and install yourself; with none of them installed herdr-mcp still runs standalone and only pane tools answer `terminal_runtime_not_configured`.
+The agent checks the machine, installs herdr-mcp, deploys the Worker, connects the workstation, and verifies the result. Herdr (TUI), herdr-core, rex, and tmux are optional terminal runtimes that you choose and install yourself; with none of them installed herdr-mcp still runs standalone (local built-in `pty` works on macOS/Linux, and only legacy pane tools `herdr_prompt`/`herdr_since`/`herdr_skill` answer `terminal_runtime_not_configured`).
 
 Normal users do not need git clone, npm, Cargo, Wrangler, or a manual Runtime install.
 
@@ -149,15 +149,23 @@ Another transport is a complete substitute only if it also provides a public HTT
 
 Private IPs and Tailscale-only addresses are not directly reachable from ChatGPT's cloud service. Raw port forwarding increases exposure. Cloudflare is the currently supported and qualified public remote path. Local clients on the same machine can reach loopback `/mcp` directly (`loopback_open`), while cross-machine LAN / Tailscale direct transport remains in progress under `#1094` and is not yet a shipped capability; ChatGPT cloud still requires a reachable public endpoint.
 
-### Which Herdr does herdr-mcp support?
+### Which terminal channels does herdr-mcp support?
 
-A terminal runtime is optional: `herdr-mcp install` never downloads, installs, updates or starts one. With no `herdr` executable, a fresh config records `runtime.backend` = `none`, so pane, workspace, agent and PTY tools answer `terminal_runtime_not_configured` while WebChat, memory, continuity and Edge/device keep working; when you want panes, install Herdr TUI from its official channel, set `runtime.backend` to `tui`, and restart the runtime.
+An external terminal runtime is optional: `herdr-mcp install` never downloads, installs, updates, or starts one. With no `herdr` executable, a fresh config records `runtime.backend` = `none`: only `herdr_prompt`, `herdr_since`, `herdr_skill`, reserved `core:`/`tui:` selectors, and unselected calls return `terminal_runtime_not_configured`, while `workspace_roots`, local built-in `pty` (macOS/Linux), and explicitly registered `terminals.rex` / `terminals.tmux` endpoints keep working.
 
-The default full-capability backend is **Herdr TUI** (`herdr` CLI and `herdr server`, pinned to `0.9.5` in CI, with native `--machine=<label>` remote forwarding). Starting in `v1.3.0` / `v1.4.0`, **Herdr app / `herdr-core` (`hc`)** is supported through explicit addressing (`tui:` / `core:`, fail-closed with no silent fallback) for observation, local/remote dispatch, OSC 7501 structured completion, and controlled template spawn/reclaim, alongside local read-only `tmux` / `Rex` terminal aggregation (terminal writes and cross-machine aggregation are tracked under `#1120` / `#1122`; full pure-Core isolation under `#768` / `#935`). Herdr TUI documentation lives at <https://herdr.dev/tui/docs/>. Details: [platform support matrix](docs/i18n/en/platform-support-matrix.md).
+Through the unified `herdr_mcp.terminal.*` router, five providers (`pty:`, `core:`, `tui:`, `rex:`, `tmux:`) share one verb contract with honest `delivered` vs `accepted` result grades:
+
+- **Built-in `pty`**: macOS and Linux loopback only; supports all `12` verbs (including `wait`, `events`, `label`, `rm`, and the shared `toc1.` cursor); Windows returns `pty_unsupported_platform`.
+- **Herdr App / `herdr-core` (`hc`)**: reads plus `delivered`-graded `run`/`send`/`keys`/`kill`/`rm`.
+- **Herdr TUI (`tui:`)**: in addition to legacy `herdr_prompt`/`--machine=<label>`, supports `terminal.*` reads and receipt-gated `run` (requires `workspace_id`)/`send`/`keys`/`kill` with max grade `accepted` and replaced-pane fencing.
+- **Superlogical Rex (`terminals.rex`)**: reads plus `run`/`send` (`delivered`) and `keys`/`kill` (`accepted`) with creation receipts and explicit `backend_instance`.
+- **tmux (`terminals.tmux`, `3.3`+)**: write is **off by default** (`write_opt_in_required`); opt in per alias via `terminals.tmux_write_opt_in` to enable receipt-gated `run`/`send`/`keys`/`kill` (`delivered`).
+
+Details: [Terminal channels & standalone mode](docs/i18n/en/terminal-channels.md) and [platform support matrix](docs/i18n/en/platform-support-matrix.md).
 
 ### Why do pane tools answer `terminal_runtime_not_configured`?
 
-That means `runtime.backend` is `none`: herdr-mcp runs standalone, so WebChat, memory, continuity, Edge/device and loopback MCP work, but without a terminal runtime there are no panes, workspaces or local agents. Install Herdr TUI from its official channel when you want them, set `runtime.backend` to `tui` (or configure herdr-core explicitly), then restart the runtime.
+That means `runtime.backend` is `none`: herdr-mcp runs standalone, so WebChat, memory, continuity, Edge/device, `workspace_roots`, local `pty` (macOS/Linux), and registered `tmux`/`rex` endpoints work, while `herdr_prompt`/`herdr_since`/`herdr_skill` and `core:`/`tui:` require a configured `tui` or `herdr-core` backend. Install Herdr TUI or Herdr App when you want them, set `runtime.backend` to `tui` or `herdr-core`, then restart the runtime.
 
 If something still looks wrong after that, run:
 

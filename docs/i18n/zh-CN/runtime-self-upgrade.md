@@ -437,6 +437,54 @@ herdr-mcp worker update
 `worker_update_required` 提示，带 `next_action: herdr-mcp worker update`，顶层结果
 仍为 `ok: true`。
 
+## 1.5 升级说明：tmux 写入默认关闭与单进程服务迁移
+
+### 行为变更：tmux 写入默认关闭
+
+自 1.5 起，针对已登记 `terminals.tmux` 端点的 `herdr_mcp.terminal.{run,send,keys,kill}` **默认关闭**。未显式授权写入时，所有写调用一律以 `write_opt_in_required` 失败关闭，能力摘要中写动词显示 `unavailable`（`write_opt_in: false`）。
+
+如果现有 `config.json` 已配置 `terminals.tmux` 且你确实需要允许受管窗格写入，请将对应别名加入 `terminals.tmux_write_opt_in`：
+
+```json
+{
+  "terminals": {
+    "tmux": {
+      "default": "/tmp/tmux-501/default"
+    },
+    "tmux_write_opt_in": [
+      "default"
+    ]
+  }
+}
+```
+
+### 单进程服务迁移（macOS 与 Linux）
+
+1.5 引入了显式单宿主服务形态（`herdr-mcp host run`），将原有的 3–4 个拆分后台进程（server、Link、Herdr supervisor、watchdog）收敛为单一受保护宿主进程，同时保留 macOS TCC broker 不变（`broker_retirement_state`: `retained_compatibility`）。
+
+**生产环境迁移必须由主人从独立本地终端手动执行**——绝不能在受管 `herdr_exec` 会话内运行（检测到 `HERDR_MCP_EXEC_ID` 会拒绝），也不能由 CI 或无人值守 Agent 自动执行。
+
+macOS 迁移命令（`crates/herdr-mcp/src/service_manager/macos/migrate.rs`）：
+
+```bash
+herdr-mcp host migrate --dry-run
+herdr-mcp host migrate --execute
+herdr-mcp host migrate --execute --force
+herdr-mcp host migrate --restore-split
+```
+
+Linux 显式拓扑回退（`crates/herdr-mcp/src/linux_service_manager/migration.rs`）：
+
+```bash
+herdr-mcp service rollback --restore-split
+```
+
+各命令行为说明：
+
+- `herdr-mcp host migrate` / `herdr-mcp host migrate --dry-run`：只读盘点与预检（`preflight_ok`、`preflight_issues`）、LaunchAgent/TCC 状态检查及迁移日志摘要，不改动任何服务文件。
+- `herdr-mcp host migrate --execute`：带持久化日志的 split→单宿主切换。暂存目标代际与单宿主 plist、备份拆分 plist 与 forward archive、校验 TCC 授权（未就绪时以 `tcc_authorization_required` 暂停，除非显式传 `--force`）、先停止旧 Link/server/supervisor 并留下退出证明后再启动单宿主，并通过健康与单 Link 校验后提交。提交前任意失败都会自动中止并回退到拆分拓扑；一旦 `cutover_committed=true` 则绝不自动回退。
+- `herdr-mcp host migrate --restore-split`：提交后的显式反向迁移（不可与 `--dry-run`、`--execute`、`--force` 混用）。使用独立反向日志、forward archive 与单宿主恢复备份停止单宿主、恢复拆分 plist、核验文件哈希/MCP/TCC/单 Link，并生成不含秘密的生产演练核对单证据；中途失败会精确恢复为单宿主状态。跨越 TCC 边界后可能需要重新授予受保护目录权限。Linux 不支持 `host migrate`，通过 `herdr-mcp service rollback --restore-split` 执行显式拓扑回退。
+
 ## 验收标准
 
 一次成功 A/B 升级至少证明：

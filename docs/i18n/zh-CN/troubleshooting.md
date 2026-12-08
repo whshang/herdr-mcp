@@ -377,9 +377,13 @@ updater 匿名读取 `api.github.com` 的 release 元数据与 attestation，共
 
 | 错误码 | 原因 | 处理方式 |
 | --- | --- | --- |
-| `terminal_runtime_not_configured` | 当前 `runtime.backend` 为 `none` 时调用了 `herdr_prompt`/`herdr_since`/`herdr_skill` 或 `terminal.{run,send,keys,kill}` | 若只需文件/Git/命令，在 `config.json` 配置 `workspace_roots` 即可；需要窗格写入时再切换 `runtime.backend` 为 `herdr-core` 或 `tui` |
-| `local_loopback_required` | 远程/Edge 调用方尝试只读 `terminal.{list,get,read,search}` 但未配置 `remote_read_allowlist`，或远程调用了仅限回环的 `terminal.kill` | 只读开放请在 `config.json` 配置 `terminals.remote_read_allowlist`；`kill` 保持本机回环专用 |
-| `write_refused` | 目标渠道不支持该写入动词（如 TUI 写入或 Rex 的 `keys`/`kill`），或未满足前置回执 | 对照[终端渠道与独立模式](terminal-channels.md)的能力矩阵，绝不静默切换后端 |
+| `terminal_runtime_not_configured` | `runtime.backend` 为 `none` 时调用 `herdr_prompt`/`herdr_since`/`herdr_skill`、保留 `core:`/`tui:` 目标，或未选择/未登记的端点 | 只需文件/Git/命令时在 `config.json` 配好 `workspace_roots`；`none` 下内置 `pty`（macOS/Linux）与已登记 `tmux`/`rex` 仍可用，或按需切换 `runtime.backend` 为 `herdr-core`/`tui` |
+| `local_loopback_required` | 远程/Edge 调用方尝试只读 `terminal.{list,get,read,search}` 但未配置 `remote_read_allowlist`，或远程调用仅限回环的 `terminal.kill`、`terminal.rm`、`pty` | 只读开放请在 `config.json` 配置 `terminals.remote_read_allowlist`；`kill`、`rm` 与 `pty` 保持本机回环专用 |
+| `write_opt_in_required` | 向未开启写入授权的 `terminals.tmux` 端点调用 `run`/`send`/`keys`/`kill` | 1.5 中 tmux 写入默认关闭；确需写入时在 `config.json` 的 `terminals.tmux_write_opt_in` 中显式加入该别名 |
+| `delivery_accepted` | 在最高等级为 `accepted` 的渠道（TUI 写入或 Rex 的 `keys`/`kill`）发起了写入 | 这是诚实结果等级（`ok: false`、`delivery_state: "accepted"`）；请先读取终端实时输出/状态再决定下一步，切勿盲目重发 |
+| `pty_unsupported_platform` | 在 Windows 上选择了内置 `pty` 提供者 | 内置 `pty` 当前仅支持 macOS 与 Linux（ConPTY 留待后续）；请使用 `workspace_roots`、`herdr-core`、`tui` 或 `herdr_exec*` |
+| `creation_receipt_missing` | 对已有或已被替换的窗格/块/终端调用 `send`/`keys`/`kill`/`label`/`rm` 时缺少有效创建回执 | 仅允许操作本 runtime 经 `terminal.run` 创建的对象；TUI 还会拦截复用同一 `pane_id` 的替换窗格 |
+| `write_refused` | 目标渠道不支持该动词（如非 `pty` 渠道调用 `wait`/`events`/`label`，或 `tui`/`tmux`/`rex` 调用 `rm`）或未传写入选择器 | 对照[终端渠道与独立模式](terminal-channels.md)的 `TERMINAL_VERB_DESCRIPTORS` 矩阵，绝不静默切换后端 |
 | `tmux_hooks_present` | 已登记的 `tmux` 端点存在 `after-*` hook | 在受信任前先清理对应 `after-*` hook，避免探测命令触发意外副作用 |
 | `cross_machine_unsupported` | 在 `herdr_mcp.terminal.*` 中传入了非空 `machine` 参数 | 多机路由应在 Edge 层通过 `device_id` 选择目标工作站，不要传 `machine` |
 

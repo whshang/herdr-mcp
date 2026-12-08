@@ -64,11 +64,12 @@
         <a class="channels-strip-link" href="../docs/ja/terminal-channels.html">機能マトリクス →</a>
       </div>
       <div class="channels-pills">
-        <article class="channel-pill"><strong>単体モード（<code>none</code>）</strong><span><code>herdr</code> 未検出時の初回既定。<code>workspace_roots</code> 上でファイル・Git・exec を実行。</span></article>
-        <article class="channel-pill"><strong>Herdr App / <code>herdr-core</code></strong><span>明示的 <code>core:</code> で <code>list</code>/<code>read</code>/<code>search</code>、<code>run</code>、および作成受領証付き端末への <code>send</code>/<code>keys</code>/<code>kill</code> に対応。</span></article>
-        <article class="channel-pill"><strong>Herdr TUI</strong><span>任意の従来型 TUI（<code>tui:</code>）。ワークスペース・ペイン・Agent 委譲に対応（<code>terminal.*</code> は読み取り専用）。</span></article>
-        <article class="channel-pill"><strong>Superlogical Rex</strong><span>登録済み <code>rex:</code> で <code>list</code>/<code>read</code>/<code>search</code>、<code>run</code>、および作成受領証付きブロック限定の <code>send</code>（<code>keys</code>/<code>kill</code> 不可）。</span></article>
-        <article class="channel-pill"><strong>tmux（≥ 3.3）</strong><span>登録済み <code>tmux:</code> ソケットで <code>list</code>/<code>read</code>/<code>search</code>、<code>run</code>、および作成受領証付きペインへの <code>send</code>/<code>keys</code>/<code>kill</code>。</span></article>
+        <article class="channel-pill"><strong>単体モード（<code>none</code>）</strong><span><code>herdr</code> 未検出時の既定。<code>workspace_roots</code> のファイル/Git/exec に加え、組み込み <code>pty</code> と登録済み <code>tmux</code>/<code>rex</code> を維持。</span></article>
+        <article class="channel-pill"><strong>組み込み PTY（<code>pty:</code>）</strong><span>macOS・Linux ループバック限定。全 12 動詞（<code>wait</code>/<code>events</code>/<code>label</code>/<code>rm</code> と <code>toc1.</code> カーソル）を <code>delivered</code> で提供（Windows は未対応）。</span></article>
+        <article class="channel-pill"><strong>Herdr App / <code>herdr-core</code></strong><span>明示的 <code>core:</code> で読み取りと作成受領証付き <code>run</code>/<code>send</code>/<code>keys</code>/<code>kill</code>/<code>rm</code>（<code>delivered</code>）に対応。</span></article>
+        <article class="channel-pill"><strong>Herdr TUI</strong><span>任意の従来型 TUI（<code>tui:</code>）。<code>terminal.*</code> 書き込み（<code>run</code> は <code>workspace_id</code> 必須）は最高グレード <code>accepted</code>、置換ペインフェンス付き。</span></article>
+        <article class="channel-pill"><strong>Superlogical Rex</strong><span>登録済み <code>rex:</code> で読み取り、<code>delivered</code> <code>run</code>/<code>send</code>、および <code>accepted</code> <code>keys</code>/<code>kill</code> に対応。</span></article>
+        <article class="channel-pill"><strong>tmux（≥ 3.3）</strong><span>登録済み <code>tmux:</code> ソケットで読み取り対応。書き込み（<code>delivered</code>）は既定無効で <code>terminals.tmux_write_opt_in</code> が必要。</span></article>
       </div>
     </section>
 
@@ -91,7 +92,7 @@
       </div>
       <div class="grid landing-bento-grid">
         <article><span class="eyebrow">単体動作</span><h3>端末未導入でもすぐ使える</h3><p>新規環境で Herdr CLI が見つからない場合は <code>none</code> を選択。18 ツールのうち 15 個が <code>workspace_roots</code> で即稼働します。</p></article>
-        <article><span class="eyebrow">統一ルータ</span><h3>プロバイダ中立 <code>terminal.*</code></h3><p><code>core:</code>・<code>tui:</code>・<code>rex:</code>・<code>tmux:</code> を明示指定し、世代バインド参照と操作別受領証で安全に制御します。</p></article>
+        <article><span class="eyebrow">統一ルータ</span><h3>プロバイダ中立 <code>terminal.*</code></h3><p><code>pty:</code>・<code>core:</code>・<code>tui:</code>・<code>rex:</code>・<code>tmux:</code> を明示指定し、世代バインド参照と <code>delivered</code>/<code>accepted</code> の誠実なグレードで安全に制御します。</p></article>
         <article><span class="eyebrow">マルチマシン</span><h3>1 つの Worker で複数台を制御</h3><p>無料の Cloudflare Workers Free に macOS・Linux・Windows を登録し、明示的な <code>device_id</code> でルーティングします。</p></article>
         <article><span class="eyebrow">WebChat</span><h3>マルチ WebChat 制御と引き継ぎ</h3><p>ChatGPT・Claude・Grok セッションの作成・継続・停止・引き継ぎと Doubao 画像生成をアカウント分離付きで制御します。</p></article>
         <article><span class="eyebrow">ブラウザ</span><h3>Browser Control Center と BrowserPage</h3><p>サイドパネル制御、次ターン予約、ID 不要の引き継ぎ、世代フェンス付きタブ操作、再利用可能なブラウザスキル。</p></article>

@@ -33,7 +33,7 @@ herdr-mcp install
 herdr-mcp doctor
 ```
 
-`herdr-mcp install` 只安装并启动 herdr-mcp 本身：不会下载、安装、升级或启动任何终端运行时。Herdr TUI（`herdr`）、herdr-core（`hc`）、Rex 与 tmux 都是可选能力，装不装完全由用户自己决定；一个都不装时 runtime 以 `runtime.backend` = `none` 运行，WebChat、memory、continuity、Edge/设备与本地 MCP 照常工作，pane、workspace、agent 和 PTY 类工具返回 `terminal_runtime_not_configured`。不要替用户安装任何终端运行时。需要窗格能力时，由用户自行从 Herdr 官方渠道安装 Herdr TUI，把 `runtime.backend` 设为 `tui`（或显式配置 herdr-core），再重启 runtime。Windows Candidate UAT 必须使用正在验收的精确 candidate artifact。
+`herdr-mcp install` 只安装并启动 herdr-mcp 本身：不会下载、安装、升级或启动任何终端运行时。Herdr TUI（`herdr`）、herdr-core（`hc`）、Rex 与 tmux 都是可选能力，装不装完全由用户自己决定；一个都不装时 runtime 以 `runtime.backend` = `none` 运行，WebChat、memory、continuity、Edge/设备、基于 `workspace_roots` 的文件/Git/命令工具与本机内置 `pty`（macOS/Linux）照常工作，仅传统窗格、工作区与代理生命周期工具（`herdr_prompt`、`herdr_since`、`herdr_skill`）返回 `terminal_runtime_not_configured`（已登记 `tmux` / `rex` 端点也保留各自 `herdr_mcp.terminal.*` 能力；`tmux` 写入须配置 `terminals.tmux_write_opt_in`）。不要替用户安装任何终端运行时。需要传统 TUI 窗格或 Core 时，由用户自行从官方渠道安装后再把 `runtime.backend` 设为 `tui` 或 `herdr-core` 并重启 runtime。Windows Candidate UAT 必须使用正在验收的精确 candidate artifact。
 
 如果 `~/.local/bin/herdr-mcp` 已存在但交互 shell 找不到它，记为 `installed_but_not_on_shell_path`，修复用户 PATH 后用新 shell 验证。不要重复安装，也不要创建第二个 PATH owner。只有实际需要修 PATH 时再打开[故障排查](troubleshooting.md)。
 

@@ -18,7 +18,7 @@ Cloudflare Edge (OAuth · device_id routing)
       ▼
 herdr-mcp ローカルサービス (18 公開ツール · 安全ゲート · 冪等台帳)
       ├── workspace_roots: ファイル / Git / exec (none モードで完結)
-      ├── herdr_mcp.terminal.*: 任意の core: / tui: / rex: / tmux:
+      ├── herdr_mcp.terminal.*: 組み込み pty: (macOS/Linux) + 任意の core: / tui: / rex: / tmux:
       └── Native Messaging (0600 socket) ──► 任意のブラウザ拡張
 ```
 
@@ -47,14 +47,14 @@ herdr-mcp ローカルサービス (18 公開ツール · 安全ゲート · 冪
 
 | カテゴリ | 公開ツール | 単体 `none` モード |
 | --- | --- | --- |
-| 観測・発見 | `herdr_inspect`、`herdr_methods`、`herdr_call` | すべて利用可能（`herdr_call` は登録済み `tmux`/`rex` 読み取りを含む） |
+| 観測・発見 | `herdr_inspect`、`herdr_methods`、`herdr_call` | すべて利用可能（`herdr_call` は macOS/Linux 組み込み `pty` と登録済み `tmux`/`rex` を含む） |
 | ファイル・検索 | `herdr_fs_read`、`herdr_fs_list`、`herdr_fs_grep`、`herdr_fs_image`、`herdr_fs_write`、`herdr_fs_edit`、`herdr_fs_patch` | 検証済み `workspace_roots` 上ですべて利用可能 |
 | Git・実行 | `herdr_git`、`herdr_exec`、`herdr_exec_start`、`herdr_exec_read`、`herdr_exec_kill` | 検証済み `workspace_roots` とネイティブ `ExecRegistry` 上で利用可能 |
 | 従来型端末 Agent ライフサイクル | `herdr_prompt`、`herdr_since`、`herdr_skill` | `terminal_runtime_not_configured` を返す（`tui` または `herdr-core` が必要） |
 
 ロングテール機能とマルチ端末チャネルは `herdr_methods` + `herdr_call` の配下にまとめ、モデルのツール定義を肥大化させません：
 
-- **`herdr_mcp.terminal.*`**：`core:`・`tui:`・`rex:`・`tmux:` を束ねるプロバイダ中立ルータ（[端末チャネルと単体動作モード](terminal-channels.md)を参照）；
+- **`herdr_mcp.terminal.*`**：`core:`・`tui:`・`rex:`・`tmux:`・`pty:` を束ねるプロバイダ中立ルータ（[端末チャネルと単体動作モード](terminal-channels.md)を参照）；
 - **`herdr_mcp.skill.*`**：必要時に読み込むモジュール式運用指針（workstation control、file search/mutation、Git、exec、agent dispatch、orchestration、self-verification）。
 
 ## 直接実行とローカル Agent 委譲の境界
@@ -80,7 +80,7 @@ herdr-mcp ローカルサービス (18 公開ツール · 安全ゲート · 冪
 長時間タスクは 1 回の HTTP リクエストをブロックせず、永続 `operations` 台帳による非同期ライフサイクルを使います：
 
 - `herdr_prompt` / `herdr_mcp.agent.task.dispatch` は `idempotency_key` に対応し、即座に安定した `task_id` と Runtime `turn_id` を返します；
-- 書き込みエラー時は構造化された失敗フェーズと `delivery_state`（`not_delivered` / `delivered` / `unknown`）を返し、盲目的な再実行を防ぎます；
+- 書き込み時は構造化された失敗フェーズと誠実な `delivery_state` グレード（`delivered` / `accepted` / `not_delivered` / `unknown`）を返し、盲目的な再実行を防ぎます；
 - 読み取り経路は障害時に狭い list API や直接 Git・ファイル読み取りへ縮退でき、**読み取りは継続性を優先し、書き込みは二重実行を絶対に防ぎます**。
 
 ## ブラウザ安全境界と Runtime A/B

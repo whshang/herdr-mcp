@@ -399,6 +399,54 @@ herdr-mcp worker update
 でない `worker_update_required` 通知（`next_action: herdr-mcp worker update` 付き）と
 なり、トップレベルの結果は `ok: true` のままです。
 
+## 1.5 アップグレード注記：tmux 書き込み既定無効と単一プロセス移行
+
+### 動作変更：tmux 書き込みは既定で無効
+
+1.5 から、登録済み `terminals.tmux` エンドポイントへの `herdr_mcp.terminal.{run,send,keys,kill}` は**既定で無効**になります。明示的オプトインがない場合、すべての書き込みは `write_opt_in_required` で fail-closed 拒否され、機能要約では `unavailable`（`write_opt_in: false`）と報告されます。
+
+既存の `config.json` で `terminals.tmux` を設定済みであり、管理対象ペインへの書き込みを許可する場合は、対象エイリアスを `terminals.tmux_write_opt_in` に明示追加してください：
+
+```json
+{
+  "terminals": {
+    "tmux": {
+      "default": "/tmp/tmux-501/default"
+    },
+    "tmux_write_opt_in": [
+      "default"
+    ]
+  }
+}
+```
+
+### 単一プロセスサービス移行（macOS・Linux）
+
+1.5 では従来の 3〜4 分割バックグラウンドプロセス（server・Link・Herdr supervisor・watchdog）を 1 つの保護されたホストプロセス（`herdr-mcp host run`）へ統合する単一ホスト構成を導入します（macOS TCC broker は `broker_retirement_state`: `retained_compatibility` として維持されます）。
+
+**本番移行は必ずオーナーが独立したローカル端末から手動実行してください**。管理された `herdr_exec` セッション内からの実行（`HERDR_MCP_EXEC_ID` 検出時は拒否）および CI／無人エージェントによる自動実行は禁止されています。
+
+macOS 移行コマンド（`crates/herdr-mcp/src/service_manager/macos/migrate.rs`）：
+
+```bash
+herdr-mcp host migrate --dry-run
+herdr-mcp host migrate --execute
+herdr-mcp host migrate --execute --force
+herdr-mcp host migrate --restore-split
+```
+
+Linux 明示トポロジロールバック（`crates/herdr-mcp/src/linux_service_manager/migration.rs`）：
+
+```bash
+herdr-mcp service rollback --restore-split
+```
+
+各コマンドの動作：
+
+- `herdr-mcp host migrate` / `herdr-mcp host migrate --dry-run`：読み取り専用の事前インベントリ確認（`preflight_ok`・`preflight_issues`）、LaunchAgent/TCC 状態、移行ジャーナル要約を表示し、サービス設定は変更しません。
+- `herdr-mcp host migrate --execute`：ジャーナル付きの split→単一ホスト切替を実行します。対象 generation と単一ホスト plist をステージングし、split plist と forward archive をバックアップし、TCC 認可を確認（未認可時は `--force` 指定がない限り `tcc_authorization_required` で一時停止）したうえで、旧 Link/server/supervisor を終了証明付きで停止してから単一ホストを起動し、ヘルスと単一 Link を検証してコミットします。コミット前の失敗は自動で中止・split 復元され、`cutover_committed=true` 以降は自動復元しません。
+- `herdr-mcp host migrate --restore-split`：コミット後の明示的な逆移行を実行します（`--dry-run`・`--execute`・`--force` とは併用不可）。独立した逆移行ジャーナル、forward archive、単一ホスト復旧バックアップを用いて単一ホストを停止し、split plist の復元とハッシュ・MCP・TCC・単一 Link を検証し、シークレットを含まない本番演習チェックリスト付きエビデンスを出力します。途中の失敗時は正確な単一ホスト状態に復旧します。TCC 境界を跨ぐ場合は保護フォルダの再認可が必要になることがあります。Linux では `host migrate` は非対応で、代わりに `herdr-mcp service rollback --restore-split` で明示的にトポロジを戻します。
+
 ## 受け入れ基準
 
 A/B アップグレードの成功が証明するものは次のとおりです。

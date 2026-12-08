@@ -17,14 +17,14 @@ Cloudflare Edge
       ▼
 herdr-mcp（独立本地服务）
       ├─ workspace_roots：文件 / Git / 命令执行（零终端依赖）
-      ├─ herdr_mcp.terminal.*：可选接入 herdr-core (hc) / TUI / Rex / tmux
+      ├─ herdr_mcp.terminal.*：内置 pty（macOS/Linux）+ 可选 herdr-core (hc) / TUI / Rex / tmux
       └─ 可选浏览器扩展：Control Center / Continuity / WebChat 编排
 ```
 
 与早期版本不同，**herdr-mcp 不再与 Herdr TUI 绑定**：
 
 - **零终端即可独立使用**：本机不装任何终端运行时时，全新安装自动选用 `runtime.backend` = `none`；配合 `config.json` 的 `workspace_roots`，18 个公共工具中的 15 个直接在本机执行。
-- **终端渠道完全可选**：需要实时窗格、交互式终端或本地 Coding Agent 派发时，可显式选择 Herdr App（`herdr-core` / `hc`）、传统 Herdr TUI、Superlogical Rex 或 tmux（`3.3`+），绝不在不同渠道间静默回退。
+- **终端渠道完全可选**：需要实时窗格、交互式终端或本地 Coding Agent 派发时，可直接使用内置 `pty`（macOS/Linux），或显式选择 Herdr App（`herdr-core` / `hc`）、传统 Herdr TUI、Superlogical Rex 或 tmux（`3.3`+），绝不在不同渠道间静默回退并诚实报告结果等级。
 - **多机无入站端口**：工作站主动向你自己的 Cloudflare Worker 发起出站加密 WSS 连接，无需暴露公网端口，用不可变 `device_id` 显式路由多台电脑。
 
 ## 一次请求如何流转、事实存放在哪里
@@ -32,7 +32,7 @@ herdr-mcp（独立本地服务）
 1. **规划与调用**：ChatGPT 或本地 MCP 客户端发起一次工具调用（例如 `herdr_inspect`、`herdr_fs_read`、`herdr_exec_start` 或 `herdr_call`）。
 2. **公网入口与路由**：Cloudflare Worker 完成 OAuth 校验，根据显式 `device_id` 将请求转发给在线的工作站出站 Link。
 3. **本地执行与边界检查**：`herdr-mcp` 校验项目根目录（`workspace_roots` 或已验证的活动工作区）、`HERDR_MCP_READONLY`、macOS TCC broker 与请求幂等账本后执行操作。
-4. **终端路由（可选）**：若调用 `herdr_mcp.terminal.*`，路由器按显式前缀（`core:`、`tui:`、`rex:`、`tmux:`）和代际引用精确分发到对应终端渠道。
+4. **终端路由（可选）**：若调用 `herdr_mcp.terminal.*`，路由器按显式前缀（`core:`、`tui:`、`rex:`、`tmux:`、`pty:`）和代际引用精确分发到对应终端渠道。
 
 事实分布清晰且不互相伪造：
 
@@ -57,7 +57,7 @@ herdr-mcp（独立本地服务）
 - **让 Coding Agent 自动安装**：[Agent 安装](agent-install.md)
 - **手动安装与独立配置**：[手动安装](install.md)
 - **安装后跑第一次真实任务**：[快速开始](quick-start.md)
-- **了解独立模式与四大终端渠道**：[终端渠道与独立模式](terminal-channels.md)
+- **了解独立模式与五大终端渠道**：[终端渠道与独立模式](terminal-channels.md)
 - **连接 ChatGPT / 多台电脑**：[ChatGPT Connector](chatgpt-connector.md) · [多设备群控](existing-worker-connect.md)
 - **启用浏览器扩展**：[浏览器扩展](extension.md)
 - **遇到异常**：[故障排查](troubleshooting.md)
