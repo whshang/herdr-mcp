@@ -3,16 +3,12 @@ use crate::capability_inventory::{AgentCapabilityRecord, CapabilityInventoryStor
 use crate::capability_resolver::{WorkerCapability, project_capabilities_with_inventory};
 use crate::local_skills::{self, LocalSkillFile, parse_frontmatter, read_file_bounded};
 use crate::paths::RuntimePaths;
-use crate::semantic::{
-    DEFAULT_DECISION_THRESHOLD, SemanticAnswer, SemanticQuestion, SemanticRequest, SemanticService,
-};
 use crate::skill_dispatch::{DispatchAdvice, TaskProfile, advise_dispatch};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -24,9 +20,6 @@ pub const LOCAL_LIST_METHOD: &str = "herdr_mcp.skill.list";
 pub const LOCAL_DESCRIBE_METHOD: &str = "herdr_mcp.skill.describe";
 pub const LOCAL_LOAD_METHOD: &str = "herdr_mcp.skill.load";
 pub const PLANNING_ADVISE_METHOD: &str = "herdr_mcp.planning.advise";
-pub const AGENT_CLOSEOUT_ADVISE_METHOD: &str = "herdr_mcp.agent.closeout.advise";
-pub const AGENT_ATTENTION_ADVISE_METHOD: &str = "herdr_mcp.agent.attention.advise";
-pub const VALIDATION_ADVISE_METHOD: &str = "herdr_mcp.validation.advise";
 pub const GITHUB_STATUS_METHOD: &str = "herdr_mcp.github.status";
 pub const CLEANUP_PREVIEW_METHOD: &str = "herdr_mcp.cleanup.preview";
 pub const EXEC_WAIT_METHOD: &str = "herdr_mcp.exec.wait";
@@ -62,7 +55,6 @@ pub const BROWSER_DISPATCH_STATUS_METHOD: &str = "herdr_mcp.browser_dispatch.sta
 pub const BROWSER_DISPATCH_STOP_METHOD: &str = "herdr_mcp.browser_dispatch.stop";
 pub const BROWSER_PAGE_LIFECYCLE_METHOD: &str = "herdr_mcp.browser_page.lifecycle";
 pub const BROWSER_PAGE_ACTION_METHOD: &str = "herdr_mcp.browser_page.action";
-pub const BROWSER_PAGE_FAST_PATH_METHOD: &str = "herdr_mcp.browser_page.fast_path";
 pub const BILIBILI_VIDEO_TRANSCRIPT_METHOD: &str = "herdr_mcp.bilibili.video.transcript";
 pub const X_SEARCH_POSTS_METHOD: &str = "herdr_mcp.x.search.posts";
 pub const X_THREAD_READ_METHOD: &str = "herdr_mcp.x.thread.read";
@@ -154,20 +146,6 @@ pub fn is_core_observation_read_method(method: &str) -> bool {
 pub fn is_terminal_namespace_method(method: &str) -> bool {
     method.starts_with("herdr_mcp.terminal.")
 }
-
-/// Task requirements the semantic layer may fill only when the planner left
-/// them unspecified. Semantic inference can add an advisory requirement, but
-/// cannot override an explicit planner value or become execution authority.
-/// `supervisor` is deliberately absent: designating the one supervisor allowed
-/// to re-dispatch workers is a planner decision, never an inference.
-const SEMANTIC_INFERABLE_KEYS: &[&str] = &[
-    "requires_code_edit",
-    "requires_shell",
-    "requires_vision",
-    "destructive_production_mutation",
-    "delegates_other_workers",
-    "shared_runtime_state",
-];
 
 mod schemas;
 pub use schemas::local_method_schemas;
@@ -480,22 +458,6 @@ impl ProgressiveSkillService {
         BUILTIN_SKILLS.iter().map(descriptor).collect()
     }
 
-    /// Resolve the effective skill catalog with precedence builtin > project
-    /// `.agents/skills` > user `~/.agents/skills`. Same-name lower-precedence
-    /// local skills never override higher-precedence ones. An optional
-    /// `project_root` enables deterministic project-skill resolution.
-    pub fn effective_catalog(&self, project_root: Option<&Path>) -> Vec<SkillDescriptor> {
-        self.effective_entries(project_root)
-            .into_iter()
-            .map(|entry| entry.descriptor)
-            .collect()
-    }
-
-    /// Resolve precedence-merged builtin + local entries (metadata only).
-    fn effective_entries(&self, project_root: Option<&Path>) -> Vec<LocalEntry> {
-        self.effective_entries_with_snapshot(project_root, None)
-    }
-
     /// Resolve precedence-merged builtin + local entries (metadata only), with
     /// an optional live snapshot used to route a protected project scope.
     ///
@@ -791,7 +753,6 @@ impl ProgressiveSkillService {
                 "effect": "read_only_advice",
                 "params": {
                     "deterministic_tool": "optional non-empty string",
-                    "task_text": "optional bounded task text; when a semantic provider is available it supplies advisory task-profile and Skill/method relevance without overriding explicit fields",
                     "project_root": "optional non-empty string",
                     "explicit_target": "optional non-empty agent id/kind/pane id",
                     "requires_code_edit": "optional boolean",
@@ -868,9 +829,6 @@ impl ProgressiveSkillService {
             LOCAL_DESCRIBE_METHOD => self.describe_method(params, snapshot),
             LOCAL_LOAD_METHOD => self.load_method(params, snapshot),
             PLANNING_ADVISE_METHOD => self.planning_advise_method(params, snapshot),
-            AGENT_CLOSEOUT_ADVISE_METHOD => self.agent_closeout_advise_method(params),
-            AGENT_ATTENTION_ADVISE_METHOD => self.agent_attention_advise_method(params),
-            VALIDATION_ADVISE_METHOD => self.validation_advise_method(params),
             GITHUB_STATUS_METHOD => crate::github_status::status(params, snapshot),
             CLEANUP_PREVIEW_METHOD => crate::cleanup_preview::preview(params, snapshot),
             TEXT_READ_METHOD => crate::text_transfer::read(params),
@@ -898,19 +856,8 @@ impl ProgressiveSkillService {
         snapshot: &Value,
         inventory: &[AgentCapabilityRecord],
     ) -> Value {
-        self.planning_advise_method_with_inventory_and_semantic(params, snapshot, inventory, None)
-    }
-
-    fn planning_advise_method_with_inventory_and_semantic(
-        &self,
-        params: &Value,
-        snapshot: &Value,
-        inventory: &[AgentCapabilityRecord],
-        semantic_service: Option<&SemanticService>,
-    ) -> Value {
         const KEYS: &[&str] = &[
             "deterministic_tool",
-            "task_text",
             "project_root",
             "explicit_target",
             "requires_code_edit",
@@ -927,72 +874,34 @@ impl ProgressiveSkillService {
         if let Err(error) = validate_object_keys(params, KEYS) {
             return error;
         }
-        let task_text = match optional_bounded_nonempty_string(params, "task_text", 8192) {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
-        let mut task = match task_profile_from_params(params) {
+        let task = match task_profile_from_params(params) {
             Ok(task) => task,
             Err(error) => return error,
         };
         let visibility = AgentVisibility::from_env();
         let capabilities = project_capabilities_with_inventory(snapshot, &visibility, inventory);
-        let initial_advice = advise_dispatch(&task, &capabilities);
-        let initial_startable = startable_candidates_json(inventory, &visibility, snapshot, &task);
-        let agent_route_criteria =
-            agent_route_criteria(&initial_advice, &capabilities.workers, &initial_startable);
-        let mut semantic = if task.deterministic_tool.is_none() {
-            task_text.as_deref().map(|task_text| {
-                if let Some(service) = semantic_service {
-                    self.semantic_planning_advice_with_service(
-                        task_text,
-                        params,
-                        &mut task,
-                        &agent_route_criteria,
-                        service,
-                    )
-                } else {
-                    self.semantic_planning_advice(
-                        task_text,
-                        params,
-                        &mut task,
-                        &agent_route_criteria,
-                    )
-                }
-            })
-        } else {
-            None
-        };
         let advice = advise_dispatch(&task, &capabilities);
         let startable_candidates =
             startable_candidates_json(inventory, &visibility, snapshot, &task);
         let agent_lifecycle = agent_lifecycle_json(&advice, &startable_candidates);
-        if let Some(semantic) = semantic.as_mut() {
-            retain_compatible_agent_routes(semantic, &advice, &startable_candidates);
-        }
-        let planner_supplied_requirements = SEMANTIC_INFERABLE_KEYS
-            .iter()
-            .copied()
-            .filter(|key| params.get(*key).is_some_and(|value| !value.is_null()))
-            .map(|key| json!(key))
-            .collect::<Vec<_>>();
-        let semantic_inferred_requirements = semantic
-            .as_ref()
-            .and_then(|semantic| semantic.get("applied_fields"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let planner_supplied_requirements = [
+            "requires_code_edit",
+            "requires_shell",
+            "requires_vision",
+            "destructive_production_mutation",
+            "delegates_other_workers",
+            "shared_runtime_state",
+        ]
+        .into_iter()
+        .filter(|key| params.get(*key).is_some_and(|value| !value.is_null()))
+        .map(|key| json!(key))
+        .collect::<Vec<_>>();
         let determinism = json!({
-            "advice_basis": if semantic_inferred_requirements.is_empty() {
-                "planner_supplied_requirements"
-            } else {
-                "planner_requirements_plus_semantic_inferred"
-            },
+            "advice_basis": "planner_supplied_requirements",
             "planner_supplied_requirements": planner_supplied_requirements,
-            "semantic_inferred_requirements": semantic_inferred_requirements,
             "zero_candidates_blocks_execution": false,
             "authority": "deterministic gates remain authoritative",
-            "note": "planning advice, semantic inference, agent ranking, and zero compatible candidates never block direct execution or create a human boundary"
+            "note": "planning advice and zero compatible candidates never block direct execution or create a human boundary"
         });
         json!({
             "ok": true,
@@ -1002,17 +911,6 @@ impl ProgressiveSkillService {
                 "advisory_only": true,
             },
             "advice": dispatch_advice_json(&advice),
-            "semantic": semantic.unwrap_or_else(|| json!({
-                "attempted": false,
-                "used": false,
-                "advisory_only": true,
-                "reason": if task_text.is_none() {
-                    "task_text_absent"
-                } else {
-                    "deterministic_tool_explicit"
-                },
-                "capability": SemanticService::from_config().capability_json(),
-            })),
             "context_resolution": {
                 "level": "required_before_prior_or_ambiguous_project_discussion",
                 "order": ["device", "project_workspace", "continuity_history", "live_git_runtime", "requirements_planning"],
@@ -1047,1093 +945,6 @@ impl ProgressiveSkillService {
                 "live": "herdr_inspect/herdr_since",
                 "capabilities": "herdr-mcp scan --probe",
             },
-        })
-    }
-
-    fn agent_closeout_advise_method(&self, params: &Value) -> Value {
-        const KEYS: &[&str] = &[
-            "target",
-            "recent_text",
-            "agent_status",
-            "process_running",
-            "worktree_dirty",
-            "open_pr",
-            "running_exec",
-            "task_owned_resources",
-        ];
-        if let Err(error) = validate_object_keys(params, KEYS) {
-            return error;
-        }
-        let target = match optional_bounded_nonempty_string(params, "target", 256) {
-            Ok(Some(value)) => value,
-            Ok(None) => return invalid_params("target must be a non-empty string"),
-            Err(error) => return error,
-        };
-        let recent_text = match optional_bounded_nonempty_string(params, "recent_text", 12_000) {
-            Ok(Some(value)) => value,
-            Ok(None) => return invalid_params("recent_text must be a non-empty string"),
-            Err(error) => return error,
-        };
-        let agent_status = match optional_bounded_nonempty_string(params, "agent_status", 64) {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
-        for key in [
-            "process_running",
-            "worktree_dirty",
-            "open_pr",
-            "running_exec",
-        ] {
-            if params
-                .get(key)
-                .is_some_and(|value| !value.is_boolean() && !value.is_null())
-            {
-                return invalid_params(&format!("{key} must be a boolean when provided"));
-            }
-        }
-        if params.get("task_owned_resources").is_some_and(|value| {
-            !value.is_null() && value.as_u64().is_none_or(|count| count > 1024)
-        }) {
-            return invalid_params(
-                "task_owned_resources must be an integer from 0 to 1024 when provided",
-            );
-        }
-
-        let service = SemanticService::from_config();
-        let capability = service.capability_json();
-        if !service.configured() {
-            return json!({
-                "ok": true,
-                "attempted": true,
-                "used": false,
-                "reason": "not_configured",
-                "advisory_only": true,
-                "capability": capability,
-            });
-        }
-
-        let request = SemanticRequest::new(json!({
-            "target": target,
-            "recent_text": recent_text,
-            "metadata": {
-                "agent_status": agent_status,
-                "process_running": params.get("process_running").and_then(Value::as_bool),
-                "worktree_dirty": params.get("worktree_dirty").and_then(Value::as_bool),
-                "open_pr": params.get("open_pr").and_then(Value::as_bool),
-                "running_exec": params.get("running_exec").and_then(Value::as_bool),
-                "task_owned_resources": params.get("task_owned_resources").and_then(Value::as_u64),
-            },
-        }))
-        .ask(
-            "closeout_state",
-            SemanticQuestion::choice(
-                "Which advisory state best describes the agent's latest bounded output?",
-                BTreeMap::from([
-                    (
-                        "working".to_owned(),
-                        Some("The agent is still actively progressing its assigned work".to_owned()),
-                    ),
-                    (
-                        "claims_complete".to_owned(),
-                        Some("The agent says its assigned work is complete".to_owned()),
-                    ),
-                    (
-                        "waiting_user".to_owned(),
-                        Some("The agent is waiting for a user decision, approval, or input".to_owned()),
-                    ),
-                    (
-                        "blocked_external".to_owned(),
-                        Some("The agent is blocked on an external system, job, or dependency".to_owned()),
-                    ),
-                    (
-                        "unclear".to_owned(),
-                        Some("The bounded evidence does not establish a clear state".to_owned()),
-                    ),
-                ]),
-            ),
-        )
-        .ask(
-            "needs_human",
-            SemanticQuestion::noul(
-                "Does the bounded recent output indicate that a human decision or action is needed before useful progress can continue?",
-                "A human decision or action is needed",
-                "No human decision or action is needed",
-            ),
-        )
-        .ask(
-            "task_completed",
-            SemanticQuestion::noul(
-                "Does the bounded recent output indicate that the delegated task objective itself is complete, beyond this turn merely settling?",
-                "The delegated task objective is complete",
-                "The delegated task objective is not yet complete",
-            ),
-        )
-        .ask(
-            "needs_followup",
-            SemanticQuestion::noul(
-                "Does the parent need to perform follow-up work after this settled turn to complete the delegated objective?",
-                "Parent follow-up work is needed",
-                "No parent follow-up work is needed",
-            ),
-        )
-        .ask(
-            "needs_handoff",
-            SemanticQuestion::noul(
-                "Does the bounded recent output indicate that the work should be handed off to another agent, tool, or WebChat session?",
-                "A handoff is needed",
-                "No handoff is needed",
-            ),
-        );
-
-        let response = match service.evaluate(&request) {
-            Ok(response) => response,
-            Err(error) => {
-                return json!({
-                    "ok": true,
-                    "attempted": true,
-                    "used": false,
-                    "reason": error.code(),
-                    "advisory_only": true,
-                    "capability": capability,
-                });
-            }
-        };
-        let Some((state, probabilities, confidence)) = response
-            .answer("closeout_state")
-            .and_then(SemanticAnswer::choice_value)
-        else {
-            return json!({
-                "ok": true,
-                "attempted": true,
-                "used": false,
-                "reason": "bad_response",
-                "advisory_only": true,
-                "capability": capability,
-            });
-        };
-        if !matches!(
-            state,
-            "working" | "claims_complete" | "waiting_user" | "blocked_external" | "unclear"
-        ) {
-            return json!({
-                "ok": true,
-                "attempted": true,
-                "used": false,
-                "reason": "bad_response",
-                "advisory_only": true,
-                "capability": capability,
-            });
-        }
-
-        json!({
-            "ok": true,
-            "attempted": true,
-            "used": true,
-            "advisory_only": true,
-            "assessment": {
-                "state": state,
-                "probabilities": probabilities,
-                "confidence": confidence,
-                "needs_human": response
-                    .answer("needs_human")
-                    .and_then(SemanticAnswer::noul_probability),
-                "task_completed": response
-                    .answer("task_completed")
-                    .and_then(SemanticAnswer::noul_probability),
-                "needs_followup": response
-                    .answer("needs_followup")
-                    .and_then(SemanticAnswer::noul_probability),
-                "needs_handoff": response
-                    .answer("needs_handoff")
-                    .and_then(SemanticAnswer::noul_probability),
-            },
-            "provider": response.provider,
-            "model": response.model,
-            "capability": capability,
-            "authority": "semantic classification only; deterministic reclaim gates remain authoritative",
-        })
-    }
-
-    fn agent_attention_advise_method(&self, params: &Value) -> Value {
-        self.agent_attention_advise_with_timeout(params, None)
-    }
-
-    fn agent_attention_advise_with_timeout(
-        &self,
-        params: &Value,
-        timeout: Option<Duration>,
-    ) -> Value {
-        if let Err(error) = validate_object_keys(params, &["children"]) {
-            return error;
-        }
-        let Some(children) = params.get("children").and_then(Value::as_array) else {
-            return invalid_params("children must be an array");
-        };
-        if children.is_empty() || children.len() > 16 {
-            return invalid_params("children must contain 1 to 16 entries");
-        }
-        let allowed = [
-            "task_id",
-            "dispatch_id",
-            "agent_id",
-            "terminal_state",
-            "status",
-            "recent_text",
-            "age_ms",
-            "has_running_exec",
-            "dirty_worktree",
-            "open_pr",
-        ];
-        let mut frozen = Vec::with_capacity(children.len());
-        for (index, child) in children.iter().enumerate() {
-            let Some(object) = child.as_object() else {
-                return invalid_params(&format!("children[{index}] must be an object"));
-            };
-            if let Err(error) = validate_object_keys(child, &allowed) {
-                return error;
-            }
-            let bounded = |key: &str, max: usize| -> Result<Option<String>, Value> {
-                match object.get(key) {
-                    None | Some(Value::Null) => Ok(None),
-                    Some(Value::String(value))
-                        if !value.trim().is_empty() && value.len() <= max =>
-                    {
-                        Ok(Some(value.clone()))
-                    }
-                    Some(Value::String(_)) => Err(invalid_params(&format!(
-                        "children[{index}].{key} must be non-empty and at most {max} bytes"
-                    ))),
-                    Some(_) => Err(invalid_params(&format!(
-                        "children[{index}].{key} must be a string when provided"
-                    ))),
-                }
-            };
-            let task_id = match bounded("task_id", 160) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let dispatch_id = match bounded("dispatch_id", 160) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let agent_id = match bounded("agent_id", 256) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let terminal_state = match bounded("terminal_state", 64) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let status = match bounded("status", 64) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let recent_text = match bounded("recent_text", 8000) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let age_ms = match object.get("age_ms") {
-                None | Some(Value::Null) => None,
-                Some(value) => match value.as_u64() {
-                    Some(value) if value <= 604_800_000 => Some(value),
-                    _ => {
-                        return invalid_params(&format!(
-                            "children[{index}].age_ms must be an integer from 0 to 604800000"
-                        ));
-                    }
-                },
-            };
-            for key in ["has_running_exec", "dirty_worktree", "open_pr"] {
-                if object
-                    .get(key)
-                    .is_some_and(|value| !value.is_null() && !value.is_boolean())
-                {
-                    return invalid_params(&format!(
-                        "children[{index}].{key} must be a boolean when provided"
-                    ));
-                }
-            }
-            let mut frozen_child = Map::new();
-            frozen_child.insert("id".to_owned(), json!(format!("child_{index}")));
-            for (key, value) in [
-                ("task_id", task_id),
-                ("dispatch_id", dispatch_id),
-                ("agent_id", agent_id),
-                ("terminal_state", terminal_state),
-                ("status", status),
-                ("recent_text", recent_text),
-            ] {
-                if let Some(value) = value {
-                    frozen_child.insert(key.to_owned(), json!(value));
-                }
-            }
-            if let Some(age_ms) = age_ms {
-                frozen_child.insert("age_ms".to_owned(), json!(age_ms));
-            }
-            for key in ["has_running_exec", "dirty_worktree", "open_pr"] {
-                if let Some(value) = object.get(key).and_then(Value::as_bool) {
-                    frozen_child.insert(key.to_owned(), json!(value));
-                }
-            }
-            frozen.push(Value::Object(frozen_child));
-        }
-
-        let semantic_state = json!({"children": frozen});
-        let state_bytes = serde_json::to_vec(&semantic_state)
-            .map(|value| value.len())
-            .unwrap_or(0);
-        let question_count = children.len() + usize::from(children.len() >= 2);
-        let budget_ms =
-            timeout.map(|timeout| u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
-        let metrics = |elapsed_ms: u64| {
-            json!({
-                "child_count": children.len(),
-                "state_bytes": state_bytes,
-                "question_count": question_count,
-                "elapsed_ms": elapsed_ms,
-                "budget_ms": budget_ms,
-            })
-        };
-
-        let service = SemanticService::from_config();
-        let capability = service.capability_json();
-        if !service.configured() {
-            return json!({
-                "ok": true, "attempted": true, "used": false,
-                "reason": "not_configured", "advisory_only": true,
-                "children": frozen, "capability": capability,
-                "metrics": metrics(0),
-            });
-        }
-        let categories = BTreeMap::from([
-            ("continue_unobserved".to_owned(), Some("The child appears to be progressing normally and does not need immediate parent attention".to_owned())),
-            ("verify_completion".to_owned(), Some("The child claims or appears complete and should be verified next".to_owned())),
-            ("needs_human".to_owned(), Some("The child appears to require a human decision or action".to_owned())),
-            ("blocked_external".to_owned(), Some("The child appears blocked on an external dependency or service".to_owned())),
-            ("investigate_drift".to_owned(), Some("The child appears active but may be drifting from its assigned objective".to_owned())),
-            ("unclear".to_owned(), Some("The bounded evidence does not support a clearer classification".to_owned())),
-        ]);
-        let mut request = SemanticRequest::new(semantic_state);
-        for index in 0..children.len() {
-            request = request.ask(
-                format!("child_{index}_state"),
-                SemanticQuestion::choice(
-                    "Which advisory attention state best describes this child?",
-                    categories.clone(),
-                ),
-            );
-        }
-        let child_criteria = (0..children.len())
-            .map(|index| {
-                (
-                    format!("child_{index}"),
-                    Some(format!("Frozen child summary at index {index}")),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        if child_criteria.len() >= 2 {
-            request = request.ask(
-                "next_child",
-                SemanticQuestion::choice(
-                    "Which child deserves the parent's next bounded inspection?",
-                    child_criteria,
-                ),
-            );
-        }
-        let started = Instant::now();
-        let response = match timeout
-            .map(|timeout| service.evaluate_with_timeout(&request, timeout))
-            .unwrap_or_else(|| service.evaluate(&request))
-        {
-            Ok(response) => response,
-            Err(error) => {
-                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                return json!({
-                    "ok": true, "attempted": true, "used": false,
-                    "reason": error.code(), "advisory_only": true,
-                    "children": frozen, "capability": capability,
-                    "metrics": metrics(elapsed_ms),
-                });
-            }
-        };
-        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let mut assessments = Vec::new();
-        for index in 0..children.len() {
-            let key = format!("child_{index}_state");
-            let Some((state, probabilities, confidence)) =
-                response.answer(&key).and_then(SemanticAnswer::choice_value)
-            else {
-                return json!({
-                    "ok": true, "attempted": true, "used": false,
-                    "reason": "bad_response", "advisory_only": true,
-                    "children": frozen, "capability": capability,
-                    "metrics": metrics(elapsed_ms),
-                });
-            };
-            if !categories.contains_key(state) {
-                return json!({
-                    "ok": true, "attempted": true, "used": false,
-                    "reason": "bad_response", "advisory_only": true,
-                    "children": frozen, "capability": capability,
-                    "metrics": metrics(elapsed_ms),
-                });
-            }
-            assessments.push(json!({
-                "id": format!("child_{index}"),
-                "state": state,
-                "probabilities": probabilities,
-                "confidence": confidence,
-            }));
-        }
-        if children.len() >= 2 {
-            let Some((selected, _, _)) = response
-                .answer("next_child")
-                .and_then(SemanticAnswer::choice_value)
-            else {
-                return json!({
-                    "ok": true, "attempted": true, "used": false,
-                    "reason": "bad_response", "advisory_only": true,
-                    "children": frozen, "capability": capability,
-                    "metrics": metrics(elapsed_ms),
-                });
-            };
-            let selected_index = selected
-                .strip_prefix("child_")
-                .and_then(|value| value.parse::<usize>().ok());
-            if selected_index.is_none_or(|index| index >= children.len()) {
-                return json!({
-                    "ok": true, "attempted": true, "used": false,
-                    "reason": "bad_response", "advisory_only": true,
-                    "children": frozen, "capability": capability,
-                    "metrics": metrics(elapsed_ms),
-                });
-            }
-        }
-        let ranking = response
-            .answer("next_child")
-            .and_then(SemanticAnswer::choice_value)
-            .map(|(_, probabilities, _)| {
-                let mut ranked = probabilities
-                    .iter()
-                    .filter_map(|(id, probability)| {
-                        id.strip_prefix("child_")
-                            .and_then(|value| value.parse::<usize>().ok())
-                            .filter(|index| *index < children.len())
-                            .map(|_| (id.clone(), *probability))
-                    })
-                    .collect::<Vec<_>>();
-                ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                ranked
-                    .into_iter()
-                    .map(|(id, probability)| json!({"id": id, "probability": probability}))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        json!({
-            "ok": true, "attempted": true, "used": true, "advisory_only": true,
-            "children": frozen, "assessments": assessments, "attention_ranking": ranking,
-            "provider": response.provider, "model": response.model, "capability": capability,
-            "metrics": metrics(elapsed_ms),
-            "authority": "semantic attention triage only; deterministic task, process, terminal, replay, and reclaim facts remain authoritative",
-        })
-    }
-
-    fn validation_advise_method(&self, params: &Value) -> Value {
-        const KEYS: &[&str] = &[
-            "project_root",
-            "summary",
-            "changed_files",
-            "changed_symbols",
-            "candidate_checks",
-        ];
-        if let Err(error) = validate_object_keys(params, KEYS) {
-            return error;
-        }
-        let parse_strings =
-            |key: &str, max_items: usize, max_len: usize| -> Result<Vec<String>, Value> {
-                let Some(values) = params.get(key) else {
-                    return Ok(Vec::new());
-                };
-                if values.is_null() {
-                    return Ok(Vec::new());
-                }
-                let Some(values) = values.as_array() else {
-                    return Err(invalid_params(&format!("{key} must be an array")));
-                };
-                if values.len() > max_items {
-                    return Err(invalid_params(&format!(
-                        "{key} must contain at most {max_items} entries"
-                    )));
-                }
-                values
-                    .iter()
-                    .enumerate()
-                    .map(|(index, value)| match value.as_str() {
-                        Some(value) if !value.trim().is_empty() && value.len() <= max_len => {
-                            Ok(value.to_owned())
-                        }
-                        _ => Err(invalid_params(&format!(
-                            "{key}[{index}] must be a non-empty string at most {max_len} bytes"
-                        ))),
-                    })
-                    .collect()
-            };
-        let changed_files = match parse_strings("changed_files", 64, 1024) {
-            Ok(values) if !values.is_empty() => values,
-            Ok(_) => return invalid_params("changed_files must contain at least one entry"),
-            Err(error) => return error,
-        };
-        let changed_symbols = match parse_strings("changed_symbols", 64, 256) {
-            Ok(values) => values,
-            Err(error) => return error,
-        };
-        let summary = match optional_bounded_nonempty_string(params, "summary", 4096) {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
-        let project_root = match optional_bounded_nonempty_string(params, "project_root", 1024) {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
-        let supplied_checks = match parse_strings("candidate_checks", 32, 256) {
-            Ok(values) => values,
-            Err(error) => return error,
-        };
-        let mut check_ids = BTreeSet::new();
-        if supplied_checks.is_empty() {
-            for path in &changed_files {
-                if path.starts_with("crates/herdr-mcp/") {
-                    check_ids.insert("rust_gate".to_owned());
-                }
-                if path.starts_with("extension/") {
-                    check_ids.insert("extension_targeted".to_owned());
-                    check_ids.insert("extension_smoke".to_owned());
-                    if path == "extension/background.js"
-                        || path.contains("binding")
-                        || path.contains("browser-state")
-                    {
-                        check_ids.insert("extension_background_bind".to_owned());
-                    }
-                }
-                if path.starts_with("edge/")
-                    || path.starts_with("src/")
-                    || path.contains("contract")
-                {
-                    check_ids.insert("node_build".to_owned());
-                    check_ids.insert("edge_tests".to_owned());
-                }
-                if path.starts_with("docs/") || path == "README.md" {
-                    check_ids.insert("docs_gate".to_owned());
-                    check_ids.insert("hygiene_gate".to_owned());
-                }
-            }
-        } else {
-            check_ids.extend(supplied_checks);
-        }
-        let checks = check_ids.into_iter().collect::<Vec<_>>();
-        let service = SemanticService::from_config();
-        let capability = service.capability_json();
-        let deterministic = json!({
-            "changed_files": changed_files,
-            "changed_symbols": changed_symbols,
-            "candidate_checks": checks,
-            "checks_preserved": true,
-        });
-        if !service.configured() {
-            return json!({
-                "ok": true, "attempted": true, "used": false,
-                "reason": "not_configured", "advisory_only": true,
-                "deterministic": deterministic, "capability": capability,
-            });
-        }
-        let criteria = checks
-            .iter()
-            .map(|id| {
-                (
-                    id.clone(),
-                    Some(format!("Frozen deterministic validation candidate {id}")),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        let mut request = SemanticRequest::new(json!({
-            "project_root": project_root, "summary": summary,
-            "changed_files": changed_files, "changed_symbols": changed_symbols,
-            "candidate_checks": checks,
-        }))
-        .ask(
-            "regression_surface",
-            SemanticQuestion::choice(
-                "Which bounded regression surface best describes these changes?",
-                BTreeMap::from([
-                    (
-                        "rust".to_owned(),
-                        Some("Rust runtime or native control plane".to_owned()),
-                    ),
-                    (
-                        "extension".to_owned(),
-                        Some("Browser extension behavior".to_owned()),
-                    ),
-                    (
-                        "edge".to_owned(),
-                        Some("Edge or cross-language contract behavior".to_owned()),
-                    ),
-                    (
-                        "docs".to_owned(),
-                        Some("Documentation or generated site only".to_owned()),
-                    ),
-                    (
-                        "cross_boundary".to_owned(),
-                        Some("Multiple ownership boundaries are affected".to_owned()),
-                    ),
-                    (
-                        "unknown".to_owned(),
-                        Some("The bounded evidence is insufficient".to_owned()),
-                    ),
-                ]),
-            ),
-        )
-        .ask(
-            "cross_boundary_risk",
-            SemanticQuestion::noul(
-                "Do these frozen changes span multiple validation ownership boundaries?",
-                "Multiple ownership boundaries are affected",
-                "The change is contained within one ownership boundary",
-            ),
-        );
-        if criteria.len() >= 2 {
-            request = request.ask(
-                "first_check",
-                SemanticQuestion::choice(
-                    "Which frozen validation candidate is most useful to run first?",
-                    criteria.clone(),
-                ),
-            );
-        }
-        let response = match service.evaluate(&request) {
-            Ok(response) => response,
-            Err(error) => {
-                return json!({
-                    "ok": true, "attempted": true, "used": false,
-                    "reason": error.code(), "advisory_only": true,
-                    "deterministic": deterministic, "capability": capability,
-                });
-            }
-        };
-        let Some((surface, surface_probabilities, surface_confidence)) = response
-            .answer("regression_surface")
-            .and_then(SemanticAnswer::choice_value)
-        else {
-            return json!({
-                "ok": true, "attempted": true, "used": false,
-                "reason": "bad_response", "advisory_only": true,
-                "deterministic": deterministic, "capability": capability,
-            });
-        };
-        if criteria.len() >= 2 {
-            let Some((selected, _, _)) = response
-                .answer("first_check")
-                .and_then(SemanticAnswer::choice_value)
-            else {
-                return json!({
-                    "ok": true, "attempted": true, "used": false,
-                    "reason": "bad_response", "advisory_only": true,
-                    "deterministic": deterministic, "capability": capability,
-                });
-            };
-            if !criteria.contains_key(selected) {
-                return json!({
-                    "ok": true, "attempted": true, "used": false,
-                    "reason": "bad_response", "advisory_only": true,
-                    "deterministic": deterministic, "capability": capability,
-                });
-            }
-        }
-        let ranking = response
-            .answer("first_check")
-            .and_then(SemanticAnswer::choice_value)
-            .map(|(_, probabilities, _)| {
-                let allowed = criteria.keys().cloned().collect::<BTreeSet<_>>();
-                let mut ranked = probabilities
-                    .iter()
-                    .filter(|(id, _)| allowed.contains(*id))
-                    .map(|(id, probability)| (id.clone(), *probability))
-                    .collect::<Vec<_>>();
-                ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                ranked
-                    .into_iter()
-                    .map(|(id, probability)| json!({"id": id, "probability": probability}))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        json!({
-            "ok": true, "attempted": true, "used": true, "advisory_only": true,
-            "deterministic": deterministic,
-            "recommended_first_checks": ranking,
-            "likely_regression_surface": {
-                "value": surface,
-                "probabilities": surface_probabilities,
-                "confidence": surface_confidence,
-            },
-            "cross_boundary_risk": response
-                .answer("cross_boundary_risk")
-                .and_then(SemanticAnswer::noul_probability),
-            "provider": response.provider, "model": response.model, "capability": capability,
-            "authority": "semantic ordering only; deterministic required checks and gate outcomes remain authoritative",
-        })
-    }
-
-    fn semantic_planning_advice(
-        &self,
-        task_text: &str,
-        params: &Value,
-        task: &mut TaskProfile,
-        agent_route_criteria: &BTreeMap<String, Option<String>>,
-    ) -> Value {
-        let service = SemanticService::from_config();
-        self.semantic_planning_advice_with_service(
-            task_text,
-            params,
-            task,
-            agent_route_criteria,
-            &service,
-        )
-    }
-
-    fn semantic_planning_advice_with_service(
-        &self,
-        task_text: &str,
-        params: &Value,
-        task: &mut TaskProfile,
-        agent_route_criteria: &BTreeMap<String, Option<String>>,
-        service: &SemanticService,
-    ) -> Value {
-        const MAX_SKILLS: usize = 48;
-        const MAX_METHODS: usize = 48;
-        const TOP_ROUTES: usize = 6;
-
-        let capability = service.capability_json();
-        if !service.configured() {
-            return json!({
-                "attempted": true,
-                "used": false,
-                "advisory_only": true,
-                "reason": "not_configured",
-                "capability": capability,
-            });
-        }
-
-        let project_root = task.project_root.as_deref().map(Path::new);
-        let skills = self
-            .effective_catalog(project_root)
-            .into_iter()
-            .take(MAX_SKILLS)
-            .collect::<Vec<_>>();
-        let methods = local_method_schemas("")
-            .into_iter()
-            .filter(|schema| {
-                schema.get("method").and_then(Value::as_str) != Some(PLANNING_ADVISE_METHOD)
-            })
-            .take(MAX_METHODS)
-            .collect::<Vec<_>>();
-
-        let mut request = SemanticRequest::new(json!({"task": task_text}))
-            .ask(
-                "requires_code_edit",
-                SemanticQuestion::noul(
-                    "Does completing the task require editing source code or tracked configuration?",
-                    "A source or tracked configuration edit is required",
-                    "No source or tracked configuration edit is required",
-                ),
-            )
-            .ask(
-                "requires_shell",
-                SemanticQuestion::noul(
-                    "Does completing the task require shell commands, builds, tests, or local processes?",
-                    "Shell or local process execution is required",
-                    "No shell or local process execution is required",
-                ),
-            )
-            .ask(
-                "requires_vision",
-                SemanticQuestion::noul(
-                    "Does completing the task require visual inspection of an image, rendered page, browser UI, or screenshot?",
-                    "Visual inspection is required",
-                    "Text and structured evidence are sufficient",
-                ),
-            )
-            .ask(
-                "destructive_production_mutation",
-                SemanticQuestion::noul(
-                    "Does the task explicitly require an irreversible or destructive production mutation?",
-                    "An irreversible or destructive production mutation is required",
-                    "No such production mutation is explicitly required",
-                ),
-            )
-            .ask(
-                "delegates_other_workers",
-                SemanticQuestion::noul(
-                    "Would a delegated worker itself need to dispatch or manage other workers?",
-                    "The delegated worker would need to manage workers",
-                    "The delegated worker can complete its assigned work directly",
-                ),
-            )
-            .ask(
-                "shared_runtime_state",
-                SemanticQuestion::noul(
-                    "Would parallel lanes contend for the same mutable runtime, repository, browser session, or other shared state?",
-                    "Parallel lanes would share mutable state",
-                    "No shared mutable runtime or state is implied",
-                ),
-            )
-            .ask(
-                "independent_units",
-                SemanticQuestion::choice(
-                    "How many independently completable units are clearly present in the task?",
-                    BTreeMap::from([
-                        ("one".to_owned(), Some("One coherent unit of work".to_owned())),
-                        ("two".to_owned(), Some("Two independent units".to_owned())),
-                        ("three".to_owned(), Some("Three independent units".to_owned())),
-                        (
-                            "four_plus".to_owned(),
-                            Some("Four or more independent units".to_owned()),
-                        ),
-                    ]),
-                ),
-            )
-            .ask(
-                "reasoning_tier",
-                SemanticQuestion::score(
-                    "How much reasoning depth does the task appear to require?",
-                    vec![
-                        "Routine deterministic execution or lookup".to_owned(),
-                        "Moderate analysis with a few dependent decisions".to_owned(),
-                        "Deep multi-step reasoning, architecture, or difficult diagnosis".to_owned(),
-                    ],
-                ),
-            );
-
-        let skill_criteria = skills
-            .iter()
-            .map(|skill| {
-                (
-                    skill.id.clone(),
-                    Some(if skill.description.is_empty() {
-                        skill.name.clone()
-                    } else {
-                        skill.description.clone()
-                    }),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        if skill_criteria.len() >= 2 {
-            request = request.ask(
-                "skill_route",
-                SemanticQuestion::choice(
-                    "Which Skill is most directly useful for completing the task?",
-                    skill_criteria,
-                ),
-            );
-        }
-
-        let method_criteria = methods
-            .iter()
-            .filter_map(|schema| {
-                let method = schema.get("method").and_then(Value::as_str)?;
-                let properties = schema
-                    .pointer("/params/properties")
-                    .and_then(Value::as_object)
-                    .map(|properties| properties.keys().cloned().collect::<Vec<_>>())
-                    .unwrap_or_default();
-                let description = if properties.is_empty() {
-                    "No parameters".to_owned()
-                } else {
-                    format!("Parameters: {}", properties.join(", "))
-                };
-                Some((method.to_owned(), Some(description)))
-            })
-            .collect::<BTreeMap<_, _>>();
-        if method_criteria.len() >= 2 {
-            request = request.ask(
-                "method_route",
-                SemanticQuestion::choice(
-                    "Which native/private method is most directly useful for the next task step?",
-                    method_criteria,
-                ),
-            );
-        }
-        if agent_route_criteria.len() >= 2 {
-            request = request.ask(
-                "agent_route",
-                SemanticQuestion::choice(
-                    "Among only these deterministically compatible candidates, which agent route best fits the task?",
-                    agent_route_criteria.clone(),
-                ),
-            );
-        }
-
-        let response = match service.evaluate(&request) {
-            Ok(response) => response,
-            Err(error) => {
-                return json!({
-                    "attempted": true,
-                    "used": false,
-                    "advisory_only": true,
-                    "reason": error.code(),
-                    "capability": capability,
-                });
-            }
-        };
-
-        let mut applied_fields = Vec::new();
-        let mut profile = Map::new();
-        let mut profile_results = Map::new();
-        let mut apply_positive = |answer_id: &str, param_key: &str, target: &mut bool| {
-            let answer = response.answer(answer_id);
-            let probability = answer.and_then(SemanticAnswer::noul_probability);
-            let result = answer.and_then(SemanticAnswer::noul_result);
-            profile.insert(param_key.to_owned(), json!(probability));
-            profile_results.insert(param_key.to_owned(), json!(result));
-            if params.get(param_key).is_none() && result == Some("true") {
-                *target = true;
-                applied_fields.push(param_key.to_owned());
-            }
-        };
-        apply_positive(
-            "requires_code_edit",
-            "requires_code_edit",
-            &mut task.requires_code_edit,
-        );
-        apply_positive("requires_shell", "requires_shell", &mut task.requires_shell);
-        apply_positive(
-            "requires_vision",
-            "requires_vision",
-            &mut task.requires_vision,
-        );
-        apply_positive(
-            "destructive_production_mutation",
-            "destructive_production_mutation",
-            &mut task.destructive_production_mutation,
-        );
-        apply_positive(
-            "delegates_other_workers",
-            "delegates_other_workers",
-            &mut task.delegates_other_workers,
-        );
-        apply_positive(
-            "shared_runtime_state",
-            "shared_runtime_state",
-            &mut task.shared_runtime_state,
-        );
-
-        let independent = response
-            .answer("independent_units")
-            .and_then(SemanticAnswer::choice_value);
-        profile.insert(
-            "independent_units".to_owned(),
-            independent
-                .map(|(choice, probabilities, confidence)| {
-                    json!({
-                        "choice": choice,
-                        "probabilities": probabilities,
-                        "confidence": confidence,
-                        "advisory_only": true,
-                    })
-                })
-                .unwrap_or(Value::Null),
-        );
-        let reasoning = response
-            .answer("reasoning_tier")
-            .and_then(SemanticAnswer::score_value);
-        profile.insert(
-            "reasoning_tier".to_owned(),
-            reasoning
-                .map(|(score, probabilities, confidence)| {
-                    json!({
-                        "score": score,
-                        "probabilities": probabilities,
-                        "confidence": confidence,
-                        "advisory_only": true,
-                    })
-                })
-                .unwrap_or(Value::Null),
-        );
-
-        let ranked = |answer_id: &str| {
-            let mut entries = response
-                .answer(answer_id)
-                .and_then(SemanticAnswer::choice_value)
-                .map(|(_, probabilities, _)| {
-                    probabilities
-                        .iter()
-                        .map(|(id, relevance)| (id.clone(), *relevance))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            entries.sort_by(|left, right| {
-                right
-                    .1
-                    .partial_cmp(&left.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| left.0.cmp(&right.0))
-            });
-            entries
-                .into_iter()
-                .take(TOP_ROUTES)
-                .map(|(id, relevance)| json!({"id": id, "relevance": relevance}))
-                .collect::<Vec<_>>()
-        };
-        let ranked_agents = || {
-            let Some((choice, probabilities, _)) = response
-                .answer("agent_route")
-                .and_then(SemanticAnswer::choice_value)
-            else {
-                return Vec::new();
-            };
-            if !agent_route_criteria.contains_key(choice)
-                || probabilities
-                    .keys()
-                    .any(|id| !agent_route_criteria.contains_key(id))
-            {
-                return Vec::new();
-            }
-            let mut entries = probabilities
-                .iter()
-                .map(|(id, relevance)| (id.clone(), *relevance))
-                .collect::<Vec<_>>();
-            entries.sort_by(|left, right| {
-                right
-                    .1
-                    .partial_cmp(&left.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| left.0.cmp(&right.0))
-            });
-            entries
-                .into_iter()
-                .take(TOP_ROUTES)
-                .map(|(id, relevance)| json!({"id": id, "relevance": relevance}))
-                .collect::<Vec<_>>()
-        };
-
-        json!({
-            "attempted": true,
-            "used": true,
-            "advisory_only": true,
-            "provider": response.provider,
-            "model": response.model,
-            "threshold": DEFAULT_DECISION_THRESHOLD,
-            "profile": Value::Object(profile),
-            "profile_results": Value::Object(profile_results),
-            "applied_fields": applied_fields,
-            "routing": {
-                "skills": ranked("skill_route"),
-                "methods": ranked("method_route"),
-                "agents": ranked_agents(),
-                "skills_considered": skills.len(),
-                "methods_considered": methods.len(),
-                "agents_considered": agent_route_criteria.len(),
-            },
-            "capability": capability,
-            "authority": "advisory; deterministic gates remain authoritative",
         })
     }
 
@@ -2642,23 +1453,6 @@ fn optional_nonempty_string(params: &Value, key: &str) -> Result<Option<String>,
     }
 }
 
-fn optional_bounded_nonempty_string(
-    params: &Value,
-    key: &str,
-    max_bytes: usize,
-) -> Result<Option<String>, Value> {
-    let value = optional_nonempty_string(params, key)?;
-    if value
-        .as_deref()
-        .is_some_and(|value| value.len() > max_bytes || value.chars().any(char::is_control))
-    {
-        return Err(invalid_params(&format!(
-            "{key} must be at most {max_bytes} bytes and contain no control characters"
-        )));
-    }
-    Ok(value)
-}
-
 fn optional_bool(params: &Value, key: &str) -> Result<bool, Value> {
     match params.get(key) {
         None | Some(Value::Null) => Ok(false),
@@ -2746,98 +1540,6 @@ fn dispatch_advice_json(advice: &DispatchAdvice) -> Value {
             "reason": advice.parallelism.reason,
         },
     })
-}
-
-fn agent_route_criteria(
-    advice: &DispatchAdvice,
-    workers: &[WorkerCapability],
-    startable_candidates: &Value,
-) -> BTreeMap<String, Option<String>> {
-    let mut criteria = BTreeMap::new();
-    for candidate in advice.candidates.iter().take(MAX_PLANNING_WORKERS) {
-        let worker = workers
-            .iter()
-            .find(|worker| worker.agent_id == candidate.agent_id);
-        let id = format!("live:{}", candidate.agent_id);
-        let metadata = json!({
-            "kind": candidate.kind,
-            "provider": candidate.provider,
-            "model": candidate.model,
-            "verified": {
-                "code_edit": worker.and_then(|worker| worker.supports_code_edit),
-                "shell": worker.and_then(|worker| worker.supports_shell),
-                "vision": worker.and_then(|worker| worker.supports_vision),
-                "headless": worker.and_then(|worker| worker.can_run_headless),
-            },
-            "observed_traits": {
-                "reasoning_tier": candidate.reasoning_tier,
-                "latency_tier": candidate.latency_tier,
-                "cost_tier": candidate.cost_tier,
-                "context_tier": worker.and_then(|worker| worker.context_tier),
-            },
-            "status": candidate.current_status,
-        });
-        criteria.insert(id, Some(metadata.to_string()));
-    }
-    for candidate in startable_candidates
-        .get("candidates")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .take(MAX_PLANNING_WORKERS)
-    {
-        let Some(kind) = candidate.get("kind").and_then(Value::as_str) else {
-            continue;
-        };
-        criteria.insert(
-            format!("start:{kind}"),
-            Some(
-                json!({
-                    "kind": kind,
-                    "provider": candidate.get("provider"),
-                    "model": candidate.get("model"),
-                    "verified": candidate.get("verified"),
-                    "observed_traits": candidate.get("observed_traits"),
-                    "status": "not_running",
-                })
-                .to_string(),
-            ),
-        );
-    }
-    criteria
-}
-
-fn retain_compatible_agent_routes(
-    semantic: &mut Value,
-    advice: &DispatchAdvice,
-    startable_candidates: &Value,
-) {
-    let mut compatible = advice
-        .candidates
-        .iter()
-        .map(|candidate| format!("live:{}", candidate.agent_id))
-        .collect::<BTreeSet<_>>();
-    compatible.extend(
-        startable_candidates
-            .get("candidates")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|candidate| candidate.get("kind").and_then(Value::as_str))
-            .map(|kind| format!("start:{kind}")),
-    );
-    let Some(agents) = semantic
-        .pointer_mut("/routing/agents")
-        .and_then(Value::as_array_mut)
-    else {
-        return;
-    };
-    agents.retain(|route| {
-        route
-            .get("id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| compatible.contains(id))
-    });
 }
 
 fn startable_candidates_json(
@@ -3066,12 +1768,10 @@ fn inactive_candidate_reject_reason(
 fn parent_orchestration_consumption() -> Value {
     json!({
         "authority": {
-            "decisions": "semantic advisory only",
             "facts": "deterministic runtime and repository evidence",
             "mutations": "deterministic tools and lifecycle gates"
         },
-        "latency_policy": "at most one semantic evaluation per orchestration boundary; never add a semantic RTT to each low-level fs, git, exec, or inspect call",
-        "durable_task_source": "prefer herdr_mcp.agent.task.inbox with advisory=true when advertised: deterministic task facts remain authoritative and one bounded existing attention decision is returned for the frozen inbox batch; when unavailable, keep the existing inspect/since plus deterministic task/process evidence path and do not create a second task ledger",
+        "durable_task_source": "prefer herdr_mcp.agent.task.inbox: deterministic task facts remain authoritative; when unavailable, keep the existing inspect/since plus deterministic task/process evidence path and do not create a second task ledger",
         "boundaries": {
             "plan": {
                 "method": PLANNING_ADVISE_METHOD,
@@ -3079,9 +1779,8 @@ fn parent_orchestration_consumption() -> Value {
                 "fallback": "existing deterministic direct-tool and capability-filtered planning"
             },
             "attention": {
-                "method": AGENT_ATTENTION_ADVISE_METHOD,
-                "preferred_entry": "herdr_mcp.agent.task.inbox(advisory=true)",
-                "when": "a durable inbox batch contains new unacknowledged terminal facts; active siblings may join the same frozen attention evaluation",
+                "preferred_entry": "herdr_mcp.agent.task.inbox",
+                "when": "a durable inbox batch contains new unacknowledged terminal facts",
                 "states": {
                     "continue_unobserved": "continue independent parent work; do not wait or poll solely for progress",
                     "verify_completion": "collect deterministic diff/status/change evidence, then enter validation",
@@ -3092,27 +1791,12 @@ fn parent_orchestration_consumption() -> Value {
                 },
                 "fallback": "existing deterministic observation path"
             },
-            "validation": {
-                "method": VALIDATION_ADVISE_METHOD,
-                "when": "deterministic changed-file/symbol evidence has frozen the candidate checks",
-                "effect": "reorder frozen checks only; run the most informative relevant check first, then all required deterministic gates",
-                "fallback": "preserve and run the complete deterministic candidate set"
-            },
-            "closeout": {
-                "method": AGENT_CLOSEOUT_ADVISE_METHOD,
-                "when": "bounded recent child output is still useful after deterministic validation evidence",
-                "effect": "classify working/claims-complete/waiting-user/external-block only; never create terminal or reclaim truth",
-                "fallback": "use deterministic task/process/validation evidence"
-            },
             "cleanup": {
                 "method": CLEANUP_PREVIEW_METHOD,
-                "params": {"advisory": true},
                 "when": "task-owned resources are eligible for closeout review",
-                "effect": "rank cleanup inspection only; safe_to_delete and reasons remain deterministic",
-                "fallback": "cleanup.preview without semantic advice remains fully usable"
+                "effect": "deterministic cleanup inspection; safe_to_delete and reasons remain authoritative"
             }
-        },
-        "semantic_unavailable": "same workflow and required gates remain valid; only advisory ordering/classification is absent"
+        }
     })
 }
 
@@ -3193,11 +1877,6 @@ fn resource_context_json(raw_snapshot: &Value) -> Value {
         "new_lane_requires_task_value": true,
         "cleanup": "planner-owned; no autonomous cleanup daemon",
     })
-}
-
-pub(crate) fn agent_attention_advice(params: &Value) -> Value {
-    ProgressiveSkillService::new()
-        .agent_attention_advise_with_timeout(params, Some(Duration::from_millis(1_500)))
 }
 
 fn validate_object_keys(params: &Value, allowed: &[&str]) -> Result<(), Value> {
@@ -3369,196 +2048,6 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         root
-    }
-
-    /// Upper bound for one fake-server request, so a stalled client cannot grow
-    /// the receive buffer without limit.
-    const MAX_FAKE_REQUEST_BYTES: usize = 8 * 1024 * 1024;
-    /// Per-read timeout: the peer may deliver the headers and the body in
-    /// separate packets, so a read stays bounded in time instead of blocking a
-    /// fake server forever when a client disappears mid-request.
-    const FAKE_REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-    /// Reads one complete HTTP request from `stream` and returns its body.
-    ///
-    /// A single `read()` is not enough here: a planning request carries every
-    /// skill and method criterion (~22 KiB), and the client may deliver the
-    /// request line, the headers, and the body in separate segments. Answering
-    /// (and closing) after the first segment leaves request bytes unread, so the
-    /// kernel resets the connection and the caller reports `network` instead of
-    /// receiving its advisory answers. The header is accumulated until
-    /// `\r\n\r\n`, then the body until the declared `Content-Length` (matched
-    /// case-insensitively) has arrived.
-    ///
-    /// This is the same contract `semantic.rs`'s capture server enforces
-    /// (#1132); the planning fakes kept the single-read shape that made
-    /// `planning_semantic_inference_is_explicitly_advisory_and_never_a_stop_gate`
-    /// fail under load.
-    fn read_fake_http_request(stream: &mut std::net::TcpStream) -> Option<String> {
-        use std::io::Read;
-        let _ = stream.set_read_timeout(Some(FAKE_REQUEST_READ_TIMEOUT));
-        let mut received = Vec::new();
-        let mut chunk = [0_u8; 8 * 1024];
-        let header_end = loop {
-            if let Some(index) = received.windows(4).position(|window| window == b"\r\n\r\n") {
-                break index + 4;
-            }
-            if received.len() > MAX_FAKE_REQUEST_BYTES {
-                return None;
-            }
-            match stream.read(&mut chunk) {
-                Ok(0) | Err(_) => return None,
-                Ok(read) => received.extend_from_slice(&chunk[..read]),
-            }
-        };
-        let header = String::from_utf8_lossy(&received[..header_end]).to_string();
-        let content_length = header.lines().find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            if !name.trim().eq_ignore_ascii_case("content-length") {
-                return None;
-            }
-            value.trim().parse::<usize>().ok()
-        });
-        let body_end = match content_length {
-            Some(length) => {
-                if length > MAX_FAKE_REQUEST_BYTES {
-                    return None;
-                }
-                while received.len() - header_end < length {
-                    match stream.read(&mut chunk) {
-                        Ok(0) | Err(_) => return None,
-                        Ok(read) => {
-                            received.extend_from_slice(&chunk[..read]);
-                            if received.len() - header_end > MAX_FAKE_REQUEST_BYTES {
-                                return None;
-                            }
-                        }
-                    }
-                }
-                header_end + length
-            }
-            None => {
-                while received.len() - header_end <= MAX_FAKE_REQUEST_BYTES {
-                    match stream.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(read) => received.extend_from_slice(&chunk[..read]),
-                    }
-                }
-                received.len()
-            }
-        };
-        Some(String::from_utf8_lossy(&received[header_end..body_end]).to_string())
-    }
-
-    /// One-shot semantic decision fake that answers exactly one request.
-    fn semantic_test_server(body: &'static str) -> String {
-        semantic_test_server_capturing(body, None)
-    }
-
-    /// One-shot semantic decision fake that also records the request body it
-    /// read, so a test can prove the whole request arrived before the answer.
-    fn semantic_test_server_capturing(
-        body: &'static str,
-        captured: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
-    ) -> String {
-        use std::io::Write;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let request = read_fake_http_request(&mut stream);
-            if let (Some(captured), Some(request)) = (captured, request)
-                && let Ok(mut captured) = captured.lock()
-            {
-                captured.push(request);
-            }
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-        });
-        format!("http://127.0.0.1:{}/v1", address.port())
-    }
-
-    /// A repeating fake semantic server whose availability belongs to the test.
-    ///
-    /// The previous version stopped accepting two seconds after creation, so a
-    /// caller delayed by a loaded machine (or by a slow skill catalog read) got
-    /// `network` even though nothing it asserted had changed. Dropping the handle
-    /// stops the accept loop, so the server stays available for exactly as long
-    /// as the test holds it.
-    struct FakeSemanticServer {
-        port: u16,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    impl FakeSemanticServer {
-        fn url(&self) -> String {
-            format!("http://127.0.0.1:{}/v1", self.port)
-        }
-    }
-
-    impl Drop for FakeSemanticServer {
-        fn drop(&mut self) {
-            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// Fake semantic server that answers every request until the test drops it.
-    fn repeat_semantic_server(body: &'static str) -> FakeSemanticServer {
-        use std::io::{ErrorKind, Write};
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            while !thread_stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        // The listener is non-blocking; the accepted stream is
-                        // read one request at a time, like a real server.
-                        let _ = stream.set_nonblocking(false);
-                        let _ = read_fake_http_request(&mut stream);
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = stream.write_all(response.as_bytes());
-                    }
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        FakeSemanticServer { port, stop }
-    }
-
-    fn write_semantic_test_config(config_dir: &std::path::Path, url: &str) {
-        // Keep names short (≤64) and unique so route cooldowns from other tests do not collide.
-        let path = config_dir.join("config.json");
-        static ROUTE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let route_name = format!(
-            "sem-{}",
-            ROUTE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        std::fs::write(
-            &path,
-            format!(
-                r#"{{"semantic":{{"routes":[{{"name":"{route_name}","protocol":"decision","url":"{url}","model":"jev-test","api_key":"test"}}]}}}}"#
-            ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
     }
 
     #[test]
@@ -4143,16 +2632,32 @@ mod tests {
             "required_for_planner_created_resources"
         );
         assert_eq!(
-            result["orchestration_policy"]["consumption"]["boundaries"]["attention"]["method"],
-            AGENT_ATTENTION_ADVISE_METHOD
+            result["orchestration_policy"]["consumption"]["authority"]["facts"],
+            "deterministic runtime and repository evidence"
+        );
+        assert!(
+            result["orchestration_policy"]["consumption"]["authority"]
+                .get("decisions")
+                .is_none()
         );
         assert_eq!(
-            result["orchestration_policy"]["consumption"]["boundaries"]["validation"]["effect"],
-            "reorder frozen checks only; run the most informative relevant check first, then all required deterministic gates"
+            result["orchestration_policy"]["consumption"]["boundaries"]["attention"]["preferred_entry"],
+            "herdr_mcp.agent.task.inbox"
         );
-        assert_eq!(
-            result["orchestration_policy"]["consumption"]["boundaries"]["cleanup"]["params"]["advisory"],
-            true
+        assert!(
+            result["orchestration_policy"]["consumption"]["boundaries"]["attention"]
+                .get("method")
+                .is_none()
+        );
+        assert!(
+            result["orchestration_policy"]["consumption"]["boundaries"]
+                .get("validation")
+                .is_none()
+        );
+        assert!(
+            result["orchestration_policy"]["consumption"]["boundaries"]
+                .get("closeout")
+                .is_none()
         );
         assert_eq!(
             result["requirements_resolution"]["question_mode"],
@@ -4288,290 +2793,6 @@ mod tests {
     }
 
     #[test]
-    fn planning_agent_route_is_advisory_and_falls_back_to_deterministic_candidates() {
-        let service = ProgressiveSkillService::new();
-        let inventory = vec![
-            inventory_record("pi", true, Some(true), Some(true)),
-            inventory_record("builder", true, Some(true), Some(true)),
-        ];
-        let params = json!({
-            "task_text": "Implement and verify the requested Rust change.",
-            "project_root": "/repo",
-            "requires_code_edit": true,
-            "requires_shell": true,
-            "requires_vision": false,
-            "destructive_production_mutation": false,
-            "delegates_other_workers": false,
-            "shared_runtime_state": false,
-            "independent_units": 2,
-            "ownership_isolated": true
-        });
-
-        let no_semantic = SemanticService::test_empty();
-        let no_config = service.planning_advise_method_with_inventory_and_semantic(
-            &params,
-            &planning_snapshot(),
-            &inventory,
-            Some(&no_semantic),
-        );
-        assert_eq!(no_config["semantic"]["used"], false);
-        assert_eq!(no_config["semantic"]["reason"], "not_configured");
-        assert_eq!(no_config["advice"]["candidates"][0]["agent_id"], "worker");
-        assert_eq!(
-            no_config["startable_candidates"]["candidates"][0]["kind"],
-            "builder"
-        );
-        let deterministic_advice = no_config["advice"].clone();
-        let deterministic_startable = no_config["startable_candidates"].clone();
-        let deterministic_lifecycle = no_config["agent_lifecycle"].clone();
-
-        let route_server = repeat_semantic_server(
-            r#"{"model":"jev-test","answers":{"requires_code_edit":{"type":"noul","noul":0.9},"requires_shell":{"type":"noul","noul":0.9},"requires_vision":{"type":"noul","noul":0.1},"destructive_production_mutation":{"type":"noul","noul":0.1},"delegates_other_workers":{"type":"noul","noul":0.1},"shared_runtime_state":{"type":"noul","noul":0.1},"independent_units":{"type":"choice","choice":"two","probabilities":{"two":0.9},"confidence":0.9},"reasoning_tier":{"type":"score","score":1.0,"probabilities":{"1":0.9},"confidence":0.9},"skill_route":{"type":"choice","choice":"agent-dispatch","probabilities":{"agent-dispatch":0.9},"confidence":0.9},"method_route":{"type":"choice","choice":"herdr_mcp.agent.closeout.advise","probabilities":{"herdr_mcp.agent.closeout.advise":0.9},"confidence":0.9},"agent_route":{"type":"choice","choice":"live:worker","probabilities":{"live:worker":0.9,"start:builder":0.1},"confidence":0.9}}}"#,
-        );
-        let configured_semantic =
-            SemanticService::test_decision_route("planning-agent-route", &route_server.url())
-                .unwrap();
-        let configured = service.planning_advise_method_with_inventory_and_semantic(
-            &params,
-            &planning_snapshot(),
-            &inventory,
-            Some(&configured_semantic),
-        );
-        assert_eq!(configured["semantic"]["used"], true);
-        assert_eq!(
-            configured["semantic"]["routing"]["agents"][0]["id"],
-            "live:worker"
-        );
-        assert_eq!(configured["advice"], deterministic_advice);
-        assert_eq!(configured["startable_candidates"], deterministic_startable);
-        assert_eq!(configured["agent_lifecycle"], deterministic_lifecycle);
-
-        let invalid_server = repeat_semantic_server(
-            r#"{"model":"jev-test","answers":{"requires_code_edit":{"type":"noul","noul":0.9},"requires_shell":{"type":"noul","noul":0.9},"requires_vision":{"type":"noul","noul":0.1},"destructive_production_mutation":{"type":"noul","noul":0.1},"delegates_other_workers":{"type":"noul","noul":0.1},"shared_runtime_state":{"type":"noul","noul":0.1},"independent_units":{"type":"choice","choice":"two","probabilities":{"two":0.9},"confidence":0.9},"reasoning_tier":{"type":"score","score":1.0,"probabilities":{"1":0.9},"confidence":0.9},"skill_route":{"type":"choice","choice":"agent-dispatch","probabilities":{"agent-dispatch":0.9},"confidence":0.9},"method_route":{"type":"choice","choice":"herdr_mcp.agent.closeout.advise","probabilities":{"herdr_mcp.agent.closeout.advise":0.9},"confidence":0.9},"agent_route":{"type":"choice","choice":"start:forbidden","probabilities":{"live:worker":0.9,"start:builder":0.1},"confidence":0.9}}}"#,
-        );
-        let invalid_semantic = SemanticService::test_decision_route(
-            "planning-agent-route-invalid",
-            &invalid_server.url(),
-        )
-        .unwrap();
-        let invalid_route = service.planning_advise_method_with_inventory_and_semantic(
-            &params,
-            &planning_snapshot(),
-            &inventory,
-            Some(&invalid_semantic),
-        );
-        assert_eq!(
-            invalid_route["semantic"]["used"], true,
-            "semantic={}",
-            invalid_route["semantic"]
-        );
-        assert!(
-            invalid_route["semantic"]["routing"]["agents"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(invalid_route["advice"], deterministic_advice);
-        assert_eq!(
-            invalid_route["startable_candidates"],
-            deterministic_startable
-        );
-        assert_eq!(invalid_route["agent_lifecycle"], deterministic_lifecycle);
-
-        let offline_semantic =
-            SemanticService::test_decision_route("offline", "http://127.0.0.1:1/v1").unwrap();
-        let provider_error = service.planning_advise_method_with_inventory_and_semantic(
-            &params,
-            &planning_snapshot(),
-            &inventory,
-            Some(&offline_semantic),
-        );
-        assert_eq!(provider_error["semantic"]["used"], false);
-        assert_ne!(provider_error["semantic"]["reason"], "not_configured");
-        assert_eq!(provider_error["advice"], deterministic_advice);
-        assert_eq!(
-            provider_error["startable_candidates"],
-            deterministic_startable
-        );
-        assert_eq!(provider_error["agent_lifecycle"], deterministic_lifecycle);
-    }
-
-    #[test]
-    fn planning_semantic_inference_is_explicitly_advisory_and_never_a_stop_gate() {
-        const ANSWER: &str = r#"{"model":"jev-test","answers":{"requires_code_edit":{"type":"noul","noul":0.9},"requires_shell":{"type":"noul","noul":0.1},"requires_vision":{"type":"noul","noul":0.1},"destructive_production_mutation":{"type":"noul","noul":0.1},"delegates_other_workers":{"type":"noul","noul":0.1},"shared_runtime_state":{"type":"noul","noul":0.1},"independent_units":{"type":"choice","choice":"one","probabilities":{"one":0.9},"confidence":0.9},"reasoning_tier":{"type":"score","score":1.0,"probabilities":{"1":0.9},"confidence":0.9},"skill_route":{"type":"choice","choice":"agent-dispatch","probabilities":{"agent-dispatch":0.9},"confidence":0.9},"method_route":{"type":"choice","choice":"herdr_mcp.agent.closeout.advise","probabilities":{"herdr_mcp.agent.closeout.advise":0.9},"confidence":0.9},"agent_route":{"type":"choice","choice":"start:codex","probabilities":{"start:codex":0.9},"confidence":0.9}}}"#;
-        const UNCERTAIN_ANSWER: &str = r#"{"model":"jev-test","answers":{"requires_code_edit":{"type":"noul","noul":0.5},"requires_shell":{"type":"noul","noul":0.5},"requires_vision":{"type":"noul","noul":0.5},"destructive_production_mutation":{"type":"noul","noul":0.5},"delegates_other_workers":{"type":"noul","noul":0.5},"shared_runtime_state":{"type":"noul","noul":0.5},"independent_units":{"type":"choice","choice":"one","probabilities":{"one":0.45,"two":0.35,"three":0.2},"confidence":0.45},"reasoning_tier":{"type":"score","score":1.0,"probabilities":{"0":0.34,"1":0.33,"2":0.33},"confidence":0.34},"skill_route":{"type":"choice","choice":"agent-dispatch","probabilities":{"agent-dispatch":0.4},"confidence":0.4},"method_route":{"type":"choice","choice":"herdr_mcp.agent.closeout.advise","probabilities":{"herdr_mcp.agent.closeout.advise":0.4},"confidence":0.4},"agent_route":{"type":"choice","choice":"start:codex","probabilities":{"start:codex":0.4},"confidence":0.4}}}"#;
-        let service = ProgressiveSkillService::new();
-        let inventory = vec![inventory_record("codex", true, None, Some(true))];
-        let partial = json!({"task_text": "Review the change set.", "project_root": "/repo"});
-
-        let unavailable = service.planning_advise_method_with_inventory_and_semantic(
-            &partial,
-            &json!({"agents": [], "panes": [], "workspaces": []}),
-            &inventory,
-            Some(&SemanticService::test_empty()),
-        );
-        assert_eq!(unavailable["semantic"]["advisory_only"], true);
-        assert_eq!(
-            unavailable["determinism"]["semantic_inferred_requirements"],
-            json!([])
-        );
-        assert_eq!(
-            unavailable["determinism"]["zero_candidates_blocks_execution"],
-            false
-        );
-        assert_eq!(unavailable["agent_lifecycle"]["can_proceed"], true);
-        assert_eq!(unavailable["agent_lifecycle"]["requires_human"], false);
-
-        let timeout = service.planning_advise_method_with_inventory_and_semantic(
-            &partial,
-            &json!({"agents": [], "panes": [], "workspaces": []}),
-            &inventory,
-            Some(&SemanticService::test_error("planning-timeout", "timeout")),
-        );
-        assert_eq!(timeout["semantic"]["used"], false);
-        assert_eq!(timeout["semantic"]["advisory_only"], true);
-        assert_eq!(timeout["semantic"]["reason"], "timeout");
-        assert_eq!(
-            timeout["determinism"]["semantic_inferred_requirements"],
-            json!([])
-        );
-        assert_eq!(timeout["agent_lifecycle"]["can_proceed"], true);
-        assert_eq!(timeout["agent_lifecycle"]["requires_human"], false);
-        assert_eq!(
-            timeout["agent_lifecycle"]["action"],
-            "start_agent_then_dispatch"
-        );
-
-        let uncertain_url = semantic_test_server(UNCERTAIN_ANSWER);
-        let uncertain_semantic =
-            SemanticService::test_decision_route("planning-uncertain", &uncertain_url).unwrap();
-        let uncertain = service.planning_advise_method_with_inventory_and_semantic(
-            &partial,
-            &json!({"agents": [], "panes": [], "workspaces": []}),
-            &inventory,
-            Some(&uncertain_semantic),
-        );
-        assert_eq!(uncertain["semantic"]["used"], true);
-        assert_eq!(uncertain["semantic"]["advisory_only"], true);
-        assert_eq!(
-            uncertain["determinism"]["semantic_inferred_requirements"],
-            json!([])
-        );
-        assert_eq!(uncertain["agent_lifecycle"]["can_proceed"], true);
-        assert_eq!(uncertain["agent_lifecycle"]["requires_human"], false);
-        assert_eq!(
-            uncertain["agent_lifecycle"]["action"],
-            "start_agent_then_dispatch"
-        );
-
-        let url = semantic_test_server(ANSWER);
-        let semantic = SemanticService::test_decision_route("planning-inference", &url).unwrap();
-        let inferred = service.planning_advise_method_with_inventory_and_semantic(
-            &partial,
-            &json!({"agents": [], "panes": [], "workspaces": []}),
-            &inventory,
-            Some(&semantic),
-        );
-        assert_eq!(inferred["semantic"]["advisory_only"], true);
-        assert_eq!(
-            inferred["determinism"]["semantic_inferred_requirements"],
-            json!(["requires_code_edit"]),
-            "semantic={}",
-            inferred["semantic"]
-        );
-        assert_eq!(
-            inferred["determinism"]["advice_basis"],
-            "planner_requirements_plus_semantic_inferred"
-        );
-        assert_eq!(inferred["startable_candidates"]["compatible_total"], 0);
-        assert_eq!(inferred["agent_lifecycle"]["requires_human"], false);
-        assert_eq!(inferred["agent_lifecycle"]["can_proceed"], true);
-        assert_eq!(
-            inferred["agent_lifecycle"]["action"],
-            "refresh_capability_evidence"
-        );
-        assert_eq!(
-            inferred["determinism"]["zero_candidates_blocks_execution"],
-            false
-        );
-
-        let explicit_url = semantic_test_server(ANSWER);
-        let explicit_semantic =
-            SemanticService::test_decision_route("planning-explicit", &explicit_url).unwrap();
-        let explicit = service.planning_advise_method_with_inventory_and_semantic(
-            &json!({
-                "task_text": "Review the change set.",
-                "project_root": "/repo",
-                "requires_code_edit": false
-            }),
-            &json!({"agents": [], "panes": [], "workspaces": []}),
-            &inventory,
-            Some(&explicit_semantic),
-        );
-        assert_eq!(explicit["semantic"]["advisory_only"], true);
-        assert_eq!(
-            explicit["determinism"]["semantic_inferred_requirements"],
-            json!([])
-        );
-        assert_eq!(
-            explicit["determinism"]["planner_supplied_requirements"],
-            json!(["requires_code_edit"])
-        );
-        assert_eq!(explicit["startable_candidates"]["compatible_total"], 1);
-        assert_eq!(
-            explicit["agent_lifecycle"]["action"],
-            "start_agent_then_dispatch"
-        );
-        assert_eq!(SEMANTIC_INFERABLE_KEYS.len(), 6);
-    }
-
-    /// The planning fake server must read the whole request before it answers.
-    ///
-    /// A planning request carries every skill and method criterion (~22 KiB), so
-    /// the client can deliver the header and the body in separate segments. This
-    /// pins the contract whose violation made
-    /// `planning_semantic_inference_is_explicitly_advisory_and_never_a_stop_gate`
-    /// fail under load: answering (and closing) after the first segment leaves
-    /// request bytes unread, the kernel resets the connection, and the caller
-    /// reports `network` with no advisory answers applied.
-    #[test]
-    fn planning_semantic_server_reads_the_whole_request_before_answering() {
-        use std::io::{Read, Write};
-        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let url = semantic_test_server_capturing("{}", Some(std::sync::Arc::clone(&captured)));
-        let address = url
-            .trim_start_matches("http://")
-            .trim_end_matches("/v1")
-            .to_owned();
-        let body = r#"{"state":{"task":"split request"}}"#;
-        let mut stream = std::net::TcpStream::connect(&address).unwrap();
-        stream
-            .write_all(
-                format!(
-                    "POST /v1 HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-                    body.len()
-                )
-                .as_bytes(),
-            )
-            .unwrap();
-        // The body arrives in its own segment, after the server already holds
-        // the header: it must keep reading instead of answering and closing.
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let _ = stream.write_all(body.as_bytes());
-        let mut response = String::new();
-        let _ = stream.read_to_string(&mut response);
-        assert_eq!(
-            captured.lock().unwrap().as_slice(),
-            [body.to_owned()],
-            "the fake server answered before the whole request arrived"
-        );
-        assert!(
-            response.starts_with("HTTP/1.1 200 OK"),
-            "response={response}"
-        );
-    }
-
-    #[test]
     fn planning_advice_parameter_validation_fails_closed() {
         let service = ProgressiveSkillService::new();
         let result = service.planning_advise_method_with_inventory(
@@ -4682,32 +2903,38 @@ mod tests {
             "live runtime context is authoritative for JSON-RPC batch, multi-operation arguments, and concurrency"
         );
         assert_eq!(
-            bootstrap["orchestration_consumption"]["authority"]["decisions"],
-            "semantic advisory only"
+            bootstrap["orchestration_consumption"]["authority"]["facts"],
+            "deterministic runtime and repository evidence"
+        );
+        assert!(
+            bootstrap["orchestration_consumption"]["authority"]
+                .get("decisions")
+                .is_none()
         );
         assert_eq!(
-            bootstrap["orchestration_consumption"]["boundaries"]["attention"]["method"],
-            AGENT_ATTENTION_ADVISE_METHOD
+            bootstrap["orchestration_consumption"]["boundaries"]["attention"]["preferred_entry"],
+            "herdr_mcp.agent.task.inbox"
         );
-        assert_eq!(
-            bootstrap["orchestration_consumption"]["boundaries"]["attention"]["states"]["continue_unobserved"],
-            "continue independent parent work; do not wait or poll solely for progress"
+        assert!(
+            bootstrap["orchestration_consumption"]["boundaries"]["attention"]
+                .get("method")
+                .is_none()
         );
-        assert_eq!(
-            bootstrap["orchestration_consumption"]["boundaries"]["validation"]["method"],
-            VALIDATION_ADVISE_METHOD
+        assert!(
+            bootstrap["orchestration_consumption"]["boundaries"]
+                .get("validation")
+                .is_none()
         );
-        assert_eq!(
-            bootstrap["orchestration_consumption"]["boundaries"]["closeout"]["method"],
-            AGENT_CLOSEOUT_ADVISE_METHOD
+        assert!(
+            bootstrap["orchestration_consumption"]["boundaries"]
+                .get("closeout")
+                .is_none()
         );
-        assert_eq!(
-            bootstrap["orchestration_consumption"]["boundaries"]["cleanup"]["params"]["advisory"],
-            true
-        );
-        assert_eq!(
-            bootstrap["orchestration_consumption"]["semantic_unavailable"],
-            "same workflow and required gates remain valid; only advisory ordering/classification is absent"
+        assert!(
+            local_method_schemas("agent.closeout.advise").is_empty()
+                && local_method_schemas("agent.attention.advise").is_empty()
+                && local_method_schemas("validation.advise").is_empty()
+                && local_method_schemas("browser_page.fast_path").is_empty()
         );
 
         let pickup = local_method_schemas("work.pickup");
@@ -4850,9 +3077,10 @@ mod tests {
                 "forward"
             ])
         );
-        assert_eq!(
-            methods[20]["params"]["properties"]["objective"]["maxLength"],
-            1024
+        assert!(
+            methods[20]["params"]["properties"]
+                .get("objective")
+                .is_none()
         );
         assert_eq!(methods[20]["params"]["oneOf"].as_array().unwrap().len(), 12);
         assert_eq!(methods[21]["method"], BROWSER_HANDOFF_PREPARE_METHOD);
@@ -4923,11 +3151,6 @@ mod tests {
                 .unwrap()
                 .contains("spawn"),
             "the method description must advertise the one-call spawn form"
-        );
-        assert!(
-            local_method_schemas("agent.closeout.advise")[0]["params"]["properties"]
-                .get("max_concurrent")
-                .is_none()
         );
         assert_eq!(
             methods[0]["params"]["properties"]["current_user_message"]["maxLength"],
@@ -5017,242 +3240,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_attention_decision_mode_preserves_authoritative_child_facts_across_semantic_states() {
-        let _guard = crate::test_env::lock();
-        let previous_config = std::env::var_os("HERDR_MCP_CONFIG_DIR");
-        let config_dir = temp_root("attention-semantic");
-        unsafe {
-            std::env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
-        }
-        let service = ProgressiveSkillService::new();
-        let params = json!({
-            "children": [
-                {
-                    "task_id": "task_a",
-                    "agent_id": "worker-a",
-                    "terminal_state": "running",
-                    "status": "working",
-                    "recent_text": "Implementing the requested change.",
-                    "age_ms": 1000,
-                    "has_running_exec": true,
-                    "dirty_worktree": true,
-                    "open_pr": false
-                },
-                {
-                    "task_id": "task_b",
-                    "agent_id": "worker-b",
-                    "terminal_state": "completed",
-                    "status": "done",
-                    "recent_text": "Implementation complete; tests passed.",
-                    "age_ms": 2000,
-                    "has_running_exec": false,
-                    "dirty_worktree": false,
-                    "open_pr": true
-                }
-            ]
-        });
-
-        let no_config = service.agent_attention_advise_method(&params);
-        assert_eq!(no_config["used"], false);
-        assert_eq!(no_config["reason"], "not_configured");
-        assert_eq!(no_config["children"][1]["terminal_state"], "completed");
-        assert!(no_config.get("terminal_state").is_none());
-        assert!(no_config.get("safe_to_reclaim").is_none());
-
-        let url = semantic_test_server(
-            r#"{"model":"jev-test","answers":{"child_0_state":{"type":"choice","choice":"continue_unobserved","probabilities":{"continue_unobserved":0.8,"verify_completion":0.05,"needs_human":0.02,"blocked_external":0.03,"investigate_drift":0.05,"unclear":0.05},"confidence":0.8},"child_1_state":{"type":"choice","choice":"verify_completion","probabilities":{"continue_unobserved":0.02,"verify_completion":0.9,"needs_human":0.01,"blocked_external":0.01,"investigate_drift":0.01,"unclear":0.05},"confidence":0.9},"next_child":{"type":"choice","choice":"child_1","probabilities":{"child_0":0.1,"child_1":0.9},"confidence":0.9}}}"#,
-        );
-        write_semantic_test_config(&config_dir, &url);
-        let configured = service.agent_attention_advise_method(&params);
-        assert_eq!(configured["used"], true);
-        assert_eq!(configured["assessments"][1]["state"], "verify_completion");
-        assert_eq!(configured["attention_ranking"][0]["id"], "child_1");
-        assert_eq!(configured["children"], no_config["children"]);
-        assert!(configured.get("safe_to_reclaim").is_none());
-        assert!(configured.get("terminal_complete").is_none());
-
-        write_semantic_test_config(&config_dir, "http://127.0.0.1:1/v1");
-        let provider_error = service.agent_attention_advise_method(&params);
-        assert_eq!(provider_error["used"], false);
-        assert_ne!(provider_error["reason"], "not_configured");
-        assert_eq!(provider_error["children"], no_config["children"]);
-
-        unsafe {
-            match previous_config {
-                Some(value) => std::env::set_var("HERDR_MCP_CONFIG_DIR", value),
-                None => std::env::remove_var("HERDR_MCP_CONFIG_DIR"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&config_dir);
-    }
-
-    #[test]
-    fn validation_decision_mode_ranks_only_frozen_checks_and_preserves_projection() {
-        let _guard = crate::test_env::lock();
-        let previous_config = std::env::var_os("HERDR_MCP_CONFIG_DIR");
-        let config_dir = temp_root("validation-semantic");
-        unsafe {
-            std::env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
-        }
-        let service = ProgressiveSkillService::new();
-        let params = json!({
-            "summary": "Rust runtime and extension integration change",
-            "changed_files": [
-                "crates/herdr-mcp/src/mcp.rs",
-                "extension/background.js",
-                "docs/herdr-architecture-roadmap.md"
-            ],
-            "changed_symbols": ["local_call", "background wake"]
-        });
-
-        let no_config = service.validation_advise_method(&params);
-        assert_eq!(no_config["used"], false);
-        assert_eq!(no_config["reason"], "not_configured");
-        let deterministic = no_config["deterministic"].clone();
-        assert!(
-            deterministic["candidate_checks"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("rust_gate"))
-        );
-        assert!(
-            deterministic["candidate_checks"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("extension_smoke"))
-        );
-
-        let url = semantic_test_server(
-            r#"{"model":"jev-test","answers":{"regression_surface":{"type":"choice","choice":"cross_boundary","probabilities":{"rust":0.1,"extension":0.1,"edge":0.02,"docs":0.03,"cross_boundary":0.7,"unknown":0.05},"confidence":0.7},"cross_boundary_risk":{"type":"noul","noul":0.95},"first_check":{"type":"choice","choice":"rust_gate","probabilities":{"rust_gate":0.61,"extension_targeted":0.15,"extension_smoke":0.1,"extension_background_bind":0.06,"docs_gate":0.04,"hygiene_gate":0.04},"confidence":0.61}}}"#,
-        );
-        write_semantic_test_config(&config_dir, &url);
-        let configured = service.validation_advise_method(&params);
-        assert_eq!(configured["used"], true);
-        assert_eq!(configured["deterministic"], deterministic);
-        assert_eq!(
-            configured["likely_regression_surface"]["value"],
-            "cross_boundary"
-        );
-        let allowed = deterministic["candidate_checks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<BTreeSet<_>>();
-        assert!(
-            configured["recommended_first_checks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|item| item["id"].as_str().is_some_and(|id| allowed.contains(id)))
-        );
-
-        let invalid_url = semantic_test_server(
-            r#"{"model":"jev-test","answers":{"regression_surface":{"type":"choice","choice":"cross_boundary","probabilities":{"rust":0.1,"extension":0.1,"edge":0.02,"docs":0.03,"cross_boundary":0.7,"unknown":0.05},"confidence":0.7},"cross_boundary_risk":{"type":"noul","noul":0.95},"first_check":{"type":"choice","choice":"rogue","probabilities":{"rogue":1.0},"confidence":1.0}}}"#,
-        );
-        write_semantic_test_config(&config_dir, &invalid_url);
-        let invalid_choice = service.validation_advise_method(&params);
-        assert_eq!(invalid_choice["used"], false);
-        assert_eq!(invalid_choice["deterministic"], deterministic);
-
-        write_semantic_test_config(&config_dir, "http://127.0.0.1:1/v1");
-        let provider_error = service.validation_advise_method(&params);
-        assert_eq!(provider_error["used"], false);
-        assert_ne!(provider_error["reason"], "not_configured");
-        assert_eq!(provider_error["deterministic"], deterministic);
-
-        unsafe {
-            match previous_config {
-                Some(value) => std::env::set_var("HERDR_MCP_CONFIG_DIR", value),
-                None => std::env::remove_var("HERDR_MCP_CONFIG_DIR"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&config_dir);
-    }
-
-    #[test]
-    fn agent_closeout_advisory_no_config_stays_read_only_and_optional() {
-        let _guard = crate::test_env::lock();
-        let previous_config = std::env::var_os("HERDR_MCP_CONFIG_DIR");
-        let config_dir = temp_root("closeout-semantic-empty");
-        unsafe {
-            std::env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
-        }
-
-        let result = ProgressiveSkillService::new().agent_closeout_advise_method(&json!({
-            "target": "worker",
-            "recent_text": "Implementation finished; tests passed.",
-            "agent_status": "done",
-            "process_running": false,
-            "worktree_dirty": true,
-            "open_pr": false,
-            "running_exec": false,
-            "task_owned_resources": 1
-        }));
-        assert_eq!(result["ok"], true);
-        assert_eq!(result["used"], false);
-        assert_eq!(result["reason"], "not_configured");
-        assert_eq!(result["advisory_only"], true);
-        assert!(result.get("safe_to_reclaim").is_none());
-        assert!(result.get("safe_to_delete").is_none());
-
-        let url = semantic_test_server(
-            r#"{"model":"jev-test","answers":{"closeout_state":{"type":"choice","choice":"claims_complete","probabilities":{"working":0.02,"claims_complete":0.9,"waiting_user":0.02,"blocked_external":0.02,"unclear":0.04},"confidence":0.9},"needs_human":{"type":"noul","noul":0.1},"task_completed":{"type":"noul","noul":0.95},"needs_followup":{"type":"noul","noul":0.1},"needs_handoff":{"type":"noul","noul":0.05}}}"#,
-        );
-
-        let config_path = config_dir.join("config.json");
-        std::fs::write(
-            &config_path,
-            format!(
-                r#"{{"semantic":{{"routes":[{{"name":"agent-closeout-advisory","protocol":"decision","url":"{url}","model":"jev-test","api_key":"test"}}]}}}}"#
-            ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        let configured = ProgressiveSkillService::new().agent_closeout_advise_method(&json!({
-            "target": "worker",
-            "recent_text": "Implementation finished; tests passed."
-        }));
-        assert_eq!(configured["ok"], true);
-        assert_eq!(configured["used"], true);
-        assert_eq!(configured["assessment"]["state"], "claims_complete");
-        assert_eq!(configured["advisory_only"], true);
-        assert!(configured.get("safe_to_reclaim").is_none());
-
-        std::fs::write(
-            &config_path,
-            r#"{"semantic":{"routes":[{"name":"offline","protocol":"decision","url":"http://127.0.0.1:1/v1","model":"jev-test","api_key":"test"}]}}"#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        let provider_error = ProgressiveSkillService::new().agent_closeout_advise_method(&json!({
-            "target": "worker",
-            "recent_text": "Implementation finished; tests passed."
-        }));
-        assert_eq!(provider_error["ok"], true);
-        assert_eq!(provider_error["used"], false);
-        assert_ne!(provider_error["reason"], "not_configured");
-        assert_eq!(provider_error["advisory_only"], true);
-        assert!(provider_error.get("safe_to_reclaim").is_none());
-
-        unsafe {
-            match previous_config {
-                Some(value) => std::env::set_var("HERDR_MCP_CONFIG_DIR", value),
-                None => std::env::remove_var("HERDR_MCP_CONFIG_DIR"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&config_dir);
-    }
-
-    #[test]
     fn capability_projection_keeps_unverified_traits_unknown() {
         let visibility = AgentVisibility::Allow(["pi".to_owned()].into_iter().collect());
         let result = crate::capability_resolver::project_capabilities(&snapshot(), &visibility);
@@ -5288,6 +3275,21 @@ mod tests {
                 .local_call("agent.list", &json!({}), &snapshot())
                 .is_none()
         );
+        for retired_method in [
+            "herdr_mcp.browser_page.fast_path",
+            "herdr_mcp.agent.closeout.advise",
+            "herdr_mcp.agent.attention.advise",
+            "herdr_mcp.validation.advise",
+        ] {
+            let retired = service
+                .local_call(retired_method, &json!({}), &snapshot())
+                .unwrap();
+            assert_eq!(retired["ok"], false, "{retired_method}: {retired}");
+            assert_eq!(
+                retired["code"], "unknown_local_method",
+                "{retired_method}: {retired}"
+            );
+        }
     }
 
     // ---- local skill registry ----

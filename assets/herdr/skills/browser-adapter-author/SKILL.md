@@ -65,7 +65,6 @@ Rules:
 - `release` relinquishes a claimed page and never closes the user tab. `finalize` may close only
   a Herdr-owned page.
 - `observe` returns bounded visible evidence plus a fresh element generation and opaque refs.
-  `objective` may request Semantic/Jev advisory, but Adapter correctness cannot depend on it.
 - `click` and `fill` require the fresh generation/ref from the current observation and one stable
   idempotency key for that intended mutation. Never replay after uncertain delivery.
 - `expect` is read-only. `document_ready` takes no value; the other conditions require a bounded

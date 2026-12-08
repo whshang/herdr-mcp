@@ -778,41 +778,42 @@ fn format_herdr_core_doctor_failure_label(
 
 fn semantic_status_line(language: crate::locale::Locale) -> String {
     let semantic = crate::semantic::SemanticService::from_config().capability_json();
-    let configured = semantic["configured"].as_bool().unwrap_or(false);
+    let configured = semantic["chat_available"].as_bool().unwrap_or(false);
     let degraded = semantic["provider_state"].as_str() == Some("degraded");
+    let has_retired = semantic["retired_routes"]
+        .as_array()
+        .is_some_and(|routes| !routes.is_empty());
     if !configured {
-        return language
-            .text(
-                "Semantic: optional · no fast decision route configured · herdr-mcp semantic setup",
-                "语义判断：可选 · 尚未配置快速 decision route · herdr-mcp semantic setup",
-                "セマンティック判断：任意 · 高速 decision route 未設定 · herdr-mcp semantic setup",
+        let base = language.text(
+            "Semantic: optional · no openai-chat route configured · herdr-mcp semantic setup --name NAME --url URL --model MODEL",
+            "语义对话：可选 · 尚未配置 openai-chat route · herdr-mcp semantic setup --name NAME --url URL --model MODEL",
+            "セマンティックチャット：任意 · openai-chat route 未設定 · herdr-mcp semantic setup --name NAME --url URL --model MODEL",
+        );
+        return if has_retired {
+            format!(
+                "{base} ({})",
+                language.text(
+                    "retired decision routes ignored",
+                    "已忽略已退役的 decision route",
+                    "廃止された decision route は無視されます"
+                )
             )
-            .to_owned();
+        } else {
+            base.to_owned()
+        };
     }
 
-    let typed = if semantic["evaluate_available"].as_bool().unwrap_or(false) {
-        language.text(
-            "typed decisions ready",
-            "decision 就绪",
-            "decision 利用可能",
-        )
-    } else {
-        language.text(
-            "typed decisions unavailable",
-            "decision 不可用",
-            "decision 利用不可",
-        )
-    };
+    let chat_ready = language.text("chat ready", "chat 就绪", "chat 利用可能");
     if degraded {
         format!(
-            "{}: {} · {typed}",
-            language.text("Semantic", "语义判断", "セマンティック判断"),
+            "{}: {} · {chat_ready}",
+            language.text("Semantic", "语义对话", "セマンティックチャット"),
             language.text("degraded", "降级", "DEGRADED")
         )
     } else {
         format!(
-            "{}: {} · {typed}",
-            language.text("Semantic", "语义判断", "セマンティック判断"),
+            "{}: {} · {chat_ready}",
+            language.text("Semantic", "语义对话", "セマンティックチャット"),
             language.text("ready", "就绪", "READY")
         )
     }
@@ -1142,9 +1143,8 @@ pub fn print_doctor(
     println!("{}", standalone_browser.doctor_line());
     println!("{}", standalone_browser.version_line());
     let semantic = crate::semantic::SemanticService::from_config().capability_json();
-    let semantic_configured = semantic["configured"].as_bool().unwrap_or(false);
+    let semantic_configured = semantic["chat_available"].as_bool().unwrap_or(false);
     let semantic_degraded = semantic["provider_state"].as_str() == Some("degraded");
-    let typed_result = semantic["trace"]["typed_decision"]["result_class"].as_str();
     let chat_result = semantic["trace"]["chat_semantic"]["result_class"].as_str();
     let capability_state = |configured: bool, result: Option<&str>| {
         if !configured {
@@ -1162,30 +1162,30 @@ pub fn print_doctor(
         "{}",
         language.text(
             if !semantic_configured {
-                "CHECK Semantic decisions: OPTIONAL · Herdr works normally without a provider · configure with herdr-mcp semantic setup"
+                "CHECK Semantic chat: OPTIONAL · Herdr works normally without a provider · configure with herdr-mcp semantic setup --name NAME --url URL --model MODEL"
             } else if semantic_degraded {
-                "CHECK Semantic decisions: DEGRADED · provider fallback is active · deterministic behavior is preserved"
+                "CHECK Semantic chat: DEGRADED · provider fallback is active · deterministic behavior is preserved"
             } else {
-                "CHECK Semantic decisions: READY · fast advisory decisions are available · deterministic checks stay authoritative"
+                "CHECK Semantic chat: READY · openai-chat advisory summaries are available · deterministic checks stay authoritative"
             },
             if !semantic_configured {
-                "检查 语义判断：可选 · 未配置 Provider 不影响 Herdr 正常工作 · 可运行 herdr-mcp semantic setup"
+                "检查 语义对话：可选 · 未配置 Provider 不影响 Herdr 正常工作 · 可运行 herdr-mcp semantic setup --name NAME --url URL --model MODEL"
             } else if semantic_degraded {
-                "检查 语义判断：降级 · Provider fallback 已启用 · 确定性行为保持不变"
+                "检查 语义对话：降级 · Provider fallback 已启用 · 确定性行为保持不变"
             } else {
-                "检查 语义判断：就绪 · 可使用快速辅助判断 · 确定性检查仍保持权威"
+                "检查 语义对话：就绪 · openai-chat 辅助摘要可用 · 确定性检查仍保持权威"
             },
             if !semantic_configured {
-                "確認 セマンティック判断：任意 · Provider 未設定でも Herdr は通常動作 · herdr-mcp semantic setup で設定可能"
+                "確認 セマンティックチャット：任意 · Provider 未設定でも Herdr は通常動作 · herdr-mcp semantic setup --name NAME --url URL --model MODEL で設定可能"
             } else if semantic_degraded {
-                "確認 セマンティック判断：DEGRADED · Provider fallback が有効 · 決定論的動作は維持"
+                "確認 セマンティックチャット：DEGRADED · Provider fallback が有効 · 決定論的動作は維持"
             } else {
-                "確認 セマンティック判断：READY · 高速な補助判断を利用可能 · 決定論的チェックが引き続き権威"
+                "確認 セマンティックチャット：READY · openai-chat 補助要約が利用可能 · 決定論的チェックが引き続き権威"
             }
         )
     );
     println!(
-        "LAYER semantic-acceleration state={} typed={} chat={} policy={} fallback={} provider_state={} fallback_active={} typed_reason={} chat_reason={}",
+        "LAYER semantic-acceleration state={} chat={} policy={} fallback={} provider_state={} fallback_active={} chat_reason={}",
         if !semantic_configured {
             "OPTIONAL"
         } else if semantic_degraded {
@@ -1193,21 +1193,11 @@ pub fn print_doctor(
         } else {
             "READY"
         },
-        capability_state(
-            semantic["evaluate_available"].as_bool().unwrap_or(false),
-            typed_result,
-        ),
-        capability_state(
-            semantic["chat_available"].as_bool().unwrap_or(false),
-            chat_result,
-        ),
+        capability_state(semantic_configured, chat_result),
         semantic["policy"].as_str().unwrap_or("unknown"),
         semantic["fallback"].as_str().unwrap_or("unknown"),
         semantic["provider_state"].as_str().unwrap_or("unknown"),
         semantic_degraded,
-        semantic["trace"]["typed_decision"]["fallback_reason"]
-            .as_str()
-            .unwrap_or("none"),
         semantic["trace"]["chat_semantic"]["fallback_reason"]
             .as_str()
             .unwrap_or("none"),

@@ -39,16 +39,16 @@ herdr-mcp doctor
 
 macOS 在 Cloudflare 工作前先执行 `herdr-mcp permissions status`；仅返回 `needs_setup` 时，集中引导用户为稳定 broker 授予完全磁盘访问权限一次，再执行 `herdr-mcp permissions verify`；不先探测受保护路径，`sudo` 不能替代。broker 只承担 MCP 文件/Git 的 TCC；pane/Agent 的 TCC 取决于执行宿主。Linux 使用 release 自带 user-service / process backend；Windows 用当前用户 Startup 快捷方式 + Credential Manager。普通安装不需要 Node.js、Wrangler、npm 或 Cargo。
 
-### 可选：快速语义判断
+### 可选：语义 Chat 判断
 
-核心 runtime 健康后，向用户说明快速 decision 模型属于可选能力。默认推荐参考 [TypeSafe.ai](https://typesafe.ai/)，它不是必选 Provider，也不能阻塞安装。用户可以在那里创建 API Key，然后执行：
+`openai-chat` 语义路由用于浏览器 Auto、Goal Supervisor、Work Compactor 与接力摘要，属于可选能力，不能阻塞安装。核心 runtime 健康后，用户可以执行：
 
 ```bash
-herdr-mcp semantic setup
+herdr-mcp semantic setup --name chat --protocol openai-chat --url https://api.openai.com/v1/chat/completions --model gpt-4.1-mini
 herdr-mcp semantic status
 ```
 
-`semantic setup` 通过隐藏终端输入读取 API Key，绝不从 argv 接收。其他兼容 Provider 可通过 `--name`、`--protocol`、`--url`、`--model` 配置。用户跳过这一项时，Herdr 继续保持原有确定性行为，安装流程正常继续。
+`semantic setup` 通过隐藏终端输入读取 API Key，绝不从 argv 接收。用户跳过这一项时，Herdr 继续保持原有确定性行为，安装流程正常继续。
 
 ## 4. 第一台 Worker：Cloudflare + bootstrap
 

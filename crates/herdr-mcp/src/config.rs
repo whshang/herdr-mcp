@@ -250,6 +250,15 @@ pub struct SemanticRouteConfig {
     pub max_tokens_per_second: Option<u32>,
 }
 
+impl SemanticRouteConfig {
+    /// Typed decision protocols (`decision` / `decision-vercel`) are retired:
+    /// existing configs still load and save verbatim, while runtime execution
+    /// ignores them and status reports them as retired.
+    pub fn is_retired_protocol(&self) -> bool {
+        matches!(self.protocol.as_str(), "decision" | "decision-vercel")
+    }
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum ReadOnlyConfigSource {
     Absent,
@@ -1525,6 +1534,20 @@ mod tests {
             &InstanceId::default_instance()
         )
         .is_err());
+    }
+
+    #[test]
+    fn retired_decision_routes_load_and_round_trip_verbatim() {
+        let raw = r#"{"semantic":{"routes":[{"name":"legacy-jev","protocol":"decision","url":"https://provider.example/v1/systemone","model":"jev-2026-05-01","api_key":"k1"},{"name":"legacy-vercel","protocol":"decision-vercel","url":"https://vercel.example/v1","model":"jev-v","api_key":"k2"},{"name":"chat","protocol":"openai-chat","url":"https://chat.example/v1/chat/completions","model":"chat-1","api_key":"k3"}]}}"#;
+        let config = parse_json(raw, &InstanceId::default_instance()).unwrap();
+        assert_eq!(config.semantic.routes.len(), 3);
+        assert!(config.semantic.routes[0].is_retired_protocol());
+        assert!(config.semantic.routes[1].is_retired_protocol());
+        assert!(!config.semantic.routes[2].is_retired_protocol());
+        assert_eq!(
+            parse_json(&config.render(), &InstanceId::default_instance()).unwrap(),
+            config
+        );
     }
 
     #[test]

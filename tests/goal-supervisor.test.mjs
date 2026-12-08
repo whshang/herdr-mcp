@@ -32,7 +32,7 @@ import {
 /** The stable repair-block marker every retry prompt carries at most once. */
 const REPAIR_MARKER = "Allowed values —";
 
-test("user keeps Goal evidence authoritative | Given a Jev semantic prior | When bounded supervisor input is built | Then the probabilities are advisory and visible to the LLM supervisor", () => {
+test("user keeps Goal evidence authoritative | Given open todo hints without a prior judge | When bounded supervisor input is built | Then open todos and runtime state remain structured without semantic_prior", () => {
   const input = buildSupervisorInput({
     ledger: deriveGoalLedger({
       objective: "finish release",
@@ -40,24 +40,16 @@ test("user keeps Goal evidence authoritative | Given a Jev semantic prior | When
       now: 10_000,
     }),
     runtime: { generation_settled: true, browser_online: true },
-    semanticPrior: {
-      ok: true,
-      probabilities: {
-        can_continue: 0.22,
-        needs_human: 0.08,
-        waiting_external: 0.91,
-        task_completed: 0.11,
-        needs_handoff: 0.05,
-      },
-    },
     boundary: { boundary: "turn_settled", reason: "assistant_settled" },
     now: 10_000,
   });
-  const prior = input.sections.find((section) => section.name === "semantic_prior");
-  assert.ok(prior);
-  assert.match(prior.body, /source=jev/);
-  assert.match(prior.body, /advisory_only=true/);
-  assert.match(prior.body, /waiting_external=0\.910/);
+  assert.equal(
+    input.sections.find((section) => section.name === "semantic_prior"),
+    undefined,
+  );
+  const open = input.sections.find((section) => section.name === "open_todos");
+  assert.ok(open);
+  assert.match(open.body, /verify CI/);
 });
 
 // Real domain fakes: nothing is mocked except the provider transport itself.

@@ -390,15 +390,15 @@ ok(wakeSource.includes("maybeRecoverExplicitChatGptFailure")
     && wakeSource.includes('requiredApps: currentHerdrRequiredApps()')
     && wakeSource.includes("(assistantChanged || curLen > lastAsstLen)"),
   "ChatGPT explicit transport failures stop faking progress and use one bounded reload followed by at most one safe Continue");
-const semanticAutoStart = backgroundSource.indexOf("const jevConfigured = semanticCapabilities.evaluate_available;");
+const semanticAutoStart = backgroundSource.indexOf("const llmConfigured = semanticCapabilities.chat_available;");
 const semanticAutoEnd = backgroundSource.indexOf("function paceIntervalSec()", semanticAutoStart);
 const semanticAutoSource = backgroundSource.slice(semanticAutoStart, semanticAutoEnd);
 ok(semanticAutoStart >= 0
-    && semanticAutoSource.indexOf("if (jevConfigured)") >= 0
-    && semanticAutoSource.indexOf("if (llmConfigured)") > semanticAutoSource.indexOf("if (jevConfigured)")
+    && semanticAutoSource.indexOf("if (llmConfigured)") >= 0
     && semanticAutoSource.lastIndexOf("autoContinueWithoutLlm") > semanticAutoSource.indexOf("if (llmConfigured)")
+    && !semanticAutoSource.includes("jevConfigured")
     && !semanticAutoSource.includes("assistant_pending_override"),
-  "Auto semantic order is Jev then LLM then deterministic script fallback with no regex override");
+  "Auto semantic order is LLM then deterministic script fallback with no regex override");
 ok(backgroundSource.includes("autoContinueWithoutLlm")
     && backgroundSource.includes('status: "auto_continue_fallback_nudge"')
     && backgroundSource.includes("shouldAutoContinueWithoutLlm"),
@@ -2040,7 +2040,7 @@ const providerCredentialReferencesAreMigrationOnly = retiredProviderCredentialRe
   || /^\s*"(?:llmJudgeApiKey|jevJudgeApiKey)",?\s*$/.test(line)
 );
 ok(backgroundSource.includes("/extension/semantic/chat")
-    && backgroundSource.includes("/extension/semantic/evaluate")
+    && !backgroundSource.includes("/extension/semantic/evaluate")
     && providerCredentialReferencesAreMigrationOnly,
   "browser semantic judges use Runtime IPC and keep provider credentials out of the extension");
 ok(buildLlmJudgeUserMessage({ assistantText: "hello" }).includes("hello"), "built-in judge prompt fills content");

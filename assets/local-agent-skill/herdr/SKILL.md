@@ -326,7 +326,7 @@ The namespace is strictly read-only and local-loopback-only: registered endpoint
 ### 6. Cross-runtime addressing and pointer to `herdr-mcp` skill
 
 - Keep runtime targets explicit: use `core:<terminal>` (for `herdr-mcp agent dispatch/inbox/status/ack`) or `<t>` (for `hc` / `herdr_mcp.core.*`), and `tui:<pane_id|agent>` or `<pane_id>` (for `herdr` / TUI dispatch). Never guess bare IDs across runtimes or silently fall back.
-- For **Continuity**, **Work Memory**, **WebChat / ChatGPT**, and **BrowserPage / Jev** workflows, load the companion `herdr-mcp` skill (`~/.agents/skills/herdr-mcp/SKILL.md`) instead of duplicating those procedures here.
+- For **Continuity**, **Work Memory**, **WebChat / ChatGPT**, and **BrowserPage** workflows, load the companion `herdr-mcp` skill (`~/.agents/skills/herdr-mcp/SKILL.md`) instead of duplicating those procedures here.
 
 ## Safety and coordination rules
 

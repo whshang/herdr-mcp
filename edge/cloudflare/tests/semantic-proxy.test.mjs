@@ -2,7 +2,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  SEMANTIC_MAX_REQUEST_BYTES,
   handleSemanticProxy,
   projectSemanticUsage,
   sanitizeSemanticModel,
@@ -41,8 +40,8 @@ function makeEnv(routes) {
   };
 }
 
-function evaluateRequest(body, secret = DEVICE_SECRET) {
-  return new Request("https://edge.example/semantic/systemone", {
+function chatRequest(body, secret = DEVICE_SECRET) {
+  return new Request("https://edge.example/semantic/chat", {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -63,30 +62,23 @@ function statusRequest() {
   });
 }
 
-function route(name, model = "jev-2026-05-01", extra = {}) {
+function route(name, model = "chat-2026-05-01", extra = {}) {
   return {
     name,
-    protocol: "decision",
-    url: `https://${name}.example/systemone`,
+    protocol: "openai-chat",
+    url: `https://${name}.example/v1/chat/completions`,
     model,
     api_key: `secret-for-${name}`,
     ...extra,
   };
 }
 
-const QUESTIONS = {
-  useful: {
-    type: "noul",
-    instructions: "Is this useful?",
-    criteria: { true: "Useful", false: "Not useful" },
-  },
-};
-const BODY = { state: "Choose a useful route.", questions: QUESTIONS };
+const BODY = { messages: [{ role: "user", content: "Choose a useful route." }] };
 
-function providerAnswer(model = "jev-2026-05-01") {
+function providerAnswer(model = "chat-2026-05-01") {
   return new Response(JSON.stringify({
     model,
-    answers: { useful: { type: "noul", noul: 0.92 } },
+    choices: [{ message: { content: "continue" } }],
     usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 },
   }), { status: 200, headers: { "content-type": "application/json" } });
 }
@@ -101,7 +93,7 @@ async function withFetch(implementation, run) {
   }
 }
 
-test("user spreads semantic load | Given three eligible routes | When evaluations run a full cycle | Then each route serves once and the cycle repeats", async () => {
+test("user spreads semantic load | Given three eligible routes | When chat requests run a full cycle | Then each route serves once and the cycle repeats", async () => {
   const env = makeEnv([route("rr-a"), route("rr-b"), route("rr-c")]);
   const calls = [];
   await withFetch(async (input) => {
@@ -109,9 +101,9 @@ test("user spreads semantic load | Given three eligible routes | When evaluation
     return providerAnswer();
   }, async () => {
     for (let index = 0; index < 4; index += 1) {
-      const response = await handleSemanticProxy(evaluateRequest(BODY), env);
+      const response = await handleSemanticProxy(chatRequest(BODY), env);
       assert.equal(response.status, 200);
-      assert.equal((await response.json()).answers.useful.noul, 0.92);
+      assert.equal((await response.json()).content, "continue");
     }
   });
   assert.equal(calls.length, 4);
@@ -119,7 +111,7 @@ test("user spreads semantic load | Given three eligible routes | When evaluation
   assert.equal(calls[3], calls[0]);
 });
 
-test("user fails over past a rate-limited route | Given a 429 route and a healthy route | When evaluation runs twice | Then the second route answers and the throttled route stays in cooldown", async () => {
+test("user fails over past a rate-limited route | Given a 429 route and a healthy route | When chat runs twice | Then the second route answers and the throttled route stays in cooldown", async () => {
   const env = makeEnv([route("throttled-a"), route("healthy-b")]);
   const calls = [];
   await withFetch(async (input) => {
@@ -129,11 +121,11 @@ test("user fails over past a rate-limited route | Given a 429 route and a health
       ? new Response(JSON.stringify({ error: "rate limited" }), { status: 429 })
       : providerAnswer();
   }, async () => {
-    const first = await handleSemanticProxy(evaluateRequest(BODY), env);
+    const first = await handleSemanticProxy(chatRequest(BODY), env);
     assert.equal(first.status, 200);
-    assert.equal((await first.json()).answers.useful.noul, 0.92);
+    assert.equal((await first.json()).content, "continue");
 
-    const second = await handleSemanticProxy(evaluateRequest(BODY), env);
+    const second = await handleSemanticProxy(chatRequest(BODY), env);
     assert.equal(second.status, 200);
   });
   const throttledCalls = calls.filter((url) => url.includes("throttled-a")).length;
@@ -158,9 +150,9 @@ test("user gets progressive backoff | Given consecutive retryable failures | Whe
     calls.push("attempt");
     return new Response(JSON.stringify({ error: "boom" }), { status: 500 });
   }, async () => {
-    const first = await handleSemanticProxy(evaluateRequest(BODY), env);
+    const first = await handleSemanticProxy(chatRequest(BODY), env);
     assert.equal(first.status, 502);
-    const second = await handleSemanticProxy(evaluateRequest(BODY), env);
+    const second = await handleSemanticProxy(chatRequest(BODY), env);
     assert.equal(second.status, 502);
     assert.equal((await second.json()).code, "semantic_provider_unavailable");
   });
@@ -177,16 +169,16 @@ test("user keeps credential failures in a long cooldown | Given a route that ret
       calls += 1;
       return new Response(JSON.stringify({ error: "x" }), { status });
     }, async () => {
-      await handleSemanticProxy(evaluateRequest(BODY), env);
-      await handleSemanticProxy(evaluateRequest(BODY), env);
+      await handleSemanticProxy(chatRequest(BODY), env);
+      await handleSemanticProxy(chatRequest(BODY), env);
     });
     assert.equal(calls, 1, `${name} must be attempted once then cooled down`);
   }
 });
 
-test("user never exceeds a route rate budget | Given a route with a token budget below one request | When evaluation runs | Then the pool skips it without cooling it down", async () => {
+test("user never exceeds a route rate budget | Given a route with a token budget below one request | When chat runs | Then the pool skips it without cooling it down", async () => {
   const env = makeEnv([
-    route("tiny-budget", "jev-2026-05-01", { max_tokens_per_second: 1 }),
+    route("tiny-budget", "chat-2026-05-01", { max_tokens_per_second: 1 }),
     route("normal-budget"),
   ]);
   const calls = [];
@@ -196,7 +188,7 @@ test("user never exceeds a route rate budget | Given a route with a token budget
     return providerAnswer();
   }, async () => {
     for (let index = 0; index < 2; index += 1) {
-      const response = await handleSemanticProxy(evaluateRequest(BODY), env);
+      const response = await handleSemanticProxy(chatRequest(BODY), env);
       assert.equal(response.status, 200);
     }
   });
@@ -205,10 +197,10 @@ test("user never exceeds a route rate budget | Given a route with a token budget
 
   // With only the over-budget route the failure is the local budget code, not a
   // provider cooldown: the route is attempted and skipped repeatedly.
-  const solo = makeEnv([route("solo-tiny-budget", "jev-2026-05-01", { max_tokens_per_second: 1 })]);
+  const solo = makeEnv([route("solo-tiny-budget", "chat-2026-05-01", { max_tokens_per_second: 1 })]);
   await withFetch(async () => providerAnswer(), async () => {
     for (let index = 0; index < 2; index += 1) {
-      const response = await handleSemanticProxy(evaluateRequest(BODY), solo);
+      const response = await handleSemanticProxy(chatRequest(BODY), solo);
       assert.equal(response.status, 502);
       assert.equal((await response.json()).code, "semantic_route_rate_limited");
     }
@@ -223,11 +215,11 @@ test("user keeps old semantic secrets working | Given a secret without budget fi
   assert.equal(legacyPayload.ok, true);
   assert.deepEqual(
     legacyPayload.routes.map(({ name, model, pinned }) => ({ name, model, pinned })),
-    [{ name: "legacy-route", model: "jev-2026-05-01", pinned: true }],
+    [{ name: "legacy-route", model: "chat-2026-05-01", pinned: true }],
   );
 
   const budgeted = makeEnv([
-    route("budgeted-route", "jev-2026-05-01", {
+    route("budgeted-route", "chat-2026-05-01", {
       max_requests_per_second: 10,
       max_tokens_per_second: 2_000,
     }),
@@ -242,7 +234,7 @@ test("user keeps old semantic secrets working | Given a secret without budget fi
     { max_tokens_per_second: "1000" },
     { max_tokens_per_second: -5 },
   ]) {
-    const env = makeEnv([route("invalid-budget-route", "jev-2026-05-01", invalid)]);
+    const env = makeEnv([route("invalid-budget-route", "chat-2026-05-01", invalid)]);
     const response = await handleSemanticProxy(statusRequest(), env);
     assert.equal(response.status, 503, JSON.stringify(invalid));
     assert.equal((await response.json()).code, "semantic_provider_misconfigured");
@@ -266,13 +258,13 @@ test("user never sees a provider key | Given route credentials used for success,
   const responses = [];
   try {
     await withFetch(async () => providerAnswer(), async () => {
-      const ok = await handleSemanticProxy(evaluateRequest(BODY), env);
+      const ok = await handleSemanticProxy(chatRequest(BODY), env);
       responses.push(await ok.text());
       const status = await handleSemanticProxy(statusRequest(), env);
       responses.push(await status.text());
     });
     await withFetch(async () => new Response("nope", { status: 500 }), async () => {
-      const failed = await handleSemanticProxy(evaluateRequest(BODY), env);
+      const failed = await handleSemanticProxy(chatRequest(BODY), env);
       responses.push(await failed.text());
     });
   } finally {
@@ -283,21 +275,21 @@ test("user never sees a provider key | Given route credentials used for success,
   assert.equal(JSON.stringify(responses).includes(key), false);
   assert.equal(logged.join("\n").includes(key), false);
   // The success line still records route, requested/returned model, and usage.
-  const success = logged.find((line) => line.includes("semantic_evaluate"));
+  const success = logged.find((line) => line.includes("semantic_chat"));
   assert.ok(success, logged.join("\n"));
   const parsed = JSON.parse(success);
   assert.equal(parsed.route, "log-safe");
-  assert.equal(parsed.requested_model, "jev-2026-05-01");
-  assert.equal(parsed.returned_model, "jev-2026-05-01");
+  assert.equal(parsed.requested_model, "chat-2026-05-01");
+  assert.equal(parsed.returned_model, "chat-2026-05-01");
   assert.equal(parsed.usage.total_tokens, 15);
 });
 
 test("user sees model pinning per route | Given floating and versioned models | When status is requested | Then each route reports pinned without rejecting the route", async () => {
   const env = makeEnv([
-    route("floating-latest", "jev-latest"),
-    route("floating-alias", "JEV-LATEST"),
-    route("no-digit", "jev"),
-    route("pinned-date", "jev-2026-05-01"),
+    route("floating-latest", "gpt-latest"),
+    route("floating-alias", "GPT-LATEST"),
+    route("no-digit", "gpt"),
+    route("pinned-date", "chat-2026-05-01"),
   ]);
   const response = await handleSemanticProxy(statusRequest(), env);
   assert.equal(response.status, 200);
@@ -312,53 +304,17 @@ test("user sees model pinning per route | Given floating and versioned models | 
       { name: "pinned-date", pinned: true },
     ],
   );
-  assert.equal(semanticModelPinned("jev-2026-05-01"), true);
-  assert.equal(semanticModelPinned("jev-latest"), false);
+  assert.equal(semanticModelPinned("chat-2026-05-01"), true);
+  assert.equal(semanticModelPinned("gpt-latest"), false);
   assert.equal(semanticModelPinned("latest"), false);
-  assert.equal(semanticModelPinned("jev"), false);
+  assert.equal(semanticModelPinned("gpt"), false);
 });
 
-test("user is protected from oversized batches | Given a state past the batch guard | When evaluation is requested | Then the proxy rejects it with a stable 413 code", async () => {
-  const env = makeEnv([route("state-guard")]);
-  let calls = 0;
-  await withFetch(async () => {
-    calls += 1;
-    return providerAnswer();
-  }, async () => {
-    const tooLarge = await handleSemanticProxy(
-      evaluateRequest({ state: "x".repeat(70_000), questions: QUESTIONS }),
-      env,
-    );
-    assert.equal(tooLarge.status, 413);
-    assert.equal((await tooLarge.json()).code, "semantic_state_too_large");
-
-    // The per-question guard rejects a state that is small in total but large
-    // next to the longest question.
-    const longQuestion = {
-      useful: {
-        type: "noul",
-        instructions: "Is this useful?",
-        criteria: { true: "y".repeat(33_000), false: "Not useful" },
-      },
-    };
-    const tooLargeForQuestion = await handleSemanticProxy(
-      evaluateRequest({ state: "z".repeat(1_000), questions: longQuestion }),
-      env,
-    );
-    assert.equal(tooLargeForQuestion.status, 413);
-    assert.equal((await tooLargeForQuestion.json()).code, "semantic_state_too_large");
-
-    const accepted = await handleSemanticProxy(evaluateRequest(BODY), env);
-    assert.equal(accepted.status, 200);
-  });
-  assert.equal(calls, 1);
-});
-
-test("user still reaches a healthy route behind over-budget routes | Given three routes whose token budget cannot fit one request and one healthy route | When evaluation runs | Then every call is answered by the healthy route and the skipped routes are never called", async () => {
+test("user still reaches a healthy route behind over-budget routes | Given three routes whose token budget cannot fit one request and one healthy route | When chat runs | Then every call is answered by the healthy route and the skipped routes are never called", async () => {
   const env = makeEnv([
-    route("skip-budget-a", "jev-2026-05-01", { max_tokens_per_second: 1 }),
-    route("skip-budget-b", "jev-2026-05-01", { max_tokens_per_second: 1 }),
-    route("skip-budget-c", "jev-2026-05-01", { max_tokens_per_second: 1 }),
+    route("skip-budget-a", "chat-2026-05-01", { max_tokens_per_second: 1 }),
+    route("skip-budget-b", "chat-2026-05-01", { max_tokens_per_second: 1 }),
+    route("skip-budget-c", "chat-2026-05-01", { max_tokens_per_second: 1 }),
     route("skip-budget-healthy"),
   ]);
   const calls = [];
@@ -370,15 +326,15 @@ test("user still reaches a healthy route behind over-budget routes | Given three
     // every start position: a budget skip must not consume one of the three
     // attempt-limit attempts from any of them.
     for (let round = 0; round < 4; round += 1) {
-      const response = await handleSemanticProxy(evaluateRequest(BODY), env);
+      const response = await handleSemanticProxy(chatRequest(BODY), env);
       assert.equal(response.status, 200);
-      assert.equal((await response.json()).answers.useful.noul, 0.92);
+      assert.equal((await response.json()).content, "continue");
     }
   });
   assert.equal(calls.length, 4);
   assert.deepEqual(
     new Set(calls),
-    new Set(["https://skip-budget-healthy.example/systemone"]),
+    new Set(["https://skip-budget-healthy.example/v1/chat/completions"]),
     "only the healthy route may be called",
   );
 });
@@ -408,8 +364,8 @@ test("user keeps a long cooldown when failures complete out of order | Given a c
   }, async () => {
     // Two requests are in flight on the same route before either failure is
     // recorded, so their completions can arrive in either order.
-    const firstRequest = handleSemanticProxy(evaluateRequest(BODY), env);
-    const secondRequest = handleSemanticProxy(evaluateRequest(BODY), env);
+    const firstRequest = handleSemanticProxy(chatRequest(BODY), env);
+    const secondRequest = handleSemanticProxy(chatRequest(BODY), env);
     await bothInFlight;
 
     // The credential failure lands first and earns the fixed 300s cooldown.
@@ -431,25 +387,7 @@ test("user keeps a long cooldown when failures complete out of order | Given a c
   assert.equal(calls, 2);
 });
 
-test("user is not rejected for astral characters in state | Given a state of 17,000 emoji | When evaluation is requested | Then the batch guard counts code points and accepts it", async () => {
-  const env = makeEnv([route("unicode-guard")]);
-  const state = "😀".repeat(17_000);
-  // 34,000 UTF-16 code units would trip the 32k guard; 17,000 code points (what
-  // the local runtime counts) does not.
-  assert.equal(state.length, 34_000);
-  let calls = 0;
-  await withFetch(async () => {
-    calls += 1;
-    return providerAnswer();
-  }, async () => {
-    const response = await handleSemanticProxy(evaluateRequest({ state, questions: QUESTIONS }), env);
-    assert.equal(response.status, 200);
-    assert.equal((await response.json()).answers.useful.noul, 0.92);
-  });
-  assert.equal(calls, 1);
-});
-
-test("user never sees a credential echoed back through provider usage or model | Given a route key echoed in usage and model | When evaluation runs | Then logs, status, and the response report the configured model and only numeric token counts", async () => {
+test("user never sees a credential echoed back through provider usage or model | Given a route key echoed in usage and model | When chat runs | Then logs, status, and the response report the configured model and only numeric token counts", async () => {
   const env = makeEnv([route("echo-safe")]);
   const key = "secret-for-echo-safe";
   const logged = [];
@@ -459,7 +397,7 @@ test("user never sees a credential echoed back through provider usage or model |
   try {
     await withFetch(async () => new Response(JSON.stringify({
       model: key,
-      answers: { useful: { type: "noul", noul: 0.92 } },
+      choices: [{ message: { content: "continue" } }],
       usage: {
         prompt_tokens: 5,
         completion_tokens: 2,
@@ -468,7 +406,7 @@ test("user never sees a credential echoed back through provider usage or model |
         nested: { x: key },
       },
     }), { status: 200, headers: { "content-type": "application/json" } }), async () => {
-      const response = await handleSemanticProxy(evaluateRequest(BODY), env);
+      const response = await handleSemanticProxy(chatRequest(BODY), env);
       assert.equal(response.status, 200);
       responseText = await response.text();
     });
@@ -482,15 +420,15 @@ test("user never sees a credential echoed back through provider usage or model |
   // The credential-carrying model falls back to the configured route model and
   // only allowlisted numeric token counts survive the usage projection.
   const payload = JSON.parse(responseText);
-  assert.equal(payload.model, "jev-2026-05-01");
+  assert.equal(payload.model, "chat-2026-05-01");
   assert.deepEqual(payload.usage, { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 });
   assert.equal(responseText.includes(key), false);
 
-  const success = logged.find((line) => line.includes("semantic_evaluate"));
+  const success = logged.find((line) => line.includes("semantic_chat"));
   assert.ok(success, logged.join("\n"));
   const parsed = JSON.parse(success);
   assert.equal(parsed.route, "echo-safe");
-  assert.equal(parsed.returned_model, "jev-2026-05-01");
+  assert.equal(parsed.returned_model, "chat-2026-05-01");
   assert.deepEqual(parsed.usage, { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 });
   assert.equal(logged.join("\n").includes(key), false);
 
@@ -503,12 +441,12 @@ test("user never sees a credential echoed back through provider usage or model |
   assert.equal(projectSemanticUsage({ prompt_tokens: -1, total_tokens: 2.5 }), null);
   assert.equal(sanitizeSemanticModel(key, key), null);
   assert.equal(sanitizeSemanticModel("!!!", key), null);
-  assert.equal(sanitizeSemanticModel("jev-2026-05-01", key), "jev-2026-05-01");
-  assert.equal(sanitizeSemanticModel(`jev ${"x".repeat(200)}`, key).length, 128);
+  assert.equal(sanitizeSemanticModel("chat-2026-05-01", key), "chat-2026-05-01");
+  assert.equal(sanitizeSemanticModel(`chat ${"x".repeat(200)}`, key).length, 128);
 });
 
-test("user always receives a non-empty model name | Given a provider model that sanitizes away or echoes the route key | When evaluation runs | Then the response and log report the configured model and never the key", async () => {
-  const env = makeEnv([route("fallback-model", "jev-2026-05-01")]);
+test("user always receives a non-empty model name | Given a provider model that sanitizes away or echoes the route key | When chat runs | Then the response and log report the configured model and never the key", async () => {
+  const env = makeEnv([route("fallback-model", "chat-2026-05-01")]);
   const key = "secret-for-fallback-model";
   const logged = [];
   const originalLog = console.log;
@@ -517,14 +455,14 @@ test("user always receives a non-empty model name | Given a provider model that 
     for (const providerModel of ["!!!", key]) {
       await withFetch(async () => new Response(JSON.stringify({
         model: providerModel,
-        answers: { useful: { type: "noul", noul: 0.92 } },
+        choices: [{ message: { content: "continue" } }],
       }), { status: 200, headers: { "content-type": "application/json" } }), async () => {
-        const response = await handleSemanticProxy(evaluateRequest(BODY), env);
+        const response = await handleSemanticProxy(chatRequest(BODY), env);
         assert.equal(response.status, 200);
         const text = await response.text();
         const payload = JSON.parse(text);
         // Never null (released runtimes require a string) and never the key.
-        assert.equal(payload.model, "jev-2026-05-01");
+        assert.equal(payload.model, "chat-2026-05-01");
         assert.equal(text.includes(key), false);
       });
     }
@@ -533,32 +471,47 @@ test("user always receives a non-empty model name | Given a provider model that 
   }
 
   const models = logged
-    .filter((line) => line.includes("semantic_evaluate"))
+    .filter((line) => line.includes("semantic_chat"))
     .map((line) => JSON.parse(line).returned_model);
   assert.equal(models.length, 2, logged.join("\n"));
-  assert.deepEqual(models, ["jev-2026-05-01", "jev-2026-05-01"]);
+  assert.deepEqual(models, ["chat-2026-05-01", "chat-2026-05-01"]);
   assert.equal(logged.join("\n").includes(key), false);
 });
 
-test("user is accepted at the runtime request byte budget | Given an evaluate body at the 88 KiB runtime budget | When the proxy receives it | Then it is answered instead of rejected with 413", async () => {
-  const env = makeEnv([route("byte-budget")]);
-  // One emoji is four UTF-8 bytes but one code point: the state fills the byte
-  // budget without touching the character guard.
-  const state = "😀".repeat(Math.floor((SEMANTIC_MAX_REQUEST_BYTES - 512) / 4));
-  const body = { state, questions: QUESTIONS };
-  const bodyBytes = Buffer.byteLength(JSON.stringify(body));
-  assert.ok(bodyBytes <= SEMANTIC_MAX_REQUEST_BYTES, `${bodyBytes} bytes`);
-  assert.ok(bodyBytes > SEMANTIC_MAX_REQUEST_BYTES - 1024, `${bodyBytes} bytes`);
+test("user skips retired decision routes safely | Given legacy decision routes alongside an openai-chat route | When status or chat runs | Then retired routes are reported and chat still succeeds", async () => {
+  const env = makeEnv([
+    { name: "legacy-jev", protocol: "decision", url: "https://legacy.example/v1", model: "legacy-a", api_key: "k1" },
+    { name: "legacy-vercel", protocol: "decision-vercel", url: "https://vercel.example/v1", model: "legacy-b", api_key: "k2" },
+    route("chat-ok"),
+  ]);
+  const status = await handleSemanticProxy(statusRequest(), env);
+  assert.equal(status.status, 200);
+  const statusPayload = await status.json();
+  assert.equal(statusPayload.ok, true);
+  assert.equal(statusPayload.available, true);
+  assert.equal(statusPayload.evaluate_available, false);
+  assert.equal(statusPayload.chat_available, true);
+  assert.deepEqual(statusPayload.retired_routes, [
+    { name: "legacy-jev", protocol: "decision" },
+    { name: "legacy-vercel", protocol: "decision-vercel" },
+  ]);
+  assert.equal(statusPayload.routes.length, 1);
+  assert.equal(statusPayload.routes[0].name, "chat-ok");
 
-  let calls = 0;
-  await withFetch(async () => {
-    calls += 1;
-    return providerAnswer();
-  }, async () => {
-    const response = await handleSemanticProxy(evaluateRequest(body), env);
-    assert.notEqual(response.status, 413);
+  await withFetch(async () => providerAnswer(), async () => {
+    const response = await handleSemanticProxy(chatRequest(BODY), env);
     assert.equal(response.status, 200);
-    assert.equal((await response.json()).answers.useful.noul, 0.92);
+    assert.equal((await response.json()).content, "continue");
   });
-  assert.equal(calls, 1);
+
+  const retiredOnly = makeEnv([
+    { name: "legacy-only", protocol: "decision", url: "https://legacy.example/v1", model: "legacy-a", api_key: "k1" },
+  ]);
+  const retiredOnlyStatus = await handleSemanticProxy(statusRequest(), retiredOnly);
+  assert.equal(retiredOnlyStatus.status, 200);
+  const retiredOnlyPayload = await retiredOnlyStatus.json();
+  assert.equal(retiredOnlyPayload.available, false);
+  assert.equal(retiredOnlyPayload.chat_available, false);
+  assert.equal(retiredOnlyPayload.evaluate_available, false);
+  assert.deepEqual(retiredOnlyPayload.retired_routes, [{ name: "legacy-only", protocol: "decision" }]);
 });

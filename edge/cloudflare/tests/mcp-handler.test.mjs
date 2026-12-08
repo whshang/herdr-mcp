@@ -2485,7 +2485,7 @@ test("user relies on page-scoped grant forwarding | Given the runtime dispatch t
   const mcp = readFileSync(new URL("mcp.rs", srcDir), "utf8");
   const consumers = [...mcp.matchAll(/method == ([A-Z0-9_]+_METHOD)\s*\{[^}]*?context\.caller_page_assist_grants/g)]
     .map((m) => constants.get(m[1]) ?? m[1]);
-  assert.ok(consumers.length >= 7, `found runtime Page Assist consumers: ${consumers.join(",")}`);
+  assert.ok(consumers.length >= 6, `found runtime Page Assist consumers: ${consumers.join(",")}`);
   for (const method of consumers) {
     assert.ok(PAGE_SCOPED_LOCAL_METHODS.includes(method), `${method} must be in PAGE_SCOPED_LOCAL_METHODS`);
   }
@@ -2540,7 +2540,7 @@ function pageScopedMethodParams() {
 
 test("user calls every page-scoped method | Given Page Assist grants on two enrolled devices | When the call is routed to one device | Then only that device's grant is forwarded and the other device's endpoint never is", async () => {
   const { PAGE_SCOPED_LOCAL_METHODS } = await import("../dist/page-scoped-methods.js");
-  assert.ok(PAGE_SCOPED_LOCAL_METHODS.length >= 9, "the page-scoped forwarding list is covered in full");
+  assert.ok(PAGE_SCOPED_LOCAL_METHODS.length >= 8, "the page-scoped forwarding list is covered in full");
 
   for (const method of PAGE_SCOPED_LOCAL_METHODS) {
     for (const [device, granted, other] of [

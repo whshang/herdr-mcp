@@ -174,9 +174,9 @@ async function pair(env, name) {
   return consume.json();
 }
 
-test("user keeps Worker semantic credentials at Edge | Given an enrolled device and Worker-wide route pool | When semantic evaluation is requested | Then authentication is required and credentials never return", async () => {
+test("user retires legacy decision proxy cleanly | Given an enrolled device and legacy or unconfigured semantic routes | When /semantic/systemone or /semantic/status is called | Then /semantic/systemone returns 404 and retired routes never trigger misconfiguration", async () => {
   const routes = [{
-    name: "edge_fast",
+    name: "edge_legacy",
     protocol: "decision",
     url: "https://api.typesafe.ai/v1/systemone",
     model: "jev-edge",
@@ -186,22 +186,13 @@ test("user keeps Worker semantic credentials at Edge | Given an enrolled device 
     HERDR_SEMANTIC_ROUTES: JSON.stringify(routes),
   });
   const paired = await pair(h.env, "semantic-edge");
-  const body = {
-    state: "The task edits Rust code.",
-    questions: {
-      edit: {
-        type: "noul",
-        instructions: "Does this task require source edits?",
-        criteria: { true: "Source edits required", false: "No source edits required" },
-      },
-    },
-  };
+  const body = { messages: [{ role: "user", content: "hello" }] };
 
-  const denied = await worker.fetch(
-    postAsWorkstation("/semantic/systemone", body, paired.workstation_id, "wrong-device-secret"),
+  const retiredEndpoint = await worker.fetch(
+    postAsWorkstation("/semantic/systemone", body, paired.workstation_id, paired.device_secret),
     h.env,
   );
-  assert.equal(denied.status, 401);
+  assert.equal(retiredEndpoint.status, 404);
 
   const status = await worker.fetch(
     get("/semantic/status", paired.device_secret, paired.workstation_id),
@@ -210,14 +201,13 @@ test("user keeps Worker semantic credentials at Edge | Given an enrolled device 
   assert.equal(status.status, 200);
   assert.deepEqual(await status.json(), {
     ok: true,
-    available: true,
-    evaluate_available: true,
+    available: false,
+    evaluate_available: false,
     chat_available: false,
-    routes: [{
-      name: "edge_fast",
+    routes: [],
+    retired_routes: [{
+      name: "edge_legacy",
       protocol: "decision",
-      model: "jev-edge",
-      pinned: false,
     }],
   });
 
@@ -233,54 +223,22 @@ test("user keeps Worker semantic credentials at Edge | Given an enrolled device 
     chat_available: false,
     routes: [],
   });
-
-  const originalFetch = globalThis.fetch;
-  let upstreamAuthorization = "";
-  let upstreamBody = null;
-  globalThis.fetch = async (input, init = {}) => {
-    const url = input instanceof Request ? input.url : String(input);
-    assert.equal(url, "https://api.typesafe.ai/v1/systemone");
-    upstreamAuthorization = new Headers(init.headers).get("authorization") ?? "";
-    upstreamBody = JSON.parse(String(init.body));
-    return new Response(JSON.stringify({
-      model: "jev-edge",
-      answers: { edit: { type: "noul", noul: 0.94 } },
-    }), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-  };
-
-  try {
-    const response = await worker.fetch(
-      postAsWorkstation("/semantic/systemone", body, paired.workstation_id, paired.device_secret),
-      h.env,
-    );
-    assert.equal(response.status, 200);
-    const payload = await response.json();
-    assert.equal(payload.answers.edit.noul, 0.94);
-    assert.equal(upstreamAuthorization, "Bearer edge-typesafe-secret");
-    assert.equal(upstreamBody.model, "jev-edge");
-    assert.equal(JSON.stringify(payload).includes("edge-typesafe-secret"), false);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
 });
 
-test("user keeps semantic failover bounded | Given two independent route credentials and a rate-limited first route | When semantic evaluation runs | Then the next route succeeds without leaking either secret", async () => {
+test("user keeps semantic failover bounded | Given two independent openai-chat credentials and a rate-limited first route | When semantic chat runs | Then the next route succeeds without leaking either secret", async () => {
   const routes = [
     {
-      name: "direct-a",
-      protocol: "decision",
-      url: "https://typesafe.example/systemone",
-      model: "jev-a",
+      name: "chat-a",
+      protocol: "openai-chat",
+      url: "https://chat-a.example/v1/chat/completions",
+      model: "chat-a-model",
       api_key: "route-secret-a",
     },
     {
-      name: "openrouter-b",
-      protocol: "decision",
-      url: "https://openrouter.example/api/alpha/decisions",
-      model: "~typesafe/jev-latest",
+      name: "chat-b",
+      protocol: "openai-chat",
+      url: "https://chat-b.example/v1/chat/completions",
+      model: "chat-b-model",
       api_key: "route-secret-b",
     },
   ];
@@ -288,16 +246,7 @@ test("user keeps semantic failover bounded | Given two independent route credent
     HERDR_SEMANTIC_ROUTES: JSON.stringify(routes),
   });
   const paired = await pair(h.env, "semantic-routes");
-  const body = {
-    state: "Choose a useful route.",
-    questions: {
-      useful: {
-        type: "noul",
-        instructions: "Is this useful?",
-        criteria: { true: "Useful", false: "Not useful" },
-      },
-    },
-  };
+  const body = { messages: [{ role: "user", content: "continue?" }] };
 
   const status = await worker.fetch(
     get("/semantic/status", paired.device_secret, paired.workstation_id),
@@ -306,6 +255,8 @@ test("user keeps semantic failover bounded | Given two independent route credent
   assert.equal(status.status, 200);
   const statusPayload = await status.json();
   assert.equal(statusPayload.available, true);
+  assert.equal(statusPayload.evaluate_available, false);
+  assert.equal(statusPayload.chat_available, true);
   assert.deepEqual(
     statusPayload.routes.map(({ name, protocol, model }) => ({ name, protocol, model })),
     routes.map(({ name, protocol, model }) => ({ name, protocol, model })),
@@ -323,8 +274,8 @@ test("user keeps semantic failover bounded | Given two independent route credent
       return new Response(JSON.stringify({ error: "rate limited" }), { status: 429 });
     }
     return new Response(JSON.stringify({
-      model: "jev-fallback",
-      answers: { useful: { type: "noul", noul: 0.92 } },
+      model: "chat-fallback",
+      choices: [{ message: { content: "continue" } }],
     }), {
       status: 200,
       headers: { "content-type": "application/json" },
@@ -333,12 +284,12 @@ test("user keeps semantic failover bounded | Given two independent route credent
 
   try {
     const response = await worker.fetch(
-      postAsWorkstation("/semantic/systemone", body, paired.workstation_id, paired.device_secret),
+      postAsWorkstation("/semantic/chat", body, paired.workstation_id, paired.device_secret),
       h.env,
     );
     assert.equal(response.status, 200);
     const payload = await response.json();
-    assert.equal(payload.answers.useful.noul, 0.92);
+    assert.equal(payload.content, "continue");
     assert.equal(calls.length, 2);
     assert.notEqual(calls[0].authorization, calls[1].authorization);
     assert.deepEqual(
@@ -481,62 +432,6 @@ test("user tunes semantic chat output | Given a Worker-wide openai-chat route | 
       assert.equal(rejected.status, 400, JSON.stringify(invalid));
     }
     assert.equal(upstreamBodies.length, 3);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test("user receives normalized Vercel evaluation | Given a decision-vercel Jev route | When a Noul question is evaluated | Then boolean wire output is normalized to Noul", async () => {
-  const h = makeEnv({
-    HERDR_SEMANTIC_ROUTES: JSON.stringify([{
-      name: "fast_gateway",
-      protocol: "decision-vercel",
-      url: "https://ai-gateway.vercel.sh/v4/ai/evaluation-model",
-      model: "typesafe-ai/jev",
-      api_key: "vercel-secret",
-    }]),
-  });
-  const paired = await pair(h.env, "semantic-vercel");
-  const body = {
-    state: "The task is complete.",
-    questions: {
-      done: {
-        type: "noul",
-        instructions: "Is the task complete?",
-        criteria: { true: "Complete", false: "Incomplete" },
-      },
-    },
-  };
-
-  const originalFetch = globalThis.fetch;
-  let upstreamHeaders;
-  let upstreamBody;
-  globalThis.fetch = async (_input, init = {}) => {
-    upstreamHeaders = new Headers(init.headers);
-    upstreamBody = JSON.parse(String(init.body));
-    return new Response(JSON.stringify({
-      answers: { done: { type: "boolean", probability: 0.91 } },
-    }), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-  };
-
-  try {
-    const response = await worker.fetch(
-      postAsWorkstation("/semantic/systemone", body, paired.workstation_id, paired.device_secret),
-      h.env,
-    );
-    assert.equal(response.status, 200);
-    const payload = await response.json();
-    assert.equal(upstreamHeaders.get("authorization"), "Bearer vercel-secret");
-    assert.equal(upstreamHeaders.get("ai-evaluation-model-specification-version"), "4");
-    assert.equal(upstreamHeaders.get("ai-model-id"), "typesafe-ai/jev");
-    assert.equal(upstreamBody.questions.done.type, "boolean");
-    assert.deepEqual(payload, {
-      model: "typesafe-ai/jev",
-      answers: { done: { type: "noul", noul: 0.91 } },
-    });
   } finally {
     globalThis.fetch = originalFetch;
   }

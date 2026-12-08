@@ -917,10 +917,6 @@ fn candidate_router(state: AppState) -> Router {
             get(get_extension_semantic_status),
         )
         .route(
-            "/extension/semantic/evaluate",
-            post(post_extension_semantic_evaluate),
-        )
-        .route(
             "/extension/semantic/chat",
             post(post_extension_semantic_chat),
         )
@@ -1179,10 +1175,6 @@ async fn get_extension_semantic_status(State(state): State<AppState>) -> Respons
             &json!({"ok": false, "code": "semantic_task_failed"}),
         ),
     }
-}
-
-async fn post_extension_semantic_evaluate(State(state): State<AppState>, body: Bytes) -> Response {
-    extension_semantic_call(state, body, crate::semantic::extension_evaluate_json).await
 }
 
 async fn post_extension_semantic_chat(State(state): State<AppState>, body: Bytes) -> Response {

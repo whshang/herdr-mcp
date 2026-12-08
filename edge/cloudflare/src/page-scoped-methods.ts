@@ -8,7 +8,6 @@ export const PAGE_SCOPED_LOCAL_METHODS: readonly string[] = Object.freeze([
   "herdr_mcp.page_assist",
   "herdr_mcp.browser_page.lifecycle",
   "herdr_mcp.browser_page.action",
-  "herdr_mcp.browser_page.fast_path",
   "herdr_mcp.bilibili.video.transcript",
   "herdr_mcp.x.search.posts",
   "herdr_mcp.x.thread.read",

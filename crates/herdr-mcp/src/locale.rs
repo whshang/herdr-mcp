@@ -247,7 +247,7 @@ fn general_help(l: Locale) -> String {
     ));
     out.push_str(l.text("", "用户常用命令：\n", "ユーザー向けコマンド：\n"));
     out.push_str(
-        "  herdr-mcp install\n  herdr-mcp status [--verbose]\n  herdr-mcp doctor [--verbose|--json|--local]\n  herdr-mcp semantic <status|setup|remove|decide|choose|score> ...\n  herdr-mcp network repair\n  herdr-mcp permissions <status|setup [--upgrade-broker]|verify>\n  herdr-mcp scan [--json] [--refresh] [--probe]\n  herdr-mcp agent-skill <status|sync>\n  herdr-mcp continuity <search|resume> ...\n  herdr-mcp memory <resume|search> ...\n  herdr-mcp webchat <endpoints|resources|create|send|dispatch-status|archive|handoff> ...\n  herdr-mcp profile check --file <profile.json>\n  herdr-mcp instance list\n  herdr-mcp instance reap <name> --confirm\n  herdr-mcp qualification <lock|unlock|status>\n  herdr-mcp worker bootstrap\n  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]\n  herdr-mcp worker connect <pairing-address> [--name NAME]\n  herdr-mcp worker update\n  herdr-mcp device list\n  herdr-mcp connector list\n  herdr-mcp connector approve <approval-request-id>\n  herdr-mcp connector revoke <connector-id> --confirm\n  herdr-mcp automation create --name NAME --device <device-id-or-unique-name>\n  herdr-mcp automation list\n  herdr-mcp update [check [--manifest URL]|apply [--manifest URL] [--with-worker]|major-apply|major-rollback|cleanup-major-backup [--confirm]|repair|auto|status]\n",
+        "  herdr-mcp install\n  herdr-mcp status [--verbose]\n  herdr-mcp doctor [--verbose|--json|--local]\n  herdr-mcp semantic <status|setup|remove> ...\n  herdr-mcp network repair\n  herdr-mcp permissions <status|setup [--upgrade-broker]|verify>\n  herdr-mcp scan [--json] [--refresh] [--probe]\n  herdr-mcp agent-skill <status|sync>\n  herdr-mcp continuity <search|resume> ...\n  herdr-mcp memory <resume|search> ...\n  herdr-mcp webchat <endpoints|resources|create|send|dispatch-status|archive|handoff> ...\n  herdr-mcp profile check --file <profile.json>\n  herdr-mcp instance list\n  herdr-mcp instance reap <name> --confirm\n  herdr-mcp qualification <lock|unlock|status>\n  herdr-mcp worker bootstrap\n  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]\n  herdr-mcp worker connect <pairing-address> [--name NAME]\n  herdr-mcp worker update\n  herdr-mcp device list\n  herdr-mcp connector list\n  herdr-mcp connector approve <approval-request-id>\n  herdr-mcp connector revoke <connector-id> --confirm\n  herdr-mcp automation create --name NAME --device <device-id-or-unique-name>\n  herdr-mcp automation list\n  herdr-mcp update [check [--manifest URL]|apply [--manifest URL] [--with-worker]|major-apply|major-rollback|cleanup-major-backup [--confirm]|repair|auto|status]\n",
     );
     out.push_str(l.text(
         "  herdr-mcp update cleanup-major-backup [--confirm]  Archive a major-upgrade backup; --confirm relinquishes an active rollback point\n  herdr-mcp update repair  Archive a newer incompatible update store\n",
@@ -278,21 +278,21 @@ fn general_help(l: Locale) -> String {
 
 fn semantic_help(l: Locale) -> String {
     format!(
-        "Herdr MCP — {}\n\n{}\n\n  herdr-mcp semantic status [--json]\n  herdr-mcp semantic setup [--name NAME] [--protocol decision|decision-vercel|openai-chat] [--url URL] [--model MODEL]\n  herdr-mcp semantic remove <route-name>\n  herdr-mcp semantic decide --state TEXT --question TEXT --yes TEXT --no TEXT [--json]\n  herdr-mcp semantic choose --state TEXT --question TEXT --option KEY[=DESCRIPTION] --option KEY[=DESCRIPTION] ... [--json]\n  herdr-mcp semantic score --state TEXT --question TEXT --criterion TEXT --criterion TEXT ... [--json]\n\n{}\n",
+        "Herdr MCP — {}\n\n{}\n\n  herdr-mcp semantic status [--json]\n  herdr-mcp semantic setup --name NAME [--protocol openai-chat] --url URL --model MODEL\n  herdr-mcp semantic remove <route-name>\n\n{}\n",
         l.text(
-            "Semantic decisions",
-            "快速语义判断",
-            "高速セマンティック判断"
+            "Semantic chat",
+            "语义对话",
+            "セマンティックチャット"
         ),
         l.text(
-            "Fast semantic models are optional. Herdr keeps deterministic behavior without them. TypeSafe.ai is the recommended setup reference; compatible providers use the same generic route configuration.",
-            "快速 decision 模型是可选能力；没有配置时 Herdr 仍保持原有确定性行为。默认推荐 TypeSafe.ai 作为配置参考，其他兼容 Provider 使用同一套通用 route 配置。",
-            "高速 decision モデルは任意です。未設定でも Herdr の決定論的な動作は維持されます。TypeSafe.ai を推奨セットアップ例とし、互換 Provider は同じ汎用 route 設定を使用します。"
+            "Optional openai-chat routes power Work Memory compaction, browser Goal Supervisor, Auto LLM judge, and handoff fallback summaries. Herdr keeps deterministic behavior without them.",
+            "可选的 openai-chat 路由用于 Work Memory 摘要压缩、浏览器 Goal Supervisor、Auto LLM judge 与 handoff 摘要兜底；未配置时 Herdr 仍保持确定性行为。",
+            "任意の openai-chat ルートは Work Memory 要約、ブラウザー Goal Supervisor、Auto LLM judge、handoff フォールバック要約に使われます。未設定でも Herdr の決定論的動作は維持されます。"
         ),
         l.text(
-            "setup never accepts an API key on argv. With no route options it uses the TypeSafe.ai reference; a custom provider supplies name/protocol/url/model together. The key is read privately from a terminal, or one line from stdin for automation. Use --state-json for structured decision input.",
-            "setup 不接受命令行参数里的 API Key；不传 route 参数时使用 TypeSafe.ai 参考配置，自定义 Provider 需要同时提供 name/protocol/url/model。Key 在交互终端隐藏读取，自动化场景可从 stdin 读取一行。结构化判断输入使用 --state-json。",
-            "setup は argv から API Key を受け取りません。route 引数なしでは TypeSafe.ai の参照設定を使い、カスタム Provider では name/protocol/url/model をすべて指定します。Key は対話端末で非表示入力し、自動化では stdin の 1 行を使えます。構造化入力には --state-json を使います。"
+            "setup never accepts an API key on argv and requires --name, --url, and --model (protocol defaults to openai-chat). The key is read privately from a terminal, or one line from stdin for automation.",
+            "setup 不接受命令行参数里的 API Key，需传入 --name、--url 与 --model（protocol 默认为 openai-chat）。Key 在交互终端隐藏读取，自动化场景可从 stdin 读取一行。",
+            "setup は argv から API Key を受け取らず、--name、--url、--model が必要です（protocol の既定値は openai-chat）。Key は対話端末で非表示入力し、自動化では stdin の 1 行を使えます。"
         )
     )
 }
@@ -498,7 +498,7 @@ mod tests {
         assert!(ja.contains("メタデータのみのスナップショット"));
         assert!(ja.contains("ファイル内容・環境変数値・認証情報は含みません"));
         let zh_semantic = help(HelpSection::Semantic, Locale::ZhCn);
-        assert!(zh_semantic.contains("TypeSafe.ai"));
+        assert!(zh_semantic.contains("openai-chat"));
         assert!(zh_semantic.contains("herdr-mcp semantic setup"));
         let ja_webchat = help(HelpSection::WebChat, Locale::Ja);
         assert!(ja_webchat.contains("delivery_state=applied"));

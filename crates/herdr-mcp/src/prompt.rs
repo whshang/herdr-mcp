@@ -3,7 +3,6 @@ mod role_targets;
 
 use crate::herdr::{HerdrClient, HerdrError};
 use crate::mutation;
-use crate::progressive_skills::agent_attention_advice;
 use crate::state_cache::EventCache;
 use crate::state_store::decision_gates::DecisionGate;
 use crate::state_store::{
@@ -3231,10 +3230,6 @@ impl PromptRegistry {
         let Ok(all_tasks) = self.list_tasks(512) else {
             return;
         };
-        let attention = task_attention_advice(all_tasks.iter().filter(|task| {
-            task.parent_target.as_deref() == Some(parent_target)
-                && (!task.is_terminal() || task.notification_state == "pending")
-        }));
 
         let mut pending = all_tasks
             .into_iter()
@@ -3257,6 +3252,7 @@ impl PromptRegistry {
                 })
         });
         pending.truncate(32);
+        let attention = task_attention_advice(pending.iter());
 
         let now = self.now_ms();
         for task in &mut pending {
@@ -4601,18 +4597,44 @@ fn task_attention_advice<'a>(tasks: impl IntoIterator<Item = &'a PromptTaskRecor
     }
 
     let observed_at = now_ms();
-    let children = tasks
-        .into_iter()
-        .map(|task| {
-            json!({
-                "task_id": task.task_id,
-                "agent_id": task.target,
-                "terminal_state": task.lifecycle.as_str(),
-                "age_ms": observed_at.saturating_sub(task.updated_at_ms),
-            })
-        })
-        .collect::<Vec<_>>();
-    agent_attention_advice(&json!({"children": children}))
+    let mut children = Vec::with_capacity(tasks.len());
+    let mut assessments = Vec::with_capacity(tasks.len());
+    for (index, task) in tasks.into_iter().enumerate() {
+        let child_id = format!("child_{index}");
+        let state = match (task.gate.is_some(), &task.lifecycle) {
+            (true, _) => "needs_human",
+            (false, PromptTaskLifecycle::Blocked) => "blocked_external",
+            (false, PromptTaskLifecycle::Completed) => "verify_completion",
+            (false, PromptTaskLifecycle::Failed) => "investigate_drift",
+            (false, PromptTaskLifecycle::DeliveryUncertain) => "unclear",
+            (
+                false,
+                PromptTaskLifecycle::Running
+                | PromptTaskLifecycle::AwaitingActivity
+                | PromptTaskLifecycle::AwaitingPriorSettle,
+            ) => "continue_unobserved",
+        };
+        children.push(json!({
+            "id": child_id,
+            "task_id": task.task_id,
+            "agent_id": task.target,
+            "terminal_state": task.lifecycle.as_str(),
+            "age_ms": observed_at.saturating_sub(task.updated_at_ms),
+        }));
+        assessments.push(json!({
+            "id": format!("child_{index}"),
+            "state": state,
+        }));
+    }
+    json!({
+        "ok": true,
+        "attempted": true,
+        "used": true,
+        "source": "deterministic",
+        "advisory_only": true,
+        "children": children,
+        "assessments": assessments,
+    })
 }
 
 fn task_attention_state(attention: &Value, task_id: &str) -> Option<String> {
@@ -14077,22 +14099,19 @@ mod tests {
         assert_eq!(inbox["summary"]["completed"], 1);
         assert_eq!(inbox["tasks"][0]["task_id"], task_id);
         assert_eq!(inbox["attention"]["attempted"], true);
-        assert_eq!(inbox["attention"]["used"], false);
-        assert_eq!(inbox["attention"]["reason"], "not_configured");
+        assert_eq!(inbox["attention"]["used"], true);
+        assert_eq!(inbox["attention"]["source"], "deterministic");
         assert_eq!(inbox["attention"]["children"][0]["task_id"], task_id);
+        assert_eq!(
+            inbox["attention"]["assessments"][0]["state"],
+            "verify_completion"
+        );
         assert!(
             inbox["attention"]["children"][0]
                 .get("dispatch_id")
                 .is_none()
         );
         assert!(inbox["attention"]["children"][0].get("status").is_none());
-        assert_eq!(inbox["attention"]["metrics"]["question_count"], 1);
-        assert_eq!(inbox["attention"]["metrics"]["budget_ms"], 1_500);
-        assert!(
-            inbox["attention"]["metrics"]["state_bytes"]
-                .as_u64()
-                .is_some_and(|bytes| bytes < 1024)
-        );
         assert_eq!(reopened.task_ack(task_id)["ok"], true);
         let after_ack = reopened.task_inbox(None, Some("parent"), None, false, true, 10);
         assert_eq!(after_ack["summary"]["completed"], 0);
@@ -17623,7 +17642,7 @@ mod tests {
             .lines()
             .find(|line| line.starts_with("- dispatch:prompt:tail-wake:"))
             .expect("wake lists the terminal task");
-        assert!(line.ends_with("terminal_seq 101)"));
+        assert!(line.ends_with("terminal_seq 101) [attention=verify_completion]"));
         assert!(!text.contains("working notes"));
         assert!(!text.contains("xxxx"));
     }

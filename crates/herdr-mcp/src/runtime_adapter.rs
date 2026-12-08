@@ -5207,9 +5207,6 @@ mod tests {
             "herdr_mcp.skill.describe",
             "herdr_mcp.skill.load",
             "herdr_mcp.planning.advise",
-            "herdr_mcp.agent.closeout.advise",
-            "herdr_mcp.agent.attention.advise",
-            "herdr_mcp.validation.advise",
             "herdr_mcp.text.write",
             "herdr_mcp.text.read",
             "artifact.list",
@@ -5322,9 +5319,6 @@ mod tests {
             "herdr_mcp.skill.describe",
             "herdr_mcp.skill.load",
             "herdr_mcp.planning.advise",
-            "herdr_mcp.agent.closeout.advise",
-            "herdr_mcp.agent.attention.advise",
-            "herdr_mcp.validation.advise",
             "herdr_mcp.text.write",
         ] {
             let row = none_rows
@@ -5342,10 +5336,7 @@ mod tests {
             herdr_core_local_method_refusal("herdr_mcp.skill.list").map(|(cap, _)| cap),
             Some("tui_backend_isolation")
         );
-        assert_eq!(
-            herdr_core_local_method_refusal("herdr_mcp.agent.closeout.advise"),
-            None
-        );
+        assert_eq!(herdr_core_local_method_refusal("herdr_mcp.text.read"), None);
 
         let inspect = crate::inspect::inspect_core_with_selection(
             &crate::herdr::HerdrClient::detached(),

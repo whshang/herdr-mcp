@@ -246,7 +246,7 @@ current assistant turn ends
 queued content? ── yes ──► merge and send the next user message
        │ no
        ▼
-then consider semantic Auto: Jev -> LLM -> bounded script fallback
+then consider semantic Auto: LLM -> bounded script fallback
 ```
 
 This priority is deliberate: **an explicit next-turn user instruction outranks the model deciding for itself whether to continue.**
@@ -284,9 +284,9 @@ z.ai and DeepSeek Auto only performs Herdr progress/settled wake behavior. ChatG
 
 ### Asynchronous parent wake for Agent tasks
 
-When ChatGPT dispatches long-running local Agent work through `herdr_prompt`, the stable browser session identity travels with the request into Runtime. Runtime immediately returns `task_id / dispatch_id / turn_id` and later persists the terminal result in the durable parent inbox. The extension still uses Herdr settled events as a cheap trigger, but task ownership, `completed / blocked / failed`, Jev advisory, and HUD task counters come from the session-scoped inbox; only tasks owned by the current `browser_session_ref` can wake that conversation. A task is acknowledged only after wake delivery succeeds, so extension downtime or a failed wake leaves the durable result pending.
+When ChatGPT dispatches long-running local Agent work through `herdr_prompt`, the stable browser session identity travels with the request into Runtime. Runtime immediately returns `task_id / dispatch_id / turn_id` and later persists the terminal result in the durable parent inbox. The extension still uses Herdr settled events as a cheap trigger, but task ownership, `completed / blocked / failed`, deterministic attention hints, and HUD task counters come from the session-scoped inbox; only tasks owned by the current `browser_session_ref` can wake that conversation. A task is acknowledged only after wake delivery succeeds, so extension downtime or a failed wake leaves the durable result pending.
 
-When the inbox contains unacknowledged terminal work, Runtime may evaluate one bounded `agent.attention.advise` batch for up to 16 scoped child summaries, including active siblings. The result is attached to the inbox as Parent guidance: `verify_completion` enters deterministic validation, `continue_unobserved` leaves independent running siblings alone, and human/blocker/drift states direct the next observation. Terminal facts still wake the Parent immediately; the Browser no longer waits for a second semantic grace or applies its own probability thresholds. If Jev is unconfigured, slow, malformed, or fails, the same deterministic terminal wake proceeds.
+When the inbox contains unacknowledged terminal work, Runtime attaches deterministic Parent guidance from task lifecycle facts: `verify_completion` enters deterministic validation, `continue_unobserved` leaves independent running siblings alone, and human/blocker/drift states direct the next observation. Terminal facts still wake the Parent immediately; the Browser no longer waits for a second semantic grace or applies probability thresholds.
 
 A task this conversation dispatched is its own durable work, not an automatic continuation, so its terminal wake does not depend on the Auto preference and is delivered even when Auto is off. Only that on/off preference is bypassed: the runtime gate, the active-handoff block, browser identity/generation fencing, and acknowledge-only-after-delivery all still apply, and every pane-level settle, progress, and rollover wake keeps requiring Auto. The rule is scoped by the Runtime: the extension never decides ownership itself, it only reads the session-scoped inbox of its own `browser_session_ref`.
 
@@ -308,20 +308,17 @@ For ordinary Auto, the decision path is fixed and progressive:
 deterministic safety / scope gates
         |
         v
-TypeSafe Jev / System One, when configured
-        |
-        v uncertain / unavailable
 OpenAI-compatible LLM judge, when configured
         |
         v ambiguous / unavailable
 bounded mechanical script fallback
 ```
 
-Jev answers the narrow semantic question first; a clear high-confidence continue/done result is final for ordinary Auto. The LLM judge handles cases Jev cannot settle. The script fallback is deliberately less accurate and exists so Auto still has basic behavior when neither provider is configured or both semantic stages are unavailable. Script heuristics never override a Jev/LLM result.
+The LLM judge handles ambiguous replies when configured; otherwise the script fallback keeps basic Auto available without a provider. Script heuristics never override an LLM judge result.
 
-The extension does not configure provider endpoints, models, or API keys. It calls the local Herdr Runtime semantic service. Provider configuration has exactly two layers: mode-`0600` `config.json` for the workstation and the authenticated Cloudflare Worker route pool shared across enrolled workstations; local routes take precedence per typed/chat capability. Both layers use the same `name / protocol / url / model / api_key` route JSON object; `decision` and `decision-vercel` imply typed evaluation, while `openai-chat` implies chat; shell/process environment is not a provider configuration source. Configuration order is route priority; later routes are bounded fallbacks after failure/cooldown. Typed and chat routes share bounded per-route attempts, separate total deadlines, cooldown, and serial failover.
+The extension does not configure provider endpoints, models, or API keys. It calls the local Herdr Runtime semantic service. Provider configuration has exactly two layers: mode-`0600` `config.json` for the workstation and the authenticated Cloudflare Worker route pool shared across enrolled workstations; local routes take precedence. Both layers use the same `name / protocol / url / model / api_key` route JSON object (`openai-chat` active; legacy `decision` / `decision-vercel` entries are loaded cleanly and ignored as retired); shell/process environment is not a provider configuration source. Configuration order is route priority; later routes are bounded fallbacks after failure/cooldown with bounded per-route attempts, total deadlines, cooldown, and serial failover.
 
-Goal-aware automation keeps a stronger boundary. Jev can provide one bounded five-signal semantic prior — `can_continue`, `needs_human`, `waiting_external`, `task_completed`, `needs_handoff` — to the existing LLM Goal Supervisor. Those probabilities are advisory only. Work Memory/TODO evidence and deterministic runtime guards remain authoritative for completion, waiting, handoff, human boundaries and uncertain delivery.
+Goal-aware automation runs the LLM Goal Supervisor backed directly by authoritative Work Memory/TODO evidence and deterministic runtime guards for completion, waiting, handoff, human boundaries and uncertain delivery.
 
 ## Recovery is evidence-first
 

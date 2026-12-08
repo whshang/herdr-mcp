@@ -30,11 +30,6 @@ import {
   planTransportRecovery, resolveAuthoritativeWorkMemoryLocator, supervise,
 } from "./goal-supervisor-core.js";
 import {
-  DEFAULT_JEV_THRESHOLD,
-  buildJevGoalSemanticRequest, buildJevPendingWorkRequest, decideJevAutoPolicy,
-  interpretJevGoalSemanticAnswer, interpretJevPendingWorkAnswer,
-} from "./jev-judge-core.js";
-import {
   bindingAllowsArtifactCapture, captureSenderContext, normalizeCaptureArtifact,
 } from "./artifact-capture-gate.js";
 import { detectOrLoadLocale, getLocale, setLocale, t as i18nText } from "./i18n.js";
@@ -57,7 +52,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "0.1.256";
+const H2W_SCRIPT_VERSION = "0.1.257";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -5367,7 +5362,6 @@ function forgetConversationNudgeState(convKey) {
 
 const LLM_JUDGE_TIMEOUT_MS = 60000;
 const MANUAL_LLM_JUDGE_TIMEOUT_MS = 15000;
-const JEV_JUDGE_TIMEOUT_MS = 15000;
 const SEMANTIC_CAPABILITY_TTL_MS = 30000;
 let semanticCapabilityCache = null;
 let semanticCapabilityCheckedAt = 0;
@@ -5880,46 +5874,21 @@ async function runtimeSemanticCapabilities({ refresh = false } = {}) {
     });
     if (!resp?.ok) throw new Error(`HTTP ${resp?.status || "?"}`);
     const value = await resp.json();
+    const chatAvailable = value?.chat_available === true;
     semanticCapabilityCache = {
-      available: value?.available === true,
-      evaluate_available: value?.evaluate_available === true,
-      chat_available: value?.chat_available === true,
-      providers: Array.isArray(value?.providers) ? value.providers : [],
+      available: value?.available === true || chatAvailable,
+      chat_available: chatAvailable,
       chat_providers: Array.isArray(value?.chat_providers) ? value.chat_providers : [],
     };
   } catch (_) {
     semanticCapabilityCache = {
       available: false,
-      evaluate_available: false,
       chat_available: false,
-      providers: [],
       chat_providers: [],
     };
   }
   semanticCapabilityCheckedAt = now;
   return semanticCapabilityCache;
-}
-
-async function runtimeSemanticEvaluate(payload, { timeoutMs = JEV_JUDGE_TIMEOUT_MS } = {}) {
-  try {
-    const resp = await localHerdrFetch(semanticRuntimeUrl("/extension/semantic/evaluate"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      nativeTimeoutMs: Math.max(3000, Math.min(Number(timeoutMs) || JEV_JUDGE_TIMEOUT_MS, 60000) + 2000),
-    });
-    const value = await resp.json().catch(() => ({}));
-    if (!resp.ok || value?.ok !== true) return semanticFailure(value, resp.status);
-    semanticCapabilityCache = {
-      ...(semanticCapabilityCache || {}),
-      available: true,
-      evaluate_available: true,
-    };
-    semanticCapabilityCheckedAt = Date.now();
-    return value;
-  } catch (error) {
-    return { ok: false, reason: "network", status: null, error: error?.message || String(error) };
-  }
 }
 
 async function runtimeSemanticChat(messages, { timeoutMs = LLM_JUDGE_TIMEOUT_MS } = {}) {
@@ -5978,35 +5947,6 @@ async function fetchLlmJudge(
   { timeoutMs = LLM_JUDGE_TIMEOUT_MS } = {},
 ) {
   return fetchLlmJudgeOnce(userText, assistantText, cfgOverride, timeoutMs);
-}
-
-async function fetchJevJudgeOnce(
-  userText,
-  assistantText,
-  _cfgOverride = null,
-  timeoutMs = JEV_JUDGE_TIMEOUT_MS,
-) {
-  const request = buildJevPendingWorkRequest(userText, assistantText);
-  const parsed = await runtimeSemanticEvaluate(
-    { state: request.state, questions: request.questions },
-    { timeoutMs },
-  );
-  if (!parsed.ok) return parsed;
-  return interpretJevPendingWorkAnswer(parsed, DEFAULT_JEV_THRESHOLD);
-}
-
-async function fetchJevGoalSemanticPrior(
-  state,
-  _cfgOverride = null,
-  timeoutMs = JEV_JUDGE_TIMEOUT_MS,
-) {
-  const request = buildJevGoalSemanticRequest(state);
-  const parsed = await runtimeSemanticEvaluate(
-    { state: request.state, questions: request.questions },
-    { timeoutMs },
-  );
-  if (!parsed.ok) return parsed;
-  return interpretJevGoalSemanticAnswer(parsed, DEFAULT_JEV_THRESHOLD);
 }
 
 async function fetchLlmHandoffOnce(prompt) {
@@ -6225,7 +6165,7 @@ async function retryIdleNudge(convKey, { scheduleRetry = true } = {}) {
     return rememberIdleNudge(convKey, { nudged: false, reason: "still_generating" });
   }
   const semanticCapabilities = await runtimeSemanticCapabilities();
-  const semanticJudgeConfigured = semanticCapabilities.evaluate_available || semanticCapabilities.chat_available;
+  const semanticJudgeConfigured = semanticCapabilities.chat_available;
   if (!semanticJudgeConfigured && !looksLikeSubstantiveReply(payload.assistantText)) {
     callLog(`llm-judge retry skip: not substantive ${convKey}`);
     return rememberIdleNudge(convKey, { nudged: false, reason: "not_substantive" });
@@ -6388,7 +6328,6 @@ function derivedSupervisorLedger(binding, {
   assistantText = "",
   checkpoint = null,
   goal = null,
-  semanticPrior = null,
   now = Date.now(),
 } = {}) {
   if (goal) {
@@ -6400,18 +6339,8 @@ function derivedSupervisorLedger(binding, {
       updated_at: now,
     });
   }
-  const semantic = semanticPrior?.ok ? semanticPrior.probabilities || {} : null;
-  const jevRunnable = Boolean(
-    semantic
-    && Number(semantic.can_continue) >= DEFAULT_JEV_THRESHOLD
-    && Number(semantic.task_completed) < DEFAULT_JEV_THRESHOLD
-    && Number(semantic.needs_human) < DEFAULT_JEV_THRESHOLD
-    && Number(semantic.waiting_external) < DEFAULT_JEV_THRESHOLD,
-  );
-  const scriptRunnable = !semantic
-    && assistantText
-    && assistantDeclaresPendingWork(assistantText);
-  const declaredRemaining = (jevRunnable || scriptRunnable)
+  const scriptRunnable = Boolean(assistantText && assistantDeclaresPendingWork(assistantText));
+  const declaredRemaining = scriptRunnable
     ? [{
       id: "w1",
       title: localizedText("supervisor_declared_remaining", null, "work the WebChat said is still unfinished"),
@@ -6616,27 +6545,12 @@ async function runGoalSupervisor(convKey, boundaryEvent, options = {}) {
   }
 
   const authoritativeGoal = authoritative?.goal || null;
-  const semanticPrior = semanticCapabilities.evaluate_available
-    ? await fetchJevGoalSemanticPrior({
-      objective: authoritativeGoal?.objective || userText,
-      userText,
-      assistantText: String(turn.assistantText || ""),
-      openTodos: Array.isArray(authoritativeGoal?.todos)
-        ? authoritativeGoal.todos
-          .filter((todo) => todo?.status !== "done" && todo?.status !== "superseded")
-          .map((todo) => String(todo?.title || "").trim())
-          .filter(Boolean)
-        : [],
-      boundary: String(boundaryEvent?.type || boundaryEvent?.boundary || ""),
-    })
-    : { ok: false, reason: "not_configured" };
 
   const ledger = derivedSupervisorLedger(primary, {
     authoredTurns,
     assistantText: String(turn.assistantText || ""),
     checkpoint: turn.checkpoint || null,
     goal: authoritativeGoal,
-    semanticPrior,
   });
   if (!ledger.objective) return { owned: false, status: "no_goal", locator: search.ok ? "derived" : search.reason };
 
@@ -6670,7 +6584,6 @@ async function runGoalSupervisor(convKey, boundaryEvent, options = {}) {
     authoredTurns,
     evidence: projection.evidence,
     runtime: projection.runtime,
-    semanticPrior,
     adapter,
     now: Date.now(),
     carry: supervisorCarry(convKey),
@@ -6853,7 +6766,7 @@ async function maybeIdleNudgeInner(msg) {
     return rememberIdleNudge(convKey, { nudged: false, reason: "empty_assistant" });
   }
   const semanticCapabilities = await runtimeSemanticCapabilities();
-  const semanticJudgeConfigured = semanticCapabilities.evaluate_available || semanticCapabilities.chat_available;
+  const semanticJudgeConfigured = semanticCapabilities.chat_available;
 
   if (b.tabId) {
     try {
@@ -6937,42 +6850,7 @@ async function maybeIdleNudgeInner(msg) {
     });
   }
 
-  const jevConfigured = semanticCapabilities.evaluate_available;
   const llmConfigured = semanticCapabilities.chat_available;
-  const continueText = autoGoalContinueMessage();
-
-  if (jevConfigured) {
-    const jev = await fetchJevJudgeOnce(userText, assistantText);
-    const policy = decideJevAutoPolicy(jev);
-    const jevMeta = {
-      jev_probability: jev?.ok ? jev.probability : null,
-      jev_signal: jev?.ok ? jev.signal : "unavailable",
-      jev_reason: jev?.ok ? null : jev?.reason || "unknown",
-      jev_handoff_boundary_stable: jev?.ok ? jev.handoffBoundaryStable : null,
-      jev_useful_work_remaining: jev?.ok ? jev.usefulWorkRemaining : null,
-      jev_handoff_advisory_only: true,
-    };
-    if (policy.action === "continue") {
-      return sendSemanticContinue(convKey, b, fp, cooldownMs, {
-        reason: "jev_continue",
-        status: "jev_continue_nudge",
-        output: `Jev continue p=${Number(jev.probability).toFixed(3)}`,
-        nudgeText: continueText,
-        meta: jevMeta,
-      });
-    }
-    if (policy.action === "stop") {
-      rememberConversationNudgeState(lastJudgedAssistantFp, convKey, fp);
-      clearIdleNudgeRetry(convKey);
-      return rememberIdleNudge(convKey, {
-        nudged: false,
-        reason: policy.reason,
-        assistant_fp: fp,
-        ...jevMeta,
-      });
-    }
-    callLog(`jev fallback ${convKey}: ${policy.reason}`);
-  }
 
   if (llmConfigured) {
     const judged = await fetchLlmJudge(userText, assistantText);
@@ -7027,7 +6905,7 @@ async function maybeIdleNudgeInner(msg) {
     assistantText,
     fp,
     cooldownMs,
-    jevConfigured ? "jev_fallback_no_llm" : "semantic_judge_not_configured",
+    "semantic_judge_not_configured",
   );
 }
 
@@ -7217,7 +7095,7 @@ function reconcileProgressTimers(bindings) {
 
 /**
  * Single automatic-wake entrypoint. Every Auto path (progress report, settled
- * continue, LLM/Jev nudge, supervisor effect) reaches the composer pipeline
+ * continue, LLM nudge, supervisor effect) reaches the composer pipeline
  * through here, so one failure line explains every blocked automatic send.
  */
 async function routeWake(b, extra, template = CFG.wakeTemplate || defaultWakeTemplate(), wakeKind = null, options = {}) {
@@ -7247,7 +7125,6 @@ async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || default
   const isLlmNudge = [
     "llm_continue_nudge",
     "auto_continue_fallback_nudge",
-    "jev_continue_nudge",
     "supervisor_continue",
     "supervisor_answer",
   ].includes(extra.status);
@@ -12797,7 +12674,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           progressFallbackSec: CFG.progressFallbackSec,
           idleNudgeEnabled: automation.enabled,
           llmJudgeConfigured: semanticCapabilities.chat_available,
-          semanticEvaluateConfigured: semanticCapabilities.evaluate_available,
         },
       });
     })();

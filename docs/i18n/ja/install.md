@@ -65,16 +65,16 @@ Debian では、マシンのアーキテクチャに一致する静的 musl Rele
 
 macOS では `herdr-mcp permissions status` から始めます。`needs_setup` が返る場合は `herdr-mcp permissions setup` を実行し、**System Settings → Privacy & Security → Full Disk Access** で正確にその安定した broker を有効にしてから、`herdr-mcp permissions verify` を実行します。macOS のプロンプトを引き出すためだけに、setup の前に `~/Documents` を調べないでください。host-capable broker は、MCP の保護フォルダー向けファイル / Git ツールにおける安定した TCC クライアントです。そのリクエスト面は、保護フォルダー向けファイル / Git 操作の固定 allowlist（`fs_read`、`fs_list`、`fs_grep`、`fs_image`、`fs_edit`、`fs_write`、`fs_patch`、`git`）であり、任意の shell / exec 面ではありません。native Herdr の pane と Agent は、それぞれの実行ホストの TCC identity に従います。managed `herdr server` は、`runtime.backend` が `tui` の場合にこの host-capable broker を通して起動されるため、その配下の pane と Agent は broker の identity を再利用します。一方、この managed パスの外で起動された Herdr ホストは、そのホスト自身の TCC 境界を保ちます。したがって通常の初回インストールでは、プロセスごとに個別承認するのではなく、Full Disk Access の承認が 1 回必要です。通常の runtime 更新はこの broker を保持します。`permissions setup --upgrade-broker` は明示的な互換 migration にのみ使用してください。macOS は別途、安定した `herdr-mcp-credential-helper` による Keychain アクセスを 1 回だけ求めることがあります。この一度きりのプロンプトを承認し、更新をまたいで helper を安定させてください。プラットフォームの詳細は [CLI reference](cli-reference.md) と [Troubleshooting](troubleshooting.md) にあります。ローカルの doctor が不健全なうちは、公開 Edge を追加しないでください。
 
-### 任意：高速セマンティック判断
+### 任意：セマンティック Chat ルート
 
-ローカル runtime が正常になった後、高速 decision モデルを任意で設定できます。`herdr-mcp install` はこの機能を案内しますが、設定を必須にはしません。TypeSafe.ai は汎用 `decision` プロトコルを利用できるため推奨設定例ですが、製品依存ではありません。この例を使う場合は <https://typesafe.ai/> で登録して API Key を作成し、次の setup コマンドを実行します。
+ローカル runtime が正常になった後、`openai-chat` モデルを任意で設定できます。`herdr-mcp install` はこの機能を案内しますが、設定を必須にはしません。
 
 ```bash
-herdr-mcp semantic setup
+herdr-mcp semantic setup --name chat --protocol openai-chat --url https://api.openai.com/v1/chat/completions --model gpt-4.1-mini
 herdr-mcp semantic status
 ```
 
-setup は TypeSafe.ai / `jev-latest` を既定の参考値として使うだけで、`--name`、`--protocol`、`--url`、`--model` で上書きできます。API Key は非表示の端末入力から読み取り、typed-decision route は保存前に実際の検証を行います。ローカル route の資格情報は mode-`0600` の runtime 設定にだけ保存されます。semantic 設定を省略しても、従来の決定論的 runtime 経路は変わりません。
+API Key は非表示の端末入力から読み取り、ローカル route の資格情報は mode-`0600` の runtime 設定にだけ保存されます。semantic 設定を省略しても、従来の決定論的 runtime 経路は変わりません。
 
 ## ステップ 2：公開 Edge をデプロイする
 
