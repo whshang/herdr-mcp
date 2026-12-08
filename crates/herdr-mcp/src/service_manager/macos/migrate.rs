@@ -1,0 +1,2001 @@
+//! Production split→single migration executor, dry-run inventory, and
+//! pre-commit abort handler for macOS (P1-4F).
+//!
+//! Safety boundaries:
+//! - Never auto-restores the four-process layout once `cutover_committed=true`.
+//! - Always stops old Link (`link-prod` / legacy `link`) and persists exit proof
+//!   before the single host is allowed to start and connect.
+//! - Retains the TCC broker unchanged (`broker_retirement_state = retained_compatibility`).
+//! - Never logs, prints, or serializes secrets (`HERDR_MCP_TOKEN`, `HERDR_LINK_TOKEN`).
+
+use super::*;
+use crate::config::Config;
+use crate::link::handover::SplitLinkStopProof;
+use crate::link::ownership::launchd_label_loaded_state;
+use crate::migration_journal::{
+    self, MigrationJournalSummary, ResumeOutcome, executor,
+    preflight::{self, PreflightInventory},
+};
+use crate::single_host::{MigrationStepKind, RollbackMarkers, SingleHostLiveProbes};
+use crate::tcc_auth::{self, TCC_REAUTH_NEXT_STEP, TccUpdateGateDecision};
+
+const BROKER_RETENTION_STATE: &str = "retained_compatibility";
+const MIGRATION_EVIDENCE_PREFIX: &str = "evidence-";
+const RUNTIME_CONTROL_FILES: [&str; 4] = [
+    "runtime-control.json",
+    "runtime-status.json",
+    "runtime-control-prod.json",
+    "runtime-status-prod.json",
+];
+const HOST_CARRYOVER_ENV_KEYS: [&str; 10] = [
+    "HERDR_MCP_RUNTIME_BACKEND",
+    "NO_PROXY",
+    "no_proxy",
+    "HERDR_EDGE_URL",
+    "HERDR_WORKSTATION_ID",
+    "HERDR_LINK_TOKEN",
+    "HERDR_LINK_KEYCHAIN_SERVICE",
+    "HERDR_PUBLIC_ORIGIN",
+    "HERDR_LINK_UPSTREAM_ORIGIN",
+    "HERDR_DEVICE_NAME",
+];
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FailureCheckpoint {
+    BeforeCutover,
+    AfterOldLinkStop,
+    AfterOldServerStop,
+    AfterOldSupervisorStop,
+    AfterPlistAndCurrentSwitch,
+    AfterHostBootstrapBeforeHealth,
+    BeforeJournalCommit,
+    AfterCommitCleanup,
+}
+
+impl FailureCheckpoint {
+    fn label(self) -> &'static str {
+        match self {
+            Self::BeforeCutover => "before_cutover",
+            Self::AfterOldLinkStop => "after_old_link_stop",
+            Self::AfterOldServerStop => "after_old_server_stop",
+            Self::AfterOldSupervisorStop => "after_old_supervisor_stop",
+            Self::AfterPlistAndCurrentSwitch => "after_plist_and_current_switch",
+            Self::AfterHostBootstrapBeforeHealth => "after_host_bootstrap_before_health",
+            Self::BeforeJournalCommit => "before_journal_commit",
+            Self::AfterCommitCleanup => "after_commit_cleanup",
+        }
+    }
+}
+
+fn check_injected_failure(
+    inject: Option<FailureCheckpoint>,
+    at: FailureCheckpoint,
+) -> Result<(), String> {
+    if inject == Some(at) {
+        return Err(format!("injected failure at {}", at.label()));
+    }
+    Ok(())
+}
+
+struct LaunchdProbeSnapshot {
+    link_prod_label: String,
+    legacy_link_label: String,
+    supervisor_label: String,
+    mcp_loaded: Option<bool>,
+    watchdog_loaded: Option<bool>,
+    link_loaded: Option<bool>,
+    legacy_link_loaded: Option<bool>,
+    supervisor_loaded: Option<bool>,
+}
+
+impl LaunchdProbeSnapshot {
+    fn capture(paths: &ServicePaths) -> Self {
+        let link_prod_label = paths.instance.link_prod_label();
+        let legacy_link_label = paths.instance.legacy_link_label();
+        let supervisor_label = paths.instance.supervisor_label();
+        Self {
+            mcp_loaded: launchd_label_loaded_state(&paths.service_label),
+            watchdog_loaded: launchd_label_loaded_state(&paths.watchdog_label),
+            link_loaded: launchd_label_loaded_state(&link_prod_label),
+            legacy_link_loaded: launchd_label_loaded_state(&legacy_link_label),
+            supervisor_loaded: launchd_label_loaded_state(&supervisor_label),
+            link_prod_label,
+            legacy_link_label,
+            supervisor_label,
+        }
+    }
+
+    fn require_all_known(&self) -> Result<(), String> {
+        for (label, state) in [
+            (self.link_prod_label.as_str(), self.link_loaded),
+            (self.legacy_link_label.as_str(), self.legacy_link_loaded),
+            (self.supervisor_label.as_str(), self.supervisor_loaded),
+        ] {
+            if state.is_none() {
+                return Err(format!("launchd state is unknown for {label}"));
+            }
+        }
+        if self.mcp_loaded.is_none() {
+            return Err("launchd state is unknown for service".to_owned());
+        }
+        if self.watchdog_loaded.is_none() {
+            return Err("launchd state is unknown for watchdog".to_owned());
+        }
+        Ok(())
+    }
+}
+
+struct FourProcessBackup {
+    server_plist: Vec<u8>,
+    server_was_loaded: bool,
+    server_descriptor: ServiceDescriptor,
+    watchdog_plist: Option<Vec<u8>>,
+    watchdog_was_loaded: bool,
+    link_prod_plist: Option<Vec<u8>>,
+    link_prod_was_loaded: bool,
+    legacy_link_plist: Option<Vec<u8>>,
+    legacy_link_was_loaded: bool,
+    supervisor_plist: Option<Vec<u8>>,
+    supervisor_was_loaded: bool,
+    previous_current: Option<PathBuf>,
+    previous_generation: String,
+    runtime_control_files: Vec<(String, Vec<u8>)>,
+    plist_hashes_before: BTreeMap<String, Option<String>>,
+}
+
+#[derive(Default)]
+struct CutoverProgress {
+    old_link_stopped: bool,
+    old_legacy_link_stopped: bool,
+    old_watchdog_stopped: bool,
+    old_server_stopped: bool,
+    old_supervisor_stopped: bool,
+    plist_or_current_mutated: bool,
+    host_bootstrapped: bool,
+}
+
+pub(crate) fn run_host_migrate(execute: bool, force_tcc: bool) -> Result<ExitCode, String> {
+    if !execute {
+        return run_dry_run();
+    }
+    if env::var_os("HERDR_MCP_EXEC_ID").is_some() {
+        return Err(
+            "host migrate --execute cannot run inside a managed herdr_exec session; run from an independent terminal"
+                .to_owned(),
+        );
+    }
+    let paths = ServicePaths::discover()?;
+    execute_host_migration(&paths, force_tcc, None)
+}
+
+fn now_ms_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+fn emit_progress(phase: &str, message: &str) {
+    eprintln!("[herdr-mcp host migrate] {phase}: {message}");
+}
+
+fn print_json(value: &Value) -> Result<(), String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value)
+            .map_err(|error| format!("cannot encode migration JSON: {error}"))?
+    );
+    Ok(())
+}
+
+fn load_read_only_config(paths: &ServicePaths) -> Option<Config> {
+    let runtime_paths = RuntimePaths::discover().ok()?;
+    Config::read_only_for_instance(&runtime_paths.config_file, &paths.instance)
+        .ok()
+        .map(|(config, _)| config)
+}
+
+fn capture_live_preflight(
+    paths: &ServicePaths,
+    launchd: &LaunchdProbeSnapshot,
+    config: Option<&Config>,
+    tcc_snapshot: &crate::tcc_auth::RuntimeTccAuthSnapshot,
+) -> PreflightInventory {
+    let health_ok = fetch_health_payload(paths.port)
+        .and_then(|value| value.get("ok").and_then(Value::as_bool))
+        == Some(true);
+    let probes = SingleHostLiveProbes {
+        mcp_loaded: launchd.mcp_loaded,
+        mcp_running: Some(health_ok),
+        link_loaded: launchd.link_loaded,
+        link_running: None,
+        supervisor_loaded: launchd.supervisor_loaded,
+        supervisor_running: None,
+        runtime_tcc_auth: Some(tcc_snapshot),
+        ..SingleHostLiveProbes::default()
+    };
+    preflight::capture_preflight_inventory(
+        &paths.home,
+        &paths.config_dir,
+        &paths.instance,
+        config,
+        &probes,
+        launchd.watchdog_loaded,
+        now_ms_u64(),
+    )
+}
+
+fn run_dry_run() -> Result<ExitCode, String> {
+    let paths = ServicePaths::discover()?;
+    let launchd = LaunchdProbeSnapshot::capture(&paths);
+    let config = load_read_only_config(&paths);
+    let tcc_snapshot = tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, false);
+    let inventory = capture_live_preflight(&paths, &launchd, config.as_ref(), &tcc_snapshot);
+    let journal_summary: MigrationJournalSummary =
+        migration_journal::probe_doctor_summary(&paths.config_dir);
+
+    emit_progress(
+        "dry_run",
+        "This update changes herdr-mcp from 3-4 background processes to one protected host process.",
+    );
+    emit_progress(
+        "inventory",
+        &format!(
+            "preflight_ok={} tcc_state={} broker_retirement_state={BROKER_RETENTION_STATE}",
+            inventory.preflight_ok,
+            tcc_snapshot.authorization_state.as_str()
+        ),
+    );
+    if !tcc_snapshot.ready {
+        emit_progress("authorization_required", TCC_REAUTH_NEXT_STEP);
+    }
+
+    let output = json!({
+        "ok": inventory.preflight_ok,
+        "mode": "dry_run",
+        "instance": paths.instance.name().unwrap_or("default"),
+        "preflight_ok": inventory.preflight_ok,
+        "preflight_issues": inventory.preflight_issues,
+        "broker_retirement_state": BROKER_RETENTION_STATE,
+        "tcc_authorization": tcc_snapshot,
+        "inventory": inventory,
+        "migration_journal": journal_summary,
+        "next_action": if !inventory.preflight_ok {
+            Some("resolve preflight_issues before running herdr-mcp host migrate --execute")
+        } else if !tcc_snapshot.ready {
+            Some(TCC_REAUTH_NEXT_STEP)
+        } else {
+            Some("herdr-mcp host migrate --execute")
+        },
+    });
+    print_json(&output)?;
+    Ok(if inventory.preflight_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
+}
+
+fn prepare_target_generation(paths: &ServicePaths) -> Result<PreparedGeneration, String> {
+    let signing_state = paths.config_dir.join("local-signing-identity.json");
+    if !signing_state.exists() {
+        return prepare_generation(paths);
+    }
+    let migration_dir = paths.config_dir.join("migration");
+    ensure_secure_dir(&migration_dir)?;
+    let temp_binary = migration_dir.join(format!(".staging-resign-{}", std::process::id()));
+    let _ = fs::remove_file(&temp_binary);
+    atomic_copy_executable(&paths.source_binary, &temp_binary)?;
+    let resign = crate::local_signing_identity::macos::resign_staged_generation(
+        &paths.config_dir,
+        &temp_binary,
+        || Ok(()),
+    );
+    let prepared = match resign {
+        Ok(_) => {
+            let mut staged_paths = paths.clone();
+            staged_paths.source_binary = temp_binary.clone();
+            prepare_generation(&staged_paths)
+        }
+        Err(error) => Err(error),
+    };
+    let _ = fs::remove_file(&temp_binary);
+    prepared
+}
+
+fn read_plist_env(bytes: Option<&[u8]>) -> Result<BTreeMap<String, String>, String> {
+    let Some(bytes) = bytes else {
+        return Ok(BTreeMap::new());
+    };
+    let value = PlistValue::from_reader(Cursor::new(bytes))
+        .map_err(|error| format!("cannot parse plist env: {error}"))?;
+    let env = value
+        .as_dictionary()
+        .and_then(|dict| dict.get("EnvironmentVariables"))
+        .and_then(PlistValue::as_dictionary)
+        .map(|dict| {
+            dict.iter()
+                .filter_map(|(k, v)| v.as_string().map(|s| (k.clone(), s.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(env)
+}
+
+fn plist_path_for(paths: &ServicePaths, label: &str) -> PathBuf {
+    paths
+        .home
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{label}.plist"))
+}
+
+fn capture_four_process_backup(
+    paths: &ServicePaths,
+    launchd: &LaunchdProbeSnapshot,
+    previous_generation: &str,
+) -> Result<FourProcessBackup, String> {
+    let server_plist = read_optional_bounded(&paths.plist, 256 * 1024)?
+        .ok_or_else(|| "service plist missing before cutover".to_owned())?;
+    let server_descriptor = describe_service(Some(&server_plist), paths)?;
+    if server_descriptor.kind != ServiceKind::Rust
+        || server_descriptor.layout != Some(ServiceLayout::SplitCandidateV1)
+    {
+        return Err("existing service plist is not a split Rust candidate".to_owned());
+    }
+    let watchdog_plist = read_optional_bounded(&paths.watchdog_plist, 256 * 1024)?;
+    if watchdog_plist.is_some() && !watchdog_is_legacy_owned(watchdog_plist.as_deref())? {
+        return Err("existing watchdog plist is not owned by herdr-mcp".to_owned());
+    }
+    let link_prod_plist =
+        read_optional_bounded(&plist_path_for(paths, &launchd.link_prod_label), 256 * 1024)?;
+    let legacy_link_plist = read_optional_bounded(
+        &plist_path_for(paths, &launchd.legacy_link_label),
+        256 * 1024,
+    )?;
+    let supervisor_plist = read_optional_bounded(
+        &plist_path_for(paths, &launchd.supervisor_label),
+        256 * 1024,
+    )?;
+    let previous_current = current_target(paths)?;
+    let mut runtime_control_files = Vec::new();
+    for file_name in RUNTIME_CONTROL_FILES {
+        if let Some(bytes) = read_optional_bounded(&paths.config_dir.join(file_name), 256 * 1024)? {
+            runtime_control_files.push((file_name.to_owned(), bytes));
+        }
+    }
+    let mut plist_hashes_before = BTreeMap::new();
+    for (key, bytes) in [
+        ("server", Some(server_plist.as_slice())),
+        ("watchdog", watchdog_plist.as_deref()),
+        ("link_prod", link_prod_plist.as_deref()),
+        ("legacy_link", legacy_link_plist.as_deref()),
+        ("supervisor", supervisor_plist.as_deref()),
+    ] {
+        plist_hashes_before.insert(key.to_owned(), bytes.map(sha256_hex));
+    }
+    Ok(FourProcessBackup {
+        server_plist,
+        server_was_loaded: launchd.mcp_loaded == Some(true),
+        server_descriptor,
+        watchdog_plist,
+        watchdog_was_loaded: launchd.watchdog_loaded == Some(true),
+        link_prod_plist,
+        link_prod_was_loaded: launchd.link_loaded == Some(true),
+        legacy_link_plist,
+        legacy_link_was_loaded: launchd.legacy_link_loaded == Some(true),
+        supervisor_plist,
+        supervisor_was_loaded: launchd.supervisor_loaded == Some(true),
+        previous_current,
+        previous_generation: previous_generation.to_owned(),
+        runtime_control_files,
+        plist_hashes_before,
+    })
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Public (evidence) projection of `journal.rollback`. The journal itself keeps
+/// real backup paths because rollback must restore them; evidence is a
+/// shareable record, so it carries only presence, a controlled file name inside
+/// the managed backup directory, and the backup's SHA-256.
+fn public_rollback_backups(paths: &ServicePaths, rollback: &RollbackMarkers) -> Value {
+    json!({
+        "previous_generation": rollback.previous_generation,
+        "previous_owner_mode": rollback.previous_owner_mode,
+        "previous_broker_revision": rollback.previous_broker_revision,
+        "reauthorization_may_be_required": rollback.reauthorization_may_be_required,
+        "legacy_four_process_restore_allowed": rollback.legacy_four_process_restore_allowed,
+        "previous_server_plist_backup": public_backup_ref(paths, rollback.previous_server_plist_backup.as_deref()),
+        "previous_link_plist_backup": public_backup_ref(paths, rollback.previous_link_plist_backup.as_deref()),
+        "previous_supervisor_plist_backup": public_backup_ref(paths, rollback.previous_supervisor_plist_backup.as_deref()),
+    })
+}
+
+/// One evidence backup reference: `null` when absent, otherwise the bare file
+/// name plus the SHA-256 of its bytes. Never the absolute path. Only a file
+/// directly inside the managed backup directory contributes a name or hash.
+fn public_backup_ref(paths: &ServicePaths, backup: Option<&str>) -> Value {
+    let Some(backup) = backup else {
+        return Value::Null;
+    };
+    let path = PathBuf::from(backup);
+    let managed = path.parent() == Some(paths.backups_dir.as_path());
+    let file_name = if managed {
+        path.file_name()
+            .map(|name| Value::String(name.to_string_lossy().into_owned()))
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let sha256 = if managed {
+        read_optional_bounded(&path, 256 * 1024)
+            .ok()
+            .flatten()
+            .map(|bytes| Value::String(sha256_hex(&bytes)))
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    json!({
+        "present": true,
+        "file_name": file_name,
+        "sha256": sha256,
+    })
+}
+
+fn verify_inventory_matches_backup(
+    paths: &ServicePaths,
+    launchd: &LaunchdProbeSnapshot,
+    expected: &PreflightInventory,
+) -> Result<(), String> {
+    let check_hash = |path: &Path, expected_sha: Option<&str>, name: &str| -> Result<(), String> {
+        let current = read_optional_bounded(path, 256 * 1024)?.map(|b| sha256_hex(&b));
+        if current.as_deref() != expected_sha {
+            return Err(format!("{name} changed after journal was opened"));
+        }
+        Ok(())
+    };
+    check_hash(
+        &paths.plist,
+        expected.server_plist.sha256.as_deref(),
+        "server plist",
+    )?;
+    check_hash(
+        &plist_path_for(paths, &launchd.link_prod_label),
+        expected.link_prod_plist.sha256.as_deref(),
+        "link-prod plist",
+    )?;
+    check_hash(
+        &plist_path_for(paths, &launchd.supervisor_label),
+        expected.supervisor_plist.sha256.as_deref(),
+        "supervisor plist",
+    )?;
+    let current_gen = current_target(paths)?
+        .as_deref()
+        .and_then(generation_id_from_target)
+        .map(str::to_owned);
+    if current_gen.as_deref() != expected.generation_ledger.current_generation.as_deref() {
+        return Err("runtime/current changed after journal was opened".to_owned());
+    }
+    Ok(())
+}
+
+fn build_host_plist(
+    paths: &ServicePaths,
+    backup: &FourProcessBackup,
+    target_gen: &PreparedGeneration,
+) -> Result<(Vec<u8>, ServiceDescriptor), String> {
+    let mut env = service_environment(paths, &backup.server_descriptor.env, target_gen)?;
+    let link_env = read_plist_env(backup.link_prod_plist.as_deref())?;
+    for key in HOST_CARRYOVER_ENV_KEYS {
+        if let Some(value) = backup
+            .server_descriptor
+            .env
+            .get(key)
+            .or_else(|| link_env.get(key))
+            .filter(|v| !v.is_empty())
+        {
+            env.insert(key.to_owned(), value.clone());
+        }
+    }
+    let plist_bytes = encode_service_plist_for_layout(paths, &env, ServiceLayout::SingleHostV1)?;
+    let descriptor = describe_service(Some(&plist_bytes), paths)?;
+    if descriptor.kind != ServiceKind::Rust
+        || descriptor.layout != Some(ServiceLayout::SingleHostV1)
+    {
+        return Err("staged host plist failed single_host_v1 validation".to_owned());
+    }
+    Ok((plist_bytes, descriptor))
+}
+
+fn stop_launchd_job_and_wait(label: &str) -> Result<Option<u64>, String> {
+    let pid = launchd_service_pid(label);
+    let booted = request_bootout(label)?;
+    if let Some(pid) = pid {
+        wait_host_stopped(label, pid)?;
+    } else if booted {
+        wait_launchd_absent(label, LAUNCHD_BOOTOUT_BUDGET)?;
+    }
+    if launchd_label_loaded_state(label) != Some(false) {
+        return Err(format!("could not prove launchd job {label} is absent"));
+    }
+    Ok(pid)
+}
+
+fn restore_optional_plist(path: &Path, bytes: Option<&[u8]>) -> Result<(), String> {
+    match bytes {
+        Some(bytes) => atomic_write_fsynced(path, bytes, 0o600),
+        None => remove_regular_file(path),
+    }
+}
+
+fn staged_plist_path_for(paths: &ServicePaths, migration_id: &str) -> PathBuf {
+    paths
+        .config_dir
+        .join("migration")
+        .join(format!("staged-host-{migration_id}.plist"))
+}
+
+fn abort_before_commit(
+    paths: &ServicePaths,
+    lease: &ServiceMutationLease,
+    migration_id: &str,
+    launchd: &LaunchdProbeSnapshot,
+    backup: &FourProcessBackup,
+    progress: &CutoverProgress,
+    reason: &str,
+) -> Result<(), String> {
+    let staged_plist_path = staged_plist_path_for(paths, migration_id);
+    emit_progress("pre_commit_abort", reason);
+    executor::begin_pre_commit_abort(
+        &paths.config_dir,
+        lease,
+        migration_id,
+        reason.to_owned(),
+        now_ms_u64(),
+    )?;
+
+    if progress.host_bootstrapped {
+        stop_launchd_job_and_wait(&paths.service_label)?;
+    }
+
+    if progress.plist_or_current_mutated {
+        atomic_write_fsynced(&paths.plist, &backup.server_plist, 0o600)?;
+        restore_current(paths, backup.previous_current.as_deref())?;
+        restore_optional_plist(&paths.watchdog_plist, backup.watchdog_plist.as_deref())?;
+        if let Ok(mut store) = StateStore::open_in_dir(&paths.config_dir, "state") {
+            let _ = store.activate_runtime_generation(&backup.previous_generation, now_ms_i64());
+        }
+    }
+    restore_optional_plist(
+        &plist_path_for(paths, &launchd.link_prod_label),
+        backup.link_prod_plist.as_deref(),
+    )?;
+    restore_optional_plist(
+        &plist_path_for(paths, &launchd.legacy_link_label),
+        backup.legacy_link_plist.as_deref(),
+    )?;
+    restore_optional_plist(
+        &plist_path_for(paths, &launchd.supervisor_label),
+        backup.supervisor_plist.as_deref(),
+    )?;
+    for (file_name, bytes) in &backup.runtime_control_files {
+        atomic_write_fsynced(&paths.config_dir.join(file_name), bytes, 0o600)?;
+    }
+    let _ = remove_regular_file(&staged_plist_path);
+
+    if progress.old_server_stopped && backup.server_was_loaded {
+        bootstrap_with_retry(&paths.plist, &paths.service_label)?;
+        wait_for_service_health(&backup.server_descriptor, paths.port, &paths.service_label)?;
+    }
+    if progress.old_watchdog_stopped
+        && backup.watchdog_was_loaded
+        && backup.watchdog_plist.is_some()
+    {
+        bootstrap_with_retry(&paths.watchdog_plist, &paths.watchdog_label)?;
+    }
+    if progress.old_supervisor_stopped
+        && backup.supervisor_was_loaded
+        && backup.supervisor_plist.is_some()
+    {
+        bootstrap_with_retry(
+            &plist_path_for(paths, &launchd.supervisor_label),
+            &launchd.supervisor_label,
+        )?;
+        wait_for_launchd_started(&launchd.supervisor_label)?;
+    }
+    if progress.old_link_stopped && backup.link_prod_was_loaded && backup.link_prod_plist.is_some()
+    {
+        bootstrap_with_retry(
+            &plist_path_for(paths, &launchd.link_prod_label),
+            &launchd.link_prod_label,
+        )?;
+        wait_for_launchd_started(&launchd.link_prod_label)?;
+    }
+    if progress.old_legacy_link_stopped
+        && backup.legacy_link_was_loaded
+        && backup.legacy_link_plist.is_some()
+    {
+        bootstrap_with_retry(
+            &plist_path_for(paths, &launchd.legacy_link_label),
+            &launchd.legacy_link_label,
+        )?;
+    }
+
+    executor::complete_pre_commit_abort(
+        &paths.config_dir,
+        lease,
+        migration_id,
+        format!("restored exact four-process layout after: {reason}"),
+        now_ms_u64(),
+    )?;
+    emit_progress(
+        "pre_commit_abort_complete",
+        "four-process layout restored byte-for-byte",
+    );
+    Ok(())
+}
+
+fn run_post_commit_cleanup(
+    paths: &ServicePaths,
+    launchd: &LaunchdProbeSnapshot,
+    migration_id: &str,
+    staged_plist_path: &Path,
+    inject: Option<FailureCheckpoint>,
+) -> Result<(), String> {
+    check_injected_failure(inject, FailureCheckpoint::AfterCommitCleanup)?;
+    for label in [
+        &launchd.link_prod_label,
+        &launchd.legacy_link_label,
+        &launchd.supervisor_label,
+    ] {
+        if launchd_label_loaded_state(label) != Some(false) {
+            return Err(format!(
+                "sidecar {label} is still loaded during post-commit cleanup"
+            ));
+        }
+        remove_regular_file(&plist_path_for(paths, label))?;
+    }
+    let archive_dir = paths
+        .config_dir
+        .join("migration")
+        .join(format!("archive-{migration_id}"));
+    for file_name in ["runtime-control-prod.json", "runtime-status-prod.json"] {
+        let src = paths.config_dir.join(file_name);
+        if let Some(bytes) = read_optional_bounded(&src, 256 * 1024)? {
+            ensure_secure_dir(&archive_dir)?;
+            atomic_write_fsynced(&archive_dir.join(file_name), &bytes, 0o600)?;
+            remove_regular_file(&src)?;
+        }
+    }
+    remove_regular_file(staged_plist_path)?;
+    Ok(())
+}
+
+fn write_evidence(
+    paths: &ServicePaths,
+    migration_id: &str,
+    evidence: &Value,
+) -> Result<PathBuf, String> {
+    let dir = paths.config_dir.join("migration");
+    ensure_secure_dir(&dir)?;
+    let path = dir.join(format!("{MIGRATION_EVIDENCE_PREFIX}{migration_id}.json"));
+    let mut bytes = serde_json::to_vec_pretty(evidence)
+        .map_err(|error| format!("cannot encode migration evidence: {error}"))?;
+    bytes.push(b'\n');
+    atomic_write_fsynced(&path, &bytes, 0o600)?;
+    Ok(path)
+}
+
+fn collect_plist_hashes_after(
+    paths: &ServicePaths,
+    launchd: &LaunchdProbeSnapshot,
+) -> BTreeMap<String, Option<String>> {
+    let mut map = BTreeMap::new();
+    for (key, path) in [
+        ("server", paths.plist.clone()),
+        ("watchdog", paths.watchdog_plist.clone()),
+        ("link_prod", plist_path_for(paths, &launchd.link_prod_label)),
+        (
+            "legacy_link",
+            plist_path_for(paths, &launchd.legacy_link_label),
+        ),
+        (
+            "supervisor",
+            plist_path_for(paths, &launchd.supervisor_label),
+        ),
+    ] {
+        let digest = read_optional_bounded(&path, 256 * 1024)
+            .ok()
+            .flatten()
+            .map(|b| sha256_hex(&b));
+        map.insert(key.to_owned(), digest);
+    }
+    map
+}
+
+pub(super) fn execute_host_migration(
+    paths: &ServicePaths,
+    force_tcc: bool,
+    inject: Option<FailureCheckpoint>,
+) -> Result<ExitCode, String> {
+    let lease = ServiceMutationLease::acquire(&paths.config_dir)?;
+    crate::qualification::ensure_generation_change_allowed_in(
+        &paths.config_dir,
+        &crate::qualification::generation_trigger("host_migrate"),
+    )?;
+    let total_start = Instant::now();
+    let mut phase_durations_ms: BTreeMap<String, u64> = BTreeMap::new();
+    let elapsed_ms =
+        |since: Instant| -> u64 { since.elapsed().as_millis().try_into().unwrap_or(u64::MAX) };
+
+    let phase_start = Instant::now();
+    let launchd = LaunchdProbeSnapshot::capture(paths);
+    launchd.require_all_known()?;
+    let config = load_read_only_config(paths);
+    let tcc_snapshot = tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, false);
+    let inventory = capture_live_preflight(paths, &launchd, config.as_ref(), &tcc_snapshot);
+    if !inventory.preflight_ok {
+        return Err(format!(
+            "host migration preflight blocked: {}",
+            inventory.preflight_issues.join("; ")
+        ));
+    }
+    let previous_generation = inventory
+        .generation_ledger
+        .current_generation
+        .clone()
+        .ok_or_else(|| "preflight inventory missing current generation".to_owned())?;
+    let backup = capture_four_process_backup(paths, &launchd, &previous_generation)?;
+    if backup.link_prod_plist.is_some() && inventory.link_prod_plist.owned != Some(true) {
+        return Err("existing link-prod plist is not owned by managed runtime".to_owned());
+    }
+    if backup.supervisor_plist.is_some() && inventory.supervisor_plist.owned != Some(true) {
+        return Err("existing supervisor plist is not owned by herdr-mcp".to_owned());
+    }
+    let target_gen = prepare_target_generation(paths)?;
+    phase_durations_ms.insert("inventory_and_stage".to_owned(), elapsed_ms(phase_start));
+
+    let resume = migration_journal::inspect_resume_state(&paths.config_dir);
+    let (migration_id, resumed_from_tcc) = match &resume.outcome {
+        ResumeOutcome::AlreadyCommitted => {
+            let id = resume
+                .journal
+                .as_ref()
+                .map(|j| j.journal.migration_id.as_str())
+                .unwrap_or("unknown");
+            return Err(format!(
+                "migration '{id}' is already committed; automatic four-process restore or re-migration is forbidden"
+            ));
+        }
+        ResumeOutcome::AwaitingTccAuthorization => {
+            let persisted = resume
+                .journal
+                .as_ref()
+                .ok_or_else(|| "awaiting TCC journal missing payload".to_owned())?;
+            if persisted.journal.target_generation != target_gen.generation_id {
+                return Err(format!(
+                    "target generation changed since TCC pause (expected {}, got {})",
+                    persisted.journal.target_generation, target_gen.generation_id
+                ));
+            }
+            if let Some(expected_inv) = persisted.preflight_inventory.as_ref() {
+                verify_inventory_matches_backup(paths, &launchd, expected_inv)?;
+            }
+            (persisted.journal.migration_id.clone(), true)
+        }
+        ResumeOutcome::None | ResumeOutcome::RolledBack => {
+            let opened = executor::open_planned(
+                &paths.config_dir,
+                &lease,
+                &target_gen.generation_id,
+                &inventory,
+                now_ms_u64(),
+            )?;
+            let id = opened.journal.migration_id.clone();
+            executor::begin_step(
+                &paths.config_dir,
+                &lease,
+                &id,
+                MigrationStepKind::Inventory,
+                None,
+                now_ms_u64(),
+            )?;
+            executor::complete_step(
+                &paths.config_dir,
+                &lease,
+                &id,
+                MigrationStepKind::Inventory,
+                Some("preflight_inventory_captured".to_owned()),
+                now_ms_u64(),
+            )?;
+            emit_progress("inventory", &format!("opened journal {id}"));
+            (id, false)
+        }
+        ResumeOutcome::Blocked { reason, detail, .. } => {
+            return Err(format!(
+                "existing migration journal is blocked ({reason}): {detail}"
+            ));
+        }
+        other => {
+            return Err(format!(
+                "existing migration journal is in unexpected state {other:?}; resolve before running host migrate"
+            ));
+        }
+    };
+
+    let staged_plist_path = staged_plist_path_for(paths, &migration_id);
+    let (staged_host_plist, staged_descriptor) = build_host_plist(paths, &backup, &target_gen)?;
+
+    if !resumed_from_tcc {
+        executor::begin_step(
+            &paths.config_dir,
+            &lease,
+            &migration_id,
+            MigrationStepKind::StageGeneration,
+            None,
+            now_ms_u64(),
+        )?;
+        let staged_sha = file_sha256(&target_gen.binary)?;
+        if staged_sha != target_gen.sha256 {
+            let detail = "staged target generation checksum mismatch".to_owned();
+            let _ = executor::fail_step(
+                &paths.config_dir,
+                &lease,
+                &migration_id,
+                MigrationStepKind::StageGeneration,
+                detail.clone(),
+                now_ms_u64(),
+            );
+            return Err(detail);
+        }
+        let store = StateStore::open_in_dir(&paths.config_dir, "state")?;
+        store.stage_runtime_generation(
+            &target_gen.generation_id,
+            target_gen.binary.to_string_lossy().as_ref(),
+            &target_gen.sha256,
+            "host_migrate",
+            now_ms_i64(),
+        )?;
+        executor::complete_step(
+            &paths.config_dir,
+            &lease,
+            &migration_id,
+            MigrationStepKind::StageGeneration,
+            Some(format!("staged_generation={}", target_gen.generation_id)),
+            now_ms_u64(),
+        )?;
+        emit_progress("staged", &target_gen.generation_id);
+
+        executor::begin_step(
+            &paths.config_dir,
+            &lease,
+            &migration_id,
+            MigrationStepKind::StageHostService,
+            None,
+            now_ms_u64(),
+        )?;
+        atomic_write_fsynced(&staged_plist_path, &staged_host_plist, 0o600)?;
+        let server_backup = Some(backup_bytes(paths, "migrate-server", &backup.server_plist)?);
+        let link_backup = backup
+            .link_prod_plist
+            .as_deref()
+            .map(|bytes| backup_bytes(paths, "migrate-link-prod", bytes))
+            .transpose()?;
+        let supervisor_backup = backup
+            .supervisor_plist
+            .as_deref()
+            .map(|bytes| backup_bytes(paths, "migrate-supervisor", bytes))
+            .transpose()?;
+        executor::record_rollback_backups(
+            &paths.config_dir,
+            &lease,
+            &migration_id,
+            server_backup,
+            link_backup,
+            supervisor_backup,
+            now_ms_u64(),
+        )?;
+        if let Err(error) = check_injected_failure(inject, FailureCheckpoint::BeforeCutover) {
+            let _ = remove_regular_file(&staged_plist_path);
+            let _ = executor::fail_step(
+                &paths.config_dir,
+                &lease,
+                &migration_id,
+                MigrationStepKind::StageHostService,
+                error.clone(),
+                now_ms_u64(),
+            );
+            return Err(error);
+        }
+        executor::complete_step(
+            &paths.config_dir,
+            &lease,
+            &migration_id,
+            MigrationStepKind::StageHostService,
+            Some("staged_single_host_v1_plist_and_backups".to_owned()),
+            now_ms_u64(),
+        )?;
+        emit_progress(
+            "stage_host_service",
+            "staged host plist and four-process backups",
+        );
+    } else {
+        atomic_write_fsynced(&staged_plist_path, &staged_host_plist, 0o600)?;
+    }
+
+    // Step 3: TCC authorization checkpoint.
+    let candidate_identity = tcc_auth::inspect_runtime_code_identity(&target_gen.binary);
+    let gate = tcc_auth::evaluate_tcc_update_gate(
+        true,
+        force_tcc,
+        false,
+        &tcc_snapshot,
+        &candidate_identity,
+        env!("CARGO_PKG_VERSION"),
+        "host-migrate",
+        None,
+        now_ms_u64(),
+    );
+    match gate {
+        TccUpdateGateDecision::Pause(pause_record) => {
+            executor::pause_for_tcc(
+                &paths.config_dir,
+                &lease,
+                &migration_id,
+                pause_record.reason.clone(),
+                now_ms_u64(),
+            )?;
+            let _ = remove_regular_file(&staged_plist_path);
+            emit_progress("authorization_required", TCC_REAUTH_NEXT_STEP);
+            print_json(&json!({
+                "ok": false,
+                "mode": "execute",
+                "paused": true,
+                "migration_id": migration_id,
+                "reason": "tcc_authorization_required",
+                "detail": pause_record.reason,
+                "authorization_state": tcc_snapshot.authorization_state,
+                "next_action": TCC_REAUTH_NEXT_STEP,
+                "resume_command": "herdr-mcp host migrate --execute [--force]",
+            }))?;
+            return Ok(ExitCode::from(2));
+        }
+        TccUpdateGateDecision::Proceed => {
+            executor::begin_step(
+                &paths.config_dir,
+                &lease,
+                &migration_id,
+                MigrationStepKind::VerifyTccAuthorization,
+                None,
+                now_ms_u64(),
+            )?;
+            executor::complete_step(
+                &paths.config_dir,
+                &lease,
+                &migration_id,
+                MigrationStepKind::VerifyTccAuthorization,
+                Some("tcc_granted".to_owned()),
+                now_ms_u64(),
+            )?;
+            emit_progress("authorization_verified", "tcc_granted");
+        }
+        TccUpdateGateDecision::ProceedForced { reason, .. } => {
+            executor::begin_step(
+                &paths.config_dir,
+                &lease,
+                &migration_id,
+                MigrationStepKind::VerifyTccAuthorization,
+                None,
+                now_ms_u64(),
+            )?;
+            executor::complete_step(
+                &paths.config_dir,
+                &lease,
+                &migration_id,
+                MigrationStepKind::VerifyTccAuthorization,
+                Some(format!("explicit_force_tcc_operator_ack:{reason}")),
+                now_ms_u64(),
+            )?;
+            emit_progress("authorization_forced", &reason);
+        }
+    }
+
+    verify_inventory_matches_backup(paths, &launchd, &inventory)?;
+
+    // Steps 4 & 5: Cutover + post-cutover health proof + commit.
+    let cutover_start = Instant::now();
+    executor::begin_step(
+        &paths.config_dir,
+        &lease,
+        &migration_id,
+        MigrationStepKind::CutoverServices,
+        Some("pre_cutover_four_process_backup".to_owned()),
+        now_ms_u64(),
+    )?;
+    let mut progress = CutoverProgress::default();
+    let commit_result: Result<(u64, Value), String> = (|| {
+        let mut captured_link_pid = None;
+        if launchd.link_loaded == Some(true)
+            || launchd_label_loaded_state(&launchd.link_prod_label) == Some(true)
+        {
+            captured_link_pid = stop_launchd_job_and_wait(&launchd.link_prod_label)?;
+            progress.old_link_stopped = true;
+        }
+        if launchd.legacy_link_loaded == Some(true)
+            || launchd_label_loaded_state(&launchd.legacy_link_label) == Some(true)
+        {
+            let legacy_pid = stop_launchd_job_and_wait(&launchd.legacy_link_label)?;
+            captured_link_pid = captured_link_pid.or(legacy_pid);
+            progress.old_legacy_link_stopped = true;
+        }
+        if launchd_label_loaded_state(&launchd.link_prod_label) != Some(false)
+            || launchd_label_loaded_state(&launchd.legacy_link_label) != Some(false)
+        {
+            return Err("old Link job could not be proven absent".to_owned());
+        }
+        let proof = SplitLinkStopProof {
+            captured_pid: captured_link_pid.and_then(|pid| u32::try_from(pid).ok()),
+            pid_exited: true,
+        };
+        executor::record_split_link_stop_proof(
+            &paths.config_dir,
+            &lease,
+            &migration_id,
+            proof,
+            now_ms_u64(),
+        )?;
+        emit_progress("old_link_stopped", &launchd.link_prod_label);
+        check_injected_failure(inject, FailureCheckpoint::AfterOldLinkStop)?;
+
+        if launchd.watchdog_loaded == Some(true) {
+            stop_launchd_job_and_wait(&paths.watchdog_label)?;
+            progress.old_watchdog_stopped = true;
+        }
+        if launchd.mcp_loaded == Some(true)
+            || launchd_label_loaded_state(&paths.service_label) == Some(true)
+        {
+            stop_launchd_job_and_wait(&paths.service_label)?;
+            progress.old_server_stopped = true;
+        }
+        emit_progress("old_server_stopped", &paths.service_label);
+        check_injected_failure(inject, FailureCheckpoint::AfterOldServerStop)?;
+
+        if launchd.supervisor_loaded == Some(true)
+            || launchd_label_loaded_state(&launchd.supervisor_label) == Some(true)
+        {
+            stop_launchd_job_and_wait(&launchd.supervisor_label)?;
+            progress.old_supervisor_stopped = true;
+        }
+        emit_progress("old_supervisor_stopped", &launchd.supervisor_label);
+        check_injected_failure(inject, FailureCheckpoint::AfterOldSupervisorStop)?;
+
+        progress.plist_or_current_mutated = true;
+        if backup.watchdog_plist.is_some() {
+            remove_regular_file(&paths.watchdog_plist)?;
+        }
+        atomic_write_fsynced(&paths.plist, &staged_host_plist, 0o600)?;
+        switch_current(paths, &target_gen)?;
+        check_injected_failure(inject, FailureCheckpoint::AfterPlistAndCurrentSwitch)?;
+
+        emit_progress("single_host_starting", &paths.service_label);
+        progress.host_bootstrapped = true;
+        bootstrap_with_retry(&paths.plist, &paths.service_label)?;
+        check_injected_failure(inject, FailureCheckpoint::AfterHostBootstrapBeforeHealth)?;
+
+        executor::complete_step(
+            &paths.config_dir,
+            &lease,
+            &migration_id,
+            MigrationStepKind::CutoverServices,
+            Some("single_host_bootstrapped".to_owned()),
+            now_ms_u64(),
+        )?;
+        executor::begin_step(
+            &paths.config_dir,
+            &lease,
+            &migration_id,
+            MigrationStepKind::VerifyPostCutover,
+            Some("verify_single_host_ready".to_owned()),
+            now_ms_u64(),
+        )?;
+
+        wait_for_service_health(&staged_descriptor, paths.port, &paths.service_label)?;
+        if !mcp_discover_once(&staged_descriptor, paths.port) {
+            return Err("single-host MCP discover probe failed".to_owned());
+        }
+        for label in [
+            &launchd.link_prod_label,
+            &launchd.legacy_link_label,
+            &launchd.supervisor_label,
+        ] {
+            if launchd_label_loaded_state(label) != Some(false) {
+                return Err(format!("sidecar {label} reappeared after single-host boot"));
+            }
+        }
+        let resolved_gen = current_target(paths)?
+            .as_deref()
+            .and_then(generation_id_from_target)
+            .map(str::to_owned);
+        if resolved_gen.as_deref() != Some(target_gen.generation_id.as_str()) {
+            return Err("runtime/current does not point to target generation".to_owned());
+        }
+        let host_pid = launchd_service_pid(&paths.service_label)
+            .ok_or_else(|| "single-host PID missing after health check".to_owned())?;
+        let health = fetch_health_payload(paths.port)
+            .ok_or_else(|| "single-host /health unreadable after verification".to_owned())?;
+
+        check_injected_failure(inject, FailureCheckpoint::BeforeJournalCommit)?;
+
+        let mut store = StateStore::open_in_dir(&paths.config_dir, "state")?;
+        let transition = GenerationTransitionRecord {
+            timestamp_ms: now_ms_i64(),
+            previous_generation: Some(backup.previous_generation.clone()),
+            new_generation: Some(target_gen.generation_id.clone()),
+            previous_source_commit: None,
+            new_source_commit: crate::runtime_meta::compiled_source_commit().map(str::to_owned),
+            trigger: "host_migrate".to_owned(),
+        };
+        store.activate_runtime_generation_with_transition(
+            &target_gen.generation_id,
+            None,
+            transition.timestamp_ms,
+            &transition,
+        )?;
+        executor::complete_step(
+            &paths.config_dir,
+            &lease,
+            &migration_id,
+            MigrationStepKind::VerifyPostCutover,
+            Some("single_host_committed".to_owned()),
+            now_ms_u64(),
+        )?;
+        Ok((host_pid, health))
+    })();
+
+    let (host_pid, health) = match commit_result {
+        Ok(ok) => {
+            phase_durations_ms.insert("cutover_and_commit".to_owned(), elapsed_ms(cutover_start));
+            emit_progress("single_host_ready", &format!("pid={}", ok.0));
+            ok
+        }
+        Err(error) => {
+            let abort_start = Instant::now();
+            let abort_res = abort_before_commit(
+                paths,
+                &lease,
+                &migration_id,
+                &launchd,
+                &backup,
+                &progress,
+                &error,
+            );
+            phase_durations_ms.insert("pre_commit_abort".to_owned(), elapsed_ms(abort_start));
+            let plist_hashes_after = collect_plist_hashes_after(paths, &launchd);
+            let _ = write_evidence(
+                paths,
+                &migration_id,
+                &json!({
+                    "schema_version": 1,
+                    "migration_id": migration_id,
+                    "state": if abort_res.is_ok() { "rolled_back" } else { "rolling_back" },
+                    "cutover_committed": false,
+                    "abort_reason": error,
+                    "abort_succeeded": abort_res.is_ok(),
+                    "abort_error": abort_res.as_ref().err(),
+                    "broker_retirement_state": BROKER_RETENTION_STATE,
+                    "plist_hashes_before": backup.plist_hashes_before,
+                    "plist_hashes_after": plist_hashes_after,
+                    "phase_durations_ms": phase_durations_ms,
+                }),
+            );
+            return match abort_res {
+                Ok(()) => Err(format!(
+                    "host migration aborted before commit and restored exact four-process layout: {error}"
+                )),
+                Err(abort_err) => Err(format!(
+                    "host migration failed ({error}) and pre-commit abort encountered error: {abort_err}"
+                )),
+            };
+        }
+    };
+
+    // Step 6: Post-commit cleanup. Committed migrations NEVER auto-restore.
+    let cleanup_start = Instant::now();
+    let cleanup_res =
+        run_post_commit_cleanup(paths, &launchd, &migration_id, &staged_plist_path, inject);
+    phase_durations_ms.insert("post_commit_cleanup".to_owned(), elapsed_ms(cleanup_start));
+    phase_durations_ms.insert("total".to_owned(), elapsed_ms(total_start));
+    let plist_hashes_after = collect_plist_hashes_after(paths, &launchd);
+    let journal_after = migration_journal::inspect_resume_state(&paths.config_dir)
+        .journal
+        .map(|p| p.journal);
+
+    let evidence = json!({
+        "schema_version": 1,
+        "migration_id": migration_id,
+        "state": "committed",
+        "cutover_committed": true,
+        "legacy_four_process_restore_allowed": false,
+        "host_pid": host_pid,
+        "active_generation": target_gen.generation_id,
+        "previous_generation": backup.previous_generation,
+        "broker_retirement_state": BROKER_RETENTION_STATE,
+        "plist_hashes_before": backup.plist_hashes_before,
+        "plist_hashes_after": plist_hashes_after,
+        "phase_durations_ms": phase_durations_ms,
+        "rollback_backups": journal_after
+            .as_ref()
+            .map(|j| public_rollback_backups(paths, &j.rollback)),
+        "single_host_health": health.get("single_host"),
+        "post_commit_cleanup_ok": cleanup_res.is_ok(),
+        "post_commit_cleanup_error": cleanup_res.as_ref().err(),
+    });
+    let evidence_path = write_evidence(paths, &migration_id, &evidence)?;
+
+    if let Err(cleanup_error) = cleanup_res {
+        return Err(format!(
+            "migration already committed; automatic four-process restore is forbidden; post-commit cleanup needs attention ({cleanup_error}); evidence={}",
+            evidence_path.display()
+        ));
+    }
+
+    emit_progress(
+        "rollback_evidence_available",
+        &format!("evidence={}", evidence_path.display()),
+    );
+    print_json(&json!({
+        "ok": true,
+        "mode": "execute",
+        "migration_id": migration_id,
+        "cutover_committed": true,
+        "host_pid": host_pid,
+        "active_generation": target_gen.generation_id,
+        "previous_generation": backup.previous_generation,
+        "broker_retirement_state": BROKER_RETENTION_STATE,
+        "evidence_path": evidence_path.to_string_lossy(),
+        "phase_durations_ms": evidence["phase_durations_ms"],
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::tests::{FakeEdgeSessions, spawn_counted_fake_edge};
+    use crate::link::handover::LegacyLinkHandoverProbe;
+    use crate::single_host::{MigrationJournalState, MigrationStepStatus};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct FixtureSnapshot {
+        server_plist: Vec<u8>,
+        link_prod_plist: Vec<u8>,
+        supervisor_plist: Vec<u8>,
+        current_target: PathBuf,
+        control_prod: Vec<u8>,
+        status_prod: Vec<u8>,
+        broker_bin: Vec<u8>,
+        broker_meta: Vec<u8>,
+    }
+
+    struct FixtureCleanup {
+        root: PathBuf,
+        labels: Vec<String>,
+    }
+
+    impl Drop for FixtureCleanup {
+        fn drop(&mut self) {
+            for label in &self.labels {
+                let _ = stop_launchd_job_and_wait(label);
+            }
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    struct IsolatedFourProcessFixture {
+        _env_guard: crate::test_env::TestEnvGuard,
+        _cleanup: FixtureCleanup,
+        config: PathBuf,
+        binary: PathBuf,
+        instance: InstanceId,
+        paths: ServicePaths,
+        link_prod_label: String,
+        supervisor_label: String,
+        link_prod_plist: PathBuf,
+        supervisor_plist: PathBuf,
+        broker_bin: PathBuf,
+        broker_meta: PathBuf,
+        control_prod: PathBuf,
+        status_prod: PathBuf,
+        edge: FakeEdgeSessions,
+        _edge_runtime: tokio::runtime::Runtime,
+        _edge_server: tokio::task::JoinHandle<()>,
+    }
+
+    impl IsolatedFourProcessFixture {
+        fn new(tag: &str) -> Option<Self> {
+            let env_guard = crate::test_env::lock();
+            if crate::service_lifecycle::probe_gui_domain_active().map(|(active, _)| active)
+                != Ok(true)
+            {
+                eprintln!("SKIP {tag}: user launchd GUI domain is unavailable");
+                return None;
+            }
+            let binary =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/herdr-mcp");
+            let binary = env::var_os("HERDR_TEST_UPDATE_BINARY")
+                .map(PathBuf::from)
+                .unwrap_or(binary);
+            assert!(
+                binary.is_file(),
+                "build target/debug/herdr-mcp before running P1-4F rehearsal tests"
+            );
+
+            let seq = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let instance_name = format!("p14f-{}-{seq}", std::process::id());
+            let instance = InstanceId::parse(&instance_name).unwrap();
+            let root = super::super::tests::root(&format!("p14f-{tag}"));
+            let home = root.join("home");
+            let config = root.join("config");
+            let source = root.join("source-bin");
+            fs::create_dir_all(&config).unwrap();
+            fs::copy(&binary, &source).unwrap();
+            assert!(
+                Command::new("/usr/bin/codesign")
+                    .args(["--force", "--sign", "-", "--identifier", "isolated.p14f"])
+                    .arg(&source)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+
+            let paths = ServicePaths::for_values(
+                instance.clone(),
+                home,
+                config.clone(),
+                source,
+                binary.clone(),
+                root.join("herdr.sock"),
+            );
+            let link_prod_label = instance.link_prod_label();
+            let supervisor_label = instance.supervisor_label();
+            let cleanup = FixtureCleanup {
+                root,
+                labels: vec![
+                    link_prod_label.clone(),
+                    supervisor_label.clone(),
+                    paths.service_label.clone(),
+                    paths.watchdog_label.clone(),
+                ],
+            };
+            for label in [
+                paths.service_label.as_str(),
+                link_prod_label.as_str(),
+                supervisor_label.as_str(),
+            ] {
+                assert_eq!(launchd_label_loaded_state(label), Some(false));
+            }
+
+            let edge_runtime = tokio::runtime::Runtime::new().unwrap();
+            let (edge_addr, edge, edge_server) = edge_runtime.block_on(spawn_counted_fake_edge());
+            let device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+            let edge_ws = format!("ws://{edge_addr}/ws");
+            let cfg_json = json!({
+                "runtime": { "backend": "none", "port": paths.port },
+                "edge": { "device_id": device_id }
+            });
+            atomic_write_fsynced(
+                &config.join("config.json"),
+                serde_json::to_string_pretty(&cfg_json).unwrap().as_bytes(),
+                0o600,
+            )
+            .unwrap();
+
+            let initial = prepare_generation(&paths).unwrap();
+            switch_current(&paths, &initial).unwrap();
+            {
+                let mut state = StateStore::open_in_dir(&config, "state").unwrap();
+                state
+                    .stage_runtime_generation(
+                        &initial.generation_id,
+                        initial.binary.to_string_lossy().as_ref(),
+                        &initial.sha256,
+                        "isolated",
+                        1,
+                    )
+                    .unwrap();
+                state
+                    .activate_runtime_generation(&initial.generation_id, 2)
+                    .unwrap();
+            }
+
+            fs::create_dir_all(paths.plist.parent().unwrap()).unwrap();
+            let mut server_env = service_environment(&paths, &BTreeMap::new(), &initial).unwrap();
+            server_env.remove("HERDR_EXTENSION_IPC_SOCKET");
+            server_env.extend([
+                ("HERDR_MCP_RUNTIME_BACKEND".into(), "none".into()),
+                ("NO_PROXY".into(), "127.0.0.1,localhost,::1".into()),
+                ("no_proxy".into(), "127.0.0.1,localhost,::1".into()),
+            ]);
+            let server_plist = encode_service_plist_for_layout(
+                &paths,
+                &server_env,
+                ServiceLayout::SplitCandidateV1,
+            )
+            .unwrap();
+            atomic_write_fsynced(&paths.plist, &server_plist, 0o600).unwrap();
+
+            let runtime_token = server_env.get("HERDR_MCP_TOKEN").unwrap().clone();
+            let link_prod_plist = plist_path_for(&paths, &link_prod_label);
+            let link_plist_bytes = Self::encode_link_plist(
+                &paths,
+                &link_prod_label,
+                &edge_ws,
+                device_id,
+                &runtime_token,
+            );
+            atomic_write_fsynced(&link_prod_plist, &link_plist_bytes, 0o600).unwrap();
+
+            let supervisor_state_path = config.join("herdr-supervisor-state.json");
+            atomic_write_fsynced(
+                &supervisor_state_path,
+                br#"{"schema_version":1,"desired_running":false,"health_state":"user_stopped","last_reason":"isolated_fixture","failure_streak":0,"attempts_total":0,"last_transition_at_ms":1,"last_attempt_at_ms":null,"owned_pid":null}"#,
+                0o600,
+            )
+            .unwrap();
+            let supervisor_plist = plist_path_for(&paths, &supervisor_label);
+            let supervisor_bytes = Self::encode_supervisor_plist(&paths, &supervisor_label);
+            atomic_write_fsynced(&supervisor_plist, &supervisor_bytes, 0o600).unwrap();
+
+            let broker_bin = crate::tcc_broker::broker_path(&config);
+            let broker_meta = crate::tcc_broker::broker_metadata_path(&config);
+            ensure_secure_dir(broker_bin.parent().unwrap()).unwrap();
+            atomic_write_fsynced(&broker_bin, b"isolated-fake-broker-bytes", 0o700).unwrap();
+            atomic_write_fsynced(
+                &broker_meta,
+                format!(
+                    "{{\"schema_version\":1,\"compat_revision\":{},\"preferred_signing_identifier\":\"{}\"}}",
+                    crate::tcc_broker::BROKER_COMPAT_REVISION,
+                    crate::tcc_broker::BROKER_SIGNING_IDENTIFIER
+                )
+                .as_bytes(),
+                0o600,
+            )
+            .unwrap();
+
+            let control_prod = config.join("runtime-control-prod.json");
+            let status_prod = config.join("runtime-status-prod.json");
+            atomic_write_fsynced(
+                &control_prod,
+                format!(
+                    "{{\"revision\":1,\"desired_active\":\"{}\"}}",
+                    initial.generation_id
+                )
+                .as_bytes(),
+                0o600,
+            )
+            .unwrap();
+            atomic_write_fsynced(
+                &status_prod,
+                format!(
+                    "{{\"processed_revision\":1,\"outcome\":\"ok\",\"manager\":{{\"active_generation\":\"{}\"}}}}",
+                    initial.generation_id
+                )
+                .as_bytes(),
+                0o600,
+            )
+            .unwrap();
+
+            bootstrap_with_retry(&paths.plist, &paths.service_label).unwrap();
+            wait_for_service_health(
+                &describe_service(Some(&server_plist), &paths).unwrap(),
+                paths.port,
+                &paths.service_label,
+            )
+            .unwrap_or_else(|error| {
+                let log = fs::read_to_string(&paths.log_path).unwrap_or_default();
+                let pid = launchd_service_pid(&paths.service_label);
+                panic!("candidate health failed ({error}); pid={pid:?}; log={log}");
+            });
+            bootstrap_with_retry(&supervisor_plist, &supervisor_label).unwrap();
+            wait_for_launchd_started(&supervisor_label).unwrap();
+            bootstrap_with_retry(&link_prod_plist, &link_prod_label).unwrap();
+            wait_for_launchd_started(&link_prod_label).unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline && edge.live.load(Ordering::SeqCst) < 1 {
+                thread::sleep(Duration::from_millis(25));
+            }
+            assert_eq!(edge.live.load(Ordering::SeqCst), 1, "old link must connect");
+            assert_eq!(edge.max_live.load(Ordering::SeqCst), 1);
+
+            Some(Self {
+                _env_guard: env_guard,
+                _cleanup: cleanup,
+                config,
+                binary,
+                instance,
+                paths,
+                link_prod_label,
+                supervisor_label,
+                link_prod_plist,
+                supervisor_plist,
+                broker_bin,
+                broker_meta,
+                control_prod,
+                status_prod,
+                edge,
+                _edge_runtime: edge_runtime,
+                _edge_server: edge_server,
+            })
+        }
+
+        fn encode_link_plist(
+            paths: &ServicePaths,
+            label: &str,
+            edge_ws: &str,
+            device_id: &str,
+            runtime_token: &str,
+        ) -> Vec<u8> {
+            let mut root = Dictionary::new();
+            root.insert("Label".into(), PlistValue::String(label.into()));
+            root.insert(
+                "ProgramArguments".into(),
+                PlistValue::Array(vec![
+                    PlistValue::String(paths.current_binary.to_string_lossy().into_owned()),
+                    PlistValue::String("link".into()),
+                    PlistValue::String("run".into()),
+                ]),
+            );
+            let mut env = Dictionary::new();
+            for (k, v) in [
+                ("HOME", paths.home.to_string_lossy().as_ref()),
+                (
+                    "HERDR_MCP_CONFIG_DIR",
+                    paths.config_dir.to_string_lossy().as_ref(),
+                ),
+                (
+                    "HERDR_MCP_STATE_DIR",
+                    paths.config_dir.to_string_lossy().as_ref(),
+                ),
+                ("HERDR_MCP_INSTANCE", paths.instance.name().unwrap()),
+                (
+                    "HERDR_RUNTIME_CONTROL_DIR",
+                    paths.config_dir.to_string_lossy().as_ref(),
+                ),
+                ("HERDR_EDGE_URL", edge_ws),
+                ("HERDR_WORKSTATION_ID", device_id),
+                ("HERDR_LINK_TOKEN", "isolated-link-token"),
+                ("HERDR_MCP_TOKEN", runtime_token),
+                (
+                    "HERDR_MCP_ENDPOINT",
+                    &format!("http://127.0.0.1:{}", paths.port),
+                ),
+                ("NO_PROXY", "127.0.0.1,localhost,::1"),
+                ("no_proxy", "127.0.0.1,localhost,::1"),
+            ] {
+                env.insert(k.into(), PlistValue::String(v.into()));
+            }
+            root.insert("EnvironmentVariables".into(), PlistValue::Dictionary(env));
+            root.insert("RunAtLoad".into(), PlistValue::Boolean(true));
+            root.insert("KeepAlive".into(), PlistValue::Boolean(true));
+            root.insert(
+                "StandardOutPath".into(),
+                PlistValue::String(
+                    paths
+                        .config_dir
+                        .join("link.log")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            );
+            root.insert(
+                "StandardErrorPath".into(),
+                PlistValue::String(
+                    paths
+                        .config_dir
+                        .join("link.log")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            );
+            let mut bytes = Vec::new();
+            PlistValue::Dictionary(root)
+                .to_writer_xml(&mut bytes)
+                .unwrap();
+            bytes
+        }
+
+        fn encode_supervisor_plist(paths: &ServicePaths, label: &str) -> Vec<u8> {
+            let mut root = Dictionary::new();
+            root.insert("Label".into(), PlistValue::String(label.into()));
+            root.insert(
+                "ProgramArguments".into(),
+                PlistValue::Array(vec![
+                    PlistValue::String(paths.current_binary.to_string_lossy().into_owned()),
+                    PlistValue::String("herdr-supervisor".into()),
+                    PlistValue::String("run".into()),
+                ]),
+            );
+            let mut env = Dictionary::new();
+            for (k, v) in [
+                ("HOME", paths.home.to_string_lossy().as_ref()),
+                (
+                    "HERDR_MCP_CONFIG_DIR",
+                    paths.config_dir.to_string_lossy().as_ref(),
+                ),
+                (
+                    "HERDR_MCP_STATE_DIR",
+                    paths.config_dir.to_string_lossy().as_ref(),
+                ),
+                ("HERDR_MCP_RUNTIME_BACKEND", "tui"),
+                (
+                    "HERDR_SOCKET_PATH",
+                    paths.herdr_socket.to_string_lossy().as_ref(),
+                ),
+                ("PATH", "/usr/bin:/bin"),
+            ] {
+                env.insert(k.into(), PlistValue::String(v.into()));
+            }
+            root.insert("EnvironmentVariables".into(), PlistValue::Dictionary(env));
+            root.insert("RunAtLoad".into(), PlistValue::Boolean(true));
+            root.insert("KeepAlive".into(), PlistValue::Boolean(true));
+            root.insert(
+                "StandardOutPath".into(),
+                PlistValue::String(
+                    paths
+                        .config_dir
+                        .join("supervisor.log")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            );
+            root.insert(
+                "StandardErrorPath".into(),
+                PlistValue::String(
+                    paths
+                        .config_dir
+                        .join("supervisor.log")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            );
+            let mut bytes = Vec::new();
+            PlistValue::Dictionary(root)
+                .to_writer_xml(&mut bytes)
+                .unwrap();
+            bytes
+        }
+
+        fn run_cli(&self, args: &[&str]) -> crate::child_process::BoundedOutput {
+            let mut cmd = Command::new(&self.binary);
+            cmd.args(args)
+                .env_clear()
+                .env("HOME", &self.paths.home)
+                .env("HERDR_MCP_CONFIG_DIR", &self.config)
+                .env("HERDR_MCP_STATE_DIR", &self.config)
+                .env("HERDR_MCP_INSTANCE", self.instance.name().unwrap())
+                .env("HERDR_SOCKET_PATH", &self.paths.herdr_socket)
+                .env("PATH", "/usr/bin:/bin")
+                .env("NO_PROXY", "127.0.0.1,localhost,::1")
+                .env("no_proxy", "127.0.0.1,localhost,::1")
+                .env("TMPDIR", std::env::temp_dir());
+            crate::child_process::run_bounded_output(&mut cmd, Duration::from_secs(60), 256 * 1024)
+                .unwrap()
+                .unwrap()
+        }
+
+        fn snapshot_bytes(&self) -> FixtureSnapshot {
+            FixtureSnapshot {
+                server_plist: fs::read(&self.paths.plist).unwrap(),
+                link_prod_plist: fs::read(&self.link_prod_plist).unwrap(),
+                supervisor_plist: fs::read(&self.supervisor_plist).unwrap(),
+                current_target: current_target(&self.paths).unwrap().unwrap(),
+                control_prod: fs::read(&self.control_prod).unwrap(),
+                status_prod: fs::read(&self.status_prod).unwrap(),
+                broker_bin: fs::read(&self.broker_bin).unwrap(),
+                broker_meta: fs::read(&self.broker_meta).unwrap(),
+            }
+        }
+    }
+
+    #[test]
+    fn user_runs_read_only_host_migrate_dry_run_inventory_on_four_process_fixture() {
+        let Some(fx) = IsolatedFourProcessFixture::new("dryrun") else {
+            return;
+        };
+        let before = fx.snapshot_bytes();
+        let pids_before = (
+            launchd_service_pid(&fx.paths.service_label),
+            launchd_service_pid(&fx.link_prod_label),
+            launchd_service_pid(&fx.supervisor_label),
+        );
+
+        let output = fx.run_cli(&["host", "migrate", "--dry-run"]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "dry-run failed: {stderr}\n{stdout}"
+        );
+        let parsed: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["mode"], "dry_run");
+        assert_eq!(parsed["preflight_ok"], true);
+        assert_eq!(parsed["broker_retirement_state"], BROKER_RETENTION_STATE);
+        assert_eq!(parsed["inventory"]["owner_mode"], "separate_launch_agents");
+        assert!(!stdout.contains("isolated-link-token"));
+        assert!(!stderr.contains("isolated-link-token"));
+        assert!(!fx.config.join("migration").exists());
+        assert_eq!(fx.snapshot_bytes(), before);
+        assert_eq!(
+            (
+                launchd_service_pid(&fx.paths.service_label),
+                launchd_service_pid(&fx.link_prod_label),
+                launchd_service_pid(&fx.supervisor_label),
+            ),
+            pids_before
+        );
+        assert_eq!(fx.edge.max_live.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn user_migrates_four_process_fixture_with_tcc_pause_resume_and_single_link() {
+        let Some(fx) = IsolatedFourProcessFixture::new("migrate") else {
+            return;
+        };
+        let before = fx.snapshot_bytes();
+        let old_link_pid = launchd_service_pid(&fx.link_prod_label).unwrap();
+
+        // 1. Without --force, TCC pause leaves 4-process fixture intact and proof absent.
+        let pause = fx.run_cli(&["host", "migrate", "--execute"]);
+        assert_eq!(
+            pause.status.code(),
+            Some(2),
+            "expected TCC pause exit 2: {}",
+            String::from_utf8_lossy(&pause.stderr)
+        );
+        let pause_json: Value = serde_json::from_slice(&pause.stdout).unwrap();
+        assert_eq!(pause_json["paused"], true);
+        assert_eq!(pause_json["reason"], "tcc_authorization_required");
+        assert_eq!(fx.snapshot_bytes(), before);
+        let paused_resume = migration_journal::inspect_resume_state(&fx.config);
+        assert_eq!(
+            paused_resume.outcome,
+            ResumeOutcome::AwaitingTccAuthorization
+        );
+        assert!(migration_journal::read_split_link_stop_proof(&fx.config).is_none());
+        let blocked_probe = LegacyLinkHandoverProbe::with_launchd_probe(
+            |_| Some(false),
+            migration_journal::read_split_link_stop_proof(&fx.config),
+        );
+        assert_eq!(
+            blocked_probe.assess().blocked_reason().as_deref(),
+            Some("stale_external_link_owner:split_link_stop_proof_missing")
+        );
+
+        // 2. Resume with --execute --force and verify single-host ownership + 1 Link max.
+        let apply = fx.run_cli(&["host", "migrate", "--execute", "--force"]);
+        let stdout = String::from_utf8_lossy(&apply.stdout);
+        let stderr = String::from_utf8_lossy(&apply.stderr);
+        assert!(apply.status.success(), "execute failed: {stderr}\n{stdout}");
+        let apply_json: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(apply_json["ok"], true);
+        assert_eq!(apply_json["cutover_committed"], true);
+        assert_eq!(
+            apply_json["broker_retirement_state"],
+            BROKER_RETENTION_STATE
+        );
+        assert!(stderr.contains("old_link_stopped"));
+        assert!(stderr.contains("single_host_ready"));
+
+        let server_bytes = fs::read(&fx.paths.plist).unwrap();
+        let desc = describe_service(Some(&server_bytes), &fx.paths).unwrap();
+        assert_eq!(desc.layout, Some(ServiceLayout::SingleHostV1));
+        assert!(mcp_discover_once(&desc, fx.paths.port));
+        let health = fetch_health_payload(fx.paths.port).unwrap();
+        assert_eq!(health["single_host"]["mode"], "single_host");
+        assert_eq!(launchd_label_loaded_state(&fx.link_prod_label), Some(false));
+        assert_eq!(
+            launchd_label_loaded_state(&fx.supervisor_label),
+            Some(false)
+        );
+        assert!(!fx.link_prod_plist.exists());
+        assert!(!fx.supervisor_plist.exists());
+        assert!(!fx.control_prod.exists());
+        assert_eq!(fs::read(&fx.broker_bin).unwrap(), before.broker_bin);
+        assert_eq!(fs::read(&fx.broker_meta).unwrap(), before.broker_meta);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && fx.edge.live.load(Ordering::SeqCst) < 1 {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(fx.edge.live.load(Ordering::SeqCst), 1);
+        assert_eq!(fx.edge.max_live.load(Ordering::SeqCst), 1);
+        assert!(fx.edge.sessions.load(Ordering::SeqCst) >= 2);
+
+        let proof = migration_journal::read_split_link_stop_proof(&fx.config).unwrap();
+        assert_eq!(proof.captured_pid, Some(old_link_pid as u32));
+        assert!(proof.pid_exited);
+        assert_eq!(
+            LegacyLinkHandoverProbe::with_launchd_probe(|_| Some(false), Some(proof)).assess(),
+            crate::link::handover::SplitToSingleHandover::Clear
+        );
+
+        let evidence_path = PathBuf::from(apply_json["evidence_path"].as_str().unwrap());
+        let evidence_text = fs::read_to_string(&evidence_path).unwrap();
+        assert!(!evidence_text.contains("isolated-link-token"));
+        // Evidence is a shareable record: no absolute backup paths, no home
+        // directory, no credential fields.
+        assert!(!evidence_text.contains("/Users/"));
+        assert!(!evidence_text.contains(&fx.paths.home.to_string_lossy().into_owned()));
+        assert!(!evidence_text.contains(&fx.config.to_string_lossy().into_owned()));
+        for forbidden in [
+            "HERDR_MCP_TOKEN",
+            "HERDR_LINK_TOKEN",
+            "token",
+            "credential",
+            "secret",
+        ] {
+            assert!(
+                !evidence_text
+                    .to_lowercase()
+                    .contains(&forbidden.to_lowercase()),
+                "evidence must not mention {forbidden}"
+            );
+        }
+        let evidence: Value = serde_json::from_str(&evidence_text).unwrap();
+        let backups = &evidence["rollback_backups"];
+        let journal = migration_journal::inspect_resume_state(&fx.config)
+            .journal
+            .unwrap()
+            .journal;
+        assert_eq!(
+            backups["previous_generation"],
+            json!(journal.rollback.previous_generation)
+        );
+        for (key, journal_path) in [
+            (
+                "previous_server_plist_backup",
+                journal.rollback.previous_server_plist_backup.clone(),
+            ),
+            (
+                "previous_link_plist_backup",
+                journal.rollback.previous_link_plist_backup.clone(),
+            ),
+            (
+                "previous_supervisor_plist_backup",
+                journal.rollback.previous_supervisor_plist_backup.clone(),
+            ),
+        ] {
+            let entry = &backups[key];
+            assert_eq!(entry["present"], json!(true), "{key} must report presence");
+            let file_name = entry["file_name"].as_str().unwrap();
+            assert!(
+                !file_name.contains('/'),
+                "{key} must expose only a bare file name: {file_name}"
+            );
+            let sha256 = entry["sha256"].as_str().unwrap();
+            assert_eq!(sha256.len(), 64, "{key} must carry a sha256 digest");
+            assert!(sha256.chars().all(|c| c.is_ascii_hexdigit()));
+            // The journal itself keeps the real path rollback needs.
+            let journal_path = journal_path.unwrap();
+            assert_eq!(
+                PathBuf::from(&journal_path),
+                fx.paths.backups_dir.join(file_name)
+            );
+            assert_eq!(sha256, sha256_hex(&fs::read(&journal_path).unwrap()));
+        }
+
+        let migration_id = apply_json["migration_id"].as_str().unwrap();
+        let lease = ServiceMutationLease::acquire(&fx.config).unwrap();
+        assert!(
+            executor::begin_pre_commit_abort(
+                &fx.config,
+                &lease,
+                migration_id,
+                "must refuse after commit".into(),
+                now_ms_u64()
+            )
+            .is_err()
+        );
+        drop(lease);
+
+        let second = fx.run_cli(&["host", "migrate", "--execute", "--force"]);
+        assert!(!second.status.success());
+    }
+
+    #[test]
+    fn user_aborts_before_commit_at_every_destructive_checkpoint_and_never_auto_restores_after_commit()
+     {
+        let Some(fx) = IsolatedFourProcessFixture::new("abort-matrix") else {
+            return;
+        };
+        let baseline = fx.snapshot_bytes();
+
+        for checkpoint in [
+            FailureCheckpoint::BeforeCutover,
+            FailureCheckpoint::AfterOldLinkStop,
+            FailureCheckpoint::AfterOldServerStop,
+            FailureCheckpoint::AfterOldSupervisorStop,
+            FailureCheckpoint::AfterPlistAndCurrentSwitch,
+            FailureCheckpoint::AfterHostBootstrapBeforeHealth,
+            FailureCheckpoint::BeforeJournalCommit,
+        ] {
+            let err = execute_host_migration(&fx.paths, true, Some(checkpoint)).unwrap_err();
+            assert!(
+                err.contains(checkpoint.label()),
+                "expected {} error, got: {err}",
+                checkpoint.label()
+            );
+            assert_eq!(
+                fx.snapshot_bytes(),
+                baseline,
+                "artifacts drifted after pre-commit abort at {}",
+                checkpoint.label()
+            );
+            assert!(launchd_service_pid(&fx.paths.service_label).is_some());
+            assert!(launchd_service_pid(&fx.link_prod_label).is_some());
+            assert!(launchd_service_pid(&fx.supervisor_label).is_some());
+            let server_desc = describe_service(Some(&baseline.server_plist), &fx.paths).unwrap();
+            assert!(mcp_discover_once(&server_desc, fx.paths.port));
+            assert_eq!(fx.edge.max_live.load(Ordering::SeqCst), 1);
+            assert!(migration_journal::read_split_link_stop_proof(&fx.config).is_none());
+
+            let resume = migration_journal::inspect_resume_state(&fx.config);
+            let journal = resume.journal.unwrap().journal;
+            if checkpoint == FailureCheckpoint::BeforeCutover {
+                assert_eq!(journal.state, MigrationJournalState::Failed);
+                // Reset the non-destructive Failed journal before the next destructive checkpoint.
+                fs::remove_dir_all(fx.config.join("migration")).unwrap();
+            } else {
+                assert_eq!(journal.state, MigrationJournalState::RolledBack);
+                assert!(
+                    journal
+                        .steps
+                        .iter()
+                        .all(|s| s.status != MigrationStepStatus::InProgress)
+                );
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline && fx.edge.live.load(Ordering::SeqCst) < 1 {
+                thread::sleep(Duration::from_millis(25));
+            }
+            assert_eq!(fx.edge.live.load(Ordering::SeqCst), 1);
+            assert_eq!(fx.edge.max_live.load(Ordering::SeqCst), 1);
+        }
+
+        // Post-commit cleanup failure MUST NOT auto-restore the 4-process layout.
+        let post_err =
+            execute_host_migration(&fx.paths, true, Some(FailureCheckpoint::AfterCommitCleanup))
+                .unwrap_err();
+        assert!(post_err.contains("already committed"));
+        let server_bytes = fs::read(&fx.paths.plist).unwrap();
+        let desc = describe_service(Some(&server_bytes), &fx.paths).unwrap();
+        assert_eq!(desc.layout, Some(ServiceLayout::SingleHostV1));
+        assert!(mcp_discover_once(&desc, fx.paths.port));
+        assert_eq!(launchd_label_loaded_state(&fx.link_prod_label), Some(false));
+        assert_eq!(
+            launchd_label_loaded_state(&fx.supervisor_label),
+            Some(false)
+        );
+        let committed = migration_journal::inspect_resume_state(&fx.config)
+            .journal
+            .unwrap()
+            .journal;
+        assert_eq!(committed.state, MigrationJournalState::Committed);
+        assert!(committed.cutover_committed);
+        assert!(!committed.rollback.legacy_four_process_restore_allowed);
+        assert_eq!(fx.edge.max_live.load(Ordering::SeqCst), 1);
+    }
+}

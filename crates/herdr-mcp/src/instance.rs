@@ -136,6 +136,30 @@ impl InstanceId {
         }
     }
 
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn link_prod_label(&self) -> String {
+        match &self.name {
+            None => crate::link::ownership::LINK_PROD_LABEL.to_owned(),
+            Some(name) => format!("dev.herdr-mcp.{name}.link-prod"),
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn legacy_link_label(&self) -> String {
+        match &self.name {
+            None => crate::link::ownership::LINK_LABEL.to_owned(),
+            Some(name) => format!("dev.herdr-mcp.{name}.link"),
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn supervisor_label(&self) -> String {
+        match &self.name {
+            None => DEFAULT_HERDR_SUPERVISOR_LABEL.to_owned(),
+            Some(name) => format!("dev.herdr-mcp.{name}.herdr-supervisor"),
+        }
+    }
+
     /// Default loopback port for this instance.
     /// Named instances use a stable port in `8800..=8999` so they never take `8772`.
     pub fn default_port(&self) -> u16 {

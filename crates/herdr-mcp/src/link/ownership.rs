@@ -143,16 +143,17 @@ pub fn program_points_at_repo_checkout(args: &[String]) -> bool {
     })
 }
 
-/// True when ProgramArguments use the managed active-runtime binary path shape.
-pub fn program_points_at_managed_runtime(args: &[String], home: &Path) -> bool {
-    let expected = home
-        .join(".config")
-        .join("herdr-mcp")
-        .join("runtime")
-        .join("current")
-        .join("herdr-mcp");
+/// True when ProgramArguments use the managed active-runtime binary path shape
+/// inside `config_dir`.
+pub(crate) fn program_points_at_managed_runtime_in(args: &[String], config_dir: &Path) -> bool {
+    let expected = config_dir.join("runtime").join("current").join("herdr-mcp");
     args.first()
         .is_some_and(|first| Path::new(first) == expected.as_path())
+}
+
+/// True when ProgramArguments use the managed active-runtime binary path shape.
+pub fn program_points_at_managed_runtime(args: &[String], home: &Path) -> bool {
+    program_points_at_managed_runtime_in(args, &home.join(".config").join("herdr-mcp"))
 }
 
 /// Runtime-control generation ids that are still Node-era product versions.

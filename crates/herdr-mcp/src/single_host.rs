@@ -8,9 +8,7 @@
 use crate::config::{Config, normalize_device_id};
 use crate::herdr_supervisor;
 use crate::instance::InstanceId;
-use crate::link::ownership::{
-    self as link_ownership, LINK_LABEL, LINK_PROD_LABEL, LinkImplementation,
-};
+use crate::link::ownership::{self as link_ownership, LINK_PROD_LABEL, LinkImplementation};
 use crate::link::telemetry as link_telemetry;
 #[cfg(any(target_os = "macos", test))]
 use crate::macos_permissions::authorization_required;
@@ -607,7 +605,11 @@ pub(crate) fn collect_inventory_in(
     probes: &SingleHostLiveProbes<'_>,
 ) -> SingleHostState {
     let service_snapshot = service_manager::inspect_service_artifacts(home, config_dir, instance);
-    let supervisor_snapshot = herdr_supervisor::inspect_artifacts(home, config_dir);
+    let supervisor_snapshot = herdr_supervisor::inspect_artifacts_for_label(
+        home,
+        config_dir,
+        &instance.supervisor_label(),
+    );
     collect_inventory_with_snapshots(
         home,
         config_dir,
@@ -640,8 +642,14 @@ fn collect_inventory_with_snapshots(
         && service_snapshot.plist_error.is_none();
 
     let mcp = build_mcp_health(&service_snapshot, is_single_host_service, probes);
-    let (link, link_plist_device_id) =
-        build_link_health(home, config_dir, is_single_host_service, &mcp, probes);
+    let (link, link_plist_device_id) = build_link_health(
+        home,
+        config_dir,
+        instance,
+        is_single_host_service,
+        &mcp,
+        probes,
+    );
     let supervisor = build_supervisor_health_from_snapshot(
         supervisor_snapshot,
         is_single_host_service,
@@ -826,13 +834,16 @@ fn build_mcp_health(
 fn build_link_health(
     home: &Path,
     config_dir: &Path,
+    instance: &InstanceId,
     is_single_host_service: bool,
     mcp: &SubsystemHealth,
     probes: &SingleHostLiveProbes<'_>,
 ) -> (SubsystemHealth, Option<String>) {
+    let link_prod_label = instance.link_prod_label();
+    let legacy_link_label = instance.legacy_link_label();
     let prod =
-        link_ownership::assess_agent(home, LINK_PROD_LABEL, probes.link_loaded.unwrap_or(false));
-    let legacy = link_ownership::assess_agent(home, LINK_LABEL, false);
+        link_ownership::assess_agent(home, &link_prod_label, probes.link_loaded.unwrap_or(false));
+    let legacy = link_ownership::assess_agent(home, &legacy_link_label, false);
 
     // `link_ownership::assess_agent` swallows plist parse failures by returning
     // empty ProgramArguments. Re-check readability when the plist exists on disk
@@ -865,7 +876,7 @@ fn build_link_health(
                 running: probes.link_running,
                 owned: None,
                 owner: SubsystemOwner::Unknown,
-                label: Some(LINK_PROD_LABEL.to_owned()),
+                label: Some(link_prod_label.clone()),
                 reason: Some(format!("link_plist_unreadable: {error}")),
             },
             prod.workstation_id,
@@ -885,11 +896,11 @@ fn build_link_health(
     // the job is live.
     if is_single_host_service {
         let stale = if probes.link_loaded == Some(true) {
-            Some((LINK_PROD_LABEL, "launchd_loaded"))
+            Some((link_prod_label.as_str(), "launchd_loaded"))
         } else if prod.present {
-            Some((LINK_PROD_LABEL, "plist_present"))
+            Some((link_prod_label.as_str(), "plist_present"))
         } else if legacy.present {
-            Some((LINK_LABEL, "plist_present"))
+            Some((legacy_link_label.as_str(), "plist_present"))
         } else {
             None
         };
@@ -969,10 +980,13 @@ fn build_link_health(
     let (owner, owned) = if prod.present {
         match prod.implementation {
             LinkImplementation::Rust
-                if link_ownership::program_points_at_managed_runtime(
+                if (link_ownership::program_points_at_managed_runtime_in(
+                    &prod.program_arguments,
+                    config_dir,
+                ) || link_ownership::program_points_at_managed_runtime(
                     &prod.program_arguments,
                     home,
-                ) && !link_ownership::program_points_at_repo_checkout(
+                )) && !link_ownership::program_points_at_repo_checkout(
                     &prod.program_arguments,
                 ) =>
             {
@@ -1052,7 +1066,7 @@ fn build_link_health(
             running,
             owned,
             owner,
-            label: Some(LINK_PROD_LABEL.to_owned()),
+            label: Some(link_prod_label),
             reason,
         },
         prod.workstation_id,
@@ -1072,7 +1086,7 @@ fn build_supervisor_health_from_snapshot(
             running: probes.supervisor_running,
             owned: None,
             owner: SubsystemOwner::Unknown,
-            label: Some(snapshot.label.to_owned()),
+            label: Some(snapshot.label.clone()),
             reason: Some(format!("supervisor_plist_unreadable: {error}")),
         };
     }
@@ -1098,7 +1112,7 @@ fn build_supervisor_health_from_snapshot(
             running: probes.supervisor_running,
             owned: None,
             owner: SubsystemOwner::Unknown,
-            label: Some(snapshot.label.to_owned()),
+            label: Some(snapshot.label.clone()),
             reason: Some(reason),
         };
     }
@@ -1151,7 +1165,7 @@ fn build_supervisor_health_from_snapshot(
             running: None,
             owned,
             owner,
-            label: Some(snapshot.label.to_owned()),
+            label: Some(snapshot.label.clone()),
             reason: Some(format!("supervisor_state_unreadable: {error}")),
         };
     }
@@ -1217,7 +1231,7 @@ fn build_supervisor_health_from_snapshot(
         running,
         owned,
         owner,
-        label: Some(snapshot.label.to_owned()),
+        label: Some(snapshot.label),
         reason,
     }
 }

@@ -30,7 +30,7 @@ pub(crate) const HANDOVER_BLOCKED_REASON: &str = "stale_external_link_owner";
 /// Evidence that a previous split Link owner was stopped, produced by the
 /// split→single migration executor: the captured Link PID and whether it has
 /// exited. `None` or `pid_exited == false` blocks managed admission.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SplitLinkStopProof {
     pub(crate) captured_pid: Option<u32>,
     pub(crate) pid_exited: bool,

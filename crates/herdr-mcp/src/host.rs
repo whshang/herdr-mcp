@@ -257,12 +257,15 @@ fn host_health_mode(layout: Option<crate::service_manager::ServiceLayout>) -> &'
     }
 }
 
-fn link_handover_probe(paths: &RuntimePaths) -> LegacyLinkHandoverProbe {
+fn link_handover_probe(
+    paths: &RuntimePaths,
+    stop_proof: Option<crate::link::handover::SplitLinkStopProof>,
+) -> LegacyLinkHandoverProbe {
     #[cfg(target_os = "linux")]
     if managed_service_layout() == Some(crate::service_manager::ServiceLayout::SingleHostV1) {
         return LegacyLinkHandoverProbe::for_linux_service();
     }
-    LegacyLinkHandoverProbe::for_instance(paths.instance.is_named(), None)
+    LegacyLinkHandoverProbe::for_instance(paths.instance.is_named(), stop_proof)
 }
 
 impl HostRuntimeStatus {
@@ -642,13 +645,18 @@ fn start_lazy_link_task(
         }
         Ok(Some(link_config)) => {
             // The migration executor (P1-4F) supplies the captured-PID exit proof;
-            // until that seam exists, managed split→single admission stays blocked
-            // while a named-instance rehearsal reasons over an isolated launchd plane.
+            // until that proof is persisted in the active migration journal,
+            // managed split→single admission stays blocked while a named-instance
+            // rehearsal reasons over an isolated launchd plane.
+            let stop_proof =
+                crate::migration_journal::read_split_link_stop_proof(&paths.config_dir);
             #[cfg(test)]
-            let handover_probe =
-                Arc::new(handover_probe_override.unwrap_or_else(|| link_handover_probe(paths)));
+            let handover_probe = Arc::new(
+                handover_probe_override
+                    .unwrap_or_else(|| link_handover_probe(paths, stop_proof.clone())),
+            );
             #[cfg(not(test))]
-            let handover_probe = Arc::new(link_handover_probe(paths));
+            let handover_probe = Arc::new(link_handover_probe(paths, stop_proof));
             #[cfg(test)]
             let budget = budget_override.unwrap_or_else(RestartBudget::default_budget);
             #[cfg(not(test))]

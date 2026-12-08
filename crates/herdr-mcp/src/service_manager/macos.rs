@@ -22,6 +22,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod migrate;
+pub(crate) use migrate::run_host_migrate;
+
 #[cfg(test)]
 const SERVICE_LABEL: &str = crate::instance::DEFAULT_SERVICE_LABEL;
 const WATCHDOG_LABEL: &str = crate::instance::DEFAULT_WATCHDOG_LABEL;
@@ -4552,7 +4555,7 @@ mod tests {
         ));
     }
 
-    fn root(label: &str) -> PathBuf {
+    pub(super) fn root(label: &str) -> PathBuf {
         env::temp_dir().join(format!(
             "herdr-mcp-service-{label}-{}-{}",
             std::process::id(),

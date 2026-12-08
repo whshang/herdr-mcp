@@ -16,7 +16,9 @@
 use crate::config::Config;
 use crate::herdr_supervisor;
 use crate::instance::InstanceId;
-use crate::link::ownership::{self as link_ownership, LINK_LABEL, LINK_PROD_LABEL};
+use crate::link::ownership as link_ownership;
+#[cfg(test)]
+use crate::link::ownership::LINK_PROD_LABEL;
 use crate::service_manager::{self, ServiceLayout, ServiceMutationLease};
 use crate::single_host::{
     self, HostOwnerMode, MIGRATION_JOURNAL_SCHEMA_VERSION, MigrationJournal, MigrationJournalState,
@@ -67,13 +69,15 @@ pub(crate) fn linux_backup_path(config_dir: &Path, id: &str) -> PathBuf {
 }
 
 /// Durable journal envelope persisting [`MigrationJournal`] alongside the
-/// captured [`preflight::PreflightInventory`].
+/// captured [`preflight::PreflightInventory`] and optional handover stop proof.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PersistedMigrationJournal {
     #[serde(flatten)]
     pub(crate) journal: MigrationJournal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) preflight_inventory: Option<preflight::PreflightInventory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) split_link_stop_proof: Option<crate::link::handover::SplitLinkStopProof>,
 }
 
 impl PersistedMigrationJournal {
@@ -283,6 +287,37 @@ pub(crate) fn inspect_resume_state(config_dir: &Path) -> ResumeState {
         journal: Some(persisted),
         migration_id: None,
     }
+}
+
+/// Read-only lookup of a valid [`SplitLinkStopProof`] recorded by the migration
+/// executor. Fails closed (`None`) unless the active journal is validated and
+/// either committed (`cutover_committed=true`) or currently executing
+/// `CutoverServices` (`InProgress` or `Completed` before commit).
+pub(crate) fn read_split_link_stop_proof(
+    config_dir: &Path,
+) -> Option<crate::link::handover::SplitLinkStopProof> {
+    let state = inspect_resume_state(config_dir);
+    let persisted = state.journal?;
+    let proof = persisted.split_link_stop_proof?;
+    if !proof.pid_exited {
+        return None;
+    }
+    let journal = &persisted.journal;
+    let admitted = match journal.state {
+        MigrationJournalState::Committed => journal.cutover_committed,
+        MigrationJournalState::InProgress => {
+            !journal.cutover_committed
+                && journal.steps.iter().any(|record| {
+                    record.step == MigrationStepKind::CutoverServices
+                        && matches!(
+                            record.status,
+                            MigrationStepStatus::InProgress | MigrationStepStatus::Completed
+                        )
+                })
+        }
+        _ => false,
+    };
+    admitted.then_some(proof)
 }
 
 /// Fixed reason code, optional safe pointer id, and diagnostic detail. Kept small
@@ -645,7 +680,7 @@ fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, 
 
 /// Read-only preflight inventory capture for the 4-process -> single-host
 /// migration. Never writes files, never spawns mutations, never leaks secrets.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) mod preflight {
     use super::*;
     use std::io::Read;
@@ -731,7 +766,7 @@ pub(crate) mod preflight {
         pub(crate) ledger_error: Option<String>,
     }
 
-    pub(super) fn capture_preflight_inventory(
+    pub(crate) fn capture_preflight_inventory(
         home: &Path,
         config_dir: &Path,
         instance: &InstanceId,
@@ -743,7 +778,9 @@ pub(crate) mod preflight {
         let single_host =
             single_host::collect_inventory_in(home, config_dir, instance, config, probes);
         let service = service_manager::inspect_service_artifacts(home, config_dir, instance);
-        let supervisor = herdr_supervisor::inspect_artifacts(home, config_dir);
+        let supervisor_label = instance.supervisor_label();
+        let supervisor =
+            herdr_supervisor::inspect_artifacts_for_label(home, config_dir, &supervisor_label);
         let launch_agents = home.join("Library").join("LaunchAgents");
 
         let mut server_plist = inspect_plist(
@@ -770,14 +807,15 @@ pub(crate) mod preflight {
             watchdog_loaded,
         );
 
+        let link_prod_label = instance.link_prod_label();
         let mut link_prod = inspect_plist(
-            &launch_agents.join(format!("{LINK_PROD_LABEL}.plist")),
-            LINK_PROD_LABEL,
+            &launch_agents.join(format!("{link_prod_label}.plist")),
+            &link_prod_label,
             probes.link_loaded,
         );
         let link_prod_agent = link_ownership::assess_agent(
             home,
-            LINK_PROD_LABEL,
+            &link_prod_label,
             probes.link_loaded.unwrap_or(false),
         );
         link_prod.present |= link_prod_agent.present;
@@ -794,18 +832,19 @@ pub(crate) mod preflight {
                 .filter(|reason| reason.starts_with("link_plist_unreadable"))
         });
 
+        let legacy_link_label = instance.legacy_link_label();
         let mut legacy_link = inspect_plist(
-            &launch_agents.join(format!("{LINK_LABEL}.plist")),
-            LINK_LABEL,
+            &launch_agents.join(format!("{legacy_link_label}.plist")),
+            &legacy_link_label,
             None,
         );
-        let legacy_link_agent = link_ownership::assess_agent(home, LINK_LABEL, false);
+        let legacy_link_agent = link_ownership::assess_agent(home, &legacy_link_label, false);
         legacy_link.present |= legacy_link_agent.present;
         legacy_link.implementation = Some(legacy_link_agent.implementation.as_str().to_owned());
 
         let mut supervisor_plist = inspect_plist(
             &launch_agents.join(format!("{}.plist", supervisor.label)),
-            supervisor.label,
+            &supervisor.label,
             probes.supervisor_loaded,
         );
         supervisor_plist.present |= supervisor.plist_present;
@@ -1177,11 +1216,8 @@ pub(crate) mod preflight {
     }
 }
 
-/// Durable journal write side: `open`/`begin`/`complete`/`fail` transitions.
-///
-/// P1-4D/P1-4F drive these; P1-4B lands the executor and its tests without any
-/// cutover caller, so it is exempt from dead-code analysis until then.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Durable journal write side: `open`/`begin`/`complete`/`fail`/abort transitions.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) mod executor {
     use super::*;
 
@@ -1336,6 +1372,7 @@ pub(crate) mod executor {
         let persisted = PersistedMigrationJournal {
             journal,
             preflight_inventory: inventory.cloned(),
+            split_link_stop_proof: None,
         };
         let journal_file = journal_filename(&migration_id);
         write_persisted_journal(
@@ -1546,6 +1583,162 @@ pub(crate) mod executor {
             record.completed_at_ms = None;
             record.detail = Some(detail);
             journal.state = MigrationJournalState::Failed;
+            Ok(())
+        })
+    }
+
+    /// Record durable backup paths inside `journal.rollback` before cutover.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn record_rollback_backups(
+        config_dir: &Path,
+        lease: &ServiceMutationLease,
+        migration_id: &str,
+        server_backup: Option<String>,
+        link_backup: Option<String>,
+        supervisor_backup: Option<String>,
+        now_ms: u64,
+    ) -> Result<PersistedMigrationJournal, String> {
+        mutate_journal(config_dir, lease, migration_id, now_ms, |persisted| {
+            let journal = &mut persisted.journal;
+            if journal.cutover_committed || journal.state == MigrationJournalState::Committed {
+                return Err("cannot update rollback backups after commit".to_owned());
+            }
+            if server_backup.is_some() {
+                journal.rollback.previous_server_plist_backup = server_backup;
+            }
+            if link_backup.is_some() {
+                journal.rollback.previous_link_plist_backup = link_backup;
+            }
+            if supervisor_backup.is_some() {
+                journal.rollback.previous_supervisor_plist_backup = supervisor_backup;
+            }
+            Ok(())
+        })
+    }
+
+    /// Pause migration before cutover when TCC authorization has not yet been verified.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pause_for_tcc(
+        config_dir: &Path,
+        lease: &ServiceMutationLease,
+        migration_id: &str,
+        detail: String,
+        now_ms: u64,
+    ) -> Result<PersistedMigrationJournal, String> {
+        mutate_journal(config_dir, lease, migration_id, now_ms, |persisted| {
+            let journal = &mut persisted.journal;
+            if journal.cutover_committed || journal.state == MigrationJournalState::Committed {
+                return Err("cannot pause committed migration for TCC".to_owned());
+            }
+            let cutover_idx = step_index(&journal.steps, MigrationStepKind::CutoverServices)?;
+            if journal.steps[cutover_idx].status != MigrationStepStatus::Pending {
+                return Err("cannot pause for TCC once cutover_services has started".to_owned());
+            }
+            let tcc_idx = step_index(&journal.steps, MigrationStepKind::VerifyTccAuthorization)?;
+            if journal.steps[tcc_idx].status != MigrationStepStatus::Pending {
+                return Err("verify_tcc_authorization must be pending to pause".to_owned());
+            }
+            journal.steps[tcc_idx].detail = Some(detail);
+            journal.state = MigrationJournalState::AwaitingTccAuthorization;
+            Ok(())
+        })
+    }
+
+    /// Persist the captured old-Link exit proof before starting the single host.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn record_split_link_stop_proof(
+        config_dir: &Path,
+        lease: &ServiceMutationLease,
+        migration_id: &str,
+        proof: crate::link::handover::SplitLinkStopProof,
+        now_ms: u64,
+    ) -> Result<PersistedMigrationJournal, String> {
+        mutate_journal(config_dir, lease, migration_id, now_ms, |persisted| {
+            let journal = &mut persisted.journal;
+            if journal.cutover_committed || journal.state != MigrationJournalState::InProgress {
+                return Err(
+                    "split_link_stop_proof can only be recorded while migration is in_progress before commit"
+                        .to_owned(),
+                );
+            }
+            let cutover_idx = step_index(&journal.steps, MigrationStepKind::CutoverServices)?;
+            if journal.steps[cutover_idx].status != MigrationStepStatus::InProgress {
+                return Err(
+                    "split_link_stop_proof requires cutover_services to be in_progress".to_owned(),
+                );
+            }
+            persisted.split_link_stop_proof = Some(proof);
+            Ok(())
+        })
+    }
+
+    /// Transition an uncommitted migration into `rolling_back`. Hard-refuses
+    /// any journal whose cutover has committed.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn begin_pre_commit_abort(
+        config_dir: &Path,
+        lease: &ServiceMutationLease,
+        migration_id: &str,
+        detail: String,
+        now_ms: u64,
+    ) -> Result<PersistedMigrationJournal, String> {
+        mutate_journal(config_dir, lease, migration_id, now_ms, |persisted| {
+            let journal = &mut persisted.journal;
+            if journal.cutover_committed
+                || !journal.rollback.legacy_four_process_restore_allowed
+                || journal.state == MigrationJournalState::Committed
+            {
+                return Err(
+                    "migration is already committed; automatic four-process restore is forbidden"
+                        .to_owned(),
+                );
+            }
+            for record in &mut journal.steps {
+                if record.status == MigrationStepStatus::InProgress {
+                    record.status = MigrationStepStatus::Failed;
+                    record.completed_at_ms = None;
+                    record.detail = Some(detail.clone());
+                }
+            }
+            persisted.split_link_stop_proof = None;
+            journal.state = MigrationJournalState::RollingBack;
+            Ok(())
+        })
+    }
+
+    /// Mark an aborted pre-commit migration `rolled_back` after the 4-process
+    /// layout has been restored.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn complete_pre_commit_abort(
+        config_dir: &Path,
+        lease: &ServiceMutationLease,
+        migration_id: &str,
+        detail: String,
+        now_ms: u64,
+    ) -> Result<PersistedMigrationJournal, String> {
+        mutate_journal(config_dir, lease, migration_id, now_ms, |persisted| {
+            let journal = &mut persisted.journal;
+            if journal.cutover_committed
+                || !journal.rollback.legacy_four_process_restore_allowed
+                || journal.state != MigrationJournalState::RollingBack
+            {
+                return Err(
+                    "complete_pre_commit_abort requires an uncommitted rolling_back journal"
+                        .to_owned(),
+                );
+            }
+            for record in &mut journal.steps {
+                if matches!(
+                    record.status,
+                    MigrationStepStatus::InProgress | MigrationStepStatus::Failed
+                ) {
+                    record.status = MigrationStepStatus::RolledBack;
+                    record.completed_at_ms = None;
+                    record.detail = Some(detail.clone());
+                }
+            }
+            persisted.split_link_stop_proof = None;
+            journal.state = MigrationJournalState::RolledBack;
             Ok(())
         })
     }

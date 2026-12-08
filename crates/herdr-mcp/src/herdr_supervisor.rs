@@ -211,7 +211,7 @@ pub(crate) fn doctor_line() -> String {
 /// and persisted `herdr-supervisor-state.json`). Never mutates launchd or state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SupervisorArtifactSnapshot {
-    pub(crate) label: &'static str,
+    pub(crate) label: String,
     pub(crate) plist_present: bool,
     pub(crate) plist_owned: Option<bool>,
     pub(crate) plist_error: Option<String>,
@@ -279,7 +279,7 @@ impl SupervisorArtifactSnapshot {
     #[cfg(any(not(target_os = "macos"), test))]
     pub(crate) fn unsupported_platform(os: &str) -> Self {
         Self {
-            label: LABEL,
+            label: LABEL.to_owned(),
             plist_present: false,
             plist_owned: None,
             plist_error: None,
@@ -292,18 +292,21 @@ impl SupervisorArtifactSnapshot {
     }
 }
 
-pub(crate) fn inspect_artifacts(
+pub(crate) fn inspect_artifacts_for_label(
     home: &std::path::Path,
     config_dir: &std::path::Path,
+    label: &str,
 ) -> SupervisorArtifactSnapshot {
     #[cfg(target_os = "macos")]
     {
-        platform::inspect_artifacts(home, config_dir)
+        platform::inspect_artifacts_for_label(home, config_dir, label)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (home, config_dir);
-        SupervisorArtifactSnapshot::unsupported_platform(std::env::consts::OS)
+        let mut snapshot = SupervisorArtifactSnapshot::unsupported_platform(std::env::consts::OS);
+        snapshot.label = label.to_owned();
+        snapshot
     }
 }
 
@@ -613,10 +616,14 @@ mod platform {
         is_loaded().ok()
     }
 
-    pub(super) fn inspect_artifacts(home: &Path, config_dir: &Path) -> SupervisorArtifactSnapshot {
+    pub(super) fn inspect_artifacts_for_label(
+        home: &Path,
+        config_dir: &Path,
+        label: &str,
+    ) -> SupervisorArtifactSnapshot {
         let plist_path = home
             .join("Library/LaunchAgents")
-            .join(format!("{LABEL}.plist"));
+            .join(format!("{label}.plist"));
         let (plist_present, plist_owned, plist_error) = match fs::symlink_metadata(&plist_path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 (false, Some(false), None)
@@ -636,7 +643,7 @@ mod platform {
                     Some("supervisor plist root is not a dictionary".to_owned()),
                 ),
                 Ok(value) => {
-                    let owned = owned_config_root_from_plist(&value)
+                    let owned = owned_config_root_from_plist_for_label(&value, label)
                         .is_some_and(|owner_config| owner_config == config_dir);
                     (true, Some(owned), None)
                 }
@@ -673,7 +680,7 @@ mod platform {
             ),
         };
         SupervisorArtifactSnapshot {
-            label: LABEL,
+            label: label.to_owned(),
             plist_present,
             plist_owned,
             plist_error,
@@ -1757,8 +1764,15 @@ mod platform {
     }
 
     pub(super) fn owned_config_root_from_plist(value: &PlistValue) -> Option<PathBuf> {
+        owned_config_root_from_plist_for_label(value, LABEL)
+    }
+
+    pub(super) fn owned_config_root_from_plist_for_label(
+        value: &PlistValue,
+        expected_label: &str,
+    ) -> Option<PathBuf> {
         let dict = value.as_dictionary()?;
-        if dict.get("Label").and_then(PlistValue::as_string) != Some(LABEL) {
+        if dict.get("Label").and_then(PlistValue::as_string) != Some(expected_label) {
             return None;
         }
         let args = dict.get("ProgramArguments")?.as_array()?;
