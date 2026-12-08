@@ -42,7 +42,8 @@
 use crate::child_process;
 use crate::config::{TerminalsConfig, validate_terminal_endpoint_alias};
 use crate::progressive_skills::{
-    TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEND_METHOD,
+    TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_PUT_METHOD, TERMINAL_RUN_METHOD,
+    TERMINAL_SEND_METHOD,
 };
 #[cfg(test)]
 use crate::progressive_skills::{
@@ -263,6 +264,7 @@ pub(crate) fn capabilities_json() -> Value {
         "wait": "supported",
         "events": "supported",
         "label": "supported",
+        "put": "supported",
         "send_keys": "unsupported",
         "send_text": "unsupported",
         "exec": "unsupported",
@@ -4355,6 +4357,110 @@ pub(crate) fn handle_label(
         projected["delivery_state"] = json!("delivered");
         projected["label"] = label.map_or(Value::Null, |text| json!(text));
         projected["creation_receipt_op_id"] = json!(owned.receipt.op_id);
+        projected
+    }
+}
+
+/// Receipt-gated `herdr_mcp.terminal.put` for a runtime-created tmux pane.
+/// Stages the file into a receipt-scoped private inbox inside the verified
+/// pane's authorized working directory without overwriting or following symlinks.
+pub(crate) fn handle_put(
+    terminals: &TerminalsConfig,
+    tmux_bin: &Path,
+    store: &StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_PUT_METHOD;
+    if let Err(err) = validate_write_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "source_path",
+            "content_base64",
+            "name",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = reject_cross_machine(object) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (terminals, tmux_bin, store, deadline);
+        return TmuxError::new(
+            "tmux_unsupported_platform",
+            "local tmux Unix sockets are only supported on Unix platforms",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(unix)]
+    {
+        let owned = match resolve_owned_pane_for_write(
+            terminals, tmux_bin, store, object, deadline, true,
+        ) {
+            Ok(owned) => owned,
+            Err(err) => return err.into_json(method),
+        };
+        let payload = match crate::terminal_ops::extract_and_validate_put_payload(object) {
+            Ok(payload) => payload,
+            Err(err) => {
+                let mut e = TmuxError::new(err.code, err.message);
+                if err.delivery_state == "unknown" {
+                    e.delivery_state = "unknown";
+                }
+                return e.into_json(method);
+            }
+        };
+        let published = match crate::terminal_ops::publish_put_to_receipt_inbox(
+            &owned.receipt.cwd,
+            &owned.receipt.op_id,
+            &payload,
+        ) {
+            Ok(path) => path,
+            Err(err) => {
+                let mut e = TmuxError::new(err.code, err.message);
+                if err.delivery_state == "unknown" {
+                    e.delivery_state = "unknown";
+                }
+                return e.into_json(method);
+            }
+        };
+        let mut projected = owned.pane.to_json(&owned.probe);
+        if let Some(obj) = projected.as_object_mut() {
+            obj.insert(
+                "object_generation".to_owned(),
+                json!(
+                    owned
+                        .pane
+                        .object_generation(&owned.probe.endpoint_generation)
+                ),
+            );
+        }
+        projected["ok"] = json!(true);
+        projected["method"] = json!(method);
+        projected["fallback_allowed"] = json!(false);
+        projected["delivery_state"] = json!("delivered");
+        projected["creation_receipt_op_id"] = json!(owned.receipt.op_id);
+        projected["name"] = json!(payload.name);
+        projected["path"] = json!(published.to_string_lossy());
+        projected["bytes"] = json!(payload.bytes.len());
+        projected["sha256"] = json!(payload.sha256);
+        projected["source_root"] = payload
+            .source_root
+            .as_ref()
+            .map_or(Value::Null, |p| json!(p.to_string_lossy()));
         projected
     }
 }

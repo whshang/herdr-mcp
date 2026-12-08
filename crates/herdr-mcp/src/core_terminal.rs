@@ -57,8 +57,8 @@ use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
     CORE_TERMINALS_GET_METHOD, CORE_TERMINALS_LIST_METHOD, CORE_TERMINALS_READ_METHOD,
     CORE_TERMINALS_SEND_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD,
-    TERMINAL_READ_METHOD, TERMINAL_RM_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD,
-    TERMINAL_SEND_METHOD,
+    TERMINAL_PUT_METHOD, TERMINAL_READ_METHOD, TERMINAL_RM_METHOD, TERMINAL_RUN_METHOD,
+    TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
 };
 use crate::runtime_adapter::{
     HC_TERMINAL_SEND_MAX_BYTES, HC_TERMINALS_LIST_MAX_ITEMS, HERDR_CORE_PROTOCOL_GENERATION,
@@ -168,6 +168,7 @@ pub(crate) fn capabilities_json() -> Value {
         "wait": "supported",
         "events": "supported",
         "label": "supported",
+        "put": "supported",
         "send_keys": "unsupported",
         "send_text": "unsupported",
         "exec": "unsupported",
@@ -4027,6 +4028,191 @@ pub(crate) fn handle_put(
             "source_root": source_root.to_string_lossy(),
             "capabilities": capabilities_json(),
         })
+    }
+}
+
+/// Receipt-gated `herdr_mcp.terminal.put` handler routed through `terminal_router`.
+/// Verifies an active Core creation receipt before contacting Core's `terminal.put`
+/// RPC, enforces `fs_security`/symlink refusal via `terminal_ops`, and never
+/// fabricates a `delivered` grade when Core omits or mismatches `bytes`.
+pub(crate) fn handle_routed_put(
+    core_config: &CoreEndpointConfig,
+    store: &StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_PUT_METHOD;
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "source_path",
+            "content_base64",
+            "name",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+
+    let socket_path = match core_config {
+        CoreEndpointConfig::Configured(path) => path.as_path(),
+        CoreEndpointConfig::Unconfigured(reason) => {
+            return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
+        }
+        CoreEndpointConfig::Disabled => {
+            return CoreError::new(
+                "endpoint_not_registered",
+                "built-in core endpoint is not enabled in this router context",
+            )
+            .into_json(method);
+        }
+    };
+
+    let resolved = match resolve_single_terminal_for_write(socket_path, object, deadline) {
+        Ok(resolved) => resolved,
+        Err(err) => return err.into_json(method),
+    };
+    let receipt = match verify_owned_terminal_receipt(store, &resolved) {
+        Ok(receipt) => receipt,
+        Err(err) => return err.into_json(method),
+    };
+
+    let payload = match crate::terminal_ops::extract_and_validate_put_payload(object) {
+        Ok(payload) => payload,
+        Err(err) => {
+            return CoreError {
+                code: err.code.to_owned(),
+                message: err.message,
+                retryable: false,
+                delivery_state: err.delivery_state,
+            }
+            .into_json(method);
+        }
+    };
+
+    if Instant::now() >= deadline {
+        return CoreError::deadline_exceeded(
+            "overall deadline exceeded before sending file to core terminal",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (socket_path, receipt, payload);
+        return CoreError::new(
+            "herdr_core_windows_ipc_unverified",
+            "herdr-core terminal.put is fail-closed on non-Unix platforms",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(unix)]
+    {
+        use base64::Engine as _;
+
+        let expected_target = parse_expected_unix_target(&resolved.info.endpoint_generation);
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CORE_WRITE_RPC_TIMEOUT);
+        let mut session =
+            match CoreUnixSession::connect(socket_path, expected_target.as_ref(), remaining) {
+                Ok(session) => session,
+                Err(err) => return err.into_json(method),
+            };
+        if let Err(err) = session.require_method("terminal.put") {
+            return err.into_json(method);
+        }
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&payload.bytes);
+        let call_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CORE_WRITE_RPC_TIMEOUT);
+        let raw = match session.rpc_call_raw(
+            "terminal.put",
+            json!({
+                "terminal": resolved.record.address,
+                "name": payload.name,
+                "data": encoded,
+            }),
+            call_timeout,
+        ) {
+            Ok(raw) => raw,
+            Err(err) => return err.into_json(method),
+        };
+
+        let expected_len = payload.bytes.len() as u64;
+        let reported_path = raw
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let reported_bytes = raw.get("bytes").and_then(Value::as_u64);
+        if reported_bytes.is_some_and(|n| n != expected_len) {
+            return CoreError {
+                code: "put_receipt_mismatch".to_owned(),
+                message: format!(
+                    "core terminal.put reported bytes={reported_bytes:?} for {expected_len}-byte payload"
+                ),
+                retryable: false,
+                delivery_state: "unknown",
+            }
+            .into_json(method);
+        }
+
+        let delivery_state = if reported_path.is_some() && reported_bytes == Some(expected_len) {
+            "delivered"
+        } else {
+            "accepted"
+        };
+        let ok = delivery_state == "delivered";
+        let target = format!("core:{}", resolved.record.address);
+        let terminal_ref = resolved.record.terminal_ref(&resolved.info);
+        let object_generation = resolved
+            .record
+            .object_generation(&resolved.info.endpoint_identity);
+        let mut response = json!({
+            "ok": ok,
+            "method": method,
+            "runtime": "core",
+            "backend_kind": "core",
+            "backend_instance": CORE_BUILTIN_ALIAS,
+            "delivery_state": delivery_state,
+            "fallback_allowed": false,
+            "creation_receipt_op_id": receipt.op_id,
+            "endpoint_identity": resolved.info.endpoint_identity,
+            "endpoint_generation": resolved.info.endpoint_generation,
+            "pane_id": resolved.record.address,
+            "address": resolved.record.address,
+            "target": target,
+            "terminal_ref": terminal_ref,
+            "identity": {
+                "backend_kind": "core",
+                "backend_instance": CORE_BUILTIN_ALIAS,
+                "endpoint_identity": resolved.info.endpoint_identity,
+                "endpoint_generation": resolved.info.endpoint_generation,
+                "object_id": resolved.record.address,
+                "object_generation": object_generation,
+            },
+            "name": payload.name,
+            "path": reported_path.map_or(Value::Null, |p| json!(p)),
+            "bytes": reported_bytes.map_or(Value::Null, |n| json!(n)),
+            "sha256": payload.sha256,
+            "source_root": payload.source_root.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "capabilities": capabilities_json(),
+        });
+        if delivery_state == "accepted" {
+            response["code"] = json!("delivery_accepted");
+            response["retryable"] = json!(false);
+        }
+        response
     }
 }
 

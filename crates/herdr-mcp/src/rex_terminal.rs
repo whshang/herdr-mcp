@@ -46,8 +46,8 @@ use sha2::Digest;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::progressive_skills::{
-    TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD, TERMINAL_RUN_METHOD,
-    TERMINAL_SEND_METHOD,
+    TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD, TERMINAL_PUT_METHOD,
+    TERMINAL_RUN_METHOD, TERMINAL_SEND_METHOD,
 };
 use crate::runtime_adapter::{HC_TERMINAL_SEND_MAX_BYTES, validate_core_spawn_cwd};
 use crate::state_store::{OperationLedgerInput, StateStore};
@@ -412,6 +412,7 @@ pub(crate) fn capabilities_json() -> Value {
         "wait": "supported",
         "events": "supported",
         "label": "supported",
+        "put": "supported",
         "send_keys": "unsupported",
         "send_text": "supported",
         "exec": "unsupported",
@@ -4594,6 +4595,9 @@ fn resolve_rex_write_target(
                 TERMINAL_KILL_METHOD => {
                     "herdr_mcp.terminal.kill on Rex requires an explicit 'backend_instance' selector"
                 }
+                TERMINAL_PUT_METHOD => {
+                    "herdr_mcp.terminal.put on Rex requires an explicit 'backend_instance' selector"
+                }
                 _ => {
                     "herdr_mcp.terminal.keys on Rex requires an explicit 'backend_instance' selector"
                 }
@@ -5809,6 +5813,129 @@ pub(crate) async fn op_label(
     projected
 }
 
+#[cfg(unix)]
+pub(crate) async fn op_put(
+    endpoint: &RexEndpoint,
+    store: &StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_PUT_METHOD;
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "source_path",
+            "content_base64",
+            "name",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_local_only(object.get("machine").and_then(Value::as_str)) {
+        return RexWriteError::from_pre_write_rex_error(err).into_json(method);
+    }
+    let target = match resolve_rex_write_target(endpoint, store, object, method) {
+        Ok(target) => target,
+        Err(err) => return err.into_json(method),
+    };
+    if target.receipt_phase != "active" {
+        return RexWriteError::unknown(
+            "rm_outcome_unknown",
+            "this rex block's creation receipt is not in the active phase; refusing put",
+        )
+        .into_json(method);
+    }
+    let verified = match open_and_verify_rex_write_block(endpoint, &target, deadline).await {
+        Ok(verified) => verified,
+        Err(err) => return err.into_json(method),
+    };
+    let payload = match crate::terminal_ops::extract_and_validate_put_payload(object) {
+        Ok(payload) => payload,
+        Err(err) => {
+            verified.session.close().await;
+            return if err.delivery_state == "unknown" {
+                RexWriteError::unknown(err.code, err.message).into_json(method)
+            } else {
+                RexWriteError::not_sent(err.code, err.message).into_json(method)
+            };
+        }
+    };
+    let published = match crate::terminal_ops::publish_put_to_receipt_inbox(
+        &target.receipt.cwd,
+        &target.receipt.op_id,
+        &payload,
+    ) {
+        Ok(path) => path,
+        Err(err) => {
+            verified.session.close().await;
+            return if err.delivery_state == "unknown" {
+                RexWriteError::unknown(err.code, err.message).into_json(method)
+            } else {
+                RexWriteError::not_sent(err.code, err.message).into_json(method)
+            };
+        }
+    };
+    let mut resp = rex_write_response_base(
+        endpoint,
+        method,
+        &target,
+        &verified,
+        ReceiptState::Sent,
+        json!({
+            "state": ReceiptState::Sent.as_str(),
+            "op": "put",
+            "bytes": payload.bytes.len(),
+            "sha256": payload.sha256,
+        }),
+    );
+    verified.session.close().await;
+    if let Some(map) = resp.as_object_mut() {
+        map.insert("name".to_owned(), json!(payload.name));
+        map.insert("path".to_owned(), json!(published.to_string_lossy()));
+        map.insert("bytes".to_owned(), json!(payload.bytes.len()));
+        map.insert("sha256".to_owned(), json!(payload.sha256));
+        map.insert(
+            "source_root".to_owned(),
+            payload
+                .source_root
+                .as_ref()
+                .map_or(Value::Null, |p| json!(p.to_string_lossy())),
+        );
+    }
+    resp
+}
+
+/// Synchronous router entrypoint for `herdr_mcp.terminal.put` on Rex.
+pub(crate) fn handle_put(
+    endpoint: &RexEndpoint,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    #[cfg(not(unix))]
+    {
+        let _ = (endpoint, object, deadline);
+        return RexWriteError::not_sent(
+            "rex_unsupported_platform",
+            "local rex Unix sockets are only supported on Unix platforms",
+        )
+        .into_json(TERMINAL_PUT_METHOD);
+    }
+    #[cfg(unix)]
+    run_rex_write_confined(
+        TERMINAL_PUT_METHOD,
+        endpoint.clone(),
+        object.clone(),
+        deadline,
+        RexWriteOp::Put,
+    )
+}
+
 /// Synchronous router entrypoint for `herdr_mcp.terminal.label` on Rex.
 pub(crate) fn handle_label(
     endpoint: &RexEndpoint,
@@ -6039,6 +6166,7 @@ enum RexWriteOp {
     Keys,
     Kill,
     Label,
+    Put,
 }
 
 #[cfg(unix)]
@@ -6090,6 +6218,7 @@ fn run_rex_write_confined(
             RexWriteOp::Label => {
                 runtime.block_on(op_label(&endpoint, &mut store, &object, deadline))
             }
+            RexWriteOp::Put => runtime.block_on(op_put(&endpoint, &store, &object, deadline)),
         }
     });
 

@@ -115,6 +115,7 @@ mod tcc_auth;
 mod tcc_broker;
 mod terminal_candidates;
 mod terminal_metadata;
+mod terminal_ops;
 mod terminal_router;
 #[cfg(test)]
 mod test_env;

@@ -1721,6 +1721,7 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
                 | crate::progressive_skills::TERMINAL_SEND_METHOD
                 | crate::progressive_skills::TERMINAL_KEYS_METHOD
                 | crate::progressive_skills::TERMINAL_KILL_METHOD
+                | crate::progressive_skills::TERMINAL_PUT_METHOD
         )
         && let Some(params) = herdr_call_params
             .as_ref()
@@ -1765,6 +1766,34 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
                 "delivery_state": "not_delivered",
                 "fallback_allowed": false,
                 "message": "Core terminal.kill/terminal.rm requires a stable top-level 'client_request_id' for request-ledger deduplication",
+            }),
+            true,
+        ));
+    }
+    if name == "herdr_call"
+        && matches!(
+            arguments.get("method").and_then(Value::as_str),
+            Some(crate::progressive_skills::TERMINAL_PUT_METHOD)
+        )
+        && herdr_call_params
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|obj| {
+                obj.get("target").is_some_and(|v| !v.is_null())
+                    || obj.get("terminal_ref").is_some_and(|v| !v.is_null())
+                    || obj.get("backend_instance").is_some_and(|v| !v.is_null())
+                    || obj.get("expected_generation").is_some_and(|v| !v.is_null())
+            })
+    {
+        return Ok(tool_result(
+            json!({
+                "ok": false,
+                "code": "invalid_params",
+                "method": arguments.get("method").and_then(Value::as_str),
+                "retryable": false,
+                "delivery_state": "not_delivered",
+                "fallback_allowed": false,
+                "message": "herdr_mcp.terminal.put requires a stable top-level 'client_request_id' for request-ledger deduplication",
             }),
             true,
         ));

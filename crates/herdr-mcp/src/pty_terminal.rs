@@ -481,6 +481,7 @@ mod unix {
                     .spawn(move || consume(&session))
             };
             let mut response = metadata(host, &id, &session.lock().unwrap());
+            response["cwd"] = json!(cwd.to_string_lossy());
             let durable = reader.as_ref().ok().is_some_and(|_| {
                 store
                     .put_operation_ledger(crate::state_store::OperationLedgerInput {
@@ -628,7 +629,7 @@ mod unix {
     fn verify_creation_receipt(
         store: &crate::state_store::StateStore,
         id: &str,
-    ) -> Result<String, Error> {
+    ) -> Result<(String, Value), Error> {
         let row_id = format!("pty_receipt:{id}");
         let row = store
             .operation_ledger(&row_id)
@@ -658,7 +659,84 @@ mod unix {
                 "PTY creation receipt identity does not match the target",
             ));
         }
-        Ok(row_id)
+        Ok((row_id, receipt))
+    }
+
+    pub(crate) fn put(method: &str, params: &Value) -> Value {
+        let result = (|| -> Result<Value, Error> {
+            let object = validate_params_object(
+                params,
+                &[
+                    "machine",
+                    "backend_instance",
+                    "target",
+                    "terminal_ref",
+                    "expected_generation",
+                    "source_path",
+                    "content_base64",
+                    "name",
+                ],
+            )?;
+            crate::tmux_terminal::reject_cross_machine(object)?;
+            let payload =
+                crate::terminal_ops::extract_and_validate_put_payload(object).map_err(|err| {
+                    if err.delivery_state == "unknown" {
+                        Error::unknown(err.code, err.message)
+                    } else {
+                        Error::new(err.code, err.message)
+                    }
+                })?;
+            let mut slot = HOST.lock().unwrap();
+            let host = host(&mut slot)?;
+            if host.closing {
+                return Err(Error::new("pty_unavailable", "PTY host is closing"));
+            }
+            let (id, terminal) = resolve(host, object, true)?;
+            let mut state = terminal.session.lock().unwrap();
+            state
+                .refresh_exit()
+                .map_err(|err| Error::new("pty_unavailable", err.to_string()))?;
+            if state.stopping || state.exit.is_some() {
+                return Err(Error::new(
+                    "terminal_not_running",
+                    "PTY terminal is stopping or has exited",
+                ));
+            }
+            let store = crate::core_terminal::open_default_state_store()
+                .map_err(|error| Error::new("state_store_unavailable", error))?;
+            let (receipt_op_id, receipt) = verify_creation_receipt(&store, id)?;
+            let receipt_cwd = receipt
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    Error::new(
+                        "put_cwd_missing",
+                        "PTY creation receipt has no working directory",
+                    )
+                })?;
+            let published = crate::terminal_ops::publish_put_to_receipt_inbox(
+                receipt_cwd,
+                &receipt_op_id,
+                &payload,
+            )
+            .map_err(|err| {
+                if err.delivery_state == "unknown" {
+                    Error::unknown(err.code, err.message)
+                } else {
+                    Error::new(err.code, err.message)
+                }
+            })?;
+            let mut projected = metadata(host, id, &state);
+            projected["delivery_state"] = json!("delivered");
+            projected["creation_receipt_op_id"] = json!(receipt_op_id);
+            projected["name"] = json!(payload.name);
+            projected["path"] = json!(published.to_string_lossy());
+            projected["bytes"] = json!(payload.bytes.len());
+            projected["sha256"] = json!(payload.sha256);
+            Ok(projected)
+        })();
+        result.unwrap_or_else(|err| error(method, err))
     }
     pub(crate) fn label(method: &str, params: &Value) -> Value {
         let result = (|| -> Result<Value, Error> {
@@ -681,7 +759,7 @@ mod unix {
             let (id, terminal) = resolve(host, object, true)?;
             let mut store = crate::core_terminal::open_default_state_store()
                 .map_err(|error| Error::new("state_store_unavailable", error))?;
-            let receipt_op_id = verify_creation_receipt(&store, id)?;
+            let (receipt_op_id, _) = verify_creation_receipt(&store, id)?;
             let mut projected = metadata(host, id, &terminal.session.lock().unwrap());
             let key = crate::terminal_metadata::TerminalObjectKey::from_terminal_json(&projected)
                 .ok_or_else(|| {
@@ -722,7 +800,7 @@ mod unix {
                 let mut slot = HOST.lock().unwrap();
                 let host = host(&mut slot)?;
                 let (id, terminal) = resolve(host, object, true)?;
-                let receipt_op_id = verify_creation_receipt(&store, id)?;
+                let (receipt_op_id, _) = verify_creation_receipt(&store, id)?;
                 {
                     let mut state = terminal.session.lock().unwrap();
                     state

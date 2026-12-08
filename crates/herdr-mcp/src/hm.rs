@@ -9557,6 +9557,8 @@ pub(crate) mod tests {
             pub recorded_keys: Vec<Value>,
             pub recorded_puts: Vec<Value>,
             pub recorded_kills: Vec<Value>,
+            pub put_omit_bytes: bool,
+            pub put_wrong_bytes: Option<u64>,
         }
 
         pub struct FakeCoreServer {
@@ -9893,13 +9895,22 @@ pub(crate) mod tests {
                                             .map(|b| b.len())
                                             .unwrap_or(0);
                                         write_bg.lock().unwrap().recorded_puts.push(params.clone());
+                                        let (omit_bytes, wrong_bytes) = {
+                                            let wg = write_bg.lock().unwrap();
+                                            (wg.put_omit_bytes, wg.put_wrong_bytes)
+                                        };
+                                        let mut put_result = json!({
+                                            "path": format!("/tmp/core-sidecar/{target}/{name}"),
+                                        });
+                                        if let Some(forced) = wrong_bytes {
+                                            put_result["bytes"] = json!(forced);
+                                        } else if !omit_bytes {
+                                            put_result["bytes"] = json!(decoded_len);
+                                        }
                                         json!({
                                             "jsonrpc": "2.0",
                                             "id": id,
-                                            "result": {
-                                                "path": format!("/tmp/core-sidecar/{target}/{name}"),
-                                                "bytes": decoded_len,
-                                            }
+                                            "result": put_result,
                                         })
                                     }
                                     "terminal.kill" => {
