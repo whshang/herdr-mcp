@@ -104,6 +104,7 @@ impl ServiceMutationLease {
                 .read(true)
                 .write(true)
                 .create(true)
+                .truncate(false)
                 .open(&lock_path)
                 .map_err(|error| format!("cannot open service mutation lock: {error}"))?;
             Ok(Self {

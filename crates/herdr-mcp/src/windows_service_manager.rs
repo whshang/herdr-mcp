@@ -394,7 +394,7 @@ fn install() -> Result<(), String> {
     let previous_link_enabled = link_enabled(&paths)?;
     let migration = legacy_migration(&paths, &generation_id, previous_generation.as_deref())?;
 
-    if let Some((lease, snapshot, journal)) = &migration {
+    if let Some((lease, _, journal)) = &migration {
         executor::begin_step(
             &paths.config_dir,
             lease,
@@ -1762,7 +1762,7 @@ mod tests {
             .zip(snapshot)
             .map(|(path, bytes)| (path.as_path(), Some(bytes)))
             .collect::<Vec<_>>();
-        restore_artifact_bytes(snapshot).unwrap();
+        restore_artifact_bytes(snapshot.iter().map(|(path, bytes)| (*path, bytes))).unwrap();
         for (path, expected) in paths.iter().zip(contents) {
             assert_eq!(fs::read(path).unwrap(), expected);
         }
@@ -1783,8 +1783,9 @@ mod tests {
             generation: "rust-test".to_owned(),
         };
         write_process_record(&record, &value).unwrap();
+        let first = fs::read(&record).unwrap();
         write_process_record(&record, &value).unwrap();
-        assert_eq!(fs::read(&record).unwrap(), fs::read(&record).unwrap());
+        assert_eq!(fs::read(&record).unwrap(), first);
         assert!(!root.join("windows-link-process.json").exists());
         let _ = fs::remove_dir_all(root);
     }
