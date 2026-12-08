@@ -10578,6 +10578,7 @@ pub(crate) mod tests {
             pub state: Arc<Mutex<FakeTuiState>>,
             pub rpc_count: Arc<AtomicUsize>,
             pub read_rpc_count: Arc<AtomicUsize>,
+            pub write_rpc_count: Arc<AtomicUsize>,
             shutdown: Arc<AtomicBool>,
             handle: Option<JoinHandle<()>>,
         }
@@ -10607,11 +10608,13 @@ pub(crate) mod tests {
                 let state = Arc::new(Mutex::new(state));
                 let rpc_count = Arc::new(AtomicUsize::new(0));
                 let read_rpc_count = Arc::new(AtomicUsize::new(0));
+                let write_rpc_count = Arc::new(AtomicUsize::new(0));
                 let shutdown = Arc::new(AtomicBool::new(false));
 
                 let state_bg = Arc::clone(&state);
                 let rpc_bg = Arc::clone(&rpc_count);
                 let read_bg = Arc::clone(&read_rpc_count);
+                let write_bg = Arc::clone(&write_rpc_count);
                 let shutdown_bg = Arc::clone(&shutdown);
 
                 let handle = thread::spawn(move || {
@@ -10719,6 +10722,20 @@ pub(crate) mod tests {
                                     })
                                 }
                             }
+                            "tab.create" => {
+                                let pane = snapshot.panes.first().cloned().unwrap_or_else(|| {
+                                    json!({
+                                        "pane_id": "w1:p1",
+                                        "terminal_id": "term_tui_created",
+                                        "workspace_id": params.get("workspace_id").and_then(Value::as_str).unwrap_or("w1"),
+                                    })
+                                });
+                                json!({"id": id, "result": {"root_pane": pane}})
+                            }
+                            "pane.send_text" | "pane.send_keys" | "pane.close" => {
+                                write_bg.fetch_add(1, Ordering::SeqCst);
+                                json!({"id": id, "result": {"ok": true}})
+                            }
                             other => json!({
                                 "id": id,
                                 "error": {
@@ -10736,6 +10753,7 @@ pub(crate) mod tests {
                     state,
                     rpc_count,
                     read_rpc_count,
+                    write_rpc_count,
                     shutdown,
                     handle: Some(handle),
                 }
@@ -10747,6 +10765,10 @@ pub(crate) mod tests {
 
             pub fn read_rpc_count(&self) -> usize {
                 self.read_rpc_count.load(Ordering::SeqCst)
+            }
+
+            pub fn write_rpc_count(&self) -> usize {
+                self.write_rpc_count.load(Ordering::SeqCst)
             }
         }
 
@@ -10970,6 +10992,7 @@ for cmd in cmds:
         );
         let terminals_cfg = TerminalsConfig {
             tmux: tmux_map,
+            tmux_write_opt_in: BTreeSet::new(),
             rex: rex_map,
             remote_read_allowlist: BTreeMap::new(),
         };
@@ -11408,6 +11431,7 @@ for cmd in cmds:
         let ctx = HmLocalCoreContext::for_unified(
             TerminalsConfig {
                 tmux: tmux_map,
+                tmux_write_opt_in: BTreeSet::new(),
                 rex: rex_map,
                 remote_read_allowlist: BTreeMap::new(),
             },

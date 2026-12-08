@@ -1,7 +1,7 @@
 use crate::instance::InstanceId;
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use url::Url;
@@ -196,6 +196,8 @@ pub struct TerminalsConfig {
     /// Unregistered sockets are never enumerated.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tmux: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub tmux_write_opt_in: BTreeSet<String>,
     /// Registered local Rex endpoints: alias -> absolute Unix socket path.
     /// Unregistered sockets are never enumerated. One alias must never appear
     /// in both backends (enforced by validation).
@@ -213,7 +215,10 @@ pub struct TerminalsConfig {
 
 impl TerminalsConfig {
     pub fn is_empty(&self) -> bool {
-        self.tmux.is_empty() && self.rex.is_empty() && self.remote_read_allowlist.is_empty()
+        self.tmux.is_empty()
+            && self.tmux_write_opt_in.is_empty()
+            && self.rex.is_empty()
+            && self.remote_read_allowlist.is_empty()
     }
 }
 
@@ -1388,6 +1393,25 @@ mod tests {
         assert!(parse("[edge]\ndevice_id = \"dev_bad\"").is_err());
         assert!(parse("[unknown]\nvalue = 1").is_err());
         assert!(parse("[[semantic.route]]\nname = \"fast\"").is_err());
+    }
+
+    #[test]
+    fn tmux_write_opt_in_defaults_empty_and_round_trips() {
+        let config = parse_json(
+            r#"{"terminals":{"tmux":{"default":"/tmp/tmux-501/default"},"tmux_write_opt_in":["default"]}}"#,
+            &InstanceId::default_instance(),
+        )
+        .unwrap();
+        assert!(config.terminals.tmux_write_opt_in.contains("default"));
+        let rendered = config.render();
+        assert!(rendered.contains("tmux_write_opt_in"));
+
+        let legacy = parse_json(
+            r#"{"terminals":{"tmux":{"default":"/tmp/tmux-501/default"}}}"#,
+            &InstanceId::default_instance(),
+        )
+        .unwrap();
+        assert!(legacy.terminals.tmux_write_opt_in.is_empty());
     }
 
     #[test]
