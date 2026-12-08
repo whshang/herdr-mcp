@@ -37989,7 +37989,16 @@ mod durable_client_request_tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(plain_out.contains("nw2-plain-ok"), "{plain_out}");
+        #[cfg(unix)]
+        let plain_pid_alive =
+            plain_pid.map(|pid| unsafe { libc::kill(pid as libc::pid_t, 0) } == 0);
+        #[cfg(not(unix))]
+        let plain_pid_alive: Option<bool> = None;
+        assert!(
+            plain_out.contains("nw2-plain-ok"),
+            "session_id={plain_sid} pid={plain_pid:?} pid_alive={plain_pid_alive:?} \
+             last_chunk={plain_last_chunk} collected={plain_out}"
+        );
 
         let plain_git = call(
             "herdr_git",
