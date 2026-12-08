@@ -1121,6 +1121,7 @@ pub(crate) fn report_doctor_pass(report: &PermissionReport) -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn print_status(report: &PermissionReport) {
     println!("status: {}", report.state.as_str());
     println!("broker: {}", report.broker_path.display());

@@ -687,6 +687,7 @@ pub(crate) fn managed_host_bundle_path(home: &Path) -> PathBuf {
 
 /// Validate that a managed host `.app` bundle lives in a LaunchServices-registered
 /// Applications directory (never under `/tmp`, `/private/tmp`, `/var/folders`, or `temp_dir`).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn validate_launchservices_bundle_location(
     bundle_path: &Path,
     home: &Path,
@@ -2526,6 +2527,7 @@ fn fetch_host_health_tcc_snapshot(runtime_port: u16) -> Option<RuntimeTccAuthSna
 
 /// Ask the running managed host to mark `pending_verification` or run a bounded
 /// host-side verification probe via `POST /internal/tcc/verify`.
+#[cfg(target_os = "macos")]
 pub(crate) fn request_host_tcc_verify(
     runtime_port: u16,
     bearer_token: &str,
@@ -2567,6 +2569,7 @@ pub(crate) fn request_host_tcc_verify(
 
 /// Persist `pending_verification` locally for the active runtime binary (or
 /// placeholder local identity when no installed generation binary exists yet).
+#[cfg(target_os = "macos")]
 pub(crate) fn record_pending_verification(config_dir: &Path) -> Result<(), String> {
     let target = active_runtime_binary_path(config_dir);
     let identity = if target.is_file() {
@@ -3103,9 +3106,13 @@ mod tests {
     ///    TTL caches within window and re-probes once fake clock passes TTL.
     #[test]
     fn user_protected_root_exec_and_status_lifecycle_with_managed_host() {
+        #[cfg(target_os = "macos")]
         use crate::exec_sessions::ExecRegistry;
+        #[cfg(target_os = "macos")]
         use crate::projects::{ProjectInfo, ProjectTopology};
+        #[cfg(target_os = "macos")]
         use crate::state_store::StateStore;
+        #[cfg(target_os = "macos")]
         use std::collections::{BTreeMap, HashMap};
         use std::sync::{Arc, Mutex};
 
@@ -3196,7 +3203,9 @@ mod tests {
         assert_eq!(inv.tcc.scope.as_deref(), Some("protected_roots"));
         assert!(inv.tcc.next_step.is_some());
 
+        #[cfg(target_os = "macos")]
         let mut projects = BTreeMap::new();
+        #[cfg(target_os = "macos")]
         for dir in [&protected_repo, &ordinary_repo] {
             projects.insert(
                 dir.clone(),
@@ -3213,11 +3222,14 @@ mod tests {
                 },
             );
         }
+        #[cfg(target_os = "macos")]
         let topology = ProjectTopology {
             projects,
             pane_to_workspace: HashMap::new(),
         };
+        #[cfg(target_os = "macos")]
         let registry = ExecRegistry::new(root.join("exec")).unwrap();
+        #[cfg(target_os = "macos")]
         let store = Arc::new(Mutex::new(
             StateStore::open_in_dir(&root, "state-tcc2-main").unwrap(),
         ));
