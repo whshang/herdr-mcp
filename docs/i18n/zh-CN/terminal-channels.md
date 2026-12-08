@@ -36,7 +36,7 @@
 - **15 / 18 个公共工具直接本地可用**：`herdr_methods`、`herdr_inspect`、`herdr_call`、`herdr_fs_read`、`herdr_fs_list`、`herdr_fs_grep`、`herdr_fs_image`、`herdr_fs_write`、`herdr_fs_edit`、`herdr_fs_patch`、`herdr_git`、`herdr_exec`、`herdr_exec_start`、`herdr_exec_read`、`herdr_exec_kill`；
 - 仅面向旧式终端代理生命周期的 `3` 个工具（`herdr_prompt`、`herdr_since`、`herdr_skill`）会返回 `terminal_runtime_not_configured`；
 - **内置 `pty`（macOS/Linux）**：在 `none` 模式下本机可直接调用，并会出现在裸本机 `herdr_mcp.terminal.list` 结果中（Windows 返回 `pty_unsupported_platform`）；
-- **已登记的 `tmux` / `rex` 端点（`RexNone`）**：在 `none` 模式下，显式登记在 `terminals.rex` 与 `terminals.tmux` 的端点保留各自完整的 `herdr_mcp.terminal.*` 读写能力（按提供者支持 `list`、`get`、`read`、`search`、`run`、`send`、`keys`、`kill`；其中 `tmux` 写入仍需配置 `terminals.tmux_write_opt_in`）。裸 `terminal.list` 与 `terminal.search` 仅向已登记的 `tmux`/`rex` 端点扇出（macOS/Linux 下 `list` 另含 `pty`），内置 Core/TUI 保持禁用。
+- **已登记的 `tmux` / `rex` 端点（`RexNone`）**：在 `none` 模式下，显式登记在 `terminals.rex` 与 `terminals.tmux` 的端点保留下方矩阵为各提供者声明的读写动词；其中 `tmux` 写入仍需配置 `terminals.tmux_write_opt_in`。裸 `terminal.list` 与 `terminal.search` 仅向已登记的 `tmux`/`rex` 端点扇出（macOS/Linux 下 `list` 另含 `pty`），内置 Core/TUI 保持禁用。
 
 **收紧说明（`none_terminal_endpoint_admission`）**：`none` 只表示“没有传统主终端”，绝不打开隐式访问 Core 或 TUI 的口子：
 
@@ -48,8 +48,8 @@
 
 五大终端提供者共用 `herdr_mcp.terminal.*` 命名空间下的同一套路由器：
 
-- **只读动词**：`list`、`get`、`read`、`search`，以及仅限 PTY 的 `wait` 与 `events`（跨端点聚合共享 `15` 秒总截止时间，单端点故障降级为部分结果，单目标调用失败关闭；`terminal.get` 只返回单个目标的元数据与代际，不读正文）；
-- **写入动词**：`run`、`send`、`keys`、`kill`、`label`（仅 PTY），以及 `rm`（`herdr-core` 与 `pty`）；
+- **只读动词**：`list`、`get`、`read`、`search`、`wait` 与 `events`（跨端点聚合共享 `15` 秒总截止时间，单端点故障降级为部分结果，单目标调用失败关闭；`terminal.get` 只返回单个目标的元数据与代际，不读正文）；
+- **写入动词**：`run`、`send`、`keys`、`kill`、`label`（`herdr-core`、`tmux`、`rex` 与 `pty` 支持），以及 `rm`（`herdr-core` 与 `pty`）；
 - **显式目标前缀**：`core:<address>`、`tui:<w:p>`、`tmux:%<pane>`（或 `tmux:<session>:<window>.<pane>`）、`rex:<session>/<block>` 与 `pty:<id>`；
 - **代际绑定引用**：`core_ref_v1|*`、`tui_ref_v1|*`、`tmux_ref_v1|*`、`rex_ref_v1|*`、`pty_ref_v1|*`，在变更前校验端点身份与代际，避免重启或替换窗格后误写入；
 - **诚实结果等级**：路由结算（`settle_write_outcome`）严格区分 `delivered`（`ok: true`，已确认执行/写回执）、`accepted`（`ok: false`、`code: "delivery_accepted"`、`delivery_state: "accepted"`、`retryable: false`、`fallback_allowed: false`——后端已受理 RPC 但无法证明完成）与 `unknown` / `not_delivered`（`ok: false`，绝不自动重试）。收到 `accepted` 或 `unknown` 时必须先检查实时状态，不可假定完成或盲目重发；
@@ -68,9 +68,9 @@
 | `send` | `write: delivered` | `write: accepted` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `keys` | `write: delivered` | `write: accepted` | `write: delivered` | `write: accepted` | `write: delivered` |
 | `kill` | `write: delivered` | `write: accepted` | `write: delivered` | `write: accepted` | `write: delivered` |
-| `wait` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `read` |
-| `events` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `read` |
-| `label` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `write: delivered` |
+| `wait` | `read` | `read` | `read` | `read` | `read` |
+| `events` | `read` | `read` | `read` | `read` | `read` |
+| `label` | `write: delivered` | `unsupported` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `rm` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` | `write: delivered` |
 | `get` | `read` | `read` | `read` | `read` | `read` |
 

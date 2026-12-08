@@ -36,7 +36,7 @@
 - **18 個の公開ツールのうち 15 個が端末なしでローカル動作**：`herdr_methods`、`herdr_inspect`、`herdr_call`、`herdr_fs_read`、`herdr_fs_list`、`herdr_fs_grep`、`herdr_fs_image`、`herdr_fs_write`、`herdr_fs_edit`、`herdr_fs_patch`、`herdr_git`、`herdr_exec`、`herdr_exec_start`、`herdr_exec_read`、`herdr_exec_kill`；
 - 従来型ペイン／Agent ライフサイクル向けの `3` ツール（`herdr_prompt`、`herdr_since`、`herdr_skill`）のみ `terminal_runtime_not_configured` を返します；
 - **組み込み `pty`（macOS/Linux）**：`none` モード下でもローカル動作し、セレクタなしのローカル `herdr_mcp.terminal.list` に含まれます（Windows は `pty_unsupported_platform` を返します）；
-- **登録済み `tmux` / `rex` エンドポイント（`RexNone`）**：`none` モードでも、`terminals.rex` または `terminals.tmux` に明示登録されたエンドポイントは、各プロバイダが対応する `herdr_mcp.terminal.*` の読み取りおよび書き込み動詞（`list`・`get`・`read`・`search`・`run`・`send`・`keys`・`kill`；`tmux` 書き込みは `terminals.tmux_write_opt_in` が別途必要）をそのまま維持します。セレクタなしの `terminal.list` / `terminal.search` は登録済み `tmux`/`rex`（`list` は macOS/Linux の `pty` も含む）のみにファンアウトし、組み込み Core/TUI は無効のままです。
+- **登録済み `tmux` / `rex` エンドポイント（`RexNone`）**：`none` モードでも、`terminals.rex` または `terminals.tmux` に明示登録されたエンドポイントは、下記マトリクスで各プロバイダに定義された読み取りおよび書き込み動詞を利用できます。`tmux` の書き込みには `terminals.tmux_write_opt_in` が別途必要です。セレクタなしの `terminal.list` / `terminal.search` は登録済み `tmux`/`rex`（`list` は macOS/Linux の `pty` も含む）のみにファンアウトし、組み込み Core/TUI は無効のままです。
 
 **厳格化注記（`none_terminal_endpoint_admission`）**：`none` は「従来型主端末なし」を意味し、Core や TUI への暗黙経路にはなりません：
 
@@ -48,8 +48,8 @@
 
 5 つの端末プロバイダは `herdr_mcp.terminal.*` 名前空間の単一ルータを共有します：
 
-- **読み取り動詞**：`list`、`get`、`read`、`search`、および PTY 専用の `wait`・`events`（集約ファンアウトは `15` 秒の共通デッドラインを持ち、単一エンドポイント障害時は部分結果を返し、単一ターゲット呼び出しは fail-closed で失敗します。`terminal.get` は本文を読まずメタデータと世代のみを返します）；
-- **書き込み動詞**：`run`、`send`、`keys`、`kill`、`label`（PTY 専用）、および `rm`（`herdr-core` と `pty`）；
+- **読み取り動詞**：`list`、`get`、`read`、`search`、`wait`、`events`（集約ファンアウトは `15` 秒の共通デッドラインを持ち、単一エンドポイント障害時は部分結果を返し、単一ターゲット呼び出しは fail-closed で失敗します。`terminal.get` は本文を読まずメタデータと世代のみを返します）；
+- **書き込み動詞**：`run`、`send`、`keys`、`kill`、`label`（`herdr-core`、`tmux`、`rex`、`pty` が対応）、および `rm`（`herdr-core` と `pty`）；
 - **明示的ターゲットプレフィックス**：`core:<address>`、`tui:<w:p>`、`tmux:%<pane>`（または `tmux:<session>:<window>.<pane>`）、`rex:<session>/<block>`、`pty:<id>`；
 - **世代バインド参照**：`core_ref_v1|*`、`tui_ref_v1|*`、`tmux_ref_v1|*`、`rex_ref_v1|*`、`pty_ref_v1|*` により、書き込み前にエンドポイントと世代を検証して再起動や置換後の誤爆を防止します；
 - **誠実な結果グレード**：ルータ決済（`settle_write_outcome`）は `delivered`（`ok: true`、実行/受領証を確認済み）、`accepted`（`ok: false`、`code: "delivery_accepted"`、`delivery_state: "accepted"`、`retryable: false`、`fallback_allowed: false`—RPC 受理のみで完了保証なし）、`unknown` / `not_delivered`（`ok: false`、自動再試行なし）を区別します。`accepted` または `unknown` を受け取った場合は再送信せず live 状態を再確認してください；
@@ -68,9 +68,9 @@
 | `send` | `write: delivered` | `write: accepted` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `keys` | `write: delivered` | `write: accepted` | `write: delivered` | `write: accepted` | `write: delivered` |
 | `kill` | `write: delivered` | `write: accepted` | `write: delivered` | `write: accepted` | `write: delivered` |
-| `wait` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `read` |
-| `events` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `read` |
-| `label` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `write: delivered` |
+| `wait` | `read` | `read` | `read` | `read` | `read` |
+| `events` | `read` | `read` | `read` | `read` | `read` |
+| `label` | `write: delivered` | `unsupported` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `rm` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` | `write: delivered` |
 | `get` | `read` | `read` | `read` | `read` | `read` |
 

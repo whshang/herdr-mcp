@@ -36,7 +36,7 @@ What works in `none` mode:
 - **15 of 18 public tools run locally without any terminal**: `herdr_methods`, `herdr_inspect`, `herdr_call`, `herdr_fs_read`, `herdr_fs_list`, `herdr_fs_grep`, `herdr_fs_image`, `herdr_fs_write`, `herdr_fs_edit`, `herdr_fs_patch`, `herdr_git`, `herdr_exec`, `herdr_exec_start`, `herdr_exec_read`, and `herdr_exec_kill`;
 - Only the `3` legacy pane/agent lifecycle tools (`herdr_prompt`, `herdr_since`, `herdr_skill`) return `terminal_runtime_not_configured`;
 - **Built-in `pty` (macOS/Linux)**: works locally under `none` and is included in bare local `herdr_mcp.terminal.list` (Windows reports `pty_unsupported_platform`);
-- **Registered `tmux` / `rex` endpoints (`RexNone`)**: under `none`, explicitly registered `terminals.rex` and `terminals.tmux` endpoints keep their full supported `herdr_mcp.terminal.*` read and write verbs (for example `list`, `get`, `read`, `search`, `run`, `send`, `keys`, `kill` per provider; `tmux` writes still require `terminals.tmux_write_opt_in`). Bare `terminal.list` and `terminal.search` fan out only to registered `tmux`/`rex` endpoints (plus `pty` on macOS/Linux for `list`), with built-in Core/TUI disabled.
+- **Registered `tmux` / `rex` endpoints (`RexNone`)**: under `none`, explicitly registered `terminals.rex` and `terminals.tmux` endpoints keep the read and write verbs declared for each provider in the matrix below; `tmux` writes still require `terminals.tmux_write_opt_in`. Bare `terminal.list` and `terminal.search` fan out only to registered `tmux`/`rex` endpoints (plus `pty` on macOS/Linux for `list`), with built-in Core/TUI disabled.
 
 **Tightening note (`none_terminal_endpoint_admission`)**: `none` means no legacy primary terminal, never an open backdoor to Core or TUI:
 
@@ -48,8 +48,8 @@ What works in `none` mode:
 
 All five terminal providers share one router under `herdr_mcp.terminal.*`:
 
-- **Read verbs**: `list`, `get`, `read`, `search`, plus PTY-only `wait` and `events` (fan-out aggregation shares a `15`-second deadline; single-endpoint failure degrades to a partial result, while single-target calls fail closed; `terminal.get` returns one target's metadata and generations without reading bodies);
-- **Write verbs**: `run`, `send`, `keys`, `kill`, `label` (PTY-only), and `rm` (`herdr-core` and `pty`);
+- **Read verbs**: `list`, `get`, `read`, `search`, `wait`, and `events` (fan-out aggregation shares a `15`-second deadline; single-endpoint failure degrades to a partial result, while single-target calls fail closed; `terminal.get` returns one target's metadata and generations without reading bodies);
+- **Write verbs**: `run`, `send`, `keys`, `kill`, `label` (supported by `herdr-core`, `tmux`, `rex`, and `pty`), and `rm` (`herdr-core` and `pty`);
 - **Explicit target prefixes**: `core:<address>`, `tui:<w:p>`, `tmux:%<pane>` (or `tmux:<session>:<window>.<pane>`), `rex:<session>/<block>`, and `pty:<id>`;
 - **Generation-bound references**: `core_ref_v1|*`, `tui_ref_v1|*`, `tmux_ref_v1|*`, `rex_ref_v1|*`, and `pty_ref_v1|*` pin endpoint identity and generation before mutations so restarted or replaced panes are never targeted by mistake;
 - **Honest result grades**: router settlement (`settle_write_outcome`) distinguishes `delivered` (`ok: true`, confirmed execution/receipt) from `accepted` (`ok: false`, `code: "delivery_accepted"`, `delivery_state: "accepted"`, `retryable: false`, `fallback_allowed: false`—the backend accepted the RPC but cannot prove completion) and `unknown` / `not_delivered` (`ok: false`, never auto-retried). Callers receiving `accepted` or `unknown` must inspect live state instead of assuming success or blindly repeating writes;
@@ -68,9 +68,9 @@ This matrix reflects `TERMINAL_VERB_DESCRIPTORS` in `crates/herdr-mcp/src/termin
 | `send` | `write: delivered` | `write: accepted` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `keys` | `write: delivered` | `write: accepted` | `write: delivered` | `write: accepted` | `write: delivered` |
 | `kill` | `write: delivered` | `write: accepted` | `write: delivered` | `write: accepted` | `write: delivered` |
-| `wait` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `read` |
-| `events` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `read` |
-| `label` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `write: delivered` |
+| `wait` | `read` | `read` | `read` | `read` | `read` |
+| `events` | `read` | `read` | `read` | `read` | `read` |
+| `label` | `write: delivered` | `unsupported` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `rm` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` | `write: delivered` |
 | `get` | `read` | `read` | `read` | `read` | `read` |
 
