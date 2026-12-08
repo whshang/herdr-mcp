@@ -3123,37 +3123,132 @@ mod tests {
         git_ok(dir, &["config", "core.autocrlf", "false"]);
     }
 
-    /// Path of the real CLI binary that `cargo test` builds alongside the test
-    /// harness. This repository sets Cargo `build-dir`, so the test binary does
-    /// not always sit next to the uplifted CLI binary; try every layout and
-    /// fail loudly instead of silently skipping the Git tests.
-    fn cli_binary_path() -> PathBuf {
-        let name = if cfg!(windows) {
-            "herdr-mcp.exe"
-        } else {
-            "herdr-mcp"
-        };
+    /// Candidate paths for the real CLI binary that `cargo test` builds
+    /// alongside the test harness, ordered from most specific to fallback.
+    fn cli_binary_candidates(
+        bin_exe_env: Option<&str>,
+        current_exe: Option<&Path>,
+        cargo_target_dir: Option<&Path>,
+        cargo_build_target: Option<&str>,
+        manifest_dir: &Path,
+        exe_suffix: &str,
+    ) -> Vec<PathBuf> {
+        let name = format!("herdr-mcp{exe_suffix}");
         let mut candidates = Vec::new();
-        if let Ok(test_binary) = std::env::current_exe()
-            && let Some(profile_dir) = test_binary.parent().and_then(Path::parent)
-        {
-            candidates.push(profile_dir.join(name));
+        let mut push_unique = |path: PathBuf| {
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        };
+
+        if let Some(bin_exe) = bin_exe_env.filter(|value| !value.is_empty()) {
+            push_unique(PathBuf::from(bin_exe));
         }
-        let target_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-        for profile in ["debug", "release"] {
-            candidates.push(target_dir.join(profile).join(name));
-            if let Some(explicit) = std::env::var_os("CARGO_TARGET_DIR") {
-                candidates.push(PathBuf::from(explicit).join(profile).join(name));
+
+        let profile_dir = current_exe.and_then(Path::parent).and_then(Path::parent);
+        if let Some(dir) = profile_dir {
+            push_unique(dir.join(&name));
+        }
+
+        let profile_name = profile_dir.and_then(Path::file_name);
+        let maybe_triple = profile_dir.and_then(Path::parent).and_then(Path::file_name);
+        let build_target = cargo_build_target.filter(|value| !value.is_empty());
+
+        let workspace_target_dir = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .map(|root| root.join("target"))
+            .unwrap_or_else(|| manifest_dir.join("../../target"));
+
+        let mut target_roots = Vec::new();
+        if let Some(explicit) = cargo_target_dir {
+            target_roots.push(explicit.to_path_buf());
+        }
+        target_roots.push(workspace_target_dir);
+
+        for target_root in target_roots {
+            if let Some(profile) = profile_name {
+                if let Some(triple) = maybe_triple {
+                    push_unique(target_root.join(triple).join(profile).join(&name));
+                }
+                if let Some(target) = build_target {
+                    push_unique(target_root.join(target).join(profile).join(&name));
+                }
+                push_unique(target_root.join(profile).join(&name));
+            }
+            for profile in ["debug", "release"] {
+                if let Some(triple) = maybe_triple {
+                    push_unique(target_root.join(triple).join(profile).join(&name));
+                }
+                if let Some(target) = build_target {
+                    push_unique(target_root.join(target).join(profile).join(&name));
+                }
+                push_unique(target_root.join(profile).join(&name));
             }
         }
+
         candidates
-            .into_iter()
+    }
+
+    /// Path of the real CLI binary that `cargo test` builds alongside the test
+    /// harness. This repository sets Cargo `build-dir`, so the test binary does
+    /// not always sit next to the uplifted CLI binary; try every layout (native
+    /// and `--target <triple>`) and fail loudly instead of silently skipping.
+    fn cli_binary_path() -> PathBuf {
+        let current_exe = std::env::current_exe().ok();
+        let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+        let cargo_build_target = std::env::var("CARGO_BUILD_TARGET").ok();
+        let candidates = cli_binary_candidates(
+            option_env!("CARGO_BIN_EXE_herdr-mcp"),
+            current_exe.as_deref(),
+            cargo_target_dir.as_deref(),
+            cargo_build_target.as_deref(),
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            std::env::consts::EXE_SUFFIX,
+        );
+        candidates
+            .iter()
             .find(|candidate| candidate.is_file())
+            .cloned()
             .unwrap_or_else(|| {
+                let searched: Vec<String> = candidates
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect();
                 panic!(
-                    "cargo test builds the herdr-mcp CLI binary the clean filter runs; none of the expected paths exist"
+                    "cargo test builds the herdr-mcp CLI binary the clean filter runs; none of the expected paths exist: [{}]",
+                    searched.join(", ")
                 )
             })
+    }
+
+    #[test]
+    fn cli_binary_candidates_include_target_triple_profile_and_exe_suffix() {
+        let workspace = PathBuf::from(if cfg!(windows) {
+            r"C:\a\herdr-mcp\herdr-mcp"
+        } else {
+            "/workspace"
+        });
+        let manifest_dir = workspace.join("crates").join("herdr-mcp");
+        let current_exe = workspace
+            .join("build-dir")
+            .join("x86_64-pc-windows-msvc")
+            .join("debug")
+            .join("deps")
+            .join("herdr_mcp-abc.exe");
+        let candidates =
+            cli_binary_candidates(None, Some(&current_exe), None, None, &manifest_dir, ".exe");
+        let expected = workspace
+            .join("target")
+            .join("x86_64-pc-windows-msvc")
+            .join("debug")
+            .join("herdr-mcp.exe");
+        assert!(
+            candidates.contains(&expected),
+            "expected {} in {:?}",
+            expected.display(),
+            candidates
+        );
     }
 
     fn point_filter_at_cli(dir: &Path, binary: &Path) {
