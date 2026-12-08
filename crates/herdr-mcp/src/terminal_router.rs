@@ -15991,10 +15991,10 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let config_path = root.join("config.json");
         let mut config = Config::default();
-        config
-            .terminals
-            .tmux
-            .insert("default".to_owned(), "/tmp/tmux.sock".to_owned());
+        config.terminals.tmux.insert(
+            "default".to_owned(),
+            root.join("tmux.sock").to_string_lossy().into_owned(),
+        );
         std::fs::write(&config_path, config.render()).unwrap();
         let admitted = AdmittedBackendConfig::from_parts(
             config_path.clone(),

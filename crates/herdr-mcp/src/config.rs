@@ -1406,20 +1406,26 @@ mod tests {
 
     #[test]
     fn tmux_write_opt_in_defaults_empty_and_round_trips() {
-        let config = parse_json(
-            r#"{"terminals":{"tmux":{"default":"/tmp/tmux-501/default"},"tmux_write_opt_in":["default"]}}"#,
-            &InstanceId::default_instance(),
-        )
-        .unwrap();
+        let socket_path = std::env::temp_dir().join("tmux-501").join("default");
+        let with_opt_in = serde_json::json!({
+            "terminals": {
+                "tmux": {"default": socket_path},
+                "tmux_write_opt_in": ["default"]
+            }
+        })
+        .to_string();
+        let config = parse_json(&with_opt_in, &InstanceId::default_instance()).unwrap();
         assert!(config.terminals.tmux_write_opt_in.contains("default"));
         let rendered = config.render();
         assert!(rendered.contains("tmux_write_opt_in"));
 
-        let legacy = parse_json(
-            r#"{"terminals":{"tmux":{"default":"/tmp/tmux-501/default"}}}"#,
-            &InstanceId::default_instance(),
-        )
-        .unwrap();
+        let without_opt_in = serde_json::json!({
+            "terminals": {
+                "tmux": {"default": socket_path}
+            }
+        })
+        .to_string();
+        let legacy = parse_json(&without_opt_in, &InstanceId::default_instance()).unwrap();
         assert!(legacy.terminals.tmux_write_opt_in.is_empty());
     }
 
