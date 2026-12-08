@@ -49,6 +49,7 @@ use crate::progressive_skills::{
 use crate::pty_terminal;
 use crate::rex_terminal::{self, RexEndpoint};
 use crate::runtime_adapter::{AdmittedBackendConfig, EnvOverrides, resolve_herdr_core_socket_path};
+use crate::state_store::{OperationLedgerInput, StateStore};
 use crate::tmux_terminal::{
     self, EndpointProbe, TmuxError, TmuxPane, apply_timeout_flags, capture_pane_snapshot,
     endpoint_identity_for_socket, optional_bool, optional_endpoint_alias,
@@ -65,19 +66,6 @@ pub(crate) const TERMINAL_OVERALL_DEADLINE: Duration = Duration::from_secs(15);
 
 const LIST_DEFAULT_LIMIT: usize = 100;
 
-fn tmux_default_endpoint(socket_path: &str) -> bool {
-    Path::new(socket_path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        == Some("default")
-}
-
-#[cfg(test)]
-#[test]
-fn tmux_default_endpoint_requires_opt_in_path_shape() {
-    assert!(tmux_default_endpoint("/tmp/tmux-501/default"));
-    assert!(!tmux_default_endpoint("/tmp/PAR4/tmux.sock"));
-}
 const LIST_MAX_LIMIT: usize = 200;
 const READ_DEFAULT_LINES: usize = 120;
 const READ_MAX_LINES: usize = 2000;
@@ -201,7 +189,7 @@ const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
         verb: "run",
         method: TERMINAL_RUN_METHOD,
         core: VerbSupport::Write("delivered"),
-        tui: VerbSupport::Unsupported,
+        tui: VerbSupport::Write("accepted"),
         tmux: VerbSupport::Write("delivered"),
         rex: VerbSupport::Write("delivered"),
         pty: VerbSupport::Write("delivered"),
@@ -210,7 +198,7 @@ const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
         verb: "send",
         method: TERMINAL_SEND_METHOD,
         core: VerbSupport::Write("delivered"),
-        tui: VerbSupport::Unsupported,
+        tui: VerbSupport::Write("accepted"),
         tmux: VerbSupport::Write("delivered"),
         rex: VerbSupport::Write("delivered"),
         pty: VerbSupport::Write("delivered"),
@@ -219,7 +207,7 @@ const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
         verb: "keys",
         method: TERMINAL_KEYS_METHOD,
         core: VerbSupport::Write("delivered"),
-        tui: VerbSupport::Unsupported,
+        tui: VerbSupport::Write("accepted"),
         tmux: VerbSupport::Write("delivered"),
         rex: VerbSupport::Write("accepted"),
         pty: VerbSupport::Write("delivered"),
@@ -228,7 +216,7 @@ const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
         verb: "kill",
         method: TERMINAL_KILL_METHOD,
         core: VerbSupport::Write("delivered"),
-        tui: VerbSupport::Unsupported,
+        tui: VerbSupport::Write("accepted"),
         tmux: VerbSupport::Write("delivered"),
         rex: VerbSupport::Write("accepted"),
         pty: VerbSupport::Write("delivered"),
@@ -281,12 +269,25 @@ const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
 ];
 
 fn provider_capabilities_json(kind: TerminalBackendKind, available: bool) -> Value {
+    provider_capabilities_json_with_write(kind, available, true)
+}
+
+fn provider_capabilities_json_with_write(
+    kind: TerminalBackendKind,
+    available: bool,
+    write_enabled: bool,
+) -> Value {
     let map: Map<String, Value> = TERMINAL_VERB_DESCRIPTORS
         .iter()
         .filter(|desc| desc.support(kind) != VerbSupport::Undeclared)
         .map(|desc| {
             let state = if desc.is_supported(kind) {
-                if available {
+                if kind == TerminalBackendKind::Tmux
+                    && matches!(desc.support(kind), VerbSupport::Write(_))
+                    && !write_enabled
+                {
+                    "unavailable"
+                } else if available {
                     "supported"
                 } else {
                     "unavailable"
@@ -298,6 +299,75 @@ fn provider_capabilities_json(kind: TerminalBackendKind, available: bool) -> Val
         })
         .collect();
     Value::Object(map)
+}
+
+fn resolved_tmux_write_alias(
+    terminals: &TerminalsConfig,
+    object: &Map<String, Value>,
+) -> Result<String, TmuxError> {
+    if let Some(alias) = object.get("backend_instance").and_then(Value::as_str) {
+        return Ok(alias.to_owned());
+    }
+    if let Some(reference) = object.get("terminal_ref").and_then(Value::as_str)
+        && let Some(alias) = reference.split('|').nth(1)
+    {
+        return Ok(alias.to_owned());
+    }
+    match terminals.tmux.len() {
+        1 => terminals.tmux.keys().next().cloned().ok_or_else(|| {
+            TmuxError::new("endpoint_not_registered", "no tmux endpoint is registered")
+        }),
+        0 => Err(TmuxError::new(
+            "endpoint_not_registered",
+            "no tmux endpoints are registered",
+        )),
+        _ => Err(TmuxError::new(
+            "ambiguous_endpoint",
+            "multiple tmux endpoints are registered; specify backend_instance or terminal_ref",
+        )),
+    }
+}
+
+fn admit_tmux_write(
+    terminals: &TerminalsConfig,
+    object: &Map<String, Value>,
+    method: &str,
+) -> Result<(), Value> {
+    let alias = match resolved_tmux_write_alias(terminals, object) {
+        Ok(alias) => alias,
+        Err(error) => return Err(error.into_json(method)),
+    };
+    if !terminals.tmux_write_opt_in.contains(&alias) {
+        return Err(router_error_json(
+            method,
+            "write_opt_in_required",
+            format!("tmux endpoint '{alias}' requires explicit write opt-in"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn tmux_write_admission_requires_opt_in_after_endpoint_resolution() {
+    let mut terminals = TerminalsConfig::default();
+    terminals
+        .tmux
+        .insert("default".to_owned(), "/tmp/custom-tmux.sock".to_owned());
+
+    for object in [
+        json!({"target": "tmux:%0"}),
+        json!({"backend_instance": "default", "target": "tmux:%0"}),
+        json!({"terminal_ref": "tmux_ref_v1|default|tmux_ep_deadbeef|tmuxgen_1_2_3|%0|1"}),
+    ] {
+        let refusal = admit_tmux_write(
+            &terminals,
+            object.as_object().unwrap(),
+            TERMINAL_SEND_METHOD,
+        )
+        .expect_err("unopted endpoint must refuse every resolved route shape");
+        assert_eq!(refusal["code"], json!("write_opt_in_required"), "{refusal}");
+    }
 }
 
 fn provider_delivery_state_max_json(kind: TerminalBackendKind) -> Value {
@@ -454,6 +524,7 @@ struct ProviderEntry {
     detected: Option<bool>,
     reason: Option<String>,
     generation: Option<String>,
+    write_enabled: bool,
 }
 
 struct ProviderInventory(Vec<ProviderEntry>);
@@ -478,6 +549,27 @@ impl ProviderInventory {
             detected: Some(true),
             reason: None,
             generation,
+            write_enabled: true,
+        });
+    }
+
+    fn ok_with_write(
+        &mut self,
+        kind: TerminalBackendKind,
+        instance: &str,
+        endpoint_identity: Option<String>,
+        generation: Option<String>,
+        write_enabled: bool,
+    ) {
+        self.0.push(ProviderEntry {
+            kind,
+            instance: instance.to_owned(),
+            endpoint_identity,
+            enabled: true,
+            detected: Some(true),
+            reason: None,
+            generation,
+            write_enabled,
         });
     }
 
@@ -497,6 +589,7 @@ impl ProviderInventory {
             detected,
             reason: Some(reason.to_owned()),
             generation: None,
+            write_enabled: true,
         });
     }
 
@@ -530,6 +623,7 @@ impl ProviderInventory {
                         detected: None,
                         reason: Some("provider_disabled".to_owned()),
                         generation: None,
+                        write_enabled: true,
                     });
                 }
             }
@@ -551,7 +645,11 @@ impl ProviderInventory {
                     "available": available,
                     "reason": e.reason,
                     "generation": e.generation,
-                    "capabilities": provider_capabilities_json(e.kind, available),
+                    "capabilities": provider_capabilities_json_with_write(
+                        e.kind,
+                        available,
+                        e.write_enabled,
+                    ),
                 });
                 // A PTY row reports its delivery limits only while the provider is
                 // actually available; every other provider always reports them.
@@ -1731,9 +1829,7 @@ fn terminal_write_call_inner(
                     format!("endpoint alias '{alias}' is registered for multiple backends"),
                 );
             }
-            if tmux_default_endpoint(socket_path)
-                && !config.terminals.tmux_write_opt_in.contains(&alias)
-            {
+            if !config.terminals.tmux_write_opt_in.contains(&alias) {
                 return router_error_json(
                     method,
                     "write_opt_in_required",
@@ -1864,26 +1960,8 @@ fn terminal_write_call_inner(
             }
         }
         Ok(SingleRoute::Tmux) => {
-            let alias = object
-                .get("backend_instance")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    object
-                        .get("terminal_ref")
-                        .and_then(Value::as_str)
-                        .and_then(|reference| reference.split('|').nth(1))
-                });
-            let default_endpoint = alias
-                .and_then(|alias| config.terminals.tmux.get(alias))
-                .is_some_and(|socket| tmux_default_endpoint(socket));
-            if default_endpoint
-                && alias.is_none_or(|alias| !config.terminals.tmux_write_opt_in.contains(alias))
-            {
-                return router_error_json(
-                    method,
-                    "write_opt_in_required",
-                    "tmux endpoint requires explicit write opt-in",
-                );
+            if let Err(refusal) = admit_tmux_write(&config.terminals, object, method) {
+                return refusal;
             }
             let tmux_bin = match resolve_tmux_binary_for_write() {
                 Ok(bin) => bin,
@@ -1938,7 +2016,7 @@ fn terminal_write_call_inner(
                 _ => terminal_write_refusal(method),
             }
         }
-        Ok(SingleRoute::Tui) => terminal_write_refusal(method),
+        Ok(SingleRoute::Tui) => tui_terminal_write(&tui_config, method, object, deadline),
         Err(err) if err.code == "invalid_target" => {
             router_error_json(method, err.code, err.message)
         }
@@ -1977,6 +2055,262 @@ fn terminal_write_call_inner(
         }
         Err(_) => terminal_write_refusal(method),
     }
+}
+
+const TUI_CREATION_RECEIPT_KIND: &str = "terminal_tui_creation_receipt";
+
+fn tui_terminal_write(
+    config: &TuiEndpointConfig,
+    method: &str,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let TuiEndpointConfig::Configured(socket_path) = config else {
+        return tui_terminal::TuiError::new(
+            "tui_unconfigured",
+            "Herdr TUI socket path is not configured",
+        )
+        .into_json(method);
+    };
+    if Instant::now() >= deadline {
+        return tui_terminal::TuiError::deadline_exceeded("terminal write deadline exceeded")
+            .into_json(method);
+    }
+    let mut store = match core_terminal::open_default_state_store() {
+        Ok(store) => store,
+        Err(error) => return router_error_json(method, "state_store_unavailable", error),
+    };
+    let receipt = match tui_creation_receipt(&mut store, socket_path, object, method, deadline) {
+        Ok(receipt) => receipt,
+        Err(error) => return error,
+    };
+    let client = crate::herdr::HerdrClient::new(socket_path);
+    if method == TERMINAL_RUN_METHOD {
+        let Some(argv) = object.get("argv").and_then(Value::as_array) else {
+            return tui_terminal::TuiError::new("invalid_params", "terminal.run requires argv[]")
+                .into_json(method);
+        };
+        if argv.is_empty() || argv.iter().any(|arg| arg.as_str().is_none()) {
+            return tui_terminal::TuiError::new(
+                "invalid_params",
+                "terminal.run argv must be non-empty strings",
+            )
+            .into_json(method);
+        }
+        let command = argv
+            .iter()
+            .filter_map(Value::as_str)
+            .map(tui_shell_quote)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let response = client.call_with_timeout(
+            "pane.send_text",
+            json!({"pane_id": receipt["pane_id"], "text": format!("{command}\n")}),
+            deadline.saturating_duration_since(Instant::now()),
+        );
+        return tui_write_response(method, &receipt, response, "run");
+    }
+    let pane_id = receipt["pane_id"].as_str().unwrap_or_default();
+    let response = match method {
+        TERMINAL_SEND_METHOD => {
+            let Some(text) = object.get("text").and_then(Value::as_str) else {
+                return tui_terminal::TuiError::new(
+                    "invalid_params",
+                    "terminal.send requires text",
+                )
+                .into_json(method);
+            };
+            client.call_with_timeout(
+                "pane.send_text",
+                json!({"pane_id": pane_id, "text": text}),
+                deadline.saturating_duration_since(Instant::now()),
+            )
+        }
+        TERMINAL_KEYS_METHOD => {
+            let Some(keys) = object.get("keys").and_then(Value::as_array) else {
+                return tui_terminal::TuiError::new(
+                    "invalid_params",
+                    "terminal.keys requires keys[]",
+                )
+                .into_json(method);
+            };
+            client.call_with_timeout(
+                "pane.send_keys",
+                json!({"pane_id": pane_id, "keys": keys}),
+                deadline.saturating_duration_since(Instant::now()),
+            )
+        }
+        TERMINAL_KILL_METHOD => client.call_with_timeout(
+            "pane.close",
+            json!({"pane_id": pane_id}),
+            deadline.saturating_duration_since(Instant::now()),
+        ),
+        _ => return terminal_write_refusal(method),
+    };
+    tui_write_response(
+        method,
+        &receipt,
+        response,
+        method.rsplit('.').next().unwrap_or("write"),
+    )
+}
+
+fn tui_creation_receipt(
+    store: &mut StateStore,
+    socket_path: &std::path::Path,
+    object: &Map<String, Value>,
+    method: &str,
+    deadline: Instant,
+) -> Result<Value, Value> {
+    if method == TERMINAL_RUN_METHOD {
+        let Some(workspace_id) = object.get("workspace_id").and_then(Value::as_str) else {
+            return Err(tui_terminal::TuiError::new(
+                "invalid_params",
+                "terminal.run requires an explicit workspace_id",
+            )
+            .into_json(method));
+        };
+        if workspace_id.is_empty() {
+            return Err(tui_terminal::TuiError::new(
+                "invalid_params",
+                "terminal.run workspace_id must not be empty",
+            )
+            .into_json(method));
+        }
+        let client = crate::herdr::HerdrClient::new(socket_path);
+        let params = json!({"workspace_id": workspace_id, "focus": false});
+        let created = client
+            .call_with_timeout(
+                "tab.create",
+                params,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .map_err(|error| {
+                tui_terminal::TuiError::new(error.code, error.message).into_json(method)
+            })?;
+        let pane = created
+            .get("root_pane")
+            .or_else(|| created.get("pane"))
+            .unwrap_or(&created);
+        let pane_id = pane.get("pane_id").and_then(Value::as_str).ok_or_else(|| {
+            tui_terminal::TuiError::new("run_unconfirmed", "tab.create returned no pane id")
+                .into_json(method)
+        })?;
+        let terminal_id = pane
+            .get("terminal_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let resolved = tui_terminal::resolve_single_pane(
+            socket_path,
+            &serde_json::from_value(json!({"target": format!("tui:{pane_id}")})).map_err(|_| {
+                tui_terminal::TuiError::new("run_unconfirmed", "invalid created pane target")
+                    .into_json(method)
+            })?,
+            deadline,
+        )
+        .map_err(|error| error.into_json(method))?;
+        let Some(endpoint_generation) = resolved.info.endpoint_generation.clone() else {
+            return Err(tui_terminal::TuiError::new(
+                "run_unconfirmed",
+                "TUI endpoint generation could not be established",
+            )
+            .into_json(method));
+        };
+        let Some(terminal_id) = terminal_id.or_else(|| resolved.record.terminal_id.clone()) else {
+            return Err(tui_terminal::TuiError::new(
+                "run_unconfirmed",
+                "created TUI pane has no terminal identity",
+            )
+            .into_json(method));
+        };
+        let object_generation = resolved
+            .record
+            .object_generation(&resolved.info)
+            .ok_or_else(|| {
+                tui_terminal::TuiError::new(
+                    "run_unconfirmed",
+                    "created TUI pane has no object generation",
+                )
+                .into_json(method)
+            })?;
+        let op_id = format!("tui_run_{}", now_epoch_ms_i64());
+        let receipt = json!({"op_id": op_id, "pane_id": pane_id, "terminal_id": terminal_id, "socket": tui_terminal::endpoint_identity_for_path(socket_path), "endpoint_generation": endpoint_generation, "object_generation": object_generation});
+        let encoded = receipt.to_string();
+        store
+            .put_operation_ledger(OperationLedgerInput {
+                op_id: &format!("tui_receipt:{op_id}"),
+                kind: TUI_CREATION_RECEIPT_KIND,
+                idempotency_key: None,
+                request_hash: None,
+                phase: "active",
+                state: "created",
+                result_json: &encoded,
+                now_ms: now_epoch_ms_i64(),
+                expires_at: None,
+            })
+            .map_err(|error| router_error_json(method, "creation_receipt_persist_failed", error))?;
+        return Ok(receipt);
+    }
+    let resolved = tui_terminal::resolve_single_pane(socket_path, object, deadline)
+        .map_err(|error| error.into_json(method))?;
+    let pane_id = resolved.record.pane_id.as_str();
+    let rows = store
+        .operation_ledgers_by_phase(TUI_CREATION_RECEIPT_KIND, "active")
+        .map_err(|error| router_error_json(method, "state_store_unavailable", error))?;
+    for row in rows {
+        if let Some(raw) = row.result_json.as_deref()
+            && let Ok(receipt) = serde_json::from_str::<Value>(raw)
+            && receipt["pane_id"] == pane_id
+            && receipt["socket"] == tui_terminal::endpoint_identity_for_path(socket_path)
+            && receipt["endpoint_generation"]
+                == resolved
+                    .info
+                    .endpoint_generation
+                    .clone()
+                    .map_or(Value::Null, |value| json!(value))
+            && receipt["object_generation"]
+                == resolved
+                    .record
+                    .object_generation(&resolved.info)
+                    .map_or(Value::Null, |value| json!(value))
+            && receipt["terminal_id"]
+                == resolved
+                    .record
+                    .terminal_id
+                    .clone()
+                    .map_or(Value::Null, |value| json!(value))
+        {
+            return Ok(receipt);
+        }
+    }
+    Err(
+        json!({"ok": false, "code": "creation_receipt_missing", "method": method, "runtime": "tui", "delivery_state": "not_delivered", "retryable": false, "fallback_allowed": false, "message": "TUI pane is not a runtime-created terminal"}),
+    )
+}
+
+fn tui_write_response(
+    method: &str,
+    receipt: &Value,
+    response: Result<Value, crate::herdr::HerdrError>,
+    action: &str,
+) -> Value {
+    match response {
+        Ok(_) => {
+            json!({"ok": false, "code": "delivery_accepted", "method": method, "runtime": "tui", "delivery_state": "accepted", "retryable": false, "fallback_allowed": false, "action": action, "target": format!("tui:{}", receipt["pane_id"]), "creation_receipt_op_id": receipt["op_id"]})
+        }
+        Err(error) => tui_terminal::TuiError::new(error.code, error.message).into_json(method),
+    }
+}
+
+fn tui_shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn now_epoch_ms_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
 }
 
 /// Explicit refusal for write-shaped and unknown verbs in the terminal
@@ -3539,7 +3873,13 @@ fn handle_list_with_builtins_and_options(
                             .collect();
                         let id = Some(probe.endpoint_identity.clone());
                         let g = Some(probe.endpoint_generation.clone());
-                        pv.ok(K::Tmux, &probe.alias, id, g);
+                        pv.ok_with_write(
+                            K::Tmux,
+                            &probe.alias,
+                            id,
+                            g,
+                            terminals.tmux_write_opt_in.contains(*alias),
+                        );
                         endpoint_summaries.push(json!({
                             "ok": true,
                             "backend_kind": "tmux",
@@ -8552,14 +8892,9 @@ mod tests {
         assert_eq!(stale_pin["ok"], json!(false), "{stale_pin}");
         assert_eq!(stale_pin["code"], json!("stale_generation"), "{stale_pin}");
 
-        // 4. Write verbs with old or new tui_ref_v1 are refused before touching TUI.
-        for verb in [
-            "herdr_mcp.terminal.write",
-            "herdr_mcp.terminal.send",
-            "herdr_mcp.terminal.send_text",
-            "herdr_mcp.terminal.send_keys",
-            "herdr_mcp.terminal.run",
-        ] {
+        // 4. Unknown and legacy aliases remain refused; unified TUI writes
+        // are accepted only after a runtime creation receipt is present.
+        for verb in ["herdr_mcp.terminal.write", "herdr_mcp.terminal.send_text"] {
             let refused = terminal_namespace_call(
                 Some(&admitted),
                 verb,
@@ -8569,6 +8904,13 @@ mod tests {
             assert_eq!(refused["code"], json!("write_refused"), "{verb}: {refused}");
             assert_eq!(refused["delivery_state"], json!("not_delivered"));
         }
+        let missing_receipt = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({"terminal_ref": old_ref, "text": "nope"}),
+        );
+        assert_eq!(missing_receipt["code"], json!("creation_receipt_missing"));
+        assert_eq!(missing_receipt["delivery_state"], json!("not_delivered"));
     }
 
     /// Key-failure-path & G6 isolation test for built-in Herdr TUI:
@@ -12166,6 +12508,7 @@ mod tests {
             cfg.terminals
                 .tmux
                 .insert((*alias).to_owned(), sock.to_string_lossy().into_owned());
+            cfg.terminals.tmux_write_opt_in.insert((*alias).to_owned());
         }
         std::fs::write(&config_path, cfg.render()).unwrap();
         AdmittedBackendConfig::from_parts(
@@ -12948,6 +13291,7 @@ mod tests {
                 "tm1".to_owned(),
                 self.tmux_sock.to_string_lossy().into_owned(),
             );
+            t.tmux_write_opt_in.insert("tm1".to_owned());
             t.rex.insert("rx1".to_owned(), self.rex_socket.clone());
             t
         }
