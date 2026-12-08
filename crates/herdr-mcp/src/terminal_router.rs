@@ -4520,7 +4520,19 @@ fn selector_object_id_part(object: &Map<String, Value>) -> Option<String> {
         }
     }
     let target = object.get("target").and_then(Value::as_str)?;
-    for prefix in ["pty:", "core:", "tui:", "tmux:"] {
+    // Only canonical selectors embed the provider's object id. tmux human
+    // selectors ('tmux:<session>:<window>.<pane>') name a position, not the
+    // canonical '%<id>' pane object the cursor binds, so they are not
+    // statically extractable: the provider resolver canonicalises them and
+    // the post-observation object_id comparison catches any genuine drift.
+    if let Some(rest) = target.strip_prefix("tmux:") {
+        if rest.len() > 1 && rest.starts_with('%') && rest[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(rest.to_owned());
+        }
+        return None;
+    }
+    for prefix in ["pty:", "core:", "tui:"] {
         if let Some(id) = target.strip_prefix(prefix) {
             return Some(id.to_owned());
         }
@@ -17289,5 +17301,95 @@ mod tests {
         flag.store(true, Ordering::SeqCst);
         let resp = handle.join().expect("wait thread joins promptly");
         assert_eq!(resp["code"], json!("request_cancelled"), "{resp}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tmux_human_selector_cursor_tracks_the_same_object() {
+        // A human selector such as `tmux:human:0.0` is accepted for read/
+        // events baselines, so the follow-up call with the identical selector
+        // and the cursor from that baseline must bind to the same object;
+        // the provider-resolved canonical pane id is the object identity, not
+        // the selector text.
+        let Some(tmux_bin) = b7_tmux_binary_or_skip() else {
+            return;
+        };
+        let _env_guard = crate::test_env::lock();
+        let (root, state_dir, work_dir) = b7_setup_dir("hselcur");
+        let sock_path = root.join("hselcur.sock");
+        let sock = B7TmuxSocketFixture::new(&tmux_bin, sock_path.clone());
+        sock.start_user_pane("human");
+        let admitted = b7_write_config(&root, &[("hselcur", &sock_path)]);
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let target = "tmux:human:0.0";
+        let baseline = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EVENTS_METHOD,
+            &json!({"backend_instance": "hselcur", "target": target}),
+        );
+        assert_eq!(baseline["ok"], json!(true), "{baseline}");
+        let cursor = baseline["next_cursor"].as_str().unwrap().to_owned();
+        let followed = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EVENTS_METHOD,
+            &json!({"backend_instance": "hselcur", "target": target, "cursor": cursor}),
+        );
+        assert_eq!(
+            followed["ok"],
+            json!(true),
+            "human selector follow-up must not be a false stale_cursor: {followed}"
+        );
+        drop(sock);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rex_generation_mismatch_without_absence_proof_is_gap_not_removed() {
+        // A generation-bound terminal_ref whose endpoint generation drifted
+        // proves nothing about the object: while the provider still lists the
+        // block, events must report an observation gap and keep the cursor,
+        // never a confirmed removal.
+        let _env_guard = crate::test_env::lock();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(B5MockRexState::new()));
+        let server = b5_start_stateful_mock_rex(std::sync::Arc::clone(&state)).await;
+        let endpoint = server.endpoint();
+        let (root, admitted, state_dir, work_dir) = b5_setup_env(
+            "rexgenmm",
+            "rex-work",
+            &endpoint.socket_path,
+            crate::config::RuntimeBackend::Tui,
+        );
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let canonical = crate::rex_terminal::canonical_address(
+            crate::rex_terminal::mock::SESSION_ID,
+            crate::rex_terminal::mock::BLOCK_ID,
+        );
+        let baseline = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EVENTS_METHOD,
+            &json!({"backend_instance": "rex-work", "target": canonical}),
+        );
+        assert_eq!(baseline["ok"], json!(true), "{baseline}");
+        let terminal_ref = baseline["terminal_ref"].as_str().unwrap().to_owned();
+        let cursor = baseline["next_cursor"].as_str().unwrap().to_owned();
+        state.lock().unwrap().started_at = "2026-12-08T00:00:00Z".to_owned();
+        let followed = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EVENTS_METHOD,
+            &json!({"backend_instance": "rex-work", "terminal_ref": terminal_ref, "cursor": cursor}),
+        );
+        let has_removed = followed
+            .get("events")
+            .and_then(Value::as_array)
+            .is_some_and(|events| events.iter().any(|event| event["kind"] == json!("removed")));
+        assert!(
+            !has_removed,
+            "endpoint generation mismatch must not be reported as object removal while the block is still listed: {followed}"
+        );
+        drop(server);
+        drop(root);
     }
 }

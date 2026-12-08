@@ -610,8 +610,35 @@ pub(super) fn open_connection(path: Option<&Path>) -> Result<Connection, String>
         .map_err(|error| format!("cannot set busy_timeout: {error}"))?;
     // WAL only for on-disk DBs; in-memory journals are inherently "memory".
     if path.is_some() {
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(|error| format!("cannot enable WAL: {error}"))?;
+        // The journal-mode transition takes an exclusive lock that SQLite's
+        // busy handler does not retry through `PRAGMA journal_mode`, so a
+        // concurrent first-open of the same fresh store can still return
+        // `database is locked` despite the busy_timeout above. Retry the
+        // pragma within the busy-timeout budget; once any peer has committed
+        // the transition the pragma is a no-op and converges immediately.
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64);
+        loop {
+            match conn.pragma_update(None, "journal_mode", "WAL") {
+                Ok(()) => break,
+                Err(error) => {
+                    let locked = matches!(
+                        error,
+                        rusqlite::Error::SqliteFailure(
+                            rusqlite::ffi::Error {
+                                code: rusqlite::ErrorCode::DatabaseBusy,
+                                ..
+                            },
+                            _
+                        )
+                    );
+                    if !locked || std::time::Instant::now() >= deadline {
+                        return Err(format!("cannot enable WAL: {error}"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
     }
     Ok(conn)
 }
