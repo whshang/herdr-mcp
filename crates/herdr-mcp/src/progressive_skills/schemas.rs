@@ -20,8 +20,9 @@ use super::{
     LOCAL_LIST_METHOD, LOCAL_LOAD_METHOD, ORCHESTRATION_LEASE_ACQUIRE_METHOD,
     ORCHESTRATION_LEASE_LIST_METHOD, ORCHESTRATION_LEASE_RELEASE_METHOD,
     ORCHESTRATION_LEASE_RENEW_METHOD, PLANNING_ADVISE_METHOD, REQUEST_STATUS_METHOD,
-    TERMINAL_EVENTS_METHOD, TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD,
-    TERMINAL_LABEL_METHOD, TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD, TERMINAL_RM_METHOD,
+    TERMINAL_DISPATCH_AGENT_METHOD, TERMINAL_EVENTS_METHOD, TERMINAL_EXEC_METHOD,
+    TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD,
+    TERMINAL_LIST_METHOD, TERMINAL_PUT_METHOD, TERMINAL_READ_METHOD, TERMINAL_RM_METHOD,
     TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD, TERMINAL_WAIT_METHOD,
     TEXT_READ_METHOD, TEXT_WRITE_METHOD, WORK_MEMORY_APPEND_EVIDENCE_METHOD,
     WORK_MEMORY_APPEND_TURN_METHOD, WORK_MEMORY_BIND_METHOD, WORK_MEMORY_CHECKPOINT_PUT_METHOD,
@@ -1469,10 +1470,12 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                     "session_label": {"type": ["string", "null"], "maxLength": 128, "description": "Optional label for a newly created Rex session when session_id is omitted (Rex only)."},
                     "labels": {"type": ["object", "null"], "additionalProperties": {"type": "string", "maxLength": 128}, "description": "Optional Core terminal labels (Core only; never grants ownership)."},
                     "expected_generation": {"type": ["string", "null"], "maxLength": 256},
+                    "managed_shell": {"type": ["boolean", "null"], "description": "Optional: spawn a verified managed POSIX shell bound to a state file so subsequent terminal.exec calls share the same shell (omit argv when true)."},
+                    "agent_kind": {"type": ["string", "null"], "maxLength": 64, "description": "Optional: bind a supported agent allowlist kind (e.g., codex, claude) to this creation receipt for subsequent terminal.dispatch_agent calls (mutually exclusive with managed_shell=true)."},
                     "wait": {"type": ["boolean", "null"], "enum": [false, null]},
                     "keep": {"type": ["boolean", "null"], "enum": [false, null]}
                 },
-                "required": ["backend_instance", "argv", "cwd"],
+                "required": ["backend_instance", "cwd"],
                 "empty": false
             }
         }),
@@ -1561,6 +1564,74 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                 "empty": false
             }
         }),
+        json!({
+            "method": TERMINAL_PUT_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "write",
+            "description": "Deliver bounded file bytes (up to 64 KiB via content_base64 or authorized source_path) into a private per-receipt inbox directory bound to a runtime-created terminal receipt across Core, TUI, tmux, Rex, or built-in PTY. Refuses symlink/path substitution (O_NOFOLLOW) and foreign targets without a creation receipt (creation_receipt_missing). Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"]},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64},
+                    "target": {"type": ["string", "null"], "maxLength": 256},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256},
+                    "source_path": {"type": ["string", "null"], "maxLength": 4096},
+                    "content_base64": {"type": ["string", "null"], "maxLength": 131072},
+                    "name": {"type": ["string", "null"], "maxLength": 255}
+                },
+                "required": [],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": TERMINAL_EXEC_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "write",
+            "description": "Execute a bounded non-shell argv array inside the same verified managed_shell=true shell bound to a runtime-created terminal receipt across Core, TUI, tmux, Rex, or built-in PTY. Busy or unknown shell state refuses before sending any input; RPC/write ACK alone settles accepted while confirmed .started receipt settles delivered. Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"]},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64},
+                    "target": {"type": ["string", "null"], "maxLength": 256},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256},
+                    "argv": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "items": {"type": "string", "maxLength": 4096}
+                    },
+                    "cwd": {"type": ["string", "null"], "maxLength": 4096},
+                    "confirm_timeout_ms": {"type": ["integer", "null"], "minimum": 1, "maximum": 15000}
+                },
+                "required": ["argv"],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": TERMINAL_DISPATCH_AGENT_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "write",
+            "description": "Dispatch a bounded task prompt exclusively to a self-created supported-allowlist agent terminal bound to a durable creation receipt. Refuses human-approval/blocked states (human_boundary_blocked) and foreign/unregistered agents. Delivery grade (delivered on Core/TUI with turn/prompt receipt; accepted on TUI ACK-only, tmux, Rex, and PTY) is kept strictly separate from task_terminal_state (null). Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"]},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64},
+                    "target": {"type": ["string", "null"], "maxLength": 256},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256},
+                    "prompt": {"type": "string", "minLength": 1, "maxLength": 65536},
+                    "agent_kind": {"type": ["string", "null"], "maxLength": 64},
+                    "parent_session_ref": {"type": ["string", "null"], "maxLength": 256}
+                },
+                "required": ["prompt"],
+                "empty": false
+            }
+        }),
     ];
     // PTY-only schema surface: `herdr_mcp.terminal.get` and the PTY-specific
     // descriptions exist only where the built-in PTY provider is supported.
@@ -1605,6 +1676,15 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                 }
                 TERMINAL_RM_METHOD => {
                     "For built-in PTY, remove only an exited drained receipt-owned runtime entry and bounded in-memory history; never implicitly kills."
+                }
+                TERMINAL_PUT_METHOD => {
+                    "For built-in PTY, deliver bounded file bytes atomically into a private receipt-owned inbox path (creation_receipt_missing on foreign targets)."
+                }
+                TERMINAL_EXEC_METHOD => {
+                    "For built-in PTY, execute bounded argv inside the same verified managed_shell=true PTY shell."
+                }
+                TERMINAL_DISPATCH_AGENT_METHOD => {
+                    "For built-in PTY, dispatch a task prompt only to a self-created supported-allowlist agent PTY; settles accepted (byte write ACK only, task_terminal_state=null)."
                 }
                 _ => continue,
             };

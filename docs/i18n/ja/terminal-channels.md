@@ -82,7 +82,7 @@
 - **組み込み PTY（`pty`、macOS / Linux 限定）**：
   - macOS と Linux でのみ利用可能（`pty_terminal::SUPPORTED`）。**Windows は `pty_unsupported_platform` で fail-closed 拒否**されます（ConPTY は後日対応）。ローカルループバック専用です（リモート/Edge 呼び出しは `local_loopback_required`）。
   - 境界付きインプロセスホスト：最大 `32` 端末、各端末 `2000` 行 / `256 KiB` 履歴バッファ。ホスト終了時に子プロセスを停止し、再起動ごとに `ptygen_*` をローテーションするため旧 `pty_ref_v1|*` は `stale_target` で失敗します。
-  - `run` は `backend_instance: "pty"`、`argv`（`1`〜`64` 個の NUL なし文字列、合計 `32 KiB` 以下）、認可済み `cwd` が必須で `pty_creation_receipt` を永続化します。書き込み（`send`・`keys`・`kill`・`label`・`rm`）は世代バインド `terminal_ref` が必須で、`keys` では `Enter` に `allow_submit: true`（`submit_key_authorization_required`）、`C-c` / `Ctrl+C` に `allow_interrupt: true`（`interrupt_key_authorization_required`）が必要です。
+  - `run` は `backend_instance: "pty"`、`argv`（`1`〜`64` 個の NUL なし文字列、合計 `32 KiB` 以下、`managed_shell: true` 時は省略）、認可済み `cwd` が必須で `pty_creation_receipt` を永続化します。書き込み（`send`・`keys`・`kill`、`label`、`rm`、`put`、`exec`、`dispatch_agent`）は世代バインド `terminal_ref` が必須で、`keys` では `Enter` に `allow_submit: true`（`submit_key_authorization_required`）、`C-c` / `Ctrl+C` に `allow_interrupt: true`（`interrupt_key_authorization_required`）が必要です。`put` は受領証固有インボックスへ `O_NOFOLLOW` で原子配信し、`exec` は検証済み `managed_shell=true` シェル内でのみ境界付き `argv` を実行（`shell_busy`/`shell_state_unknown` で事前拒否）、`dispatch_agent` は自建かつ許可済みエージェント種別のみに限定されます（承認待ち・ブロック状態は `human_boundary_blocked` で書き込み禁止、`task_terminal_state: null` として完了扱いしません）。
   - `wait`：`text`（NUL なし `1`〜`512` バイト）および/または `state: "exited"` を `timeout_ms`（`0`〜`15000`、既定 `1000`）で待機します。同時 1 件の直列実行・キャンセル対応（`request_cancelled`）・`wait.outcome`（`matched` / `state_reached` / `exited` / `checkpoint`）返却・切り詰め時の `observation_gap: true` 通知を行い、切り詰め履歴で偽陽性 `matched` を返しません。
   - `events`：共有 `toc1.<base64url>` カーソル（`schema_version: 1`、最大 `2048` バイト、`limit` `1`〜`100`、既定 `50`）で `baseline`・`state_changed`・`output_changed`・`label_changed`・`removed`・`observation_gap` を返します。他プロバイダカーソルは `invalid_cursor`、世代不一致は `stale_cursor` を返します。
   - `label`：作成受領証ゲート（`creation_receipt_missing`）付きで永続ラベル（`null` または `1`〜`128` バイトの非制御文字）を設定・消去し、`list`・`get`・`wait`・`events` に投影します。
@@ -134,7 +134,7 @@
 
 - **ローカルループバック呼び出し**：対応するすべての `herdr_mcp.terminal.*` 動詞（`pty` を含む）が許可されます；
 - **非ループバック / Edge 経由の読み取り呼び出し**（`terminal.list`・`terminal.get`・`terminal.read`・`terminal.search`）：`terminals.remote_read_allowlist` への明示一致が必要です（既定は空で `local_loopback_required` により fail-closed）；
-- **Edge 経由の書き込み呼び出し**：Core・TUI・Rex・オプトイン済み tmux に対する受領証ゲート付き `terminal.run`・`terminal.send`・`terminal.keys` のみ許可され、`terminal.kill`・`terminal.rm`・すべての `pty` 操作は常にローカルループバック限定です（`local_loopback_required`）；
+- **Edge 経由の書き込み呼び出し**：Core・TUI・Rex・オプトイン済み tmux に対する受領証ゲート付き `terminal.run`・`terminal.send`・`terminal.keys` のみ許可され、`terminal.kill`・`terminal.rm`・`terminal.put`・`terminal.exec`・`terminal.dispatch_agent`・すべての `pty` 操作は常にローカルループバック限定です（`local_loopback_required`）；
 - **明示的 Core 観測読み取り**：`herdr_mcp.core.status`、`herdr_mcp.core.terminals.list`、`herdr_mcp.core.terminals.get`、`herdr_mcp.core.terminals.read` は `remote_read_allowlist` なしで Edge 呼び出しから観測可能です；
 - **`none` モードのアドミッション**：`runtime.backend` が `none` の場合、組み込み `pty`（macOS/Linux）と登録済み `tmux` / `rex` エンドポイントは対応機能を維持し（`tmux` 書き込みは `tmux_write_opt_in` 必須）、`core:` / `tui:` セレクタや未選択/未登録の呼び出しは `terminal_runtime_not_configured` を返します。
 

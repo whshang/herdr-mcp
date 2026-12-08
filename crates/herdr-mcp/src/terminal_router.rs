@@ -3030,7 +3030,7 @@ pub fn terminal_write_refusal(method: &str) -> Value {
         "fallback_allowed": false,
         "delivery_state": "not_delivered",
         "retryable": false,
-        "message": format!("terminal writes are open only for runtime-created Core terminals (terminal.run/send/keys/kill/rm/label), Rex blocks (terminal.run/send/keys/kill/label), tmux panes (terminal.run/send/keys/kill/label), and built-in PTY terminals (terminal.run/send/keys/kill/label/rm) bound to a durable creation receipt; refusing '{sanitized}'. Other backends and write verbs (writes on TUI, input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
+        "message": format!("terminal writes are open only for runtime-created Core terminals (terminal.run/send/keys/kill/rm/label/put/exec/dispatch_agent), Herdr TUI panes (terminal.run/send/keys/kill/put/exec/dispatch_agent), Rex blocks (terminal.run/send/keys/kill/label/put/exec/dispatch_agent), tmux panes (terminal.run/send/keys/kill/label/put/exec/dispatch_agent), and built-in PTY terminals (terminal.run/send/keys/kill/label/rm/put/exec/dispatch_agent) bound to a durable creation receipt; refusing '{sanitized}'. Other backends and write verbs (input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
         "incomplete": false,
         "deadline_exceeded": false,
         "capabilities": capabilities_json(),
@@ -16726,7 +16726,18 @@ mod tests {
             for row in [&listed_pty, &inspect_pty] {
                 assert_eq!(row["kind"], json!("pty"), "{row}");
                 for verb in [
-                    "events", "get", "keys", "kill", "label", "rm", "run", "send", "wait",
+                    "events",
+                    "get",
+                    "keys",
+                    "kill",
+                    "label",
+                    "rm",
+                    "run",
+                    "send",
+                    "wait",
+                    "put",
+                    "exec",
+                    "dispatch_agent",
                 ] {
                     assert_eq!(
                         row["capabilities"][verb],
@@ -16734,13 +16745,18 @@ mod tests {
                         "{verb}: {row}"
                     );
                 }
-                for verb in ["run", "send", "keys", "kill", "label", "rm"] {
+                for verb in ["run", "send", "keys", "kill", "label", "rm", "put", "exec"] {
                     assert_eq!(
                         row["delivery_state_max"][verb],
                         json!("delivered"),
                         "{verb}: {row}"
                     );
                 }
+                assert_eq!(
+                    row["delivery_state_max"]["dispatch_agent"],
+                    json!("accepted"),
+                    "dispatch_agent: {row}"
+                );
                 assert!(
                     row["delivery_state_max"].get("get").is_none(),
                     "read verb must not carry a delivery limit: {row}"
@@ -20532,5 +20548,189 @@ mod tests {
 
         drop(server);
         drop(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parity7_reconcile_verb_set_inspect_methods_and_delivery_grades() {
+        let _env_guard = crate::test_env::lock();
+        let root = crate::hm::tests::fake_core::temp_socket_dir("p7rec");
+        let core_sock = root.join("core.sock");
+        let tmux_sock = root.join("tmux.sock");
+        let rex_sock = root.join("rex.sock");
+        let tui_sock = root.join("tui.sock");
+        let _core_g = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let _tmux_g = crate::test_env::TempUnixSocketGuard::file(&tmux_sock);
+        let _rex_g = crate::test_env::TempUnixSocketGuard::file(&rex_sock);
+        let _tui_g = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _hc = RestoreEnvVar::set("HC_SOCKET", &core_sock);
+        let _tui_env = RestoreEnvVar::set("HERDR_SOCKET_PATH", &tui_sock);
+
+        let config_path = root.join("config.json");
+        let mut cfg = Config {
+            runtime_backend: crate::config::RuntimeBackend::HerdrCore,
+            ..Default::default()
+        };
+        cfg.terminals
+            .tmux
+            .insert("tm1".to_owned(), tmux_sock.to_string_lossy().into_owned());
+        cfg.terminals.tmux_write_opt_in.insert("tm1".to_owned());
+        cfg.terminals
+            .rex
+            .insert("rx1".to_owned(), rex_sock.to_string_lossy().into_owned());
+        std::fs::write(&config_path, cfg.render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        // 1. project_terminal_providers_summary vs TERMINAL_VERB_DESCRIPTORS across all 5 providers.
+        let summary = project_terminal_providers_summary(
+            Some(&admitted),
+            crate::config::RuntimeBackend::HerdrCore,
+        );
+        let rows = summary.as_array().expect("provider summary array");
+        let find_kind = |kind: &str| {
+            rows.iter()
+                .find(|r| r["kind"] == json!(kind))
+                .unwrap_or_else(|| panic!("missing provider '{kind}' in {summary}"))
+        };
+        for kind in ["herdr-core", "tui", "tmux", "rex", "pty"] {
+            let row = find_kind(kind);
+            for verb in ["put", "exec", "dispatch_agent"] {
+                assert_eq!(
+                    row["capabilities"][verb],
+                    json!("supported"),
+                    "{kind} capability mismatch for {verb}: {row}"
+                );
+            }
+            assert_eq!(
+                row["delivery_state_max"]["put"],
+                json!("delivered"),
+                "{row}"
+            );
+            assert_eq!(
+                row["delivery_state_max"]["exec"],
+                json!("delivered"),
+                "{row}"
+            );
+            let expected_dispatch_max = match kind {
+                "herdr-core" | "tui" => "delivered",
+                "tmux" | "rex" | "pty" => "accepted",
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                row["delivery_state_max"]["dispatch_agent"],
+                json!(expected_dispatch_max),
+                "{kind} dispatch_agent delivery_state_max mismatch: {row}"
+            );
+        }
+
+        // 2. progressive_skills::local_method_schemas projects put/exec/dispatch_agent + delivery_state_max.
+        for (method, expected_core, expected_tui, expected_tmux, expected_rex, expected_pty) in [
+            (
+                TERMINAL_PUT_METHOD,
+                "delivered",
+                "delivered",
+                "delivered",
+                "delivered",
+                "delivered",
+            ),
+            (
+                TERMINAL_EXEC_METHOD,
+                "delivered",
+                "delivered",
+                "delivered",
+                "delivered",
+                "delivered",
+            ),
+            (
+                TERMINAL_DISPATCH_AGENT_METHOD,
+                "delivered",
+                "delivered",
+                "accepted",
+                "accepted",
+                "accepted",
+            ),
+        ] {
+            let schemas = crate::progressive_skills::local_method_schemas(method);
+            let schema = schemas
+                .iter()
+                .find(|s| s["method"] == json!(method))
+                .unwrap_or_else(|| panic!("missing schema for {method}"));
+            assert_eq!(schema["access"], json!("write"), "{schema}");
+            assert_eq!(
+                schema["delivery_state_max"]["herdr-core"],
+                json!(expected_core),
+                "{schema}"
+            );
+            assert_eq!(
+                schema["delivery_state_max"]["tui"],
+                json!(expected_tui),
+                "{schema}"
+            );
+            assert_eq!(
+                schema["delivery_state_max"]["tmux"],
+                json!(expected_tmux),
+                "{schema}"
+            );
+            assert_eq!(
+                schema["delivery_state_max"]["rex"],
+                json!(expected_rex),
+                "{schema}"
+            );
+            assert_eq!(
+                schema["delivery_state_max"]["pty"],
+                json!(expected_pty),
+                "{schema}"
+            );
+        }
+        let run_schema = crate::progressive_skills::local_method_schemas(TERMINAL_RUN_METHOD)
+            .into_iter()
+            .find(|s| s["method"] == json!(TERMINAL_RUN_METHOD))
+            .expect("terminal.run schema");
+        assert!(
+            run_schema["params"]["properties"]
+                .get("managed_shell")
+                .is_some(),
+            "{run_schema}"
+        );
+        assert!(
+            run_schema["params"]["properties"]
+                .get("agent_kind")
+                .is_some(),
+            "{run_schema}"
+        );
+
+        // 3. Remote / Edge caller admission refuses put/exec/dispatch_agent before any backend contact.
+        for method in [
+            TERMINAL_PUT_METHOD,
+            TERMINAL_EXEC_METHOD,
+            TERMINAL_DISPATCH_AGENT_METHOD,
+        ] {
+            let refused = terminal_namespace_call_for_caller(
+                Some(&admitted),
+                method,
+                &json!({"terminal_ref": "core:t1", "prompt": "REMOTE_SHOULD_FAIL"}),
+                true,
+            );
+            assert_eq!(refused["ok"], json!(false), "{method}: {refused}");
+            assert_eq!(
+                refused["code"],
+                json!("local_loopback_required"),
+                "{method}: {refused}"
+            );
+            assert_eq!(
+                refused["delivery_state"],
+                json!("not_delivered"),
+                "{method}: {refused}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
