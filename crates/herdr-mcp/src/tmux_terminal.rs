@@ -4308,7 +4308,7 @@ pub(crate) fn handle_label(
 
     #[cfg(not(unix))]
     {
-        let _ = (terminals, tmux_bin, store, deadline);
+        let _ = (terminals, tmux_bin, store, label, deadline);
         TmuxError::new(
             "tmux_unsupported_platform",
             "local tmux Unix sockets are only supported on Unix platforms",
