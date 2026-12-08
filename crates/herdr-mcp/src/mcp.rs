@@ -340,7 +340,7 @@ fn terminal_caller_admission_check(
         && crate::progressive_skills::is_terminal_relay_write_method(method)
     {
         if method == crate::progressive_skills::TERMINAL_KEYS_METHOD
-            && is_rex_terminal_keys_target(params, context.admitted_config)
+            && is_rex_terminal_target(params, context.admitted_config)
         {
             return Err(crate::terminal_router::terminal_remote_caller_refusal(
                 method,
@@ -1429,7 +1429,7 @@ fn is_core_terminal_kill_target(params: &Value) -> bool {
         || field("expected_generation").is_some_and(|s| s.starts_with("unix:"))
 }
 
-fn is_rex_terminal_keys_target(
+fn is_rex_terminal_target(
     params: &Value,
     admitted_config: Option<&crate::runtime_adapter::AdmittedBackendConfig>,
 ) -> bool {
@@ -1751,28 +1751,34 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
         }
     }
     if name == "herdr_call"
-        && arguments.get("method").and_then(Value::as_str)
-            == Some(crate::progressive_skills::TERMINAL_KILL_METHOD)
+        && matches!(
+            arguments.get("method").and_then(Value::as_str),
+            Some(crate::progressive_skills::TERMINAL_KILL_METHOD)
+                | Some(crate::progressive_skills::TERMINAL_RM_METHOD)
+        )
         && is_core_terminal_kill_target(herdr_call_params.as_ref().unwrap_or(&Value::Null))
     {
         return Ok(tool_result(
             json!({
                 "ok": false,
                 "code": "invalid_params",
-                "method": crate::progressive_skills::TERMINAL_KILL_METHOD,
+                "method": arguments.get("method").and_then(Value::as_str),
                 "runtime": "core",
                 "retryable": false,
                 "delivery_state": "not_delivered",
                 "fallback_allowed": false,
-                "message": "herdr_mcp.terminal.kill on Core requires a stable top-level 'client_request_id' for request-ledger deduplication",
+                "message": "Core terminal.kill/terminal.rm requires a stable top-level 'client_request_id' for request-ledger deduplication",
             }),
             true,
         ));
     }
     if name == "herdr_call"
-        && arguments.get("method").and_then(Value::as_str)
-            == Some(crate::progressive_skills::TERMINAL_KEYS_METHOD)
-        && is_rex_terminal_keys_target(
+        && matches!(
+            arguments.get("method").and_then(Value::as_str),
+            Some(crate::progressive_skills::TERMINAL_KEYS_METHOD)
+                | Some(crate::progressive_skills::TERMINAL_KILL_METHOD)
+        )
+        && is_rex_terminal_target(
             herdr_call_params.as_ref().unwrap_or(&Value::Null),
             context.admitted_config,
         )
@@ -1781,12 +1787,12 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
             json!({
                 "ok": false,
                 "code": "invalid_params",
-                "method": crate::progressive_skills::TERMINAL_KEYS_METHOD,
+                "method": arguments.get("method").and_then(Value::as_str),
                 "runtime": "rex",
                 "retryable": false,
                 "delivery_state": "not_delivered",
                 "fallback_allowed": false,
-                "message": "herdr_mcp.terminal.keys on Rex requires a stable top-level 'client_request_id' for request-ledger deduplication",
+                "message": "Rex terminal.keys/terminal.kill requires a stable top-level 'client_request_id' for request-ledger deduplication",
             }),
             true,
         ));

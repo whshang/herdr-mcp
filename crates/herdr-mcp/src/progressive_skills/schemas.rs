@@ -21,11 +21,12 @@ use super::{
     ORCHESTRATION_LEASE_ACQUIRE_METHOD, ORCHESTRATION_LEASE_LIST_METHOD,
     ORCHESTRATION_LEASE_RELEASE_METHOD, ORCHESTRATION_LEASE_RENEW_METHOD, PLANNING_ADVISE_METHOD,
     REQUEST_STATUS_METHOD, TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD,
-    TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD,
-    TERMINAL_SEND_METHOD, TEXT_READ_METHOD, TEXT_WRITE_METHOD, VALIDATION_ADVISE_METHOD,
-    WORK_MEMORY_APPEND_EVIDENCE_METHOD, WORK_MEMORY_APPEND_TURN_METHOD, WORK_MEMORY_BIND_METHOD,
-    WORK_MEMORY_CHECKPOINT_PUT_METHOD, WORK_MEMORY_RESUME_METHOD, WORK_MEMORY_SEARCH_METHOD,
-    WORK_PICKUP_METHOD, WORKSTATION_PREFLIGHT_METHOD, X_SEARCH_POSTS_METHOD, X_THREAD_READ_METHOD,
+    TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD, TERMINAL_RM_METHOD, TERMINAL_RUN_METHOD,
+    TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD, TEXT_READ_METHOD, TEXT_WRITE_METHOD,
+    VALIDATION_ADVISE_METHOD, WORK_MEMORY_APPEND_EVIDENCE_METHOD, WORK_MEMORY_APPEND_TURN_METHOD,
+    WORK_MEMORY_BIND_METHOD, WORK_MEMORY_CHECKPOINT_PUT_METHOD, WORK_MEMORY_RESUME_METHOD,
+    WORK_MEMORY_SEARCH_METHOD, WORK_PICKUP_METHOD, WORKSTATION_PREFLIGHT_METHOD,
+    X_SEARCH_POSTS_METHOD, X_THREAD_READ_METHOD,
 };
 use crate::prompt::{
     AGENT_TASK_ACK_METHOD, AGENT_TASK_DISPATCH_METHOD, AGENT_TASK_INBOX_METHOD,
@@ -1498,13 +1499,31 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Kill (clean up) a runtime-created Herdr Core terminal or tmux pane verified by durable creation receipt. Core verifies endpoint generation, requires a stable top-level 'client_request_id', confirms explicit state=finished for the exact address/created_ms without synthesizing success, reports already-finished targets without claiming a kill, and surfaces post-send I/O/EOF/timeout as unknown (retryable=false, never re-sent). tmux verifies endpoint generation and pane identity atomically via 'if-shell -F' before 'kill-pane'. Refuses user objects (creation_receipt_missing), bare calls, and other backends (write_refused). Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
+            "description": "Kill (clean up) a runtime-created Herdr Core terminal, Rex block, or tmux pane verified by durable creation receipt. Core confirms explicit state=finished for the exact address/created_ms without synthesizing success. Rex sends explicit non-undoable block.close and settles its correlated close ACK as accepted; independent observation never proves child-process exit. tmux verifies endpoint generation and pane identity atomically via 'if-shell -F' before 'kill-pane'. Refuses user objects (creation_receipt_missing), bare calls, other backends (write_refused), and repeated same-key/new-key destructive execution. Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
                     "backend_instance": {"type": ["string", "null"], "maxLength": 64},
-                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'core:<address>' or 'tmux:%<digits>' (human selectors are refused)."},
-                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Fresh generation-bound 'core_ref_v1|...' or 'tmux_ref_v1|...' reference."},
+                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'core:<address>', 'rex:session:<uuid>/block:<uuid>', or 'tmux:%<digits>' (human selectors are refused)."},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Fresh generation-bound 'core_ref_v1|...', 'rex_ref_v1|...', or 'tmux_ref_v1|...' reference."},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256}
+                },
+                "required": [],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": TERMINAL_RM_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "write",
+            "description": "Remove a runtime-created Herdr Core terminal record only after the exact same endpoint/address/created_ms object is already finished. Requires a stable top-level client_request_id. A native terminal.rm ACK alone settles no higher than accepted; only a bounded terminal.get not_found reread proves deletion and settles delivered. Never implicitly kills live/unknown-state objects; repeated same-key/new-key destructive execution is refused. Loopback-only, fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"]},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64},
+                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'core:<address>' (human selectors are refused)."},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Fresh generation-bound 'core_ref_v1|...' reference."},
                     "expected_generation": {"type": ["string", "null"], "maxLength": 256}
                 },
                 "required": [],

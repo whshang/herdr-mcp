@@ -26,6 +26,7 @@
 // - `reconnect_token` is a credential: this adapter never resumes connections,
 //   so the token is dropped at parse time and never appears in errors or logs.
 
+use std::collections::BTreeMap;
 use std::fmt;
 #[cfg(unix)]
 use std::path::Path;
@@ -42,7 +43,9 @@ use sha2::Digest;
 #[cfg(unix)]
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::progressive_skills::{TERMINAL_KEYS_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEND_METHOD};
+use crate::progressive_skills::{
+    TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEND_METHOD,
+};
 use crate::runtime_adapter::{HC_TERMINAL_SEND_MAX_BYTES, validate_core_spawn_cwd};
 use crate::state_store::{OperationLedgerInput, StateStore};
 use crate::tmux_terminal::{
@@ -401,6 +404,7 @@ pub(crate) fn capabilities_json() -> Value {
         "run": "supported",
         "send": "supported",
         "keys": "supported",
+        "kill": "supported",
         "send_keys": "unsupported",
         "send_text": "supported",
         "exec": "unsupported",
@@ -3564,30 +3568,50 @@ fn rex_gap_row_id(op_id: &str) -> String {
     format!("rex_run_gap:{op_id}")
 }
 
-/// Finds an active creation receipt for `(endpoint_identity, session_id, block_id)`.
-/// Labels are never consulted.
-pub(crate) fn find_creation_receipt_for_block(
+fn find_creation_receipt_for_block_in_phases(
     store: &StateStore,
     endpoint_identity: &str,
     session_id: &str,
     block_id: &str,
-) -> Result<Option<RexCreationReceipt>, String> {
-    let rows = store.operation_ledgers_by_phase(REX_CREATION_RECEIPT_KIND, "active")?;
-    for row in rows {
-        let Some(raw) = row.result_json.as_deref() else {
-            continue;
-        };
-        let Ok(receipt) = serde_json::from_str::<RexCreationReceipt>(raw) else {
-            continue;
-        };
-        if receipt.endpoint_identity == endpoint_identity
-            && receipt.session_id == session_id
-            && receipt.block_id == block_id
-        {
-            return Ok(Some(receipt));
+    phases: &[&str],
+) -> Result<Option<(RexCreationReceipt, String)>, String> {
+    for phase in phases {
+        for row in store.operation_ledgers_by_phase(REX_CREATION_RECEIPT_KIND, phase)? {
+            let Some(raw) = row.result_json.as_deref() else {
+                continue;
+            };
+            let Ok(receipt) = serde_json::from_str::<RexCreationReceipt>(raw) else {
+                continue;
+            };
+            if receipt.endpoint_identity == endpoint_identity
+                && receipt.session_id == session_id
+                && receipt.block_id == block_id
+            {
+                return Ok(Some((
+                    receipt,
+                    row.phase.unwrap_or_else(|| (*phase).to_owned()),
+                )));
+            }
         }
     }
     Ok(None)
+}
+
+fn set_rex_receipt_phase(
+    store: &mut StateStore,
+    receipt: &RexCreationReceipt,
+    from: &str,
+    to: &str,
+) -> Result<bool, String> {
+    let state = if to == "active" { "created" } else { to };
+    store.transition_operation_ledger_phase(
+        &rex_receipt_row_id(&receipt.op_id),
+        REX_CREATION_RECEIPT_KIND,
+        from,
+        to,
+        state,
+        now_epoch_ms_i64(),
+    )
 }
 
 fn reserve_rex_run_gap(store: &mut StateStore, gap: &RexSpawnGapRecord) -> Result<(), String> {
@@ -4476,6 +4500,27 @@ fn attach_lost_receipt_fields(mut payload: Value, op_id: &str) -> Value {
     payload
 }
 
+type RexBlockPlacementSnapshot = BTreeMap<String, (Option<String>, Option<String>)>;
+
+#[cfg(unix)]
+fn rex_block_placement_snapshot(blocks: &[Value]) -> RexBlockPlacementSnapshot {
+    blocks
+        .iter()
+        .filter_map(|block| {
+            let block_id = block.get("block_id").and_then(Value::as_str)?.to_owned();
+            let placement = block
+                .get("placement")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let window_id = block
+                .get("window_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Some((block_id, (placement, window_id)))
+        })
+        .collect()
+}
+
 #[cfg(unix)]
 struct ResolvedRexWriteTarget {
     explicit_alias: String,
@@ -4485,6 +4530,7 @@ struct ResolvedRexWriteTarget {
     parsed_ref: Option<ParsedRexTerminalRef>,
     expected_generation: Option<String>,
     receipt: RexCreationReceipt,
+    receipt_phase: String,
 }
 
 #[cfg(unix)]
@@ -4494,6 +4540,7 @@ struct VerifiedRexWriteSession {
     canonical: String,
     terminal_ref: String,
     object_generation: String,
+    block_placements: RexBlockPlacementSnapshot,
 }
 
 #[cfg(unix)]
@@ -4531,10 +4578,16 @@ fn resolve_rex_write_target(
             ));
         }
         Ok(None) => {
-            let msg = if method == TERMINAL_SEND_METHOD {
-                "herdr_mcp.terminal.send on Rex is unconditional (no 'if' equivalent) and requires an explicit 'backend_instance' selector"
-            } else {
-                "herdr_mcp.terminal.keys on Rex requires an explicit 'backend_instance' selector"
+            let msg = match method {
+                TERMINAL_SEND_METHOD => {
+                    "herdr_mcp.terminal.send on Rex is unconditional (no 'if' equivalent) and requires an explicit 'backend_instance' selector"
+                }
+                TERMINAL_KILL_METHOD => {
+                    "herdr_mcp.terminal.kill on Rex requires an explicit 'backend_instance' selector"
+                }
+                _ => {
+                    "herdr_mcp.terminal.keys on Rex requires an explicit 'backend_instance' selector"
+                }
             };
             return Err(RexWriteError::not_sent("invalid_params", msg));
         }
@@ -4636,14 +4689,22 @@ fn resolve_rex_write_target(
     check_readonly_guard(method)?;
 
     // G3 ownership-by-receipt gate: refuse user blocks before opening any network connection.
+    // `kill` additionally recognizes its own in-flight/terminal receipt phases so a
+    // fresh key can fail closed without another close request.
     let endpoint_identity = endpoint.hashed_endpoint_identity();
-    let receipt = match find_creation_receipt_for_block(
+    let phases: &[&str] = if method == TERMINAL_KILL_METHOD {
+        &["active", "kill_in_flight", "kill_unknown", "kill_accepted"]
+    } else {
+        &["active"]
+    };
+    let (receipt, receipt_phase) = match find_creation_receipt_for_block_in_phases(
         store,
         &endpoint_identity,
         &session_id,
         &block_id,
+        phases,
     ) {
-        Ok(Some(receipt)) => receipt,
+        Ok(Some(found)) => found,
         Ok(None) => {
             return Err(RexWriteError::not_sent(
                 "creation_receipt_missing",
@@ -4669,6 +4730,7 @@ fn resolve_rex_write_target(
         parsed_ref,
         expected_generation,
         receipt,
+        receipt_phase,
     })
 }
 
@@ -4741,6 +4803,7 @@ async fn open_and_verify_rex_write_block(
                     "session.list_blocks did not return a blocks array",
                 )
             })?;
+        let block_placements = rex_block_placement_snapshot(blocks);
         let block = blocks
             .iter()
             .find(|entry| {
@@ -4805,18 +4868,20 @@ async fn open_and_verify_rex_write_block(
             canonical,
             terminal_ref,
             object_generation,
+            block_placements,
         ))
     }
     .await;
 
     match outcome {
-        Ok((live_endpoint_gen, canonical, terminal_ref, object_generation)) => {
+        Ok((live_endpoint_gen, canonical, terminal_ref, object_generation, block_placements)) => {
             Ok(VerifiedRexWriteSession {
                 session,
                 live_endpoint_gen,
                 canonical,
                 terminal_ref,
                 object_generation,
+                block_placements,
             })
         }
         Err(err) => {
@@ -5562,6 +5627,271 @@ pub(crate) async fn op_keys(
 }
 
 #[cfg(unix)]
+fn compare_rex_close_siblings(
+    before: &RexBlockPlacementSnapshot,
+    after: &RexBlockPlacementSnapshot,
+    target_block_id: &str,
+) -> bool {
+    before.iter().all(|(block_id, before_placement)| {
+        block_id == target_block_id || after.get(block_id) == Some(before_placement)
+    })
+}
+
+#[cfg(unix)]
+async fn observe_rex_close_independent(
+    endpoint: &RexEndpoint,
+    target: &ResolvedRexWriteTarget,
+    before: &RexBlockPlacementSnapshot,
+    deadline: Instant,
+) -> Value {
+    let mut session = match open_write_session(endpoint, deadline).await {
+        Ok(session) => session,
+        Err(err) => {
+            return json!({
+                "state": "unavailable",
+                "error_code": err.code,
+                "independent_connection": true,
+                "program_exit_proven": false,
+            });
+        }
+    };
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    let observed = session
+        .conn
+        .call_with_timeout_observing(
+            "session.list_blocks",
+            json!({ "session_id": target.session_id }),
+            timeout,
+            None,
+        )
+        .await;
+    session.close().await;
+    let (payload, _) = match observed {
+        Ok(value) => value,
+        Err(err) => {
+            return json!({
+                "state": "unavailable",
+                "error_code": err.kind,
+                "independent_connection": true,
+                "program_exit_proven": false,
+            });
+        }
+    };
+    let Some(blocks) = payload.get("blocks").and_then(Value::as_array) else {
+        return json!({
+            "state": "unavailable",
+            "error_code": "protocol_error",
+            "independent_connection": true,
+            "program_exit_proven": false,
+        });
+    };
+    let after = rex_block_placement_snapshot(blocks);
+    let target_present = after.contains_key(&target.block_id);
+    let siblings_unchanged = compare_rex_close_siblings(before, &after, &target.block_id);
+    json!({
+        "state": if target_present {
+            "target_present"
+        } else if siblings_unchanged {
+            "target_absent_siblings_unchanged"
+        } else {
+            "target_absent_siblings_changed"
+        },
+        "target_present": target_present,
+        "siblings_unchanged": siblings_unchanged,
+        "independent_connection": true,
+        "program_exit_proven": false,
+    })
+}
+
+/// Rex `terminal.kill` is an explicit, non-undoable `block.close`. A correlated
+/// close ACK settles at `accepted`: it is upstream evidence, but neither the
+/// close event nor a later 404 proves child-process exit. The post-close view
+/// is nevertheless re-read on a fresh connection and reported as observation.
+#[cfg(unix)]
+pub(crate) async fn op_kill(
+    endpoint: &RexEndpoint,
+    store: &mut StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_KILL_METHOD;
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_local_only(object.get("machine").and_then(Value::as_str)) {
+        return RexWriteError::from_pre_write_rex_error(err).into_json(method);
+    }
+
+    let target = match resolve_rex_write_target(endpoint, store, object, method) {
+        Ok(target) => target,
+        Err(err) => return err.into_json(method),
+    };
+    match target.receipt_phase.as_str() {
+        "active" => {}
+        "kill_accepted" => {
+            return RexWriteError::not_sent(
+                "kill_already_accepted",
+                "this rex block already has an accepted close; refusing to close it again",
+            )
+            .into_json(method);
+        }
+        _ => {
+            return RexWriteError::unknown(
+                "kill_outcome_unknown",
+                "a prior close for this rex block is in flight or has unknown outcome; refusing to close it again",
+            )
+            .into_json(method);
+        }
+    }
+
+    let mut verified = match open_and_verify_rex_write_block(endpoint, &target, deadline).await {
+        Ok(verified) => verified,
+        Err(err) => return err.into_json(method),
+    };
+
+    let outcome = async {
+        if !set_rex_receipt_phase(store, &target.receipt, "active", "kill_in_flight")
+            .map_err(|error| {
+                RexWriteError::unknown(
+                    "receipt_update_failed",
+                    format!("cannot mark rex creation receipt kill_in_flight before close: {error}"),
+                )
+            })?
+        {
+            return Err(RexWriteError::unknown(
+                "receipt_update_failed",
+                "cannot reserve rex creation receipt for close; refusing mutation",
+            ));
+        }
+
+        let write_timeout = deadline.saturating_duration_since(Instant::now());
+        let raw = match verified
+            .session
+            .conn
+            .call_mutation(
+                "block.close",
+                json!({
+                    "session_id": target.session_id,
+                    "block_id": target.block_id,
+                    "keep_last": true,
+                    "undoable": false,
+                }),
+                write_timeout,
+                None,
+            )
+            .await
+        {
+            Ok(raw) => raw,
+            Err(err) => {
+                if err.receipt_state == ReceiptState::NotSent {
+                    let _ = set_rex_receipt_phase(
+                        store,
+                        &target.receipt,
+                        "kill_in_flight",
+                        "active",
+                    );
+                } else {
+                    let _ = set_rex_receipt_phase(
+                        store,
+                        &target.receipt,
+                        "kill_in_flight",
+                        "kill_unknown",
+                    );
+                }
+                return Err(err);
+            }
+        };
+
+        let ack_block_id = raw.get("block_id").and_then(Value::as_str);
+        let ack_revision = raw.get("revision").and_then(Value::as_u64);
+        if ack_block_id != Some(target.block_id.as_str()) || ack_revision.is_none() {
+            let _ = set_rex_receipt_phase(
+                store,
+                &target.receipt,
+                "kill_in_flight",
+                "kill_unknown",
+            );
+            return Err(RexWriteError::unknown(
+                "protocol_error",
+                "block.close response did not echo the target block_id with a numeric revision; close outcome is unknown",
+            ));
+        }
+
+        let receipt_update_error = match set_rex_receipt_phase(
+            store,
+            &target.receipt,
+            "kill_in_flight",
+            "kill_accepted",
+        ) {
+            Ok(true) => None,
+            Ok(false) => Some("receipt phase changed concurrently".to_owned()),
+            Err(error) => Some(error),
+        };
+        Ok((raw, receipt_update_error))
+    }
+    .await;
+
+    let (raw, receipt_update_error) = match outcome {
+        Ok(value) => value,
+        Err(err) => {
+            verified.session.close().await;
+            return err.into_json(method);
+        }
+    };
+
+    let revision = raw
+        .get("revision")
+        .and_then(Value::as_u64)
+        .expect("validated close ACK revision");
+
+    let mut write_receipt = json!({
+        "state": ReceiptState::Accepted.as_str(),
+        "op": "close",
+        "ack_block_id": target.block_id,
+        "revision": revision,
+    });
+    if let Some(error) = receipt_update_error.as_deref() {
+        write_receipt["receipt_update_error"] = json!(error);
+    }
+    let mut resp = rex_write_response_base(
+        endpoint,
+        method,
+        &target,
+        &verified,
+        ReceiptState::Accepted,
+        write_receipt,
+    );
+    let before = verified.block_placements.clone();
+    verified.session.close().await;
+    let observation = observe_rex_close_independent(endpoint, &target, &before, deadline).await;
+    if let Some(map) = resp.as_object_mut() {
+        map.insert(
+            "close_ack".to_owned(),
+            json!({"block_id": target.block_id, "revision": revision}),
+        );
+        map.insert("post_close_observation".to_owned(), observation);
+        map.insert(
+            "message".to_owned(),
+            json!("rex close ACK correlated to the target block was accepted; independent observation reports block visibility only and does not prove child-process exit"),
+        );
+        if let Some(error) = receipt_update_error {
+            map.insert("receipt_update_error".to_owned(), json!(error));
+        }
+    }
+    resp
+}
+
+#[cfg(unix)]
 fn resolve_default_state_dir() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("HERDR_MCP_STATE_DIR") {
         return Ok(PathBuf::from(dir));
@@ -5576,6 +5906,7 @@ enum RexWriteOp {
     Run,
     Send,
     Keys,
+    Kill,
 }
 
 #[cfg(unix)]
@@ -5623,6 +5954,7 @@ fn run_rex_write_confined(
             RexWriteOp::Run => runtime.block_on(op_run(&endpoint, &mut store, &object, deadline)),
             RexWriteOp::Send => runtime.block_on(op_send(&endpoint, &store, &object, deadline)),
             RexWriteOp::Keys => runtime.block_on(op_keys(&endpoint, &store, &object, deadline)),
+            RexWriteOp::Kill => runtime.block_on(op_kill(&endpoint, &mut store, &object, deadline)),
         }
     });
 
@@ -5724,6 +6056,31 @@ pub(crate) fn handle_keys(
         object.clone(),
         deadline,
         RexWriteOp::Keys,
+    )
+}
+
+/// Synchronous router entrypoint for `herdr_mcp.terminal.kill` on Rex.
+pub(crate) fn handle_kill(
+    endpoint: &RexEndpoint,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    #[cfg(not(unix))]
+    {
+        let _ = (endpoint, object, deadline);
+        return RexWriteError::not_sent(
+            "rex_unsupported_platform",
+            "local rex Unix sockets are only supported on Unix platforms",
+        )
+        .into_json(TERMINAL_KILL_METHOD);
+    }
+    #[cfg(unix)]
+    run_rex_write_confined(
+        TERMINAL_KILL_METHOD,
+        endpoint.clone(),
+        object.clone(),
+        deadline,
+        RexWriteOp::Kill,
     )
 }
 

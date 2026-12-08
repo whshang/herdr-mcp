@@ -87,6 +87,7 @@ pub const TERMINAL_RUN_METHOD: &str = "herdr_mcp.terminal.run";
 pub const TERMINAL_SEND_METHOD: &str = "herdr_mcp.terminal.send";
 pub const TERMINAL_KEYS_METHOD: &str = "herdr_mcp.terminal.keys";
 pub const TERMINAL_KILL_METHOD: &str = "herdr_mcp.terminal.kill";
+pub const TERMINAL_RM_METHOD: &str = "herdr_mcp.terminal.rm";
 
 /// Read-only terminal methods. Their admission is local-loopback only, and
 /// that admission runs before any request-ledger replay so a relayed caller
@@ -99,14 +100,18 @@ pub fn is_terminal_readonly_method(method: &str) -> bool {
 }
 
 /// Controlled write verbs opened in the `herdr_mcp.terminal.*` namespace
-/// (Core `run`/`send`/`keys` in slice B4; Rex `run`/`send` in slice B5;
-/// tmux `run`/`send`/`keys`/`kill` on runtime-created panes in slice B7).
+/// (Core `run`/`send`/`keys`/`kill`; Rex `run`/`send`/`keys`/`kill`; Core `rm`;
+/// tmux `run`/`send`/`keys`/`kill` on runtime-created panes).
 /// Unsupported backends and every other write-shaped verb in this namespace
 /// continue to fail closed with `write_refused`.
 pub fn is_terminal_write_method(method: &str) -> bool {
     matches!(
         method,
-        TERMINAL_RUN_METHOD | TERMINAL_SEND_METHOD | TERMINAL_KEYS_METHOD | TERMINAL_KILL_METHOD
+        TERMINAL_RUN_METHOD
+            | TERMINAL_SEND_METHOD
+            | TERMINAL_KEYS_METHOD
+            | TERMINAL_KILL_METHOD
+            | TERMINAL_RM_METHOD
     )
 }
 
