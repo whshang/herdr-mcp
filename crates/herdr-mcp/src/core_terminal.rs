@@ -55,7 +55,7 @@ use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
     CORE_TERMINALS_GET_METHOD, CORE_TERMINALS_LIST_METHOD, CORE_TERMINALS_READ_METHOD,
     CORE_TERMINALS_SEND_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_READ_METHOD,
-    TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
+    TERMINAL_RM_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
 };
 use crate::runtime_adapter::{
     HC_TERMINAL_SEND_MAX_BYTES, HC_TERMINALS_LIST_MAX_ITEMS, HERDR_CORE_PROTOCOL_GENERATION,
@@ -160,6 +160,7 @@ pub(crate) fn capabilities_json() -> Value {
         "send": "supported",
         "keys": "supported",
         "kill": "supported",
+        "rm": "supported",
         "send_keys": "unsupported",
         "send_text": "unsupported",
         "exec": "unsupported",
@@ -3496,6 +3497,272 @@ pub(crate) fn handle_kill(
             delivery_state: "unknown",
         }
         .into_json(method)
+    }
+}
+
+/// Handles `herdr_mcp.terminal.rm` for a runtime-created Core terminal record.
+/// Only a confirmed-terminal object may be removed; a bare native rm ACK is at
+/// most `accepted`, and a bounded same-connection reread returning not_found is
+/// the evidence that settles `delivered`.
+pub(crate) fn handle_rm(
+    core_config: &CoreEndpointConfig,
+    store: &mut StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_RM_METHOD;
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+    let socket_path = match core_config {
+        CoreEndpointConfig::Configured(path) => path.as_path(),
+        CoreEndpointConfig::Unconfigured(reason) => {
+            return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
+        }
+        CoreEndpointConfig::Disabled => {
+            return CoreError::new(
+                "endpoint_not_registered",
+                "built-in core endpoint is not enabled in this router context",
+            )
+            .into_json(method);
+        }
+    };
+    let resolved = match resolve_single_terminal(socket_path, object, deadline) {
+        Ok(resolved) => resolved,
+        Err(err) => return err.into_json(method),
+    };
+    if resolved.endpoint_generation_changed {
+        return CoreError::new(
+            "stale_generation",
+            "core terminal_ref endpoint_generation is stale after Core restart; re-resolve before rm",
+        )
+        .into_json(method);
+    }
+    let (receipt, phase) = match find_creation_receipt_in_phases(
+        store,
+        &resolved.info.endpoint_identity,
+        &resolved.record.address,
+        resolved.record.created_ms,
+        &[
+            "active",
+            "reclaimed",
+            "rm_in_flight",
+            "rm_unknown",
+            "rm_accepted",
+            "rm_delivered",
+        ],
+    ) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return CoreError::new(
+                "creation_receipt_missing",
+                format!(
+                    "refusing rm on '{}': no runtime creation receipt",
+                    resolved.record.address
+                ),
+            )
+            .into_json(method);
+        }
+        Err(err) => {
+            return CoreError::new(
+                "state_store_unavailable",
+                format!("cannot verify runtime creation receipt: {err}"),
+            )
+            .into_json(method);
+        }
+    };
+    let source_phase = match phase.as_str() {
+        "active" | "reclaimed" => phase.clone(),
+        "rm_accepted" | "rm_delivered" => {
+            return CoreError::new(
+                "rm_already_accepted",
+                format!(
+                    "core terminal '{}' already has an accepted/delivered rm; no rm sent",
+                    resolved.record.address
+                ),
+            )
+            .into_json(method);
+        }
+        _ => {
+            return CoreError {
+                code: "rm_outcome_unknown".to_owned(),
+                message: format!(
+                    "core terminal '{}' has uncertain/in-flight rm outcome ({phase})",
+                    resolved.record.address
+                ),
+                retryable: false,
+                delivery_state: "unknown",
+            }
+            .into_json(method);
+        }
+    };
+    if resolved.record.state != "finished" {
+        return CoreError::new(
+            "terminal_not_finished",
+            format!(
+                "core terminal '{}' is '{}' (not confirmed finished); refusing rm and never implicitly killing",
+                resolved.record.address, resolved.record.state
+            ),
+        )
+        .into_json(method);
+    }
+
+    #[cfg(not(unix))]
+    {
+        return CoreError::new(
+            "herdr_core_windows_ipc_unverified",
+            "herdr-core terminal.rm is fail-closed on non-Unix platforms",
+        )
+        .into_json(method);
+    }
+    #[cfg(unix)]
+    {
+        let expected_target = parse_expected_unix_target(&resolved.info.endpoint_generation);
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CORE_WRITE_RPC_TIMEOUT);
+        let mut session =
+            match CoreUnixSession::connect(socket_path, expected_target.as_ref(), remaining) {
+                Ok(session) => session,
+                Err(err) => return err.into_json(method),
+            };
+        if let Err(err) = session.require_method("terminal.rm") {
+            return err.into_json(method);
+        }
+        if let Err(err) = session.require_method("terminal.get") {
+            return err.into_json(method);
+        }
+        match set_receipt_phase(store, &receipt, &source_phase, "rm_in_flight") {
+            Ok(true) => {}
+            Ok(false) => {
+                return CoreError::new(
+                    "rm_outcome_unknown",
+                    "receipt changed state before rm dispatch",
+                )
+                .into_json(method);
+            }
+            Err(err) => {
+                return CoreError::new(
+                    "state_store_unavailable",
+                    format!("cannot reserve rm on receipt before terminal.rm: {err}"),
+                )
+                .into_json(method);
+            }
+        }
+        let call_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CORE_WRITE_RPC_TIMEOUT);
+        let raw = match session.rpc_call_raw(
+            "terminal.rm",
+            json!({ "terminal": resolved.record.address }),
+            call_timeout,
+        ) {
+            Ok(raw) => raw,
+            Err(mut err) => {
+                if err.delivery_state == "not_delivered" {
+                    let _ = set_receipt_phase(store, &receipt, "rm_in_flight", &source_phase);
+                } else {
+                    let _ = set_receipt_phase(store, &receipt, "rm_in_flight", "rm_unknown");
+                    err.retryable = false;
+                }
+                return err.into_json(method);
+            }
+        };
+        if raw.get("removed").and_then(Value::as_str) != Some(resolved.record.address.as_str()) {
+            let _ = set_receipt_phase(store, &receipt, "rm_in_flight", "rm_unknown");
+            return CoreError {
+                code: "rm_unconfirmed".to_owned(),
+                message: format!(
+                    "herdr-core terminal.rm did not echo removed='{}'; outcome is unknown",
+                    resolved.record.address
+                ),
+                retryable: false,
+                delivery_state: "unknown",
+            }
+            .into_json(method);
+        }
+
+        let verify_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CORE_WRITE_RPC_TIMEOUT);
+        let gone = match session.rpc_call_raw(
+            "terminal.get",
+            json!({ "terminal": resolved.record.address }),
+            verify_timeout,
+        ) {
+            Err(err) if err.code == "not_found" => true,
+            Ok(_) => false,
+            Err(_) => false,
+        };
+        let final_phase = if gone { "rm_delivered" } else { "rm_accepted" };
+        let receipt_update_error =
+            match set_receipt_phase(store, &receipt, "rm_in_flight", final_phase) {
+                Ok(true) => None,
+                Ok(false) => Some("receipt phase changed concurrently".to_owned()),
+                Err(err) => Some(err),
+            };
+        let target = format!("core:{}", resolved.record.address);
+        let terminal_ref = resolved.record.terminal_ref(&resolved.info);
+        let object_generation = resolved
+            .record
+            .object_generation(&resolved.info.endpoint_identity);
+        let mut out = json!({
+            "ok": gone,
+            "method": method,
+            "runtime": "core",
+            "backend_kind": "core",
+            "backend_instance": CORE_BUILTIN_ALIAS,
+            "delivery_state": if gone { "delivered" } else { "accepted" },
+            "fallback_allowed": false,
+            "retryable": false,
+            "removed": gone,
+            "remove_acknowledged": true,
+            "verification": {
+                "method": "terminal.get",
+                "state": if gone { "not_found" } else { "not_confirmed" },
+                "bounded_reread": true,
+                "same_connection": true,
+            },
+            "endpoint_identity": resolved.info.endpoint_identity,
+            "endpoint_generation": resolved.info.endpoint_generation,
+            "pane_id": resolved.record.address,
+            "address": resolved.record.address,
+            "created_ms": resolved.record.created_ms,
+            "target": target,
+            "terminal_ref": terminal_ref,
+            "identity": {
+                "backend_kind": "core",
+                "backend_instance": CORE_BUILTIN_ALIAS,
+                "endpoint_identity": resolved.info.endpoint_identity,
+                "endpoint_generation": resolved.info.endpoint_generation,
+                "object_id": resolved.record.address,
+                "object_generation": object_generation,
+            },
+            "creation_receipt_op_id": receipt.op_id,
+            "capabilities": capabilities_json(),
+        });
+        if !gone {
+            out["message"] = json!(
+                "terminal.rm echoed the removed address, but bounded reread did not confirm deletion; settling accepted rather than delivered"
+            );
+        }
+        if let Some(err) = receipt_update_error {
+            out["receipt_update_error"] = json!(err);
+        }
+        out
     }
 }
 

@@ -1751,20 +1751,23 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
         }
     }
     if name == "herdr_call"
-        && arguments.get("method").and_then(Value::as_str)
-            == Some(crate::progressive_skills::TERMINAL_KILL_METHOD)
+        && matches!(
+            arguments.get("method").and_then(Value::as_str),
+            Some(crate::progressive_skills::TERMINAL_KILL_METHOD)
+                | Some(crate::progressive_skills::TERMINAL_RM_METHOD)
+        )
         && is_core_terminal_kill_target(herdr_call_params.as_ref().unwrap_or(&Value::Null))
     {
         return Ok(tool_result(
             json!({
                 "ok": false,
                 "code": "invalid_params",
-                "method": crate::progressive_skills::TERMINAL_KILL_METHOD,
+                "method": arguments.get("method").and_then(Value::as_str),
                 "runtime": "core",
                 "retryable": false,
                 "delivery_state": "not_delivered",
                 "fallback_allowed": false,
-                "message": "herdr_mcp.terminal.kill on Core requires a stable top-level 'client_request_id' for request-ledger deduplication",
+                "message": "Core terminal.kill/terminal.rm requires a stable top-level 'client_request_id' for request-ledger deduplication",
             }),
             true,
         ));
