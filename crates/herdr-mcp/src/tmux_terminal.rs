@@ -258,6 +258,9 @@ pub(crate) fn capabilities_json() -> Value {
         "send": "supported",
         "keys": "supported",
         "kill": "supported",
+        "wait": "supported",
+        "events": "supported",
+        "label": "supported",
         "send_keys": "unsupported",
         "send_text": "unsupported",
         "exec": "unsupported",
@@ -648,12 +651,15 @@ pub(crate) fn resolve_single_pane(
     }
 
     let pane = if let Some(tref) = parsed_ref.as_ref() {
+        // The endpoint generation check above already passed, so a pane missing
+        // from the verified-generation listing is positive proof of absence:
+        // `target_not_found` (confirmed removal) rather than `stale_target`.
         let found = panes
             .into_iter()
             .find(|pane| pane.pane_id == tref.pane_id)
             .ok_or_else(|| {
                 TmuxError::new(
-                    "stale_target",
+                    "target_not_found",
                     format!(
                         "pane '{}' no longer exists on tmux endpoint '{}'",
                         tref.pane_id, probe.alias
@@ -4257,6 +4263,97 @@ pub(crate) fn handle_kill(
             },
             "capabilities": capabilities_json(),
         })
+    }
+}
+
+/// Handles `herdr_mcp.terminal.label` on a runtime-owned tmux pane. The label
+/// is herdr-side managed metadata only: it never renames the native tmux
+/// window/pane title and never authorizes any write. Writing the durable
+/// metadata projection is the entire effect, so a successful write settles
+/// `delivered`.
+pub(crate) fn handle_label(
+    terminals: &TerminalsConfig,
+    tmux_bin: &Path,
+    store: &mut StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = crate::progressive_skills::TERMINAL_LABEL_METHOD;
+    if let Err(err) = validate_write_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "label",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = reject_cross_machine(object) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+    let label = match crate::terminal_metadata::validate_label_arg(object) {
+        Ok(label) => label,
+        Err(message) => return TmuxError::new("invalid_params", message).into_json(method),
+    };
+
+    #[cfg(not(unix))]
+    {
+        let _ = (terminals, tmux_bin, store, deadline);
+        return TmuxError::new(
+            "tmux_unsupported_platform",
+            "local tmux Unix sockets are only supported on Unix platforms",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(unix)]
+    {
+        let owned =
+            match resolve_owned_pane_for_write(terminals, tmux_bin, store, object, deadline, false)
+            {
+                Ok(owned) => owned,
+                Err(err) => return err.into_json(method),
+            };
+        let mut projected = owned.pane.to_json(&owned.probe);
+        if let Some(obj) = projected.as_object_mut() {
+            obj.insert(
+                "object_generation".to_owned(),
+                json!(
+                    owned
+                        .pane
+                        .object_generation(&owned.probe.endpoint_generation)
+                ),
+            );
+        }
+        let Some(key) = crate::terminal_metadata::TerminalObjectKey::from_terminal_json(&projected)
+        else {
+            return TmuxError::new("internal_error", "tmux metadata identity is incomplete")
+                .into_json(method);
+        };
+        if let Err(error) = crate::terminal_metadata::write_label(
+            store,
+            &key,
+            label.clone(),
+            &owned.receipt.op_id,
+            now_epoch_ms_i64(),
+        ) {
+            return TmuxError::new("state_store_unavailable", error).into_json(method);
+        }
+        projected["ok"] = json!(true);
+        projected["method"] = json!(method);
+        projected["fallback_allowed"] = json!(false);
+        projected["delivery_state"] = json!("delivered");
+        projected["label"] = label.map_or(Value::Null, |text| json!(text));
+        projected["creation_receipt_op_id"] = json!(owned.receipt.op_id);
+        projected
     }
 }
 

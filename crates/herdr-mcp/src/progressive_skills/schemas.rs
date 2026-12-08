@@ -1387,7 +1387,7 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "read_only",
-            "description": "Synchronously re-read one explicit terminal object until bounded output text is observed, state='exited' is known, or timeout_ms checkpoints. This slice opens the verb only for built-in PTY; other provider pairs report unsupported_capability. Truncated/incomplete snapshots never count as a content match. No background polling task is created. fallback_allowed=false.",
+            "description": "Synchronously re-read one explicit terminal object until bounded output text is observed, state='exited' is known, or timeout_ms checkpoints. Open for core, tui, tmux, rex, and built-in PTY. Truncated/incomplete snapshots never count as a content match. No background polling task is created. fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
@@ -1411,7 +1411,7 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "read_only",
-            "description": "Read bounded generation-bound observation events for one explicit terminal object. Events cover baseline/state/output/label changes, removal, and explicit observation gaps; they never carry PTY body text. Cursors use the shared toc1 schema and fail closed when bound to another object. This slice opens the verb only for built-in PTY. fallback_allowed=false.",
+            "description": "Read bounded generation-bound observation events for one explicit terminal object. Events cover baseline/state/output/label changes, removal, and explicit observation gaps; they never carry PTY body text. Cursors use the shared toc1 schema and fail closed when bound to another object. Open for core, tui, tmux, rex, and built-in PTY. fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
@@ -1431,7 +1431,7 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Set or clear runtime-managed metadata label on a receipt-owned built-in PTY object. Labels are metadata only and never authorize ownership, writes, or lifecycle operations. Requires top-level client_request_id; result is delivered only after the managed metadata record is durable. Other provider pairs report write_refused/unsupported in this slice.",
+            "description": "Set or clear runtime-managed metadata label on a receipt-owned terminal object. Open for core, tmux, rex, and built-in PTY; tui reports unsupported. Labels are metadata only and never authorize ownership, writes, or lifecycle operations. Requires top-level client_request_id; result is delivered only after the managed metadata record is durable.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
@@ -1595,13 +1595,13 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                     "For built-in PTY, terminate the owned process group and verify the child exit. Requires a fresh terminal_ref and top-level client_request_id."
                 }
                 TERMINAL_WAIT_METHOD => {
-                    "For built-in PTY, synchronously re-read bounded history until text/state is known or timeout. Requires an explicit target or terminal_ref; no background polling task."
+                    "For built-in PTY, synchronously re-read bounded history until text/state is known or timeout (the verb is also open for core, tui, tmux, and rex). Requires an explicit target or terminal_ref; no background polling task."
                 }
                 TERMINAL_EVENTS_METHOD => {
-                    "For built-in PTY, return generation-bound metadata/output/label observation events without terminal body text."
+                    "For built-in PTY, return generation-bound metadata/output/label observation events without terminal body text (the verb is also open for core, tui, tmux, and rex)."
                 }
                 TERMINAL_LABEL_METHOD => {
-                    "For built-in PTY, persist a runtime-managed metadata label on a receipt-owned object. Labels never authorize."
+                    "For built-in PTY, persist a runtime-managed metadata label on a receipt-owned object (the verb is also open for core, tmux, and rex; tui is unsupported). Labels never authorize."
                 }
                 TERMINAL_RM_METHOD => {
                     "For built-in PTY, remove only an exited drained receipt-owned runtime entry and bounded in-memory history; never implicitly kills."

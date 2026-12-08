@@ -54,8 +54,9 @@ use sha2::{Digest as _, Sha256};
 use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
     CORE_TERMINALS_GET_METHOD, CORE_TERMINALS_LIST_METHOD, CORE_TERMINALS_READ_METHOD,
-    CORE_TERMINALS_SEND_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_READ_METHOD,
-    TERMINAL_RM_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
+    CORE_TERMINALS_SEND_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD,
+    TERMINAL_READ_METHOD, TERMINAL_RM_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD,
+    TERMINAL_SEND_METHOD,
 };
 use crate::runtime_adapter::{
     HC_TERMINAL_SEND_MAX_BYTES, HC_TERMINALS_LIST_MAX_ITEMS, HERDR_CORE_PROTOCOL_GENERATION,
@@ -162,6 +163,9 @@ pub(crate) fn capabilities_json() -> Value {
         "keys": "supported",
         "kill": "supported",
         "rm": "supported",
+        "wait": "supported",
+        "events": "supported",
+        "label": "supported",
         "send_keys": "unsupported",
         "send_text": "unsupported",
         "exec": "unsupported",
@@ -435,12 +439,7 @@ fn sanitize_socket_from_message(message: &str, socket_path: &Path) -> String {
     message.replace(raw_path.as_ref(), "<core-socket>")
 }
 
-fn map_core_rpc_error(
-    resp: &Value,
-    socket_path: &Path,
-    deadline: Instant,
-    from_terminal_ref: bool,
-) -> CoreError {
+fn map_core_rpc_error(resp: &Value, socket_path: &Path, deadline: Instant) -> CoreError {
     let raw_code = resp
         .get("code")
         .and_then(Value::as_str)
@@ -470,12 +469,11 @@ fn map_core_rpc_error(
         };
     }
 
+    // herdr-core terminal addresses are permanent identity within their
+    // core.id, so `not_found` is positive proof of removal regardless of
+    // whether the caller followed a plain target or a generation-bound ref.
     if raw_code == "herdr_core_not_found" || kind == Some("not_found") {
-        let code = if from_terminal_ref {
-            "stale_target"
-        } else {
-            "target_not_found"
-        };
+        let code = "target_not_found";
         return CoreError {
             code: code.to_owned(),
             message,
@@ -663,7 +661,7 @@ pub(crate) fn list_endpoint_with_all(
         &Value::Object(params),
     );
     if resp.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(map_core_rpc_error(&resp, socket_path, deadline, false));
+        return Err(map_core_rpc_error(&resp, socket_path, deadline));
     }
     let info = extract_endpoint_info(&resp)?;
     let raw_terminals = resp
@@ -779,12 +777,7 @@ pub(crate) fn resolve_single_terminal(
         &json!({ "terminal": address }),
     );
     if resp.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(map_core_rpc_error(
-            &resp,
-            socket_path,
-            deadline,
-            parsed_ref.is_some(),
-        ));
+        return Err(map_core_rpc_error(&resp, socket_path, deadline));
     }
     let info = extract_endpoint_info(&resp)?;
     let raw_terminal = resp.get("terminal").ok_or_else(|| {
@@ -873,12 +866,7 @@ fn read_snapshot_for_record(
         }),
     );
     if resp.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(map_core_rpc_error(
-            &resp,
-            socket_path,
-            options.deadline,
-            pin.previous_endpoint_generation.is_some(),
-        ));
+        return Err(map_core_rpc_error(&resp, socket_path, options.deadline));
     }
     let read_info = extract_endpoint_info(&resp)?;
     if read_info.endpoint_identity != expected_core_id {
@@ -2462,7 +2450,7 @@ fn verify_owned_terminal_receipt(
 }
 
 fn map_core_write_rpc_error(resp: &Value, socket_path: &Path, deadline: Instant) -> CoreError {
-    let mut err = map_core_rpc_error(resp, socket_path, deadline, false);
+    let mut err = map_core_rpc_error(resp, socket_path, deadline);
     let kind = resp.get("kind").and_then(Value::as_str);
     if kind == Some("status_mismatch") {
         err.code = "status_mismatch".to_owned();
@@ -3765,6 +3753,121 @@ pub(crate) fn handle_rm(
         }
         out
     }
+}
+
+/// Handles `herdr_mcp.terminal.label` on a runtime-owned Core terminal. The
+/// label is herdr-side managed metadata only: it never renames the native
+/// Core title and never authorizes any write. Writing the durable metadata
+/// projection is the entire effect, so a successful write settles `delivered`.
+pub(crate) fn handle_label(
+    core_config: &CoreEndpointConfig,
+    store: &mut StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_LABEL_METHOD;
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "label",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+    let label = match crate::terminal_metadata::validate_label_arg(object) {
+        Ok(label) => label,
+        Err(message) => return CoreError::new("invalid_params", message).into_json(method),
+    };
+    let socket_path = match core_config {
+        CoreEndpointConfig::Configured(path) => path.as_path(),
+        CoreEndpointConfig::Unconfigured(reason) => {
+            return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
+        }
+        CoreEndpointConfig::Disabled => {
+            return CoreError::new(
+                "endpoint_not_registered",
+                "built-in core endpoint is not enabled in this router context",
+            )
+            .into_json(method);
+        }
+    };
+    let resolved = match resolve_single_terminal(socket_path, object, deadline) {
+        Ok(resolved) => resolved,
+        Err(err) => return err.into_json(method),
+    };
+    if resolved.endpoint_generation_changed {
+        return CoreError::new(
+            "stale_generation",
+            "core terminal_ref endpoint_generation is stale after Core restart; re-resolve before label",
+        )
+        .into_json(method);
+    }
+    let receipt = match find_matching_creation_receipt(
+        store,
+        &resolved.info.endpoint_identity,
+        &resolved.record.address,
+        resolved.record.created_ms,
+    ) {
+        Ok(Some(receipt)) => receipt,
+        Ok(None) => {
+            return CoreError::new(
+                "creation_receipt_missing",
+                format!(
+                    "refusing label on '{}': no active runtime creation receipt",
+                    resolved.record.address
+                ),
+            )
+            .into_json(method);
+        }
+        Err(err) => {
+            return CoreError::new(
+                "state_store_unavailable",
+                format!("cannot verify runtime creation receipt: {err}"),
+            )
+            .into_json(method);
+        }
+    };
+    let mut projected = resolved.record.to_list_json(&resolved.info);
+    if let Some(obj) = projected.as_object_mut() {
+        obj.insert(
+            "object_generation".to_owned(),
+            json!(
+                resolved
+                    .record
+                    .object_generation(&resolved.info.endpoint_identity)
+            ),
+        );
+    }
+    let Some(key) = crate::terminal_metadata::TerminalObjectKey::from_terminal_json(&projected)
+    else {
+        return CoreError::new("internal_error", "core metadata identity is incomplete")
+            .into_json(method);
+    };
+    if let Err(error) = crate::terminal_metadata::write_label(
+        store,
+        &key,
+        label.clone(),
+        &receipt.op_id,
+        now_epoch_ms_i64(),
+    ) {
+        return CoreError::new("state_store_unavailable", error).into_json(method);
+    }
+    projected["ok"] = json!(true);
+    projected["method"] = json!(method);
+    projected["fallback_allowed"] = json!(false);
+    projected["delivery_state"] = json!("delivered");
+    projected["label"] = label.map_or(Value::Null, |text| json!(text));
+    projected["creation_receipt_op_id"] = json!(receipt.op_id);
+    projected
 }
 
 /// Handles `hm put` on a live local Core terminal after the caller has passed

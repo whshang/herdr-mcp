@@ -44,7 +44,8 @@ use sha2::Digest;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::progressive_skills::{
-    TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEND_METHOD,
+    TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD, TERMINAL_RUN_METHOD,
+    TERMINAL_SEND_METHOD,
 };
 use crate::runtime_adapter::{HC_TERMINAL_SEND_MAX_BYTES, validate_core_spawn_cwd};
 use crate::state_store::{OperationLedgerInput, StateStore};
@@ -406,6 +407,9 @@ pub(crate) fn capabilities_json() -> Value {
         "send": "supported",
         "keys": "supported",
         "kill": "supported",
+        "wait": "supported",
+        "events": "supported",
+        "label": "supported",
         "send_keys": "unsupported",
         "send_text": "supported",
         "exec": "unsupported",
@@ -2622,25 +2626,16 @@ pub(crate) async fn resolve_rex_target(
                 "rex server generation changed since terminal_ref was issued (server restarted or recreated)",
             ));
         }
+        // Generation and identity checks above passed: at this point a missing
+        // block is positive proof of absence within the verified generation,
+        // so `target_not_found` must surface unchanged — rewriting it to
+        // `stale_target` would hide confirmed removal from terminal.events.
         let block = resolve_block(
             session,
             &parsed.session_id,
             &RexLabelOrId::Id(parsed.block_id.clone()),
         )
-        .await
-        .map_err(|error| {
-            if error.kind == "target_not_found" {
-                RexError::new(
-                    "stale_target",
-                    format!(
-                        "block {} no longer exists on rex endpoint '{}'",
-                        parsed.block_id, endpoint.alias
-                    ),
-                )
-            } else {
-                error
-            }
-        })?;
+        .await?;
         // A canonical target supplied alongside the ref must agree with it,
         // never be silently ignored.
         if let Some(target) = raw_target {
@@ -2836,6 +2831,7 @@ async fn op_read_with_scope(
                 "object_id": block_id,
                 "object_generation": object_generation_string(&session.generation, &target.session_id, &block_id),
             },
+            "text": read.content.clone(),
             "content": read.content,
             "format": "text",
             "plain_text": true,
@@ -5714,6 +5710,128 @@ async fn observe_rex_close_independent(
     })
 }
 
+/// Rex `terminal.label` writes herdr-side managed metadata for a
+/// receipt-owned block. It never mutates the rex object (no native rename)
+/// and never authorizes any write, so a successful durable metadata write
+/// settles `delivered`.
+#[cfg(unix)]
+pub(crate) async fn op_label(
+    endpoint: &RexEndpoint,
+    store: &mut StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_LABEL_METHOD;
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "label",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_local_only(object.get("machine").and_then(Value::as_str)) {
+        return RexWriteError::from_pre_write_rex_error(err).into_json(method);
+    }
+    let label = match crate::terminal_metadata::validate_label_arg(object) {
+        Ok(label) => label,
+        Err(message) => {
+            return RexWriteError::not_sent("invalid_params", message).into_json(method);
+        }
+    };
+
+    let target = match resolve_rex_write_target(endpoint, store, object, method) {
+        Ok(target) => target,
+        Err(err) => return err.into_json(method),
+    };
+    if target.receipt_phase != "active" {
+        return RexWriteError::unknown(
+            "rm_outcome_unknown",
+            "this rex block's creation receipt is not in the active phase; refusing label",
+        )
+        .into_json(method);
+    }
+    let verified = match open_and_verify_rex_write_block(endpoint, &target, deadline).await {
+        Ok(verified) => verified,
+        Err(err) => return err.into_json(method),
+    };
+    let endpoint_identity = target.endpoint_identity.clone();
+    let mut projected = json!({
+        "runtime": "rex",
+        "backend_kind": "rex",
+        "backend_instance": endpoint.alias,
+        "endpoint_identity": endpoint_identity,
+        "endpoint_generation": verified.live_endpoint_gen,
+        "session_id": target.session_id,
+        "pane_id": target.block_id,
+        "canonical": verified.canonical,
+        "target": verified.canonical,
+        "terminal_ref": verified.terminal_ref,
+        "object_generation": verified.object_generation,
+        "identity": {
+            "backend_kind": "rex",
+            "backend_instance": endpoint.alias,
+            "endpoint_identity": endpoint_identity,
+            "endpoint_generation": verified.live_endpoint_gen,
+            "object_id": target.block_id,
+            "object_generation": verified.object_generation,
+        },
+        "capabilities": capabilities_json(),
+    });
+    let Some(key) = crate::terminal_metadata::TerminalObjectKey::from_terminal_json(&projected)
+    else {
+        return RexWriteError::not_sent("internal_error", "rex metadata identity is incomplete")
+            .into_json(method);
+    };
+    if let Err(error) = crate::terminal_metadata::write_label(
+        store,
+        &key,
+        label.clone(),
+        &target.receipt.op_id,
+        now_epoch_ms_i64(),
+    ) {
+        return RexWriteError::not_sent("state_store_unavailable", error).into_json(method);
+    }
+    projected["ok"] = json!(true);
+    projected["method"] = json!(method);
+    projected["fallback_allowed"] = json!(false);
+    projected["delivery_state"] = json!("delivered");
+    projected["label"] = label.map_or(Value::Null, |text| json!(text));
+    projected["creation_receipt_op_id"] = json!(target.receipt.op_id);
+    projected
+}
+
+/// Synchronous router entrypoint for `herdr_mcp.terminal.label` on Rex.
+pub(crate) fn handle_label(
+    endpoint: &RexEndpoint,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    #[cfg(not(unix))]
+    {
+        let _ = (endpoint, object, deadline);
+        return RexWriteError::not_sent(
+            "rex_unsupported_platform",
+            "local rex Unix sockets are only supported on Unix platforms",
+        )
+        .into_json(TERMINAL_LABEL_METHOD);
+    }
+    #[cfg(unix)]
+    run_rex_write_confined(
+        TERMINAL_LABEL_METHOD,
+        endpoint.clone(),
+        object.clone(),
+        deadline,
+        RexWriteOp::Label,
+    )
+}
+
 /// Rex `terminal.kill` is an explicit, non-undoable `block.close`. A correlated
 /// close ACK settles at `accepted`: it is upstream evidence, but neither the
 /// close event nor a later 404 proves child-process exit. The post-close view
@@ -5918,6 +6036,7 @@ enum RexWriteOp {
     Send,
     Keys,
     Kill,
+    Label,
 }
 
 #[cfg(unix)]
@@ -5966,6 +6085,9 @@ fn run_rex_write_confined(
             RexWriteOp::Send => runtime.block_on(op_send(&endpoint, &store, &object, deadline)),
             RexWriteOp::Keys => runtime.block_on(op_keys(&endpoint, &store, &object, deadline)),
             RexWriteOp::Kill => runtime.block_on(op_kill(&endpoint, &mut store, &object, deadline)),
+            RexWriteOp::Label => {
+                runtime.block_on(op_label(&endpoint, &mut store, &object, deadline))
+            }
         }
     });
 
