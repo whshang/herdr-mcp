@@ -1275,6 +1275,7 @@ pub(crate) mod executor {
             },
             Some(inventory),
             now_ms,
+            HostOwnerMode::SingleHost,
         )
     }
 
@@ -1301,6 +1302,40 @@ pub(crate) mod executor {
             },
             None,
             crate::tcc_auth::unix_now_ms(),
+            if previous_owner_mode == HostOwnerMode::SingleHost {
+                HostOwnerMode::SeparateLinuxOwners
+            } else {
+                HostOwnerMode::SingleHost
+            },
+        )
+    }
+
+    /// Open the explicit macOS post-commit reverse transaction. The forward
+    /// journal is kept as history; this is a new journal whose rollback target
+    /// is the current single-host generation.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_macos_reverse(
+        lease: &ServiceMutationLease,
+        target_generation: &str,
+        current_host_generation: String,
+    ) -> Result<PersistedMigrationJournal, String> {
+        open(
+            lease.config_dir(),
+            lease,
+            target_generation,
+            RollbackMarkers {
+                previous_generation: current_host_generation,
+                previous_owner_mode: HostOwnerMode::SingleHost,
+                previous_server_plist_backup: None,
+                previous_link_plist_backup: None,
+                previous_supervisor_plist_backup: None,
+                previous_broker_revision: None,
+                reauthorization_may_be_required: true,
+                legacy_four_process_restore_allowed: true,
+            },
+            None,
+            crate::tcc_auth::unix_now_ms(),
+            HostOwnerMode::SeparateLaunchAgents,
         )
     }
 
@@ -1311,6 +1346,7 @@ pub(crate) mod executor {
         rollback: RollbackMarkers,
         inventory: Option<&preflight::PreflightInventory>,
         now_ms: u64,
+        to_mode: HostOwnerMode,
     ) -> Result<PersistedMigrationJournal, String> {
         verify_lease(lease, config_dir)?;
         let existing = inspect_resume_state(config_dir);
@@ -1342,11 +1378,7 @@ pub(crate) mod executor {
             schema_version: MIGRATION_JOURNAL_SCHEMA_VERSION,
             migration_id: migration_id.clone(),
             from_mode: rollback.previous_owner_mode,
-            to_mode: if rollback.previous_owner_mode == HostOwnerMode::SingleHost {
-                HostOwnerMode::SeparateLinuxOwners
-            } else {
-                HostOwnerMode::SingleHost
-            },
+            to_mode,
             target_generation: target_generation.to_owned(),
             state: MigrationJournalState::Planned,
             cutover_committed: false,
@@ -1427,17 +1459,17 @@ pub(crate) mod executor {
         .map(|_| ())
     }
 
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn latest_linux_cutover(
+    fn latest_committed_journal_matching(
         config_dir: &Path,
-    ) -> Result<Option<MigrationJournal>, String> {
+        include: impl Fn(&MigrationJournal) -> bool,
+    ) -> Result<Option<PersistedMigrationJournal>, String> {
         let directory = config_dir.join(MIGRATION_DIR_NAME);
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
-        let mut latest = None::<MigrationJournal>;
+        let mut latest = None::<PersistedMigrationJournal>;
         for entry in entries {
             let entry = entry.map_err(|error| error.to_string())?;
             let name = entry.file_name();
@@ -1447,18 +1479,41 @@ pub(crate) mod executor {
             }
             let bytes = read_regular_bounded(&entry.path(), MAX_JOURNAL_BYTES)?
                 .ok_or("migration journal disappeared during inventory")?;
-            let journal = PersistedMigrationJournal::parse_and_validate(&bytes)?.journal;
-            if journal.state == MigrationJournalState::Committed
-                && (journal.from_mode == HostOwnerMode::SeparateLinuxOwners
-                    || journal.to_mode == HostOwnerMode::SeparateLinuxOwners)
-                && latest
-                    .as_ref()
-                    .is_none_or(|previous| journal.updated_at_ms > previous.updated_at_ms)
+            let persisted = PersistedMigrationJournal::parse_and_validate(&bytes)?;
+            if persisted.journal.state == MigrationJournalState::Committed
+                && include(&persisted.journal)
+                && latest.as_ref().is_none_or(|previous| {
+                    persisted.journal.updated_at_ms > previous.journal.updated_at_ms
+                })
             {
-                latest = Some(journal);
+                latest = Some(persisted);
             }
         }
         Ok(latest)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn latest_linux_cutover(
+        config_dir: &Path,
+    ) -> Result<Option<MigrationJournal>, String> {
+        latest_committed_journal_matching(config_dir, |journal| {
+            journal.from_mode == HostOwnerMode::SeparateLinuxOwners
+                || journal.to_mode == HostOwnerMode::SeparateLinuxOwners
+        })
+        .map(|latest| latest.map(|persisted| persisted.journal))
+    }
+
+    /// Latest committed macOS split→single journal, including its preflight
+    /// inventory. Reverse migrations are intentionally not reinterpreted as
+    /// forward evidence even though they share the same journal schema.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn latest_macos_forward_cutover(
+        config_dir: &Path,
+    ) -> Result<Option<PersistedMigrationJournal>, String> {
+        latest_committed_journal_matching(config_dir, |journal| {
+            journal.from_mode == HostOwnerMode::SeparateLaunchAgents
+                && journal.to_mode == HostOwnerMode::SingleHost
+        })
     }
 
     /// Mark one pending step in progress. Ordering, single-active-step, and the
