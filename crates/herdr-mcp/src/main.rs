@@ -424,14 +424,18 @@ fn run() -> Result<ExitCode, String> {
                 |admitted| host::run_host(port, admitted),
             )
         }
-        cli::Command::Host(cli::HostCommand::Migrate { execute, force_tcc }) => {
+        cli::Command::Host(cli::HostCommand::Migrate {
+            execute,
+            force_tcc,
+            restore_split,
+        }) => {
             #[cfg(target_os = "macos")]
             {
-                service_manager::run_host_migrate(execute, force_tcc)
+                service_manager::run_host_migrate(execute, force_tcc, restore_split)
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = (execute, force_tcc);
+                let _ = (execute, force_tcc, restore_split);
                 Err("host migrate is only supported on macOS".to_owned())
             }
         }

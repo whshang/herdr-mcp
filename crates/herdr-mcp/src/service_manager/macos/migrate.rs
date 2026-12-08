@@ -1,5 +1,5 @@
-//! Production split→single migration executor, dry-run inventory, and
-//! pre-commit abort handler for macOS (P1-4F).
+//! Production split→single migration executor, explicit post-commit reverse
+//! migration, dry-run inventory, and pre-commit abort handler for macOS.
 //!
 //! Safety boundaries:
 //! - Never auto-restores the four-process layout once `cutover_committed=true`.
@@ -21,6 +21,7 @@ use crate::tcc_auth::{self, TCC_REAUTH_NEXT_STEP, TccUpdateGateDecision};
 
 const BROKER_RETENTION_STATE: &str = "retained_compatibility";
 const MIGRATION_EVIDENCE_PREFIX: &str = "evidence-";
+const TCC_REVERSE_WARNING: &str = "reverse migration may cross a TCC identity boundary; protected access may require re-authorization after the split topology is restored";
 const RUNTIME_CONTROL_FILES: [&str; 4] = [
     "runtime-control.json",
     "runtime-status.json",
@@ -51,6 +52,7 @@ pub(super) enum FailureCheckpoint {
     AfterHostBootstrapBeforeHealth,
     BeforeJournalCommit,
     AfterCommitCleanup,
+    ReverseAfterSplitLinkStart,
 }
 
 impl FailureCheckpoint {
@@ -64,6 +66,7 @@ impl FailureCheckpoint {
             Self::AfterHostBootstrapBeforeHealth => "after_host_bootstrap_before_health",
             Self::BeforeJournalCommit => "before_journal_commit",
             Self::AfterCommitCleanup => "after_commit_cleanup",
+            Self::ReverseAfterSplitLinkStart => "reverse_after_split_link_start",
         }
     }
 }
@@ -126,7 +129,7 @@ impl LaunchdProbeSnapshot {
     }
 }
 
-struct FourProcessBackup {
+struct TopologyBackup {
     server_plist: Vec<u8>,
     server_was_loaded: bool,
     server_descriptor: ServiceDescriptor,
@@ -155,7 +158,21 @@ struct CutoverProgress {
     host_bootstrapped: bool,
 }
 
-pub(crate) fn run_host_migrate(execute: bool, force_tcc: bool) -> Result<ExitCode, String> {
+pub(crate) fn run_host_migrate(
+    execute: bool,
+    force_tcc: bool,
+    restore_split: bool,
+) -> Result<ExitCode, String> {
+    if restore_split {
+        if env::var_os("HERDR_MCP_EXEC_ID").is_some() {
+            return Err(
+                "host migrate --restore-split cannot run inside a managed herdr_exec session; run from an independent terminal"
+                    .to_owned(),
+            );
+        }
+        let paths = ServicePaths::discover()?;
+        return execute_reverse_migration(&paths, None);
+    }
     if !execute {
         return run_dry_run();
     }
@@ -192,8 +209,8 @@ fn print_json(value: &Value) -> Result<(), String> {
 }
 
 fn load_read_only_config(paths: &ServicePaths) -> Option<Config> {
-    let runtime_paths = RuntimePaths::discover().ok()?;
-    Config::read_only_for_instance(&runtime_paths.config_file, &paths.instance)
+    let config_file = paths.config_dir.join("config.json");
+    Config::read_only_for_instance(&config_file, &paths.instance)
         .ok()
         .map(|(config, _)| config)
 }
@@ -333,18 +350,22 @@ fn plist_path_for(paths: &ServicePaths, label: &str) -> PathBuf {
         .join(format!("{label}.plist"))
 }
 
-fn capture_four_process_backup(
+fn capture_topology_backup(
     paths: &ServicePaths,
     launchd: &LaunchdProbeSnapshot,
     previous_generation: &str,
-) -> Result<FourProcessBackup, String> {
+    expected_layout: ServiceLayout,
+) -> Result<TopologyBackup, String> {
     let server_plist = read_optional_bounded(&paths.plist, 256 * 1024)?
         .ok_or_else(|| "service plist missing before cutover".to_owned())?;
     let server_descriptor = describe_service(Some(&server_plist), paths)?;
     if server_descriptor.kind != ServiceKind::Rust
-        || server_descriptor.layout != Some(ServiceLayout::SplitCandidateV1)
+        || server_descriptor.layout != Some(expected_layout)
     {
-        return Err("existing service plist is not a split Rust candidate".to_owned());
+        return Err(format!(
+            "existing service plist is not the expected Rust {} topology",
+            expected_layout.as_str()
+        ));
     }
     let watchdog_plist = read_optional_bounded(&paths.watchdog_plist, 256 * 1024)?;
     if watchdog_plist.is_some() && !watchdog_is_legacy_owned(watchdog_plist.as_deref())? {
@@ -377,7 +398,7 @@ fn capture_four_process_backup(
     ] {
         plist_hashes_before.insert(key.to_owned(), bytes.map(sha256_hex));
     }
-    Ok(FourProcessBackup {
+    Ok(TopologyBackup {
         server_plist,
         server_was_loaded: launchd.mcp_loaded == Some(true),
         server_descriptor,
@@ -488,7 +509,7 @@ fn verify_inventory_matches_backup(
 
 fn build_host_plist(
     paths: &ServicePaths,
-    backup: &FourProcessBackup,
+    backup: &TopologyBackup,
     target_gen: &PreparedGeneration,
 ) -> Result<(Vec<u8>, ServiceDescriptor), String> {
     let mut env = service_environment(paths, &backup.server_descriptor.env, target_gen)?;
@@ -535,6 +556,183 @@ fn restore_optional_plist(path: &Path, bytes: Option<&[u8]>) -> Result<(), Strin
     }
 }
 
+fn control_backup_bytes<'a>(backup: &'a TopologyBackup, file_name: &str) -> Option<&'a [u8]> {
+    backup
+        .runtime_control_files
+        .iter()
+        .find(|(name, _)| name == file_name)
+        .map(|(_, bytes)| bytes.as_slice())
+}
+
+fn restore_topology_artifacts(
+    paths: &ServicePaths,
+    launchd: &LaunchdProbeSnapshot,
+    backup: &TopologyBackup,
+) -> Result<(), String> {
+    atomic_write_fsynced(&paths.plist, &backup.server_plist, 0o600)?;
+    restore_current(paths, backup.previous_current.as_deref())?;
+    restore_optional_plist(&paths.watchdog_plist, backup.watchdog_plist.as_deref())?;
+    restore_optional_plist(
+        &plist_path_for(paths, &launchd.link_prod_label),
+        backup.link_prod_plist.as_deref(),
+    )?;
+    restore_optional_plist(
+        &plist_path_for(paths, &launchd.legacy_link_label),
+        backup.legacy_link_plist.as_deref(),
+    )?;
+    restore_optional_plist(
+        &plist_path_for(paths, &launchd.supervisor_label),
+        backup.supervisor_plist.as_deref(),
+    )?;
+    for file_name in RUNTIME_CONTROL_FILES {
+        match control_backup_bytes(backup, file_name) {
+            Some(bytes) => atomic_write_fsynced(&paths.config_dir.join(file_name), bytes, 0o600)?,
+            None => remove_regular_file(&paths.config_dir.join(file_name))?,
+        }
+    }
+    let mut store = StateStore::open_in_dir(&paths.config_dir, "state")?;
+    store.activate_runtime_generation(&backup.previous_generation, now_ms_i64())?;
+    Ok(())
+}
+
+fn start_topology_services(
+    paths: &ServicePaths,
+    launchd: &LaunchdProbeSnapshot,
+    backup: &TopologyBackup,
+) -> Result<(), String> {
+    if backup.server_was_loaded {
+        if launchd_label_loaded_state(&paths.service_label) != Some(true) {
+            bootstrap_with_retry(&paths.plist, &paths.service_label)?;
+        }
+        wait_for_service_health(&backup.server_descriptor, paths.port, &paths.service_label)?;
+    }
+    if backup.watchdog_was_loaded
+        && backup.watchdog_plist.is_some()
+        && launchd_label_loaded_state(&paths.watchdog_label) != Some(true)
+    {
+        bootstrap_with_retry(&paths.watchdog_plist, &paths.watchdog_label)?;
+    }
+    if backup.supervisor_was_loaded
+        && backup.supervisor_plist.is_some()
+        && launchd_label_loaded_state(&launchd.supervisor_label) != Some(true)
+    {
+        bootstrap_with_retry(
+            &plist_path_for(paths, &launchd.supervisor_label),
+            &launchd.supervisor_label,
+        )?;
+        wait_for_launchd_started(&launchd.supervisor_label)?;
+    }
+    if backup.link_prod_was_loaded
+        && backup.link_prod_plist.is_some()
+        && launchd_label_loaded_state(&launchd.link_prod_label) != Some(true)
+    {
+        bootstrap_with_retry(
+            &plist_path_for(paths, &launchd.link_prod_label),
+            &launchd.link_prod_label,
+        )?;
+        wait_for_launchd_started(&launchd.link_prod_label)?;
+    }
+    if backup.legacy_link_was_loaded
+        && backup.legacy_link_plist.is_some()
+        && launchd_label_loaded_state(&launchd.legacy_link_label) != Some(true)
+    {
+        bootstrap_with_retry(
+            &plist_path_for(paths, &launchd.legacy_link_label),
+            &launchd.legacy_link_label,
+        )?;
+        wait_for_launchd_started(&launchd.legacy_link_label)?;
+    }
+    Ok(())
+}
+
+fn restore_topology_backup(
+    paths: &ServicePaths,
+    launchd: &LaunchdProbeSnapshot,
+    backup: &TopologyBackup,
+) -> Result<(), String> {
+    restore_topology_artifacts(paths, launchd, backup)?;
+    start_topology_services(paths, launchd, backup)
+}
+
+fn verify_file_bytes(path: &Path, expected: Option<&[u8]>, name: &str) -> Result<(), String> {
+    let actual = read_optional_bounded(path, 256 * 1024)?;
+    if actual.as_deref() != expected {
+        return Err(format!("{name} does not match the migration backup"));
+    }
+    Ok(())
+}
+
+fn verify_topology_matches_backup(
+    paths: &ServicePaths,
+    launchd: &LaunchdProbeSnapshot,
+    backup: &TopologyBackup,
+) -> Result<(), String> {
+    verify_file_bytes(&paths.plist, Some(&backup.server_plist), "server plist")?;
+    verify_file_bytes(
+        &paths.watchdog_plist,
+        backup.watchdog_plist.as_deref(),
+        "watchdog plist",
+    )?;
+    verify_file_bytes(
+        &plist_path_for(paths, &launchd.link_prod_label),
+        backup.link_prod_plist.as_deref(),
+        "link-prod plist",
+    )?;
+    verify_file_bytes(
+        &plist_path_for(paths, &launchd.legacy_link_label),
+        backup.legacy_link_plist.as_deref(),
+        "legacy link plist",
+    )?;
+    verify_file_bytes(
+        &plist_path_for(paths, &launchd.supervisor_label),
+        backup.supervisor_plist.as_deref(),
+        "supervisor plist",
+    )?;
+    for file_name in RUNTIME_CONTROL_FILES {
+        verify_file_bytes(
+            &paths.config_dir.join(file_name),
+            control_backup_bytes(backup, file_name),
+            file_name,
+        )?;
+    }
+    if current_target(paths)? != backup.previous_current {
+        return Err("runtime/current does not match the migration backup".to_owned());
+    }
+    for (label, expected) in [
+        (&paths.service_label, backup.server_was_loaded),
+        (&paths.watchdog_label, backup.watchdog_was_loaded),
+        (&launchd.link_prod_label, backup.link_prod_was_loaded),
+        (&launchd.legacy_link_label, backup.legacy_link_was_loaded),
+        (&launchd.supervisor_label, backup.supervisor_was_loaded),
+    ] {
+        if launchd_label_loaded_state(label) != Some(expected) {
+            return Err(format!(
+                "launchd loaded state for {label} does not match the migration backup"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn stop_split_topology(paths: &ServicePaths, launchd: &LaunchdProbeSnapshot) -> Result<(), String> {
+    for label in [
+        &launchd.link_prod_label,
+        &launchd.legacy_link_label,
+        &launchd.supervisor_label,
+        &paths.watchdog_label,
+        &paths.service_label,
+    ] {
+        match launchd_label_loaded_state(label) {
+            Some(true) => {
+                stop_launchd_job_and_wait(label)?;
+            }
+            Some(false) => {}
+            None => return Err(format!("launchd state is unknown for {label}")),
+        }
+    }
+    Ok(())
+}
+
 fn staged_plist_path_for(paths: &ServicePaths, migration_id: &str) -> PathBuf {
     paths
         .config_dir
@@ -547,7 +745,7 @@ fn abort_before_commit(
     lease: &ServiceMutationLease,
     migration_id: &str,
     launchd: &LaunchdProbeSnapshot,
-    backup: &FourProcessBackup,
+    backup: &TopologyBackup,
     progress: &CutoverProgress,
     reason: &str,
 ) -> Result<(), String> {
@@ -565,68 +763,8 @@ fn abort_before_commit(
         stop_launchd_job_and_wait(&paths.service_label)?;
     }
 
-    if progress.plist_or_current_mutated {
-        atomic_write_fsynced(&paths.plist, &backup.server_plist, 0o600)?;
-        restore_current(paths, backup.previous_current.as_deref())?;
-        restore_optional_plist(&paths.watchdog_plist, backup.watchdog_plist.as_deref())?;
-        if let Ok(mut store) = StateStore::open_in_dir(&paths.config_dir, "state") {
-            let _ = store.activate_runtime_generation(&backup.previous_generation, now_ms_i64());
-        }
-    }
-    restore_optional_plist(
-        &plist_path_for(paths, &launchd.link_prod_label),
-        backup.link_prod_plist.as_deref(),
-    )?;
-    restore_optional_plist(
-        &plist_path_for(paths, &launchd.legacy_link_label),
-        backup.legacy_link_plist.as_deref(),
-    )?;
-    restore_optional_plist(
-        &plist_path_for(paths, &launchd.supervisor_label),
-        backup.supervisor_plist.as_deref(),
-    )?;
-    for (file_name, bytes) in &backup.runtime_control_files {
-        atomic_write_fsynced(&paths.config_dir.join(file_name), bytes, 0o600)?;
-    }
+    restore_topology_backup(paths, launchd, backup)?;
     let _ = remove_regular_file(&staged_plist_path);
-
-    if progress.old_server_stopped && backup.server_was_loaded {
-        bootstrap_with_retry(&paths.plist, &paths.service_label)?;
-        wait_for_service_health(&backup.server_descriptor, paths.port, &paths.service_label)?;
-    }
-    if progress.old_watchdog_stopped
-        && backup.watchdog_was_loaded
-        && backup.watchdog_plist.is_some()
-    {
-        bootstrap_with_retry(&paths.watchdog_plist, &paths.watchdog_label)?;
-    }
-    if progress.old_supervisor_stopped
-        && backup.supervisor_was_loaded
-        && backup.supervisor_plist.is_some()
-    {
-        bootstrap_with_retry(
-            &plist_path_for(paths, &launchd.supervisor_label),
-            &launchd.supervisor_label,
-        )?;
-        wait_for_launchd_started(&launchd.supervisor_label)?;
-    }
-    if progress.old_link_stopped && backup.link_prod_was_loaded && backup.link_prod_plist.is_some()
-    {
-        bootstrap_with_retry(
-            &plist_path_for(paths, &launchd.link_prod_label),
-            &launchd.link_prod_label,
-        )?;
-        wait_for_launchd_started(&launchd.link_prod_label)?;
-    }
-    if progress.old_legacy_link_stopped
-        && backup.legacy_link_was_loaded
-        && backup.legacy_link_plist.is_some()
-    {
-        bootstrap_with_retry(
-            &plist_path_for(paths, &launchd.legacy_link_label),
-            &launchd.legacy_link_label,
-        )?;
-    }
 
     executor::complete_pre_commit_abort(
         &paths.config_dir,
@@ -640,6 +778,40 @@ fn abort_before_commit(
         "four-process layout restored byte-for-byte",
     );
     Ok(())
+}
+
+fn migration_archive_dir(paths: &ServicePaths, migration_id: &str) -> PathBuf {
+    paths
+        .config_dir
+        .join("migration")
+        .join(format!("archive-{migration_id}"))
+}
+
+/// Persist the complete split topology needed by a post-commit reverse
+/// migration. The journal retains hashes/loaded state; the archive carries the
+/// exact bytes for artifacts whose ownership belongs to the migration itself.
+fn write_forward_archive(
+    paths: &ServicePaths,
+    migration_id: &str,
+    backup: &TopologyBackup,
+) -> Result<(), String> {
+    let archive = migration_archive_dir(paths, migration_id);
+    ensure_secure_dir(&archive)?;
+    for (file_name, bytes) in [
+        ("server.plist", Some(backup.server_plist.as_slice())),
+        ("watchdog.plist", backup.watchdog_plist.as_deref()),
+        ("link-prod.plist", backup.link_prod_plist.as_deref()),
+        ("legacy-link.plist", backup.legacy_link_plist.as_deref()),
+        ("supervisor.plist", backup.supervisor_plist.as_deref()),
+    ] {
+        if let Some(bytes) = bytes {
+            atomic_write_fsynced(&archive.join(file_name), bytes, 0o600)?;
+        }
+    }
+    for (file_name, bytes) in &backup.runtime_control_files {
+        atomic_write_fsynced(&archive.join(file_name), bytes, 0o600)?;
+    }
+    sync_dir(&archive)
 }
 
 fn run_post_commit_cleanup(
@@ -662,10 +834,7 @@ fn run_post_commit_cleanup(
         }
         remove_regular_file(&plist_path_for(paths, label))?;
     }
-    let archive_dir = paths
-        .config_dir
-        .join("migration")
-        .join(format!("archive-{migration_id}"));
+    let archive_dir = migration_archive_dir(paths, migration_id);
     for file_name in ["runtime-control-prod.json", "runtime-status-prod.json"] {
         let src = paths.config_dir.join(file_name);
         if let Some(bytes) = read_optional_bounded(&src, 256 * 1024)? {
@@ -752,7 +921,12 @@ pub(super) fn execute_host_migration(
         .current_generation
         .clone()
         .ok_or_else(|| "preflight inventory missing current generation".to_owned())?;
-    let backup = capture_four_process_backup(paths, &launchd, &previous_generation)?;
+    let backup = capture_topology_backup(
+        paths,
+        &launchd,
+        &previous_generation,
+        ServiceLayout::SplitCandidateV1,
+    )?;
     if backup.link_prod_plist.is_some() && inventory.link_prod_plist.owned != Some(true) {
         return Err("existing link-prod plist is not owned by managed runtime".to_owned());
     }
@@ -902,6 +1076,7 @@ pub(super) fn execute_host_migration(
             supervisor_backup,
             now_ms_u64(),
         )?;
+        write_forward_archive(paths, &migration_id, &backup)?;
         if let Err(error) = check_injected_failure(inject, FailureCheckpoint::BeforeCutover) {
             let _ = remove_regular_file(&staged_plist_path);
             let _ = executor::fail_step(
@@ -1265,12 +1440,581 @@ pub(super) fn execute_host_migration(
     Ok(ExitCode::SUCCESS)
 }
 
+fn read_archive_artifact(
+    archive: &Path,
+    file_name: &str,
+    expected_sha256: Option<&str>,
+) -> Result<Option<Vec<u8>>, String> {
+    let bytes = read_optional_bounded(&archive.join(file_name), 256 * 1024)?;
+    let actual = bytes.as_deref().map(sha256_hex);
+    if actual.as_deref() != expected_sha256 {
+        return Err(format!(
+            "archived {file_name} hash does not match the forward migration journal"
+        ));
+    }
+    Ok(bytes)
+}
+
+fn archived_loaded_state(present: bool, loaded: Option<bool>, name: &str) -> Result<bool, String> {
+    if present && loaded.is_none() {
+        return Err(format!(
+            "forward migration journal has unknown loaded state for {name}"
+        ));
+    }
+    Ok(present && loaded == Some(true))
+}
+
+fn load_forward_split_backup(
+    paths: &ServicePaths,
+    forward: &migration_journal::PersistedMigrationJournal,
+) -> Result<TopologyBackup, String> {
+    let inventory = forward
+        .preflight_inventory
+        .as_ref()
+        .ok_or_else(|| "forward migration journal is missing its preflight inventory".to_owned())?;
+    let journal = &forward.journal;
+    let previous_generation = journal.rollback.previous_generation.clone();
+    if inventory.generation_ledger.current_generation.as_deref() != Some(&previous_generation) {
+        return Err("forward migration journal generation does not match its inventory".to_owned());
+    }
+    let archive = migration_archive_dir(paths, &journal.migration_id);
+    let server_plist = read_archive_artifact(
+        &archive,
+        "server.plist",
+        inventory.server_plist.sha256.as_deref(),
+    )?
+    .ok_or_else(|| "forward migration archive is missing server.plist".to_owned())?;
+    let watchdog_plist = read_archive_artifact(
+        &archive,
+        "watchdog.plist",
+        inventory.watchdog_plist.sha256.as_deref(),
+    )?;
+    let link_prod_plist = read_archive_artifact(
+        &archive,
+        "link-prod.plist",
+        inventory.link_prod_plist.sha256.as_deref(),
+    )?;
+    let legacy_link_plist = read_archive_artifact(
+        &archive,
+        "legacy-link.plist",
+        inventory.legacy_link_plist.sha256.as_deref(),
+    )?;
+    let supervisor_plist = read_archive_artifact(
+        &archive,
+        "supervisor.plist",
+        inventory.supervisor_plist.sha256.as_deref(),
+    )?;
+    let server_descriptor = describe_service(Some(&server_plist), paths)?;
+    if server_descriptor.kind != ServiceKind::Rust
+        || server_descriptor.layout != Some(ServiceLayout::SplitCandidateV1)
+    {
+        return Err("forward migration server backup is not a split Rust candidate".to_owned());
+    }
+    let server_was_loaded = archived_loaded_state(true, inventory.server_plist.loaded, "server")?;
+    let watchdog_was_loaded = archived_loaded_state(
+        watchdog_plist.is_some(),
+        inventory.watchdog_plist.loaded,
+        "watchdog",
+    )?;
+    let link_prod_was_loaded = archived_loaded_state(
+        link_prod_plist.is_some(),
+        inventory.link_prod_plist.loaded,
+        "link-prod",
+    )?;
+    let legacy_link_was_loaded = archived_loaded_state(
+        legacy_link_plist.is_some(),
+        inventory.legacy_link_plist.loaded,
+        "legacy link",
+    )?;
+    let supervisor_was_loaded = archived_loaded_state(
+        supervisor_plist.is_some(),
+        inventory.supervisor_plist.loaded,
+        "supervisor",
+    )?;
+    if link_prod_was_loaded && legacy_link_was_loaded {
+        return Err("forward migration inventory contains two loaded Link owners".to_owned());
+    }
+
+    let mut runtime_control_files = Vec::new();
+    for file in &inventory.runtime_control_files {
+        if let Some(bytes) =
+            read_archive_artifact(&archive, &file.file_name, file.sha256.as_deref())?
+        {
+            runtime_control_files.push((file.file_name.clone(), bytes));
+        }
+    }
+    let mut plist_hashes_before = BTreeMap::new();
+    for (key, bytes) in [
+        ("server", Some(server_plist.as_slice())),
+        ("watchdog", watchdog_plist.as_deref()),
+        ("link_prod", link_prod_plist.as_deref()),
+        ("legacy_link", legacy_link_plist.as_deref()),
+        ("supervisor", supervisor_plist.as_deref()),
+    ] {
+        plist_hashes_before.insert(key.to_owned(), bytes.map(sha256_hex));
+    }
+    Ok(TopologyBackup {
+        server_plist,
+        server_was_loaded,
+        server_descriptor,
+        watchdog_plist,
+        watchdog_was_loaded,
+        link_prod_plist,
+        link_prod_was_loaded,
+        legacy_link_plist,
+        legacy_link_was_loaded,
+        supervisor_plist,
+        supervisor_was_loaded,
+        previous_current: Some(PathBuf::from("generations").join(&previous_generation)),
+        previous_generation,
+        runtime_control_files,
+        plist_hashes_before,
+    })
+}
+
+fn optional_file_sha256(path: &Path) -> Result<Option<String>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => file_sha256(path).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
+    }
+}
+
+fn verify_broker_compatibility_unchanged(
+    paths: &ServicePaths,
+    inventory: &preflight::PreflightInventory,
+) -> Result<(), String> {
+    let broker = crate::tcc_broker::broker_path(&paths.config_dir);
+    let metadata = crate::tcc_broker::broker_metadata_path(&paths.config_dir);
+    if optional_file_sha256(&broker)?.as_deref() != inventory.broker.binary_sha256.as_deref() {
+        return Err("TCC broker binary changed since the forward migration".to_owned());
+    }
+    let metadata_sha = optional_file_sha256(&metadata)?;
+    if metadata_sha.as_deref() != inventory.broker.metadata_sha256.as_deref() {
+        return Err("TCC broker metadata changed since the forward migration".to_owned());
+    }
+    Ok(())
+}
+
+fn redacted_tcc_evidence(snapshot: &crate::tcc_auth::RuntimeTccAuthSnapshot) -> Value {
+    json!({
+        "authorization_state": snapshot.authorization_state,
+        "ready": snapshot.ready,
+        "probe": snapshot.probe,
+    })
+}
+
+fn redact_evidence_paths(paths: &ServicePaths, text: &str) -> String {
+    text.replace(&paths.home.to_string_lossy().into_owned(), "<home>")
+        .replace(&paths.config_dir.to_string_lossy().into_owned(), "<config>")
+}
+
+fn reverse_evidence_checklist() -> Value {
+    json!([
+        {"item":"owner online; run from an independent terminal, never herdr_exec or a launchd one-shot submission","status":"implementation_only_not_executed"},
+        {"item":"capture read-only service status, doctor JSON, launchd state, generation target, Link status, and TCC status","status":"implementation_only_not_executed"},
+        {"item":"confirm reverse command and stop conditions with the owner before mutation","status":"implementation_only_not_executed"},
+        {"item":"stop the single host before any external Link may start; verify at most one Edge owner","status":"implementation_only_not_executed"},
+        {"item":"restore archived split artifacts, verify byte identity and split health, then commit the reverse journal","status":"implementation_only_not_executed"},
+        {"item":"warn that TCC reauthorization may be required and verify permissions after reverse","status":"implementation_only_not_executed"}
+    ])
+}
+
+fn write_reverse_failure_evidence(
+    paths: &ServicePaths,
+    migration_id: &str,
+    forward_migration_id: &str,
+    reason: &str,
+    recovery: &Result<(), String>,
+    phase_durations_ms: &BTreeMap<String, u64>,
+) {
+    let _ = write_evidence(
+        paths,
+        migration_id,
+        &json!({
+            "schema_version": 1,
+            "migration_id": migration_id,
+            "forward_migration_id": forward_migration_id,
+            "mode": "post_commit_reverse",
+            "state": if recovery.is_ok() { "rolled_back" } else { "rolling_back" },
+            "cutover_committed": false,
+            "reverse_reason": redact_evidence_paths(paths, reason),
+            "single_host_restore_succeeded": recovery.is_ok(),
+            "single_host_restore_error": recovery
+                .as_ref()
+                .err()
+                .map(|error| redact_evidence_paths(paths, error)),
+            "broker_retirement_state": BROKER_RETENTION_STATE,
+            "production_drill_checklist": reverse_evidence_checklist(),
+            "phase_durations_ms": phase_durations_ms,
+        }),
+    );
+}
+
+fn recover_failed_reverse(
+    paths: &ServicePaths,
+    lease: &ServiceMutationLease,
+    migration_id: &str,
+    launchd: &LaunchdProbeSnapshot,
+    host_backup: &TopologyBackup,
+    reason: &str,
+) -> Result<(), String> {
+    emit_progress("reverse_restore_single_host", reason);
+    executor::begin_pre_commit_abort(
+        &paths.config_dir,
+        lease,
+        migration_id,
+        reason.to_owned(),
+        now_ms_u64(),
+    )?;
+    stop_split_topology(paths, launchd)?;
+    restore_topology_backup(paths, launchd, host_backup)?;
+    verify_topology_matches_backup(paths, launchd, host_backup)?;
+    executor::complete_pre_commit_abort(
+        &paths.config_dir,
+        lease,
+        migration_id,
+        "restored exact single-host state after failed reverse migration".to_owned(),
+        now_ms_u64(),
+    )?;
+    emit_progress(
+        "reverse_restore_single_host_complete",
+        "single-host layout restored byte-for-byte",
+    );
+    Ok(())
+}
+
+pub(super) fn execute_reverse_migration(
+    paths: &ServicePaths,
+    inject: Option<FailureCheckpoint>,
+) -> Result<ExitCode, String> {
+    let lease = ServiceMutationLease::acquire(&paths.config_dir)?;
+    crate::qualification::ensure_generation_change_allowed_in(
+        &paths.config_dir,
+        &crate::qualification::generation_trigger("host_reverse_migration"),
+    )?;
+    let total_start = Instant::now();
+    let mut phase_durations_ms: BTreeMap<String, u64> = BTreeMap::new();
+    let elapsed_ms =
+        |since: Instant| -> u64 { since.elapsed().as_millis().try_into().unwrap_or(u64::MAX) };
+
+    let phase_start = Instant::now();
+    let forward = executor::latest_macos_forward_cutover(&paths.config_dir)?
+        .ok_or_else(|| "no committed macOS split-to-single-host migration to reverse".to_owned())?;
+    let launchd = LaunchdProbeSnapshot::capture(paths);
+    launchd.require_all_known()?;
+    let forward_id = forward.journal.migration_id.clone();
+    let forward_inventory = forward
+        .preflight_inventory
+        .clone()
+        .ok_or_else(|| "forward migration journal is missing its preflight inventory".to_owned())?;
+    let split_backup = load_forward_split_backup(paths, &forward)?;
+    let target_generation = forward.journal.rollback.previous_generation.clone();
+    let target_binary = paths
+        .generations_dir
+        .join(&target_generation)
+        .join("herdr-mcp");
+    let target_sha = file_sha256(&target_binary)?;
+    if Some(target_sha.as_str())
+        != forward_inventory
+            .generation_ledger
+            .ledger_active_sha256
+            .as_deref()
+    {
+        return Err(
+            "split recovery generation content no longer matches the forward inventory".to_owned(),
+        );
+    }
+
+    let current_target_value = current_target(paths)?
+        .ok_or_else(|| "runtime/current is missing before reverse migration".to_owned())?;
+    let current_generation = generation_id_from_target(&current_target_value)
+        .map(str::to_owned)
+        .ok_or_else(|| "runtime/current does not point at a managed generation".to_owned())?;
+    let host_backup = capture_topology_backup(
+        paths,
+        &launchd,
+        &current_generation,
+        ServiceLayout::SingleHostV1,
+    )?;
+    if host_backup.server_was_loaded {
+        wait_for_service_health(
+            &host_backup.server_descriptor,
+            paths.port,
+            &paths.service_label,
+        )?;
+    }
+    for (label, loaded, present) in [
+        (
+            launchd.link_prod_label.as_str(),
+            launchd.link_loaded,
+            host_backup.link_prod_plist.is_some(),
+        ),
+        (
+            launchd.legacy_link_label.as_str(),
+            launchd.legacy_link_loaded,
+            host_backup.legacy_link_plist.is_some(),
+        ),
+        (
+            launchd.supervisor_label.as_str(),
+            launchd.supervisor_loaded,
+            host_backup.supervisor_plist.is_some(),
+        ),
+    ] {
+        if loaded != Some(false) || present {
+            return Err(format!(
+                "sidecar {label} reappeared in single-host mode; reverse migration refuses foreign ownership"
+            ));
+        }
+    }
+    for file_name in ["runtime-control-prod.json", "runtime-status-prod.json"] {
+        if read_optional_bounded(&paths.config_dir.join(file_name), 256 * 1024)?.is_some() {
+            return Err(format!(
+                "{file_name} remains in single-host mode; resolve post-commit cleanup before reverse"
+            ));
+        }
+    }
+    verify_broker_compatibility_unchanged(paths, &forward_inventory)?;
+    if let Some(expected_device) = forward_inventory.link_prod_plist.device_id.as_deref() {
+        let configured = load_read_only_config(paths).and_then(|config| config.edge_device_id);
+        if configured.as_deref() != Some(expected_device) {
+            return Err(
+                "enrollment changed since forward cutover; refusing to restore a stale split Link"
+                    .to_owned(),
+            );
+        }
+    }
+    let tcc_before = tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, false);
+    phase_durations_ms.insert("reverse_preflight".to_owned(), elapsed_ms(phase_start));
+
+    let opened =
+        executor::open_macos_reverse(&lease, &target_generation, current_generation.clone())?;
+    let migration_id = opened.journal.migration_id.clone();
+    executor::begin_step(
+        &paths.config_dir,
+        &lease,
+        &migration_id,
+        MigrationStepKind::Inventory,
+        None,
+        now_ms_u64(),
+    )?;
+    executor::complete_step(
+        &paths.config_dir,
+        &lease,
+        &migration_id,
+        MigrationStepKind::Inventory,
+        Some(format!("forward_migration={forward_id}")),
+        now_ms_u64(),
+    )?;
+    executor::begin_step(
+        &paths.config_dir,
+        &lease,
+        &migration_id,
+        MigrationStepKind::StageGeneration,
+        None,
+        now_ms_u64(),
+    )?;
+    executor::complete_step(
+        &paths.config_dir,
+        &lease,
+        &migration_id,
+        MigrationStepKind::StageGeneration,
+        Some(format!("validated_generation={target_generation}")),
+        now_ms_u64(),
+    )?;
+    executor::begin_step(
+        &paths.config_dir,
+        &lease,
+        &migration_id,
+        MigrationStepKind::StageHostService,
+        None,
+        now_ms_u64(),
+    )?;
+    let host_server_backup = backup_bytes(paths, "reverse-host", &host_backup.server_plist)?;
+    executor::record_rollback_backups(
+        &paths.config_dir,
+        &lease,
+        &migration_id,
+        Some(host_server_backup),
+        None,
+        None,
+        now_ms_u64(),
+    )?;
+    executor::complete_step(
+        &paths.config_dir,
+        &lease,
+        &migration_id,
+        MigrationStepKind::StageHostService,
+        Some("single_host_recovery_backup_recorded".to_owned()),
+        now_ms_u64(),
+    )?;
+
+    emit_progress("tcc_reauthorization_warning", TCC_REVERSE_WARNING);
+    executor::begin_step(
+        &paths.config_dir,
+        &lease,
+        &migration_id,
+        MigrationStepKind::VerifyTccAuthorization,
+        None,
+        now_ms_u64(),
+    )?;
+    executor::complete_step(
+        &paths.config_dir,
+        &lease,
+        &migration_id,
+        MigrationStepKind::VerifyTccAuthorization,
+        Some("reverse_tcc_reauthorization_warning_recorded".to_owned()),
+        now_ms_u64(),
+    )?;
+
+    let cutover_start = Instant::now();
+    executor::begin_step(
+        &paths.config_dir,
+        &lease,
+        &migration_id,
+        MigrationStepKind::CutoverServices,
+        Some("single_host_recovery_backup".to_owned()),
+        now_ms_u64(),
+    )?;
+    let reverse_result: Result<(Option<u64>, crate::tcc_auth::RuntimeTccAuthSnapshot), String> =
+        (|| {
+            let mut host_pid = None;
+            if host_backup.server_was_loaded
+                || launchd_label_loaded_state(&paths.service_label) == Some(true)
+            {
+                host_pid = stop_launchd_job_and_wait(&paths.service_label)?;
+            }
+            emit_progress("single_host_stopped", &paths.service_label);
+            restore_topology_backup(paths, &launchd, &split_backup)?;
+            emit_progress("split_topology_started", &launchd.link_prod_label);
+            check_injected_failure(inject, FailureCheckpoint::ReverseAfterSplitLinkStart)?;
+            executor::complete_step(
+                &paths.config_dir,
+                &lease,
+                &migration_id,
+                MigrationStepKind::CutoverServices,
+                Some("split_topology_started".to_owned()),
+                now_ms_u64(),
+            )?;
+            executor::begin_step(
+                &paths.config_dir,
+                &lease,
+                &migration_id,
+                MigrationStepKind::VerifyPostCutover,
+                Some("verify_split_topology".to_owned()),
+                now_ms_u64(),
+            )?;
+            verify_topology_matches_backup(paths, &launchd, &split_backup)?;
+            if split_backup.server_was_loaded
+                && !mcp_discover_once(&split_backup.server_descriptor, paths.port)
+            {
+                return Err("restored split MCP discover probe failed".to_owned());
+            }
+            let tcc_after = tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, false);
+            if !tcc_after.ready {
+                emit_progress("authorization_required", TCC_REAUTH_NEXT_STEP);
+            }
+            executor::complete_step(
+                &paths.config_dir,
+                &lease,
+                &migration_id,
+                MigrationStepKind::VerifyPostCutover,
+                Some(format!(
+                    "split_topology_verified;tcc_state={}",
+                    tcc_after.authorization_state.as_str()
+                )),
+                now_ms_u64(),
+            )?;
+            Ok((host_pid, tcc_after))
+        })();
+
+    let (host_pid, tcc_after) = match reverse_result {
+        Ok(ok) => {
+            phase_durations_ms.insert(
+                "reverse_cutover_and_commit".to_owned(),
+                elapsed_ms(cutover_start),
+            );
+            ok
+        }
+        Err(error) => {
+            let recovery = recover_failed_reverse(
+                paths,
+                &lease,
+                &migration_id,
+                &launchd,
+                &host_backup,
+                &error,
+            );
+            write_reverse_failure_evidence(
+                paths,
+                &migration_id,
+                &forward_id,
+                &error,
+                &recovery,
+                &phase_durations_ms,
+            );
+            return match recovery {
+                Ok(()) => Err(format!(
+                    "reverse migration failed before commit and restored exact single-host state: {error}"
+                )),
+                Err(recovery_error) => Err(format!(
+                    "reverse migration failed ({error}) and single-host recovery also failed: {recovery_error}"
+                )),
+            };
+        }
+    };
+
+    phase_durations_ms.insert("total".to_owned(), elapsed_ms(total_start));
+    let plist_hashes_after = collect_plist_hashes_after(paths, &launchd);
+    let byte_identical = plist_hashes_after == split_backup.plist_hashes_before;
+    let evidence = json!({
+        "schema_version": 1,
+        "migration_id": migration_id,
+        "forward_migration_id": forward_id,
+        "mode": "post_commit_reverse",
+        "state": "committed",
+        "cutover_committed": true,
+        "explicit_operator_intent": "herdr-mcp host migrate --restore-split",
+        "stopped_single_host_pid": host_pid,
+        "active_generation": target_generation,
+        "previous_single_host_generation": current_generation,
+        "broker_retirement_state": BROKER_RETENTION_STATE,
+        "byte_identical_plists": byte_identical,
+        "split_plist_hashes_expected": split_backup.plist_hashes_before,
+        "plist_hashes_after": plist_hashes_after,
+        "tcc_reauthorization_warning": TCC_REVERSE_WARNING,
+        "tcc_before": redacted_tcc_evidence(&tcc_before),
+        "tcc_after": redacted_tcc_evidence(&tcc_after),
+        "tcc_reauthorization_required_after": !tcc_after.ready,
+        "production_drill_checklist": reverse_evidence_checklist(),
+        "phase_durations_ms": phase_durations_ms,
+    });
+    let evidence_path = write_evidence(paths, &migration_id, &evidence)?;
+    emit_progress(
+        "reverse_evidence_available",
+        &format!("evidence={}", evidence_path.display()),
+    );
+    print_json(&json!({
+        "ok": true,
+        "mode": "post_commit_reverse",
+        "migration_id": migration_id,
+        "forward_migration_id": forward_id,
+        "cutover_committed": true,
+        "active_generation": target_generation,
+        "byte_identical_plists": byte_identical,
+        "tcc_authorization_state": tcc_after.authorization_state,
+        "tcc_reauthorization_required_after": !tcc_after.ready,
+        "evidence_path": evidence_path.to_string_lossy(),
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::host::tests::{FakeEdgeSessions, spawn_counted_fake_edge};
     use crate::link::handover::LegacyLinkHandoverProbe;
-    use crate::single_host::{MigrationJournalState, MigrationStepStatus};
+    use crate::single_host::{HostOwnerMode, MigrationJournalState, MigrationStepStatus};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
@@ -1283,6 +2027,16 @@ mod tests {
         current_target: PathBuf,
         control_prod: Vec<u8>,
         status_prod: Vec<u8>,
+        broker_bin: Vec<u8>,
+        broker_meta: Vec<u8>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct SingleHostSnapshot {
+        server_plist: Vec<u8>,
+        current_target: PathBuf,
+        control_base: Option<Vec<u8>>,
+        status_base: Option<Vec<u8>>,
         broker_bin: Vec<u8>,
         broker_meta: Vec<u8>,
     }
@@ -1707,6 +2461,35 @@ mod tests {
                 broker_meta: fs::read(&self.broker_meta).unwrap(),
             }
         }
+
+        fn snapshot_single_host_bytes(&self) -> SingleHostSnapshot {
+            SingleHostSnapshot {
+                server_plist: fs::read(&self.paths.plist).unwrap(),
+                current_target: current_target(&self.paths).unwrap().unwrap(),
+                control_base: fs::read(self.config.join("runtime-control.json")).ok(),
+                status_base: fs::read(self.config.join("runtime-status.json")).ok(),
+                broker_bin: fs::read(&self.broker_bin).unwrap(),
+                broker_meta: fs::read(&self.broker_meta).unwrap(),
+            }
+        }
+    }
+
+    fn persisted_journals(config: &Path) -> Vec<migration_journal::PersistedMigrationJournal> {
+        let mut journals = Vec::new();
+        for entry in fs::read_dir(config.join("migration")).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("migration-journal-") && name.ends_with(".json") {
+                journals.push(
+                    migration_journal::PersistedMigrationJournal::parse_and_validate(
+                        &fs::read(entry.path()).unwrap(),
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+        journals
     }
 
     #[test]
@@ -1997,5 +2780,192 @@ mod tests {
         assert!(committed.cutover_committed);
         assert!(!committed.rollback.legacy_four_process_restore_allowed);
         assert_eq!(fx.edge.max_live.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn user_reverses_committed_single_host_to_split_only_with_restore_split_intent() {
+        let Some(fx) = IsolatedFourProcessFixture::new("reverse") else {
+            return;
+        };
+        let original = fx.snapshot_bytes();
+
+        let premature = fx.run_cli(&["host", "migrate", "--restore-split"]);
+        assert!(!premature.status.success());
+        assert!(
+            String::from_utf8_lossy(&premature.stderr)
+                .contains("no committed macOS split-to-single-host migration")
+        );
+        assert_eq!(fx.snapshot_bytes(), original);
+
+        execute_host_migration(&fx.paths, true, None).unwrap();
+        let host_server = fs::read(&fx.paths.plist).unwrap();
+        assert_eq!(
+            describe_service(Some(&host_server), &fx.paths)
+                .unwrap()
+                .layout,
+            Some(ServiceLayout::SingleHostV1)
+        );
+        let forward_id = migration_journal::inspect_resume_state(&fx.config)
+            .journal
+            .unwrap()
+            .journal
+            .migration_id;
+
+        // A committed forward migration remains irreversible through the ordinary
+        // forward command; only the separate explicit reverse spelling may proceed.
+        let ordinary = fx.run_cli(&["host", "migrate", "--execute", "--force"]);
+        assert!(!ordinary.status.success());
+
+        let output = fx.run_cli(&["host", "migrate", "--restore-split"]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "reverse failed: {stderr}
+{stdout}"
+        );
+        assert!(stderr.contains("TCC identity boundary"));
+        let parsed: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["mode"], "post_commit_reverse");
+        assert_eq!(parsed["forward_migration_id"], json!(forward_id));
+        assert_eq!(parsed["cutover_committed"], true);
+        assert_eq!(parsed["byte_identical_plists"], true);
+
+        assert_eq!(fx.snapshot_bytes(), original);
+        assert!(launchd_service_pid(&fx.paths.service_label).is_some());
+        assert!(launchd_service_pid(&fx.link_prod_label).is_some());
+        assert!(launchd_service_pid(&fx.supervisor_label).is_some());
+        assert_eq!(launchd_label_loaded_state(&fx.link_prod_label), Some(true));
+        assert_eq!(launchd_label_loaded_state(&fx.supervisor_label), Some(true));
+        let split_desc = describe_service(Some(&original.server_plist), &fx.paths).unwrap();
+        assert!(mcp_discover_once(&split_desc, fx.paths.port));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && fx.edge.live.load(Ordering::SeqCst) < 1 {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(fx.edge.live.load(Ordering::SeqCst), 1);
+        assert_eq!(fx.edge.max_live.load(Ordering::SeqCst), 1);
+
+        let reverse_id = parsed["migration_id"].as_str().unwrap();
+        let reverse_journal = persisted_journals(&fx.config)
+            .into_iter()
+            .find(|persisted| persisted.journal.migration_id == reverse_id)
+            .unwrap()
+            .journal;
+        assert_eq!(reverse_journal.state, MigrationJournalState::Committed);
+        assert_eq!(reverse_journal.from_mode, HostOwnerMode::SingleHost);
+        assert_eq!(reverse_journal.to_mode, HostOwnerMode::SeparateLaunchAgents);
+        assert!(reverse_journal.cutover_committed);
+        assert!(!reverse_journal.rollback.legacy_four_process_restore_allowed);
+
+        let evidence_path = PathBuf::from(parsed["evidence_path"].as_str().unwrap());
+        let evidence_text = fs::read_to_string(&evidence_path).unwrap();
+        assert!(!evidence_text.contains("isolated-link-token"));
+        assert!(!evidence_text.contains("/Users/"));
+        assert!(!evidence_text.contains(&fx.paths.home.to_string_lossy().into_owned()));
+        assert!(!evidence_text.contains(&fx.config.to_string_lossy().into_owned()));
+        for forbidden in [
+            "HERDR_MCP_TOKEN",
+            "HERDR_LINK_TOKEN",
+            "token",
+            "credential",
+            "secret",
+        ] {
+            assert!(
+                !evidence_text
+                    .to_lowercase()
+                    .contains(&forbidden.to_lowercase()),
+                "reverse evidence must not mention {forbidden}"
+            );
+        }
+        let evidence: Value = serde_json::from_str(&evidence_text).unwrap();
+        assert_eq!(evidence["broker_retirement_state"], BROKER_RETENTION_STATE);
+        assert_eq!(evidence["byte_identical_plists"], true);
+        assert!(
+            evidence["production_drill_checklist"]
+                .as_array()
+                .unwrap()
+                .len()
+                >= 5
+        );
+        assert!(
+            evidence["tcc_reauthorization_warning"]
+                .as_str()
+                .unwrap()
+                .contains("TCC identity boundary")
+        );
+    }
+
+    #[test]
+    fn failed_reverse_after_split_link_start_restores_single_host_exactly() {
+        let Some(fx) = IsolatedFourProcessFixture::new("reverse-failure") else {
+            return;
+        };
+        execute_host_migration(&fx.paths, true, None).unwrap();
+        let host_before = fx.snapshot_single_host_bytes();
+
+        let err = execute_reverse_migration(
+            &fx.paths,
+            Some(FailureCheckpoint::ReverseAfterSplitLinkStart),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("restored exact single-host state"),
+            "unexpected reverse failure: {err}"
+        );
+        assert!(err.contains(FailureCheckpoint::ReverseAfterSplitLinkStart.label()));
+
+        assert_eq!(fx.snapshot_single_host_bytes(), host_before);
+        assert!(!fx.link_prod_plist.exists());
+        assert!(!fx.supervisor_plist.exists());
+        assert!(!fx.control_prod.exists());
+        assert!(!fx.status_prod.exists());
+        assert_eq!(launchd_label_loaded_state(&fx.link_prod_label), Some(false));
+        assert_eq!(
+            launchd_label_loaded_state(&fx.supervisor_label),
+            Some(false)
+        );
+        assert!(launchd_service_pid(&fx.paths.service_label).is_some());
+        let host_desc = describe_service(Some(&host_before.server_plist), &fx.paths).unwrap();
+        assert_eq!(host_desc.layout, Some(ServiceLayout::SingleHostV1));
+        assert!(mcp_discover_once(&host_desc, fx.paths.port));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && fx.edge.live.load(Ordering::SeqCst) < 1 {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(fx.edge.live.load(Ordering::SeqCst), 1);
+        assert_eq!(fx.edge.max_live.load(Ordering::SeqCst), 1);
+
+        let reverse_journal = persisted_journals(&fx.config)
+            .into_iter()
+            .find(|persisted| {
+                persisted.journal.from_mode == HostOwnerMode::SingleHost
+                    && persisted.journal.to_mode == HostOwnerMode::SeparateLaunchAgents
+            })
+            .unwrap()
+            .journal;
+        assert_eq!(reverse_journal.state, MigrationJournalState::RolledBack);
+        assert!(!reverse_journal.cutover_committed);
+
+        let reverse_evidence = fs::read_dir(fx.config.join("migration"))
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.unwrap().path();
+                let name = path.file_name()?.to_string_lossy();
+                if name.starts_with("evidence-") {
+                    let text = fs::read_to_string(&path).ok()?;
+                    let value: Value = serde_json::from_str(&text).ok()?;
+                    (value["mode"] == "post_commit_reverse").then_some((text, value))
+                } else {
+                    None
+                }
+            })
+            .next()
+            .unwrap();
+        assert_eq!(reverse_evidence.1["state"], "rolled_back");
+        assert_eq!(reverse_evidence.1["single_host_restore_succeeded"], true);
+        assert!(!reverse_evidence.0.contains("isolated-link-token"));
+        assert!(!reverse_evidence.0.contains("/Users/"));
     }
 }

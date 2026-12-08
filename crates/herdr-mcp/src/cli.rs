@@ -105,8 +105,14 @@ pub enum NetworkCommand {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum HostCommand {
-    Run { port: u16 },
-    Migrate { execute: bool, force_tcc: bool },
+    Run {
+        port: u16,
+    },
+    Migrate {
+        execute: bool,
+        force_tcc: bool,
+        restore_split: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3227,7 +3233,7 @@ fn parse_candidate(args: &[String]) -> Result<Command, String> {
 fn parse_host(args: &[String]) -> Result<Command, String> {
     let Some((subcommand, rest)) = args.split_first() else {
         return Err(
-            "usage: herdr-mcp host <run [--port 8873] | migrate [--dry-run | --execute [--force]]>"
+            "usage: herdr-mcp host <run [--port 8873] | migrate [--dry-run | --execute [--force] | --restore-split]>"
                 .to_owned(),
         );
     };
@@ -3257,13 +3263,21 @@ fn parse_host(args: &[String]) -> Result<Command, String> {
             let mut dry_run = false;
             let mut execute = false;
             let mut force_tcc = false;
+            let mut restore_split = false;
             for arg in rest {
                 match arg.as_str() {
                     "--dry-run" => dry_run = true,
                     "--execute" => execute = true,
                     "--force" => force_tcc = true,
+                    "--restore-split" => restore_split = true,
                     value => return Err(format!("unknown host migrate argument '{value}'")),
                 }
+            }
+            if restore_split && (dry_run || execute || force_tcc) {
+                return Err(
+                    "host migrate --restore-split cannot be combined with --dry-run, --execute, or --force"
+                        .to_owned(),
+                );
             }
             if dry_run && (execute || force_tcc) {
                 return Err(
@@ -3274,7 +3288,11 @@ fn parse_host(args: &[String]) -> Result<Command, String> {
             if force_tcc && !execute {
                 return Err("host migrate --force requires --execute".to_owned());
             }
-            Ok(Command::Host(HostCommand::Migrate { execute, force_tcc }))
+            Ok(Command::Host(HostCommand::Migrate {
+                execute,
+                force_tcc,
+                restore_split,
+            }))
         }
         other => Err(format!(
             "unknown host subcommand '{other}' (expected: run, migrate)"
@@ -6973,6 +6991,7 @@ mod tests {
             Command::Host(HostCommand::Migrate {
                 execute: false,
                 force_tcc: false,
+                restore_split: false,
             })
         );
         assert_eq!(
@@ -6982,6 +7001,7 @@ mod tests {
             Command::Host(HostCommand::Migrate {
                 execute: false,
                 force_tcc: false,
+                restore_split: false,
             })
         );
         assert_eq!(
@@ -6991,6 +7011,7 @@ mod tests {
             Command::Host(HostCommand::Migrate {
                 execute: true,
                 force_tcc: false,
+                restore_split: false,
             })
         );
         assert_eq!(
@@ -7000,9 +7021,21 @@ mod tests {
             Command::Host(HostCommand::Migrate {
                 execute: true,
                 force_tcc: true,
+                restore_split: false,
+            })
+        );
+        assert_eq!(
+            parse(args(&["host", "migrate", "--restore-split"]))
+                .unwrap()
+                .command,
+            Command::Host(HostCommand::Migrate {
+                execute: false,
+                force_tcc: false,
+                restore_split: true,
             })
         );
         assert!(parse(args(&["host", "migrate", "--dry-run", "--execute"])).is_err());
+        assert!(parse(args(&["host", "migrate", "--restore-split", "--execute"])).is_err());
         assert!(parse(args(&["host", "migrate", "--force"])).is_err());
         assert!(parse(args(&["host", "migrate", "--unknown"])).is_err());
     }
