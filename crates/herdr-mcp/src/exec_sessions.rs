@@ -3354,6 +3354,36 @@ mod tests {
         panic!("did not observe running progress");
     }
 
+    /// Diagnostic state of one live session for timeout-failure messages:
+    /// pid, backend kind, output-reader count, and the child's `try_wait`
+    /// result. Pure observation — nothing is killed or reaped here.
+    fn session_diagnostic(registry: &ExecRegistry, session_id: &str) -> String {
+        registry
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|session| {
+                let pid = session.pid;
+                match &session.backend {
+                    SessionBackend::Native {
+                        child,
+                        output_readers,
+                    } => {
+                        let try_wait = child.lock().unwrap().try_wait();
+                        format!(
+                            "pid={pid:?} backend=native readers={} try_wait={try_wait:?}",
+                            output_readers.load(Ordering::SeqCst)
+                        )
+                    }
+                    SessionBackend::Pane { .. } => format!("pid={pid:?} backend=pane"),
+                    SessionBackend::Completed => format!("pid={pid:?} backend=completed"),
+                }
+            })
+            .unwrap_or_else(|| "session absent from registry".to_owned())
+    }
+
     #[test]
     fn read_reaps_completed_session_without_monitor_thread() {
         let registry = registry();
@@ -3438,10 +3468,17 @@ mod tests {
             }
             _ => "non-native".to_owned(),
         };
-        let proc_exists = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
-        let stat_line = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        #[cfg(unix)]
+        let process_state = {
+            let proc_exists = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+            let stat_line =
+                std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            format!("proc_exists={proc_exists} proc_stat={stat_line:?}")
+        };
+        #[cfg(windows)]
+        let process_state = "proc probe unsupported on windows".to_owned();
         panic!(
-            "read did not reap completed session without monitor thread; pid={pid} readers={readers} {child_state} proc_exists={proc_exists} proc_stat={stat_line:?}"
+            "read did not reap completed session without monitor thread; pid={pid} readers={readers} {child_state} {process_state}"
         );
     }
 
@@ -3451,14 +3488,16 @@ mod tests {
         let started = registry.start(&session_cwd(), "sleep 30").unwrap();
         let id = started["session_id"].as_str().unwrap().to_owned();
         assert_eq!(registry.kill(&id)["killed"], true);
+        let mut last_view = Value::Null;
         for _ in 0..750 {
-            let view = registry.read(&id, "both", 0, 64);
-            if view["running"] == false {
+            last_view = registry.read(&id, "both", 0, 64);
+            if last_view["running"] == false {
                 return;
             }
             thread::sleep(Duration::from_millis(20));
         }
-        panic!("killed session did not close");
+        let session_state = session_diagnostic(&registry, &id);
+        panic!("killed session did not close; {session_state} last_view={last_view}");
     }
 
     #[test]
@@ -5112,15 +5151,20 @@ mod tests {
         let started = registry.start(&cwd, "printf native-saved").unwrap();
         let session_id = started["session_id"].as_str().unwrap().to_owned();
         let mut completed = false;
+        let mut last_view = Value::Null;
         for _ in 0..750 {
-            let view = registry.read(&session_id, "stdout", 0, 64);
-            if view["phase"] == "completed" {
+            last_view = registry.read(&session_id, "stdout", 0, 64);
+            if last_view["phase"] == "completed" {
                 completed = true;
                 break;
             }
             thread::sleep(Duration::from_millis(20));
         }
-        assert!(completed, "the native command must finish before restart");
+        let session_state = session_diagnostic(&registry, &session_id);
+        assert!(
+            completed,
+            "the native command must finish before restart; {session_state} last_view={last_view}"
+        );
         // `read` reports `completed` as soon as the monitor thread publishes the
         // in-memory close, which happens before `persist_closed_evidence`
         // commits the spool on that same thread. Removing the fixture while the

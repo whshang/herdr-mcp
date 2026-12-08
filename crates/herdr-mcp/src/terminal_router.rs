@@ -13114,28 +13114,31 @@ mod tests {
         );
         assert_eq!(submit_ok["ok"], json!(true), "{submit_ok}");
         assert_eq!(submit_ok["delivery_state"], json!("delivered"));
-        // After Enter, `cat` echoes a second copy of the line.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // After Enter, `cat` echoes a second copy of the line. Same bounded
+        // backoff as `b7_poll_pane_contains`: every read spawns tmux CLI
+        // processes, and a yield-level poll loop multiplies into a fork/exec
+        // storm that degrades the tmux servers under test.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut interval = Duration::from_millis(10);
         let mut echoed_count = 0usize;
+        let mut last_text = String::new();
         while Instant::now() < deadline {
             let read = terminal_namespace_call(
                 Some(&admitted),
                 TERMINAL_READ_METHOD,
                 &json!({"terminal_ref": terminal_ref, "source": "visible"}),
             );
-            echoed_count = read["text"]
-                .as_str()
-                .unwrap_or_default()
-                .matches(literal_payload)
-                .count();
+            last_text = read["text"].as_str().unwrap_or_default().to_owned();
+            echoed_count = last_text.matches(literal_payload).count();
             if echoed_count >= 2 {
                 break;
             }
-            std::thread::yield_now();
+            thread::sleep(interval);
+            interval = (interval * 2).min(Duration::from_millis(100));
         }
         assert!(
             echoed_count >= 2,
-            "explicit Enter key should flush cat echo (saw {echoed_count} copies)"
+            "explicit Enter key should flush cat echo (saw {echoed_count} copies); last pane text: {last_text:?}"
         );
 
         // 4. Cross-socket isolation: same `%N` on sock-b has no creation receipt -> refused.

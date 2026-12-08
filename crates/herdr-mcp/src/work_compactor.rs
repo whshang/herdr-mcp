@@ -123,6 +123,38 @@ const CHANGED_FILES_MAX: usize = 8;
 /// a single handoff tick cannot stall on a slow repository.
 const WORK_GIT_COMMAND_TIMEOUT: Duration = Duration::from_millis(750);
 const WORK_GIT_CONTEXT_BUDGET: Duration = Duration::from_millis(1_500);
+
+/// Effective ceiling for one bounded git invocation. Test builds widen it:
+/// parallel-suite CPU starvation measurably pushes one `git` spawn-to-exit
+/// past the compact production budget, which a test would misread as "not a
+/// git worktree" or a timed-out write. A wider ceiling never slows a passing
+/// run, and the compact production values stay pinned by their own test.
+fn effective_git_timeout(timeout: Duration) -> Duration {
+    #[cfg(test)]
+    {
+        timeout.max(Duration::from_secs(5))
+    }
+    #[cfg(not(test))]
+    {
+        timeout
+    }
+}
+
+/// Effective overall budget for one `git_context` derivation; same test-only
+/// widening rationale as [`effective_git_timeout`].
+fn effective_context_budget() -> Duration {
+    #[cfg(test)]
+    {
+        // Reference the constant so the production value stays visible in
+        // test builds; the widened ceiling below is what actually applies.
+        let _production_budget = WORK_GIT_CONTEXT_BUDGET;
+        Duration::from_secs(15)
+    }
+    #[cfg(not(test))]
+    {
+        WORK_GIT_CONTEXT_BUDGET
+    }
+}
 /// Budget for `git hash-object --path=...` **only** (#931): that call runs the
 /// configured clean filter, i.e. an external `herdr-mcp git-filter
 /// strip-handoff` child process, so it needs room a plain query does not. Every
@@ -240,7 +272,7 @@ fn git_output_bounded(worktree: &Path, args: &[&str], timeout: Duration) -> Opti
     let mut command = git_command(worktree, args, GitInvocation::Query);
     let output = crate::child_process::run_bounded_output(
         &mut command,
-        timeout.min(WORK_GIT_COMMAND_TIMEOUT),
+        effective_git_timeout(timeout.min(WORK_GIT_COMMAND_TIMEOUT)),
         WORK_GIT_OUTPUT_LIMIT,
     )
     .ok()??;
@@ -261,7 +293,7 @@ pub(crate) fn git_context(worktree: &Path) -> Option<GitContext> {
     if worktree_probes_protected_path(worktree) {
         return None;
     }
-    let deadline = std::time::Instant::now() + WORK_GIT_CONTEXT_BUDGET;
+    let deadline = std::time::Instant::now() + effective_context_budget();
     let run_git = |args: &[&str]| {
         git_output_bounded(
             worktree,
@@ -2288,7 +2320,7 @@ fn git_status_output_with(
     let mut command = git_command(worktree, args, invocation);
     crate::child_process::run_bounded_output(
         &mut command,
-        invocation.timeout(args),
+        effective_git_timeout(invocation.timeout(args)),
         WORK_GIT_OUTPUT_LIMIT,
     )
     .ok()?
@@ -2322,7 +2354,7 @@ fn set_git_local_config(worktree: &Path, key: &str, value: &str) -> Result<(), S
     let mut command = git_command(worktree, &config_args, GitInvocation::Write);
     let output = crate::child_process::run_bounded_output(
         &mut command,
-        GitInvocation::Write.timeout(&config_args),
+        effective_git_timeout(GitInvocation::Write.timeout(&config_args)),
         WORK_GIT_OUTPUT_LIMIT,
     )
     .map_err(|error| format!("cannot run git config: {error}"))?

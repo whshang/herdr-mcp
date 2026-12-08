@@ -1029,16 +1029,24 @@ mod tests {
                 }
             });
             let mut bound_port = None;
-            wait_until(|| {
-                assert!(
-                    child.try_wait().unwrap().is_none(),
-                    "isolated host exited during startup"
-                );
-                if bound_port.is_none() {
-                    bound_port = port_rx.try_recv().ok();
-                }
-                bound_port.is_some()
-            });
+            let child_id = child.id();
+            wait_until(
+                || {
+                    format!(
+                        "waiting for host port announcement; host pid={child_id} (exit asserted inside poll)"
+                    )
+                },
+                || {
+                    assert!(
+                        child.try_wait().unwrap().is_none(),
+                        "isolated host exited during startup"
+                    );
+                    if bound_port.is_none() {
+                        bound_port = port_rx.try_recv().ok();
+                    }
+                    bound_port.is_some()
+                },
+            );
             let port = bound_port.expect("deadline above guarantees a port");
             let mut candidate = Self {
                 child,
@@ -1049,16 +1057,25 @@ mod tests {
                 .timeout(Duration::from_millis(400))
                 .build()
                 .unwrap();
-            wait_until(|| {
-                assert!(
-                    candidate.child.try_wait().unwrap().is_none(),
-                    "isolated host exited during startup"
-                );
-                client
-                    .get(format!("{}/health", candidate.url))
-                    .send()
-                    .is_ok_and(|response| response.status().is_success())
-            });
+            let host_pid = candidate.child.id();
+            wait_until(
+                || {
+                    format!(
+                        "waiting for /health; host pid={host_pid} url={} (exit asserted inside poll)",
+                        candidate.url
+                    )
+                },
+                || {
+                    assert!(
+                        candidate.child.try_wait().unwrap().is_none(),
+                        "isolated host exited during startup"
+                    );
+                    client
+                        .get(format!("{}/health", candidate.url))
+                        .send()
+                        .is_ok_and(|response| response.status().is_success())
+                },
+            );
             candidate
         }
 
@@ -1096,7 +1113,16 @@ mod tests {
                 unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) },
                 0
             );
-            wait_until(|| self.child.try_wait().unwrap().is_some());
+            let pid = self.child.id();
+            wait_until(
+                || {
+                    format!(
+                        "host pid={pid} url={} still running after SIGTERM",
+                        self.url
+                    )
+                },
+                || self.child.try_wait().unwrap().is_some(),
+            );
             assert!(self.child.wait().unwrap().success());
         }
     }
@@ -1120,14 +1146,22 @@ mod tests {
         }
     }
 
-    fn wait_until(mut predicate: impl FnMut() -> bool) {
+    /// Poll `predicate` until it holds. On deadline the panic carries the
+    /// caller-supplied diagnostics (host port, child process state, last
+    /// observation) so a load-induced timeout is diagnosable from the failure
+    /// message alone.
+    fn wait_until(mut diagnostics: impl FnMut() -> String, mut predicate: impl FnMut() -> bool) {
         // Generous ceiling, not a responsiveness assertion: the predicate
         // completes as soon as the observation arrives. The window only has
         // to absorb spawn/exec scheduling latency, which parallel-suite CPU
         // starvation measurably pushes past the old 5s budget.
         let limit = Instant::now() + Duration::from_secs(15);
         while !predicate() {
-            assert!(Instant::now() < limit, "PTY observation deadline exceeded");
+            assert!(
+                Instant::now() < limit,
+                "PTY observation deadline exceeded; {}",
+                diagnostics()
+            );
             thread::sleep(Duration::from_millis(15));
         }
     }
@@ -1185,12 +1219,17 @@ mod tests {
             false,
         );
         assert_eq!(submit["delivery_state"], "delivered", "{submit}");
-        wait_until(|| {
-            let result = host.call("read", target.clone(), None, false);
-            let text = result["text"].as_str().unwrap_or_default();
-            assert!(!text.contains("not-output"), "{result}");
-            text.contains("received:hello\n")
-        });
+        let last_read = std::cell::RefCell::new(String::new());
+        wait_until(
+            || format!("host url={} last read: {}", host.url, last_read.borrow()),
+            || {
+                let result = host.call("read", target.clone(), None, false);
+                let text = result["text"].as_str().unwrap_or_default().to_owned();
+                *last_read.borrow_mut() = result.to_string();
+                assert!(!text.contains("not-output"), "{result}");
+                text.contains("received:hello\n")
+            },
+        );
         let found = host.call("search", json!({"terminal_ref":target["terminal_ref"], "query":"RECEIVED:HELLO", "case_sensitive":false}), None, false);
         assert_eq!(found["match_count"], 1, "{found}");
         let killed = host.call("kill", target.clone(), Some("pty-kill"), false);
@@ -1199,10 +1238,19 @@ mod tests {
         let cleanup_request = json!({"backend_instance":"pty", "cwd":root, "argv":["/bin/sh", "-c", "printf '%s\\n' \"$$\" > cleanup.pid; exec /bin/sleep 60"]});
         let cleanup = host.call("run", cleanup_request, Some("pty-cleanup"), false);
         assert_eq!(cleanup["delivery_state"], "delivered", "{cleanup}");
-        wait_until(|| {
-            std::fs::read_to_string(root.join("cleanup.pid"))
-                .is_ok_and(|pid| pid.trim().parse::<libc::pid_t>().is_ok())
-        });
+        wait_until(
+            || {
+                format!(
+                    "host url={} cleanup.pid content: {:?}",
+                    host.url,
+                    std::fs::read_to_string(root.join("cleanup.pid"))
+                )
+            },
+            || {
+                std::fs::read_to_string(root.join("cleanup.pid"))
+                    .is_ok_and(|pid| pid.trim().parse::<libc::pid_t>().is_ok())
+            },
+        );
         let pid: libc::pid_t = std::fs::read_to_string(root.join("cleanup.pid"))?
             .trim()
             .parse()
@@ -1441,14 +1489,21 @@ mod tests {
         );
         assert_eq!(flooded["delivery_state"], "delivered", "{flooded}");
         let flood_target = json!({"terminal_ref":flooded["terminal_ref"]});
-        wait_until(|| {
-            host.call(
-                "read",
-                json!({"terminal_ref":flood_target["terminal_ref"], "lines":2000, "max_bytes":262144}),
-                None,
-                false,
-            )["truncated"] == true
-        });
+        let last_read = std::cell::RefCell::new(String::new());
+        wait_until(
+            || format!("host url={} last read: {}", host.url, last_read.borrow()),
+            || {
+                let result = host.call(
+                    "read",
+                    json!({"terminal_ref":flood_target["terminal_ref"], "lines":2000, "max_bytes":262144}),
+                    None,
+                    false,
+                );
+                let truncated = result["truncated"] == true;
+                *last_read.borrow_mut() = result.to_string();
+                truncated
+            },
+        );
         let gapped = host.call("events", flood_target, None, false);
         assert_eq!(gapped["ok"], true, "{gapped}");
         assert_eq!(gapped["observation_gap"], true, "{gapped}");

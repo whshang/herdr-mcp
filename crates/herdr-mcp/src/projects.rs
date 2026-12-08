@@ -8,15 +8,24 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(not(test))]
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_millis(750);
+/// Test builds keep the production ceiling in shape only: parallel-suite CPU
+/// starvation measurably pushes one `git status` spawn-to-exit past 750 ms,
+/// and a timed-out probe reads as a clean tree. The wider bound never slows a
+/// passing run — it is a ceiling, not a delay.
+#[cfg(test)]
+const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const GIT_OUTPUT_LIMIT: usize = 1024 * 1024;
 const GIT_STATUS_CACHE_TTL: Duration = Duration::from_millis(250);
 /// Upper bound a waiter spends on another thread's probe before treating the
 /// probe as dead and becoming the next prober itself. Keeps a panicked or
-/// wedged probe from stranding callers on the same root.
-#[cfg(test)]
-const GIT_STATUS_WAIT_TIMEOUT: Duration = Duration::from_millis(50);
-#[cfg(not(test))]
+/// wedged probe from stranding callers on the same root. Tests use the same
+/// production bound by default: scheduler starvation under a parallel test
+/// binary can park a healthy probe far past any tight test-only bound, and a
+/// timed-out waiter silently becomes a second prober, breaking singleflight.
+/// Eviction-path tests opt into a tight per-root bound through
+/// [`set_git_status_wait_timeout`] instead of starving every other test.
 const GIT_STATUS_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
@@ -196,6 +205,52 @@ pub(crate) fn set_git_status_probe_delay(root: &Path, delay: Option<std::time::D
             map.remove(root);
         }
     }
+}
+
+/// Test-only per-root wait bound: a waiter on `root`'s in-flight probe treats
+/// the probe as dead after this long instead of the production bound. The
+/// wedged/evicted-probe tests arm a tight bound for their own fixture root;
+/// every other root keeps the production value so a slow-but-healthy probe
+/// never spawns a parallel replacement probe.
+#[cfg(test)]
+static GIT_STATUS_WAIT_TIMEOUT_MS: OnceLock<Mutex<HashMap<PathBuf, std::time::Duration>>> =
+    OnceLock::new();
+
+/// Override the wait bound for one root; pass `None` to restore the
+/// production default. Tests clear the entry when their interleave ends.
+#[cfg(test)]
+pub(crate) fn set_git_status_wait_timeout(root: &Path, timeout: Option<std::time::Duration>) {
+    let timeouts = GIT_STATUS_WAIT_TIMEOUT_MS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = timeouts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match timeout {
+        Some(value) => {
+            map.insert(root.to_path_buf(), value);
+        }
+        None => {
+            map.remove(root);
+        }
+    }
+}
+
+#[cfg(test)]
+fn git_status_wait_timeout(root: &Path) -> std::time::Duration {
+    GIT_STATUS_WAIT_TIMEOUT_MS
+        .get()
+        .and_then(|timeouts| {
+            timeouts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(root)
+                .copied()
+        })
+        .unwrap_or(GIT_STATUS_WAIT_TIMEOUT)
+}
+
+#[cfg(not(test))]
+fn git_status_wait_timeout(_root: &Path) -> std::time::Duration {
+    GIT_STATUS_WAIT_TIMEOUT
 }
 
 /// Test-only identity sequence: the next calls to `repo_identity_for(root)`
@@ -881,7 +936,7 @@ fn cached_git_status(snapshot: &Value, root: &Path) -> Option<GitStatus> {
             while !*done {
                 let wait = waiter
                     .ready
-                    .wait_timeout(done, GIT_STATUS_WAIT_TIMEOUT)
+                    .wait_timeout(done, git_status_wait_timeout(&key))
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 done = wait.0;
                 if !(wait.1.timed_out() && !*done) {
@@ -1718,6 +1773,10 @@ mod tests {
         );
         invalidate_git_status_cache_for_path(&root);
         reset_git_status_probe_count(&root);
+        // Tight eviction bound for this fixture root only: the orphan marker
+        // must be dropped quickly instead of blocking the test for the full
+        // production bound.
+        set_git_status_wait_timeout(&root, Some(Duration::from_millis(50)));
         // Simulate a probe that died without its cleanup: an orphan marker
         // with no live prober. A waiter must not block on it forever.
         let orphan = Arc::new(GitStatusInFlight {
@@ -1739,6 +1798,7 @@ mod tests {
         assert!(topology.projects[&root].git_status_observed);
         assert!(!topology.projects[&root].dirty);
         assert_eq!(git_status_probe_count(&root), 1);
+        set_git_status_wait_timeout(&root, None);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1761,8 +1821,10 @@ mod tests {
                 .success()
         );
 
-        // T1 probes slowly; the main caller waits past the 50ms test bound,
-        // evicts T1's marker, and becomes the replacement prober.
+        // T1 probes slowly; the second caller waits past the tight eviction
+        // bound armed for this fixture root, evicts T1's marker, and becomes
+        // the replacement prober.
+        set_git_status_wait_timeout(&root, Some(Duration::from_millis(50)));
         reset_git_status_probe_count(&root);
         set_git_status_probe_delay(&root, Some(Duration::from_millis(200)));
         let snapshot = git_snapshot(&root);
@@ -1777,7 +1839,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "probe never ran");
             std::thread::yield_now();
         }
-        // This derive waits on T1, times out at the test bound, evicts the
+        // This derive waits on T1, times out at the armed bound, evicts the
         // marker, and starts its own delayed probe.
         let second = std::thread::spawn({
             let snapshot = snapshot.clone();
@@ -1799,6 +1861,7 @@ mod tests {
         first.join().unwrap();
         second.join().unwrap();
         set_git_status_probe_delay(&root, None);
+        set_git_status_wait_timeout(&root, None);
 
         // Distinguishing evidence: every parked probe captured the CLEAN
         // status before the write, so any dirty result now observable can
