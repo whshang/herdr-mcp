@@ -33,7 +33,7 @@ herdr-mcp install
 herdr-mcp doctor
 ```
 
-`herdr-mcp install` が導入・起動するのは herdr-mcp 本体のみで、ターミナルランタイムの取得・導入・更新・起動は一切行わない。Herdr TUI（`herdr`）、herdr-core（`hc`）、Rex、tmux はすべて任意で、導入するかどうかはユーザーが決める。どれも入れない場合 runtime は `runtime.backend` = `none` で動作し、WebChat、memory、continuity、Edge/デバイス、ローカル MCP はそのまま使え、ペイン・workspace・agent・PTY 系ツールは `terminal_runtime_not_configured` を返す。ユーザーの代わりにターミナルランタイムを導入しない。ペインを使う場合は、ユーザーが Herdr 公式チャネルから Herdr TUI を導入し、`runtime.backend` を `tui` に設定（または herdr-core を明示設定）してから runtime を再起動する。Windows UAT は exact candidate artifact。
+`herdr-mcp install` が導入・起動するのは herdr-mcp 本体のみで、ターミナルランタイムの取得・導入・更新・起動は一切行わない。Herdr TUI（`herdr`）、herdr-core（`hc`）、Rex、tmux はすべて任意で、導入するかどうかはユーザーが決める。どれも入れない場合 runtime は `runtime.backend` = `none` で動作し、WebChat、memory、continuity、Edge/デバイス、`workspace_roots` 上のファイル/Git/exec、ローカル組み込み `pty`（macOS/Linux）はそのまま使え、従来型のペイン・workspace・agent ツール（`herdr_prompt`・`herdr_since`・`herdr_skill`）のみ `terminal_runtime_not_configured` を返す（登録済み `tmux` / `rex` の `herdr_mcp.terminal.*` 機能も維持され、`tmux` 書き込みは `terminals.tmux_write_opt_in` が必須）。ユーザーの代わりにターミナルランタイムを導入しない。従来の TUI ペインや Core を使う場合は、ユーザーが公式チャネルから導入し、`runtime.backend` を `tui` または `herdr-core` に設定してから runtime を再起動する。Windows UAT は exact candidate artifact。
 
 `~/.local/bin/herdr-mcp` はあるのに shell が解決できない場合は `installed_but_not_on_shell_path` と分類し、PATH を修復して検証する。再インストールや二つ目の PATH owner は作らない。
 

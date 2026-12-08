@@ -22,7 +22,7 @@ herdr_inspect
 基于本机事实回答
 ```
 
-在独立 `none` 模式下，`herdr_inspect` 会展示已验证的 `workspace_roots` 拓扑；如果接入了 `herdr-core`、`tui`、已登记的 `tmux` 或 `rex`，可通过 `herdr_call` 调 `herdr_mcp.terminal.list` 查看各渠道端点。如果出现 `workstation_offline`、0 tools、OAuth 循环或 `terminal_runtime_not_configured`，先按 [故障排查](troubleshooting.md) 定位对应层。
+在独立 `none` 模式下，`herdr_inspect` 会展示已验证的 `workspace_roots` 拓扑；通过 `herdr_call` 调 `herdr_mcp.terminal.list` 可列出内置 `pty`（macOS/Linux）以及已启用的 `herdr-core`、`tui`、已登记 `tmux` 或 `rex` 端点。如果出现 `workstation_offline`、0 tools、OAuth 循环或 `terminal_runtime_not_configured`，先按 [故障排查](troubleshooting.md) 定位对应层。
 
 ## 2. 做一次确定性小修改
 
@@ -44,7 +44,7 @@ herdr_inspect → 定向读取 → herdr_fs_patch → herdr_exec + herdr_git dif
 
 只有当任务需要持久交互终端、独立调查或长时并行实现时，才使用可选终端渠道（见[终端渠道与独立模式](terminal-channels.md)）：
 
-- 使用 `herdr_mcp.terminal.read` / `search` 观察 `core:`、`tui:`、`rex:` 或 `tmux:` 窗格，或对支持的渠道发起带回执的 `run` / `send`；
+- 使用 `herdr_mcp.terminal.read` / `search` 观察 `core:`、`tui:`、`rex:`、`tmux:` 或 `pty:`，或对支持的渠道发起带回执的 `run` / `send`（注意诚实等级 `delivered` 与 `accepted` 差异，以及 `tmux` 写入需配置 `tmux_write_opt_in`）；
 - 仅在启用 `tui` 或 `herdr-core` 运行时时，用 `herdr_prompt` 调度独立本地 Coding Agent；并行开发多个任务时使用独立 Git worktree 隔离工作区。
 
 本地 Agent 的汇报文本不是最终事实来源。Web planner 应始终通过 `herdr_git` 与测试输出重新核验真实状态后再验收。

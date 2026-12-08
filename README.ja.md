@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · [English](README.en.md) · **日本語**
 
-特定の端末に依存せず単体で動作する汎用ローカル実行サービス：ChatGPT・Claude・Grok などの Web AI を自分の開発マシンに接続し、端末未導入のままファイル操作・Git・コマンド実行を提供し、必要に応じて Herdr App（`herdr-core`）・Herdr TUI・Rex・tmux などの端末チャネルや複数マシン連携を追加できます。
+特定の端末に依存せず単体で動作する汎用ローカル実行サービス：ChatGPT・Claude・Grok などの Web AI を自分の開発マシンに接続し、端末未導入のままファイル操作・Git・コマンド実行を提供し、必要に応じて組み込み `pty`（macOS/Linux）・Herdr App（`herdr-core`）・Herdr TUI・Rex・tmux などの端末チャネルや複数マシン連携を追加できます。
 
 **[ドキュメント](https://whshang.github.io/herdr-mcp/ja/)**
 
@@ -16,7 +16,7 @@
 https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/ja/agent-install.md に従って herdr-mcp をインストール・設定してください。最新の Stable GitHub Release を使い、安全に自動化できる手順はすべて自動実行し、Cloudflare のサインイン/承認、macOS のフルディスクアクセス、ChatGPT OAuth/Connector 承認で私の操作が必要なときだけ一時停止してください。
 ```
 
-Agent が環境確認、herdr-mcp のインストール、Worker のデプロイ、ワークステーション接続、最終検証まで実行します。Herdr（TUI）、herdr-core、rex、tmux はすべて任意のターミナルランタイムで、導入するかはユーザーが決めます。どれも入れなくても herdr-mcp は単体で動作し、ペイン系ツールだけが `terminal_runtime_not_configured` を返します。
+Agent が環境確認、herdr-mcp のインストール、Worker のデプロイ、ワークステーション接続、最終検証まで実行します。Herdr（TUI）、herdr-core、rex、tmux はすべて任意のターミナルランタイムで、導入するかはユーザーが決めます。どれも入れなくても herdr-mcp は単体で動作し（macOS/Linux では組み込み `pty` もローカル動作し）、従来型ペインツール（`herdr_prompt`/`herdr_since`/`herdr_skill`）だけが `terminal_runtime_not_configured` を返します。
 
 通常の利用では git clone、npm、Cargo、Wrangler、手動 Runtime インストールは不要です。
 
@@ -149,15 +149,23 @@ Cloudflare は公開 MCP/OAuth endpoint、device routing、再接続調整、複
 
 private IP や Tailscale-only address は ChatGPT cloud から直接到達できません。現時点で公衆ネットワーク経由のリモートアクセスとして正式にサポート・検証している経路は Cloudflare です。同一マシン上のクライアントは loopback `/mcp` へ直接接続できます（`loopback_open`）。一方、マシン間の LAN / Tailscale 直接接続は `#1094` で検討・進行中であり、まだ正式機能ではありません。ChatGPT cloud 向けには引き続き到達可能な公開 endpoint が必要です。
 
-### どの Herdr をサポートしていますか？
+### どの端末チャネルに対応していますか？
 
-ターミナルランタイムは任意です。`herdr-mcp install` はターミナルランタイムの取得・導入・更新・起動を一切行いません。`herdr` 実行ファイルがない場合、新しい設定は `runtime.backend` = `none` を記録し、ペイン・workspace・agent・PTY 系ツールが `terminal_runtime_not_configured` を返す一方、WebChat、memory、continuity、Edge/デバイスはそのまま動作します。ペインが必要になったら Herdr 公式チャネルから Herdr TUI を導入し、`runtime.backend` を `tui` にして runtime を再起動します。
+外部ターミナルランタイムは任意です。`herdr-mcp install` はターミナルランタイムの取得・導入・更新・起動を一切行いません。`herdr` 実行ファイルがない場合、新しい設定は `runtime.backend` = `none` を記録し、`herdr_prompt`・`herdr_since`・`herdr_skill`・予約済み `core:`/`tui:`・未選択呼び出しのみが `terminal_runtime_not_configured` を返す一方、`workspace_roots`・ローカル組み込み `pty`（macOS/Linux）・登録済み `terminals.rex` / `terminals.tmux` はそのまま動作します。
 
-デフォルトのフル機能バックエンドは **Herdr TUI**（`herdr` CLI と `herdr server`、CI は `0.9.5` に固定、`--machine=<label>` によるネイティブリモート転送対応）です。`v1.3.0` / `v1.4.0` からは明示アドレッシング（`tui:` / `core:`、不一致時は fail-closed で暗黙フォールバックなし）により **Herdr app / `herdr-core`（`hc`）** の観測、ローカル/リモート派発、OSC 7501 構造化完了判定、テンプレート制御起動/回収に対応し、あわせてローカル読み取り専用の `tmux` / `Rex` 端末集約にも対応しています（端末書き込み・クロスホスト集約は `#1120` / `#1122`、純粋な Core 完全分離は `#768` / `#935` で追跡）。Herdr TUI のドキュメントは <https://herdr.dev/tui/docs/>、詳細は [プラットフォームサポートマトリクス](docs/i18n/ja/platform-support-matrix.md) を参照してください。
+統一ルータ `herdr_mcp.terminal.*` を通じて 5 つのプロバイダ（`pty:`・`core:`・`tui:`・`rex:`・`tmux:`）が同一の動詞契約と誠実な結果グレード（`delivered` と `accepted`）を共有します：
+
+- **組み込み `pty`**：macOS・Linux ループバック限定。全 `12` 動詞（`wait`・`events`・`label`・`rm` と共有 `toc1.` カーソルを含む）に対応し、Windows は `pty_unsupported_platform` を返します。
+- **Herdr App / `herdr-core`（`hc`）**：読み取りと `delivered` グレードの `run`/`send`/`keys`/`kill`/`rm`。
+- **Herdr TUI（`tui:`）**：従来の `herdr_prompt`/`--machine=<label>` に加え、`terminal.*` で読み取りと `run`（`workspace_id` 必須）/`send`/`keys`/`kill`（最高グレード `accepted`、置換ペインフェンス付き）に対応します。
+- **Superlogical Rex（`terminals.rex`）**：読み取りと作成受領証付き `run`/`send`（`delivered`）・`keys`/`kill`（`accepted`）。
+- **tmux（`terminals.tmux`、`3.3`+）**：書き込みは**既定で無効**（`write_opt_in_required`）で、`terminals.tmux_write_opt_in` に明示追加したエイリアスのみ `run`/`send`/`keys`/`kill`（`delivered`）を許可します。
+
+詳細は[端末チャネルと単体動作モード](docs/i18n/ja/terminal-channels.md)および[プラットフォームサポートマトリクス](docs/i18n/ja/platform-support-matrix.md)を参照してください。
 
 ### ペイン系ツールが `terminal_runtime_not_configured` を返す場合は？
 
-`runtime.backend` が `none` であることを意味します。herdr-mcp は単体で動作するため WebChat、memory、continuity、Edge/デバイス、ローカル MCP は使えますが、ターミナルランタイムがなければペイン・workspace・ローカル agent は提供されません。必要になったら Herdr 公式チャネルから Herdr TUI を導入し、`runtime.backend` を `tui` に設定（または herdr-core を明示設定）して runtime を再起動してください。
+`runtime.backend` が `none` であることを意味します。herdr-mcp は単体で動作するため WebChat、memory、continuity、Edge/デバイス、`workspace_roots`、ローカル `pty`（macOS/Linux）、登録済み `tmux`/`rex` は利用できますが、`herdr_prompt`/`herdr_since`/`herdr_skill` や `core:`/`tui:` を使うには `tui` または `herdr-core` の設定が必要です。必要になったら公式チャネルから導入し、`runtime.backend` を `tui` または `herdr-core` に設定して runtime を再起動してください。
 
 導入後も問題が残る場合は：
 

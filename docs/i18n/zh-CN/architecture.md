@@ -18,7 +18,7 @@ Cloudflare Edge (OAuth · device_id routing)
       ▼
 herdr-mcp 本地服务 (18 个公共工具 · 安全闸门 · 幂等账本)
       ├── workspace_roots: files / Git / native exec (none 模式即完整可用)
-      ├── herdr_mcp.terminal.*: 可选接入 core: / tui: / rex: / tmux:
+      ├── herdr_mcp.terminal.*: 内置 pty:（macOS/Linux）+ 可选 core: / tui: / rex: / tmux:
       └── Native Messaging (0600 socket) ──► 可选浏览器扩展
 ```
 
@@ -47,14 +47,14 @@ workstation Runtime Execution Contract 当前为 **epoch 6 / 18 tools**，first-
 
 | 类别 | 公共工具 | `none` 独立模式 |
 | --- | --- | --- |
-| 观测与发现 | `herdr_inspect`、`herdr_methods`、`herdr_call` | 全部可用（`herdr_call` 含已登记 `tmux`/`rex` 只读查询） |
+| 观测与发现 | `herdr_inspect`、`herdr_methods`、`herdr_call` | 全部可用（`herdr_call` 含 macOS/Linux 内置 `pty` 与已登记 `tmux`/`rex` 端点） |
 | 文件与检索 | `herdr_fs_read`、`herdr_fs_list`、`herdr_fs_grep`、`herdr_fs_image`、`herdr_fs_write`、`herdr_fs_edit`、`herdr_fs_patch` | 凭已校验 `workspace_roots` 全部可用 |
 | Git 与命令 | `herdr_git`、`herdr_exec`、`herdr_exec_start`、`herdr_exec_read`、`herdr_exec_kill` | 凭已校验 `workspace_roots` 与原生 `ExecRegistry` 全部可用 |
 | 旧式终端 Agent 生命周期 | `herdr_prompt`、`herdr_since`、`herdr_skill` | 返回 `terminal_runtime_not_configured`（需启用 `tui` 或 `herdr-core`） |
 
 长尾方法与多终端渠道统一放在 `herdr_methods` + `herdr_call` 之下，不向模型上下文膨胀几十个独立工具定义：
 
-- **`herdr_mcp.terminal.*`**：跨 `core:`、`tui:`、`rex:`、`tmux:` 的提供商中立路由器（详见[终端渠道与独立模式](terminal-channels.md)）；
+- **`herdr_mcp.terminal.*`**：跨 `core:`、`tui:`、`rex:`、`tmux:`、`pty:` 的提供商中立路由器（详见[终端渠道与独立模式](terminal-channels.md)）；
 - **`herdr_mcp.skill.*`**：按需加载模块化运行指引（workstation control、file search/mutation、Git、exec、agent dispatch、orchestration、self-verification）。
 
 ## 直接执行与本地 Agent 调度边界
@@ -80,7 +80,7 @@ workstation Runtime Execution Contract 当前为 **epoch 6 / 18 tools**，first-
 长任务采用异步 lifecycle 与持久化 `operations` 账本，而不是阻塞单次 HTTP 请求：
 
 - `herdr_prompt` / `herdr_mcp.agent.task.dispatch` 支持 `idempotency_key`，提交后立即返回稳定 `task_id` 与 Runtime `turn_id`；
-- 写操作在传输超时或回执丢失时返回结构化阶段与 `delivery_state`（区分 `not_delivered`、`delivered` 与 `unknown`），绝不盲目自动重放；
+- 写操作返回结构化阶段与诚实的 `delivery_state` 等级（`delivered`、`accepted`、`not_delivered`、`unknown`），绝不盲目自动重放；
 - 读操作可在控制面偶发抖动时退化为窄范围 list / 直接 Git / 确定性文件读取，做到**读尽量可用、写绝不双跑**。
 
 ## 浏览器安全边界与 Runtime A/B

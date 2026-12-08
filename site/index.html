@@ -80,11 +80,12 @@
         <a class="channels-strip-link" href="./docs/en/terminal-channels.html">Capability matrix →</a>
       </div>
       <div class="channels-pills">
-        <article class="channel-pill"><strong>Standalone (<code>none</code>)</strong><span>Default when no <code>herdr</code> CLI is found. Files, Git &amp; native exec via <code>workspace_roots</code>.</span></article>
-        <article class="channel-pill"><strong>Herdr App / <code>herdr-core</code></strong><span>Explicit <code>core:</code> targets for <code>list</code>/<code>read</code>/<code>search</code>, <code>run</code>, and receipt-gated <code>send</code>/<code>keys</code>/<code>kill</code> on runtime-created terminals.</span></article>
-        <article class="channel-pill"><strong>Herdr TUI</strong><span>Optional legacy backend (<code>tui:</code>) with workspaces, panes, and agent dispatch; read-only in <code>terminal.*</code>.</span></article>
-        <article class="channel-pill"><strong>Superlogical Rex</strong><span>Registered <code>rex:</code> endpoints for <code>list</code>/<code>read</code>/<code>search</code>, <code>run</code>, and receipt-gated <code>send</code> on runtime-created blocks (no <code>keys</code>/<code>kill</code>).</span></article>
-        <article class="channel-pill"><strong>tmux (≥ 3.3)</strong><span>Registered <code>tmux:</code> sockets for <code>list</code>/<code>read</code>/<code>search</code>, <code>run</code>, and receipt-gated <code>send</code>/<code>keys</code>/<code>kill</code> on runtime-created panes.</span></article>
+        <article class="channel-pill"><strong>Standalone (<code>none</code>)</strong><span>Default when no <code>herdr</code> CLI is found. Files, Git &amp; native exec via <code>workspace_roots</code>, plus built-in <code>pty</code> &amp; registered <code>tmux</code>/<code>rex</code>.</span></article>
+        <article class="channel-pill"><strong>Built-in PTY (<code>pty:</code>)</strong><span>macOS &amp; Linux loopback only. All 12 verbs (<code>wait</code>/<code>events</code>/<code>label</code>/<code>rm</code> + <code>toc1.</code> cursor) with <code>delivered</code> grade; Windows returns unsupported.</span></article>
+        <article class="channel-pill"><strong>Herdr App / <code>herdr-core</code></strong><span>Explicit <code>core:</code> targets for reads and receipt-gated <code>run</code>/<code>send</code>/<code>keys</code>/<code>kill</code>/<code>rm</code> with <code>delivered</code> grade.</span></article>
+        <article class="channel-pill"><strong>Herdr TUI</strong><span>Optional legacy backend (<code>tui:</code>) with workspaces &amp; agent dispatch; <code>terminal.*</code> writes (<code>run</code> requires <code>workspace_id</code>) settle at max grade <code>accepted</code> with replaced-pane fencing.</span></article>
+        <article class="channel-pill"><strong>Superlogical Rex</strong><span>Registered <code>rex:</code> endpoints for reads, <code>delivered</code> <code>run</code>/<code>send</code>, and <code>accepted</code> <code>keys</code>/<code>kill</code> on receipt-owned blocks.</span></article>
+        <article class="channel-pill"><strong>tmux (≥ 3.3)</strong><span>Registered <code>tmux:</code> sockets for reads; writes (<code>delivered</code>) are off by default until opted in via <code>terminals.tmux_write_opt_in</code>.</span></article>
       </div>
     </section>
 
@@ -107,7 +108,7 @@
       </div>
       <div class="grid landing-bento-grid">
         <article><span class="eyebrow">Standalone</span><h3>Zero terminal prerequisite</h3><p>Fresh installs automatically choose <code>none</code> when no Herdr CLI is installed; 15 of 18 tools work immediately over <code>workspace_roots</code>.</p></article>
-        <article><span class="eyebrow">Channels</span><h3>Provider-neutral <code>terminal.*</code></h3><p>Address <code>core:</code>, <code>tui:</code>, <code>rex:</code>, or <code>tmux:</code> explicitly with generation-bound references and strict per-verb receipts.</p></article>
+        <article><span class="eyebrow">Channels</span><h3>Provider-neutral <code>terminal.*</code></h3><p>Address <code>pty:</code>, <code>core:</code>, <code>tui:</code>, <code>rex:</code>, or <code>tmux:</code> explicitly with generation-bound references, receipts, and honest <code>delivered</code> / <code>accepted</code> grades.</p></article>
         <article><span class="eyebrow">Fleet</span><h3>One Worker, multiple machines</h3><p>Enroll macOS, Linux, and Windows workstations behind one Cloudflare Workers Free entry with explicit <code>device_id</code> routing.</p></article>
         <article><span class="eyebrow">WebChat</span><h3>Multi-provider WebChat &amp; handoff</h3><p>Create, continue, stop, archive, and hand off across ChatGPT, Claude, Grok, and Doubao workflows with strict account isolation.</p></article>
         <article><span class="eyebrow">Browser</span><h3>Browser Control Center &amp; BrowserPage</h3><p>Side Panel HUD, queued turns, ID-free continuity, generation-fenced tab actuation, and reusable project browser Skills.</p></article>

@@ -339,16 +339,29 @@ herdr-mcp update apply
 
 生产 Link 由 Rust runtime 负责，并通过 active installed runtime generation 的系统服务管理。已退役的 Node `bin/herdr-link` 入口不再发布。
 
+## 单进程宿主迁移
+
+```bash
+herdr-mcp host migrate --dry-run
+herdr-mcp host migrate --execute
+herdr-mcp host migrate --execute --force
+herdr-mcp host migrate --restore-split
+herdr-mcp service rollback --restore-split
+```
+
+在 macOS 上，`herdr-mcp host migrate` 将旧版拆分 LaunchAgent 收敛为受保护单宿主进程（`herdr-mcp host run`）：`--dry-run`（或裸 `host migrate`）只读输出预检盘点而不修改服务，`--execute` 执行带持久化日志的切换（`--force` 覆盖 TCC 门禁暂停），`--restore-split` 显式逆转已提交的单宿主拓扑。在 Linux 上不支持 `host migrate`，通过 `herdr-mcp service rollback --restore-split` 显式回退为拆分拓扑。生产迁移须由主人从独立终端执行（受管 `herdr_exec` 内会拒绝），详见[运行时升级](runtime-self-upgrade.md)。
+
 ## `config.json` 核心配置（1.5 独立模式与多终端）
 
 `~/.config/herdr-mcp/config.json` 控制独立运行、项目根目录与可选终端渠道（详见[终端渠道与独立模式](terminal-channels.md)）：
 
 | 字段 | 说明 |
 | --- | --- |
-| `runtime.backend` | `none`（无 `herdr` 时新装默认）\| `herdr-core` \| `tui`（检测到 `herdr` 时新装默认），绝不静默回退 |
+| `runtime.backend` | `none`（无 `herdr` 时新装默认；macOS/Linux 下内置 `pty` 与已登记 `tmux`/`rex` 仍可用）\| `herdr-core` \| `tui`（检测到 `herdr` 时新装默认），绝不静默回退 |
 | `runtime.herdr_core_socket` | 可选：显式指定 `herdr-core` socket 路径 |
 | `workspace_roots` | `none` 模式下允许访问的绝对规范目录数组（排除 `$HOME` 根目录、敏感路径与 macOS TCC 受保护目录） |
 | `terminals.tmux` | `alias -> socket_path` 映射，显式登记本地 `tmux`（`3.3`+）端点 |
+| `terminals.tmux_write_opt_in` | 允许执行写入（`run`/`send`/`keys`/`kill`）的 `tmux` 别名数组；默认为空（`write_opt_in_required`） |
 | `terminals.rex` | `alias -> socket_path` 映射，显式登记本地 Superlogical `Rex` socket |
 | `terminals.remote_read_allowlist` | 非回环 / Edge 只读 `herdr_mcp.terminal.{list,get,read,search}` 授权表（默认空，未授权一律 `local_loopback_required`） |
 

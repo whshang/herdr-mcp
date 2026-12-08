@@ -18,7 +18,7 @@ Cloudflare Edge (OAuth · device_id routing)
       ▼
 herdr-mcp local service (18 public tools · safety gates · durable ledger)
       ├── workspace_roots: files / Git / native exec (works in none mode)
-      ├── herdr_mcp.terminal.*: optional core: / tui: / rex: / tmux:
+      ├── herdr_mcp.terminal.*: built-in pty: (macOS/Linux) + core: / tui: / rex: / tmux:
       └── Native Messaging (0600 socket) ──► optional browser extension
 ```
 
@@ -47,14 +47,14 @@ The workstation Runtime Execution Contract is **epoch 6 / 18 tools**, and the fi
 
 | Category | Public tools | Standalone `none` mode |
 | --- | --- | --- |
-| Inspection & discovery | `herdr_inspect`, `herdr_methods`, `herdr_call` | Fully available (`herdr_call` includes read-only registered `tmux`/`rex` queries) |
+| Inspection & discovery | `herdr_inspect`, `herdr_methods`, `herdr_call` | Fully available (`herdr_call` includes built-in `pty` on macOS/Linux and registered `tmux`/`rex` endpoints) |
 | Files & search | `herdr_fs_read`, `herdr_fs_list`, `herdr_fs_grep`, `herdr_fs_image`, `herdr_fs_write`, `herdr_fs_edit`, `herdr_fs_patch` | Fully available over validated `workspace_roots` |
 | Git & execution | `herdr_git`, `herdr_exec`, `herdr_exec_start`, `herdr_exec_read`, `herdr_exec_kill` | Fully available over validated `workspace_roots` + native `ExecRegistry` |
 | Legacy terminal agent lifecycle | `herdr_prompt`, `herdr_since`, `herdr_skill` | Returns `terminal_runtime_not_configured` (requires `tui` or `herdr-core`) |
 
 Long-tail methods and multi-terminal channels sit behind `herdr_methods` + `herdr_call` so the model's tool catalog stays small:
 
-- **`herdr_mcp.terminal.*`**: Provider-neutral router across `core:`, `tui:`, `rex:`, and `tmux:` (see [Terminal channels & standalone mode](terminal-channels.md));
+- **`herdr_mcp.terminal.*`**: Provider-neutral router across `core:`, `tui:`, `rex:`, `tmux:`, and `pty:` (see [Terminal channels & standalone mode](terminal-channels.md));
 - **`herdr_mcp.skill.*`**: On-demand policy modules (workstation control, file search/mutation, Git, exec, agent dispatch, orchestration, self-verification).
 
 ## Direct Execution vs. Local Agent Delegation
@@ -80,7 +80,7 @@ Remote tools never browse `$HOME` freely:
 Long-running tasks use an async lifecycle backed by the durable `operations` ledger instead of blocking one HTTP call:
 
 - `herdr_prompt` / `herdr_mcp.agent.task.dispatch` supports `idempotency_key` and returns a stable `task_id` plus Runtime `turn_id` immediately;
-- Writes surface structured failure phases and `delivery_state` (`not_delivered` / `delivered` / `unknown`) without blind replay;
+- Writes surface structured failure phases and honest `delivery_state` grades (`delivered` / `accepted` / `not_delivered` / `unknown`) without blind replay;
 - Read paths can degrade gracefully (narrower list APIs, direct Git, targeted file reads) so **reads stay available while writes never double-run**.
 
 ## Browser Security Boundary & Runtime A/B

@@ -17,7 +17,7 @@ herdr --version
 herdr api schema >/dev/null
 ```
 
-ただし、これは初回インストールの前提条件ではありません。`herdr-mcp install` はターミナルランタイムの取得・導入・更新・起動を一切行わず、herdr-mcp 本体だけを導入して起動します。Herdr App（`herdr-core` / `hc`）、Herdr TUI（`herdr`）、Superlogical Rex、tmux はすべて任意で、導入するかはユーザーが決めます。新しい設定を書き出す際、ローカルに `herdr` 実行ファイルが見つかった場合のみ `runtime.backend` = `tui`、そうでなければ `none` を記録します。`none` モードでは、`config.json` に `workspace_roots` を設定するだけで 18 個の公開ツールのうち 15 個がローカルで動作します（ファイル読み書き・編集・パッチ、Git、ネイティブ `herdr_exec*`、WebChat、continuity、Edge/デバイスツール）。従来型ペイン／Agent 向けの `herdr_prompt`、`herdr_since`、`herdr_skill` のみが `terminal_runtime_not_configured` を返し、登録済み `tmux` / `rex` エンドポイントは `herdr_call`（`herdr_mcp.terminal.*`）経由で読み取り可能です。
+ただし、これは初回インストールの前提条件ではありません。`herdr-mcp install` はターミナルランタイムの取得・導入・更新・起動を一切行わず、herdr-mcp 本体だけを導入して起動します。Herdr App（`herdr-core` / `hc`）、Herdr TUI（`herdr`）、Superlogical Rex、tmux はすべて任意で、導入するかはユーザーが決めます。新しい設定を書き出す際、ローカルに `herdr` 実行ファイルが見つかった場合のみ `runtime.backend` = `tui`、そうでなければ `none` を記録します。`none` モードでは、`config.json` に `workspace_roots` を設定するだけで 18 個の公開ツールのうち 15 個がローカルで動作します（ファイル読み書き・編集・パッチ、Git、ネイティブ `herdr_exec*`、WebChat、continuity、Edge/デバイスツール）。従来型ペイン／Agent 向けの `herdr_prompt`、`herdr_since`、`herdr_skill` のみが `terminal_runtime_not_configured` を返し、組み込み `pty`（macOS/Linux）や明示登録済み `tmux` / `rex` エンドポイントは `herdr_call`（`herdr_mcp.terminal.*`）経由で対応機能を維持します（`tmux` 書き込みは `terminals.tmux_write_opt_in` で許可しない限り既定で無効です）。
 
 単体モードに加えてライブペインや端末チャネルを使いたい場合は、次から選択できます：
 

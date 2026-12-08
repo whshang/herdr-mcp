@@ -312,16 +312,29 @@ The supervised updater in the Rust runtime reuses generation activation and must
 
 Production Link is owned by the Rust runtime and is service-managed through the active installed runtime generation. The retired Node `bin/herdr-link` entrypoint is no longer shipped.
 
+## Single-process host migration
+
+```bash
+herdr-mcp host migrate --dry-run
+herdr-mcp host migrate --execute
+herdr-mcp host migrate --execute --force
+herdr-mcp host migrate --restore-split
+herdr-mcp service rollback --restore-split
+```
+
+On macOS, `herdr-mcp host migrate` transitions the legacy split LaunchAgents into one protected host process (`herdr-mcp host run`): `--dry-run` (or bare `host migrate`) prints the preflight inventory without changing services, `--execute` performs the journaled cutover (`--force` overrides the TCC gate pause), and `--restore-split` explicitly reverses a committed single-host layout. On Linux, `host migrate` is unsupported and `herdr-mcp service rollback --restore-split` explicitly restores the split layout. Production migrations are owner-run from an independent terminal (refused inside `herdr_exec`); see [Runtime upgrades](runtime-self-upgrade.md).
+
 ## Core `config.json` fields (1.5 standalone & terminal channels)
 
 `~/.config/herdr-mcp/config.json` controls standalone operation, project roots, and optional terminal channels (see [Terminal channels & standalone mode](terminal-channels.md)):
 
 | Field | Description |
 | --- | --- |
-| `runtime.backend` | `none` (fresh-install default when `herdr` is absent) \| `herdr-core` \| `tui` (fresh-install default when `herdr` is found); zero silent fallback |
+| `runtime.backend` | `none` (fresh-install default when `herdr` is absent; keeps built-in `pty` on macOS/Linux and registered `tmux`/`rex` endpoints) \| `herdr-core` \| `tui` (fresh-install default when `herdr` is found); zero silent fallback |
 | `runtime.herdr_core_socket` | Optional explicit `herdr-core` socket path |
 | `workspace_roots` | Array of existing canonical absolute directories for `none` mode (excludes `$HOME` root, secret paths, and macOS TCC folders) |
 | `terminals.tmux` | `alias -> socket_path` map registering local `tmux` (`3.3`+) endpoints |
+| `terminals.tmux_write_opt_in` | Array of registered `tmux` aliases allowed to accept writes (`run`/`send`/`keys`/`kill`); empty by default (`write_opt_in_required`) |
 | `terminals.rex` | `alias -> socket_path` map registering local Superlogical `Rex` sockets |
 | `terminals.remote_read_allowlist` | Allowlist for non-loopback / Edge read-only `herdr_mcp.terminal.{list,get,read,search}` (empty by default; fails closed with `local_loopback_required`) |
 

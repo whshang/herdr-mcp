@@ -64,11 +64,12 @@
         <a class="channels-strip-link" href="../docs/zh-CN/terminal-channels.html">查看能力矩阵 →</a>
       </div>
       <div class="channels-pills">
-        <article class="channel-pill"><strong>独立模式（<code>none</code>）</strong><span>未检测到 <code>herdr</code> 时新装默认启用；凭 <code>workspace_roots</code> 直接读写文件、Git 与执行命令。</span></article>
-        <article class="channel-pill"><strong>Herdr App / <code>herdr-core</code></strong><span>显式 <code>core:</code> 目标支持 <code>list</code>/<code>read</code>/<code>search</code>、<code>run</code>，以及受管新建终端上的带回执 <code>send</code>/<code>keys</code>/<code>kill</code>。</span></article>
-        <article class="channel-pill"><strong>Herdr TUI</strong><span>可选传统 TUI 后端（<code>tui:</code>），支持工作区、窗格与 Agent 派发；<code>terminal.*</code> 仅只读。</span></article>
-        <article class="channel-pill"><strong>Superlogical Rex</strong><span>已登记 <code>rex:</code> 端点支持 <code>list</code>/<code>read</code>/<code>search</code>、<code>run</code>，及受管新建块上的带回执 <code>send</code>（无 <code>keys</code>/<code>kill</code>）。</span></article>
-        <article class="channel-pill"><strong>tmux（≥ 3.3）</strong><span>已登记 <code>tmux:</code> socket 支持 <code>list</code>/<code>read</code>/<code>search</code>、<code>run</code>，及受管新建窗格上的带回执 <code>send</code>/<code>keys</code>/<code>kill</code>。</span></article>
+        <article class="channel-pill"><strong>独立模式（<code>none</code>）</strong><span>未检测到 <code>herdr</code> 时默认启用；凭 <code>workspace_roots</code> 读写文件/Git/执行命令，并支持内置 <code>pty</code> 与已登记 <code>tmux</code>/<code>rex</code>。</span></article>
+        <article class="channel-pill"><strong>内置 PTY（<code>pty:</code>）</strong><span>仅限 macOS/Linux 本机回环；支持全部 12 个动词（含 <code>wait</code>/<code>events</code>/<code>label</code>/<code>rm</code> 与统一 <code>toc1.</code> 游标），写入达 <code>delivered</code>；Windows 报不支持。</span></article>
+        <article class="channel-pill"><strong>Herdr App / <code>herdr-core</code></strong><span>显式 <code>core:</code> 目标支持读写及受管新建终端上的 <code>delivered</code> 级 <code>run</code>/<code>send</code>/<code>keys</code>/<code>kill</code>/<code>rm</code>。</span></article>
+        <article class="channel-pill"><strong>Herdr TUI</strong><span>可选传统后端（<code>tui:</code>），支持工作区与 Agent 派发；<code>terminal.*</code> 写入（<code>run</code> 须传 <code>workspace_id</code>）最高达 <code>accepted</code> 级并带替换窗格围栏。</span></article>
+        <article class="channel-pill"><strong>Superlogical Rex</strong><span>已登记 <code>rex:</code> 端点支持读写、受管块上的 <code>delivered</code> <code>run</code>/<code>send</code> 与 <code>accepted</code> <code>keys</code>/<code>kill</code>。</span></article>
+        <article class="channel-pill"><strong>tmux（≥ 3.3）</strong><span>已登记 <code>tmux:</code> socket 支持读写；写入（<code>delivered</code>）默认关闭，须通过 <code>terminals.tmux_write_opt_in</code> 显式开启。</span></article>
       </div>
     </section>
 
@@ -91,7 +92,7 @@
       </div>
       <div class="grid landing-bento-grid">
         <article><span class="eyebrow">独立运行</span><h3>零终端依赖即可工作</h3><p>全新安装未发现 Herdr CLI 时自动进入 <code>none</code> 模式；18 个公共工具中的 15 个通过 <code>workspace_roots</code> 直接可用。</p></article>
-        <article><span class="eyebrow">统一路由</span><h3>提供商中立 <code>terminal.*</code></h3><p>用显式 <code>core:</code>、<code>tui:</code>、<code>rex:</code>、<code>tmux:</code> 前缀与代际引用操作不同终端，按能力与回执严格把关。</p></article>
+        <article><span class="eyebrow">统一路由</span><h3>提供商中立 <code>terminal.*</code></h3><p>用显式 <code>pty:</code>、<code>core:</code>、<code>tui:</code>、<code>rex:</code>、<code>tmux:</code> 前缀与代际引用操作不同终端，诚实区分 <code>delivered</code> 与 <code>accepted</code>。</p></article>
         <article><span class="eyebrow">多机群控</span><h3>一套入口调度多台电脑</h3><p>单个免费 Cloudflare Worker 可登记多台 macOS、Linux、Windows 工作站，显式指定 <code>device_id</code> 路由。</p></article>
         <article><span class="eyebrow">WebChat</span><h3>多平台 WebChat 编排与接力</h3><p>支持 ChatGPT、Claude、Grok 会话创建/续写/停止/归档与接力，以及豆包生图工作流，按账号强隔离。</p></article>
         <article><span class="eyebrow">浏览器</span><h3>浏览器控制中心与受控页面</h3><p>侧边栏 Browser Control Center、排队下一轮、无 ID 接力、带代数围栏的 BrowserPage 操作与可复用技能。</p></article>
