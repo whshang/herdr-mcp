@@ -1616,6 +1616,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn local_dev_fetch_reads_exact_commit_objects_not_the_working_tree() {
         let root = test_dir("local-dev-git");
         let init = Command::new("git")
@@ -2047,6 +2051,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "tests Unix directory/relative symlinks skipped on Windows (follow-up: Windows junction/symlink coverage)"
+    )]
     fn sync_skips_dir_symlinks_to_managed_root_and_preserves_relative_skill_symlinks() {
         let root = test_dir("dir-symlink-to-managed-root");
         let home = root.join("home");

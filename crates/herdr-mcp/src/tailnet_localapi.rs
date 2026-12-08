@@ -11,9 +11,9 @@
 //!   same-user personal tailnet nodes without `Sharer` or `tag:*` (DG-2 option A).
 
 // `sameuserproof` proof material is only read by the macOS loopback transport.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 use base64::Engine as _;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 #[cfg(unix)]
 use http_body_util::{BodyExt, Empty};
@@ -28,7 +28,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -41,7 +41,7 @@ pub const LOCALAPI_WHOIS_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg(unix)]
 const MAX_LOCALAPI_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// Upper bound for a macOS `sameuserproof-<port>` file (only that path reads one).
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 const MAX_PROOF_FILE_BYTES: usize = 1024;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -195,6 +195,7 @@ impl TailnetWhoIs {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalApiError {
     UnsupportedPlatform(&'static str),
@@ -225,11 +226,11 @@ pub trait TailscaleLocalApi: Send + Sync {
 }
 
 /// Redacted local proof wrapper so proof material can never leak into `Debug`.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 #[derive(Clone, Eq, PartialEq)]
 struct RedactedProof(String);
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 impl std::fmt::Debug for RedactedProof {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("[REDACTED_LOCALAPI_PROOF]")
@@ -286,7 +287,7 @@ impl SystemTailscaleLocalApi {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn from_loopback_port(port: u16, proof: Option<String>) -> Self {
         Self {
             cached: Mutex::new(None),
@@ -463,7 +464,7 @@ fn parse_loopback_override_url(raw: &str) -> Result<u16, LocalApiError> {
 /// - `sameuserproof-<port>` must be a regular file (never a symlink) and must NOT
 ///   be world-writable (`mode & 0o002 == 0`).
 /// - Proof bytes are never logged or returned in error text.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 fn discover_macos_ipnport_dir(dir: &Path) -> Result<LocalApiTransport, LocalApiError> {
     let ipnport_path = dir.join("ipnport");
     let raw_port = match std::fs::read_link(&ipnport_path) {
@@ -528,7 +529,7 @@ fn discover_macos_ipnport_dir(dir: &Path) -> Result<LocalApiTransport, LocalApiE
 /// Attaches the `Basic :<sameuserproof>` header for the macOS loopback
 /// transport. Proof bytes are only encoded into the request header and are
 /// never logged or embedded in error text.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 fn with_loopback_authorization(
     builder: hyper::http::request::Builder,
     transport: &LocalApiTransport,
@@ -814,11 +815,6 @@ pub fn parse_whois_json(value: &Value) -> Result<TailnetWhoIs, LocalApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::extract::Query;
-    use axum::http::HeaderMap;
-    use axum::{Json, Router, routing::get};
-    use serde_json::json;
-    use std::collections::HashMap;
 
     #[test]
     fn tailnet_ipv4_range_and_rejection_boundaries() {
@@ -923,6 +919,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn localapi_client_speaks_real_uds_and_macos_ipnport_sameuserproof() {
+        use axum::extract::Query;
+        use axum::http::HeaderMap;
+        use axum::{Json, Router, routing::get};
+        use serde_json::json;
+        use std::collections::HashMap;
         use std::os::unix::fs::PermissionsExt as _;
 
         // 1) Real loopback HTTP server verifying Basic :<proof> + Sec-Tailscale: localapi

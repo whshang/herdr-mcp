@@ -33,6 +33,7 @@ pub fn system_device_display_name() -> Option<String> {
         .and_then(|name| normalize_device_display_name(&name))
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn command_name(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program).args(args).output().ok()?;
     if !output.status.success() {

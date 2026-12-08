@@ -4224,6 +4224,10 @@ mod tests {
     /// task and a fresh open task | When the tick refreshes the task list |
     /// Then only the fresh open task survives.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn merged_prs_stale_and_done_tasks_are_closed() {
         let root = temp_dir("task-refresh");
         git(&root, &["init", "-q", "-b", "main"]);
@@ -4316,6 +4320,10 @@ mod tests {
     /// branch | When the task list is refreshed | Then only a trailing `(#N)`
     /// or `Merge pull request #N` and a token-bounded branch name close a task.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn only_trailing_pr_and_token_bounded_branch_evidence_closes_tasks() {
         let root = temp_dir("merged-evidence");
         git(&root, &["init", "-q", "-b", "main"]);
@@ -4462,6 +4470,10 @@ mod tests {
     /// evidence comes from the memory actually refreshed, so the task is
     /// closed in the same tick.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn task_added_by_file_edit_is_closed_by_merged_refs_in_the_same_tick() {
         let root = temp_dir("reconcile-merged-edit");
         git(&root, &["init", "-q", "-b", "main"]);
@@ -5683,6 +5695,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn git_context_lists_branch_files_and_next_step_and_skips_non_git() {
         let plain = temp_dir("nogit");
         assert_eq!(git_context(&plain), None);

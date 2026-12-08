@@ -1,4 +1,6 @@
-use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::io::ErrorKind;
+use std::io::{Read, Write};
 use std::process::Stdio;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::Arc;
@@ -12,10 +14,12 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+#[cfg_attr(not(unix), allow(dead_code))]
 const TERMINATE_GRACE: Duration = Duration::from_millis(250);
 const DRAIN_RUNNING: u8 = 0;
 const DRAIN_EXITED: u8 = 1;
 const DRAIN_STOP_NOW: u8 = 2;
+#[cfg_attr(not(unix), allow(dead_code))]
 const DRAIN_POLL_STEP: Duration = Duration::from_millis(25);
 /// Bounded exponential micro-backoff for child exit polling. Short commands
 /// finish within the first few sub-millisecond steps instead of paying a fixed

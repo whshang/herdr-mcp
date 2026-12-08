@@ -398,6 +398,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn edit_invalidates_cache_and_next_inspect_observes_git_status() {
         // Cache-hit assertions: serialize against tests that clear the whole
         // git-status cache (they hold the same guard).
@@ -493,6 +497,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn edit_is_unique_and_dirty_fail_closed() {
         let root = repo();
         let file = root.join("tracked.txt");
@@ -517,6 +525,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn write_requires_explicit_overwrite_and_dirty_confirmation() {
         let root = repo();
         let snap = snapshot(&root);
@@ -542,6 +554,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn exec_write_invalidates_cache_and_next_inspect_observes_git_status() {
         let root = repo();
         let snap = snapshot(&root);

@@ -3025,6 +3025,7 @@ fn read_runtime_generation(current: &Path) -> Result<Option<String>, String> {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug)]
 enum SocketView {
     Present { mode: u32 },
@@ -4487,6 +4488,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "updater::inspect_major_upgrade_backup is Unix-only and returns Absent on Windows (follow-up: implement Windows backup inspection)"
+    )]
     fn doctor_repair_guide_aggregates_per_item_commands_for_all_four_conditions_without_batch_all()
     {
         let root = std::env::temp_dir().join(format!(

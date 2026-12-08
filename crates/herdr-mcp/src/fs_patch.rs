@@ -469,6 +469,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn dry_run_stages_without_writing_and_real_apply_is_atomic() {
         let root = repo();
         let snap = snapshot(&root);
@@ -501,6 +505,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn dirty_source_is_fail_closed_before_transaction() {
         let root = repo();
         let snap = snapshot(&root);
@@ -521,6 +529,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn context_failure_reports_no_mutation_and_keeps_prior_stage_unchanged() {
         let root = repo();
         let snap = snapshot(&root);

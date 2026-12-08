@@ -640,8 +640,10 @@ pub(super) struct TailnetAppState {
     pub(super) self_user_id: String,
     pub(super) expected_host: String,
     inflight_semaphore: Arc<Semaphore>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) attach_audit: super::tailnet_attach::TailnetAttachAuditLog,
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) core_socket_override: Option<std::path::PathBuf>,
 }
 
@@ -1805,10 +1807,12 @@ pub(super) mod tests {
             *self.whois_res.write().unwrap() = next;
         }
 
+        #[cfg_attr(not(unix), allow(dead_code))]
         pub(in crate::mcp_http) fn whois_peer_ports(&self) -> Vec<u16> {
             self.whois_peer_ports.lock().unwrap().clone()
         }
 
+        #[cfg_attr(not(unix), allow(dead_code))]
         pub(in crate::mcp_http) async fn wait_whois_calls(&self, min: usize) {
             let mut rx = self.whois_tx.subscribe();
             tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&c| c >= min))
@@ -1836,12 +1840,14 @@ pub(super) mod tests {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct VirtualConnTimer {
         clock: Arc<FakeTailnetClock>,
         mono_tx: watch::Sender<u64>,
         waiting_tx: watch::Sender<usize>,
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct ConnTimerWaiterGuard {
         waiting_tx: watch::Sender<usize>,
     }
@@ -1854,6 +1860,7 @@ pub(super) mod tests {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     impl VirtualConnTimer {
         fn new(clock: Arc<FakeTailnetClock>) -> Arc<Self> {
             let (mono_tx, _) = watch::channel(clock.monotonic_ms());
@@ -1996,6 +2003,7 @@ pub(super) mod tests {
             Self::start_with_timer(root, socket, snapshot, clock, Arc::new(TokioConnTimer)).await
         }
 
+        #[cfg_attr(not(unix), allow(dead_code))]
         async fn start_with_virtual_timer(
             root: &Path,
             socket: Option<&Path>,
@@ -2957,6 +2965,7 @@ pub(super) mod tests {
     /// callers. Refused at the tailnet admission layer with the same
     /// `local_loopback_required` / `not_delivered` body and zero runtime
     /// dispatch; readonly `herdr_mcp.core.*` methods keep working.
+    #[cfg(unix)]
     #[test]
     fn tailnet_refuses_core_terminal_send_and_terminal_writes_before_dispatch() {
         use std::io::{BufRead, BufReader, Write};

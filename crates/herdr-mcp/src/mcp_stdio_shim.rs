@@ -2728,6 +2728,7 @@ impl CrossDeviceClientConfig {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn for_test(
         source_device_id: String,
         source_instance: String,
@@ -2779,6 +2780,7 @@ impl CrossDeviceTailnetRouter {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn new_for_test(
         status_provider: Box<dyn TailnetStatusProvider>,
         test_endpoint_rewrites: HashMap<String, String>,
@@ -2790,6 +2792,7 @@ impl CrossDeviceTailnetRouter {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn new_unavailable_for_test() -> Self {
         Self(TailnetRouter::new_unavailable_for_test())
     }
@@ -2809,6 +2812,7 @@ pub(crate) struct RemoteTransportFailure {
     pub(crate) retryable: bool,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone)]
 pub(crate) struct DirectAttachEndpoint {
     pub(crate) dial_addr: String,
@@ -2826,6 +2830,7 @@ impl std::fmt::Debug for DirectAttachEndpoint {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl DirectAttachEndpoint {
     pub(crate) fn direct_token(&self) -> &str {
         &self.direct_token
@@ -2836,6 +2841,7 @@ impl DirectAttachEndpoint {
 /// cross-device `hm attach` observer stream. Never falls back to Edge Relay:
 /// when local Tailscale or target direct-token issuance is unavailable, fails
 /// closed with `runtime_capability_unsupported` (Edge attach is deferred to H1-A6).
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn acquire_direct_attach_endpoint(
     cfg: &CrossDeviceClientConfig,
     tailnet: &mut CrossDeviceTailnetRouter,

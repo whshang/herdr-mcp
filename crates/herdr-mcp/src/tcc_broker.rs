@@ -2959,6 +2959,8 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
         .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
     file.sync_all()
         .map_err(|error| format!("cannot sync {}: {error}", temp.display()))?;
+    #[cfg(not(unix))]
+    let _ = mode;
     #[cfg(unix)]
     std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode))
         .map_err(|error| format!("cannot chmod {}: {error}", temp.display()))?;
@@ -3375,6 +3377,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn dispatches_real_git_repo_and_rejects_unsafe_paths() {
         let dir = temp_dir("dispatch");
         let root = dir.join("repo");
@@ -3420,19 +3426,26 @@ mod tests {
         assert_eq!(out["reason"].as_str(), Some("secret_path_denied"));
 
         // Symlink escape: a symlink inside root pointing outside.
-        let outside_file = dir.join("outside.txt");
-        fs::write(&outside_file, "secret\n").unwrap();
-        let link = root.join("escape.txt");
-        std::os::unix::fs::symlink(&outside_file, &link).unwrap();
-        let symlink = request("fs_read", &snapshot, json!({"path": link}));
-        let out = handle_request_bytes(&serde_json::to_vec(&symlink).unwrap()).unwrap();
-        assert_eq!(out["ok"].as_bool(), Some(false));
-        assert_eq!(out["reason"].as_str(), Some("symlink_escape"));
+        #[cfg(unix)]
+        {
+            let outside_file = dir.join("outside.txt");
+            fs::write(&outside_file, "secret\n").unwrap();
+            let link = root.join("escape.txt");
+            std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+            let symlink = request("fs_read", &snapshot, json!({"path": link}));
+            let out = handle_request_bytes(&serde_json::to_vec(&symlink).unwrap()).unwrap();
+            assert_eq!(out["ok"].as_bool(), Some(false));
+            assert_eq!(out["reason"].as_str(), Some("symlink_escape"));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn image_response_round_trips_through_broker_shape() {
         let dir = temp_dir("image");
         let root = dir.join("repo");
@@ -3545,6 +3558,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn stream_protocol_requests_reuse_last_snapshot_across_frames() {
         let root = temp_dir("stream-reuse");
         init_git_repo(&root);
@@ -3579,6 +3596,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn stream_protocol_rejects_bad_op_missing_snapshot_and_seq_gap() {
         let root = temp_dir("stream-errors");
         init_git_repo(&root);

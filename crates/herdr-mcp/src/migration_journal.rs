@@ -1,3 +1,5 @@
+#![cfg_attr(not(unix), allow(dead_code))]
+
 //! Durable migration journal executor, preflight inventory, and read-only
 //! doctor projection for the 4-process -> single-host migration (P1-4B).
 //!

@@ -1,3 +1,5 @@
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use crate::exec_compact;
 use crate::herdr::HerdrClient;
 use crate::state_store::{ClosedExecSessionRecord, ExecSessionFence, StateStore};
@@ -3075,6 +3077,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "test command fixtures use POSIX sh syntax (printf/awk/sleep/pwd) incompatible with Windows PowerShell (follow-up: add PowerShell fixture variants)"
+    )]
     fn session_captures_output_and_exit() {
         let registry = registry();
         let started = registry
@@ -3122,6 +3128,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "test command fixtures use POSIX sh syntax (printf/awk/sleep/pwd) incompatible with Windows PowerShell (follow-up: add PowerShell fixture variants)"
+    )]
     fn small_success_stays_verbatim() {
         let registry = registry();
         let started = registry
@@ -3138,6 +3148,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "test command fixtures use POSIX sh syntax (printf/awk/sleep/pwd) incompatible with Windows PowerShell (follow-up: add PowerShell fixture variants)"
+    )]
     fn large_success_compacts_head_and_tail() {
         let registry = registry();
         let started = registry
@@ -3173,6 +3187,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "test command fixtures use POSIX sh syntax (printf/awk/sleep/pwd) incompatible with Windows PowerShell (follow-up: add PowerShell fixture variants)"
+    )]
     fn uniform_json_success_compacts_but_chunk_reads_recover_raw_bytes() {
         let registry = registry();
         let command = r#"awk 'BEGIN{printf "["; for(i=0;i<600;i++){if(i)printf ","; printf "{\"id\":%d,\"name\":\"worker-%03d\",\"status\":\"idle\",\"workspace\":\"w1\"}",i,i}; printf "]"}'"#;
@@ -3205,6 +3223,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "test command fixtures use POSIX sh syntax (printf/awk/sleep/pwd) incompatible with Windows PowerShell (follow-up: add PowerShell fixture variants)"
+    )]
     fn completed_incremental_read_exposes_compact_completion_evidence() {
         let registry = registry();
         let started = registry
@@ -3229,6 +3251,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "test command fixtures use POSIX sh syntax (printf/awk/sleep/pwd) incompatible with Windows PowerShell (follow-up: add PowerShell fixture variants)"
+    )]
     fn failure_keeps_full_diagnostic_output() {
         let registry = registry();
         let started = registry
@@ -3255,6 +3281,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "test command fixtures use POSIX sh syntax (printf/awk/sleep/pwd) incompatible with Windows PowerShell (follow-up: add PowerShell fixture variants)"
+    )]
     fn truncated_success_stays_raw() {
         let registry = registry();
         let started = registry
@@ -3279,6 +3309,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "test command fixtures use POSIX sh syntax (printf/awk/sleep/pwd) incompatible with Windows PowerShell (follow-up: add PowerShell fixture variants)"
+    )]
     fn in_progress_read_does_not_compact() {
         let registry = registry();
         let started = registry
@@ -3312,6 +3346,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "test command fixtures use POSIX sh syntax (printf/awk/sleep/pwd) incompatible with Windows PowerShell (follow-up: add PowerShell fixture variants)"
+    )]
     fn in_progress_read_exposes_streaming_progress() {
         let registry = registry();
         let started = registry
@@ -3385,6 +3423,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "test command fixtures use POSIX sh syntax (printf/awk/sleep/pwd) incompatible with Windows PowerShell (follow-up: add PowerShell fixture variants)"
+    )]
     fn read_reaps_completed_session_without_monitor_thread() {
         let registry = registry();
         let id = new_session_id();
@@ -3518,12 +3560,12 @@ mod tests {
                 .as_deref(),
             Some(id)
         );
-        let pid = store
-            .scalar_i64("SELECT pid FROM exec_sessions WHERE session_id = (SELECT session_id FROM exec_sessions WHERE state = 'running' LIMIT 1)")
-            .unwrap()
-            .unwrap() as u32;
         #[cfg(unix)]
         {
+            let pid = store
+                .scalar_i64("SELECT pid FROM exec_sessions WHERE session_id = (SELECT session_id FROM exec_sessions WHERE state = 'running' LIMIT 1)")
+                .unwrap()
+                .unwrap() as u32;
             thread::sleep(Duration::from_millis(50));
             assert!(process_has_marker(pid, id));
             assert_eq!(process_group_id(pid), Some(pid));
@@ -3861,6 +3903,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "test command fixtures use POSIX sh syntax (printf/awk/sleep/pwd) incompatible with Windows PowerShell (follow-up: add PowerShell fixture variants)"
+    )]
     fn completed_session_evidence_survives_restart_without_reexecution() {
         let path = env::temp_dir().join(format!(
             "herdr-mcp-exec-restart-{}-{}",
@@ -4273,6 +4319,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "test command fixtures use POSIX sh syntax (printf/awk/sleep/pwd) incompatible with Windows PowerShell (follow-up: add PowerShell fixture variants)"
+    )]
     fn recovered_read_beyond_spool_cap_reaches_terminal_offset_without_unread_gap() {
         let path = env::temp_dir().join(format!(
             "herdr-mcp-exec-large-spool-{}-{}",
@@ -4336,6 +4386,10 @@ mod tests {
     /// persistence failures, and the session mutex must not stay held across
     /// the SQLite settle or the spool write.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "test command fixtures use POSIX sh syntax (printf/awk/sleep/pwd) incompatible with Windows PowerShell (follow-up: add PowerShell fixture variants)"
+    )]
     fn concurrent_session_close_persists_each_spool_once_without_failures() {
         let registry = registry();
         const SESSIONS: usize = 48;
@@ -4601,6 +4655,10 @@ mod tests {
     /// phase completed from the resident buffers instead of timing out as
     /// running.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "test command fixtures use POSIX sh syntax (printf/awk/sleep/pwd) incompatible with Windows PowerShell (follow-up: add PowerShell fixture variants)"
+    )]
     fn user_operator_observes_completed_phase_when_native_persist_fails() {
         let path = env::temp_dir().join(format!(
             "herdr-mcp-exec-native-persist-fail-{}-{}",
@@ -4719,6 +4777,10 @@ mod tests {
     /// eviction clock, the row reports unknown times, and the output stays
     /// readable (Codex 7038349860 P1).
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "test command fixtures use POSIX sh syntax (printf/awk/sleep/pwd) incompatible with Windows PowerShell (follow-up: add PowerShell fixture variants)"
+    )]
     fn user_operator_keeps_spool_when_settle_and_abandoned_writes_fail() {
         let path = env::temp_dir().join(format!(
             "herdr-mcp-exec-double-fail-{}-{}",

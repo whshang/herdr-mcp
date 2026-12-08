@@ -968,6 +968,10 @@ mod tests {
         );
     }
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn status_runs_only_inside_managed_git_root() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let unique = SystemTime::now()
@@ -1013,6 +1017,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn status_compacts_output_when_many_files() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let unique = SystemTime::now()
@@ -1075,6 +1083,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn first_dirty_file_checks_multiple_paths_with_one_status_result() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let unique = SystemTime::now()
@@ -1131,6 +1143,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn first_dirty_file_handles_renamed_path_with_no_rename_detection() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let unique = SystemTime::now()
@@ -1261,6 +1277,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn git_diff_collapses_fully_untracked_directories() {
         let root = unique_temp_dir("git-diff-untracked-dir");
         fs::create_dir_all(root.join("bigdir")).unwrap();
@@ -1302,6 +1322,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn git_diff_clean_workspace_returns_empty_untracked() {
         let root = unique_temp_dir("git-diff-clean");
         fs::write(root.join("tracked.txt"), "base\n").unwrap();
@@ -1320,6 +1344,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn git_diff_untracked_partially_tracked_dir_still_lists_files() {
         let root = unique_temp_dir("git-diff-partial-dir");
         fs::create_dir_all(root.join("src")).unwrap();
@@ -1441,6 +1469,10 @@ aaa1111 (api) preserve this prefix
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn small_git_diff_keeps_raw_hunk_body() {
         let root = unique_temp_dir("git-diff-small");
         git_init(&root);
@@ -1470,6 +1502,10 @@ aaa1111 (api) preserve this prefix
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn large_git_diff_compacts_to_grouped_listing() {
         let root = unique_temp_dir("git-diff-large");
         git_init(&root);
@@ -1522,6 +1558,10 @@ aaa1111 (api) preserve this prefix
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn large_single_file_git_diff_compacts_by_size() {
         let root = unique_temp_dir("git-diff-bytes");
         git_init(&root);
@@ -1550,6 +1590,10 @@ aaa1111 (api) preserve this prefix
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn truncated_git_diff_skips_compact() {
         let root = unique_temp_dir("git-diff-trunc");
         git_init(&root);
@@ -1582,6 +1626,10 @@ aaa1111 (api) preserve this prefix
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn git_log_attaches_counts_without_compacting_default() {
         let root = unique_temp_dir("git-log-small");
         git_init(&root);
@@ -1602,6 +1650,10 @@ aaa1111 (api) preserve this prefix
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn git_log_compacts_when_many_commits() {
         let root = unique_temp_dir("git-log-large");
         git_init(&root);
@@ -1628,6 +1680,10 @@ aaa1111 (api) preserve this prefix
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn truncated_git_log_skips_compact() {
         let root = unique_temp_dir("git-log-trunc");
         git_init(&root);
@@ -1646,6 +1702,10 @@ aaa1111 (api) preserve this prefix
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn diff_untracked_only_exposes_bounded_metadata() {
         let root = unique_temp_dir("git-diff-untracked");
         git_init(&root);
@@ -1671,6 +1731,10 @@ aaa1111 (api) preserve this prefix
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn diff_tracked_plus_untracked_reports_both() {
         let root = unique_temp_dir("git-diff-mixed");
         git_init(&root);
@@ -1691,6 +1755,10 @@ aaa1111 (api) preserve this prefix
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn staged_diff_excludes_untracked() {
         let root = unique_temp_dir("git-diff-staged");
         git_init(&root);
@@ -1718,6 +1786,10 @@ aaa1111 (api) preserve this prefix
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn diff_untracked_binary_and_large_are_bounded() {
         let root = unique_temp_dir("git-diff-untracked-binary");
         git_init(&root);
@@ -1748,6 +1820,10 @@ aaa1111 (api) preserve this prefix
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn diff_untracked_respects_path_filter_and_secret_denial() {
         let root = unique_temp_dir("git-diff-untracked-path");
         git_init(&root);

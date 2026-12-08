@@ -618,6 +618,7 @@ impl TailnetAdmissionState {
         &self.clock
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn subscribe_revocation_updates(&self) -> tokio::sync::watch::Receiver<u64> {
         self.snapshot_version_tx.subscribe()
     }

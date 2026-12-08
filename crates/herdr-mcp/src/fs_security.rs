@@ -224,6 +224,10 @@ struct HomeGuard {
 impl HomeGuard {
     fn new(home: &Path) -> Self {
         let mut spellings = vec![home.to_path_buf()];
+        #[cfg(windows)]
+        if let Ok(canonical) = std::fs::canonicalize(home) {
+            spellings.push(canonical);
+        }
         if let Some(primary) = firmlink_primary_spelling(home) {
             spellings.push(primary);
         }
@@ -908,6 +912,7 @@ mod tests {
 
     /// A `ProjectInfo` for a vcs-less cwd, for guard-level unit tests that need
     /// an injected HOME instead of the host's real one.
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn vcs_less_project(root: &Path) -> crate::projects::ProjectInfo {
         crate::projects::ProjectInfo {
             root: root.to_path_buf(),
@@ -1144,7 +1149,11 @@ mod tests {
 
     #[test]
     fn home_and_its_ancestors_are_never_operational_roots() {
-        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set on this host"));
+        let home = PathBuf::from(
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .expect("HOME or USERPROFILE is set on this host"),
+        );
         let mut candidates = vec![home.clone()];
         let mut ancestor = home.as_path();
         while let Some(parent) = ancestor.parent() {
@@ -1222,6 +1231,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn git_root_behavior_is_unchanged_by_the_operational_surface() {
         let root = repo();
         let file = root.join("src.txt");
@@ -1259,6 +1272,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn managed_roots_from_matches_snapshot_derive() {
         let root = repo();
         let snap = snapshot(&root);
@@ -1276,7 +1293,10 @@ mod tests {
 
     #[test]
     fn exact_project_root_validation_is_metadata_only() {
+        #[cfg(unix)]
         let root = PathBuf::from("/Users/example/Documents/not-present-on-test-host");
+        #[cfg(windows)]
+        let root = PathBuf::from(r"C:\Users\example\Documents\not-present-on-test-host");
         let mut project_map = std::collections::BTreeMap::new();
         project_map.insert(
             root.clone(),
@@ -1317,6 +1337,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn accepts_existing_file_inside_managed_git_root() {
         let root = repo();
         let file = root.join("src.txt");
@@ -1381,6 +1405,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn accepts_new_target_only_when_parent_is_managed_and_real() {
         let root = repo();
         let src = root.join("src");
@@ -1404,6 +1432,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn rejects_secret_paths_and_outside_roots() {
         let root = repo();
         let secret = root.join(".env.production");

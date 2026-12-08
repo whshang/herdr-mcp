@@ -9837,6 +9837,10 @@ mod pairing_via_relay_tests {
 
     /// user operator | Given direct Edge is blocked while a built-in relay can reach Edge | When worker connect opts in via --pairing-via-relay | Then one device and one isolated credential binding are persisted with canonical origin unchanged, and direct-reachable skips the relay
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires openssl CLI in PATH for TLS test fixtures (follow-up: generate certs in-process or install openssl on Windows)"
+    )]
     fn user_operator_given_blocked_direct_edge_when_pairing_via_relay_opted_in_then_one_device_and_credential_persisted_with_canonical_origin()
      {
         // Verify opt-in env/flag gating and default_embedded_relays URL derivation.
@@ -10018,6 +10022,10 @@ mod pairing_via_relay_tests {
 
     /// user operator | Given opt-in off, direct TLS mismatch, Edge 5xx, commit-then-drop response loss, relay rejections, or post-consume local failure | When worker connect runs | Then it enforces no unauthorized fallback, at most one consume POST across all paths, unknown on ambiguous delivery, and honest remote-registered-local-not-ready guidance
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires openssl CLI in PATH for TLS test fixtures (follow-up: generate certs in-process or install openssl on Windows)"
+    )]
     fn user_operator_given_pairing_via_relay_failures_when_connecting_then_enforces_no_fallback_single_post_unknown_and_honest_recovery()
      {
         let pki = TestPki::new("negative-main");
@@ -10435,6 +10443,10 @@ mod pairing_via_relay_tests {
 
     /// user operator | Given neither --pairing-via-relay nor HERDR_MCP_PAIRING_VIA_RELAY=1 is set | When worker connect runs | Then it preserves main client behavior (redirects, proxy fallback on 5xx), main error text, and main success JSON without pairing_transport
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires openssl CLI in PATH for TLS test fixtures (follow-up: generate certs in-process or install openssl on Windows)"
+    )]
     fn user_operator_given_pairing_via_relay_not_opted_in_when_connecting_then_matches_main_client_errors_and_json()
      {
         let pki = TestPki::new("no-opt-in");
@@ -10701,6 +10713,10 @@ mod pairing_via_relay_tests {
 
     /// user operator | Given a named instance with a 0700 isolated config dir and a live production config | When worker connect and worker revoke run in isolated mode | Then only the isolated config and per-device credential are touched, activate/reconcile counters stay zero, production config hash is unchanged, and standard mode remains byte-identical
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires openssl CLI in PATH for TLS test fixtures (follow-up: generate certs in-process or install openssl on Windows)"
+    )]
     fn user_operator_given_named_instance_when_isolated_connect_and_revoke_then_only_isolated_dir_and_device_credential_touched()
      {
         let _env_lock = crate::test_env::lock();
@@ -11270,6 +11286,10 @@ mod pairing_via_relay_tests {
     }
     /// user operator | Given a device completed relay-path pairing under a direct-Edge blackhole | When worker connect is re-run with the same pairing address and code | Then active reuse succeeds and unreachable inventory fails closed without a second consume POST (one consume POST total)
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires openssl CLI in PATH for TLS test fixtures (follow-up: generate certs in-process or install openssl on Windows)"
+    )]
     fn user_operator_given_completed_relay_pairing_when_rerunning_worker_connect_then_never_consumes_pairing_a_second_time()
      {
         let pki = TestPki::new("e1c-rerun");
@@ -11431,6 +11451,10 @@ mod pairing_via_relay_tests {
 
     /// user operator | Given credential store or config write fails after a relay-path consume while direct revoke_self is blackholed | When worker connect handles recovery | Then it reports remote_registered_local_not_ready, applies new-device cleanup vs existing-device preservation rules, prints admin guidance, and never claims revocation
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires openssl CLI in PATH for TLS test fixtures (follow-up: generate certs in-process or install openssl on Windows)"
+    )]
     fn user_operator_given_post_relay_consume_local_write_failures_when_connecting_then_reports_remote_registered_local_not_ready_applies_recovery_rules_and_never_claims_revocation()
      {
         let pki = TestPki::new("e1c-recovery");
@@ -11726,6 +11750,10 @@ mod pairing_via_relay_tests {
 
     /// user operator | Given an already-paired device and earlier half-finished relay pairing failures | When the opt-in flag is off | Then the existing WSS transport ladder is unchanged, no pairing journal is left on disk, and no half-finished pairing is replayed
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires openssl CLI in PATH for TLS test fixtures (follow-up: generate certs in-process or install openssl on Windows)"
+    )]
     fn user_operator_given_already_paired_device_and_half_finished_relay_pairing_when_opt_in_disabled_then_keeps_existing_wss_path_and_replays_nothing()
      {
         let pki = TestPki::new("e1c-wss-fallback");
@@ -11954,6 +11982,10 @@ mod pairing_via_relay_tests {
 
     /// user operator | Given USER is unset in a headless shell | When worker connect runs | Then account resolution falls back safely to passwd or unknown and connect succeeds without failing after consume
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires openssl CLI in PATH for TLS test fixtures (follow-up: generate certs in-process or install openssl on Windows)"
+    )]
     fn user_operator_given_unset_user_env_when_connecting_worker_then_falls_back_safely_and_never_fails_after_consume()
      {
         let _env_lock = crate::test_env::lock();
@@ -12100,6 +12132,10 @@ mod pairing_via_relay_tests {
 
     /// user operator | Given an unwritable config dir or unusable local credential target | When worker connect starts | Then local preflight fails before reading stdin code and makes zero network consume calls
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires openssl CLI in PATH for TLS test fixtures (follow-up: generate certs in-process or install openssl on Windows)"
+    )]
     fn user_operator_given_unwritable_config_dir_when_connecting_worker_then_fails_preflight_before_stdin_or_network_consume()
      {
         let _env_lock = crate::test_env::lock();
@@ -12511,6 +12547,10 @@ mod pairing_via_relay_tests {
     /// user operator | Given an enrolled owner default instance and an online hc machine | When `worker enroll --on <machine>` runs | Then it creates a pairing, delivers address and code only on remote stdin (never argv or output), and completes remote connect with forwarded flags
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires openssl CLI in PATH for TLS test fixtures (follow-up: generate certs in-process or install openssl on Windows)"
+    )]
     fn user_operator_given_online_hc_machine_when_worker_enroll_runs_then_delivers_address_and_code_only_on_stdin_and_enrolls_device()
      {
         let _env_lock = crate::test_env::lock();
@@ -12731,6 +12771,10 @@ mod pairing_via_relay_tests {
     /// user operator | Given an unknown/offline machine, an active serial lock, or a failing remote connect that leaks secrets | When `worker enroll --on <machine>` runs | Then unknown/offline/locked fail before creating a pairing, and remote failure cancels the pairing on Edge without leaking secrets in the error
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires openssl CLI in PATH for TLS test fixtures (follow-up: generate certs in-process or install openssl on Windows)"
+    )]
     fn user_operator_given_unknown_offline_or_failing_remote_when_worker_enroll_runs_then_fails_closed_cancels_pairing_and_redacts_secrets()
      {
         let _env_lock = crate::test_env::lock();
@@ -12974,6 +13018,10 @@ mod pairing_via_relay_tests {
     /// user operator | Given `--remote-binary <ABS_PATH>` and a capable remote binary | When `worker enroll --on <machine>` runs | Then both the capability probe and remote `worker connect --pairing-stdin` invoke that exact absolute binary path via argv
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires openssl CLI in PATH for TLS test fixtures (follow-up: generate certs in-process or install openssl on Windows)"
+    )]
     fn user_operator_given_remote_binary_when_worker_enroll_runs_then_uses_remote_binary_for_probe_and_connect_argv()
      {
         let _env_lock = crate::test_env::lock();
@@ -13106,6 +13154,10 @@ mod pairing_via_relay_tests {
     /// user operator | Given an outdated remote herdr-mcp without `--pairing-stdin` or a relative/invalid `--remote-binary` | When `worker enroll --on <machine>` runs | Then it refuses before creating any pairing and reports the remote version plus `herdr-mcp update apply`
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires openssl CLI in PATH for TLS test fixtures (follow-up: generate certs in-process or install openssl on Windows)"
+    )]
     fn user_operator_given_unsupported_remote_or_invalid_remote_binary_when_worker_enroll_runs_then_refuses_before_creating_pairing()
      {
         let _env_lock = crate::test_env::lock();
@@ -13295,6 +13347,10 @@ mod pairing_via_relay_tests {
     /// user operator | Given a remote hc exec PATH lacking ~/.local/bin while herdr-mcp is installed under remote $HOME | When `worker enroll --on <machine>` runs without `--remote-binary` | Then it resolves the absolute installed binary path via argv-only probes and uses that exact path for capability probe and `worker connect --pairing-stdin`
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires openssl CLI in PATH for TLS test fixtures (follow-up: generate certs in-process or install openssl on Windows)"
+    )]
     fn user_operator_given_remote_path_lacking_local_bin_when_worker_enroll_runs_then_resolves_installed_absolute_binary_for_probe_and_connect()
      {
         let _env_lock = crate::test_env::lock();
@@ -13586,6 +13642,10 @@ mod pairing_via_relay_tests {
     /// user operator | Given a remote machine where herdr-mcp is not installed anywhere or where only an outdated 1.4.1 exists under $HOME/.local/bin | When `worker enroll --on <machine>` runs without `--remote-binary` | Then missing returns a clear `herdr-mcp not installed` error and outdated reports the version/update hint, both with zero pairings created
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires openssl CLI in PATH for TLS test fixtures (follow-up: generate certs in-process or install openssl on Windows)"
+    )]
     fn user_operator_given_missing_or_outdated_remote_when_path_lacks_local_bin_then_fails_before_creating_pairing()
      {
         let _env_lock = crate::test_env::lock();

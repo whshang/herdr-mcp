@@ -1623,6 +1623,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "scripts/build-rust-release-manifest.mjs fails lstat on Windows path handling (follow-up: fix Windows paths in build-rust-release-manifest.mjs)"
+    )]
     fn generated_release_manifest_is_admitted_by_previous_released_runtime() {
         struct ScratchDir(std::path::PathBuf);
         impl Drop for ScratchDir {

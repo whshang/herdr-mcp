@@ -456,10 +456,14 @@ mod tests {
 
     #[test]
     fn saved_preference_preserves_other_ui_keys_and_auto_removes_only_language() {
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .replace(':', "_");
         let path = std::env::temp_dir().join(format!(
             "herdr-mcp-locale-test-{}-{}.json",
             std::process::id(),
-            std::thread::current().name().unwrap_or("unnamed")
+            thread_name
         ));
         fs::write(&path, r#"{"theme":"dark","lang":"en"}"#).unwrap();
         save_preference(&path, "ja").unwrap();

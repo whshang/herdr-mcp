@@ -1849,9 +1849,9 @@ mod tests {
             .filter_map(|entry| entry["relative_path"].as_str())
             .collect();
         assert!(
-            paths
-                .iter()
-                .any(|path| path.contains("node_modules/pkg/index.js")),
+            paths.iter().any(|path| path
+                .replace('\\', "/")
+                .contains("node_modules/pkg/index.js")),
             "glob=* must descend into node_modules: {paths:?}"
         );
 
@@ -1867,7 +1867,9 @@ mod tests {
             .filter_map(|entry| entry["relative_path"].as_str())
             .collect();
         assert!(
-            js_paths.iter().any(|path| path.contains("src/tool.js")),
+            js_paths
+                .iter()
+                .any(|path| path.replace('\\', "/").contains("src/tool.js")),
             "{js_paths:?}"
         );
         assert!(
@@ -1898,7 +1900,9 @@ mod tests {
             .filter_map(|entry| entry["relative_path"].as_str())
             .collect();
         assert!(
-            paths.iter().any(|path| path.contains("pkg/index.js")),
+            paths
+                .iter()
+                .any(|path| path.replace('\\', "/").contains("pkg/index.js")),
             "{paths:?}"
         );
 
@@ -1906,6 +1910,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn read_list_and_grep_share_managed_root_and_secret_gate() {
         use std::process::Command;
         let root = test_root("fs-tools");
@@ -2093,6 +2101,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn grep_compacts_matches_when_many_hits_across_dirs() {
         use std::process::Command;
         let root = test_root("fs-grep-compact");

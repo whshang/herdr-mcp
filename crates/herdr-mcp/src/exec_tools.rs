@@ -611,6 +611,10 @@ mod tests {
     /// `herdr_exec` must run in the exact live vcs-less cwd instead of
     /// borrowing an unrelated managed Git root.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "test command fixtures use POSIX sh syntax (printf/awk/sleep/pwd) incompatible with Windows PowerShell (follow-up: add PowerShell fixture variants)"
+    )]
     fn exec_start_accepts_an_exact_vcs_less_operational_root() {
         let root = std::env::temp_dir().join(format!(
             "herdr-mcp-exec-operational-{}-{}",

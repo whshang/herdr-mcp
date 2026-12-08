@@ -1,3 +1,5 @@
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 //! Chrome Native Messaging data plane for the Rust runtime.
 //!
 //! The installer remains on the existing compatibility path for now. This
@@ -678,10 +680,8 @@ fn serve_message<W: Write>(
 
     #[cfg(not(unix))]
     {
-        let _ = caller_origin;
-        let _ = encoded_size;
-        let _ = log;
-        return refuse(writer, "unsupported_platform", message.get("request_id"));
+        let _ = (caller_origin, encoded_size, log, cancelled);
+        refuse(writer, "unsupported_platform", message.get("request_id"))
     }
 
     #[cfg(unix)]

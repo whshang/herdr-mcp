@@ -1,3 +1,5 @@
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 //! Read-only tmux terminal backend (`herdr_mcp.terminal.{list,read,search}`, issue #1120 slice 1).
 //!
 //! Security and contract invariants:
@@ -1671,10 +1673,10 @@ fn run_tmux_readonly(
 pub(crate) fn resolve_tmux_binary() -> Result<PathBuf, TmuxError> {
     #[cfg(not(unix))]
     {
-        return Err(TmuxError::new(
+        Err(TmuxError::new(
             "tmux_unsupported_platform",
             "local tmux Unix sockets are only supported on Unix platforms",
-        ));
+        ))
     }
     #[cfg(unix)]
     {
@@ -3629,11 +3631,11 @@ pub(crate) fn handle_run(
             expected_generation,
             deadline,
         );
-        return TmuxError::new(
+        TmuxError::new(
             "tmux_unsupported_platform",
             "local tmux Unix sockets are only supported on Unix platforms",
         )
-        .into_json(method);
+        .into_json(method)
     }
 
     #[cfg(unix)]
@@ -3968,11 +3970,11 @@ pub(crate) fn handle_send(
     #[cfg(not(unix))]
     {
         let _ = (terminals, tmux_bin, store, deadline);
-        return TmuxError::new(
+        TmuxError::new(
             "tmux_unsupported_platform",
             "local tmux Unix sockets are only supported on Unix platforms",
         )
-        .into_json(method);
+        .into_json(method)
     }
 
     #[cfg(unix)]
@@ -4087,11 +4089,11 @@ pub(crate) fn handle_keys(
     #[cfg(not(unix))]
     {
         let _ = (terminals, tmux_bin, store, mapped_keys, deadline);
-        return TmuxError::new(
+        TmuxError::new(
             "tmux_unsupported_platform",
             "local tmux Unix sockets are only supported on Unix platforms",
         )
-        .into_json(method);
+        .into_json(method)
     }
 
     #[cfg(unix)]
@@ -4193,11 +4195,11 @@ pub(crate) fn handle_kill(
     #[cfg(not(unix))]
     {
         let _ = (terminals, tmux_bin, store, deadline);
-        return TmuxError::new(
+        TmuxError::new(
             "tmux_unsupported_platform",
             "local tmux Unix sockets are only supported on Unix platforms",
         )
-        .into_json(method);
+        .into_json(method)
     }
 
     #[cfg(unix)]

@@ -29,6 +29,7 @@ pub(crate) enum DocumentsPermission {
 impl DocumentsPermission {
     /// Machine-readable token shared by `doctor`, `update status` and the
     /// persisted preflight so every surface names the same state.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn state_token(&self) -> &'static str {
         match self {
             Self::Available => "available",
@@ -52,6 +53,7 @@ impl DocumentsPermission {
 
     /// The preflight object persisted after `update apply` activates a Runtime
     /// and exposed by `doctor` / `update status`.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn preflight_view(&self) -> Value {
         let detail = match self {
             Self::ProbeFailed(detail) => Some(detail.clone()),
@@ -582,6 +584,7 @@ pub(crate) fn tcc_preflight_path(config_dir: &Path) -> PathBuf {
 
 /// Record one preflight result. Best effort: a failed write never fails an
 /// update that already committed, it only leaves the previous record in place.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn persist_tcc_preflight(
     config_dir: &Path,
     permission: &DocumentsPermission,
@@ -623,6 +626,7 @@ pub(crate) fn persisted_tcc_preflight(config_dir: &Path) -> Value {
 /// macOS dialog can appear per upgrade and it is created by the stable broker
 /// identity rather than the rotating runtime generation. The result is persisted
 /// so later status queries read it instead of probing.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn preflight_after_activation(config_dir: &Path) -> Value {
     let permission = probe_documents_permission(config_dir);
     let _ = persist_tcc_preflight(config_dir, &permission);

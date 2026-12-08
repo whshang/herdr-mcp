@@ -79,6 +79,7 @@ fn assert_narrow_test_invalidation(caller: &str, path: &Path, identity: Option<&
     } else {
         std::fs::canonicalize(path).ok()
     };
+    #[cfg_attr(not(unix), allow(unused_mut, clippy::useless_vec))]
     let mut shared_roots = vec![temp_dir, canonical_temp];
     #[cfg(unix)]
     {
@@ -1332,9 +1333,7 @@ fn should_use_stable_broker(snapshot: &Value, path: &Path) -> bool {
 }
 
 fn is_herdr_managed_worktree(path: &Path) -> bool {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .is_some_and(|home| path.starts_with(home.join(".herdr").join("worktrees")))
+    home_dir().is_some_and(|home| path.starts_with(home.join(".herdr").join("worktrees")))
 }
 
 fn snapshot_declares_protected_repo_storage(snapshot: &Value, path: &Path) -> bool {
@@ -1498,6 +1497,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn derives_git_root_dirty_state_and_workspace_mapping() {
         let root = temp_dir();
         let nested = root.join("nested");
@@ -1575,6 +1578,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn concurrent_derives_singleflight_one_git_status_probe() {
         // Cache-hit assertions: serialize against tests that clear the whole
         // git-status cache (they hold the same guard).
@@ -1606,6 +1613,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn git_status_ttl_expiry_refreshes_the_probe() {
         // Shared-cache invalidations from parallel tests must not poison this
         // probe count (pi 7035463441).
@@ -1633,6 +1644,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn write_invalidation_makes_next_inspect_see_new_git_status() {
         let root = temp_dir();
         fs::create_dir_all(&root).unwrap();
@@ -1657,6 +1672,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn write_invalidation_for_path_makes_next_inspect_see_new_git_status() {
         let root = temp_dir();
         let nested = root.join("subdir");
@@ -1684,6 +1703,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn write_invalidation_leaves_sibling_root_with_shared_name_prefix() {
         // Cache-residency assertions must serialize against whole-cache clears
         // and virtual clock advances that hold the same guard.
@@ -1720,6 +1743,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn expired_entries_are_evicted_on_the_next_probe() {
         // The clear-all fallback poisons unrelated in-flight probes; hold the
         // shared-cache lock so this probe count cannot be disturbed (pi
@@ -1757,6 +1784,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn wedged_probe_marker_is_released_and_waiters_recover() {
         // Cache-hit assertions: serialize against tests that clear the whole
         // git-status cache (they hold the same guard).
@@ -1808,6 +1839,10 @@ mod tests {
     /// the invalidation wins — no entry is backfilled (Codex 7035056472 /
     /// Claude 7035902838 P1).
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn evicted_probe_result_is_refused_after_a_write() {
         let _env_guard = crate::test_env::lock();
         let root = temp_dir();
@@ -1939,6 +1974,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn identified_probe_survives_an_unrelated_write() {
         let _env_guard = crate::test_env::lock();
         // The fence's inverse: a probe whose repo identity IS provable keeps
@@ -1978,6 +2017,10 @@ mod tests {
     /// published under the alias and the next inspect re-probes with the real
     /// identity (Codex 7333351788 blocking 3).
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn probe_that_observes_a_rebound_identity_is_not_published() {
         let _env_guard = crate::test_env::lock();
         let root = temp_dir();
@@ -2104,7 +2147,10 @@ mod tests {
 
     #[test]
     fn routing_trusts_declared_worktree_without_touching_the_filesystem() {
+        #[cfg(unix)]
         let root = PathBuf::from("/Users/example/Documents/does-not-need-to-exist");
+        #[cfg(windows)]
+        let root = PathBuf::from(r"C:\Users\example\Documents\does-not-need-to-exist");
         let nested = root.join("nested");
         let snapshot = json!({
             "workspaces": [{
@@ -2112,7 +2158,7 @@ mod tests {
                 "worktree": {
                     "checkout_path": root.to_string_lossy(),
                     "repo_root": root.to_string_lossy(),
-                    "repo_key": "/Users/example/Documents/does-not-need-to-exist/.git"
+                    "repo_key": root.join(".git").to_string_lossy()
                 }
             }],
             "panes": [{
@@ -2154,7 +2200,11 @@ mod tests {
 
     #[test]
     fn herdr_managed_worktree_root_discovery_does_not_require_broker() {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let home = PathBuf::from(
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .unwrap(),
+        );
         let checkout = home
             .join(".herdr")
             .join("worktrees")
@@ -2205,6 +2255,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn derive_routing_for_backend_none_builds_git_and_operational_roots_and_tui_stays_snapshot_only()
      {
         let base = temp_dir();

@@ -12,7 +12,12 @@ use crate::cli::UpdateCommand;
 use crate::config::{Config, UpdateChannel};
 use crate::paths::RuntimePaths;
 use crate::release_trust::{self, ReleaseIdentity};
-use crate::standalone_extension::{ExtensionVersionReport, StagedExtension, StagedExtensionState};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::standalone_extension::ExtensionVersionReport;
+use crate::standalone_extension::StagedExtension;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::standalone_extension::StagedExtensionState;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::state_store::SCHEMA_VERSION;
 use crate::updater_store::{UpdateJobRecord, UpdateStore};
 use reqwest::blocking::{Client, Response};
@@ -54,10 +59,11 @@ use std::os::unix::process::CommandExt;
 mod release_plan;
 
 use release_plan::{
-    DiscoveredRelease, MANIFEST_CACHE_MAX_AGE_SECS, ManifestSource, OlderRelease,
-    OlderReleasePolicy, ReleaseAsset, ReleaseDiscovery, ReleasePlan, StateSchemaMigration,
-    UpgradeLadder, UpgradeRefusal, fetch_release_plan,
+    DiscoveredRelease, MANIFEST_CACHE_MAX_AGE_SECS, ManifestSource, OlderReleasePolicy,
+    ReleaseDiscovery, StateSchemaMigration, UpgradeLadder, UpgradeRefusal, fetch_release_plan,
 };
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use release_plan::{OlderRelease, ReleaseAsset, ReleasePlan};
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod scheduled_tests;
@@ -479,6 +485,7 @@ fn stage_standalone_extension_after_update(
 /// The update path passes `false` when the broker preflight is pending or was
 /// refused: the alias probe is a `~/Documents` request, and the same upgrade must
 /// not ask twice.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn stage_standalone_extension_after_update_with_policy(
     reference: Option<&str>,
     allow_alias_probe: bool,
@@ -597,6 +604,7 @@ fn macos_tcc_prompt_notice() -> Option<Value> {
     }))
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[cfg(not(target_os = "macos"))]
 fn macos_tcc_prompt_notice() -> Option<Value> {
     None
@@ -768,11 +776,13 @@ fn runtime_update_succeeded_result(outcome: RuntimeUpdateOutcome<'_>) -> (Value,
 
 /// Next action for a refused migration caused by a leftover rollback copy:
 /// verifying the installed broker is what removes that copy.
+#[cfg_attr(not(unix), allow(dead_code))]
 const STALE_BACKUP_NEXT_ACTION: &str = "herdr-mcp permissions verify";
 
 /// Pure decision behind [`migrate_broker_after_update`]: `installed` is the
 /// revision the config dir records (or `None` when it cannot be read), and
 /// `migrate` performs the real replacement.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn broker_migration_decision<F>(
     installed: Option<u32>,
     target: u32,
@@ -836,6 +846,7 @@ where
 /// A migration that ran is a notice (one re-authorization follows); a failed one
 /// is a warning with the command that performs the same migration by hand.
 /// Neither is fatal: the Runtime already committed.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn attach_tcc_broker_migration(payload: &mut Value, migration: Value) {
     let state = migration
         .get("state")
@@ -941,6 +952,7 @@ fn attach_persisted_tcc_records(payload: &mut Value, config_dir: &std::path::Pat
 
 /// Persist the broker migration outcome next to the other update artifacts so
 /// `update status` can report it without re-running codesign or a migration.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn persist_broker_migration(config_dir: &std::path::Path, migration: &Value) {
     let path = config_dir.join("update").join("tcc-broker-migration.json");
     if let Some(parent) = path.parent() {
@@ -1917,6 +1929,7 @@ fn refuse_major_upgrade_inside_managed_exec() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MajorUpgradeBackupState {
     Absent,
@@ -4414,6 +4427,7 @@ fn error_kind(error: &reqwest::Error) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn exec_busy_retry_retries_text_file_busy_until_the_probe_runs() {

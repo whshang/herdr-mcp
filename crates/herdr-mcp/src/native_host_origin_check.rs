@@ -17,6 +17,7 @@ pub(crate) const ALLOWLIST_WARNING_CODE: &str = "loaded_extension_id_not_in_allo
 /// The identity of the development extension that Chrome actually loaded,
 /// derived from the maintainer's environment (never from a checkout or a
 /// fixed generation path), plus the exact command that repairs the mismatch.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedDevExtensionIdentity {
     pub extension_id: String,

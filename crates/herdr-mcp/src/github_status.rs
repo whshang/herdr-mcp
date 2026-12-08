@@ -1081,6 +1081,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn wait_ms_requires_a_prior_fingerprint_and_stays_bounded() {
         let root = temp_repo();
         let snapshot = json!({
@@ -1161,6 +1165,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn project_root_uses_the_shared_managed_project_topology() {
         let root = temp_repo();
         let snapshot = json!({

@@ -1,3 +1,5 @@
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 //! Bounded, short-lived local cache for ChatGPT Web generated-image artifacts.
 //!
 //! This is the Rust-side landing point of the authenticated byte bridge. The

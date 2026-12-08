@@ -916,11 +916,11 @@ fn home_dir() -> Option<PathBuf> {
 fn current_username() -> String {
     #[cfg(target_os = "windows")]
     {
-        return env::var("USERNAME")
+        env::var("USERNAME")
             .ok()
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "unknown".to_owned());
+            .unwrap_or_else(|| "unknown".to_owned())
     }
     #[cfg(not(target_os = "windows"))]
     Command::new("id")

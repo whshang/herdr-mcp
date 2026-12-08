@@ -591,6 +591,11 @@ fn copy(input: &Value, output: &mut Map<String, Value>, from: &str, to: &str) {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    const TEST_DEMO_ROOT: &str = "/tmp/demo";
+    #[cfg(windows)]
+    const TEST_DEMO_ROOT: &str = r"C:\tmp\demo";
+
     fn fixture() -> Value {
         json!({
             "focused_workspace_id": "w1",
@@ -601,7 +606,7 @@ mod tests {
                 "focused": true,
                 "pane_count": 1,
                 "tab_count": 1,
-                "worktree": {"checkout_path": "/tmp/demo"}
+                "worktree": {"checkout_path": TEST_DEMO_ROOT}
             }],
             "tabs": [{
                 "tab_id": "w1:t1",
@@ -611,7 +616,7 @@ mod tests {
             "panes": [{
                 "pane_id": "w1:p1",
                 "workspace_id": "w1",
-                "cwd": "/tmp/demo"
+                "cwd": TEST_DEMO_ROOT
             }],
             "agents": [{
                 "name": "pi-task-one",
@@ -619,7 +624,7 @@ mod tests {
                 "agent_status": "working",
                 "workspace_id": "w1",
                 "pane_id": "w1:p1",
-                "cwd": "/tmp/demo",
+                "cwd": TEST_DEMO_ROOT,
                 "state_change_seq": 42,
                 "agent_session": {"source": "herdr:pi", "kind": "path", "value": "session.jsonl"}
             }]
@@ -663,8 +668,11 @@ mod tests {
         assert_eq!(output["focused_workspace"], "w1");
         assert_eq!(output["focused_pane"], "w1:p1");
         assert_eq!(output["workspaces"][0]["id"], "w1");
-        assert_eq!(output["workspaces"][0]["cwd"], "/tmp/demo");
-        assert_eq!(output["workspaces"][0]["projects"][0]["root"], "/tmp/demo");
+        assert_eq!(output["workspaces"][0]["cwd"], TEST_DEMO_ROOT);
+        assert_eq!(
+            output["workspaces"][0]["projects"][0]["root"],
+            TEST_DEMO_ROOT
+        );
         assert_eq!(output["workspaces"][0]["projects"][0]["managed"], true);
         assert_eq!(
             output["workspaces"][0]["projects"][0]["git_status_observed"],
@@ -699,10 +707,10 @@ mod tests {
         assert!(output["capability_inventory"]["available_agents"].is_null());
         assert_eq!(output["agents"][0]["capabilities"]["source"], "live_only");
         assert_eq!(output["semantic"], output["semantic_judgment"]);
-        assert_eq!(output["workstation_info"]["default_cwd"], "/tmp/demo");
+        assert_eq!(output["workstation_info"]["default_cwd"], TEST_DEMO_ROOT);
         assert_eq!(
             output["workstation_info"]["managed_git_roots"],
-            json!(["/tmp/demo"])
+            json!([TEST_DEMO_ROOT])
         );
         assert!(output.get("warnings").is_none());
     }

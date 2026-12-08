@@ -42,6 +42,7 @@ pub(super) struct HmDailyOverrides {
 
 impl HmDailyOverrides {
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) fn isolated() -> Self {
         Self {
             test_isolated: true,

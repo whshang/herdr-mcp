@@ -1758,6 +1758,10 @@ device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "tmux/rex Unix socket paths are Unix-only; Windows Path::is_absolute rejects /tmp/... (follow-up: gate or add Windows transport when supported)"
+    )]
     fn terminals_tmux_config_round_trips_and_validates_aliases_and_absolute_sockets() {
         let default_rendered = Config::default().render();
         assert!(
@@ -1857,6 +1861,10 @@ device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "tmux/rex Unix socket paths are Unix-only; Windows Path::is_absolute rejects /tmp/... (follow-up: gate or add Windows transport when supported)"
+    )]
     fn terminals_remote_read_allowlist_round_trips_and_validates_endpoints_and_objects() {
         let mut cfg = Config::default();
         cfg.terminals

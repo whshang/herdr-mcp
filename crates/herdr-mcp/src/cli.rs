@@ -535,6 +535,7 @@ impl NativeHostCommand {
     ///
     /// Only `install` and `use` accept the flag. Status, rollback, and uninstall
     /// honor the persisted set and do not take new paths.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn user_data_dirs(&self) -> &[String] {
         match self {
             Self::Install { user_data_dirs }

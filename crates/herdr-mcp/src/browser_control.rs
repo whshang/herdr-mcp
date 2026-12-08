@@ -543,15 +543,23 @@ fn invalid(message: &str) -> Value {
 mod tests {
     use super::*;
     use crate::state_cache::EventCache;
+    #[cfg(unix)]
     use crate::state_store::StateStore;
     use serde_json::json;
+    #[cfg(unix)]
     use std::io::{BufRead, BufReader, Write};
+    #[cfg(unix)]
     use std::os::unix::net::UnixListener;
+    #[cfg(unix)]
     use std::path::PathBuf;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(unix)]
     use std::thread;
+    #[cfg(unix)]
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[cfg(unix)]
     static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
 
     fn pane(agent: Option<&str>, status: &str, revision: u64) -> Value {
@@ -587,6 +595,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn temp_socket() -> PathBuf {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -599,6 +608,7 @@ mod tests {
         ))
     }
 
+    #[cfg(unix)]
     #[test]
     fn agent_prompt_uses_existing_prompt_reliability_and_replays() {
         let socket = temp_socket();
@@ -687,6 +697,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn terminal_input_runs_on_the_fenced_terminal_pane() {
         let socket = temp_socket();
@@ -732,6 +743,7 @@ mod tests {
         std::fs::remove_file(socket).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn interrupt_sends_ctrl_c_to_the_fenced_agent_pane() {
         let socket = temp_socket();

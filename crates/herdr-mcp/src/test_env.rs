@@ -338,6 +338,7 @@ fn declaration_slot() -> MutexGuard<'static, Option<ReadonlyDeclaration>> {
 
 /// Carries a declaration onto a thread the declaring test started, so a
 /// fixture that moves its work off-thread still observes its own gate.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct AdoptedReadonly {
     previous: Option<bool>,
 }
@@ -348,6 +349,7 @@ impl Drop for AdoptedReadonly {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn adopt_readonly(readonly: Option<bool>) -> Option<AdoptedReadonly> {
     let readonly = readonly?;
     let previous = THREAD_READONLY.with(|slot| slot.replace(Some(readonly)));
@@ -363,6 +365,7 @@ struct WriteRootsDeclaration {
 }
 
 /// Declares `HERDR_MCP_WRITE_ROOTS` for the calling test only, avoiding process-env races.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct WriteRootsGuard {
     previous: Option<Option<WriteRootsDeclaration>>,
     previous_thread: Option<Vec<std::path::PathBuf>>,
@@ -384,6 +387,7 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn write_roots(roots: Vec<std::path::PathBuf>) -> WriteRootsGuard {
     let previous = lock_token_if_owned().map(|token| {
         write_roots_slot().replace(WriteRootsDeclaration {
@@ -446,6 +450,7 @@ impl TempUnixSocketGuard {
 
     /// Guard a directory created solely for socket files: `Drop` runs
     /// `fs::remove_dir_all`, ignoring `NotFound`.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn dir(path: impl Into<std::path::PathBuf>) -> Self {
         Self {
             path: path.into(),

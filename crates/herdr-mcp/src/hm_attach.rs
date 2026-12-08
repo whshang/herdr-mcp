@@ -1,3 +1,5 @@
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 //! `hm attach` local observer (H1-A1), single-writer (H1-A2), and stream resume (H1-A5)
 //! implementation.
 //!

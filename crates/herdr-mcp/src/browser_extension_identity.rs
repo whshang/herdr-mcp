@@ -2,6 +2,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+#[cfg_attr(not(unix), allow(dead_code))]
 const STORE_CONTRACT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../contracts/browser-extension-store.json"
@@ -18,12 +19,14 @@ pub struct BrowserExtensionIdentity {
     pub manifest_key: Option<String>,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Deserialize)]
 struct StoreContract {
     schema_version: u32,
     chrome_web_store: ChromeWebStore,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Deserialize)]
 struct ChromeWebStore {
     extension_id: String,
@@ -41,6 +44,7 @@ struct StandaloneIdentity {
     manifest_key: String,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn official_store_identity() -> Result<BrowserExtensionIdentity, String> {
     let contract: StoreContract = serde_json::from_str(STORE_CONTRACT)
         .map_err(|error| format!("browser extension store contract is invalid JSON: {error}"))?;

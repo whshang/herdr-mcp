@@ -1,3 +1,5 @@
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 //! Herdr Core (`hc`) terminal backend (`herdr_mcp.terminal.{list,read,search}`
 //! from 1.5 slice B2, and receipt-gated write verbs `herdr_mcp.terminal.{run,send,keys}`
 //! from 1.5 slice B4).
@@ -2692,11 +2694,11 @@ pub(crate) fn handle_run(
             expected_target,
             socket_path,
         );
-        return CoreError::new(
+        CoreError::new(
             "herdr_core_windows_ipc_unverified",
             "herdr-core terminal.run is fail-closed on non-Unix platforms",
         )
-        .into_json(method);
+        .into_json(method)
     }
 
     #[cfg(unix)]
@@ -3113,11 +3115,11 @@ pub(crate) fn handle_keys(
     #[cfg(not(unix))]
     {
         let _ = (keys, receipt, socket_path);
-        return CoreError::new(
+        CoreError::new(
             "herdr_core_windows_ipc_unverified",
             "herdr-core terminal.keys is fail-closed on non-Unix platforms",
         )
-        .into_json(method);
+        .into_json(method)
     }
 
     #[cfg(unix)]
@@ -3376,11 +3378,11 @@ pub(crate) fn handle_kill(
     #[cfg(not(unix))]
     {
         let _ = (receipt, socket_path);
-        return CoreError::new(
+        CoreError::new(
             "herdr_core_windows_ipc_unverified",
             "herdr-core terminal.kill is fail-closed on non-Unix platforms",
         )
-        .into_json(method);
+        .into_json(method)
     }
 
     #[cfg(unix)]
@@ -3611,11 +3613,12 @@ pub(crate) fn handle_rm(
 
     #[cfg(not(unix))]
     {
-        return CoreError::new(
+        let _ = (receipt, source_phase, socket_path);
+        CoreError::new(
             "herdr_core_windows_ipc_unverified",
             "herdr-core terminal.rm is fail-closed on non-Unix platforms",
         )
-        .into_json(method);
+        .into_json(method)
     }
     #[cfg(unix)]
     {
@@ -3950,12 +3953,12 @@ pub(crate) fn handle_put(
 
     #[cfg(not(unix))]
     {
-        let _ = (source_root, socket_path);
-        return CoreError::new(
+        let _ = (source_root, socket_path, resolved);
+        CoreError::new(
             "herdr_core_windows_ipc_unverified",
             "herdr-core terminal.put is fail-closed on non-Unix platforms",
         )
-        .into_json(method);
+        .into_json(method)
     }
 
     #[cfg(unix)]
@@ -4090,10 +4093,10 @@ pub(crate) fn verify_owned_terminal_for_reclaim(
     #[cfg(not(unix))]
     {
         let _ = (expected_target, socket_path);
-        return Err(fail(
+        Err(fail(
             "herdr_core_windows_ipc_unverified",
             "herdr-core reclaim is fail-closed on non-Unix platforms".to_owned(),
-        ));
+        ))
     }
 
     #[cfg(unix)]

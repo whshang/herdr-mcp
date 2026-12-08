@@ -3503,6 +3503,10 @@ description: \"user ego\"
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "tests Unix .agents/skills symlink skipped on Windows (follow-up: Windows directory symlink/junction coverage)"
+    )]
     fn user_gets_only_scope_confined_skills_when_project_skills_dir_is_symlinked() {
         // Given a project whose `.agents/skills` directory is itself a symlink,
         // When the caller lists/describes/loads skills for that project root,

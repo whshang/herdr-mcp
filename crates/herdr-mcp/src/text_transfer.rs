@@ -31,7 +31,9 @@ use crate::state_store::{MutationLeaseEnforcementVerdict, StateStore};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -996,6 +998,7 @@ fn home_root() -> Result<PathBuf, Value> {
 
 /// Canonical HOME plus every configured write root. The commit-time path
 /// authority accepts the parent while it is still inside one of these.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn allowed_roots(home: &Path) -> Vec<PathBuf> {
     let mut roots = vec![home.to_path_buf()];
     if let Ok(configured) = std::env::var("HERDR_MCP_WRITE_ROOTS") {
@@ -1269,6 +1272,7 @@ fn open_source_error(path: &Path, error: std::io::Error) -> Value {
     io_fail("read_failed", path, error)
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn hardlink_denied(path: &Path) -> Value {
     json!({
         "ok": false,

@@ -779,6 +779,8 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
         file.sync_all()
             .map_err(|error| format!("cannot sync {}: {error}", temp.display()))?;
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -886,7 +888,7 @@ where
     Err(format!("launchctl failed: {detail}"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

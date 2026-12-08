@@ -16782,6 +16782,10 @@ mod tests {
     /// projection (< 32 KB, far below the 256 KiB Link frame) that reports its
     /// own truncation instead of shipping the whole document.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn work_pickup_default_projection_bounds_a_multi_megabyte_handoff() {
         use crate::state_store::work_journal::WorkState;
         use std::sync::{Arc, Mutex};
@@ -18001,6 +18005,10 @@ mod tests {
     /// When a broker-routed fs_write succeeds in the child | Then the next
     /// derive re-probes instead of serving the stale clean entry.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn user_next_inspect_after_a_broker_write_reprobes_git_status() {
         use std::process::Command;
 
@@ -18078,6 +18086,10 @@ mod tests {
     /// dropped — prefix matching alone cannot reach aliases of the touched
     /// repo, so nothing is trusted.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn user_broker_write_with_empty_identity_or_bad_root_clears_every_cached_status() {
         // Same serialization as the rev-5 test: a clear-all poisons every
         // in-flight probe, including other broker-cache tests'.
@@ -18137,6 +18149,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn user_rev5_broker_write_result_clears_every_cached_status() {
         // Serializes against the other broker-cache tests: the clear-all this
         // test verifies would poison THEIR in-flight probes too.
@@ -28433,6 +28449,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn artifact_import_uses_write_bytes_gates_and_consumes_one_shot() {
         use crate::web_artifact_cache;
         use std::process::Command;
@@ -29269,6 +29289,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "asserts Unix tmux socket_not_found; Windows intentionally returns tmux_unsupported_platform (follow-up: add Windows-specific expectation)"
+    )]
     fn herdr_call_terminal_readonly_routes_through_admission_on_tui_and_core_without_changing_contract()
      {
         let temp_root = std::env::temp_dir().join(format!(
@@ -34770,6 +34794,10 @@ mod client_request_shape_matrix_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+    )]
     fn orchestration_mutation_leases_enforce_single_writer_and_preserve_unleased_roots() {
         use crate::progressive_skills::{
             ORCHESTRATION_LEASE_ACQUIRE_METHOD, ORCHESTRATION_LEASE_LIST_METHOD,
