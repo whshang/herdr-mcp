@@ -1334,6 +1334,13 @@ pub fn print_doctor(
         "single_host": single_host,
         "overall": readiness.as_str(),
     });
+    #[cfg(target_os = "linux")]
+    let doctor_json = {
+        let mut report = doctor_json;
+        report["linux_service"] = service_status
+            .unwrap_or_else(|| json!({"ok": false, "reason": "linux_service_owner_unverified"}));
+        report
+    };
     println!("DOCTOR_JSON {doctor_json}");
     println!("INFO config {}", paths.config_file.display());
     println!("INFO state {}", paths.config_dir.display());

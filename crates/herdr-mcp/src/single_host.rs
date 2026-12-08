@@ -37,6 +37,7 @@ pub const MIGRATION_JOURNAL_SCHEMA_VERSION: u32 = 1;
 pub enum HostOwnerMode {
     /// Legacy 4-process topology: separate LaunchAgents plus stable TCC broker.
     SeparateLaunchAgents,
+    SeparateLinuxOwners,
     /// Target P1 topology: one long-lived host owns all four subsystems.
     SingleHost,
     /// Partial or split ownership (e.g. mid-migration or mixed legacy/host).
@@ -355,11 +356,17 @@ impl MigrationJournal {
         if !is_safe_identifier(&self.migration_id) {
             errors.push("migration_id must be a non-empty safe identifier".to_owned());
         }
-        if self.from_mode != HostOwnerMode::SeparateLaunchAgents {
-            errors.push("from_mode must be separate_launch_agents".to_owned());
-        }
-        if self.to_mode != HostOwnerMode::SingleHost {
-            errors.push("to_mode must be single_host".to_owned());
+        if !matches!(
+            (self.from_mode, self.to_mode),
+            (
+                HostOwnerMode::SeparateLaunchAgents | HostOwnerMode::SeparateLinuxOwners,
+                HostOwnerMode::SingleHost
+            ) | (
+                HostOwnerMode::SingleHost,
+                HostOwnerMode::SeparateLinuxOwners
+            )
+        ) {
+            errors.push("unsupported migration owner transition".to_owned());
         }
         if !is_valid_managed_generation(&self.target_generation) {
             errors.push(format!(

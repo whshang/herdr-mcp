@@ -3,6 +3,7 @@
 use crate::cli::ServiceCommand;
 use crate::config::Config;
 use crate::paths::RuntimePaths;
+use crate::service_manager::{SERVICE_LAYOUT_ENV_KEY, ServiceLayout, ServiceMutationLease};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::env;
@@ -14,6 +15,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod migration;
 
 const SERVICE_UNIT: &str = "herdr-mcp.service";
 const LINK_UNIT: &str = "herdr-mcp-link.service";
@@ -108,6 +111,10 @@ struct LinuxPaths {
 }
 
 impl LinuxPaths {
+    fn layout_file(&self) -> PathBuf {
+        self.runtime_root.join(SERVICE_LAYOUT_ENV_KEY)
+    }
+
     fn rollback_file(&self) -> PathBuf {
         self.runtime_root.join("linux-rollback-generation")
     }
@@ -157,44 +164,67 @@ pub fn run(command: ServiceCommand) -> Result<ExitCode, String> {
         ServiceCommand::Start => {
             ensure_supported_linux_workstation("service start")?;
             let paths = LinuxPaths::discover()?;
-            match backend_for_control(&paths)? {
-                LinuxBackend::SystemdUser => systemctl(&["start", SERVICE_UNIT])?,
-                LinuxBackend::DetachedProcess => start_service_process(&paths)?,
+            let _lease = control_lease(&paths)?;
+            let layout = installed_layout(&paths)?;
+            if layout == ServiceLayout::SingleHostV1 {
+                prove_external_link_absent(&paths)?;
             }
+            let backend = backend_for_control(&paths)?;
+            start_owner(&paths, backend, false)?;
             // Init-less hosts (containers, sandboxes) lose detached processes on
             // host restart. `service start` is the single idempotent recovery
             // command: it also brings an enrolled device's Link back.
-            ensure_enrolled_link_running(&paths)?;
+            if layout == ServiceLayout::SplitCandidateV1 {
+                ensure_enrolled_link_running(&paths)?;
+            } else if let Some(generation) = current_generation(&paths) {
+                wait_for_host(&paths, backend, &generation, false)?;
+            }
             print_json(&status_value()?)?;
         }
         ServiceCommand::Stop => {
             let paths = LinuxPaths::discover()?;
-            match backend_for_control(&paths)? {
-                LinuxBackend::SystemdUser => systemctl(&["stop", SERVICE_UNIT])?,
-                LinuxBackend::DetachedProcess => {
-                    stop_managed_process(&paths.link_process, "link")?;
-                    stop_managed_process(&paths.service_process, "service")?;
-                }
-            }
+            let _lease = control_lease(&paths)?;
+            let backend = backend_for_control(&paths)?;
+            stop_owner(&paths, backend, true)?;
+            stop_owner(&paths, backend, false)?;
             print_json(&status_value()?)?;
         }
         ServiceCommand::Restart => {
             ensure_supported_linux_workstation("service restart")?;
             let paths = LinuxPaths::discover()?;
-            match backend_for_control(&paths)? {
-                LinuxBackend::SystemdUser => systemctl(&["restart", SERVICE_UNIT])?,
-                LinuxBackend::DetachedProcess => {
-                    stop_managed_process(&paths.service_process, "service")?;
-                    start_service_process(&paths)?;
+            let _lease = control_lease(&paths)?;
+            let backend = backend_for_control(&paths)?;
+            if installed_layout(&paths)? == ServiceLayout::SingleHostV1 {
+                prove_external_link_absent(&paths)?;
+                stop_owner(&paths, backend, false)?;
+                start_owner(&paths, backend, false)?;
+                let generation =
+                    current_generation(&paths).ok_or("Linux host generation is missing")?;
+                wait_for_host(&paths, backend, &generation, false)?;
+            } else {
+                match backend {
+                    LinuxBackend::SystemdUser => systemctl(&["restart", SERVICE_UNIT])?,
+                    LinuxBackend::DetachedProcess => {
+                        stop_owner(&paths, backend, false)?;
+                        start_owner(&paths, backend, false)?;
+                    }
                 }
+                wait_for_health(&paths)?;
             }
-            wait_for_health(&paths)?;
             print_json(&status_value()?)?;
         }
         ServiceCommand::Uninstall => uninstall()?,
         ServiceCommand::Rollback => {
             ensure_supported_linux_workstation("service rollback")?;
             rollback()?;
+        }
+        #[cfg(target_os = "linux")]
+        ServiceCommand::RestoreSplit => {
+            ensure_supported_linux_workstation("service rollback --restore-split")?;
+            let paths = LinuxPaths::discover()?;
+            let lease = control_lease(&paths)?;
+            migration::reverse(&paths, &lease)?;
+            print_json(&status_value()?)?;
         }
         ServiceCommand::Guardian { .. } => {
             return Err("service guardian is a macOS launchd recovery primitive".to_owned());
@@ -203,31 +233,16 @@ pub fn run(command: ServiceCommand) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn control_lease(paths: &LinuxPaths) -> Result<ServiceMutationLease, String> {
+    let lease = ServiceMutationLease::acquire(&paths.config_dir)?;
+    migration::recover_interrupted(paths, &lease)?;
+    Ok(lease)
+}
+
 pub fn doctor_status() -> Result<Value, String> {
-    if wsl_environment_detected() {
-        return Ok(unsupported_wsl_status_value());
-    }
-    let paths = LinuxPaths::discover()?;
-    let backend = backend_for_control(&paths)?;
-    let loaded = match backend {
-        LinuxBackend::SystemdUser => unit_active(SERVICE_UNIT),
-        LinuxBackend::DetachedProcess => managed_process_active(&paths.service_process, "service"),
-    };
-    let link_loaded = match backend {
-        LinuxBackend::SystemdUser => unit_active(LINK_UNIT),
-        LinuxBackend::DetachedProcess => managed_process_active(&paths.link_process, "link"),
-    };
-    let healthy = health_once(paths.port);
-    Ok(json!({
-        "ok": loaded && healthy,
-        "implementation": backend.implementation(),
-        "loaded": loaded,
-        "healthy": healthy,
-        "label": SERVICE_UNIT,
-        "generation": current_generation(&paths).unwrap_or_else(|| "-".to_owned()),
-        "unit_path": paths.service_unit,
-        "link_loaded": link_loaded,
-    }))
+    let mut value = status_value()?;
+    value["ok"] = json!(value["loaded"] == true && value["healthy"] == true);
+    Ok(value)
 }
 
 pub fn doctor_runtime_token() -> Result<Option<String>, String> {
@@ -250,14 +265,27 @@ pub(crate) fn link_status_report() -> Result<Value, String> {
     }
     let paths = LinuxPaths::discover()?;
     let backend = backend_for_control(&paths)?;
-    let link_loaded = match backend {
-        LinuxBackend::SystemdUser => unit_active(LINK_UNIT),
-        LinuxBackend::DetachedProcess => managed_process_active(&paths.link_process, "link"),
-    };
+    let single = installed_layout(&paths)? == ServiceLayout::SingleHostV1;
     let current_generation = current_generation(&paths);
-    let active_generation = crate::link::ownership::read_status_active_generation(
-        &paths.config_dir.join("runtime-status.json"),
-    );
+    let host_health = single
+        .then(|| verified_host(&paths, backend, current_generation.as_deref()?))
+        .flatten();
+    let link_loaded = if single {
+        host_health
+            .as_ref()
+            .is_some_and(|health| health["single_host"]["subsystems"]["link"]["state"] == "ready")
+    } else {
+        owner_pid(&paths, backend, true)?.is_some()
+    };
+    let active_generation = if single {
+        host_health
+            .as_ref()
+            .and_then(|health| health["runtime_generation"].as_str().map(str::to_owned))
+    } else {
+        crate::link::ownership::read_status_active_generation(
+            &paths.config_dir.join("runtime-status.json"),
+        )
+    };
     let runtime_current_exists = paths.current_binary.is_file();
 
     let runtime_paths = RuntimePaths::discover()?;
@@ -276,7 +304,7 @@ pub(crate) fn link_status_report() -> Result<Value, String> {
         relay_pool.source,
     );
 
-    Ok(linux_link_status_from_evidence(
+    let mut report = linux_link_status_from_evidence(
         backend,
         link_loaded,
         runtime_current_exists,
@@ -284,7 +312,15 @@ pub(crate) fn link_status_report() -> Result<Value, String> {
         active_generation,
         transport,
         &paths,
-    ))
+    );
+    if single {
+        report["production_owner"] = json!("single_host");
+        report["link_unit"] = Value::Null;
+        report["link_process"] = Value::Null;
+        report["gates"][0]["detail"] = json!("Link readiness is reported by the managed host");
+        report["gates"][2]["id"] = json!("host_generation_current");
+    }
+    Ok(report)
 }
 
 fn linux_link_status_from_evidence(
@@ -399,6 +435,11 @@ fn linux_link_status_from_evidence(
 }
 
 pub fn ensure_link_installed() -> Result<(), String> {
+    let paths = LinuxPaths::discover()?;
+    let _lease = control_lease(&paths)?;
+    if installed_layout(&paths)? == ServiceLayout::SingleHostV1 {
+        return prove_external_link_absent(&paths);
+    }
     ensure_link_installed_with_restart(false)
 }
 
@@ -475,6 +516,17 @@ fn require_link_enrollment(config: &Config) -> Result<(), String> {
 pub fn reconcile_link() -> Result<(), String> {
     ensure_supported_linux_workstation("Link reconcile")?;
     let paths = LinuxPaths::discover()?;
+    let _lease = control_lease(&paths)?;
+    reconcile_link_inner(&paths)
+}
+
+fn reconcile_link_inner(paths: &LinuxPaths) -> Result<(), String> {
+    if installed_layout(paths)? == ServiceLayout::SingleHostV1 {
+        prove_external_link_absent(paths)?;
+        let backend = backend_for_control(paths)?;
+        stop_owner(paths, backend, false)?;
+        return start_owner(paths, backend, false);
+    }
     let runtime_paths = RuntimePaths::discover()?;
     let config = Config::load_for_instance(&runtime_paths.config_file, &runtime_paths.instance)?;
     if config.edge_device_id.is_none() {
@@ -485,7 +537,7 @@ pub fn reconcile_link() -> Result<(), String> {
     // previous generation. Reconcile the control document first: otherwise a
     // freshly restarted Link consumes the stale desired_active value and
     // advertises the superseded generation back to Edge again.
-    reconcile_runtime_control(&paths, &runtime_paths)?;
+    reconcile_runtime_control(paths, &runtime_paths)?;
     ensure_link_installed_with_restart(true)
 }
 
@@ -525,7 +577,12 @@ pub(crate) fn install_from_payload(payload: &Path) -> Result<ExitCode, String> {
 fn install_from(source: &Path) -> Result<(), String> {
     ensure_supported_linux_workstation("service install")?;
     let paths = LinuxPaths::discover()?;
-    let backend = backend_for_install(&paths)?;
+    let lease = control_lease(&paths)?;
+    crate::qualification::ensure_generation_change_allowed_in(
+        &paths.config_dir,
+        "service_install",
+    )?;
+    let backend = backend_for_control(&paths)?;
     let runtime_paths = RuntimePaths::discover()?;
     let config = Config::load_for_instance(&runtime_paths.config_file, &runtime_paths.instance)?;
     ensure_secure_dir(&paths.config_dir, 0o700)?;
@@ -563,20 +620,7 @@ fn install_from(source: &Path) -> Result<(), String> {
         })?;
     }
 
-    let previous_current = fs::read_link(&paths.current_link).ok();
-    let previous_unit = read_optional(&paths.service_unit)?;
-    let previous_backend = read_optional(&paths.backend_file)?;
-    let previous_process_active = backend == LinuxBackend::DetachedProcess
-        && managed_process_active(&paths.service_process, "service");
-    let previous_systemd_active = backend == LinuxBackend::SystemdUser && unit_active(SERVICE_UNIT);
-    let previous_link_active = match backend {
-        LinuxBackend::SystemdUser => unit_active(LINK_UNIT),
-        LinuxBackend::DetachedProcess => managed_process_active(&paths.link_process, "link"),
-    };
-    let reconcile_enrolled_link =
-        should_reconcile_link_after_install(config.edge_device_id.is_some());
-    let runtime_env_existed = paths.runtime_env.exists();
-    if !runtime_env_existed {
+    if !paths.runtime_env.exists() {
         let token = secure_token_hex()?;
         atomic_write(
             &paths.runtime_env,
@@ -587,122 +631,19 @@ fn install_from(source: &Path) -> Result<(), String> {
         read_runtime_token(&paths.runtime_env)?;
     }
 
-    switch_current(&paths.current_link, &generation_dir)?;
-    let link_report = crate::user_cli::ensure_link(&paths.home, &paths.current_binary)?;
-    if backend == LinuxBackend::SystemdUser {
-        atomic_write(
-            &paths.service_unit,
-            service_unit_contents(&paths, &generation_id)?.as_bytes(),
-            0o600,
-        )?;
-    }
-
-    let mut link_reconcile_attempted = false;
-    let activation = (|| -> Result<(), String> {
-        match backend {
-            LinuxBackend::SystemdUser => {
-                systemctl(&["daemon-reload"])?;
-                systemctl(&["enable", SERVICE_UNIT])?;
-                systemctl(&["restart", SERVICE_UNIT])?;
+    let link_report =
+        migration::activate(&paths, &lease, backend, &generation_id, &config, || {
+            // Keep an already-owned Native Host binary on the generation that just
+            // became current. A machine with no managed host returns skipped and
+            // does not create browser manifests. The sync helper resolves the
+            // default ~/.config/herdr-mcp runtime; a custom config root keeps
+            // service install independent of that path.
+            let link_report = crate::user_cli::ensure_link(&paths.home, &paths.current_binary)?;
+            if paths.config_dir == paths.home.join(".config").join("herdr-mcp") {
+                crate::native_host_install::sync_owned_runtime_from_active()?;
             }
-            LinuxBackend::DetachedProcess => {
-                if previous_process_active {
-                    stop_managed_process(&paths.service_process, "service")?;
-                }
-                start_service_process(&paths)?;
-            }
-        }
-        wait_for_health(&paths)?;
-        atomic_write(
-            &paths.backend_file,
-            format!("{}\n", backend.implementation()).as_bytes(),
-            0o600,
-        )?;
-        if reconcile_enrolled_link {
-            link_reconcile_attempted = true;
-            reconcile_link()?;
-        }
-        // Keep an already-owned Native Host binary on the generation that just
-        // became current. A machine with no managed host returns skipped and
-        // does not create browser manifests. The sync helper resolves the
-        // default ~/.config/herdr-mcp runtime; a custom config root keeps
-        // service install independent of that path.
-        if paths.config_dir == paths.home.join(".config").join("herdr-mcp") {
-            crate::native_host_install::sync_owned_runtime_from_active()?;
-        }
-        Ok(())
-    })();
-    if let Err(error) = activation {
-        match backend {
-            LinuxBackend::SystemdUser => {
-                let _ = systemctl(&["disable", "--now", SERVICE_UNIT]);
-            }
-            LinuxBackend::DetachedProcess => {
-                let _ = stop_managed_process(&paths.service_process, "service");
-            }
-        }
-        restore_optional_file(&paths.service_unit, previous_unit.as_deref(), 0o600);
-        restore_current(&paths.current_link, previous_current.as_deref());
-        restore_optional_file(&paths.backend_file, previous_backend.as_deref(), 0o600);
-        let restore_service_error = match backend {
-            LinuxBackend::SystemdUser => {
-                let _ = systemctl(&["daemon-reload"]);
-                if previous_systemd_active {
-                    systemctl(&["start", SERVICE_UNIT]).err()
-                } else {
-                    None
-                }
-            }
-            LinuxBackend::DetachedProcess if previous_process_active => {
-                start_service_process(&paths).err()
-            }
-            LinuxBackend::DetachedProcess => None,
-        };
-        let restore_runtime_control_error = if link_reconcile_attempted {
-            reconcile_runtime_control(&paths, &runtime_paths).err()
-        } else {
-            None
-        };
-        let restore_link_error = if link_reconcile_attempted && restore_service_error.is_none() {
-            if previous_link_active && restore_runtime_control_error.is_none() {
-                ensure_link_installed_with_restart(true).err()
-            } else if !previous_link_active {
-                match backend {
-                    LinuxBackend::SystemdUser => systemctl(&["stop", LINK_UNIT]).err(),
-                    LinuxBackend::DetachedProcess => {
-                        stop_managed_process(&paths.link_process, "link").err()
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if !runtime_env_existed {
-            let _ = fs::remove_file(&paths.runtime_env);
-        }
-        return Err(format!(
-            "Linux service install failed and prior service state was restored: {error}; backend={}; restore_service_error={}; restore_runtime_control_error={}; restore_link_error={}",
-            backend.implementation(),
-            restore_service_error.as_deref().unwrap_or("none"),
-            restore_runtime_control_error.as_deref().unwrap_or("none"),
-            restore_link_error.as_deref().unwrap_or("none")
-        ));
-    }
-
-    // Remember the generation we replaced so `service rollback` (and DEV-sync
-    // compensation) can reactivate it. Best effort: the install itself is
-    // already committed and healthy.
-    if let Some(previous) =
-        rollback_generation_after_install(previous_current.as_deref(), &generation_id)
-    {
-        let _ = atomic_write(
-            &paths.rollback_file(),
-            format!("{previous}\n").as_bytes(),
-            0o600,
-        );
-    }
+            Ok(link_report)
+        })?;
 
     let service_unit = if backend == LinuxBackend::SystemdUser {
         Some(paths.service_unit.clone())
@@ -718,7 +659,8 @@ fn install_from(source: &Path) -> Result<(), String> {
         "service_unit": service_unit,
         "user_cli": link_report.path,
         "user_cli_changed": link_report.changed,
-        "link_reconciled": reconcile_enrolled_link,
+        "service_layout": ServiceLayout::SingleHostV1.as_str(),
+        "link_reconciled": config.edge_device_id.is_some(),
         "runtime_token_printed": false,
     }))
 }
@@ -760,8 +702,15 @@ fn read_rollback_generation(path: &Path) -> Result<String, String> {
 /// failure the generation that was current before the rollback is restored.
 fn rollback() -> Result<(), String> {
     let paths = LinuxPaths::discover()?;
+    let lease = control_lease(&paths)?;
     let backend = backend_for_control(&paths)?;
     let target = read_rollback_generation(&paths.rollback_file())?;
+    if installed_layout(&paths)? == ServiceLayout::SingleHostV1 {
+        let runtime = RuntimePaths::discover()?;
+        let config = Config::load_for_instance(&runtime.config_file, &runtime.instance)?;
+        migration::activate(&paths, &lease, backend, &target, &config, || Ok(()))?;
+        return print_json(&status_value()?);
+    }
     let target_dir = paths.generations_dir.join(&target);
     if !target_dir.join("herdr-mcp").is_file() {
         return Err(format!(
@@ -782,7 +731,8 @@ fn rollback() -> Result<(), String> {
             LinuxBackend::SystemdUser => {
                 atomic_write(
                     &paths.service_unit,
-                    service_unit_contents(paths, generation)?.as_bytes(),
+                    service_unit_contents(paths, generation, ServiceLayout::SplitCandidateV1)?
+                        .as_bytes(),
                     0o600,
                 )?;
                 systemctl(&["daemon-reload"])?;
@@ -794,7 +744,7 @@ fn rollback() -> Result<(), String> {
             }
         }
         wait_for_health(paths)?;
-        reconcile_link()
+        reconcile_link_inner(paths)
     };
 
     switch_current(&paths.current_link, &target_dir)?;
@@ -842,16 +792,13 @@ fn ensure_enrolled_link_running(paths: &LinuxPaths) -> Result<(), String> {
     if loaded {
         Ok(())
     } else {
-        ensure_link_installed()
+        ensure_link_installed_with_restart(false)
     }
-}
-
-fn should_reconcile_link_after_install(enrolled: bool) -> bool {
-    enrolled
 }
 
 fn uninstall() -> Result<(), String> {
     let paths = LinuxPaths::discover()?;
+    let _lease = control_lease(&paths)?;
     let backend = backend_for_control(&paths)?;
     match backend {
         LinuxBackend::SystemdUser => {
@@ -866,6 +813,7 @@ fn uninstall() -> Result<(), String> {
     remove_regular_if_exists(&paths.link_unit)?;
     remove_regular_if_exists(&paths.service_unit)?;
     remove_regular_if_exists(&paths.backend_file)?;
+    remove_regular_if_exists(&paths.layout_file())?;
     remove_regular_if_exists(&paths.link_process)?;
     remove_regular_if_exists(&paths.service_process)?;
     if backend == LinuxBackend::SystemdUser {
@@ -890,27 +838,40 @@ fn status_value() -> Result<Value, String> {
     }
     let paths = LinuxPaths::discover()?;
     let backend = backend_for_control(&paths)?;
-    let loaded = match backend {
-        LinuxBackend::SystemdUser => unit_active(SERVICE_UNIT),
-        LinuxBackend::DetachedProcess => managed_process_active(&paths.service_process, "service"),
-    };
-    let link_loaded = match backend {
-        LinuxBackend::SystemdUser => unit_active(LINK_UNIT),
-        LinuxBackend::DetachedProcess => managed_process_active(&paths.link_process, "link"),
+    let layout = installed_layout(&paths)?;
+    let single = layout == ServiceLayout::SingleHostV1;
+    let pid = owner_pid(&paths, backend, false)?;
+    let external_link_pid = owner_pid(&paths, backend, true)?;
+    let generation = current_generation(&paths);
+    let host = single
+        .then(|| verified_host(&paths, backend, generation.as_deref()?))
+        .flatten();
+    let journal = crate::migration_journal::probe_doctor_summary(&paths.config_dir);
+    let healthy = if single {
+        host.is_some()
+    } else {
+        pid.is_some() && health_once(paths.port)
     };
     Ok(json!({
         "ok": true,
         "implementation": backend.implementation(),
         "label": SERVICE_UNIT,
-        "loaded": loaded,
-        "healthy": health_once(paths.port),
-        "generation": current_generation(&paths),
+        "loaded": pid.is_some(),
+        "healthy": healthy,
+        "generation": generation,
+        "service_layout": generation.as_ref().map(|_| layout.as_str()),
+        "platform_owner": {"backend": backend.implementation(), "pid": pid, "external_link_pid": external_link_pid},
+        "migration_journal": journal,
+        "generation_rollback_available": paths.rollback_file().is_file(),
+        "split_restore_available": single && crate::migration_journal::executor::latest_linux_cutover(&paths.config_dir).ok().flatten().is_some_and(|journal| journal.from_mode == crate::single_host::HostOwnerMode::SeparateLinuxOwners),
+        "authorization": "not_applicable",
+        "unit_path": paths.service_unit,
         "runtime_current": paths.current_binary,
         "service_unit": if backend == LinuxBackend::SystemdUser { Some(paths.service_unit) } else { None },
-        "link_loaded": link_loaded,
-        "link_unit": if backend == LinuxBackend::SystemdUser { Some(paths.link_unit) } else { None },
+        "link_loaded": external_link_pid.is_some() || host.as_ref().is_some_and(|health| health["single_host"]["subsystems"]["link"]["running"] == true),
+        "link_unit": if !single && backend == LinuxBackend::SystemdUser { Some(paths.link_unit) } else { None },
         "service_process": if backend == LinuxBackend::DetachedProcess { Some(paths.service_process) } else { None },
-        "link_process": if backend == LinuxBackend::DetachedProcess { Some(paths.link_process) } else { None },
+        "link_process": if !single && backend == LinuxBackend::DetachedProcess { Some(paths.link_process) } else { None },
     }))
 }
 
@@ -918,8 +879,13 @@ fn extension_ipc_socket(config_dir: &Path) -> PathBuf {
     config_dir.join("extension.sock")
 }
 
-fn service_unit_contents(paths: &LinuxPaths, generation_id: &str) -> Result<String, String> {
+fn service_unit_contents(
+    paths: &LinuxPaths,
+    generation_id: &str,
+    layout: ServiceLayout,
+) -> Result<String, String> {
     let current = quote(&paths.current_binary)?;
+    let (command, marker) = service_shape(layout);
     let env_file = systemd_env_value(&paths.runtime_env)?;
     let extension_socket = systemd_env_value(&extension_ipc_socket(&paths.config_dir))?;
     // D11A: no `HERDR_MCP_CONTRACT_PROFILE` / `HERDR_SKILL_NETWORK` pin. The
@@ -927,7 +893,7 @@ fn service_unit_contents(paths: &LinuxPaths, generation_id: &str) -> Result<Stri
     // skill network when neither variable is set (`skill.rs`), so writing a
     // manufacturer default into every unit only froze a stale epoch.
     Ok(format!(
-        "[Unit]\nDescription=Herdr MCP Runtime\nAfter=network.target\n\n[Service]\nType=simple\nExecStart={current} candidate --port {}\nEnvironmentFile={env_file}\nEnvironment=\"HOME={}\"\nEnvironment=\"XDG_RUNTIME_DIR=%t\"\nEnvironment=\"HERDR_MCP_HOST=127.0.0.1\"\nEnvironment=\"HERDR_MCP_PORT={}\"\nEnvironment=\"HERDR_MCP_STATE_DIR={}\"\nEnvironment=\"HERDR_MCP_CONFIG_DIR={}\"\nEnvironment=\"HERDR_SOCKET_PATH={}\"\nEnvironment=\"HERDR_EXTENSION_IPC_SOCKET={extension_socket}\"\nEnvironment=\"HERDR_MCP_RUNTIME_GENERATION={}\"\nEnvironment=\"HERDR_MCP_SERVICE_IMPL=rust-systemd-user\"\nEnvironment=\"PATH={}/.local/bin:/usr/local/bin:/usr/bin:/bin\"\nRestart=always\nRestartSec=3\nUMask=0077\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Herdr MCP Runtime\nAfter=network.target\n\n[Service]\nType=simple\nExecStart={current} {command} --port {}\n{marker}EnvironmentFile={env_file}\nEnvironment=\"HOME={}\"\nEnvironment=\"XDG_RUNTIME_DIR=%t\"\nEnvironment=\"HERDR_MCP_HOST=127.0.0.1\"\nEnvironment=\"HERDR_MCP_PORT={}\"\nEnvironment=\"HERDR_MCP_STATE_DIR={}\"\nEnvironment=\"HERDR_MCP_CONFIG_DIR={}\"\nEnvironment=\"HERDR_SOCKET_PATH={}\"\nEnvironment=\"HERDR_EXTENSION_IPC_SOCKET={extension_socket}\"\nEnvironment=\"HERDR_MCP_RUNTIME_GENERATION={}\"\nEnvironment=\"HERDR_MCP_SERVICE_IMPL=rust-systemd-user\"\nEnvironment=\"PATH={}/.local/bin:/usr/local/bin:/usr/bin:/bin\"\nRestart=always\nRestartSec=3\nUMask=0077\n\n[Install]\nWantedBy=default.target\n",
         paths.port,
         systemd_env_value(&paths.home)?,
         paths.port,
@@ -937,6 +903,29 @@ fn service_unit_contents(paths: &LinuxPaths, generation_id: &str) -> Result<Stri
         generation_id,
         systemd_env_value(&paths.home)?,
     ))
+}
+
+fn installed_layout(paths: &LinuxPaths) -> Result<ServiceLayout, String> {
+    match migration::read_artifact(&paths.layout_file())? {
+        None => Ok(ServiceLayout::SplitCandidateV1),
+        Some(bytes) => std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|value| ServiceLayout::parse(value.trim()))
+            .ok_or_else(|| "invalid Linux service layout marker".into()),
+    }
+}
+
+fn service_shape(layout: ServiceLayout) -> (&'static str, String) {
+    match layout {
+        ServiceLayout::SplitCandidateV1 => ("candidate", String::new()),
+        ServiceLayout::SingleHostV1 => (
+            "host run",
+            format!(
+                "Environment=\"{SERVICE_LAYOUT_ENV_KEY}={}\"\n",
+                layout.as_str()
+            ),
+        ),
+    }
 }
 
 fn link_unit_contents(paths: &LinuxPaths, generation_id: &str) -> Result<String, String> {
@@ -952,35 +941,12 @@ fn link_unit_contents(paths: &LinuxPaths, generation_id: &str) -> Result<String,
     ))
 }
 
-fn backend_for_install(paths: &LinuxPaths) -> Result<LinuxBackend, String> {
-    if let Some(backend) = read_backend(paths)? {
-        return Ok(backend);
-    }
-    if paths.service_process.exists() {
-        if let Some((pid, start_time)) = read_process_record(&paths.service_process, "service")?
-            && process_is_same_alive(pid, start_time)
-        {
-            return Ok(LinuxBackend::DetachedProcess);
-        }
-        remove_regular_if_exists(&paths.service_process)?;
-    }
-    if paths.service_unit.exists() {
-        return Ok(LinuxBackend::SystemdUser);
-    }
-    Ok(preferred_backend())
-}
-
 fn backend_for_control(paths: &LinuxPaths) -> Result<LinuxBackend, String> {
     if let Some(backend) = read_backend(paths)? {
         return Ok(backend);
     }
     if paths.service_process.exists() {
-        if let Some((pid, start_time)) = read_process_record(&paths.service_process, "service")?
-            && process_is_same_alive(pid, start_time)
-        {
-            return Ok(LinuxBackend::DetachedProcess);
-        }
-        remove_regular_if_exists(&paths.service_process)?;
+        return Ok(LinuxBackend::DetachedProcess);
     }
     if paths.service_unit.exists() {
         return Ok(LinuxBackend::SystemdUser);
@@ -997,7 +963,7 @@ fn preferred_backend() -> LinuxBackend {
 }
 
 fn read_backend(paths: &LinuxPaths) -> Result<Option<LinuxBackend>, String> {
-    let Some(bytes) = read_optional(&paths.backend_file)? else {
+    let Some(bytes) = migration::read_artifact(&paths.backend_file)? else {
         return Ok(None);
     };
     let value = std::str::from_utf8(&bytes)
@@ -1046,7 +1012,8 @@ fn start_service_process(paths: &LinuxPaths) -> Result<(), String> {
     let token = read_runtime_token(&paths.runtime_env)?;
     let generation = current_generation(paths)
         .ok_or_else(|| "Linux runtime/current is missing before process activation".to_owned())?;
-    let mut command = service_process_command(paths, &generation, &token);
+    let layout = installed_layout(paths)?;
+    let mut command = service_process_command(paths, &generation, &token, layout);
     let mut child = spawn_managed_process(&mut command, &paths.service_process, "service")?;
     let deadline = Instant::now() + HEALTH_BUDGET;
     while Instant::now() < deadline {
@@ -1107,10 +1074,15 @@ fn start_link_process(paths: &LinuxPaths) -> Result<(), String> {
 /// `HERDR_MCP_CONTRACT_PROFILE` and `HERDR_SKILL_NETWORK` unset so the runtime
 /// defaults (`current`, network allowed) apply instead of a pinned epoch
 /// (D11A), and keeps the runtime token on the command line only.
-fn service_process_command(paths: &LinuxPaths, generation: &str, token: &str) -> Command {
+fn service_process_command(
+    paths: &LinuxPaths,
+    generation: &str,
+    token: &str,
+    layout: ServiceLayout,
+) -> Command {
     let mut command = Command::new(&paths.current_binary);
     command
-        .arg("candidate")
+        .args(service_shape(layout).0.split_ascii_whitespace())
         .arg("--port")
         .arg(paths.port.to_string())
         .current_dir(&paths.config_dir)
@@ -1134,6 +1106,11 @@ fn service_process_command(paths: &LinuxPaths, generation: &str, token: &str) ->
                 paths.home.to_string_lossy()
             ),
         );
+    if layout == ServiceLayout::SingleHostV1 {
+        command.env(SERVICE_LAYOUT_ENV_KEY, layout.as_str());
+    } else {
+        command.env_remove(SERVICE_LAYOUT_ENV_KEY);
+    }
     command
 }
 
@@ -1221,7 +1198,7 @@ fn write_process_record(path: &Path, kind: &str, pid: u32, start_time: u64) -> R
 }
 
 fn read_process_record(path: &Path, expected_kind: &str) -> Result<Option<(u32, u64)>, String> {
-    let Some(bytes) = read_optional(path)? else {
+    let Some(bytes) = migration::read_artifact(path)? else {
         return Ok(None);
     };
     let value: Value = serde_json::from_slice(&bytes)
@@ -1263,7 +1240,7 @@ fn stop_managed_process(path: &Path, kind: &str) -> Result<(), String> {
     let Some((pid, start_time)) = read_process_record(path, kind)? else {
         return Ok(());
     };
-    if !process_is_same_alive(pid, start_time) {
+    if !process_alive_checked(pid, start_time)? {
         remove_regular_if_exists(path)?;
         return Ok(());
     }
@@ -1279,7 +1256,7 @@ fn stop_managed_process(path: &Path, kind: &str) -> Result<(), String> {
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        if !process_is_same_alive(pid, start_time) {
+        if !process_alive_checked(pid, start_time)? {
             remove_regular_if_exists(path)?;
             return Ok(());
         }
@@ -1296,12 +1273,12 @@ fn stop_managed_process(path: &Path, kind: &str) -> Result<(), String> {
     }
     let deadline = Instant::now() + Duration::from_secs(1);
     while Instant::now() < deadline {
-        if !process_is_same_alive(pid, start_time) {
+        if !process_alive_checked(pid, start_time)? {
             break;
         }
         thread::sleep(Duration::from_millis(25));
     }
-    if process_is_same_alive(pid, start_time) {
+    if process_alive_checked(pid, start_time)? {
         return Err(format!(
             "managed Linux {kind} process {pid} did not exit after SIGKILL"
         ));
@@ -1433,11 +1410,199 @@ fn wait_for_health(paths: &LinuxPaths) -> Result<(), String> {
 }
 
 fn health_once(port: u16) -> bool {
+    live_health(port).is_some()
+}
+
+fn live_health(port: u16) -> Option<Value> {
     reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(2))
+        .no_proxy()
+        .timeout(Duration::from_secs(1))
         .build()
-        .and_then(|client| client.get(format!("http://127.0.0.1:{port}/health")).send())
-        .is_ok_and(|response| response.status().is_success())
+        .ok()?
+        .get(format!("http://127.0.0.1:{port}/health"))
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .ok()
+}
+
+fn verified_host(paths: &LinuxPaths, backend: LinuxBackend, generation: &str) -> Option<Value> {
+    let pid = owner_pid(paths, backend, false).ok()??;
+    prove_external_link_absent(paths).ok()?;
+    let health = live_health(paths.port)?;
+    let host = &health["single_host"];
+    (health["runtime_generation"] == generation
+        && host["pid"] == pid
+        && host["mode"] == "single_host"
+        && host["subsystems"]["mcp"]["state"] == "ready")
+        .then_some(health)
+}
+
+fn wait_for_host(
+    paths: &LinuxPaths,
+    backend: LinuxBackend,
+    generation: &str,
+    link_required: bool,
+) -> Result<(), String> {
+    let deadline = Instant::now() + HEALTH_BUDGET;
+    while Instant::now() < deadline {
+        if let Some(health) = verified_host(paths, backend, generation) {
+            let link = &health["single_host"]["subsystems"]["link"];
+            if !link_required || link["state"] == "ready" {
+                return Ok(());
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    Err(format!(
+        "Linux host {generation} did not prove owned MCP{} readiness",
+        if link_required { " and Link" } else { "" }
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn external_link_absent() -> Result<(), String> {
+    let paths = LinuxPaths::discover()?;
+    let backend = backend_for_control(&paths)?;
+    if installed_layout(&paths)? != ServiceLayout::SingleHostV1
+        || owner_pid(&paths, backend, false)? != Some(std::process::id())
+    {
+        return Err("Linux Link requires the recorded single-host service owner".into());
+    }
+    prove_external_link_absent(&paths)
+}
+
+fn prove_external_link_absent(paths: &LinuxPaths) -> Result<(), String> {
+    let backend = backend_for_control(paths)?;
+    if process_record_owner(&paths.link_process, "link")?.is_some()
+        || (backend == LinuxBackend::SystemdUser && unit_owner(paths, true)? != (None, false))
+        || (backend == LinuxBackend::DetachedProcess
+            && migration::read_artifact(&paths.link_unit)?.is_some())
+    {
+        return Err("external Linux Link ownership has not been cleared".into());
+    }
+    Ok(())
+}
+
+fn owner_pid(paths: &LinuxPaths, backend: LinuxBackend, link: bool) -> Result<Option<u32>, String> {
+    match backend {
+        LinuxBackend::SystemdUser => Ok(unit_owner(paths, link)?.0),
+        LinuxBackend::DetachedProcess => {
+            let (path, kind) = if link {
+                (&paths.link_process, "link")
+            } else {
+                (&paths.service_process, "service")
+            };
+            Ok(process_record_owner(path, kind)?.map(|(pid, _)| pid))
+        }
+    }
+}
+
+fn process_record_owner(path: &Path, kind: &str) -> Result<Option<(u32, u64)>, String> {
+    let Some((pid, start)) = read_process_record(path, kind)? else {
+        return Ok(None);
+    };
+    Ok(process_alive_checked(pid, start)?.then_some((pid, start)))
+}
+
+fn process_alive_checked(pid: u32, start: u64) -> Result<bool, String> {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(text) => parse_proc_identity(&text)
+            .map(|(state, time)| !matches!(state, 'Z' | 'X') && time == start),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("cannot prove Linux process {pid} exited: {error}")),
+    }
+}
+
+fn unit_owner(paths: &LinuxPaths, link: bool) -> Result<(Option<u32>, bool), String> {
+    let (unit, path) = if link {
+        (LINK_UNIT, &paths.link_unit)
+    } else {
+        (SERVICE_UNIT, &paths.service_unit)
+    };
+    let output = systemctl_output(&[
+        "show",
+        "-p",
+        "LoadState,ActiveState,MainPID,UnitFileState,FragmentPath,DropInPaths",
+        unit,
+    ])?;
+    let properties = output
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect::<std::collections::HashMap<_, _>>();
+    let state = properties.get("ActiveState").copied();
+    let pid = properties
+        .get("MainPID")
+        .and_then(|value| value.parse::<u32>().ok());
+    match (properties.get("LoadState").copied(), state, pid) {
+        (Some("not-found"), Some("inactive" | "failed"), Some(0)) => Ok((None, false)),
+        (Some("loaded"), Some("active" | "inactive" | "failed"), Some(pid))
+            if properties
+                .get("FragmentPath")
+                .is_some_and(|value| Path::new(value) == path)
+                && properties
+                    .get("DropInPaths")
+                    .is_none_or(|value| value.is_empty())
+                && (state == Some("active")) == (pid > 1) =>
+        {
+            let enabled = match properties.get("UnitFileState").copied() {
+                Some("enabled") => true,
+                Some("disabled") => false,
+                _ => return Err(format!("unsupported enablement state for {unit}")),
+            };
+            Ok(((pid > 1).then_some(pid), enabled))
+        }
+        _ => Err(format!(
+            "cannot verify owned systemd unit {unit}: {state:?}"
+        )),
+    }
+}
+
+fn stop_owner(paths: &LinuxPaths, backend: LinuxBackend, link: bool) -> Result<(), String> {
+    let (unit, record, kind) = if link {
+        (LINK_UNIT, &paths.link_process, "link")
+    } else {
+        (SERVICE_UNIT, &paths.service_process, "service")
+    };
+    match backend {
+        LinuxBackend::SystemdUser => {
+            let pid = owner_pid(paths, backend, link)?
+                .map(|pid| process_start_time(pid).map(|start| (pid, start)))
+                .transpose()?;
+            if migration::read_artifact(if link {
+                &paths.link_unit
+            } else {
+                &paths.service_unit
+            })?
+            .is_some()
+                || pid.is_some()
+            {
+                systemctl(&["stop", unit])?;
+            }
+            if let Some((pid, start)) = pid
+                && process_alive_checked(pid, start)?
+            {
+                return Err(format!("systemd did not stop {unit} PID {pid}"));
+            }
+            if owner_pid(paths, backend, link)?.is_some() {
+                return Err(format!("systemd still reports an owner for {unit}"));
+            }
+            Ok(())
+        }
+        LinuxBackend::DetachedProcess => stop_managed_process(record, kind),
+    }
+}
+
+fn start_owner(paths: &LinuxPaths, backend: LinuxBackend, link: bool) -> Result<(), String> {
+    match (backend, link) {
+        (LinuxBackend::SystemdUser, _) => {
+            systemctl(&["start", if link { LINK_UNIT } else { SERVICE_UNIT }])
+        }
+        (LinuxBackend::DetachedProcess, false) => start_service_process(paths),
+        (LinuxBackend::DetachedProcess, true) => start_link_process(paths),
+    }
 }
 
 fn wait_for_unit_active(unit: &str, budget: Duration) -> Result<(), String> {
@@ -1459,13 +1624,20 @@ fn unit_active(unit: &str) -> bool {
 }
 
 fn systemctl(args: &[&str]) -> Result<(), String> {
-    let output = Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .output()
-        .map_err(|error| format!("cannot execute `systemctl --user`: {error}"))?;
+    systemctl_output(args).map(|_| ())
+}
+
+fn systemctl_output(args: &[&str]) -> Result<String, String> {
+    let output = crate::child_process::run_bounded_output(
+        Command::new("systemctl").arg("--user").args(args),
+        Duration::from_secs(20),
+        16 * 1024,
+    )
+    .map_err(|error| format!("cannot execute `systemctl --user`: {error}"))?
+    .filter(|output| !output.truncated)
+    .ok_or("systemctl user query timed out or exceeded its output limit")?;
     if output.status.success() {
-        return Ok(());
+        return String::from_utf8(output.stdout).map_err(|_| "invalid systemctl output".into());
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     Err(format!(
@@ -1803,7 +1975,8 @@ mod tests {
             port: 8772,
             herdr_socket: home.join(".config/herdr/herdr.sock"),
         };
-        let server = service_unit_contents(&paths, "rust-deadbeef").unwrap();
+        let server =
+            service_unit_contents(&paths, "rust-deadbeef", ServiceLayout::SingleHostV1).unwrap();
         let link = link_unit_contents(&paths, "rust-deadbeef").unwrap();
         assert!(server.contains("EnvironmentFile=/home/tester/.config/herdr-mcp/runtime.env"));
         assert!(server.contains("Environment=\"XDG_RUNTIME_DIR=%t\""));
@@ -1816,7 +1989,8 @@ mod tests {
         assert!(!link.contains("devsec_"));
         assert!(link.contains(" link run"));
         assert!(link.contains("Environment=\"HERDR_RUNTIME_GENERATION=rust-deadbeef\""));
-        assert!(server.contains(" candidate --port 8772"));
+        assert!(server.contains(" host run --port 8772"));
+        assert!(server.contains("HERDR_MCP_SERVICE_LAYOUT=single_host_v1"));
     }
 
     #[test]
@@ -1824,11 +1998,21 @@ mod tests {
         // D11A: neither the systemd unit nor the detached process backend pins
         // `HERDR_MCP_CONTRACT_PROFILE=epoch2` / `HERDR_SKILL_NETWORK=1`.
         let paths = test_linux_paths();
-        let unit = service_unit_contents(&paths, "rust-deadbeef").unwrap();
+        let unit =
+            service_unit_contents(&paths, "rust-deadbeef", ServiceLayout::SingleHostV1).unwrap();
         assert!(!unit.contains("HERDR_MCP_CONTRACT_PROFILE"), "{unit}");
         assert!(!unit.contains("HERDR_SKILL_NETWORK"), "{unit}");
 
-        let command = service_process_command(&paths, "rust-deadbeef", "token-value");
+        let command = service_process_command(
+            &paths,
+            "rust-deadbeef",
+            "token-value",
+            ServiceLayout::SingleHostV1,
+        );
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["host", "run", "--port", "8772"]
+        );
         let keys: Vec<String> = command
             .get_envs()
             .filter_map(|(key, _)| key.to_str().map(str::to_owned))
@@ -1878,12 +2062,6 @@ mod tests {
     fn proc_stat_parser_uses_start_time_field_after_parenthesized_name() {
         let stat = "123 (herdr mcp) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 424242 20";
         assert_eq!(parse_proc_identity(stat).unwrap(), ('S', 424242));
-    }
-
-    #[test]
-    fn install_reconciles_any_enrolled_link() {
-        assert!(should_reconcile_link_after_install(true));
-        assert!(!should_reconcile_link_after_install(false));
     }
 
     #[test]

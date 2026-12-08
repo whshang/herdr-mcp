@@ -59,6 +59,13 @@ const CANONICAL_STEPS: [MigrationStepKind; 6] = [
     MigrationStepKind::VerifyPostCutover,
 ];
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_backup_path(config_dir: &Path, id: &str) -> PathBuf {
+    config_dir
+        .join(MIGRATION_DIR_NAME)
+        .join(format!("{id}-linux-backup.json"))
+}
+
 /// Durable journal envelope persisting [`MigrationJournal`] alongside the
 /// captured [`preflight::PreflightInventory`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -567,7 +574,9 @@ fn classify_validated_journal(journal: &MigrationJournal) -> ResumeOutcome {
                 return blocked(
                     "interrupted_post_cutover",
                     Some(MigrationStepKind::VerifyPostCutover),
-                    false,
+                    allowed
+                        && journal.rollback.previous_owner_mode
+                            != HostOwnerMode::SeparateLaunchAgents,
                     "cutover_services completed without verify_post_cutover completion",
                 );
             }
@@ -1101,7 +1110,9 @@ pub(crate) mod preflight {
             HostOwnerMode::SingleHost => Some("owner_mode_already_single_host"),
             HostOwnerMode::Mixed => Some("owner_mode_mixed"),
             HostOwnerMode::Absent => Some("owner_mode_absent"),
-            HostOwnerMode::Unknown => Some("owner_mode_unknown"),
+            HostOwnerMode::Unknown | HostOwnerMode::SeparateLinuxOwners => {
+                Some("owner_mode_unknown")
+            }
         } {
             issues.push(code.to_owned());
         }
@@ -1212,6 +1223,60 @@ pub(crate) mod executor {
             })?
             .to_owned();
 
+        open(
+            config_dir,
+            lease,
+            target_generation,
+            RollbackMarkers {
+                previous_generation,
+                previous_owner_mode: inventory.owner_mode,
+                previous_server_plist_backup: None,
+                previous_link_plist_backup: None,
+                previous_supervisor_plist_backup: None,
+                previous_broker_revision: inventory.broker.revision,
+                reauthorization_may_be_required: true,
+                legacy_four_process_restore_allowed: true,
+            },
+            Some(inventory),
+            now_ms,
+        )
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn open_linux(
+        lease: &ServiceMutationLease,
+        target_generation: &str,
+        previous_generation: String,
+        previous_owner_mode: HostOwnerMode,
+    ) -> Result<PersistedMigrationJournal, String> {
+        open(
+            lease.config_dir(),
+            lease,
+            target_generation,
+            RollbackMarkers {
+                previous_generation,
+                previous_owner_mode,
+                previous_server_plist_backup: None,
+                previous_link_plist_backup: None,
+                previous_supervisor_plist_backup: None,
+                previous_broker_revision: None,
+                reauthorization_may_be_required: false,
+                legacy_four_process_restore_allowed: true,
+            },
+            None,
+            crate::tcc_auth::unix_now_ms(),
+        )
+    }
+
+    fn open(
+        config_dir: &Path,
+        lease: &ServiceMutationLease,
+        target_generation: &str,
+        rollback: RollbackMarkers,
+        inventory: Option<&preflight::PreflightInventory>,
+        now_ms: u64,
+    ) -> Result<PersistedMigrationJournal, String> {
+        verify_lease(lease, config_dir)?;
         let existing = inspect_resume_state(config_dir);
         let existing_id = existing
             .journal
@@ -1225,7 +1290,7 @@ pub(crate) mod executor {
                     "cannot open new migration journal while existing state is blocked ({reason}): {detail}"
                 ));
             }
-            // A committed migration is finished: the next one is P1-4C/P1-4D work.
+            ResumeOutcome::AlreadyCommitted if inventory.is_none() => {}
             ResumeOutcome::AlreadyCommitted => {
                 return Err(format!("migration '{existing_id}' is already committed"));
             }
@@ -1240,8 +1305,12 @@ pub(crate) mod executor {
         let journal = MigrationJournal {
             schema_version: MIGRATION_JOURNAL_SCHEMA_VERSION,
             migration_id: migration_id.clone(),
-            from_mode: HostOwnerMode::SeparateLaunchAgents,
-            to_mode: HostOwnerMode::SingleHost,
+            from_mode: rollback.previous_owner_mode,
+            to_mode: if rollback.previous_owner_mode == HostOwnerMode::SingleHost {
+                HostOwnerMode::SeparateLinuxOwners
+            } else {
+                HostOwnerMode::SingleHost
+            },
             target_generation: target_generation.to_owned(),
             state: MigrationJournalState::Planned,
             cutover_committed: false,
@@ -1258,16 +1327,7 @@ pub(crate) mod executor {
                     rollback_checkpoint: None,
                 })
                 .collect(),
-            rollback: RollbackMarkers {
-                previous_generation,
-                previous_owner_mode: inventory.owner_mode,
-                previous_server_plist_backup: None,
-                previous_link_plist_backup: None,
-                previous_supervisor_plist_backup: None,
-                previous_broker_revision: inventory.broker.revision,
-                reauthorization_may_be_required: true,
-                legacy_four_process_restore_allowed: true,
-            },
+            rollback,
         };
         journal.validate().map_err(|errors| {
             format!("invalid planned migration journal: {}", errors.join("; "))
@@ -1275,7 +1335,7 @@ pub(crate) mod executor {
 
         let persisted = PersistedMigrationJournal {
             journal,
-            preflight_inventory: Some(inventory.clone()),
+            preflight_inventory: inventory.cloned(),
         };
         let journal_file = journal_filename(&migration_id);
         write_persisted_journal(
@@ -1301,6 +1361,67 @@ pub(crate) mod executor {
             &pointer_bytes,
         )?;
         Ok(persisted)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn linux_abort_state(
+        lease: &ServiceMutationLease,
+        migration_id: &str,
+        finished: bool,
+    ) -> Result<(), String> {
+        mutate_journal(
+            lease.config_dir(),
+            lease,
+            migration_id,
+            crate::tcc_auth::unix_now_ms(),
+            |persisted| {
+                let journal = &mut persisted.journal;
+                if journal.cutover_committed || persisted.preflight_inventory.is_some() {
+                    return Err("only an uncommitted Linux migration can be aborted".into());
+                }
+                journal.state = if finished {
+                    MigrationJournalState::RolledBack
+                } else {
+                    MigrationJournalState::RollingBack
+                };
+                Ok(())
+            },
+        )
+        .map(|_| ())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn latest_linux_cutover(
+        config_dir: &Path,
+    ) -> Result<Option<MigrationJournal>, String> {
+        let directory = config_dir.join(MIGRATION_DIR_NAME);
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut latest = None::<MigrationJournal>;
+        for entry in entries {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with(JOURNAL_FILE_PREFIX) || !name.ends_with(JOURNAL_FILE_SUFFIX) {
+                continue;
+            }
+            let bytes = read_regular_bounded(&entry.path(), MAX_JOURNAL_BYTES)?
+                .ok_or("migration journal disappeared during inventory")?;
+            let journal = PersistedMigrationJournal::parse_and_validate(&bytes)?.journal;
+            if journal.state == MigrationJournalState::Committed
+                && (journal.from_mode == HostOwnerMode::SeparateLinuxOwners
+                    || journal.to_mode == HostOwnerMode::SeparateLinuxOwners)
+                && latest
+                    .as_ref()
+                    .is_none_or(|previous| journal.updated_at_ms > previous.updated_at_ms)
+            {
+                latest = Some(journal);
+            }
+        }
+        Ok(latest)
     }
 
     /// Mark one pending step in progress. Ordering, single-active-step, and the

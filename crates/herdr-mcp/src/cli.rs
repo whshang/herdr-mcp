@@ -590,6 +590,8 @@ pub enum ServiceCommand {
     Restart,
     Rollback,
     Uninstall,
+    #[cfg(target_os = "linux")]
+    RestoreSplit,
     Guardian {
         transaction_id: String,
         parent_pid: u32,
@@ -3266,6 +3268,10 @@ fn parse_service(args: &[String]) -> Result<Command, String> {
         [subcommand] if subcommand == "stop" => Ok(Command::Service(ServiceCommand::Stop)),
         [subcommand] if subcommand == "restart" => Ok(Command::Service(ServiceCommand::Restart)),
         [subcommand] if subcommand == "rollback" => Ok(Command::Service(ServiceCommand::Rollback)),
+        #[cfg(target_os = "linux")]
+        [subcommand, flag] if subcommand == "rollback" && flag == "--restore-split" => {
+            Ok(Command::Service(ServiceCommand::RestoreSplit))
+        }
         [subcommand] if subcommand == "uninstall" => {
             Ok(Command::Service(ServiceCommand::Uninstall))
         }
@@ -3670,7 +3676,7 @@ User path:\n\
       apply updates the Runtime only; Worker updates stay a separate operator-run `herdr-mcp worker update`.\n\
       --with-worker chains that Worker update, but only from an interactive terminal.\n\
   herdr-mcp extension standalone <install [--ref REF] [--path PATH]|status>\n\
-  herdr-mcp rollback  (macOS product rollback; Linux service rollback is not exposed)\n\
+  herdr-mcp rollback  (generation rollback)\n\
   herdr-mcp reinstall  (macOS product lifecycle; Linux repair uses herdr-mcp install)\n\
   herdr-mcp uninstall  (macOS product lifecycle; Linux removal uses service uninstall)\n\n\
 Same-machine UAT isolation (macOS launchd path):\n\
@@ -3682,6 +3688,7 @@ Advanced / internal:\n\
   herdr-mcp version\n\
   herdr-mcp config [path|show|init [--edge-origin https://host]|set-edge-origin https://host]\n\
   herdr-mcp service <install [--adopt-node]|status|start|stop|restart|rollback|uninstall>\n\
+  herdr-mcp service rollback --restore-split  (Linux only; explicit topology rollback)\n\
   herdr-mcp herdr-supervisor <install|status|enable|disable|start|stop|uninstall>\n\
   herdr-mcp link status\n\
   herdr-mcp link run\n\
