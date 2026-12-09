@@ -1067,7 +1067,10 @@ fn legacy_owner_launch_receipt_does_not_assume_standalone_or_admit_business() {
         fs::canonicalize(&p.current_binary).unwrap(),
         fs::canonicalize(p.generation_app_executable(&s.gen_b)).unwrap()
     );
-    assert_eq!(file_sha256(&p.current_binary).unwrap(), digest);
+    assert_eq!(
+        file_sha256(&fs::canonicalize(&p.current_binary).unwrap()).unwrap(),
+        digest
+    );
     let marker = read_app_layout_marker(p).unwrap().unwrap();
     assert_eq!(marker.generation_id, s.gen_b);
     assert_eq!(marker.executable_sha256, digest);
@@ -1176,6 +1179,11 @@ fn legacy_owner_launch_receipt_does_not_assume_standalone_or_admit_business() {
     );
     assert_eq!(j, read_active_app_transaction(p).unwrap().unwrap());
     assert_eq!(plist_hash, sha256_bytes(&fs::read(&p.plist).unwrap()));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        detail.contains(&format!("transaction_id={}", j.transaction_id)),
+        "refusal must belong to this exact journal: {detail}"
+    );
     // Current e3982e0b fails here: it misidentifies the configured legacy
     // service as ad hoc. Recognition does NOT mean it may start business writers.
     assert!(
