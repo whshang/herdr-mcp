@@ -846,6 +846,8 @@ pub struct BrowserDispatchResultRecord {
 pub struct StateStore {
     path: Option<PathBuf>,
     conn: Connection,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    _temp_snapshot: Option<TempSnapshotDir>,
     /// #771: turns the extension delivered while their conversation had no
     /// session row yet (a brand-new chat). Memory only: it is diagnostic
     /// evidence for one `parent_session.reason`, never binding authority, and
@@ -867,6 +869,247 @@ struct UnregisteredSourceTurn {
     provider: String,
     user_text_sha256: String,
     recorded_at: i64,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Debug)]
+pub(crate) struct TempSnapshotDir(PathBuf);
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Drop for TempSnapshotDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn sidecar_path_with_suffix(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut raw = db_path.as_os_str().to_os_string();
+    raw.push(suffix);
+    PathBuf::from(raw)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn copy_regular_file_nofollow_bounded(
+    src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<bool, String> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    match std::fs::symlink_metadata(src) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!("{label} is not a real file"));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("cannot inspect {label}: {error}")),
+    }
+
+    let mut reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(src)
+        .map_err(|error| format!("cannot open {label}: {error}"))?;
+    let meta = reader
+        .metadata()
+        .map_err(|error| format!("cannot inspect opened {label}: {error}"))?;
+    if !meta.is_file() {
+        return Err(format!("{label} is not a real file"));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("{label} exceeds maximum size"));
+    }
+
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dst)
+        .map_err(|error| format!("cannot stage {label} snapshot: {error}"))?;
+
+    let mut total = 0u64;
+    let mut buf = [0u8; 65536];
+    let mut limited = (&mut reader).take(max_bytes.saturating_add(1));
+    loop {
+        let n = limited
+            .read(&mut buf)
+            .map_err(|error| format!("cannot read {label}: {error}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(format!("{label} exceeds maximum size"));
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|error| format!("cannot write {label} snapshot: {error}"))?;
+    }
+    Ok(true)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn sqlite_immutable_file_uri(path: &Path) -> Result<String, String> {
+    use std::fmt::Write;
+    let raw = path
+        .to_str()
+        .ok_or_else(|| "snapshot path is not valid UTF-8".to_owned())?;
+    let mut out = String::from("file:");
+    for byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/' | b'~') {
+            out.push(*byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out.push_str("?immutable=1");
+    Ok(out)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn stage_temp_sqlite_snapshot(db_path: &Path) -> Result<(PathBuf, bool, TempSnapshotDir), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const MAX_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
+    static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(0);
+
+    reject_symlink(db_path, "database file")?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        reject_symlink(
+            &sidecar_path_with_suffix(db_path, suffix),
+            "database sidecar",
+        )?;
+    }
+
+    let temp_root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let snap_dir = temp_root.join(format!(
+        "herdr-sqlite-ro-{}-{}",
+        std::process::id(),
+        NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&snap_dir)
+        .map_err(|error| format!("cannot create read-only snapshot directory: {error}"))?;
+    let temp_dir = TempSnapshotDir(snap_dir.clone());
+
+    let snap_db = snap_dir.join("state.db");
+    let snap_wal = snap_dir.join("state.db-wal");
+    let snap_journal = snap_dir.join("state.db-journal");
+
+    for _attempt in 0..3 {
+        let _ = std::fs::remove_file(&snap_db);
+        let _ = std::fs::remove_file(&snap_wal);
+        let _ = std::fs::remove_file(&snap_journal);
+
+        let before = std::fs::symlink_metadata(db_path)
+            .map_err(|error| format!("cannot inspect {}: {error}", db_path.display()))?;
+        if before.file_type().is_symlink() || !before.is_file() {
+            return Err(format!("{} must be a regular file", db_path.display()));
+        }
+        let fingerprint_before = (
+            before.dev(),
+            before.ino(),
+            before.len(),
+            before.modified().ok(),
+        );
+
+        if !copy_regular_file_nofollow_bounded(db_path, &snap_db, MAX_SNAPSHOT_BYTES, "database")? {
+            return Err(format!("database {} does not exist", db_path.display()));
+        }
+        let has_wal = copy_regular_file_nofollow_bounded(
+            &sidecar_path_with_suffix(db_path, "-wal"),
+            &snap_wal,
+            MAX_SNAPSHOT_BYTES,
+            "database WAL",
+        )?;
+        let has_journal = copy_regular_file_nofollow_bounded(
+            &sidecar_path_with_suffix(db_path, "-journal"),
+            &snap_journal,
+            MAX_SNAPSHOT_BYTES,
+            "database journal",
+        )?;
+
+        let after = std::fs::symlink_metadata(db_path)
+            .map_err(|error| format!("cannot re-inspect {}: {error}", db_path.display()))?;
+        let fingerprint_after = (after.dev(), after.ino(), after.len(), after.modified().ok());
+        if fingerprint_before == fingerprint_after {
+            return Ok((snap_db, has_wal || has_journal, temp_dir));
+        }
+    }
+
+    Err(format!(
+        "database {} changed repeatedly while staging read-only snapshot",
+        db_path.display()
+    ))
+}
+
+/// Stage a private copy of `db_path` (plus any `-wal`/`-journal` sidecar) and
+/// open it read-only without ever writing, locking, or creating sidecars in the
+/// source directory or opening a live mutable file with `immutable=1`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn open_readonly_temp_snapshot(
+    db_path: &Path,
+) -> Result<(Connection, TempSnapshotDir), String> {
+    use rusqlite::OpenFlags;
+
+    let (snap_db, has_sidecar, temp_dir) = stage_temp_sqlite_snapshot(db_path)?;
+    let conn = if has_sidecar {
+        let conn = Connection::open_with_flags(
+            &snap_db,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|error| format!("cannot open database snapshot: {error}"))?;
+        // Materialize WAL/journal recovery strictly inside the private snapshot
+        // directory before switching the connection to query_only.
+        conn.query_row("SELECT 1 FROM sqlite_schema LIMIT 1", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .optional()
+        .map_err(|error| format!("cannot replay database snapshot sidecar: {error}"))?;
+        conn
+    } else {
+        let uri = sqlite_immutable_file_uri(&snap_db)?;
+        Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|error| format!("cannot open immutable database snapshot: {error}"))?
+    };
+    conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64))
+        .map_err(|error| format!("cannot configure snapshot timeout: {error}"))?;
+    conn.execute_batch("PRAGMA query_only = ON;")
+        .map_err(|error| format!("cannot enforce query_only on snapshot: {error}"))?;
+    Ok((conn, temp_dir))
+}
+
+/// Stage a private writable copy of `db_path` (plus any `-wal`/`-journal`) for
+/// `VACUUM INTO` without opening or creating sidecars on the source file.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn open_temp_snapshot_for_vacuum(
+    db_path: &Path,
+) -> Result<(Connection, TempSnapshotDir), String> {
+    use rusqlite::OpenFlags;
+
+    let (snap_db, _, temp_dir) = stage_temp_sqlite_snapshot(db_path)?;
+    let conn = Connection::open_with_flags(
+        &snap_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|error| format!("cannot open database snapshot for vacuum: {error}"))?;
+    conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64))
+        .map_err(|error| format!("cannot configure vacuum snapshot timeout: {error}"))?;
+    Ok((conn, temp_dir))
 }
 
 /// Numbered migrations plus the additive auxiliary schema chain executed on
@@ -908,6 +1151,8 @@ impl StateStore {
             return Ok(Self {
                 path: None,
                 conn,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                _temp_snapshot: None,
                 unregistered_source_turns: Vec::new(),
                 request_ledger: crate::request_ledger::RequestLedger::default(),
                 durable_boot_id: crate::durable_request_ledger::new_durable_boot_id(),
@@ -923,6 +1168,8 @@ impl StateStore {
         Ok(Self {
             path: Some(path.to_path_buf()),
             conn,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            _temp_snapshot: None,
             unregistered_source_turns: Vec::new(),
             request_ledger: crate::request_ledger::RequestLedger::default(),
             durable_boot_id: crate::durable_request_ledger::new_durable_boot_id(),
@@ -1025,6 +1272,8 @@ impl StateStore {
         Ok(Self {
             path: Some(path),
             conn,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            _temp_snapshot: None,
             unregistered_source_turns: Vec::new(),
             request_ledger: crate::request_ledger::RequestLedger::default(),
             durable_boot_id: crate::durable_request_ledger::new_durable_boot_id(),
@@ -1032,59 +1281,23 @@ impl StateStore {
     }
 
     /// Existing host-app ledger only: no directory creation, chmod, schema
-    /// migrations, WAL-mode transition, or application writes during preflight.
+    /// migrations, WAL-mode transition, sidecar creation, or application writes
+    /// during preflight. Reads a private temp snapshot so committed WAL frames
+    /// are visible without ever opening a live mutable file with `immutable=1`.
     #[cfg(target_os = "macos")]
     pub(crate) fn open_existing_for_service_preflight(dir: &Path) -> Result<Self, String> {
-        use rusqlite::OpenFlags;
         reject_symlink(dir, "state dir")?;
         // macOS exposes TMPDIR through the system /var -> /private/var alias.
         // Resolve existing ancestor aliases after rejecting a symlink at the
-        // configured directory itself; SQLite NOFOLLOW still pins the final path.
+        // configured directory itself; NOFOLLOW still pins the final path.
         let dir = std::fs::canonicalize(dir)
             .map_err(|e| format!("cannot resolve existing service ledger directory: {e}"))?;
         let path = dir.join("state.db");
-        let meta = std::fs::symlink_metadata(&path).map_err(|e| {
-            format!(
-                "cannot inspect existing service ledger {}: {e}",
-                path.display()
-            )
-        })?;
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            return Err(format!(
-                "service ledger {} must be a regular file",
-                path.display()
-            ));
-        }
-        let mut has_sidecar = false;
-        for name in ["state.db-wal", "state.db-shm", "state.db-journal"] {
-            let sidecar = dir.join(name);
-            reject_symlink(&sidecar, "service ledger sidecar")?;
-            if std::fs::symlink_metadata(&sidecar).is_ok() {
-                has_sidecar = true;
-            }
-        }
-        let conn = if !has_sidecar {
-            let mut uri = url::Url::from_file_path(&path)
-                .map_err(|()| format!("invalid service ledger path {}", path.display()))?;
-            uri.set_query(Some("mode=ro&immutable=1"));
-            Connection::open_with_flags(
-                uri.as_str(),
-                OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | OpenFlags::SQLITE_OPEN_URI
-                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )
-        } else {
-            Connection::open_with_flags(
-                &path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )
-        }
-        .map_err(|e| format!("cannot open existing service ledger read-only: {e}"))?;
-        conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64))
-            .map_err(|e| format!("cannot set service ledger preflight timeout: {e}"))?;
+        let (conn, temp_snapshot) = open_readonly_temp_snapshot(&path)?;
         Ok(Self {
             path: Some(path),
             conn,
+            _temp_snapshot: Some(temp_snapshot),
             unregistered_source_turns: Vec::new(),
             request_ledger: crate::request_ledger::RequestLedger::default(),
             durable_boot_id: crate::durable_request_ledger::new_durable_boot_id(),
@@ -17863,5 +18076,66 @@ mod tests {
             std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
             std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn service_preflight_reads_committed_wal_without_immutable_live_open_or_sidecars() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-preflight-wal-{}-{}",
+            std::process::id(),
+            crate::tcc_auth::unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = StateStore::open_in_dir(&dir, "state").unwrap();
+        store
+            .stage_runtime_generation("gen-a", "/tmp/a", &"a".repeat(64), "test", 100)
+            .unwrap();
+        store.activate_runtime_generation("gen-a", 100).unwrap();
+        drop(store);
+
+        assert!(!dir.join("state.db-wal").exists());
+        assert!(!dir.join("state.db-shm").exists());
+
+        let preflight_a = StateStore::open_existing_for_service_preflight(&dir).unwrap();
+        assert_eq!(
+            preflight_a
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            "gen-a"
+        );
+        drop(preflight_a);
+        assert!(!dir.join("state.db-wal").exists());
+        assert!(!dir.join("state.db-shm").exists());
+
+        // Keep an active WAL writer open with a committed generation B while
+        // state.db main file still reflects A. Preflight must observe B and
+        // leave the directory bytes untouched.
+        let mut writer = StateStore::open_in_dir(&dir, "state").unwrap();
+        writer
+            .stage_runtime_generation("gen-b", "/tmp/b", &"b".repeat(64), "test", 200)
+            .unwrap();
+        writer.activate_runtime_generation("gen-b", 200).unwrap();
+        assert!(dir.join("state.db-wal").exists());
+        let wal_before = std::fs::read(dir.join("state.db-wal")).unwrap();
+        let db_before = std::fs::read(dir.join("state.db")).unwrap();
+
+        let preflight_b = StateStore::open_existing_for_service_preflight(&dir).unwrap();
+        assert_eq!(
+            preflight_b
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            "gen-b"
+        );
+        drop(preflight_b);
+        assert_eq!(std::fs::read(dir.join("state.db-wal")).unwrap(), wal_before);
+        assert_eq!(std::fs::read(dir.join("state.db")).unwrap(), db_before);
+
+        drop(writer);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

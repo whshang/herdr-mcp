@@ -29,7 +29,8 @@ mod app_tx;
 pub(super) use app_tx::precheck_orphan_before_lease;
 mod migrate;
 pub(crate) use app_tx::{
-    HostStartRecoveryAction, StagedHostAppUpdate, precheck_app_journal_before_host_reap,
+    HostStartRecoveryAction, PrecommitHostDisposition, PrecommitPollOutcome, StagedHostAppUpdate,
+    poll_precommit_candidate_status, precheck_app_journal_before_host_reap_disposition,
     precheck_standalone_candidate,
 };
 pub(crate) use migrate::run_host_migrate;
@@ -4263,6 +4264,56 @@ fn wait_for_service_health(
         service_kind_name(&descriptor.kind),
         HEALTH_BUDGET.as_secs()
     ))
+}
+
+fn wait_for_precommit_candidate_health(
+    port: u16,
+    service_label: &str,
+    expected_generation: &str,
+    tx_id: &str,
+) -> Result<u64, String> {
+    wait_for_launchd_started(service_label)?;
+    let deadline = Instant::now() + HEALTH_BUDGET;
+    while Instant::now() < deadline {
+        if let Some(pid) = launchd_service_pid(service_label)
+            && fetch_health_payload(port).is_some_and(|health| {
+                host_precommit_health_matches(&health, expected_generation, pid, tx_id)
+            })
+        {
+            return Ok(pid);
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    Err(format!(
+        "precommit candidate host for transaction {tx_id} (generation {expected_generation}) did not become health-ready on 127.0.0.1:{port} within {}s",
+        HEALTH_BUDGET.as_secs()
+    ))
+}
+
+pub(crate) fn host_precommit_health_matches(
+    health: &Value,
+    generation: &str,
+    pid: u64,
+    tx_id: &str,
+) -> bool {
+    let host = &health["single_host"];
+    let precommit = &health["precommit"];
+    health_payload_matches_generation(health, Some(generation))
+        && host["mode"] == "single_host"
+        && host["pid"].as_u64() == Some(pid)
+        && host["precommit_health_only"] == true
+        && host["business_admitted"] == false
+        && host["supervision"]["crash_loop"] == false
+        && host["subsystems"]["mcp"]["state"] == "precommit_health_only"
+        && host["subsystems"]["mcp"]["running"] == false
+        && host["subsystems"]["supervisor"]["state"] == "absent"
+        && host["subsystems"]["link"]["state"] == "absent"
+        && host["subsystems"]["tcc"]["running"] == true
+        && precommit["mode"] == "health_only"
+        && precommit["transaction_id"] == tx_id
+        && precommit["generation_id"] == generation
+        && precommit["pid"].as_u64() == Some(pid)
+        && precommit["business_admitted"] == false
 }
 
 fn host_health_matches(health: &Value, generation: &str, pid: u64) -> bool {

@@ -208,6 +208,8 @@ fn open_pinned(dir: &Path, proof: &BridgeStoreWitness) -> Result<StateStore, Str
     Ok(StateStore {
         path: Some(path),
         conn,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        _temp_snapshot: None,
         unregistered_source_turns: Vec::new(),
         request_ledger: crate::request_ledger::RequestLedger::default(),
         durable_boot_id: crate::durable_request_ledger::new_durable_boot_id(),

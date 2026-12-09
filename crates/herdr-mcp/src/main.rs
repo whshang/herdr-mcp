@@ -435,17 +435,25 @@ fn run_public_argv(
             #[cfg(target_os = "windows")]
             windows_service_manager::prepare_candidate_environment(port)?;
             let selection = runtime_adapter::resolve_process_backend_selection();
+            let skip_boot_reap = std::cell::Cell::new(false);
             candidate_startup_with_precheck(
                 selection,
                 || {
                     #[cfg(target_os = "macos")]
-                    service_manager::precheck_app_journal_before_host_reap(
-                        &paths::RuntimePaths::discover()?.config_dir,
-                    )?;
+                    if matches!(
+                        service_manager::precheck_app_journal_before_host_reap_disposition(
+                            &paths::RuntimePaths::discover()?.config_dir,
+                        )?,
+                        Some(service_manager::PrecommitHostDisposition::PrecommitHealthOnly { .. })
+                    ) {
+                        skip_boot_reap.set(true);
+                    }
                     Ok(())
                 },
                 || {
-                    eprintln!("{}", child_process::reap_confirmed_orphans_on_boot());
+                    if !skip_boot_reap.get() {
+                        eprintln!("{}", child_process::reap_confirmed_orphans_on_boot());
+                    }
                 },
                 |admitted| host::run_host(port, admitted),
             )

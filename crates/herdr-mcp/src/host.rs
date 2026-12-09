@@ -402,6 +402,168 @@ struct HostTestHooks {
     link_budget: Option<RestartBudget>,
     link_attempt_factory: Option<LinkAttemptFactory>,
     handover_probe: Option<LegacyLinkHandoverProbe>,
+    #[cfg(target_os = "macos")]
+    precommit_action: Option<crate::service_manager::HostStartRecoveryAction>,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) async fn run_host_for_precommit_test<F>(
+    port: u16,
+    runtime_backend: RuntimeBackendSelection,
+    action: crate::service_manager::HostStartRecoveryAction,
+    shutdown: F,
+) -> Result<ExitCode, String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    run_host_async_inner(
+        port,
+        runtime_backend,
+        shutdown,
+        Some(HostTestHooks {
+            bound_port_tx: None,
+            status_tx: None,
+            link_budget: None,
+            link_attempt_factory: None,
+            handover_probe: None,
+            precommit_action: Some(action),
+        }),
+    )
+    .await
+}
+
+#[cfg(target_os = "macos")]
+enum PrecommitWaitResult {
+    AdmitBusiness(u16),
+    Shutdown,
+}
+
+#[cfg(target_os = "macos")]
+async fn run_precommit_health_only(
+    port: u16,
+    transaction_id: &str,
+    generation_id: &str,
+    config_dir: &Path,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<PrecommitWaitResult, String> {
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    let pid = u64::from(std::process::id());
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .map_err(|error| format!("cannot bind precommit health listener to {address}: {error}"))?;
+    let bound_port = listener
+        .local_addr()
+        .map(|addr| addr.port())
+        .unwrap_or(port);
+
+    let health_payload = json!({
+        "ok": true,
+        "runtime": "rust-candidate",
+        "version": crate::runtime_meta::runtime_version(),
+        "channel": crate::runtime_meta::runtime_channel(),
+        "runtime_generation": generation_id,
+        "build": crate::runtime_meta::build_info(),
+        "precommit": {
+            "mode": "health_only",
+            "transaction_id": transaction_id,
+            "generation_id": generation_id,
+            "pid": pid,
+            "business_admitted": false,
+        },
+        "single_host": {
+            "mode": "single_host",
+            "pid": pid,
+            "precommit_health_only": true,
+            "business_admitted": false,
+            "supervision": { "crash_loop": false },
+            "subsystems": {
+                "mcp": {
+                    "state": "precommit_health_only",
+                    "running": false,
+                    "bound_port": bound_port,
+                },
+                "supervisor": { "state": "absent", "running": false },
+                "link": { "state": "absent", "running": false },
+                "tcc": { "running": true },
+            }
+        }
+    });
+    let refused_payload = json!({
+        "ok": false,
+        "error": "precommit_business_not_admitted",
+        "transaction_id": transaction_id,
+        "generation_id": generation_id,
+    });
+    let app = Router::new()
+        .route(
+            "/health",
+            get({
+                let payload = health_payload;
+                move || {
+                    let payload = payload.clone();
+                    async move { (StatusCode::OK, Json(payload)) }
+                }
+            }),
+        )
+        .fallback({
+            let payload = refused_payload;
+            move || {
+                let payload = payload.clone();
+                async move { (StatusCode::SERVICE_UNAVAILABLE, Json(payload)) }
+            }
+        });
+
+    let (server_stop_tx, mut server_stop_rx) = watch::channel(false);
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                while !*server_stop_rx.borrow() {
+                    if server_stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+    });
+
+    let outcome = loop {
+        if *shutdown_rx.borrow() {
+            break Ok(PrecommitWaitResult::Shutdown);
+        }
+        match crate::service_manager::poll_precommit_candidate_status(
+            config_dir,
+            transaction_id,
+            generation_id,
+            pid,
+        ) {
+            crate::service_manager::PrecommitPollOutcome::Wait => {}
+            crate::service_manager::PrecommitPollOutcome::Committed => {
+                break Ok(PrecommitWaitResult::AdmitBusiness(bound_port));
+            }
+            crate::service_manager::PrecommitPollOutcome::Aborted(reason) => {
+                break Err(format!(
+                    "precommit candidate aborted before commit: {reason}"
+                ));
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break Ok(PrecommitWaitResult::Shutdown);
+                }
+            }
+        }
+    };
+
+    let _ = server_stop_tx.send(true);
+    let _ = server_handle.await;
+    outcome
 }
 
 async fn run_host_async<F>(
@@ -439,16 +601,68 @@ where
         .map(|executable| crate::link::daemon::managed_host_generation(&executable))
         .unwrap_or_else(|_| crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned());
 
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let shutdown_task = tokio::spawn(async move {
+        shutdown.await;
+        let _ = shutdown_tx.send(true);
+    });
+
     #[cfg(target_os = "macos")]
-    match crate::service_manager::recover_app_transaction_on_host_start()? {
-        crate::service_manager::HostStartRecoveryAction::Proceed => {}
-        crate::service_manager::HostStartRecoveryAction::HandedOffToService => {
-            return Ok(ExitCode::SUCCESS);
+    let mut listen_port = port;
+    #[cfg(not(target_os = "macos"))]
+    let listen_port = port;
+
+    #[cfg(target_os = "macos")]
+    {
+        #[cfg(test)]
+        let action = match test_hooks
+            .as_mut()
+            .and_then(|hooks| hooks.precommit_action.take())
+        {
+            Some(action) => action,
+            None => crate::service_manager::recover_app_transaction_on_host_start()?,
+        };
+        #[cfg(not(test))]
+        let action = crate::service_manager::recover_app_transaction_on_host_start()?;
+        match action {
+            crate::service_manager::HostStartRecoveryAction::Proceed => {}
+            crate::service_manager::HostStartRecoveryAction::HandedOffToService => {
+                shutdown_task.abort();
+                return Ok(ExitCode::SUCCESS);
+            }
+            crate::service_manager::HostStartRecoveryAction::PrecommitHealthOnly {
+                transaction_id,
+                generation_id,
+                config_dir,
+            } => {
+                match run_precommit_health_only(
+                    port,
+                    &transaction_id,
+                    &generation_id,
+                    &config_dir,
+                    shutdown_rx.clone(),
+                )
+                .await
+                {
+                    Ok(PrecommitWaitResult::AdmitBusiness(bound_port)) => {
+                        listen_port = bound_port;
+                        eprintln!("{}", crate::child_process::reap_confirmed_orphans_on_boot());
+                    }
+                    Ok(PrecommitWaitResult::Shutdown) => {
+                        shutdown_task.abort();
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    Err(error) => {
+                        shutdown_task.abort();
+                        return Err(error);
+                    }
+                }
+            }
         }
     }
 
     let prepared =
-        mcp_http::prepare_candidate_server(port, runtime_backend, Some(host_status.clone()))
+        mcp_http::prepare_candidate_server(listen_port, runtime_backend, Some(host_status.clone()))
             .await?;
 
     let bound_address = prepared.bound_address;
@@ -535,13 +749,22 @@ where
     );
 
     let combined_shutdown = async move {
+        let mut shutdown_rx = shutdown_rx;
+        let wait_shutdown = async {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
         tokio::select! {
-            _ = shutdown => {}
+            _ = wait_shutdown => {}
             _ = wait_for_escalation(&mut escalation_rx) => {}
         }
     };
 
     let mcp_result = serve_mcp_and_track(prepared, host_status.clone(), combined_shutdown).await;
+    shutdown_task.abort();
 
     // Ordered shutdown (P1-design §1): stop Link first (releasing LinkOwnerLock),
     // drop in-process TCC guard, then stop Supervisor and wait bounded drain windows.
@@ -1958,6 +2181,8 @@ pub(crate) mod tests {
                 )),
                 link_attempt_factory: Some(factory),
                 handover_probe: None,
+                #[cfg(target_os = "macos")]
+                precommit_action: None,
             };
 
             let host_handle = tokio::spawn(run_host_async_inner(
@@ -2982,6 +3207,8 @@ pub(crate) mod tests {
                 )),
                 link_attempt_factory: Some(factory),
                 handover_probe: None,
+                #[cfg(target_os = "macos")]
+                precommit_action: None,
             };
 
             // Shutdown future never fires: the host MUST exit on its own once
