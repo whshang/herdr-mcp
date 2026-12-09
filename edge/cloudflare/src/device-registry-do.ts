@@ -150,8 +150,7 @@ interface DirectTokenRecord {
 
 interface UpgradeBridgeCasRecord {
   device_id: string;
-  instance: string;
-  attempt_id: string;
+  attempt_id_sha256: string;
   epoch: number;
   pair_digest: string;
   state: "granted" | "completed";
@@ -1310,10 +1309,12 @@ export class DeviceRegistryDO {
     if (deviceId === null || deviceId !== body.device_id) {
       return json({ ok: false, code: "invalid_device_id" }, 400);
     }
-    const attemptId = typeof body.attempt_id === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(body.attempt_id)
+    // Controlled identifier only: no slash, backslash or colon, so nothing path-shaped
+    // reaches the record; only digests of both values are persisted below.
+    const attemptId = typeof body.attempt_id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(body.attempt_id)
       ? body.attempt_id
       : null;
-    const instance = typeof body.instance === "string" && /^[A-Za-z0-9._:/-]{1,128}$/.test(body.instance)
+    const instance = typeof body.instance === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(body.instance)
       ? body.instance
       : null;
     const epoch = typeof body.epoch === "number" && Number.isSafeInteger(body.epoch) && body.epoch >= 1
@@ -1333,7 +1334,10 @@ export class DeviceRegistryDO {
       return json({ ok: false, code: "bad_request" }, 400);
     }
 
-    const storageKey = `${UPGRADE_BRIDGE_CAS_PREFIX}${deviceId}:${await sha256Hex(instance)}`;
+    // Only digests enter storage: the key binds the instance, the value binds the attempt.
+    const instanceSha256 = await sha256Hex(instance);
+    const attemptIdSha256 = await sha256Hex(attemptId);
+    const storageKey = `${UPGRADE_BRIDGE_CAS_PREFIX}${deviceId}:${instanceSha256}`;
     const now = Date.now();
     const outcome = await this.state.storage.transaction(async (tx) => {
       const device = parseDeviceRecord(await tx.get<DeviceRecord>(DEVICE_PREFIX + deviceId));
@@ -1353,8 +1357,7 @@ export class DeviceRegistryDO {
           const serial = (existing?.serial ?? 0) + 1;
           const record: UpgradeBridgeCasRecord = {
             device_id: deviceId,
-            instance,
-            attempt_id: attemptId,
+            attempt_id_sha256: attemptIdSha256,
             epoch,
             pair_digest: pairDigest,
             state: "granted",
@@ -1391,7 +1394,7 @@ export class DeviceRegistryDO {
         }
         if (
           existing.state === "granted"
-          && existing.attempt_id === attemptId
+          && existing.attempt_id_sha256 === attemptIdSha256
           && existing.pair_digest === pairDigest
         ) {
           return {
@@ -1416,7 +1419,6 @@ export class DeviceRegistryDO {
             code: "upgrade_bridge_spent",
             idempotent_replay: false,
             serial: existing.serial,
-            attempt_id: existing.attempt_id,
             instance,
             epoch: existing.epoch,
           },
@@ -1450,7 +1452,7 @@ export class DeviceRegistryDO {
       }
       if (
         epoch === existing.epoch
-        && existing.attempt_id === attemptId
+        && existing.attempt_id_sha256 === attemptIdSha256
         && existing.pair_digest === pairDigest
       ) {
         if (existing.state === "completed") {
@@ -1496,7 +1498,6 @@ export class DeviceRegistryDO {
           code: "upgrade_bridge_spent",
           idempotent_replay: false,
           serial: existing.serial,
-          attempt_id: existing.attempt_id,
           instance,
           epoch: existing.epoch,
         },
@@ -1511,10 +1512,8 @@ function parseUpgradeBridgeCasRecord(value: unknown): UpgradeBridgeCasRecord | n
   if (
     typeof value.device_id !== "string"
     || normalizeDeviceId(value.device_id) !== value.device_id
-    || typeof value.instance !== "string"
-    || !/^[A-Za-z0-9._:/-]{1,128}$/.test(value.instance)
-    || typeof value.attempt_id !== "string"
-    || !/^[A-Za-z0-9._-]{1,128}$/.test(value.attempt_id)
+    || typeof value.attempt_id_sha256 !== "string"
+    || !/^[0-9a-f]{64}$/.test(value.attempt_id_sha256)
     || typeof value.epoch !== "number"
     || !Number.isSafeInteger(value.epoch)
     || value.epoch < 1
@@ -1532,8 +1531,7 @@ function parseUpgradeBridgeCasRecord(value: unknown): UpgradeBridgeCasRecord | n
   }
   return {
     device_id: value.device_id,
-    instance: value.instance,
-    attempt_id: value.attempt_id,
+    attempt_id_sha256: value.attempt_id_sha256,
     epoch: value.epoch,
     pair_digest: value.pair_digest,
     state: value.state,

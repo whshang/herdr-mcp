@@ -112,7 +112,7 @@ const PAIR_DIGEST_A = createHash("sha256").update("pair-a").digest("hex");
 const PAIR_DIGEST_B = createHash("sha256").update("pair-b").digest("hex");
 
 test("user upgrade bridge CAS enforces strict device auth and rejects invalid payloads | Given enrolled, revoked, and unauthenticated callers | When calling POST /devices/upgrade-bridge/consume with missing auth, legacy secret, revoked device, or malformed body | Then unauthorized requests fail closed with 401/403 and invalid inputs return 400", async () => {
-  const { env } = makeHarness();
+  const { env, registryStorage } = makeHarness();
   const device = await enrollDevice(env, "mac-cas-auth");
 
   const missingAuth = await worker.fetch(
@@ -158,6 +158,27 @@ test("user upgrade bridge CAS enforces strict device auth and rejects invalid pa
     env,
   );
   assert.equal(badBody.status, 400);
+
+  // Path-shaped instance or attempt identifiers are rejected before any CAS write.
+  const writesBeforePath = registryStorage.writeCount;
+  for (const [attemptId, instance] of [
+    ["upd-1", "../escape"],
+    ["upd/1", "default"],
+    ["upd-1", "a:b"],
+  ]) {
+    const pathShaped = await worker.fetch(
+      reqJson(
+        "POST",
+        "/devices/upgrade-bridge/consume",
+        { attempt_id: attemptId, instance, epoch: 1, pair_digest: PAIR_DIGEST_A },
+        deviceHeaders(device.workstationId, device.secret),
+      ),
+      env,
+    );
+    assert.equal(pathShaped.status, 400);
+    assert.equal((await pathShaped.json()).code, "bad_request");
+  }
+  assert.equal(registryStorage.writeCount, writesBeforePath);
 
   const revokeResp = await worker.fetch(
     reqJson("POST", "/devices/revoke", { device_id: device.deviceId }, {
@@ -212,6 +233,22 @@ test("user upgrade bridge CAS grants once, replays idempotently before completio
   assert.equal(firstBody.outcome, "granted");
   assert.equal(firstBody.idempotent_replay, false);
   assert.equal(firstBody.serial, 1);
+
+  // Stored CAS record keeps digests only: no raw attempt id or instance text.
+  const casKeys = [...registryStorage.map.keys()].filter((key) => key.startsWith("bridge_cas:"));
+  assert.equal(casKeys.length, 1);
+  assert.equal(
+    casKeys[0],
+    `bridge_cas:${deviceA.deviceId}:${createHash("sha256").update("default").digest("hex")}`,
+  );
+  const storedRecord = registryStorage.map.get(casKeys[0]);
+  assert.equal(
+    storedRecord.attempt_id_sha256,
+    createHash("sha256").update("upd-job-100").digest("hex"),
+  );
+  const storedText = JSON.stringify(storedRecord);
+  assert.ok(!storedText.includes("upd-job-100"));
+  assert.ok(!storedText.includes("default"));
 
   // 2. Crash re-entry with identical attempt_id, instance, epoch, pair_digest before complete -> idempotent granted, zero DO writes
   const writesBeforeReplay = registryStorage.writeCount;

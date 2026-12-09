@@ -33,7 +33,6 @@ pub(super) enum EdgeCasOutcome {
     },
     Spent {
         serial: Option<u64>,
-        attempt_id: Option<String>,
     },
     Stale {
         current_epoch: Option<u64>,
@@ -58,17 +57,7 @@ impl EdgeCasClient {
         if !origin.username().is_empty() || origin.password().is_some() {
             return Err("edge origin must not contain credentials".to_owned());
         }
-        let host = origin
-            .host_str()
-            .ok_or_else(|| "edge origin is missing a host".to_owned())?;
-        let loopback = is_loopback_host(host);
-        match origin.scheme() {
-            "https" => {}
-            "http" if loopback => {}
-            other => {
-                return Err(format!("unsupported edge CAS origin scheme '{other}'"));
-            }
-        }
+        let loopback = validate_origin(&origin)?;
         if workstation_id.is_empty()
             || workstation_id.len() > 128
             || workstation_id.chars().any(char::is_control)
@@ -115,6 +104,8 @@ impl EdgeCasClient {
             raw_origin,
             config.edge_link_upstream_origin.as_deref(),
         )?;
+        // Reject a non-production scheme before any credential lookup is attempted.
+        validate_origin(&origin)?;
         let raw_device_id = config
             .edge_device_id
             .as_deref()
@@ -148,14 +139,7 @@ impl EdgeCasClient {
                 .get("idempotent_replay")
                 .and_then(Value::as_bool)
                 .ok_or_else(|| "edge CAS response missing idempotent_replay".to_owned())?;
-            if value.get("attempt_id").and_then(Value::as_str) != Some(req.attempt_id.as_str())
-                || value.get("instance").and_then(Value::as_str) != Some(req.instance.as_str())
-                || value.get("epoch").and_then(Value::as_u64) != Some(req.epoch)
-                || value.get("pair_digest").and_then(Value::as_str)
-                    != Some(req.pair_digest.as_str())
-            {
-                return Err("edge CAS granted payload mismatched request key".to_owned());
-            }
+            validate_echoed_identity(&value, req)?;
             return Ok(EdgeCasOutcome::Granted {
                 serial,
                 idempotent_replay,
@@ -165,10 +149,6 @@ impl EdgeCasClient {
             return match value.get("outcome").and_then(Value::as_str) {
                 Some("spent") => Ok(EdgeCasOutcome::Spent {
                     serial: value.get("serial").and_then(Value::as_u64),
-                    attempt_id: value
-                        .get("attempt_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
                 }),
                 Some("stale") => Ok(EdgeCasOutcome::Stale {
                     current_epoch: value.get("current_epoch").and_then(Value::as_u64),
@@ -190,6 +170,7 @@ impl EdgeCasClient {
             && value.get("ok").and_then(Value::as_bool) == Some(true)
             && value.get("outcome").and_then(Value::as_str) == Some("spent")
         {
+            validate_echoed_identity(&value, req)?;
             return Ok(());
         }
         let code = extract_code(&value).unwrap_or("unexpected");
@@ -247,23 +228,42 @@ impl EdgeCasClient {
     }
 }
 
-fn validate_request(req: &EdgeCasRequest) -> Result<(), String> {
-    if req.attempt_id.is_empty()
-        || req.attempt_id.len() > 128
-        || !req
-            .attempt_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+fn validate_echoed_identity(value: &Value, req: &EdgeCasRequest) -> Result<(), String> {
+    if value.get("attempt_id").and_then(Value::as_str) != Some(req.attempt_id.as_str())
+        || value.get("instance").and_then(Value::as_str) != Some(req.instance.as_str())
+        || value.get("epoch").and_then(Value::as_u64) != Some(req.epoch)
+        || value.get("pair_digest").and_then(Value::as_str) != Some(req.pair_digest.as_str())
     {
+        return Err("edge CAS payload mismatched request key".to_owned());
+    }
+    Ok(())
+}
+
+/// HTTPS only. The loopback HTTP allowance exists so tests can use a local fixture.
+fn validate_origin(origin: &Url) -> Result<bool, String> {
+    if !origin.username().is_empty() || origin.password().is_some() {
+        return Err("edge origin must not contain credentials".to_owned());
+    }
+    let host = origin
+        .host_str()
+        .ok_or_else(|| "edge origin is missing a host".to_owned())?;
+    let loopback = is_loopback_host(host);
+    match origin.scheme() {
+        "https" => {}
+        #[cfg(test)]
+        "http" if loopback => {}
+        other => {
+            return Err(format!("unsupported edge CAS origin scheme '{other}'"));
+        }
+    }
+    Ok(loopback)
+}
+
+fn validate_request(req: &EdgeCasRequest) -> Result<(), String> {
+    if !is_controlled_identifier(&req.attempt_id) {
         return Err("invalid edge CAS attempt_id".to_owned());
     }
-    if req.instance.is_empty()
-        || req.instance.len() > 128
-        || !req
-            .instance
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
-    {
+    if !is_controlled_identifier(&req.instance) {
         return Err("invalid edge CAS instance".to_owned());
     }
     if req.epoch == 0 {
@@ -273,6 +273,16 @@ fn validate_request(req: &EdgeCasRequest) -> Result<(), String> {
         return Err("invalid edge CAS pair_digest".to_owned());
     }
     Ok(())
+}
+
+fn is_controlled_identifier(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -460,6 +470,10 @@ mod tests {
                                     "outcome": "spent",
                                     "idempotent_replay": false,
                                     "serial": existing.4,
+                                    "attempt_id": attempt_id,
+                                    "instance": instance,
+                                    "epoch": epoch,
+                                    "pair_digest": pair_digest,
                                 }),
                             )
                         }
