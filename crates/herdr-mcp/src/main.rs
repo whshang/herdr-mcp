@@ -78,6 +78,10 @@ mod observability;
 mod pane_width;
 mod patch;
 mod paths;
+// Read-only process observation for the macOS compatibility bridge. Standalone:
+// the bridge integrator wires it into `updater::legacy_pair` later.
+#[cfg(target_os = "macos")]
+mod platform_observe_macos;
 mod product_lifecycle;
 mod progressive_skills;
 mod projects;
