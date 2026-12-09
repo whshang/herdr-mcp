@@ -425,12 +425,57 @@ impl UpdateStore {
     /// Open an existing `UpdateStore` matching `expected.store_identity` and conditionally claim
     /// the single queued job in one short `BEGIN IMMEDIATE` transaction. Refuses without creating
     /// a store or marking any other job failed on zero rows or identity mismatch.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", test))]
     pub(crate) fn open_and_claim_queued_job(
         paths: &RuntimePaths,
         expected: &UpdateJobSnapshot,
         staged_identity: Option<FileObjectIdentity>,
         worker_pid: u32,
+        now_ms: i64,
+    ) -> Result<(Self, UpdateJobRecord), String> {
+        Self::open_and_claim_queued_job_inner(
+            paths,
+            expected,
+            staged_identity,
+            worker_pid,
+            None,
+            None,
+            now_ms,
+        )
+    }
+
+    /// Open an existing `UpdateStore` matching `expected.store_identity` and conditionally claim
+    /// the single queued job for the compatibility bridge, recording a distinguishing `detail`
+    /// marker in the same atomic `UPDATE` so continuation can prove the claim committed.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_and_claim_bridge_queued_job(
+        paths: &RuntimePaths,
+        expected: &UpdateJobSnapshot,
+        staged_identity: Option<FileObjectIdentity>,
+        worker_pid: u32,
+        expected_dead_worker_pid: Option<u32>,
+        claim_detail: &str,
+        now_ms: i64,
+    ) -> Result<(Self, UpdateJobRecord), String> {
+        Self::open_and_claim_queued_job_inner(
+            paths,
+            expected,
+            staged_identity,
+            worker_pid,
+            expected_dead_worker_pid,
+            Some(claim_detail),
+            now_ms,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_and_claim_queued_job_inner(
+        paths: &RuntimePaths,
+        expected: &UpdateJobSnapshot,
+        staged_identity: Option<FileObjectIdentity>,
+        worker_pid: u32,
+        expected_dead_worker_pid: Option<u32>,
+        claim_detail: Option<&str>,
         now_ms: i64,
     ) -> Result<(Self, UpdateJobRecord), String> {
         if expected.job.state != "queued" {
@@ -441,6 +486,14 @@ impl UpdateStore {
         }
         if worker_pid == 0 {
             return Err("invalid update worker pid".to_owned());
+        }
+        if expected_dead_worker_pid == Some(0) {
+            return Err("invalid expected dead worker pid".to_owned());
+        }
+        if let Some(detail) = claim_detail
+            && (detail.is_empty() || detail.len() > 512)
+        {
+            return Err("invalid update claim detail".to_owned());
         }
         let pinned = unix_snapshot::pin_existing_store(paths)?
             .ok_or_else(|| "update state database is missing".to_owned())?;
@@ -462,8 +515,15 @@ impl UpdateStore {
             conn,
             _guard: guard,
         };
-        let claimed =
-            store.claim_queued_job(paths, expected, staged_identity, worker_pid, now_ms)?;
+        let claimed = store.claim_queued_job_inner(
+            paths,
+            expected,
+            staged_identity,
+            worker_pid,
+            expected_dead_worker_pid,
+            claim_detail,
+            now_ms,
+        )?;
         Ok((store, claimed))
     }
 
@@ -471,12 +531,15 @@ impl UpdateStore {
     /// transaction after re-verifying store identity, optional staged binary identity, and every
     /// field of `expected.job`. Never modifies other jobs when zero rows match.
     #[cfg(target_os = "macos")]
-    pub(crate) fn claim_queued_job(
+    #[allow(clippy::too_many_arguments)]
+    fn claim_queued_job_inner(
         &mut self,
         paths: &RuntimePaths,
         expected: &UpdateJobSnapshot,
         staged_identity: Option<FileObjectIdentity>,
         worker_pid: u32,
+        expected_dead_worker_pid: Option<u32>,
+        claim_detail: Option<&str>,
         now_ms: i64,
     ) -> Result<UpdateJobRecord, String> {
         if expected.job.state != "queued" {
@@ -488,7 +551,19 @@ impl UpdateStore {
         if worker_pid == 0 {
             return Err("invalid update worker pid".to_owned());
         }
-        if expected.job.worker_pid.is_some_and(|pid| pid != worker_pid) {
+        if expected_dead_worker_pid == Some(0) {
+            return Err("invalid expected dead worker pid".to_owned());
+        }
+        if let Some(detail) = claim_detail
+            && (detail.is_empty() || detail.len() > 512)
+        {
+            return Err("invalid update claim detail".to_owned());
+        }
+        if expected
+            .job
+            .worker_pid
+            .is_some_and(|pid| pid != worker_pid && expected_dead_worker_pid != Some(pid))
+        {
             return Err(format!(
                 "update job {} already belongs to worker pid {:?}",
                 expected.job.job_id, expected.job.worker_pid
@@ -542,17 +617,30 @@ impl UpdateStore {
                 )
             })?;
 
-        if !job_matches_for_claim(&expected.job, &current, worker_pid) {
+        if !job_matches_for_claim(
+            &expected.job,
+            &current,
+            worker_pid,
+            expected_dead_worker_pid,
+        ) {
             return Err(format!(
                 "update job {} changed between snapshot read and claim",
                 expected.job.job_id
             ));
         }
 
+        let sql_dead_pid = expected
+            .job
+            .worker_pid
+            .filter(|pid| expected_dead_worker_pid == Some(*pid))
+            .map(i64::from);
+        let next_detail = bounded_detail(claim_detail);
         let changed = tx
             .execute(
                 "UPDATE update_jobs
-                 SET worker_pid = ?2, updated_at = ?3
+                 SET worker_pid = ?2,
+                     updated_at = ?3,
+                     detail = COALESCE(?12, detail)
                  WHERE job_id = ?1
                    AND state = 'queued'
                    AND version = ?4
@@ -565,6 +653,7 @@ impl UpdateStore {
                    AND (
                        (worker_pid IS NULL AND updated_at = ?11)
                        OR (worker_pid = ?2 AND updated_at >= ?11)
+                       OR (?13 IS NOT NULL AND worker_pid = ?13 AND updated_at = ?11)
                    )",
                 params![
                     expected.job.job_id,
@@ -578,6 +667,8 @@ impl UpdateStore {
                     expected.job.created_at,
                     expected.job.detail,
                     expected.job.updated_at,
+                    next_detail,
+                    sql_dead_pid,
                 ],
             )
             .map_err(|error| format!("cannot conditionally claim update job: {error}"))?;
@@ -871,6 +962,7 @@ fn job_matches_for_claim(
     expected: &UpdateJobRecord,
     current: &UpdateJobRecord,
     worker_pid: u32,
+    expected_dead_worker_pid: Option<u32>,
 ) -> bool {
     let common_match = current.job_id == expected.job_id
         && current.version == expected.version
@@ -890,8 +982,8 @@ fn job_matches_for_claim(
         (None, None) => current.updated_at == expected.updated_at,
         (None, Some(pid)) => pid == worker_pid && current.updated_at >= expected.updated_at,
         (Some(exp_pid), Some(cur_pid)) => {
-            exp_pid == worker_pid
-                && cur_pid == worker_pid
+            cur_pid == exp_pid
+                && (exp_pid == worker_pid || expected_dead_worker_pid == Some(exp_pid))
                 && current.updated_at == expected.updated_at
         }
         (Some(_), None) => false,

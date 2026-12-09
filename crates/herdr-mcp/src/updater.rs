@@ -3619,77 +3619,43 @@ pub(crate) fn worker_before_mutation(
                 preflight_snapshot.job.state
             ));
         }
-        let store = UpdateStore::open(&paths)?;
-        let job = store
-            .update_job(job_id)?
-            .ok_or_else(|| "update job not found".to_owned())?;
-        if job.state != "queued" {
-            return Err(format!(
-                "update job {job_id} is {}, expected queued",
-                job.state
-            ));
-        }
-        if job.state_schema_source != job.state_schema_target {
-            return Err(cross_schema_offline_maintenance_error(
-                job.state_schema_source,
-                job.state_schema_target,
-            ));
-        }
-        let _ = store.set_update_worker_pid(job_id, std::process::id(), now_ms_i64());
-        let binary = PathBuf::from(&job.binary_path);
-        if !binary_is_confined(&paths, &binary, job_id) {
-            store.update_update_job(
-                job_id,
-                "failed",
-                Some("staged binary escaped update job directory"),
-                None,
-                now_ms_i64(),
-            )?;
-            return Err("staged update binary is outside its job directory".to_owned());
-        }
-        let _hard_timeout = WorkerHardTimeoutGuard::start(
-            paths.clone(),
-            job_id.to_owned(),
-            binary.clone(),
-            WORKER_HARD_TIMEOUT,
-            std::sync::Arc::new(SystemWorkerTimeoutSignal::new()),
-            |code| std::process::exit(code),
-        );
-        verify_staged_file(&binary, &job.sha256)?;
-        probe_candidate_binary(
-            &binary,
-            &Version::parse(&job.version)
-                .map_err(|_| "durable update job contains an invalid version".to_owned())?,
-            &crate::contract::identity()?,
-            job.state_schema_target,
-        )?;
-        store.update_update_job(
-            job_id,
-            "installing",
-            Some("candidate verified; service install and health gate started"),
-            None,
-            now_ms_i64(),
-        )?;
-
-        if let Err(error) = crate::update_scheduler::ensure_updates_allowed() {
-            return fail_worker_before_activation(
-                &paths,
-                &store,
-                &job,
-                &binary,
-                "service uninstall fence blocked update activation",
-                error,
-                #[cfg(target_os = "macos")]
-                None,
-            );
-        }
 
         #[cfg(target_os = "macos")]
-        let (host_update, install) = {
+        let (store, job, binary, _hard_timeout, host_update, install) = {
             let lease =
                 match crate::service_manager::ServiceMutationLease::acquire(&paths.config_dir) {
                     Ok(lease) => lease,
                     Err(error) => {
+                        if legacy_worker::has_bridge_journal_or_corrupt(&paths) {
+                            let fresh_snapshot =
+                                UpdateStore::read_existing_job_snapshot(&paths, job_id)?;
+                            return legacy_worker::handoff_existing_bridge_journal(
+                                &paths,
+                                job_id,
+                                fresh_snapshot.as_ref(),
+                            );
+                        }
+                        let fresh_snapshot =
+                            UpdateStore::read_existing_job_snapshot(&paths, job_id)?;
+                        if fresh_snapshot.as_ref().is_some_and(|snapshot| {
+                            legacy_worker::is_bridge_claim_detail(snapshot.job.detail.as_deref())
+                        }) {
+                            return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+                        }
+                        let store = UpdateStore::open(&paths)?;
+                        let job = store
+                            .update_job(job_id)?
+                            .ok_or_else(|| "update job not found".to_owned())?;
+                        if job.state != "queued" {
+                            return Err(format!(
+                                "update job {job_id} is {}, expected queued",
+                                job.state
+                            ));
+                        }
+                        if legacy_worker::is_bridge_claim_detail(job.detail.as_deref()) {
+                            return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+                        }
+                        let binary = PathBuf::from(&job.binary_path);
                         return fail_worker_before_activation(
                             &paths,
                             &store,
@@ -3701,6 +3667,83 @@ pub(crate) fn worker_before_mutation(
                         );
                     }
                 };
+            if legacy_worker::has_bridge_journal_or_corrupt(&paths) {
+                drop(lease);
+                let fresh_snapshot = UpdateStore::read_existing_job_snapshot(&paths, job_id)?;
+                return legacy_worker::handoff_existing_bridge_journal(
+                    &paths,
+                    job_id,
+                    fresh_snapshot.as_ref(),
+                );
+            }
+            let under_lease_ro = UpdateStore::read_existing_job_snapshot(&paths, job_id)?
+                .ok_or_else(|| "update job not found".to_owned())?;
+            if under_lease_ro.job.state != "queued" {
+                return Err(format!(
+                    "update job {job_id} is {}, expected queued",
+                    under_lease_ro.job.state
+                ));
+            }
+            if legacy_worker::is_bridge_claim_detail(under_lease_ro.job.detail.as_deref()) {
+                return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+            }
+            if under_lease_ro.job.state_schema_source != under_lease_ro.job.state_schema_target {
+                return Err(cross_schema_offline_maintenance_error(
+                    under_lease_ro.job.state_schema_source,
+                    under_lease_ro.job.state_schema_target,
+                ));
+            }
+            legacy_worker::recheck_under_lock(&paths, &bridge_decision)?;
+
+            let binary = PathBuf::from(&under_lease_ro.job.binary_path);
+            if !binary_is_confined(&paths, &binary, job_id) {
+                let store = UpdateStore::open(&paths)?;
+                store.update_update_job(
+                    job_id,
+                    "failed",
+                    Some("staged binary escaped update job directory"),
+                    None,
+                    now_ms_i64(),
+                )?;
+                return Err("staged update binary is outside its job directory".to_owned());
+            }
+            verify_staged_file(&binary, &under_lease_ro.job.sha256)?;
+            probe_candidate_binary(
+                &binary,
+                &Version::parse(&under_lease_ro.job.version)
+                    .map_err(|_| "durable update job contains an invalid version".to_owned())?,
+                &crate::contract::identity()?,
+                under_lease_ro.job.state_schema_target,
+            )?;
+
+            if legacy_worker::has_bridge_journal_or_corrupt(&paths) {
+                drop(lease);
+                let fresh_snapshot = UpdateStore::read_existing_job_snapshot(&paths, job_id)?;
+                return legacy_worker::handoff_existing_bridge_journal(
+                    &paths,
+                    job_id,
+                    fresh_snapshot.as_ref(),
+                );
+            }
+            let store = UpdateStore::open(&paths)?;
+            let job = store
+                .update_job(job_id)?
+                .ok_or_else(|| "update job not found".to_owned())?;
+            if job.state != "queued" {
+                return Err(format!(
+                    "update job {job_id} is {}, expected queued",
+                    job.state
+                ));
+            }
+            if legacy_worker::is_bridge_claim_detail(job.detail.as_deref()) {
+                return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+            }
+            if job.state_schema_source != job.state_schema_target {
+                return Err(cross_schema_offline_maintenance_error(
+                    job.state_schema_source,
+                    job.state_schema_target,
+                ));
+            }
             if let Err(error) = legacy_worker::recheck_under_lock(&paths, &bridge_decision) {
                 return fail_worker_before_activation(
                     &paths,
@@ -3709,6 +3752,17 @@ pub(crate) fn worker_before_mutation(
                     &binary,
                     &error,
                     error.clone(),
+                    Some(lease),
+                );
+            }
+            if let Err(error) = crate::update_scheduler::ensure_updates_allowed() {
+                return fail_worker_before_activation(
+                    &paths,
+                    &store,
+                    &job,
+                    &binary,
+                    "service uninstall fence blocked update activation",
+                    error,
                     Some(lease),
                 );
             }
@@ -3730,15 +3784,93 @@ pub(crate) fn worker_before_mutation(
             if STOP_AT_WORKER_INSTALL.with(|slot| slot.replace(false)) {
                 return Err(format!("stopped before selected worker install: {route:?}"));
             }
+            let _ = store.set_update_worker_pid(job_id, std::process::id(), now_ms_i64());
+            let hard_timeout = WorkerHardTimeoutGuard::start(
+                paths.clone(),
+                job_id.to_owned(),
+                binary.clone(),
+                WORKER_HARD_TIMEOUT,
+                std::sync::Arc::new(SystemWorkerTimeoutSignal::new()),
+                |code| std::process::exit(code),
+            );
+            store.update_update_job(
+                job_id,
+                "installing",
+                Some("candidate verified; service install and health gate started"),
+                None,
+                now_ms_i64(),
+            )?;
             let install = if host_update {
                 activate_single_host_update(&paths, &store, &job, &binary, &lease)
             } else {
                 crate::service_lifecycle::run_worker_install_with_lease(false, &lease)
             };
-            (host_update, install)
+            (store, job, binary, hard_timeout, host_update, install)
         };
         #[cfg(not(target_os = "macos"))]
-        let (host_update, install) = {
+        let (store, job, binary, _hard_timeout, host_update, install) = {
+            let store = UpdateStore::open(&paths)?;
+            let job = store
+                .update_job(job_id)?
+                .ok_or_else(|| "update job not found".to_owned())?;
+            if job.state != "queued" {
+                return Err(format!(
+                    "update job {job_id} is {}, expected queued",
+                    job.state
+                ));
+            }
+            if job.state_schema_source != job.state_schema_target {
+                return Err(cross_schema_offline_maintenance_error(
+                    job.state_schema_source,
+                    job.state_schema_target,
+                ));
+            }
+            let _ = store.set_update_worker_pid(job_id, std::process::id(), now_ms_i64());
+            let binary = PathBuf::from(&job.binary_path);
+            if !binary_is_confined(&paths, &binary, job_id) {
+                store.update_update_job(
+                    job_id,
+                    "failed",
+                    Some("staged binary escaped update job directory"),
+                    None,
+                    now_ms_i64(),
+                )?;
+                return Err("staged update binary is outside its job directory".to_owned());
+            }
+            let hard_timeout = WorkerHardTimeoutGuard::start(
+                paths.clone(),
+                job_id.to_owned(),
+                binary.clone(),
+                WORKER_HARD_TIMEOUT,
+                std::sync::Arc::new(SystemWorkerTimeoutSignal::new()),
+                |code| std::process::exit(code),
+            );
+            verify_staged_file(&binary, &job.sha256)?;
+            probe_candidate_binary(
+                &binary,
+                &Version::parse(&job.version)
+                    .map_err(|_| "durable update job contains an invalid version".to_owned())?,
+                &crate::contract::identity()?,
+                job.state_schema_target,
+            )?;
+            store.update_update_job(
+                job_id,
+                "installing",
+                Some("candidate verified; service install and health gate started"),
+                None,
+                now_ms_i64(),
+            )?;
+
+            if let Err(error) = crate::update_scheduler::ensure_updates_allowed() {
+                return fail_worker_before_activation(
+                    &paths,
+                    &store,
+                    &job,
+                    &binary,
+                    "service uninstall fence blocked update activation",
+                    error,
+                );
+            }
             let route = worker_install_route(&paths, false);
             let host_update = matches!(route, WorkerInstallRoute::SingleHost);
             let install = if host_update {
@@ -3746,7 +3878,7 @@ pub(crate) fn worker_before_mutation(
             } else {
                 crate::service_lifecycle::run(ServiceCommand::Install { adopt_node: false })
             };
-            (host_update, install)
+            (store, job, binary, hard_timeout, host_update, install)
         };
         if host_update && install == Ok(ExitCode::from(2)) {
             cleanup_staging(&binary);

@@ -48,6 +48,7 @@ const BRIDGE_FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const BRIDGE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(3);
 const LAUNCHCTL_MAX_BYTES: usize = 64 * 1024;
+const BRIDGE_CLAIM_DETAIL_PREFIX: &str = "legacy_bridge_claimed:";
 
 #[cfg(test)]
 pub(super) trait ProofSource {
@@ -119,6 +120,8 @@ struct BridgeProgramTxJournal {
     source_plist_sha256: String,
     target_plist_sha256: String,
     claimed_worker_pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_worker_pid: Option<u32>,
     phase: BridgeTxPhase,
     business_admitted: bool,
 }
@@ -220,6 +223,31 @@ pub(super) fn evaluate_pre_mutation(
         local_source_sha256,
         None,
     )
+}
+
+pub(super) fn has_bridge_journal_or_corrupt(paths: &RuntimePaths) -> bool {
+    !matches!(read_existing_bridge_journal(&paths.config_dir), Ok(None))
+}
+
+pub(super) fn handoff_existing_bridge_journal(
+    paths: &RuntimePaths,
+    job_id: &str,
+    snapshot: Option<&UpdateJobSnapshot>,
+) -> Result<ExitCode, String> {
+    #[cfg(test)]
+    let lab_ctx = LAB.with(|slot| match &*slot.borrow() {
+        Some(LabHook::DeclaredBridge(ctx)) => Some(ctx.clone()),
+        _ => None,
+    });
+    #[cfg(test)]
+    let harness = lab_ctx.as_deref();
+    #[cfg(not(test))]
+    let harness: Option<&DeclaredBridgeTestContext> = None;
+
+    match try_handle_existing_bridge_journal(paths, job_id, snapshot, harness) {
+        Some(PreMutationDecision::Handled(result)) => result,
+        _ => Err("legacy_bridge_refused:conflicting_journal".to_owned()),
+    }
 }
 
 pub(super) fn recheck_under_lock(
@@ -379,7 +407,7 @@ fn run_declared_bridge(
     }
 
     let preflight_existing_journal = read_existing_bridge_journal(&paths.config_dir)?;
-    if preflight_existing_journal.is_some() {
+    if preflight_existing_journal.is_some() || is_bridge_claim_detail(job.detail.as_deref()) {
         return Err("legacy_bridge_refused:conflicting_journal".to_owned());
     }
     validate_fresh_job_pid(job.worker_pid)?;
@@ -510,6 +538,8 @@ fn run_declared_bridge(
         return Err("legacy_bridge_refused:job_changed_under_lock".to_owned());
     }
 
+    let expected_claim_detail =
+        bridge_claim_detail_marker(epoch, edge_serial, summary.qualifier_sha256());
     let expected_journal = BridgeProgramTxJournal {
         schema_version: 1,
         job_id: job.job_id.clone(),
@@ -529,11 +559,14 @@ fn run_declared_bridge(
         source_plist_sha256: pinned.source_plist_sha256.clone(),
         target_plist_sha256: pinned.target_plist_sha256.clone(),
         claimed_worker_pid: std::process::id(),
+        initial_worker_pid: under_lease_snapshot.job.worker_pid,
         phase: BridgeTxPhase::Claiming,
         business_admitted: false,
     };
 
-    if read_existing_bridge_journal(&pinned.config_path)?.is_some() {
+    if read_existing_bridge_journal(&pinned.config_path)?.is_some()
+        || is_bridge_claim_detail(under_lease_snapshot.job.detail.as_deref())
+    {
         return Err("legacy_bridge_refused:conflicting_journal".to_owned());
     }
     if under_lease_snapshot
@@ -642,17 +675,24 @@ fn run_declared_bridge(
     write_bridge_journal(&journal_path, &expected_journal)
         .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
 
-    // Step 6b: Conditionally claim the queued job in UpdateStore.
+    // Step 6b: Conditionally claim the queued job in UpdateStore with the bridge marker.
     record_step("claim_job");
-    let (claimed_store, claimed_job) = UpdateStore::open_and_claim_queued_job(
+    let (claimed_store, claimed_job) = UpdateStore::open_and_claim_bridge_queued_job(
         paths,
         &under_lease_snapshot,
         Some(under_lease_pinned.staged_identity),
         std::process::id(),
+        None,
+        &expected_claim_detail,
         super::now_ms_i64(),
     )
     .map_err(|error| format!("legacy_bridge_refused:claim:{error}"))?;
     drop(claimed_store);
+    if claimed_job.detail.as_deref() != Some(expected_claim_detail.as_str())
+        || claimed_job.worker_pid != Some(std::process::id())
+    {
+        return Err("legacy_bridge_refused:claim:claim marker missing after commit".to_owned());
+    }
     let final_claimed_pid = claimed_job.worker_pid.unwrap_or_else(std::process::id);
 
     #[cfg(test)]
@@ -733,6 +773,14 @@ fn ensure_no_conflicting_app_tx(config_dir: &Path) -> Result<(), String> {
     }
 }
 
+pub(super) fn is_bridge_claim_detail(detail: Option<&str>) -> bool {
+    detail.is_some_and(|value| value.starts_with(BRIDGE_CLAIM_DETAIL_PREFIX))
+}
+
+fn bridge_claim_detail_marker(epoch: u64, edge_serial: u64, pair_digest: &str) -> String {
+    format!("{BRIDGE_CLAIM_DETAIL_PREFIX}epoch={epoch}:serial={edge_serial}:pair={pair_digest}")
+}
+
 fn validate_fresh_job_pid(worker_pid: Option<u32>) -> Result<(), String> {
     match worker_pid {
         None => Ok(()),
@@ -753,6 +801,7 @@ fn validate_journal_invariants(
         || journal.epoch == 0
         || journal.edge_serial == 0
         || journal.claimed_worker_pid == 0
+        || journal.initial_worker_pid == Some(0)
         || journal.service_label.is_empty()
         || !valid_sha256(&journal.pair_digest)
         || !valid_sha256(&journal.source_sha256)
@@ -828,7 +877,7 @@ fn continue_bridge_from_journal(
         .map_err(|error| format!("legacy_bridge_refused:updates_disabled:{error}"))?;
     ensure_no_conflicting_app_tx(&paths.config_dir)?;
 
-    validate_resume_pid_vs_journal(job.worker_pid, &journal)?;
+    let _preflight_claim_state = classify_resume_claim_state(job, &journal)?;
 
     record_step("local_observe");
     let pinned = pin_local_split_state_for_resume(paths, job, &journal)?;
@@ -908,7 +957,7 @@ fn continue_bridge_from_journal(
     {
         return Err("legacy_bridge_refused:job_changed_under_lock".to_owned());
     }
-    validate_resume_pid_vs_journal(under_lease_snapshot.job.worker_pid, &journal)?;
+    let resume_claim_state = classify_resume_claim_state(&under_lease_snapshot.job, &journal)?;
 
     let under_lease_pinned =
         pin_local_split_state_for_resume(paths, &under_lease_snapshot.job, &journal)?;
@@ -953,52 +1002,56 @@ fn continue_bridge_from_journal(
     let journal_path = under_lease_pinned
         .config_path
         .join("update/bridge-tx/active.json");
+    let expected_claim_detail =
+        bridge_claim_detail_marker(journal.epoch, journal.edge_serial, &journal.pair_digest);
     let claimed_journal = match journal.phase {
         BridgeTxPhase::Chosen => unreachable!("handled before lease"),
         BridgeTxPhase::Claiming => {
-            let claimed_pid = match under_lease_snapshot.job.worker_pid {
-                None => {
+            let claimed_pid = match resume_claim_state {
+                ResumeClaimState::Committed { claimed_pid } => claimed_pid,
+                ResumeClaimState::Uncommitted {
+                    expected_dead_db_pid,
+                } => {
                     let reclaiming_journal = BridgeProgramTxJournal {
                         claimed_worker_pid: std::process::id(),
+                        initial_worker_pid: journal.initial_worker_pid.or(expected_dead_db_pid),
                         phase: BridgeTxPhase::Claiming,
                         ..journal.clone()
                     };
                     write_bridge_journal(&journal_path, &reclaiming_journal)
                         .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
                     record_step("claim_job");
-                    let (claimed_store, claimed_job) = UpdateStore::open_and_claim_queued_job(
-                        paths,
-                        &under_lease_snapshot,
-                        Some(under_lease_pinned.staged_identity),
-                        std::process::id(),
-                        super::now_ms_i64(),
-                    )
-                    .map_err(|error| format!("legacy_bridge_refused:claim:{error}"))?;
+                    let (claimed_store, claimed_job) =
+                        UpdateStore::open_and_claim_bridge_queued_job(
+                            paths,
+                            &under_lease_snapshot,
+                            Some(under_lease_pinned.staged_identity),
+                            std::process::id(),
+                            expected_dead_db_pid,
+                            &expected_claim_detail,
+                            super::now_ms_i64(),
+                        )
+                        .map_err(|error| format!("legacy_bridge_refused:claim:{error}"))?;
                     drop(claimed_store);
-                    claimed_job.worker_pid.unwrap_or_else(std::process::id)
-                }
-                Some(pid) if pid == std::process::id() => {
-                    record_step("claim_job");
-                    let (claimed_store, claimed_job) = UpdateStore::open_and_claim_queued_job(
-                        paths,
-                        &under_lease_snapshot,
-                        Some(under_lease_pinned.staged_identity),
-                        std::process::id(),
-                        super::now_ms_i64(),
-                    )
-                    .map_err(|error| format!("legacy_bridge_refused:claim:{error}"))?;
-                    drop(claimed_store);
-                    claimed_job.worker_pid.unwrap_or(pid)
-                }
-                Some(dead_pid) => dead_pid,
-            };
+                    if claimed_job.detail.as_deref() != Some(expected_claim_detail.as_str())
+                        || claimed_job.worker_pid != Some(std::process::id())
+                    {
+                        return Err(
+                            "legacy_bridge_refused:claim:claim marker missing after commit"
+                                .to_owned(),
+                        );
+                    }
+                    let pid = claimed_job.worker_pid.unwrap_or_else(std::process::id);
 
-            #[cfg(test)]
-            if let Some(harness) = test_harness
-                && harness.exit_after_claim_before_claimed_journal()
-            {
-                std::process::exit(76);
-            }
+                    #[cfg(test)]
+                    if let Some(harness) = test_harness
+                        && harness.exit_after_claim_before_claimed_journal()
+                    {
+                        std::process::exit(76);
+                    }
+                    pid
+                }
+            };
 
             record_step("journal_persist");
             let updated = BridgeProgramTxJournal {
@@ -1055,26 +1108,71 @@ fn continue_bridge_from_journal(
     Ok(ExitCode::from(75))
 }
 
-fn validate_resume_pid_vs_journal(
-    worker_pid: Option<u32>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumeClaimState {
+    Committed { claimed_pid: u32 },
+    Uncommitted { expected_dead_db_pid: Option<u32> },
+}
+
+fn classify_resume_claim_state(
+    job: &UpdateJobRecord,
     journal: &BridgeProgramTxJournal,
-) -> Result<(), String> {
-    match (journal.phase, worker_pid) {
-        (BridgeTxPhase::Claiming, None) => {
-            if journal.claimed_worker_pid != std::process::id() {
+) -> Result<ResumeClaimState, String> {
+    let expected_marker =
+        bridge_claim_detail_marker(journal.epoch, journal.edge_serial, &journal.pair_digest);
+    let detail_str = job.detail.as_deref();
+    if is_bridge_claim_detail(detail_str) && detail_str != Some(expected_marker.as_str()) {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+    let self_pid = std::process::id();
+    match journal.phase {
+        BridgeTxPhase::Chosen => {
+            Err("legacy_bridge_refused:uncertain_commit:program_already_chosen".to_owned())
+        }
+        BridgeTxPhase::Claimed => {
+            if detail_str != Some(expected_marker.as_str())
+                || job.worker_pid != Some(journal.claimed_worker_pid)
+            {
+                return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+            }
+            if journal.claimed_worker_pid != self_pid {
                 prove_previous_executor_gone(journal.claimed_worker_pid)?;
             }
-            Ok(())
+            Ok(ResumeClaimState::Committed {
+                claimed_pid: journal.claimed_worker_pid,
+            })
         }
-        (BridgeTxPhase::Claiming | BridgeTxPhase::Claimed, Some(pid))
-            if pid == journal.claimed_worker_pid =>
-        {
-            if pid != std::process::id() {
-                prove_previous_executor_gone(pid)?;
+        BridgeTxPhase::Claiming => {
+            if journal.claimed_worker_pid != self_pid {
+                prove_previous_executor_gone(journal.claimed_worker_pid)?;
             }
-            Ok(())
+            if detail_str == Some(expected_marker.as_str()) {
+                if job.worker_pid != Some(journal.claimed_worker_pid) {
+                    return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+                }
+                return Ok(ResumeClaimState::Committed {
+                    claimed_pid: journal.claimed_worker_pid,
+                });
+            }
+            match job.worker_pid {
+                None => Ok(ResumeClaimState::Uncommitted {
+                    expected_dead_db_pid: None,
+                }),
+                Some(pid) if pid == self_pid => Ok(ResumeClaimState::Uncommitted {
+                    expected_dead_db_pid: None,
+                }),
+                Some(pid)
+                    if pid == journal.claimed_worker_pid
+                        || journal.initial_worker_pid == Some(pid) =>
+                {
+                    prove_previous_executor_gone(pid)?;
+                    Ok(ResumeClaimState::Uncommitted {
+                        expected_dead_db_pid: Some(pid),
+                    })
+                }
+                Some(_) => Err("legacy_bridge_refused:conflicting_journal".to_owned()),
+            }
         }
-        _ => Err("legacy_bridge_refused:conflicting_journal".to_owned()),
     }
 }
 
@@ -1264,11 +1362,11 @@ fn build_target_split_plist(
     Ok(updated)
 }
 
-fn read_bounded_regular_file(
+fn open_and_read_bounded_regular_file(
     path: &Path,
     max_bytes: usize,
     label: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<(File, Vec<u8>), String> {
     ensure_real_regular_file(path)?;
     let file = OpenOptions::new()
         .read(true)
@@ -1284,14 +1382,26 @@ fn read_bounded_regular_file(
             path.display()
         ));
     }
+    let reader = file
+        .try_clone()
+        .map_err(|error| format!("cannot clone {label} {}: {error}", path.display()))?;
     let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1)
+    reader
+        .take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("cannot read {label} {}: {error}", path.display()))?;
     if bytes.len() > max_bytes {
         return Err(format!("{label} {} exceeded size limit", path.display()));
     }
-    Ok(bytes)
+    Ok((file, bytes))
+}
+
+fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    open_and_read_bounded_regular_file(path, max_bytes, label).map(|(_, bytes)| bytes)
 }
 
 fn file_object_identity(file: &File) -> Result<FileObjectIdentity, String> {
@@ -1924,6 +2034,10 @@ fn install_immutable_target_generation(
                     format!("cannot open existing target generation binary: {error}")
                 })?;
             verify_open_file_sha256(&existing, expected_target_sha256)?;
+            existing
+                .sync_all()
+                .map_err(|error| format!("cannot sync target generation binary: {error}"))?;
+            service_manager::sync_dir(&target_gen_dir)?;
             return Ok(());
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1949,6 +2063,17 @@ fn install_immutable_target_generation(
         .map_err(|error| format!("cannot re-open target generation binary: {error}"))?;
     verify_open_file_sha256(&written, expected_target_sha256)?;
     Ok(())
+}
+
+fn record_sync(
+    _test_harness: Option<&DeclaredBridgeTestContext>,
+    _event: &'static str,
+    _path: &Path,
+) {
+    #[cfg(test)]
+    if let Some(harness) = _test_harness {
+        harness.record_sync(_event, _path);
+    }
 }
 
 fn commit_program_choice(
@@ -1985,8 +2110,18 @@ fn commit_program_choice(
             let _ = fs::remove_file(&temp_link);
             return Err(format!("cannot switch runtime/current symlink: {error}"));
         }
+        #[cfg(test)]
+        if let Some(harness) = test_harness
+            && harness.exit_after_current_rename_before_dir_sync()
+        {
+            std::process::exit(78);
+        }
         service_manager::sync_dir(&runtime_dir)?;
-    } else if !(allow_already_applied && observed_current == target_rel) {
+        record_sync(test_harness, "sync_runtime_dir", &runtime_dir);
+    } else if allow_already_applied && observed_current == target_rel {
+        service_manager::sync_dir(&runtime_dir)?;
+        record_sync(test_harness, "sync_runtime_dir", &runtime_dir);
+    } else {
         return Err("runtime/current target does not match journal expected source".to_owned());
     }
 
@@ -1999,11 +2134,9 @@ fn commit_program_choice(
             let _ = fs::write(&pinned.plist_path, b"tampered-unexpected-plist");
         }
     }
-    #[cfg(not(test))]
-    let _ = test_harness;
 
-    let observed_plist_bytes =
-        read_bounded_regular_file(&pinned.plist_path, PLIST_MAX_BYTES, "split plist")?;
+    let (observed_plist_file, observed_plist_bytes) =
+        open_and_read_bounded_regular_file(&pinned.plist_path, PLIST_MAX_BYTES, "split plist")?;
     let observed_plist_sha256 = sha256_bytes(&observed_plist_bytes);
     if observed_plist_sha256 == claimed_journal.source_plist_sha256 {
         if sha256_bytes(&pinned.target_plist_bytes) != claimed_journal.target_plist_sha256 {
@@ -2013,12 +2146,36 @@ fn commit_program_choice(
             &pinned.plist_path,
             &pinned.target_plist_bytes,
             0o600,
-            || {},
-            service_manager::sync_dir,
+            || {
+                #[cfg(test)]
+                if let Some(harness) = test_harness
+                    && harness.exit_after_plist_rename_before_dir_sync()
+                {
+                    std::process::exit(79);
+                }
+            },
+            |parent| {
+                service_manager::sync_dir(parent)?;
+                record_sync(test_harness, "sync_plist_dir", parent);
+                Ok(())
+            },
         )?;
-    } else if !(allow_already_applied
-        && observed_plist_sha256 == claimed_journal.target_plist_sha256)
+    } else if allow_already_applied && observed_plist_sha256 == claimed_journal.target_plist_sha256
     {
+        observed_plist_file.sync_all().map_err(|error| {
+            format!(
+                "cannot sync split plist {}: {error}",
+                pinned.plist_path.display()
+            )
+        })?;
+        record_sync(test_harness, "sync_plist_file", &pinned.plist_path);
+        let plist_parent = pinned
+            .plist_path
+            .parent()
+            .ok_or_else(|| format!("{} has no parent directory", pinned.plist_path.display()))?;
+        service_manager::sync_dir(plist_parent)?;
+        record_sync(test_harness, "sync_plist_dir", plist_parent);
+    } else {
         return Err("split plist digest does not match journal expected source".to_owned());
     }
 
@@ -2254,7 +2411,9 @@ pub(super) enum BridgeCrashPoint {
     AfterConsumeBeforeLease,
     ExitAfterClaimBeforeClaimedJournal,
     AfterJournalBeforeChoose,
+    ExitAfterCurrentRenameBeforeDirSync,
     ExitAfterCurrentBeforePlist,
+    ExitAfterPlistRenameBeforeDirSync,
     TamperPlistBeforeReplace,
 }
 
@@ -2272,6 +2431,12 @@ pub(super) struct TestReleaseMaterial {
 }
 
 #[cfg(test)]
+pub(super) type AfterNoJournalHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+pub(super) type SyncEventLog = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, PathBuf)>>>;
+
+#[cfg(test)]
 #[derive(Clone)]
 pub(super) struct DeclaredBridgeTestContext {
     pub(super) target_manifest: VerifiedTargetManifest,
@@ -2283,12 +2448,23 @@ pub(super) struct DeclaredBridgeTestContext {
     pub(super) cas_client_override: Option<EdgeCasClient>,
     pub(super) crash_point: Option<BridgeCrashPoint>,
     pub(super) step_trace: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+    pub(super) after_no_journal_hook: Option<AfterNoJournalHook>,
+    pub(super) sync_events: Option<SyncEventLog>,
 }
 
 #[cfg(test)]
 impl DeclaredBridgeTestContext {
     fn record_step(&self, step: &'static str) {
         self.step_trace.lock().unwrap().push(step);
+    }
+
+    fn record_sync(&self, event: &'static str, path: &Path) {
+        if let Some(sync_events) = &self.sync_events {
+            sync_events
+                .lock()
+                .unwrap()
+                .push((event, path.to_path_buf()));
+        }
     }
 
     fn crash_after_consume_before_lease(&self) -> bool {
@@ -2303,8 +2479,16 @@ impl DeclaredBridgeTestContext {
         self.crash_point == Some(BridgeCrashPoint::AfterJournalBeforeChoose)
     }
 
+    fn exit_after_current_rename_before_dir_sync(&self) -> bool {
+        self.crash_point == Some(BridgeCrashPoint::ExitAfterCurrentRenameBeforeDirSync)
+    }
+
     fn exit_after_current_before_plist(&self) -> bool {
         self.crash_point == Some(BridgeCrashPoint::ExitAfterCurrentBeforePlist)
+    }
+
+    fn exit_after_plist_rename_before_dir_sync(&self) -> bool {
+        self.crash_point == Some(BridgeCrashPoint::ExitAfterPlistRenameBeforeDirSync)
     }
 
     fn tamper_plist_before_replace(&self) -> bool {
@@ -2463,6 +2647,9 @@ fn evaluate_lab_pre_mutation(
                 try_handle_existing_bridge_journal(paths, job_id, snapshot, Some(&ctx))
             {
                 return Some(decision);
+            }
+            if let Some(hook) = &ctx.after_no_journal_hook {
+                hook();
             }
             let snapshot = snapshot?;
             let Ok(local_source_sha256) = read_local_current_binary_sha256(paths) else {
