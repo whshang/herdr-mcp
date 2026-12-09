@@ -387,6 +387,83 @@ impl UpdateStore {
     }
 
     #[cfg(target_os = "macos")]
+    pub fn reconcile_chosen_job_if_unchanged(
+        &mut self,
+        expected: &UpdateJobRecord,
+        detail: &str,
+        now_ms: i64,
+        before_write: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot start chosen job reconcile transaction: {error}"))?;
+        if !before_write()? {
+            return Ok(false);
+        }
+        let schema_version = read_schema_version(&tx)?;
+        let Some(current) = tx
+            .query_row(
+                &Self::job_query_on(&tx, "WHERE job_id = ?1")?,
+                [expected.job_id.as_str()],
+                decode_update_job,
+            )
+            .optional()
+            .map_err(|error| format!("cannot read job for chosen reconcile: {error}"))?
+        else {
+            return Ok(false);
+        };
+        if current.state_schema_source != expected.state_schema_source
+            || current.state_schema_target != expected.state_schema_target
+        {
+            return Ok(false);
+        }
+        let schema_where = schema_columns_where_clause(schema_version, 14, 15);
+        let changed = tx
+            .execute(
+                &format!(
+                    "UPDATE update_jobs
+                     SET state = 'program_chosen_pending_new_owner',
+                         detail = ?2,
+                         updated_at = ?3
+                     WHERE job_id = ?1
+                       AND state = ?4
+                       AND version = ?5
+                       AND target = ?6
+                       AND asset_name = ?7
+                       AND sha256 = ?8
+                       AND binary_path = ?9
+                       AND created_at = ?10
+                       AND updated_at = ?11
+                       AND detail IS ?12
+                       AND worker_pid IS ?13
+                       AND {schema_where}"
+                ),
+                params![
+                    expected.job_id,
+                    bounded_detail(Some(detail)),
+                    now_ms,
+                    expected.state,
+                    expected.version,
+                    expected.target,
+                    expected.asset_name,
+                    expected.sha256,
+                    expected.binary_path,
+                    expected.created_at,
+                    expected.updated_at,
+                    expected.detail,
+                    expected.worker_pid.map(i64::from),
+                    expected.state_schema_source,
+                    expected.state_schema_target,
+                ],
+            )
+            .map_err(|error| format!("cannot reconcile chosen update job: {error}"))?;
+        tx.commit()
+            .map_err(|error| format!("cannot commit chosen job reconcile: {error}"))?;
+        Ok(changed == 1)
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn claim_ordinary_queued_job_pid(
         &mut self,
         expected: &UpdateJobRecord,
@@ -2438,9 +2515,91 @@ mod tests {
                 assert!(claimed.is_none(), "changed_col={changed_col}");
                 assert!(!superseded, "changed_col={changed_col}");
                 assert!(!failed, "changed_col={changed_col}");
+                let reconciled = store
+                    .reconcile_chosen_job_if_unchanged(
+                        &expected,
+                        "legacy_bridge_chosen:epoch=1:serial=1:pair=c:edge_complete=confirmed",
+                        540,
+                        || Ok(true),
+                    )
+                    .unwrap();
+                assert!(!reconciled, "changed_col={changed_col}");
             }
             drop(store);
             fs::remove_dir_all(root).ok();
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reconcile_chosen_job_if_unchanged_checks_all_columns_and_preserves_pid() {
+        let (root, paths) = fixture();
+        let mut store = UpdateStore::open(&paths).unwrap();
+        let mut expected = job("upd-chosen-reconcile", "queued", 500);
+        expected.detail = Some("legacy_bridge_claimed:epoch=500:serial=1:pair=abc".to_owned());
+        expected.worker_pid = Some(4242);
+        store.create_update_job(&expected).unwrap();
+
+        assert!(
+            !store
+                .reconcile_chosen_job_if_unchanged(
+                    &expected,
+                    "legacy_bridge_chosen:epoch=500:serial=1:pair=abc:edge_complete=confirmed",
+                    510,
+                    || Ok(false),
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store.update_job(&expected.job_id).unwrap().unwrap().state,
+            "queued"
+        );
+
+        let mut wrong_pid = expected.clone();
+        wrong_pid.worker_pid = Some(9999);
+        assert!(
+            !store
+                .reconcile_chosen_job_if_unchanged(
+                    &wrong_pid,
+                    "legacy_bridge_chosen:epoch=500:serial=1:pair=abc:edge_complete=confirmed",
+                    510,
+                    || Ok(true),
+                )
+                .unwrap()
+        );
+
+        let mut wrong_detail = expected.clone();
+        wrong_detail.detail = Some("other".to_owned());
+        assert!(
+            !store
+                .reconcile_chosen_job_if_unchanged(
+                    &wrong_detail,
+                    "legacy_bridge_chosen:epoch=500:serial=1:pair=abc:edge_complete=confirmed",
+                    510,
+                    || Ok(true),
+                )
+                .unwrap()
+        );
+
+        assert!(
+            store
+                .reconcile_chosen_job_if_unchanged(
+                    &expected,
+                    "legacy_bridge_chosen:epoch=500:serial=1:pair=abc:edge_complete=confirmed",
+                    520,
+                    || Ok(true),
+                )
+                .unwrap()
+        );
+        let reconciled = store.update_job(&expected.job_id).unwrap().unwrap();
+        assert_eq!(reconciled.state, "program_chosen_pending_new_owner");
+        assert_eq!(reconciled.worker_pid, Some(4242));
+        assert_eq!(reconciled.updated_at, 520);
+        assert_eq!(
+            reconciled.detail.as_deref(),
+            Some("legacy_bridge_chosen:epoch=500:serial=1:pair=abc:edge_complete=confirmed")
+        );
+        drop(store);
+        fs::remove_dir_all(root).ok();
     }
 }

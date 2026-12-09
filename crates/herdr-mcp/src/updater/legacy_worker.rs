@@ -770,7 +770,13 @@ fn run_declared_bridge(
         &journal_path,
         chosen_journal,
     );
-    reconcile_chosen_job_row(paths, &final_journal, grant_completion);
+    #[cfg(test)]
+    if let Some(harness) = test_harness
+        && harness.exit_after_chosen_confirmed_before_row_reconcile()
+    {
+        std::process::exit(80);
+    }
+    reconcile_chosen_job_row(paths, &final_journal, grant_completion)?;
     write_bridge_pending_json(&job.job_id, grant_completion)?;
     Ok(ExitCode::from(75))
 }
@@ -817,42 +823,75 @@ fn complete_and_record_chosen_journal(
     }
 }
 
+fn chosen_row_already_reconciled(
+    existing: &UpdateJobRecord,
+    journal: &BridgeProgramTxJournal,
+    grant_completion: &str,
+) -> bool {
+    let target_detail = bridge_chosen_detail_marker(journal, grant_completion);
+    let confirmed_detail = bridge_chosen_detail_marker(journal, "confirmed");
+    existing.state == "program_chosen_pending_new_owner"
+        && (existing.detail.as_deref() == Some(target_detail.as_str())
+            || (grant_completion == "unconfirmed"
+                && existing.detail.as_deref() == Some(confirmed_detail.as_str())))
+}
+
 fn reconcile_chosen_job_row(
     paths: &RuntimePaths,
     journal: &BridgeProgramTxJournal,
     grant_completion: &str,
-) {
-    let detail = bridge_chosen_detail_marker(journal, grant_completion);
-    let Ok(store) = UpdateStore::open(paths) else {
-        eprintln!(
-            "[herdr-mcp update] bridge program choice persisted, but could not open update store to mark {} terminal",
-            journal.job_id
-        );
-        return;
-    };
-    let Ok(Some(existing)) = store.update_job(&journal.job_id) else {
-        return;
-    };
-    let eligible = matches!(
-        existing.state.as_str(),
-        "queued" | "program_chosen_pending_new_owner"
-    ) || (existing.state == "failed"
-        && existing.detail.as_deref() == Some(STOCK_DEAD_WORKER_RECOVERY_DETAIL));
+) -> Result<bool, String> {
+    let target_platform =
+        super::current_target().map_err(|_| "legacy_bridge_refused:incompatible".to_owned())?;
+    let mut store = UpdateStore::open(paths)
+        .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?;
+    let existing = store
+        .update_job(&journal.job_id)
+        .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?
+        .ok_or_else(|| "legacy_bridge_refused:claimed_job_missing".to_owned())?;
+    if existing.job_id != journal.job_id
+        || existing.version != "1.5.0"
+        || existing.target != target_platform
+        || existing.sha256 != journal.target_sha256
+        || u64::try_from(existing.created_at).ok() != Some(journal.epoch)
+    {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+    if existing.state_schema_source != crate::state_store::SCHEMA_VERSION
+        || existing.state_schema_target != crate::state_store::SCHEMA_VERSION
+    {
+        return Err("legacy_bridge_refused:incompatible".to_owned());
+    }
+    if chosen_row_already_reconciled(&existing, journal, grant_completion) {
+        return Ok(false);
+    }
+
+    let expected_claim =
+        bridge_claim_detail_marker(journal.epoch, journal.edge_serial, &journal.pair_digest);
+    let expected_unconfirmed = bridge_chosen_detail_marker(journal, "unconfirmed");
+    let eligible = (existing.state == "queued"
+        && existing.detail.as_deref() == Some(expected_claim.as_str())
+        && existing.worker_pid == Some(journal.claimed_worker_pid))
+        || (existing.state == "program_chosen_pending_new_owner"
+            && existing.detail.as_deref() == Some(expected_unconfirmed.as_str()))
+        || (existing.state == "failed"
+            && existing.detail.as_deref() == Some(STOCK_DEAD_WORKER_RECOVERY_DETAIL)
+            && (existing.worker_pid.is_none()
+                || existing.worker_pid == Some(journal.claimed_worker_pid)));
     if !eligible {
-        return;
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
     }
-    if let Err(error) = store.update_update_job(
-        &journal.job_id,
-        "program_chosen_pending_new_owner",
-        Some(&detail),
-        None,
-        super::now_ms_i64(),
-    ) {
-        eprintln!(
-            "[herdr-mcp update] bridge program choice persisted, but could not update job {} row: {error}",
-            journal.job_id
-        );
+
+    let target_detail = bridge_chosen_detail_marker(journal, grant_completion);
+    let reconciled = store
+        .reconcile_chosen_job_if_unchanged(&existing, &target_detail, super::now_ms_i64(), || {
+            Ok(read_existing_bridge_journal(&paths.config_dir)?.as_ref() == Some(journal))
+        })
+        .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?;
+    if !reconciled {
+        return Err("legacy_bridge_refused:job_changed_under_lock".to_owned());
     }
+    Ok(true)
 }
 
 fn ensure_no_conflicting_app_tx(config_dir: &Path) -> Result<(), String> {
@@ -949,7 +988,7 @@ fn continue_bridge_from_journal(
     validate_journal_invariants(paths, &journal)?;
 
     if journal.phase == BridgeTxPhase::Chosen {
-        return handle_chosen_direct_reentry(paths, &journal, test_harness);
+        return handle_chosen_direct_reentry(paths, preflight_snapshot, &journal, test_harness);
     }
 
     record_step("journal_reentry");
@@ -1236,7 +1275,13 @@ fn continue_bridge_from_journal(
         &journal_path,
         chosen_journal,
     );
-    reconcile_chosen_job_row(paths, &final_journal, grant_completion);
+    #[cfg(test)]
+    if let Some(harness) = test_harness
+        && harness.exit_after_chosen_confirmed_before_row_reconcile()
+    {
+        std::process::exit(80);
+    }
+    reconcile_chosen_job_row(paths, &final_journal, grant_completion)?;
     if let Some(j2_now) = under_lease_j2.as_ref() {
         let supersede_detail = format!(
             "superseded by bridged program choice for {}",
@@ -1269,11 +1314,23 @@ fn continue_bridge_from_journal(
 
 fn handle_chosen_direct_reentry(
     paths: &RuntimePaths,
+    preflight_snapshot: Option<&UpdateJobSnapshot>,
     journal: &BridgeProgramTxJournal,
     test_harness: Option<&DeclaredBridgeTestContext>,
 ) -> Result<ExitCode, String> {
     if journal.edge_complete_confirmed {
-        return Err("legacy_bridge_refused:uncertain_commit:program_already_chosen".to_owned());
+        let row_snapshot = match preflight_snapshot {
+            Some(snapshot) if snapshot.job.job_id == journal.job_id => Some(snapshot.job.clone()),
+            _ => UpdateStore::read_existing_job_snapshot(paths, &journal.job_id)
+                .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?
+                .map(|snapshot| snapshot.job),
+        };
+        if row_snapshot
+            .as_ref()
+            .is_some_and(|row| chosen_row_already_reconciled(row, journal, "confirmed"))
+        {
+            return Err("legacy_bridge_refused:uncertain_commit:program_already_chosen".to_owned());
+        }
     }
 
     let _lease = ServiceMutationLease::acquire(&paths.config_dir)
@@ -1284,45 +1341,61 @@ fn handle_chosen_direct_reentry(
         return Err("legacy_bridge_refused:conflicting_journal".to_owned());
     }
     if current_journal.edge_complete_confirmed {
-        return Err("legacy_bridge_refused:uncertain_commit:program_already_chosen".to_owned());
+        let store = UpdateStore::open(paths)
+            .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?;
+        let existing = store
+            .update_job(&current_journal.job_id)
+            .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?;
+        if existing
+            .as_ref()
+            .is_some_and(|row| chosen_row_already_reconciled(row, &current_journal, "confirmed"))
+        {
+            return Err("legacy_bridge_refused:uncertain_commit:program_already_chosen".to_owned());
+        }
+        drop(store);
     }
 
     verify_chosen_on_disk_readonly(paths, &current_journal)?;
 
-    let cas_override = test_harness.and_then(|h| {
-        #[cfg(test)]
-        {
-            h.cas_client_override.clone()
-        }
-        #[cfg(not(test))]
-        match *h {}
-    });
-    let cas_client = match cas_override {
-        Some(client) => client,
-        None => EdgeCasClient::from_paths(paths)
-            .map_err(|error| format!("legacy_bridge_refused:{}", error.code()))?,
-    };
-    let cas_req = EdgeCasRequest {
-        attempt_id: current_journal.job_id.clone(),
-        instance: current_journal.instance.clone(),
-        epoch: current_journal.epoch,
-        pair_digest: current_journal.pair_digest.clone(),
-    };
-    cas_client
-        .complete(&cas_req, current_journal.edge_serial)
-        .map_err(|error| {
-            format!("legacy_bridge_refused:uncertain_commit:complete_unconfirmed:{error}")
-        })?;
+    let confirmed = if current_journal.edge_complete_confirmed {
+        current_journal
+    } else {
+        let cas_override = test_harness.and_then(|h| {
+            #[cfg(test)]
+            {
+                h.cas_client_override.clone()
+            }
+            #[cfg(not(test))]
+            match *h {}
+        });
+        let cas_client = match cas_override {
+            Some(client) => client,
+            None => EdgeCasClient::from_paths(paths)
+                .map_err(|error| format!("legacy_bridge_refused:{}", error.code()))?,
+        };
+        let cas_req = EdgeCasRequest {
+            attempt_id: current_journal.job_id.clone(),
+            instance: current_journal.instance.clone(),
+            epoch: current_journal.epoch,
+            pair_digest: current_journal.pair_digest.clone(),
+        };
+        cas_client
+            .complete(&cas_req, current_journal.edge_serial)
+            .map_err(|error| {
+                format!("legacy_bridge_refused:uncertain_commit:complete_unconfirmed:{error}")
+            })?;
 
-    let confirmed = BridgeProgramTxJournal {
-        edge_complete_confirmed: true,
-        business_admitted: false,
-        ..current_journal.clone()
+        let confirmed = BridgeProgramTxJournal {
+            edge_complete_confirmed: true,
+            business_admitted: false,
+            ..current_journal.clone()
+        };
+        let journal_path = paths.config_dir.join("update/bridge-tx/active.json");
+        write_bridge_journal(&journal_path, &confirmed)
+            .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
+        confirmed
     };
-    let journal_path = paths.config_dir.join("update/bridge-tx/active.json");
-    write_bridge_journal(&journal_path, &confirmed)
-        .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
-    reconcile_chosen_job_row(paths, &confirmed, "confirmed");
+    reconcile_chosen_job_row(paths, &confirmed, "confirmed")?;
     write_bridge_pending_json(&confirmed.job_id, "confirmed")?;
     Ok(ExitCode::from(75))
 }
@@ -1631,7 +1704,7 @@ fn converge_j2_onto_chosen_j1(
         }
     };
 
-    reconcile_chosen_job_row(paths, &final_journal, grant_completion);
+    reconcile_chosen_job_row(paths, &final_journal, grant_completion)?;
     let supersede_detail = format!(
         "superseded by bridged program choice for {}",
         final_journal.job_id
@@ -3328,6 +3401,7 @@ pub(super) enum BridgeCrashPoint {
     ExitAfterCurrentRenameBeforeDirSync,
     ExitAfterCurrentBeforePlist,
     ExitAfterPlistRenameBeforeDirSync,
+    ExitAfterChosenConfirmedBeforeRowReconcile,
     TamperPlistBeforeReplace,
 }
 
@@ -3403,6 +3477,10 @@ impl DeclaredBridgeTestContext {
 
     fn exit_after_plist_rename_before_dir_sync(&self) -> bool {
         self.crash_point == Some(BridgeCrashPoint::ExitAfterPlistRenameBeforeDirSync)
+    }
+
+    fn exit_after_chosen_confirmed_before_row_reconcile(&self) -> bool {
+        self.crash_point == Some(BridgeCrashPoint::ExitAfterChosenConfirmedBeforeRowReconcile)
     }
 
     fn tamper_plist_before_replace(&self) -> bool {

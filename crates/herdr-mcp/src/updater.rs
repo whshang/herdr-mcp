@@ -1744,6 +1744,26 @@ fn apply_inner(
                     print_json(&payload)?;
                     return Ok(ExitCode::from(2));
                 }
+                if matches!(
+                    job.state.as_str(),
+                    "program_chosen_pending_new_owner" | "superseded"
+                ) {
+                    progress.phase(
+                        "Installer recorded a bridge program choice pending new-owner activation.",
+                    );
+                    let mut payload = json!({
+                        "ok": true,
+                        "code": job.state,
+                        "runtime_outcome": runtime_job_outcome(&job.state),
+                        "switched": false,
+                        "business_admitted": false,
+                        "job": public_job_view(&job),
+                    });
+                    attach_manifest_source(&mut payload, manifest_source);
+                    attach_upgrade_ladder(&mut payload, bridge_ladder.as_ref());
+                    print_json(&payload)?;
+                    return Ok(ExitCode::from(75));
+                }
                 let target_version = plan.version.to_string();
                 if worker_chain == WorkerChain::WithWorker {
                     progress.phase(
@@ -3563,6 +3583,16 @@ type WorkerTimeoutArgs = (
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 static TIMEOUT_CLEANUP_TEST_DELAY: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+type TimeoutStderrHook = Box<dyn FnOnce(&str) + Send>;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+static TIMEOUT_STDERR_TEST_HOOK: std::sync::Mutex<Option<TimeoutStderrHook>> =
+    std::sync::Mutex::new(None);
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+type TimeoutJournalCheckHook = std::sync::Arc<dyn Fn(&RuntimePaths) -> bool + Send + Sync>;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+static TIMEOUT_JOURNAL_CHECK_TEST_HOOK: std::sync::Mutex<Option<TimeoutJournalCheckHook>> =
+    std::sync::Mutex::new(None);
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 thread_local! {
@@ -4129,6 +4159,35 @@ fn has_bridge_journal_or_corrupt_for_platform(paths: &RuntimePaths) -> bool {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn emit_worker_timeout_stderr(reason: &str) {
+    #[cfg(test)]
+    if let Some(hook) = TIMEOUT_STDERR_TEST_HOOK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .take()
+    {
+        hook(reason);
+        return;
+    }
+    eprintln!("[herdr-mcp update] {reason}; releasing update lease and exiting");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn timeout_has_bridge_journal_or_corrupt(paths: &RuntimePaths) -> bool {
+    #[cfg(test)]
+    {
+        let hook = TIMEOUT_JOURNAL_CHECK_TEST_HOOK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            return hook(paths);
+        }
+    }
+    has_bridge_journal_or_corrupt_for_platform(paths)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const WORKER_TIMEOUT_CLEANUP_BOUND: Duration = Duration::from_secs(2);
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -4148,17 +4207,10 @@ fn handle_worker_hard_timeout(
     now_ms: i64,
 ) {
     let reason = worker_timeout_reason(timeout);
-    eprintln!("[herdr-mcp update] {reason}; releasing update lease and exiting");
     let mode = ownership
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .clone();
-    let WorkerTimeoutOwnership::OwnedActive { self_pid, binary } = mode else {
-        return;
-    };
-    if has_bridge_journal_or_corrupt_for_platform(paths) {
-        return;
-    }
     let paths_owned = paths.clone();
     let job_id_owned = job_id.to_owned();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -4173,12 +4225,14 @@ fn handle_worker_hard_timeout(
             {
                 std::thread::sleep(delay);
             }
-            if let Ok(mut store) =
-                UpdateStore::open_with_busy_timeout(&paths_owned, Duration::from_millis(250))
+            if let WorkerTimeoutOwnership::OwnedActive { self_pid, binary } = mode
+                && !timeout_has_bridge_journal_or_corrupt(&paths_owned)
+                && let Ok(mut store) =
+                    UpdateStore::open_with_busy_timeout(&paths_owned, Duration::from_millis(250))
             {
                 let transitioned = store
                     .fail_owned_active_update_job(&job_id_owned, self_pid, &reason, now_ms, || {
-                        Ok(!has_bridge_journal_or_corrupt_for_platform(&paths_owned))
+                        Ok(!timeout_has_bridge_journal_or_corrupt(&paths_owned))
                     })
                     .unwrap_or(false);
                 drop(store);
@@ -4186,6 +4240,7 @@ fn handle_worker_hard_timeout(
                     cleanup_staging(&paths_owned, &binary, &job_id_owned);
                 }
             }
+            emit_worker_timeout_stderr(&reason);
             let _ = done_tx.send(());
         })
         .is_ok()
@@ -4572,7 +4627,7 @@ fn watch_update_job<W: Write>(
         })?;
         progress.job(&job);
         match job.state.as_str() {
-            "succeeded" | "paused" => {
+            "succeeded" | "paused" | "program_chosen_pending_new_owner" | "superseded" => {
                 child.cleanup_after_exit();
                 return Ok(Some(job));
             }
@@ -4603,7 +4658,9 @@ fn watch_update_job<W: Write>(
                 .ok_or_else(|| format!("update job {job_id} disappeared after worker exit"))?;
             progress.job(&final_job);
             return match final_job.state.as_str() {
-                "succeeded" | "paused" => Ok(Some(final_job)),
+                "succeeded" | "paused" | "program_chosen_pending_new_owner" | "superseded" => {
+                    Ok(Some(final_job))
+                }
                 "failed" => Err(format!(
                     "update job {job_id} failed: {}",
                     final_job.detail.as_deref().unwrap_or("no detail")
@@ -5288,14 +5345,23 @@ fn public_job_view(job: &UpdateJobRecord) -> Value {
     })
 }
 
+fn print_json_to<W: Write>(writer: &mut W, value: &Value) -> Result<(), String> {
+    let encoded = serde_json::to_string_pretty(value)
+        .map_err(|error| format!("cannot encode updater result: {error}"))?;
+    match writer
+        .write_all(encoded.as_bytes())
+        .and_then(|()| writer.write_all(b"\n"))
+        .and_then(|()| writer.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(format!("cannot write updater result: {error}")),
+    }
+}
+
 fn print_json(value: &Value) -> Result<(), String> {
     let mut stdout = std::io::stdout().lock();
-    serde_json::to_writer_pretty(&mut stdout, value)
-        .map_err(|error| format!("cannot encode updater result: {error}"))?;
-    stdout
-        .write_all(b"\n")
-        .and_then(|()| stdout.flush())
-        .map_err(|error| format!("cannot write updater result: {error}"))
+    print_json_to(&mut stdout, value)
 }
 
 fn error_kind(error: &reqwest::Error) -> &'static str {
@@ -9061,5 +9127,327 @@ mod tests {
         }
 
         fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn worker_hard_timeout_exits_within_bound_when_stderr_or_journal_read_blocks() {
+        let root = env::temp_dir().canonicalize().unwrap().join(format!(
+            "herdr-worker-timeout-block-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let paths = test_runtime_paths(&root);
+        let start_ms = 1_760_000_000_000i64;
+        let self_pid = std::process::id();
+
+        // 1. Blocked stderr in Unleased mode must not block watchdog exit(124).
+        {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let release_rx = std::sync::Mutex::new(release_rx);
+            *TIMEOUT_STDERR_TEST_HOOK.lock().unwrap() = Some(Box::new(move |_reason| {
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2));
+            }));
+            let clock = std::sync::Arc::new(VirtualWorkerTimeoutSignal::new(start_ms));
+            let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+            let started = Instant::now();
+            let guard = WorkerHardTimeoutGuard::start_with_ownership(
+                paths.clone(),
+                "upd-block-stderr-unleased".to_owned(),
+                WorkerTimeoutOwnership::Unleased,
+                WORKER_HARD_TIMEOUT,
+                Duration::from_millis(80),
+                clock.clone(),
+                move |code| {
+                    let _ = exit_tx.send(code);
+                },
+            )
+            .unwrap();
+            clock.wait_until_armed();
+            clock.advance(WORKER_HARD_TIMEOUT);
+            entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let code = exit_rx
+                .recv_timeout(Duration::from_millis(400))
+                .expect("watchdog must exit within cleanup bound even when stderr blocks");
+            assert_eq!(code, WORKER_HARD_TIMEOUT_EXIT_CODE);
+            assert!(started.elapsed() < Duration::from_millis(450));
+            let _ = release_tx.send(());
+            drop(guard);
+        }
+
+        // 2. Blocked journal check in OwnedActive mode must not block watchdog exit(124).
+        {
+            let job_id = "upd-block-journal-owned";
+            let job_dir = root.join("update/jobs").join(job_id);
+            fs::create_dir_all(&job_dir).unwrap();
+            let binary = job_dir.join("herdr-mcp-candidate");
+            fs::write(&binary, b"staged-binary").unwrap();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let release_rx = std::sync::Mutex::new(release_rx);
+            let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+            *TIMEOUT_JOURNAL_CHECK_TEST_HOOK.lock().unwrap() =
+                Some(std::sync::Arc::new(move |_| {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2));
+                    false
+                }));
+            let clock = std::sync::Arc::new(VirtualWorkerTimeoutSignal::new(start_ms));
+            let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+            let started = Instant::now();
+            let guard = WorkerHardTimeoutGuard::start_with_ownership(
+                paths.clone(),
+                job_id.to_owned(),
+                WorkerTimeoutOwnership::OwnedActive {
+                    self_pid,
+                    binary: binary.clone(),
+                },
+                WORKER_HARD_TIMEOUT,
+                Duration::from_millis(80),
+                clock.clone(),
+                move |code| {
+                    let _ = exit_tx.send(code);
+                },
+            )
+            .unwrap();
+            clock.wait_until_armed();
+            clock.advance(WORKER_HARD_TIMEOUT);
+            entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let code = exit_rx
+                .recv_timeout(Duration::from_millis(400))
+                .expect("watchdog must exit within cleanup bound even when journal check blocks");
+            assert_eq!(code, WORKER_HARD_TIMEOUT_EXIT_CODE);
+            assert!(started.elapsed() < Duration::from_millis(450));
+            let _ = release_tx.send(());
+            *TIMEOUT_JOURNAL_CHECK_TEST_HOOK.lock().unwrap() = None;
+            drop(guard);
+        }
+
+        // 3. Blocked stderr in OwnedActive mode still exits within bound AND completes DB cleanup.
+        {
+            let job_id = "upd-block-stderr-owned";
+            let job_dir = root.join("update/jobs").join(job_id);
+            fs::create_dir_all(&job_dir).unwrap();
+            let binary = job_dir.join("herdr-mcp-candidate");
+            fs::write(&binary, b"staged-binary").unwrap();
+            let store = UpdateStore::open(&paths).unwrap();
+            store
+                .create_update_job(&UpdateJobRecord {
+                    job_id: job_id.to_owned(),
+                    version: "1.5.0".to_owned(),
+                    target: current_target().unwrap().to_owned(),
+                    asset_name: "candidate".to_owned(),
+                    sha256: "a".repeat(64),
+                    binary_path: binary.to_string_lossy().into_owned(),
+                    state_schema_source: SCHEMA_VERSION,
+                    state_schema_target: SCHEMA_VERSION,
+                    state: "installing".to_owned(),
+                    detail: Some("running".to_owned()),
+                    worker_pid: Some(self_pid),
+                    created_at: start_ms,
+                    updated_at: start_ms,
+                })
+                .unwrap();
+            drop(store);
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let release_rx = std::sync::Mutex::new(release_rx);
+            *TIMEOUT_STDERR_TEST_HOOK.lock().unwrap() = Some(Box::new(move |_reason| {
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2));
+            }));
+            let clock = std::sync::Arc::new(VirtualWorkerTimeoutSignal::new(start_ms));
+            let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+            let guard = WorkerHardTimeoutGuard::start_with_ownership(
+                paths.clone(),
+                job_id.to_owned(),
+                WorkerTimeoutOwnership::OwnedActive {
+                    self_pid,
+                    binary: binary.clone(),
+                },
+                WORKER_HARD_TIMEOUT,
+                Duration::from_millis(80),
+                clock.clone(),
+                move |code| {
+                    let _ = exit_tx.send(code);
+                },
+            )
+            .unwrap();
+            clock.wait_until_armed();
+            clock.advance(WORKER_HARD_TIMEOUT);
+            entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let code = exit_rx
+                .recv_timeout(Duration::from_millis(400))
+                .expect("watchdog must exit within bound when OwnedActive stderr blocks");
+            assert_eq!(code, WORKER_HARD_TIMEOUT_EXIT_CODE);
+            let _ = release_tx.send(());
+            drop(guard);
+
+            let store = UpdateStore::open(&paths).unwrap();
+            assert_eq!(store.update_job(job_id).unwrap().unwrap().state, "failed");
+            assert!(!binary.exists());
+        }
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn watch_update_job_treats_bridge_terminal_states_as_terminal() {
+        let root = env::temp_dir().canonicalize().unwrap().join(format!(
+            "herdr-watch-bridge-states-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let paths = test_runtime_paths(&root);
+        let store = UpdateStore::open(&paths).unwrap();
+
+        for terminal_state in ["program_chosen_pending_new_owner", "superseded"] {
+            // Polling loop branch (worker still running while state is already terminal).
+            let poll_job_id = format!("upd-watch-poll-{terminal_state}");
+            let created_ms = now_ms_i64();
+            store
+                .create_update_job(&UpdateJobRecord {
+                    job_id: poll_job_id.clone(),
+                    version: "1.5.0".to_owned(),
+                    target: current_target().unwrap().to_owned(),
+                    asset_name: "candidate".to_owned(),
+                    sha256: "a".repeat(64),
+                    binary_path: root
+                        .join("update/jobs")
+                        .join(&poll_job_id)
+                        .join("herdr-mcp-candidate")
+                        .to_string_lossy()
+                        .into_owned(),
+                    state_schema_source: SCHEMA_VERSION,
+                    state_schema_target: SCHEMA_VERSION,
+                    state: terminal_state.to_owned(),
+                    detail: Some(format!("terminal {terminal_state}")),
+                    worker_pid: Some(std::process::id()),
+                    created_at: created_ms,
+                    updated_at: created_ms,
+                })
+                .unwrap();
+            let mut running = SpawnedUpdateWorker::Direct(
+                std::process::Command::new("/bin/sleep")
+                    .arg("5")
+                    .spawn()
+                    .unwrap(),
+            );
+            let mut progress = UpdateProgress::new(Vec::<u8>::new(), true);
+            let watched = watch_update_job(&store, &poll_job_id, &mut running, &mut progress);
+            if let SpawnedUpdateWorker::Direct(mut child) = running {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let job = watched
+                .unwrap_or_else(|e| panic!("polling {terminal_state} failed: {e}"))
+                .expect("terminal bridge state must return Some(job)");
+            assert_eq!(job.state, terminal_state);
+
+            // Post-exit `child.try_wait()?` branch (job queued on initial poll, child exited,
+            // state flips to terminal before post-exit read).
+            let exit_job_id = format!("upd-watch-exit-{terminal_state}");
+            store
+                .create_update_job(&UpdateJobRecord {
+                    job_id: exit_job_id.clone(),
+                    version: "1.5.0".to_owned(),
+                    target: current_target().unwrap().to_owned(),
+                    asset_name: "candidate".to_owned(),
+                    sha256: "a".repeat(64),
+                    binary_path: root
+                        .join("update/jobs")
+                        .join(&exit_job_id)
+                        .join("herdr-mcp-candidate")
+                        .to_string_lossy()
+                        .into_owned(),
+                    state_schema_source: SCHEMA_VERSION,
+                    state_schema_target: SCHEMA_VERSION,
+                    state: "queued".to_owned(),
+                    detail: Some("verified candidate staged".to_owned()),
+                    worker_pid: Some(std::process::id()),
+                    created_at: created_ms,
+                    updated_at: created_ms,
+                })
+                .unwrap();
+            let mut exited_child = SpawnedUpdateWorker::Direct(
+                std::process::Command::new("/usr/bin/true").spawn().unwrap(),
+            );
+            // Wait until child has exited so iteration 1 takes `if child.try_wait()?`.
+            std::thread::sleep(Duration::from_millis(50));
+            let paths_clone = paths.clone();
+            let exit_job_id_clone = exit_job_id.clone();
+            let state_owned = terminal_state.to_owned();
+            let updater_thread = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(40));
+                let bg_store = UpdateStore::open(&paths_clone).unwrap();
+                bg_store
+                    .update_update_job(
+                        &exit_job_id_clone,
+                        &state_owned,
+                        Some("finished"),
+                        None,
+                        now_ms_i64(),
+                    )
+                    .unwrap();
+            });
+            let mut progress2 = UpdateProgress::new(Vec::<u8>::new(), true);
+            let watched_exit =
+                watch_update_job(&store, &exit_job_id, &mut exited_child, &mut progress2);
+            updater_thread.join().unwrap();
+            let final_job = watched_exit
+                .unwrap_or_else(|e| panic!("post-exit {terminal_state} failed: {e}"))
+                .expect("post-exit terminal bridge state must return Some(job)");
+            assert_eq!(final_job.state, terminal_state);
+        }
+
+        drop(store);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn print_json_to_handles_broken_pipe_cleanly_and_reports_other_write_errors() {
+        struct FailWriter(std::io::ErrorKind);
+        impl Write for FailWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(self.0, "injected write error"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(self.0, "injected flush error"))
+            }
+        }
+
+        let value = json!({"ok": true, "state": "superseded"});
+        let mut ok_buf = Vec::new();
+        print_json_to(&mut ok_buf, &value).unwrap();
+        let text = String::from_utf8(ok_buf).unwrap();
+        assert!(text.ends_with('\n'));
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
+
+        let mut broken = FailWriter(std::io::ErrorKind::BrokenPipe);
+        assert!(
+            print_json_to(&mut broken, &value).is_ok(),
+            "broken pipe must exit cleanly without error"
+        );
+
+        let mut denied = FailWriter(std::io::ErrorKind::PermissionDenied);
+        let err = print_json_to(&mut denied, &value).unwrap_err();
+        assert!(err.contains("cannot write updater result"), "{err}");
     }
 }

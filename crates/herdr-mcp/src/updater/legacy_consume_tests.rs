@@ -2440,6 +2440,9 @@ pub(super) mod joined {
             "exit_after_plist_before_sync" => {
                 Some(legacy_worker::BridgeCrashPoint::ExitAfterPlistRenameBeforeDirSync)
             }
+            "exit_after_chosen_confirmed" => {
+                Some(legacy_worker::BridgeCrashPoint::ExitAfterChosenConfirmedBeforeRowReconcile)
+            }
             "run_to_completion" => None,
             other => panic!("unknown bridge crash mode: {other}"),
         };
@@ -4823,7 +4826,6 @@ pub(super) mod joined {
             assert_eq!(status.code(), Some(75));
 
             let j2_id = format!("{}-retry", rig.job_id);
-            simulate_stock_v141_recovery(&paths, &rig.job_id, &j2_id, &rig.target_bytes, true);
 
             let err_j1 = crate::run_public_argv(
                 ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
@@ -4834,6 +4836,8 @@ pub(super) mod joined {
                 err_j1,
                 "legacy_bridge_refused:uncertain_commit:program_already_chosen"
             );
+
+            simulate_stock_v141_recovery(&paths, &rig.job_id, &j2_id, &rig.target_bytes, true);
 
             let (res_j2, stdout_j2) = capture_stdout(|| {
                 crate::run_public_argv(
@@ -5179,6 +5183,545 @@ pub(super) mod joined {
                 .unwrap();
             assert_eq!(row2.state, "queued");
             assert!(staged_bin.is_file());
+        }
+    }
+
+    #[test]
+    fn legacy_worker_chosen_confirmed_reconciles_job_row_on_reentry_and_surfaces_write_errors() {
+        let _guard = crate::test_env::lock();
+
+        let read_update_status_json = || -> Value {
+            let (res, stdout) = capture_stdout(|| {
+                crate::run_public_argv(["update", "status"].map(str::to_owned), |_| Ok(()))
+            });
+            assert_eq!(res.unwrap(), ExitCode::SUCCESS);
+            serde_json::from_str(&stdout).unwrap()
+        };
+
+        // 1. Crash between persisting Chosen(edge_complete_confirmed=true) and reconciling the
+        // job row -> direct same-job re-entry reconciles the row under lease without a second
+        // program choice or Edge call, then subsequent re-entry refuses `program_already_chosen`.
+        {
+            let rig = ProductionBridgeRig::new();
+            let owner_pid = rig.owner_child.0.id() as libc::pid_t;
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let (child_pid, status) = spawn_and_wait_bridge_crash_child(
+                &rig,
+                owner_pid,
+                &origin,
+                "exit_after_chosen_confirmed",
+            );
+            assert_eq!(status.code(), Some(80));
+            let journal: Value = serde_json::from_slice(
+                &fs::read(rig.config.join("update/bridge-tx/active.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(journal["phase"], "chosen");
+            assert_eq!(journal["edge_complete_confirmed"], true);
+            let row_before = UpdateStore::read_existing_job(&paths, &rig.job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row_before.state, "queued");
+            assert_eq!(row_before.worker_pid, Some(child_pid));
+
+            let current_before = fs::symlink_metadata(rig.config.join("runtime/current")).unwrap();
+            let plist_before = fs::metadata(&rig.plist).unwrap();
+
+            let (res_reentry, stdout_reentry) = capture_stdout(|| {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            });
+            assert_eq!(res_reentry.unwrap(), ExitCode::from(75));
+            let parsed = parse_bridge_json(&stdout_reentry);
+            assert_eq!(parsed["job"], rig.job_id);
+            assert_eq!(parsed["state"], "program_chosen_pending_new_owner");
+            assert_eq!(parsed["edge_cas_completion"], "confirmed");
+            assert_eq!(state.lock().unwrap().consume_calls, 1);
+            assert_eq!(state.lock().unwrap().complete_calls, 1);
+
+            let row_after = UpdateStore::read_existing_job(&paths, &rig.job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row_after.state, "program_chosen_pending_new_owner");
+            assert_eq!(row_after.worker_pid, Some(child_pid));
+            assert!(
+                row_after
+                    .detail
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("edge_complete=confirmed")
+            );
+            let status_view = read_update_status_json();
+            assert_eq!(
+                status_view["runtime_outcome"],
+                "program_chosen_pending_new_owner"
+            );
+
+            let current_after = fs::symlink_metadata(rig.config.join("runtime/current")).unwrap();
+            let plist_after = fs::metadata(&rig.plist).unwrap();
+            assert_eq!(
+                std::os::unix::fs::MetadataExt::ino(&current_after),
+                std::os::unix::fs::MetadataExt::ino(&current_before)
+            );
+            assert_eq!(
+                std::os::unix::fs::MetadataExt::ino(&plist_after),
+                std::os::unix::fs::MetadataExt::ino(&plist_before)
+            );
+
+            let err_second = crate::run_public_argv(
+                ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                |_| Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err_second,
+                "legacy_bridge_refused:uncertain_commit:program_already_chosen"
+            );
+            assert_eq!(state.lock().unwrap().consume_calls, 1);
+            assert_eq!(state.lock().unwrap().complete_calls, 1);
+        }
+
+        // 2. Same crash state between Chosen+confirmed and row reconcile recovered via 1.5
+        // `recover_or_reject_active_update`.
+        {
+            let rig = ProductionBridgeRig::new();
+            let owner_pid = rig.owner_child.0.id() as libc::pid_t;
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let (_child_pid, status) = spawn_and_wait_bridge_crash_child(
+                &rig,
+                owner_pid,
+                &origin,
+                "exit_after_chosen_confirmed",
+            );
+            assert_eq!(status.code(), Some(80));
+            assert_eq!(
+                UpdateStore::read_existing_job(&paths, &rig.job_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "queued"
+            );
+
+            let mut store = UpdateStore::open(&paths).unwrap();
+            let (recovery, _) = capture_stdout(|| {
+                crate::updater::recover_or_reject_active_update(&mut store, &paths)
+            });
+            assert_eq!(
+                recovery.unwrap(),
+                crate::updater::ActiveUpdateRecovery::BridgeHandled(ExitCode::from(75))
+            );
+            assert_eq!(state.lock().unwrap().consume_calls, 1);
+            assert_eq!(state.lock().unwrap().complete_calls, 1);
+            assert_eq!(
+                UpdateStore::read_existing_job(&paths, &rig.job_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "program_chosen_pending_new_owner"
+            );
+            assert_eq!(
+                read_update_status_json()["runtime_outcome"],
+                "program_chosen_pending_new_owner"
+            );
+            let err_after =
+                crate::updater::recover_or_reject_active_update(&mut store, &paths).unwrap_err();
+            assert_eq!(
+                err_after,
+                "legacy_bridge_refused:uncertain_commit:program_already_chosen"
+            );
+        }
+
+        // 3. Injected final UPDATE failure (single-J1 `rowgap`): error is surfaced, not swallowed,
+        // and clean rerun reconciles to terminal without re-calling Edge.
+        {
+            let rig = ProductionBridgeRig::new();
+            let owner_pid = rig.owner_child.0.id() as libc::pid_t;
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let db_conn =
+                rusqlite::Connection::open(paths.config_dir.join("update/state.db")).unwrap();
+            db_conn
+                .execute_batch(
+                    "CREATE TRIGGER fail_terminal BEFORE UPDATE OF state ON update_jobs
+                     WHEN NEW.state='program_chosen_pending_new_owner'
+                     BEGIN SELECT RAISE(ABORT,'fixture write failed'); END;",
+                )
+                .unwrap();
+
+            let (verified, material) = rig.build_release_material(None);
+            let cas_client = EdgeCasClient::new(
+                Url::parse(&origin).unwrap(),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+                "sec_edge_test_credential".to_owned(),
+            )
+            .unwrap();
+            let err = legacy_worker::with_declared_bridge_context(
+                legacy_worker::DeclaredBridgeTestContext {
+                    target_manifest: verified,
+                    owner_pid: Some(owner_pid),
+                    owner_pid_under_lease: None,
+                    allow_named_instance: false,
+                    worker_vnode_from_staged: true,
+                    release_material: Some(material),
+                    cas_client_override: Some(cas_client),
+                    crash_point: None,
+                    step_trace: Arc::new(Mutex::new(Vec::new())),
+                    after_no_journal_hook: None,
+                    sync_events: None,
+                },
+                || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("fixture write failed"),
+                "unexpected err: {err}"
+            );
+            assert_eq!(
+                UpdateStore::read_existing_job(&paths, &rig.job_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "queued"
+            );
+            let journal: Value = serde_json::from_slice(
+                &fs::read(rig.config.join("update/bridge-tx/active.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(journal["edge_complete_confirmed"], true);
+
+            db_conn
+                .execute_batch("DROP TRIGGER fail_terminal;")
+                .unwrap();
+            drop(db_conn);
+
+            let (res_rerun, stdout_rerun) = capture_stdout(|| {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            });
+            assert_eq!(res_rerun.unwrap(), ExitCode::from(75));
+            assert_eq!(
+                parse_bridge_json(&stdout_rerun)["edge_cas_completion"],
+                "confirmed"
+            );
+            assert_eq!(state.lock().unwrap().consume_calls, 1);
+            assert_eq!(state.lock().unwrap().complete_calls, 1);
+            assert_eq!(
+                read_update_status_json()["runtime_outcome"],
+                "program_chosen_pending_new_owner"
+            );
+        }
+
+        // 4. Post-1c J2 final UPDATE failure (`j2rowgap`) + converge (`converge_j2_onto_chosen_j1`)
+        // write error propagation and clean rerun recovery.
+        {
+            let rig = ProductionBridgeRig::new();
+            let owner_pid = rig.owner_child.0.id() as libc::pid_t;
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let (_child_pid, status) =
+                spawn_and_wait_bridge_crash_child(&rig, owner_pid, &origin, "exit_after_claim");
+            assert_eq!(status.code(), Some(76));
+
+            let j2_id = format!("{}-retry", rig.job_id);
+            {
+                let store = UpdateStore::open(&paths).unwrap();
+                let prev = store.update_job(&rig.job_id).unwrap().unwrap();
+                store
+                    .update_update_job(
+                        &prev.job_id,
+                        "failed",
+                        Some("previous update worker is no longer running"),
+                        None,
+                        prev.updated_at + 1,
+                    )
+                    .unwrap();
+                let _ = fs::remove_dir_all(paths.config_dir.join("update/jobs").join(&prev.job_id));
+                let new_staged = paths
+                    .config_dir
+                    .join("update/jobs")
+                    .join(&j2_id)
+                    .join("herdr-mcp-candidate");
+                fs::create_dir_all(new_staged.parent().unwrap()).unwrap();
+                fs::write(&new_staged, &rig.target_bytes).unwrap();
+                fs::set_permissions(&new_staged, fs::Permissions::from_mode(0o700)).unwrap();
+                store
+                    .create_update_job(&crate::updater_store::UpdateJobRecord {
+                        job_id: j2_id.clone(),
+                        version: "1.5.0".to_owned(),
+                        target: PLATFORM.to_owned(),
+                        asset_name: format!("herdr-mcp-1.5.0-{PLATFORM}"),
+                        sha256: sha256_bytes(&rig.target_bytes),
+                        binary_path: new_staged.to_string_lossy().into_owned(),
+                        state_schema_source: crate::state_store::SCHEMA_VERSION,
+                        state_schema_target: crate::state_store::SCHEMA_VERSION,
+                        state: "queued".to_owned(),
+                        detail: Some("verified candidate staged".to_owned()),
+                        worker_pid: None,
+                        created_at: prev.created_at + 1,
+                        updated_at: prev.created_at + 1,
+                    })
+                    .unwrap();
+            }
+
+            let db_conn =
+                rusqlite::Connection::open(paths.config_dir.join("update/state.db")).unwrap();
+            db_conn
+                .execute_batch(
+                    "CREATE TRIGGER halt_terminal BEFORE UPDATE OF state ON update_jobs
+                     WHEN NEW.state='program_chosen_pending_new_owner'
+                     BEGIN SELECT RAISE(ABORT,'terminal checkpoint'); END;",
+                )
+                .unwrap();
+
+            let (verified, material) = rig.build_release_material(None);
+            let cas_client = EdgeCasClient::new(
+                Url::parse(&origin).unwrap(),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+                "sec_edge_test_credential".to_owned(),
+            )
+            .unwrap();
+            let err_j2 = legacy_worker::with_declared_bridge_context(
+                legacy_worker::DeclaredBridgeTestContext {
+                    target_manifest: verified,
+                    owner_pid: Some(owner_pid),
+                    owner_pid_under_lease: None,
+                    allow_named_instance: false,
+                    worker_vnode_from_staged: true,
+                    release_material: Some(material),
+                    cas_client_override: Some(cas_client),
+                    crash_point: None,
+                    step_trace: Arc::new(Mutex::new(Vec::new())),
+                    after_no_journal_hook: None,
+                    sync_events: None,
+                },
+                || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &j2_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err_j2.contains("terminal checkpoint"),
+                "unexpected err: {err_j2}"
+            );
+            assert_eq!(
+                UpdateStore::read_existing_job(&paths, &j2_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "queued"
+            );
+
+            db_conn
+                .execute_batch("DROP TRIGGER halt_terminal;")
+                .unwrap();
+            drop(db_conn);
+
+            let (res_j2_clean, stdout_j2_clean) = capture_stdout(|| {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &j2_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            });
+            assert_eq!(res_j2_clean.unwrap(), ExitCode::from(75));
+            assert_eq!(parse_bridge_json(&stdout_j2_clean)["job"], j2_id);
+            assert_eq!(state.lock().unwrap().consume_calls, 2);
+            assert_eq!(state.lock().unwrap().complete_calls, 1);
+            assert_eq!(
+                UpdateStore::read_existing_job(&paths, &j2_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "program_chosen_pending_new_owner"
+            );
+            assert_eq!(
+                read_update_status_json()["runtime_outcome"],
+                "program_chosen_pending_new_owner"
+            );
+        }
+
+        // 5. J2 converge onto an existing Chosen+confirmed J1 when J1 row reconcile fails via
+        // trigger: error is surfaced and J2 is NOT superseded yet; after dropping trigger, clean
+        // rerun reconciles J1 and supersedes J2 with zero extra Edge calls.
+        {
+            let rig = ProductionBridgeRig::new();
+            let owner_pid = rig.owner_child.0.id() as libc::pid_t;
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let (_child_pid, status) = spawn_and_wait_bridge_crash_child(
+                &rig,
+                owner_pid,
+                &origin,
+                "exit_after_chosen_confirmed",
+            );
+            assert_eq!(status.code(), Some(80));
+
+            let j2_id = format!("{}-retry", rig.job_id);
+            {
+                let store = UpdateStore::open(&paths).unwrap();
+                let prev = store.update_job(&rig.job_id).unwrap().unwrap();
+                store
+                    .update_update_job(
+                        &prev.job_id,
+                        "failed",
+                        Some("previous update worker is no longer running"),
+                        None,
+                        prev.updated_at + 1,
+                    )
+                    .unwrap();
+                let _ = fs::remove_dir_all(paths.config_dir.join("update/jobs").join(&prev.job_id));
+                let new_staged = paths
+                    .config_dir
+                    .join("update/jobs")
+                    .join(&j2_id)
+                    .join("herdr-mcp-candidate");
+                fs::create_dir_all(new_staged.parent().unwrap()).unwrap();
+                fs::write(&new_staged, &rig.target_bytes).unwrap();
+                fs::set_permissions(&new_staged, fs::Permissions::from_mode(0o700)).unwrap();
+                store
+                    .create_update_job(&crate::updater_store::UpdateJobRecord {
+                        job_id: j2_id.clone(),
+                        version: "1.5.0".to_owned(),
+                        target: PLATFORM.to_owned(),
+                        asset_name: format!("herdr-mcp-1.5.0-{PLATFORM}"),
+                        sha256: sha256_bytes(&rig.target_bytes),
+                        binary_path: new_staged.to_string_lossy().into_owned(),
+                        state_schema_source: crate::state_store::SCHEMA_VERSION,
+                        state_schema_target: crate::state_store::SCHEMA_VERSION,
+                        state: "queued".to_owned(),
+                        detail: Some("verified candidate staged".to_owned()),
+                        worker_pid: None,
+                        created_at: prev.created_at + 1,
+                        updated_at: prev.created_at + 1,
+                    })
+                    .unwrap();
+            }
+
+            let db_conn =
+                rusqlite::Connection::open(paths.config_dir.join("update/state.db")).unwrap();
+            db_conn
+                .execute_batch(
+                    "CREATE TRIGGER halt_j1_reconcile BEFORE UPDATE OF state ON update_jobs
+                     WHEN NEW.state='program_chosen_pending_new_owner'
+                     BEGIN SELECT RAISE(ABORT,'j1 reconcile failed'); END;",
+                )
+                .unwrap();
+
+            let err_converge = crate::run_public_argv(
+                ["update", "worker", "--job", &j2_id].map(str::to_owned),
+                |_| Ok(()),
+            )
+            .unwrap_err();
+            assert!(
+                err_converge.contains("j1 reconcile failed"),
+                "unexpected err: {err_converge}"
+            );
+            assert_eq!(
+                UpdateStore::read_existing_job(&paths, &j2_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "queued"
+            );
+
+            db_conn
+                .execute_batch("DROP TRIGGER halt_j1_reconcile;")
+                .unwrap();
+            drop(db_conn);
+
+            let (res_converge, stdout_converge) = capture_stdout(|| {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &j2_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            });
+            assert_eq!(res_converge.unwrap(), ExitCode::from(75));
+            assert_eq!(parse_bridge_json(&stdout_converge)["job"], rig.job_id);
+            assert_eq!(state.lock().unwrap().consume_calls, 1);
+            assert_eq!(state.lock().unwrap().complete_calls, 1);
+            assert_eq!(
+                UpdateStore::read_existing_job(&paths, &rig.job_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "program_chosen_pending_new_owner"
+            );
+            assert_eq!(
+                UpdateStore::read_existing_job(&paths, &j2_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "superseded"
+            );
+            assert_eq!(read_update_status_json()["runtime_outcome"], "superseded");
         }
     }
 }
