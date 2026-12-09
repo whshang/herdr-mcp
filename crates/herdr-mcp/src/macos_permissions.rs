@@ -669,6 +669,9 @@ fn run_status_cli(json_output: bool) -> Result<ExitCode, String> {
             .map_err(|error| format!("cannot serialize permissions status: {error}"))?;
         println!("{rendered}");
     } else {
+        let report = permission_report_from_snapshot(&paths.config_dir, &snapshot);
+        println!("status: {}", report.state.as_str());
+        println!("hint: {}", report.hint);
         println!(
             "authorization_state: {}",
             snapshot.authorization_state.as_str()
@@ -770,20 +773,20 @@ pub(crate) fn permission_report_from_snapshot(
         "probe_target_absent" => "probe_target_absent",
         _ => "unknown",
     };
-    let hint = snapshot
-        .next_step
-        .clone()
-        .or_else(|| snapshot.reason.clone())
-        .unwrap_or_else(|| {
-            #[cfg(any(target_os = "macos", test))]
-            {
-                state.hint().to_owned()
-            }
-            #[cfg(not(any(target_os = "macos", test)))]
-            {
-                HINT_NOT_APPLICABLE.to_owned()
-            }
-        });
+    let hint = {
+        #[cfg(not(any(target_os = "macos", test)))]
+        {
+            HINT_NOT_APPLICABLE.to_owned()
+        }
+        #[cfg(any(target_os = "macos", test))]
+        {
+            snapshot
+                .next_step
+                .clone()
+                .or_else(|| snapshot.reason.clone())
+                .unwrap_or_else(|| state.hint().to_owned())
+        }
+    };
     PermissionReport {
         state,
         broker_installed,
@@ -1820,6 +1823,17 @@ mod tests {
         assert!(!PermissionState::Unknown.doctor_pass());
         assert_eq!(PermissionState::NotApplicable.as_str(), "not_applicable");
         assert!(PermissionState::NotApplicable.doctor_pass());
+    }
+
+    #[test]
+    fn non_macos_hint_is_neutral() {
+        assert_eq!(
+            HINT_NOT_APPLICABLE,
+            "not applicable: this command manages macOS privacy/TCC permissions"
+        );
+        assert!(!HINT_NOT_APPLICABLE.contains("Full Disk Access"));
+        assert!(!HINT_NOT_APPLICABLE.contains("permissions setup"));
+        assert!(!HINT_NOT_APPLICABLE.contains("permissions verify"));
     }
 
     #[test]

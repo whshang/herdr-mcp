@@ -412,6 +412,20 @@ fn permissions_status_setup_verify_and_broker_preservation() {
     let config = root.join("config");
     let broker = config.join("tcc-broker").join("herdr-mcp-broker");
     let binary = binary_under_test();
+    // Reserve our own loopback port without serving /health. Each CLI child
+    // reads this scratch config, so no request can land on an installed host.
+    #[cfg(target_os = "macos")]
+    let _unavailable_host = {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("config.json"),
+            json!({"runtime": {"port": port}}).to_string(),
+        )
+        .unwrap();
+        listener
+    };
     // Never let this process-level test probe the developer's real protected
     // ~/Documents. The broker still exercises the same read_dir + W_OK path,
     // but against an isolated synthetic HOME.
@@ -435,6 +449,8 @@ fn permissions_status_setup_verify_and_broker_preservation() {
     );
     assert!(text.contains("hint:"));
     assert!(text.contains("status:"));
+    #[cfg(not(target_os = "macos"))]
+    assert!(text.contains("hint: not applicable:"));
     assert!(!text.to_ascii_lowercase().contains("developer id"));
 
     let output = Command::new(&binary)
@@ -469,12 +485,24 @@ fn permissions_status_setup_verify_and_broker_preservation() {
             .unwrap();
         assert!(status.status.success());
         let status_text = String::from_utf8_lossy(&status.stdout);
-        assert!(status_text.contains("status: needs_setup"));
-        assert!(status_text.contains("probe: skipped_authorization_pending"));
+        // The setup marker requests broker onboarding; it cannot attest
+        // authorization for an unreachable managed host.
+        for expected in [
+            "status: unknown",
+            "authorization_state: unknown",
+            "ready: false",
+            "probe: host_unreachable",
+        ] {
+            assert!(
+                status_text.lines().any(|line| line == expected),
+                "missing {expected:?} in {status_text:?}"
+            );
+        }
     }
 
     let output = Command::new(&binary)
         .args(["permissions", "verify"])
+        .env("HERDR_MCP_TOKEN", "fixture-only")
         .env("HERDR_MCP_CONFIG_DIR", &config)
         .env("HOME", &root)
         .output()
