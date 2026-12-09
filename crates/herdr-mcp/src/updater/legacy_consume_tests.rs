@@ -511,20 +511,30 @@ fn legacy_consume_process_exit_after_rename_before_durable_finish() {
 pub(super) mod joined {
     use super::*;
     use crate::updater::{
+        edge_cas::{EdgeCasClient, EdgeCasRequest},
         legacy_pair::{
-            ActiveAttempt, Envelope, LiveAttempt, OnDisk, Refusal, VerifiedPair,
-            verify_after_sigstore_for_test, verify_claimed,
+            ActiveAttempt, Envelope, LiveAttempt, OnDisk, Refusal, VerifiedProofSummary,
+            verified_target_manifest_after_sigstore_for_test, verify_after_sigstore_for_test,
+            verify_claimed,
         },
         legacy_worker::{self, Choice, LayoutTransaction, ProofSource},
         sha256_bytes,
     };
     use crate::updater_store::UpdateStore;
     use serde_json::{Value, json};
+    use std::collections::HashMap;
     use std::ffi::OsString;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::os::fd::FromRawFd;
     use std::os::unix::fs::PermissionsExt;
     use std::process::ExitCode;
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    };
+    use url::Url;
 
     const SOURCE_BYTES: &[u8] = b"isolated-stock-1.4.1-artifact";
     const TARGET_BYTES: &[u8] = b"isolated-bridge-1.5.0-artifact";
@@ -690,7 +700,9 @@ pub(super) mod joined {
             .unwrap();
 
             // Authentic markerless v1.4.1 SplitCandidateV1 LaunchAgent plist.
-            let label = format!("dev.herdr-mcp.{instance}");
+            let label = crate::instance::InstanceId::parse(instance)
+                .unwrap()
+                .service_label();
             let plist = home
                 .join("Library/LaunchAgents")
                 .join(format!("{label}.plist"));
@@ -703,7 +715,7 @@ pub(super) mod joined {
                     "<key>Label</key><string>{}</string>\n",
                     "<key>ProgramArguments</key><array><string>{}</string><string>candidate</string><string>--port</string><string>45871</string></array>\n",
                     "<key>EnvironmentVariables</key><dict>\n",
-                    "<key>HERDR_MCP_SERVICE_IMPL</key><string>rust</string>\n",
+                    "<key>HERDR_MCP_SERVICE_IMPL</key><string>rust-v1</string>\n",
                     "<key>HERDR_MCP_RUNTIME_GENERATION</key><string>{}</string>\n",
                     "<key>HERDR_MCP_CONFIG_DIR</key><string>{}</string>\n",
                     "<key>HERDR_MCP_STATE_DIR</key><string>{}</string>\n",
@@ -719,6 +731,12 @@ pub(super) mod joined {
             );
             let plist_bytes = plist_xml.into_bytes();
             fs::write(&plist, &plist_bytes).unwrap();
+            let parsed_instance = crate::instance::InstanceId::parse(instance).unwrap();
+            assert_eq!(
+                crate::service_manager::inspect_service_artifacts(&home, &config, &parsed_instance)
+                    .service_layout,
+                Some(crate::service_manager::ServiceLayout::SplitCandidateV1)
+            );
 
             // Independent real SQLite/WAL business DB writer open across the worker route.
             let writer = crate::state_store::StateStore::open_in_dir(&config, "state").unwrap();
@@ -807,13 +825,80 @@ pub(super) mod joined {
         }
     }
 
-    struct OpenHandles {
-        cfg: File,
-        store: File,
-        installed: File,
-        staged: File,
-        live: LiveAttempt,
-        active: ActiveAttempt,
+    fn snapshot_dir_tree(root: &Path) -> Vec<(String, bool, Option<Vec<u8>>)> {
+        fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, bool, Option<Vec<u8>>)>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                if meta.is_dir() {
+                    out.push((rel, true, None));
+                    walk(base, &path, out);
+                } else {
+                    out.push((rel, false, Some(fs::read(&path).unwrap())));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if root.exists() {
+            walk(root, root, &mut out);
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    fn capture_stdout<T>(run: impl FnOnce() -> T) -> (T, String) {
+        let _ = std::io::stdout().flush();
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let saved_stdout = unsafe { libc::dup(1) };
+        assert!(saved_stdout >= 0);
+        assert_eq!(unsafe { libc::dup2(fds[1], 1) }, 1);
+        unsafe { libc::close(fds[1]) };
+        let read_file = unsafe { File::from_raw_fd(fds[0]) };
+        let reader = std::thread::spawn(move || {
+            let mut buf = String::new();
+            let mut reader = read_file;
+            let _ = std::io::Read::read_to_string(&mut reader, &mut buf);
+            buf
+        });
+        struct RestoreStdout(i32);
+        impl Drop for RestoreStdout {
+            fn drop(&mut self) {
+                let _ = std::io::stdout().flush();
+                unsafe {
+                    libc::dup2(self.0, 1);
+                    libc::close(self.0);
+                }
+            }
+        }
+        let _restore = RestoreStdout(saved_stdout);
+        let result = run();
+        drop(_restore);
+        let captured = reader.join().unwrap();
+        (result, captured)
+    }
+
+    fn parse_bridge_json(stdout: &str) -> Value {
+        let mut search_from = 0;
+        while let Some(offset) = stdout[search_from..].find('{') {
+            let start = search_from + offset;
+            let mut stream =
+                serde_json::Deserializer::from_str(&stdout[start..]).into_iter::<Value>();
+            if let Some(Ok(val)) = stream.next()
+                && val.get("state").and_then(Value::as_str)
+                    == Some("program_chosen_pending_new_owner")
+            {
+                return val;
+            }
+            search_from = start + 1;
+        }
+        panic!("expected bridge JSON output in stdout, got: {stdout:?}");
     }
 
     struct LabProofSource {
@@ -829,7 +914,6 @@ pub(super) mod joined {
         source_manifest: Vec<u8>,
         target_manifest: Vec<u8>,
         qualification: Vec<u8>,
-        _open_handles: std::cell::RefCell<Option<OpenHandles>>,
     }
 
     impl LabProofSource {
@@ -886,7 +970,6 @@ pub(super) mod joined {
                 source_manifest: serde_json::to_vec(&s).unwrap(),
                 target_manifest: serde_json::to_vec(&t).unwrap(),
                 qualification: q_bytes,
-                _open_handles: std::cell::RefCell::new(None),
             }
         }
     }
@@ -936,11 +1019,11 @@ pub(super) mod joined {
         fn claimed_job(&self) -> &str {
             &self.claimed_job_id
         }
-        fn verify<'a>(
-            &'a self,
+        fn verify(
+            &self,
             paths: &crate::paths::RuntimePaths,
-            job: &'a crate::updater_store::UpdateJobRecord,
-        ) -> Result<VerifiedPair<'a>, Refusal> {
+            job: &crate::updater_store::UpdateJobRecord,
+        ) -> Result<VerifiedProofSummary, Refusal> {
             let cfg_file = File::open(&paths.config_dir).map_err(|_| Refusal::LocalIdentity)?;
             let store_file = File::open(paths.config_dir.join("state.db"))
                 .map_err(|_| Refusal::LocalIdentity)?;
@@ -968,29 +1051,17 @@ pub(super) mod joined {
                 12,
             )?;
             let active = ActiveAttempt::for_test(job.job_id.clone(), &cfg_file, 12)?;
-            *self._open_handles.borrow_mut() = Some(OpenHandles {
-                cfg: cfg_file,
-                store: store_file,
-                installed: installed_file,
-                staged: staged_file,
-                live,
-                active,
-            });
-            let borrow = self._open_handles.borrow();
-            let h = borrow.as_ref().unwrap();
             let disk = OnDisk {
                 instance: &self.instance,
                 config_path: &paths.config_dir,
-                config: &h.cfg,
-                business_store: &h.store,
-                installed: &h.installed,
-                staged: &h.staged,
+                config: &cfg_file,
+                business_store: &store_file,
+                installed: &installed_file,
+                staged: &staged_file,
                 layout: crate::service_manager::ServiceLayout::SplitCandidateV1,
                 generation: &self.gen_a,
             };
-            // SAFETY: h.live lives inside self._open_handles for the duration of &'a self.
-            let live_ref: &'a LiveAttempt = unsafe { &*(&h.live as *const LiveAttempt) };
-            match self.case {
+            let verified = match self.case {
                 WorkerCase::MissingAttestation => {
                     let unrelated = include_bytes!("../../testdata/github-attestation-alpha3.json");
                     verify_claimed(
@@ -1005,8 +1076,8 @@ pub(super) mod joined {
                             binary_attestation: unrelated,
                         },
                         &self.qualification,
-                        Some(live_ref),
-                        Some(&h.active),
+                        Some(&live),
+                        Some(&active),
                         &disk,
                         job,
                     )
@@ -1015,22 +1086,26 @@ pub(super) mod joined {
                     &self.source_manifest,
                     &self.target_manifest,
                     &self.qualification,
-                    Some(live_ref),
-                    Some(&h.active),
+                    Some(&live),
+                    Some(&active),
                     &disk,
                     job,
                 ),
-            }
+            }?;
+            Ok(verified.summary())
         }
         fn consume<'a>(
             &'a self,
-            proof: &VerifiedPair<'_>,
+            proof: &VerifiedProofSummary,
         ) -> Result<Box<dyn LayoutTransaction + 'a>, String> {
             assert_eq!(proof.qualifier_sha256(), sha256_bytes(&self.qualification));
             let receipt = self
                 .auth
                 .receipt(&self.install)
                 .map_err(|e| format!("{e:?}"))?;
+            assert_eq!(proof.job_id(), receipt.key.job);
+            assert_eq!(proof.epoch() as i64, receipt.key.epoch);
+            assert_eq!(proof.qualifier_sha256(), receipt.key.pair);
             let owner = Owner(format!("worker-{}", proof.job_id()));
             let lease = self
                 .auth
@@ -1055,14 +1130,18 @@ pub(super) mod joined {
         let restored = Rc::new(AtomicBool::new(false));
         let source = Rc::new(LabProofSource::new(&rig, case, Rc::clone(&restored)));
         let before_ledger = ledger_snapshot(&rig.config);
-        let result = legacy_worker::with_lab(source.clone(), || {
-            crate::run_public_argv(
-                ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
-                |_| Ok(()),
-            )
+        let before_update = snapshot_dir_tree(&rig.config.join("update"));
+        let (result, stdout) = capture_stdout(|| {
+            legacy_worker::with_lab(source.clone(), || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
         });
         assert_eq!(fs::read(&rig.plist).unwrap(), rig.plist_bytes);
         assert!(before_ledger == ledger_snapshot(&rig.config));
+        assert_eq!(snapshot_dir_tree(&rig.config.join("update")), before_update);
         assert_eq!(ack_count(&rig.config, "pre-worker"), 1);
 
         let paths = crate::paths::RuntimePaths::discover().unwrap();
@@ -1075,6 +1154,10 @@ pub(super) mod joined {
         match case {
             WorkerCase::VerifiedBridge => {
                 assert_eq!(result.unwrap(), ExitCode::from(75));
+                let parsed = parse_bridge_json(&stdout);
+                assert_eq!(parsed["job"], rig.job_id);
+                assert_eq!(parsed["state"], "program_chosen_pending_new_owner");
+                assert_eq!(parsed["business_admitted"], false);
                 assert_eq!(
                     fs::read_link(rig.config.join("runtime/current")).unwrap(),
                     Path::new("generations").join(&rig.gen_b)
@@ -1114,6 +1197,7 @@ pub(super) mod joined {
                     Err(Deny::Spent)
                 ));
                 assert!(replay_ledger == ledger_snapshot(&rig.config));
+                assert_eq!(snapshot_dir_tree(&rig.config.join("update")), before_update);
                 assert_eq!(rig.count_audit("consume"), 1);
             }
             WorkerCase::MissingAttestation => {
@@ -1181,6 +1265,727 @@ pub(super) mod joined {
             WorkerCase::UnclaimedJob,
         ] {
             run_joined_public(case);
+        }
+    }
+
+    struct FakeEdgeServerState {
+        records: HashMap<String, (String, u64, String, bool, u64)>,
+        consume_calls: usize,
+        complete_calls: usize,
+    }
+
+    fn spawn_fake_edge_cas_server(
+        state: Arc<Mutex<FakeEdgeServerState>>,
+        workstation_id: &'static str,
+        bearer_secret: &'static str,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                let mut auth_header = String::new();
+                let mut ws_header = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(rest) = lower.strip_prefix("content-length:") {
+                        content_len = rest.trim().parse().unwrap_or(0);
+                    } else if let Some((_, v)) = line.split_once(':') {
+                        if lower.starts_with("authorization:") {
+                            auth_header = v.trim().to_owned();
+                        } else if lower.starts_with("x-herdr-workstation:") {
+                            ws_header = v.trim().to_owned();
+                        }
+                    }
+                }
+                let mut body_buf = vec![0u8; content_len];
+                if content_len > 0 {
+                    std::io::Read::read_exact(&mut reader, &mut body_buf).unwrap();
+                }
+                let req: Value = serde_json::from_slice(&body_buf).unwrap();
+                let (status, payload) = {
+                    let mut guard = state.lock().unwrap();
+                    if auth_header != format!("Bearer {bearer_secret}")
+                        || ws_header != workstation_id
+                    {
+                        (401, json!({"ok": false, "code": "link_auth_failed"}))
+                    } else if !request_line.starts_with("POST /devices/upgrade-bridge/consume ") {
+                        (404, json!({"ok": false, "code": "not_found"}))
+                    } else {
+                        let attempt_id = req["attempt_id"].as_str().unwrap().to_owned();
+                        let instance = req["instance"].as_str().unwrap().to_owned();
+                        let epoch = req["epoch"].as_u64().unwrap();
+                        let pair_digest = req["pair_digest"].as_str().unwrap().to_owned();
+                        let phase = req["phase"].as_str().unwrap_or("consume");
+                        if phase == "consume" {
+                            guard.consume_calls += 1;
+                            if let Some(existing) = guard.records.get(&instance).cloned() {
+                                if epoch > existing.1 {
+                                    let serial = existing.4 + 1;
+                                    guard.records.insert(
+                                        instance.clone(),
+                                        (
+                                            attempt_id.clone(),
+                                            epoch,
+                                            pair_digest.clone(),
+                                            false,
+                                            serial,
+                                        ),
+                                    );
+                                    (
+                                        200,
+                                        json!({
+                                            "ok": true,
+                                            "outcome": "granted",
+                                            "idempotent_replay": false,
+                                            "serial": serial,
+                                            "attempt_id": attempt_id,
+                                            "instance": instance,
+                                            "epoch": epoch,
+                                            "pair_digest": pair_digest,
+                                        }),
+                                    )
+                                } else if epoch < existing.1 {
+                                    (
+                                        409,
+                                        json!({
+                                            "ok": false,
+                                            "outcome": "stale",
+                                            "code": "upgrade_bridge_stale",
+                                            "current_epoch": existing.1,
+                                            "instance": instance,
+                                        }),
+                                    )
+                                } else if !existing.3
+                                    && existing.0 == attempt_id
+                                    && existing.2 == pair_digest
+                                {
+                                    (
+                                        200,
+                                        json!({
+                                            "ok": true,
+                                            "outcome": "granted",
+                                            "idempotent_replay": true,
+                                            "serial": existing.4,
+                                            "attempt_id": attempt_id,
+                                            "instance": instance,
+                                            "epoch": epoch,
+                                            "pair_digest": pair_digest,
+                                        }),
+                                    )
+                                } else {
+                                    (
+                                        409,
+                                        json!({
+                                            "ok": false,
+                                            "outcome": "spent",
+                                            "code": "upgrade_bridge_spent",
+                                            "serial": existing.4,
+                                            "attempt_id": existing.0,
+                                            "instance": instance,
+                                            "epoch": existing.1,
+                                        }),
+                                    )
+                                }
+                            } else {
+                                guard.records.insert(
+                                    instance.clone(),
+                                    (attempt_id.clone(), epoch, pair_digest.clone(), false, 1),
+                                );
+                                (
+                                    200,
+                                    json!({
+                                        "ok": true,
+                                        "outcome": "granted",
+                                        "idempotent_replay": false,
+                                        "serial": 1,
+                                        "attempt_id": attempt_id,
+                                        "instance": instance,
+                                        "epoch": epoch,
+                                        "pair_digest": pair_digest,
+                                    }),
+                                )
+                            }
+                        } else {
+                            guard.complete_calls += 1;
+                            let existing = guard.records.get(&instance).cloned().unwrap();
+                            guard.records.insert(
+                                instance.clone(),
+                                (existing.0, existing.1, existing.2, true, existing.4),
+                            );
+                            (
+                                200,
+                                json!({
+                                    "ok": true,
+                                    "outcome": "spent",
+                                    "idempotent_replay": false,
+                                    "serial": existing.4,
+                                }),
+                            )
+                        }
+                    }
+                };
+                let body = serde_json::to_vec(&payload).unwrap();
+                let mut stream = reader.into_inner();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    struct EdgeProofSource {
+        job_id: String,
+        instance: String,
+        gen_a: String,
+        gen_b: String,
+        config: PathBuf,
+        source_manifest: Vec<u8>,
+        target_manifest: Vec<u8>,
+        qualification: Vec<u8>,
+        cas_client: EdgeCasClient,
+        crash_before_choose: AtomicBool,
+    }
+
+    impl EdgeProofSource {
+        fn new(rig: &JoinedRig, cas_client: EdgeCasClient, crash_before_choose: bool) -> Self {
+            let s = test_manifest("1.4.1", STOCK_COMMIT, SOURCE_BYTES);
+            let mut t = test_manifest("1.5.0", &"b".repeat(40), TARGET_BYTES);
+            let q = json!({
+                "profile": "stock-1.4.1-split-v1",
+                "platform": PLATFORM,
+                "source_sha256": sha256_bytes(SOURCE_BYTES),
+                "target_sha256": sha256_bytes(TARGET_BYTES),
+                "state_schema": crate::state_store::SCHEMA_VERSION,
+                "control_hash": crate::contract::identity().unwrap().hash,
+                "data": "bidirectional-same-store-no-rewind",
+                "auth": "existing-broker-identity-no-prompt",
+                "layout": "split-candidate-no-host-migration",
+                "link": "preserve-existing-owner-and-credentials"
+            });
+            let q_bytes = serde_json::to_vec(&q).unwrap();
+            t["legacy_compatible_pairs"] = json!([{
+                "platform": PLATFORM,
+                "source_commit": STOCK_COMMIT,
+                "source_sha256": sha256_bytes(SOURCE_BYTES),
+                "target_sha256": sha256_bytes(TARGET_BYTES),
+                "qualification_sha256": sha256_bytes(&q_bytes)
+            }]);
+            Self {
+                job_id: rig.job_id.clone(),
+                instance: "joined-test".to_owned(),
+                gen_a: rig.gen_a.clone(),
+                gen_b: rig.gen_b.clone(),
+                config: rig.config.clone(),
+                source_manifest: serde_json::to_vec(&s).unwrap(),
+                target_manifest: serde_json::to_vec(&t).unwrap(),
+                qualification: q_bytes,
+                cas_client,
+                crash_before_choose: AtomicBool::new(crash_before_choose),
+            }
+        }
+    }
+
+    struct EdgeTx<'a> {
+        client: &'a EdgeCasClient,
+        req: EdgeCasRequest,
+        runtime_dir: PathBuf,
+        target_target: PathBuf,
+        crash_before_choose: bool,
+    }
+
+    impl<'a> LayoutTransaction for EdgeTx<'a> {
+        fn choose(&self) -> Result<Choice, String> {
+            if self.crash_before_choose {
+                return Err("simulated_crash_between_consume_and_choose".to_owned());
+            }
+            let next = self.runtime_dir.join(".next-edge-cas");
+            let _ = fs::remove_file(&next);
+            symlink(&self.target_target, &next).map_err(|e| e.to_string())?;
+            fs::rename(&next, self.runtime_dir.join("current")).map_err(|e| e.to_string())?;
+            Ok(Choice::DurablePendingOwner)
+        }
+        fn complete(&self) -> Result<(), String> {
+            self.client.complete(&self.req)
+        }
+        fn restore_program_selection(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl ProofSource for EdgeProofSource {
+        fn claimed_job(&self) -> &str {
+            &self.job_id
+        }
+        fn verify(
+            &self,
+            paths: &crate::paths::RuntimePaths,
+            job: &crate::updater_store::UpdateJobRecord,
+        ) -> Result<VerifiedProofSummary, Refusal> {
+            let cfg_file = File::open(&paths.config_dir).map_err(|_| Refusal::LocalIdentity)?;
+            let store_file = File::open(paths.config_dir.join("state.db"))
+                .map_err(|_| Refusal::LocalIdentity)?;
+            let installed_path = paths
+                .config_dir
+                .join("runtime/generations")
+                .join(&self.gen_a)
+                .join("herdr-mcp");
+            let installed_file = File::open(&installed_path).map_err(|_| Refusal::LocalIdentity)?;
+            let staged_file = File::open(&job.binary_path).map_err(|_| Refusal::LocalIdentity)?;
+            let live = LiveAttempt::for_test(
+                job.job_id.clone(),
+                self.instance.clone(),
+                paths.config_dir.clone(),
+                &cfg_file,
+                &store_file,
+                802,
+                sha256_bytes(SOURCE_BYTES),
+                File::open(&installed_path).map_err(|_| Refusal::LocalIdentity)?,
+                923,
+                sha256_bytes(TARGET_BYTES),
+                File::open(&job.binary_path).map_err(|_| Refusal::LocalIdentity)?,
+                crate::service_manager::ServiceLayout::SplitCandidateV1,
+                self.gen_a.clone(),
+                12,
+            )?;
+            let active = ActiveAttempt::for_test(job.job_id.clone(), &cfg_file, 12)?;
+            let disk = OnDisk {
+                instance: &self.instance,
+                config_path: &paths.config_dir,
+                config: &cfg_file,
+                business_store: &store_file,
+                installed: &installed_file,
+                staged: &staged_file,
+                layout: crate::service_manager::ServiceLayout::SplitCandidateV1,
+                generation: &self.gen_a,
+            };
+            let verified = verify_after_sigstore_for_test(
+                &self.source_manifest,
+                &self.target_manifest,
+                &self.qualification,
+                Some(&live),
+                Some(&active),
+                &disk,
+                job,
+            )?;
+            Ok(verified.summary())
+        }
+        fn consume<'a>(
+            &'a self,
+            proof: &VerifiedProofSummary,
+        ) -> Result<Box<dyn LayoutTransaction + 'a>, String> {
+            let req = EdgeCasRequest {
+                attempt_id: proof.job_id().to_owned(),
+                instance: self.instance.clone(),
+                epoch: proof.epoch(),
+                pair_digest: proof.qualifier_sha256().to_owned(),
+            };
+            legacy_worker::evaluate_edge_cas_consume(&self.cas_client, &req)?;
+            Ok(Box::new(EdgeTx {
+                client: &self.cas_client,
+                req,
+                runtime_dir: self.config.join("runtime"),
+                target_target: PathBuf::from("generations").join(&self.gen_b),
+                crash_before_choose: self.crash_before_choose.load(Ordering::SeqCst),
+            }))
+        }
+    }
+
+    #[test]
+    fn legacy_worker_loopback_edge_cas_succeeds_parses_output_and_refuses_replay_as_spent() {
+        let _guard = crate::test_env::lock();
+        let rig = JoinedRig::new();
+        let state = Arc::new(Mutex::new(FakeEdgeServerState {
+            records: HashMap::new(),
+            consume_calls: 0,
+            complete_calls: 0,
+        }));
+        let origin = spawn_fake_edge_cas_server(
+            Arc::clone(&state),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "sec_edge_test_credential",
+        );
+        let client = EdgeCasClient::new(
+            Url::parse(&origin).unwrap(),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+            "sec_edge_test_credential".to_owned(),
+        )
+        .unwrap();
+        let source = Rc::new(EdgeProofSource::new(&rig, client, false));
+        let before_ledger = ledger_snapshot(&rig.config);
+        let before_update = snapshot_dir_tree(&rig.config.join("update"));
+
+        let (result, stdout) = capture_stdout(|| {
+            legacy_worker::with_lab(source.clone(), || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
+        });
+        assert_eq!(result.unwrap(), ExitCode::from(75));
+        let parsed = parse_bridge_json(&stdout);
+        assert_eq!(parsed["job"], rig.job_id);
+        assert_eq!(parsed["state"], "program_chosen_pending_new_owner");
+        assert_eq!(parsed["business_admitted"], false);
+        assert_eq!(
+            fs::read_link(rig.config.join("runtime/current")).unwrap(),
+            Path::new("generations").join(&rig.gen_b)
+        );
+        assert!(before_ledger == ledger_snapshot(&rig.config));
+        assert_eq!(snapshot_dir_tree(&rig.config.join("update")), before_update);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.consume_calls, 1);
+            assert_eq!(guard.complete_calls, 1);
+        }
+
+        // Restore current symlink back to source generation to prove Edge CAS itself rejects replay.
+        let restore_tmp = rig.config.join("runtime/.restore-a");
+        symlink(Path::new("generations").join(&rig.gen_a), &restore_tmp).unwrap();
+        fs::rename(&restore_tmp, rig.config.join("runtime/current")).unwrap();
+        let replay = legacy_worker::with_lab(source, || {
+            crate::run_public_argv(
+                ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                |_| Ok(()),
+            )
+        });
+        assert_eq!(replay.unwrap_err(), "legacy_bridge_refused:consume:spent");
+        assert_eq!(
+            fs::read_link(rig.config.join("runtime/current")).unwrap(),
+            Path::new("generations").join(&rig.gen_a)
+        );
+        assert_eq!(snapshot_dir_tree(&rig.config.join("update")), before_update);
+    }
+
+    #[test]
+    fn legacy_worker_edge_cas_crash_between_consume_and_choose_reenters_idempotently() {
+        let _guard = crate::test_env::lock();
+        let rig = JoinedRig::new();
+        let state = Arc::new(Mutex::new(FakeEdgeServerState {
+            records: HashMap::new(),
+            consume_calls: 0,
+            complete_calls: 0,
+        }));
+        let origin = spawn_fake_edge_cas_server(
+            Arc::clone(&state),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "sec_edge_test_credential",
+        );
+        let client = EdgeCasClient::new(
+            Url::parse(&origin).unwrap(),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+            "sec_edge_test_credential".to_owned(),
+        )
+        .unwrap();
+        let source = Rc::new(EdgeProofSource::new(&rig, client, true));
+        let before_update = snapshot_dir_tree(&rig.config.join("update"));
+        let before_ledger = ledger_snapshot(&rig.config);
+
+        // Attempt 1: consumes on Edge, crashes before choose() flips runtime/current.
+        let crashed = legacy_worker::with_lab(source.clone(), || {
+            crate::run_public_argv(
+                ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                |_| Ok(()),
+            )
+        });
+        assert_eq!(
+            crashed.unwrap_err(),
+            "legacy_bridge_refused:uncertain_commit:simulated_crash_between_consume_and_choose"
+        );
+        assert_eq!(
+            fs::read_link(rig.config.join("runtime/current")).unwrap(),
+            Path::new("generations").join(&rig.gen_a)
+        );
+        assert_eq!(state.lock().unwrap().complete_calls, 0);
+
+        // Attempt 2: re-enters with same job/epoch/pair; Edge grants idempotently (same serial=1),
+        // choose() switches current to target, and Edge transitions to completed.
+        source.crash_before_choose.store(false, Ordering::SeqCst);
+        let (reentry, stdout) = capture_stdout(|| {
+            legacy_worker::with_lab(source.clone(), || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
+        });
+        assert_eq!(reentry.unwrap(), ExitCode::from(75));
+        let parsed = parse_bridge_json(&stdout);
+        assert_eq!(parsed["job"], rig.job_id);
+        assert_eq!(parsed["state"], "program_chosen_pending_new_owner");
+        assert_eq!(parsed["business_admitted"], false);
+        assert_eq!(
+            fs::read_link(rig.config.join("runtime/current")).unwrap(),
+            Path::new("generations").join(&rig.gen_b)
+        );
+        assert!(before_ledger == ledger_snapshot(&rig.config));
+        assert_eq!(snapshot_dir_tree(&rig.config.join("update")), before_update);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.consume_calls, 2);
+            assert_eq!(guard.complete_calls, 1);
+            let rec = guard.records.get("joined-test").unwrap();
+            assert!(rec.3);
+            assert_eq!(rec.4, 1);
+        }
+
+        // Attempt 3: even if symlink is reverted, replay after completion gets spent.
+        let restore_tmp = rig.config.join("runtime/.restore-a2");
+        symlink(Path::new("generations").join(&rig.gen_a), &restore_tmp).unwrap();
+        fs::rename(&restore_tmp, rig.config.join("runtime/current")).unwrap();
+        let replay = legacy_worker::with_lab(source, || {
+            crate::run_public_argv(
+                ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                |_| Ok(()),
+            )
+        });
+        assert_eq!(replay.unwrap_err(), "legacy_bridge_refused:consume:spent");
+    }
+
+    fn setup_probeable_candidate(rig: &JoinedRig, extra_script: &str) -> (String, String) {
+        let c = crate::contract::identity().unwrap();
+        let schema = crate::state_store::SCHEMA_VERSION;
+        let payload = format!(
+            "#!/bin/sh\n[ \"$1\" = version ] || exit 41\n{extra_script}printf '%s\\n' 'herdr-mcp 1.5.0' 'contract epoch {} / {} tools' 'contract hash {}' 'state schema {schema}'\n",
+            c.epoch, c.tool_count, c.hash
+        );
+        let digest = sha256_bytes(payload.as_bytes());
+        let job_id = format!("upd-1000-200-{}", &digest[..8]);
+        let staged_bin = rig
+            .config
+            .join("update/jobs")
+            .join(&job_id)
+            .join("herdr-mcp-candidate");
+        fs::create_dir_all(staged_bin.parent().unwrap()).unwrap();
+        fs::write(&staged_bin, payload.as_bytes()).unwrap();
+        fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = crate::paths::RuntimePaths::discover().unwrap();
+        let store = UpdateStore::open(&paths).unwrap();
+        store
+            .update_update_job(&rig.job_id, "failed", Some("replaced by test"), None, 1001)
+            .unwrap();
+        store
+            .create_update_job(&crate::updater_store::UpdateJobRecord {
+                job_id: job_id.clone(),
+                version: "1.5.0".into(),
+                target: PLATFORM.into(),
+                asset_name: format!("herdr-mcp-1.5.0-{PLATFORM}"),
+                sha256: digest.clone(),
+                binary_path: staged_bin.to_string_lossy().into_owned(),
+                state_schema_source: schema,
+                state_schema_target: schema,
+                state: "queued".into(),
+                detail: Some("verified candidate staged".into()),
+                worker_pid: None,
+                created_at: 1002,
+                updated_at: 1002,
+            })
+            .unwrap();
+        (job_id, digest)
+    }
+
+    fn build_target_manifest_bytes(target_sha: &str, legacy_pairs: Option<Value>) -> Vec<u8> {
+        let c = crate::contract::identity().unwrap();
+        let name = format!("herdr-mcp-1.5.0-{PLATFORM}");
+        let mut manifest = json!({
+            "schema_version": crate::release_trust::MANIFEST_SCHEMA_VERSION,
+            "product": "herdr-mcp",
+            "state_schema": crate::state_store::SCHEMA_VERSION,
+            "version": "1.5.0",
+            "tag": "v1.5.0",
+            "release_identity": {
+                "tag": "v1.5.0",
+                "source_commit": "b".repeat(40),
+                "source_ref": "refs/tags/v1.5.0"
+            },
+            "repository_identity": {
+                "repository": crate::release_trust::RELEASE_REPOSITORY,
+                "repository_id": crate::release_trust::RELEASE_REPOSITORY_ID
+            },
+            "provenance": {
+                "predicate_type": crate::release_trust::SLSA_PROVENANCE_V1,
+                "attestation": crate::release_trust::GITHUB_ARTIFACT_ATTESTATION,
+                "bundle_media_type": crate::release_trust::SIGSTORE_BUNDLE_V03,
+                "workflow": crate::release_trust::RELEASE_WORKFLOW,
+                "workflow_name": crate::release_trust::RELEASE_WORKFLOW_NAME,
+                "issuer": crate::release_trust::RELEASE_ISSUER,
+                "runner_environment": crate::release_trust::RELEASE_RUNNER_ENVIRONMENT
+            },
+            "contract": { "epoch": c.epoch, "hash": c.hash, "tool_count": c.tool_count },
+            "assets": [{
+                "name": name,
+                "target": PLATFORM,
+                "size": 100,
+                "sha256": target_sha,
+                "url": format!("https://github.com/{}/releases/download/v1.5.0/{name}", crate::release_trust::RELEASE_REPOSITORY)
+            }]
+        });
+        if let Some(pairs) = legacy_pairs {
+            manifest["legacy_compatible_pairs"] = pairs;
+        }
+        serde_json::to_vec(&manifest).unwrap()
+    }
+
+    #[test]
+    fn legacy_worker_no_declaration_split_job_keeps_baseline_generic_install_route() {
+        let _guard = crate::test_env::lock();
+        let rig = JoinedRig::new();
+        let (job_id, target_sha) = setup_probeable_candidate(&rig, "");
+        let manifest_bytes = build_target_manifest_bytes(&target_sha, None);
+        let verified = verified_target_manifest_after_sigstore_for_test(
+            &manifest_bytes,
+            "v1.5.0",
+            &target_sha,
+        )
+        .unwrap();
+        crate::updater::stop_before_worker_install_for_test();
+        let err = legacy_worker::with_verified_target_manifest(verified, || {
+            crate::run_public_argv(
+                ["update", "worker", "--job", &job_id].map(str::to_owned),
+                |_| Ok(()),
+            )
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "stopped before selected worker install: GenericInstall { layout: Some(SplitCandidateV1) }"
+        );
+    }
+
+    #[test]
+    fn legacy_worker_declared_bridge_missing_proof_refused_independently_of_layout() {
+        let _guard = crate::test_env::lock();
+        for remove_plist in [false, true] {
+            let rig = JoinedRig::new();
+            if remove_plist {
+                // Non-split / missing plist layout still takes bridge refusal when manifest declares it!
+                fs::remove_file(&rig.plist).unwrap();
+            }
+            let (job_id, target_sha) = setup_probeable_candidate(&rig, "");
+            let manifest_bytes = build_target_manifest_bytes(
+                &target_sha,
+                Some(json!([{
+                    "platform": PLATFORM,
+                    "source_commit": STOCK_COMMIT,
+                    "source_sha256": sha256_bytes(SOURCE_BYTES),
+                    "target_sha256": target_sha,
+                    "qualification_sha256": sha256_bytes(b"q")
+                }])),
+            );
+            let verified = verified_target_manifest_after_sigstore_for_test(
+                &manifest_bytes,
+                "v1.5.0",
+                &target_sha,
+            )
+            .unwrap();
+            let before_update = snapshot_dir_tree(&rig.config.join("update"));
+            let err = legacy_worker::with_verified_target_manifest(verified, || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
+            .unwrap_err();
+            assert_eq!(err, "legacy_bridge_refused:unknown_owner");
+            assert_eq!(snapshot_dir_tree(&rig.config.join("update")), before_update);
+        }
+    }
+
+    #[test]
+    fn legacy_worker_locked_second_check_writes_terminal_failed_state_and_enforces_lease() {
+        let _guard = crate::test_env::lock();
+        // Case A: Held ServiceMutationLease blocks worker before activation and records failed job state.
+        {
+            let rig = JoinedRig::new();
+            let (job_id, target_sha) = setup_probeable_candidate(&rig, "");
+            let manifest_bytes = build_target_manifest_bytes(&target_sha, None);
+            let verified = verified_target_manifest_after_sigstore_for_test(
+                &manifest_bytes,
+                "v1.5.0",
+                &target_sha,
+            )
+            .unwrap();
+            let _held_lease =
+                crate::service_manager::ServiceMutationLease::acquire(&rig.config).unwrap();
+            let err = legacy_worker::with_verified_target_manifest(verified, || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
+            .unwrap_err();
+            assert!(
+                err.contains("another service mutation is in progress"),
+                "{err}"
+            );
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let final_job = UpdateStore::read_existing_job(&paths, &job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(final_job.state, "failed");
+        }
+
+        // Case B: Installed binary swapped between pre-check and locked second check to a declared
+        // bridge binary -> caught under ServiceMutationLease and persisted as failed job state.
+        {
+            let rig = JoinedRig::new();
+            let swapped_bytes = b"swapped-declared-source-binary";
+            let installed_bin = rig
+                .config
+                .join("runtime/generations")
+                .join(&rig.gen_a)
+                .join("herdr-mcp");
+            let swap_script = format!(
+                "printf '%s' 'swapped-declared-source-binary' > '{}'\n",
+                installed_bin.display()
+            );
+            let (job_id, target_sha) = setup_probeable_candidate(&rig, &swap_script);
+            let manifest_bytes = build_target_manifest_bytes(
+                &target_sha,
+                Some(json!([{
+                    "platform": PLATFORM,
+                    "source_commit": STOCK_COMMIT,
+                    "source_sha256": sha256_bytes(swapped_bytes),
+                    "target_sha256": target_sha,
+                    "qualification_sha256": sha256_bytes(b"q")
+                }])),
+            );
+            let verified = verified_target_manifest_after_sigstore_for_test(
+                &manifest_bytes,
+                "v1.5.0",
+                &target_sha,
+            )
+            .unwrap();
+            let err = legacy_worker::with_verified_target_manifest(verified, || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
+            .unwrap_err();
+            assert_eq!(err, "legacy_bridge_refused:declaration_changed_under_lock");
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let final_job = UpdateStore::read_existing_job(&paths, &job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(final_job.state, "failed");
         }
     }
 }
