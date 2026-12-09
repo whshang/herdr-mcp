@@ -1,0 +1,70 @@
+//! Read-only intent at the front door, not an admission/maintenance capability.
+use std::path::Path;
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum LifecycleRequest<'a> {
+    Worker { job_id: &'a str },
+    DirectInstall { override_payload: Option<&'a Path> },
+    DirectRollback,
+    CleanupOnly,
+    ObserveOnly,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+#[must_use]
+pub(crate) enum LifecycleIntent {
+    FreshOnDisk {
+        target_sha256: String,
+    },
+    NoTransition(NoTransition),
+    RequiresOffline {
+        source_sha256: String,
+        target_sha256: String,
+    },
+    Unknown(&'static str),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum NoTransition {
+    ObserveOnly,
+    TerminalCleanup {
+        transaction: String,
+        generation: String,
+    },
+}
+
+#[cfg(target_os = "macos")]
+impl LifecycleRequest<'_> {
+    /// Same discovery used by the lifecycle; reading variables never grants a maintenance capability.
+    #[allow(dead_code)] // Deliberately not an admission decision.
+    pub(crate) fn project(self) -> LifecycleIntent {
+        let Ok(paths) = crate::paths::RuntimePaths::discover() else {
+            return LifecycleIntent::Unknown("cannot_resolve_runtime_paths");
+        };
+        let Some(home) = std::env::var_os("HOME") else {
+            return LifecycleIntent::Unknown("cannot_resolve_home");
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            return LifecycleIntent::Unknown("cannot_resolve_executing_payload");
+        };
+        let state = std::env::var_os("HERDR_MCP_STATE_DIR").map(std::path::PathBuf::from);
+        self.project_at(
+            Path::new(&home),
+            &paths.config_dir,
+            &paths.instance,
+            &exe,
+            state.as_deref(),
+        )
+    }
+
+    pub(crate) fn project_at(
+        self,
+        home: &Path,
+        config: &Path,
+        instance: &crate::instance::InstanceId,
+        executable: &Path,
+        caller_state: Option<&Path>,
+    ) -> LifecycleIntent {
+        super::macos::project_lifecycle(self, home, config, instance, executable, caller_state)
+    }
+}

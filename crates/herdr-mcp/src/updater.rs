@@ -3238,9 +3238,25 @@ fn activate_single_host_update(
 }
 
 fn worker(job_id: &str) -> Result<ExitCode, String> {
+    worker_before_mutation(job_id, |_| Ok(()))
+}
+
+pub(crate) fn worker_before_mutation(
+    job_id: &str,
+    observe: impl FnOnce(
+        crate::service_manager::lifecycle_probe::LifecycleRequest<'_>,
+    ) -> Result<(), String>,
+) -> Result<ExitCode, String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        if !valid_job_id(job_id) {
+            return Err("invalid update job id".to_owned());
+        }
+        observe(crate::service_manager::lifecycle_probe::LifecycleRequest::Worker { job_id })?;
+    }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = job_id;
+        let _ = (job_id, observe);
         Err(
             "native update worker is currently supported on macOS and Linux service managers"
                 .to_owned(),
@@ -3249,9 +3265,6 @@ fn worker(job_id: &str) -> Result<ExitCode, String> {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        if !valid_job_id(job_id) {
-            return Err("invalid update job id".to_owned());
-        }
         let paths = RuntimePaths::discover()?;
         let store = UpdateStore::open(&paths)?;
         let job = store

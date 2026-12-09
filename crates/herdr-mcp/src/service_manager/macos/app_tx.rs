@@ -1,6 +1,8 @@
 //! Transactional update, cutover, and rollback for the stable macOS
 //! `~/Applications/Herdr MCP.app` host bundle (`single_host_app_v1`).
 
+#[allow(dead_code)] // Isolated projection only; no lifecycle admission until proof exists.
+pub(in crate::service_manager) mod lifecycle_intent;
 use super::*;
 use crate::local_signing_identity::app_bundle::{
     APP_BUNDLE_IDENTIFIER, APP_BUNDLE_NAME, APP_EXECUTABLE_NAME, VerifiedAppBundle,

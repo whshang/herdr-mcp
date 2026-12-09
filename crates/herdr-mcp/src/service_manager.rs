@@ -936,5 +936,6 @@ mod post_commit_tests {
     }
 }
 
+pub(crate) mod lifecycle_probe;
 #[cfg(target_os = "macos")]
 mod macos;

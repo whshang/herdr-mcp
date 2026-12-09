@@ -690,3 +690,208 @@ fn legacy_scope_boundary_current_renderer_reuses_v141_markerless_shape() {
     assert!(!layout().unwrap().is_single_host());
     assert!(precheck_orphan_before_lease(&p.config_dir).is_ok());
 }
+
+#[test]
+fn lifecycle_intent_split_source_target_and_sidecars_are_real_evidence() {
+    use crate::service_manager::lifecycle_probe::{LifecycleIntent as I, LifecycleRequest as R};
+    let root = isolated_root("split-intent");
+    let _cleanup = RootCleanup(root.clone());
+    let p = ServicePaths::for_values(
+        InstanceId::parse("split-intent").unwrap(),
+        root.join("home"),
+        root.join("config"),
+        root.join("config/update/jobs/task-1234/target"),
+        root.join("orch"),
+        root.join("sock"),
+    );
+    fs::create_dir_all(&p.home).unwrap();
+    let project = |r| lifecycle_intent::project_in(&p, r);
+    assert!(matches!(
+        project(R::DirectInstall {
+            override_payload: Some(Path::new("/usr/bin/true"))
+        }),
+        I::FreshOnDisk { .. }
+    ));
+    fs::create_dir_all(&p.config_dir).unwrap();
+    fs::write(p.config_dir.join("state.db-wal"), b"sidecar only").unwrap();
+    assert!(matches!(
+        project(R::DirectInstall {
+            override_payload: None
+        }),
+        I::Unknown(_)
+    ));
+    fs::write(
+        p.config_dir.join("state.db"),
+        b"read-only classification must not open this DB",
+    )
+    .unwrap();
+    let old = b"old-runtime";
+    let new = b"new-runtime";
+    let source_sha = sha256_bytes(old);
+    let target_sha = sha256_bytes(new);
+    let generation = format!("rust-{}", &source_sha[..16]);
+    let g = p.generations_dir.join(&generation);
+    fs::create_dir_all(&g).unwrap();
+    fs::write(g.join("herdr-mcp"), old).unwrap();
+    symlink(
+        PathBuf::from("generations").join(&generation),
+        &p.current_link,
+    )
+    .unwrap();
+    fs::create_dir_all(p.plist.parent().unwrap()).unwrap();
+    let env = BTreeMap::from([
+        ("HERDR_MCP_SERVICE_IMPL".to_owned(), SERVICE_IMPL.to_owned()),
+        ("HERDR_MCP_RUNTIME_GENERATION".to_owned(), generation),
+    ]);
+    fs::write(
+        &p.plist,
+        encode_service_plist_for_layout(&p, &env, ServiceLayout::SplitCandidateV1).unwrap(),
+    )
+    .unwrap();
+    fs::create_dir_all(p.source_binary.parent().unwrap()).unwrap();
+    fs::write(&p.source_binary, new).unwrap();
+    let same_target = g.join("herdr-mcp");
+    let expected = I::RequiresOffline {
+        source_sha256: source_sha,
+        target_sha256: target_sha,
+    };
+    assert_eq!(
+        project(R::DirectInstall {
+            override_payload: None
+        }),
+        expected
+    );
+    assert_eq!(
+        project(R::Worker {
+            job_id: "task-1234"
+        }),
+        I::Unknown("worker_job_target_digest_not_yet_bound")
+    );
+    assert!(matches!(
+        project(R::Worker {
+            job_id: "task-1235"
+        }),
+        I::Unknown(_)
+    ));
+    assert!(matches!(project(R::DirectRollback), I::Unknown(_)));
+    assert!(matches!(
+        project(R::DirectInstall {
+            override_payload: Some(&same_target)
+        }),
+        I::Unknown("equal_payload_without_health_or_effective_noop")
+    ));
+    fs::write(g.join("herdr-mcp"), b"tampered").unwrap();
+    assert!(matches!(
+        project(R::DirectInstall {
+            override_payload: None
+        }),
+        I::Unknown("source_bytes_disagree_with_generation")
+    ));
+    assert_eq!(
+        fs::read(p.config_dir.join("state.db")).unwrap(),
+        b"read-only classification must not open this DB"
+    );
+    assert_eq!(
+        fs::read(p.config_dir.join("state.db-wal")).unwrap(),
+        b"sidecar only"
+    );
+    assert!(!p.config_dir.join("state.db-shm").exists());
+}
+
+#[test]
+fn lifecycle_intent_terminal_proof_is_tied_to_action_and_actual_active_bytes() {
+    use crate::service_manager::lifecycle_probe::{
+        LifecycleIntent as I, LifecycleRequest as R, NoTransition as N,
+    };
+    let s = seed_crashed_update("intent-terminal", AppBundleRenameStage::Committed, true);
+    let p = &s.env.paths;
+    assert!(matches!(
+        lifecycle_intent::project_in(p, R::CleanupOnly),
+        I::Unknown(_)
+    ));
+    s.fresh_ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::TerminalBeforePointer);
+    let _ =
+        recover_unfinished_app_transaction_if_needed(p, &s.env.lease, &s.fresh_ops).unwrap_err();
+    let before = snapshot_ledger_bytes(&p.config_dir);
+    assert!(matches!(
+        lifecycle_intent::project_in(p, R::CleanupOnly),
+        I::NoTransition(N::TerminalCleanup { .. })
+    ));
+    assert!(matches!(
+        lifecycle_intent::project_in(p, R::DirectRollback),
+        I::Unknown(_)
+    ));
+    let old = fs::read(&p.plist).unwrap();
+    let mut edited = old.clone();
+    edited.push(b'\n');
+    fs::write(&p.plist, edited).unwrap();
+    assert!(matches!(
+        lifecycle_intent::project_in(p, R::CleanupOnly),
+        I::Unknown(_)
+    ));
+    assert!(before == snapshot_ledger_bytes(&p.config_dir));
+}
+
+#[test]
+fn lifecycle_intent_nondefault_root_preserves_bytes_modes_and_sidecar_absence() {
+    use crate::service_manager::lifecycle_probe::{LifecycleIntent as I, LifecycleRequest as R};
+    use std::os::unix::fs::PermissionsExt;
+    let root = isolated_root("intent-split-roots");
+    let _cleanup = RootCleanup(root.clone());
+    let p = ServicePaths::for_values(
+        InstanceId::parse("split-roots").unwrap(),
+        root.join("home"),
+        root.join("config"),
+        PathBuf::from("/usr/bin/true"),
+        PathBuf::from("/usr/bin/true"),
+        root.join("sock"),
+    );
+    fs::create_dir_all(&p.home).unwrap();
+    let alt = root.join("elsewhere");
+    fs::create_dir_all(&alt).unwrap();
+    let wal = alt.join("state.db-wal");
+    fs::write(&wal, b"original wal bytes").unwrap();
+    fs::set_permissions(&wal, fs::Permissions::from_mode(0o640)).unwrap();
+    let req = R::DirectInstall {
+        override_payload: None,
+    };
+    let inspect = |a: &Path| lifecycle_intent::project_with_root(&p, req, Some(a));
+    let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+    let alt_mode = mode(&alt);
+    assert_eq!(
+        inspect(&alt),
+        I::Unknown("another_state_root_contains_ledger_or_sidecar")
+    );
+    assert!(!alt.join("state.db").exists() && !p.plist.exists() && !p.config_dir.exists());
+    let db = alt.join("state.db");
+    fs::write(&db, b"old standalone ledger").unwrap();
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o440)).unwrap();
+    assert_eq!(
+        inspect(&alt),
+        I::Unknown("another_state_root_contains_ledger_or_sidecar")
+    );
+    assert!(matches!(inspect(Path::new("relative-root")), I::Unknown(_)));
+    // ENOTDIR, independent of CI UID: an untraversable path is not absence.
+    assert!(matches!(inspect(&db.join("bad-parent")), I::Unknown(_)));
+    assert!(matches!(inspect(&root.join("unknown-root")), I::Unknown(_)));
+    assert_eq!(fs::read(&db).unwrap(), b"old standalone ledger");
+    assert_eq!(fs::read(&wal).unwrap(), b"original wal bytes");
+    assert_eq!(
+        (mode(&db), mode(&wal), mode(&alt)),
+        (0o440, 0o640, alt_mode)
+    );
+    assert!(!alt.join("state.db-shm").exists() && !alt.join("state.db-journal").exists());
+    assert!(!p.config_dir.exists() && !p.plist.exists());
+    assert!(matches!(
+        lifecycle_intent::project_with_root(&p, req, None),
+        I::FreshOnDisk { .. }
+    ));
+    fs::create_dir_all(&p.applications_dir).unwrap();
+    let leftover = sibling_backup_path(&p, "aptx-old-evidence-123");
+    fs::create_dir(&leftover).unwrap();
+    assert!(matches!(
+        lifecycle_intent::project_with_root(&p, req, None),
+        I::Unknown(_)
+    ));
+    assert!(leftover.is_dir());
+}

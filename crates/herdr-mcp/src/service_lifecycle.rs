@@ -193,11 +193,33 @@ fn run_install_command_inner(
     herdr_readiness: HerdrReadinessPolicy,
     sidecars: PostCommitSidecarPolicy,
 ) -> Result<ExitCode, String> {
+    install_before_mutation(adopt_node, language, herdr_readiness, sidecars, |_| Ok(()))
+}
+
+fn install_before_mutation(
+    adopt_node: bool,
+    language: Locale,
+    herdr_readiness: HerdrReadinessPolicy,
+    sidecars: PostCommitSidecarPolicy,
+    observe: impl FnOnce(service_manager::lifecycle_probe::LifecycleRequest<'_>) -> Result<(), String>,
+) -> Result<ExitCode, String> {
     #[cfg(target_os = "macos")]
-    if caller_is_gui_domain_worker()
-        && let Some(payload) =
-            std::env::var_os(GUI_WORKER_PAYLOAD_ENV).filter(|value| !value.is_empty())
-    {
+    let explicit = if caller_is_gui_domain_worker() {
+        std::env::var_os(GUI_WORKER_PAYLOAD_ENV)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "macos"))]
+    let explicit: Option<std::path::PathBuf> = None;
+    observe(
+        service_manager::lifecycle_probe::LifecycleRequest::DirectInstall {
+            override_payload: explicit.as_deref(),
+        },
+    )?;
+    #[cfg(target_os = "macos")]
+    if let Some(payload) = explicit {
         return run_install_from_payload(adopt_node, Path::new(&payload));
     }
 
@@ -597,6 +619,13 @@ fn run_rollback() -> Result<ExitCode, String> {
 }
 
 fn run_rollback_inner() -> Result<ExitCode, String> {
+    rollback_before_mutation(|_| Ok(()))
+}
+
+fn rollback_before_mutation(
+    observe: impl FnOnce(service_manager::lifecycle_probe::LifecycleRequest<'_>) -> Result<(), String>,
+) -> Result<ExitCode, String> {
+    observe(service_manager::lifecycle_probe::LifecycleRequest::DirectRollback)?;
     refuse_sidecar_mutation_inside_managed_exec()?;
     // #930 (P2-8): route macOS non-GUI SSH `service rollback` through the
     // same one-shot gui/<uid> worker as install (fail closed with
@@ -1956,4 +1985,57 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn lifecycle_intent_real_worker_install_rollback_stop_before_any_mutation() {
+    use crate::service_manager::lifecycle_probe::{LifecycleIntent as I, LifecycleRequest as R};
+    let root = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("h3-no-effects-{}", std::process::id()));
+    assert!(!root.exists());
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    let instance = crate::instance::InstanceId::parse("intent-outer").unwrap();
+    let config = root.join("config");
+    let project = |r: R<'_>| {
+        r.project_at(
+            &root.join("home"),
+            &config,
+            &instance,
+            Path::new("/usr/bin/true"),
+            None,
+        )
+    };
+    let stop = || Err("read-only probe finished".to_owned());
+    let worker = crate::updater::worker_before_mutation("valid-job-123", |r| {
+        assert!(matches!(r, R::Worker { .. }));
+        assert!(matches!(project(r), I::Unknown(_)));
+        stop()
+    });
+    assert_eq!(worker.unwrap_err(), "read-only probe finished");
+    let install = install_before_mutation(
+        false,
+        Locale::En,
+        HerdrReadinessPolicy::Required,
+        PostCommitSidecarPolicy::Required,
+        |r| {
+            assert!(matches!(r, R::DirectInstall { .. }));
+            assert!(matches!(project(r), I::FreshOnDisk { .. }));
+            stop()
+        },
+    );
+    assert_eq!(install.unwrap_err(), "read-only probe finished");
+    let rollback = rollback_before_mutation(|r| {
+        assert_eq!(r, R::DirectRollback);
+        assert!(matches!(project(r), I::Unknown(_)));
+        stop()
+    });
+    assert_eq!(rollback.unwrap_err(), "read-only probe finished");
+    assert!(
+        !config.exists(),
+        "metadata probes must not create directories or databases"
+    );
+    std::fs::remove_dir(root.join("home")).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
