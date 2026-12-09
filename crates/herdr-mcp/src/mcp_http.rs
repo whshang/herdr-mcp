@@ -353,16 +353,20 @@ fn candidate_workers(
     state_store: &Arc<Mutex<StateStore>>,
     exec_state_dir: &std::path::Path,
     admitted_core_socket: Option<std::path::PathBuf>,
+    admitted_exec: Option<ExecRegistry>,
 ) -> Result<(Arc<EventCache>, ExecRegistry, PromptRegistry), String> {
     let cache = Arc::new(if plan.tui_event_cache {
         EventCache::start(client.clone())
     } else {
         EventCache::detached()
     });
-    let exec = ExecRegistry::new_with_client(
-        exec_state_dir.to_path_buf(),
-        plan.tui_exec_client.then(|| client.clone()),
-    )?;
+    let exec = match admitted_exec {
+        Some(exec) => exec,
+        None => ExecRegistry::new_with_client(
+            exec_state_dir.to_path_buf(),
+            plan.tui_exec_client.then(|| client.clone()),
+        )?,
+    };
     let has_core_socket = admitted_core_socket.is_some();
     let prompt = if plan.tui_prompt_tracker {
         PromptRegistry::with_runtime_and_core_socket(
@@ -416,7 +420,7 @@ pub(crate) async fn prepare_candidate_server(
     host_status: Option<Arc<RwLock<crate::host::HostRuntimeStatus>>>,
 ) -> Result<PreparedCandidateServer, String> {
     prepare_candidate_server_with_store(port, runtime_backend, host_status, |dir| {
-        StateStore::open_in_dir(dir, "state")
+        StateStore::open_in_dir(dir, "state").map(|store| (store, None))
     })
     .await
 }
@@ -428,8 +432,20 @@ pub(crate) async fn prepare_admitted_compat_candidate(
     runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
     proof: &crate::state_store::bridge_open::BridgeStoreWitness,
 ) -> Result<PreparedCandidateServer, String> {
+    if runtime_backend.backend != crate::runtime_adapter::RuntimeBackend::None
+        || runtime_backend.herdr_core_socket.is_some()
+    {
+        return Err("bridge backend workers not qualified".into());
+    }
     prepare_candidate_server_with_store(port, runtime_backend, None, |dir| {
-        crate::state_store::bridge_open::open_existing_for_admitted_bridge(dir, proof)
+        let (store, exec) = crate::state_store::bridge_open::open_compat_startup_pair(dir, proof)?;
+        Ok((
+            store,
+            Some(ExecRegistry::from_empty_admitted_bridge(
+                dir.to_owned(),
+                exec,
+            )),
+        ))
     })
     .await
 }
@@ -438,7 +454,7 @@ async fn prepare_candidate_server_with_store(
     port: u16,
     runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
     host_status: Option<Arc<RwLock<crate::host::HostRuntimeStatus>>>,
-    open_store: impl FnOnce(&std::path::Path) -> Result<StateStore, String>,
+    open_store: impl FnOnce(&std::path::Path) -> Result<(StateStore, Option<ExecRegistry>), String>,
 ) -> Result<PreparedCandidateServer, String> {
     let token = env::var("HERDR_MCP_TOKEN")
         .ok()
@@ -473,7 +489,8 @@ async fn prepare_candidate_server_with_store(
     if host_status.is_none() {
         crate::service_manager::precheck_standalone_candidate(&paths.config_dir, &exec_state_dir)?;
     }
-    let state_store = Arc::new(Mutex::new(open_store(&exec_state_dir)?));
+    let (store, admitted_exec) = open_store(&exec_state_dir)?;
+    let state_store = Arc::new(Mutex::new(store));
     runtime_started_at_ms();
     let (cache, exec, prompt) = candidate_workers(
         worker_plan,
@@ -481,6 +498,7 @@ async fn prepare_candidate_server_with_store(
         &state_store,
         &exec_state_dir,
         runtime_backend.herdr_core_socket.clone(),
+        admitted_exec,
     )?;
     let skill = SkillService::new();
     // Herdr is a recoverable local dependency. EventCache owns reconnect/backoff,
@@ -5145,6 +5163,7 @@ mod tests {
             &store,
             &root.join("exec-core"),
             None,
+            None,
         )
         .unwrap();
         std::thread::sleep(Duration::from_millis(400));
@@ -5165,6 +5184,7 @@ mod tests {
             &client,
             &store,
             &root.join("exec-tui"),
+            None,
             None,
         )
         .unwrap();

@@ -701,7 +701,37 @@ impl ExecRegistry {
             }
         }
 
-        Ok(Self {
+        Ok(Self::from_boot_state(
+            state_dir,
+            client,
+            state_store,
+            initial_sessions,
+            recovery,
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn from_empty_admitted_bridge(
+        state_dir: PathBuf,
+        store: crate::state_store::bridge_open::EmptyRecoveryStore,
+    ) -> Self {
+        Self::from_boot_state(
+            state_dir,
+            None,
+            store.into_store(),
+            HashMap::new(),
+            RecoveryResult::default(),
+        )
+    }
+
+    fn from_boot_state(
+        state_dir: PathBuf,
+        client: Option<HerdrClient>,
+        state_store: StateStore,
+        initial_sessions: HashMap<String, Arc<Session>>,
+        recovery: RecoveryResult,
+    ) -> Self {
+        Self {
             inner: Arc::new(RegistryInner {
                 state_dir,
                 sessions: Mutex::new(initial_sessions),
@@ -715,7 +745,7 @@ impl ExecRegistry {
                 #[cfg(test)]
                 persist_delay_ms: AtomicU64::new(0),
             }),
-        })
+        }
     }
 
     #[cfg(test)]

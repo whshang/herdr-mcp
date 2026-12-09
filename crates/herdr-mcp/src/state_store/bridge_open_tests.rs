@@ -23,7 +23,16 @@ mod bridge_open_cases {
             fs::create_dir(root.join("home")).unwrap();
             let dir = root.join("config");
             let mut store = StateStore::open_in_dir(&dir, "state").unwrap();
+            fs::create_dir(dir.join("exec-spools")).unwrap();
+            fs::set_permissions(dir.join("exec-spools"), fs::Permissions::from_mode(0o700))
+                .unwrap();
             match kind {
+                "exec" => {
+                    store.conn.execute("INSERT INTO exec_sessions(session_id,started_at,state) VALUES('retained',1,'closed')",[]).unwrap();
+                }
+                "spool" => {
+                    fs::write(dir.join("exec-spools/untouched.spool"), b"retain me").unwrap();
+                }
                 "old" => {
                     store
                         .conn
@@ -41,7 +50,7 @@ mod bridge_open_cases {
                     let (_, a) = observe_browser_session_url(
                         &mut store,
                         "chatgpt",
-                        "bridge-profile",
+                        "bridge-profile-isolated",
                         1,
                         "account-a",
                         url,
@@ -50,7 +59,7 @@ mod bridge_open_cases {
                     observe_browser_session_url(
                         &mut store,
                         "chatgpt",
-                        "bridge-profile",
+                        "bridge-profile-isolated",
                         2,
                         "account-b",
                         url,
@@ -177,6 +186,8 @@ mod bridge_open_cases {
             ("old", "numbered schema"),
             ("aux", "auxiliary/schema repair"),
             ("stale", "locator cleanup"),
+            ("exec", "exec recovery not qualified"),
+            ("spool", "empty existing exec spool"),
         ] {
             let rig = Rig::new(kind);
             let before = rig.files();
@@ -228,6 +239,30 @@ mod bridge_open_cases {
             fs::metadata(rig.dir.join("state.db")).unwrap().mode() & 0o777,
             0o640
         );
+    }
+    #[test]
+    fn bridge_store_ambiguous_live_wal_shm_and_rollback_journal_decline_without_recovery() {
+        for (suffix, message) in [
+            ("-wal", "incomplete WAL/SHM"),
+            ("-shm", "incomplete WAL/SHM"),
+            ("-journal", "hot/unknown sidecar"),
+        ] {
+            let rig = Rig::new("healthy");
+            assert!(
+                !rig.dir.join("state.db-wal").exists() && !rig.dir.join("state.db-shm").exists()
+            );
+            fs::write(
+                rig.dir.join(format!("state.db{suffix}")),
+                b"ambiguous isolated sidecar",
+            )
+            .unwrap();
+            let before = rig.files();
+            let proof = bridge_open::fixture_witness(&rig.dir, &rig.snapshot);
+            let error =
+                bridge_open::open_existing_for_admitted_bridge(&rig.dir, &proof).unwrap_err();
+            assert!(error.contains(message), "{suffix}: {error}");
+            assert!(before == rig.files());
+        }
     }
     #[test]
     fn bridge_store_never_treats_raw_live_db_or_unresolved_snapshot_wal_as_immutable() {

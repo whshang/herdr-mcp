@@ -78,19 +78,26 @@ impl BridgeStoreWitness {
         if &h[..16] != b"SQLite format 3\0" || h[18..20] != [2, 2] {
             return Err("bridge refuses a journal-mode transition".into());
         }
+        let mut present = 0;
         for suffix in ["-wal", "-shm", "-journal"] {
             let side = dir.join(format!("state.db{suffix}"));
             match std::fs::symlink_metadata(side) {
-                Ok(m) if m.is_file() && suffix != "-journal" => {}
+                Ok(m) if m.is_file() && suffix != "-journal" => {
+                    present += 1;
+                }
                 Ok(_) => return Err("bridge refuses a hot/unknown sidecar layout".into()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.to_string()),
             }
         }
+        if present == 1 {
+            return Err("bridge refuses incomplete WAL/SHM layout".into());
+        }
         Ok(path)
     }
     fn validate_detached(&self) -> Result<(), String> {
         let path = &self.snapshot;
+        let object = id(path)?;
         if path.canonicalize().map_err(|e| e.to_string())? != *path
             || path.starts_with(&self.dir)
             || id(path)? == self.db
@@ -124,24 +131,68 @@ impl BridgeStoreWitness {
         if schema_shape(&inspect)? != schema_shape(&expected.conn)? {
             return Err("bridge requires auxiliary/schema repair".into());
         }
+        let has_exec: bool = inspect
+            .query_row("SELECT EXISTS(SELECT 1 FROM exec_sessions)", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| e.to_string())?;
+        if has_exec {
+            return Err("bridge exec recovery not qualified".into());
+        }
         let stale: bool = inspect
             .query_row(HAS_STALE_BROWSER_SESSION_LOCATORS_SQL, [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         if stale {
             return Err("bridge requires locator cleanup".into());
         }
+        if id(path)? != object || digest(path)? != self.snapshot_sha {
+            return Err("detached snapshot changed during inspection".into());
+        }
         Ok(())
     }
 }
 // Actual normal StateStore backend, but no creating, migrating, pruning, journal-mode
 // PRAGMA or application reads against the live file before handing the open connection back.
+pub(crate) struct EmptyRecoveryStore(StateStore);
+impl EmptyRecoveryStore {
+    pub(crate) fn into_store(self) -> StateStore {
+        self.0
+    }
+}
+pub(crate) fn open_compat_startup_pair(
+    dir: &Path,
+    proof: &BridgeStoreWitness,
+) -> Result<(StateStore, EmptyRecoveryStore), String> {
+    proof.pin(dir)?;
+    proof.validate_detached()?;
+    let spool = dir.join("exec-spools");
+    let meta =
+        std::fs::symlink_metadata(&spool).map_err(|_| "bridge requires preexisting exec spool")?;
+    if !meta.is_dir()
+        || meta.mode() & 0o777 != 0o700
+        || std::fs::read_dir(&spool)
+            .map_err(|e| e.to_string())?
+            .next()
+            .is_some()
+    {
+        return Err("bridge requires empty existing exec spool".into());
+    }
+    Ok((
+        open_pinned(dir, proof)?,
+        EmptyRecoveryStore(open_pinned(dir, proof)?),
+    ))
+}
+#[cfg(test)]
 pub(crate) fn open_existing_for_admitted_bridge(
     dir: &Path,
     proof: &BridgeStoreWitness,
 ) -> Result<StateStore, String> {
-    let path = proof.pin(dir)?;
-    proof.validate_detached()?;
     proof.pin(dir)?;
+    proof.validate_detached()?;
+    open_pinned(dir, proof)
+}
+fn open_pinned(dir: &Path, proof: &BridgeStoreWitness) -> Result<StateStore, String> {
+    let path = proof.pin(dir)?;
     let conn = Connection::open_with_flags(
         &path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
