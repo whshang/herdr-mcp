@@ -3359,12 +3359,21 @@ fn admitted_tool_output(
             } else {
                 let clean = strip_lease_credential_fields(&arguments);
                 if is_none_backend {
-                    if let Some(refusal) = exec_tools::none_protected_root_refusal_for(
-                        "herdr_exec_start",
-                        &["root"],
-                        false,
-                        &clean,
-                    ) {
+                    if let Some(refusal) = if crate::tcc_auth::is_managed_host_tcc_active() {
+                        crate::tcc_auth::check_protected_root_exec_request_args(
+                            "herdr_exec_start",
+                            &["root"],
+                            false,
+                            &clean,
+                        )
+                    } else {
+                        exec_tools::none_protected_root_refusal_for(
+                            "herdr_exec_start",
+                            &["root"],
+                            false,
+                            &clean,
+                        )
+                    } {
                         refusal
                     } else {
                         match none_topology_for_context(context, "herdr_exec_start") {
@@ -3384,7 +3393,17 @@ fn admitted_tool_output(
                 } else {
                     match herdr_core {
                         Some(client) => {
-                            if let Some(refusal) = exec_tools::core_protected_root_refusal(&clean) {
+                            if let Some(refusal) = if crate::tcc_auth::is_managed_host_tcc_active()
+                            {
+                                crate::tcc_auth::check_protected_root_exec_request_args(
+                                    "herdr_exec_start",
+                                    &["root"],
+                                    false,
+                                    &clean,
+                                )
+                            } else {
+                                exec_tools::core_protected_root_refusal(&clean)
+                            } {
                                 refusal
                             } else {
                                 let core_snapshot =
@@ -3434,12 +3453,21 @@ fn admitted_tool_output(
         "herdr_exec" => {
             let clean = strip_lease_credential_fields(&arguments);
             if is_none_backend {
-                if let Some(refusal) = exec_tools::none_protected_root_refusal_for(
-                    "herdr_exec",
-                    &["project_root", "root", "cwd"],
-                    true,
-                    &clean,
-                ) {
+                if let Some(refusal) = if crate::tcc_auth::is_managed_host_tcc_active() {
+                    crate::tcc_auth::check_protected_root_exec_request_args(
+                        "herdr_exec",
+                        &["project_root", "root", "cwd"],
+                        true,
+                        &clean,
+                    )
+                } else {
+                    exec_tools::none_protected_root_refusal_for(
+                        "herdr_exec",
+                        &["project_root", "root", "cwd"],
+                        true,
+                        &clean,
+                    )
+                } {
                     refusal
                 } else if let Some(conflict) = check_mutating_tool_root_lease_with_snapshot(
                     context,
@@ -3468,7 +3496,16 @@ fn admitted_tool_output(
             } else {
                 match herdr_core {
                     Some(client) => {
-                        if let Some(refusal) = utility_exec::core_protected_root_refusal(&clean) {
+                        if let Some(refusal) = if crate::tcc_auth::is_managed_host_tcc_active() {
+                            crate::tcc_auth::check_protected_root_exec_request_args(
+                                "herdr_exec",
+                                &["project_root", "root", "cwd"],
+                                true,
+                                &clean,
+                            )
+                        } else {
+                            utility_exec::core_protected_root_refusal(&clean)
+                        } {
                             refusal
                         } else {
                             let core_snapshot =

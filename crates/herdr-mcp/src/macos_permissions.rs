@@ -136,7 +136,9 @@ pub(crate) fn enter_neutral_helper_cwd(neutral: &Path) -> Result<PathBuf, String
 /// delegate), because avoidance is what keeps a pending consent prompt from
 /// parking the control path.
 pub(crate) fn runtime_must_not_probe(path: &Path) -> bool {
-    is_protected_user_path_lexical(path) && !crate::tcc_broker::is_broker_child_process()
+    is_protected_user_path_lexical(path)
+        && !crate::tcc_broker::is_broker_child_process()
+        && !crate::tcc_auth::managed_host_protected_roots_ready_cached()
 }
 
 /// Outcome of a bounded real-path resolution.
@@ -636,19 +638,192 @@ pub struct BrokerSync {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionsCommand {
-    Status,
+    Status { json: bool },
+    Grant,
     Setup { upgrade_broker: bool },
     Verify,
 }
 
 pub fn run_cli(command: PermissionsCommand) -> Result<ExitCode, String> {
     match command {
-        PermissionsCommand::Status => {
-            print_status(&collect_status()?);
-            Ok(ExitCode::SUCCESS)
-        }
+        PermissionsCommand::Status { json } => run_status_cli(json),
+        PermissionsCommand::Grant => run_grant(),
         PermissionsCommand::Setup { upgrade_broker } => run_setup(upgrade_broker),
         PermissionsCommand::Verify => run_verify(),
+    }
+}
+
+fn read_runtime_port(paths: &crate::paths::RuntimePaths) -> u16 {
+    crate::config::Config::read_only_for_instance(&paths.config_file, &paths.instance)
+        .map(|(cfg, _)| cfg.runtime_port)
+        .unwrap_or_else(|_| crate::config::Config::default().runtime_port)
+}
+
+fn run_status_cli(json_output: bool) -> Result<ExitCode, String> {
+    let paths = crate::paths::RuntimePaths::discover()?;
+    let runtime_port = read_runtime_port(&paths);
+    let snapshot =
+        crate::tcc_auth::collect_managed_host_tcc_status(&paths.config_dir, runtime_port);
+    if json_output {
+        let rendered = serde_json::to_string_pretty(&snapshot)
+            .map_err(|error| format!("cannot serialize permissions status: {error}"))?;
+        println!("{rendered}");
+    } else {
+        let report = permission_report_from_snapshot(&paths.config_dir, &snapshot);
+        println!("status: {}", report.state.as_str());
+        println!("hint: {}", report.hint);
+        println!(
+            "authorization_state: {}",
+            snapshot.authorization_state.as_str()
+        );
+        println!("ready: {}", snapshot.ready);
+        println!("scope: {}", snapshot.scope);
+        println!("probe: {}", snapshot.probe);
+        if let Some(probed_at_ms) = snapshot.probed_at_ms {
+            println!("probed_at_ms: {probed_at_ms}");
+        }
+        if let Some(bundle_path) = snapshot.bundle_path.as_deref() {
+            println!("bundle_path: {bundle_path}");
+        }
+        if let Some(bundle_id) = snapshot.bundle_id.as_deref() {
+            println!("bundle_id: {bundle_id}");
+        }
+        if let Some(host_pid) = snapshot.host_pid {
+            println!("host_pid: {host_pid}");
+        }
+        if let Some(identity) = snapshot.code_identity.as_ref() {
+            println!("code_identity: {}", identity.summary());
+        }
+        if let Some(reason) = snapshot.reason.as_deref() {
+            println!("reason: {reason}");
+        }
+        if let Some(next_step) = snapshot.next_step.as_deref() {
+            println!("next_step: {next_step}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn permission_report_from_snapshot(
+    config_dir: &Path,
+    snapshot: &crate::tcc_auth::RuntimeTccAuthSnapshot,
+) -> PermissionReport {
+    let broker_path = tcc_broker::broker_path(config_dir);
+    let broker_installed = tcc_broker::status(&broker_path).is_some();
+    let update_available = broker_update_available(config_dir);
+    let state = match snapshot.authorization_state {
+        crate::single_host::TccAuthorizationState::Granted => {
+            #[cfg(any(target_os = "macos", test))]
+            {
+                PermissionState::Granted
+            }
+            #[cfg(not(any(target_os = "macos", test)))]
+            {
+                PermissionState::NotApplicable
+            }
+        }
+        crate::single_host::TccAuthorizationState::Required
+        | crate::single_host::TccAuthorizationState::PendingVerification
+        | crate::single_host::TccAuthorizationState::AuthorizationLost => {
+            #[cfg(any(target_os = "macos", test))]
+            {
+                if snapshot.probe == "denied" {
+                    PermissionState::Denied
+                } else if snapshot.probe == "timeout" {
+                    PermissionState::Timeout
+                } else {
+                    PermissionState::NeedsSetup
+                }
+            }
+            #[cfg(not(any(target_os = "macos", test)))]
+            {
+                PermissionState::NotApplicable
+            }
+        }
+        crate::single_host::TccAuthorizationState::Unknown => {
+            #[cfg(any(target_os = "macos", test))]
+            {
+                PermissionState::Unknown
+            }
+            #[cfg(not(any(target_os = "macos", test)))]
+            {
+                PermissionState::NotApplicable
+            }
+        }
+        crate::single_host::TccAuthorizationState::NotApplicable => {
+            #[cfg(not(target_os = "macos"))]
+            {
+                PermissionState::NotApplicable
+            }
+            #[cfg(target_os = "macos")]
+            {
+                PermissionState::Unknown
+            }
+        }
+    };
+    let probe: &'static str = match snapshot.probe.as_str() {
+        "ok" => "ok",
+        "host_verified" => "host_verified",
+        "denied" => "denied",
+        "timeout" => "timeout",
+        "pending_verification" => "pending_verification",
+        "foreign_signer" => "foreign_signer",
+        "host_unreachable" => "host_unreachable",
+        "not_applicable" => "not_applicable",
+        "probe_target_absent" => "probe_target_absent",
+        _ => "unknown",
+    };
+    let hint = {
+        #[cfg(not(any(target_os = "macos", test)))]
+        {
+            HINT_NOT_APPLICABLE.to_owned()
+        }
+        #[cfg(any(target_os = "macos", test))]
+        {
+            snapshot
+                .next_step
+                .clone()
+                .or_else(|| snapshot.reason.clone())
+                .unwrap_or_else(|| state.hint().to_owned())
+        }
+    };
+    PermissionReport {
+        state,
+        broker_installed,
+        broker_path,
+        broker_update_available: update_available,
+        probe,
+        hint,
+    }
+}
+
+pub(crate) fn documents_permission_from_snapshot(
+    snapshot: &crate::tcc_auth::RuntimeTccAuthSnapshot,
+) -> crate::macos_privacy::DocumentsPermission {
+    match snapshot.authorization_state {
+        crate::single_host::TccAuthorizationState::Granted => {
+            crate::macos_privacy::DocumentsPermission::Available
+        }
+        crate::single_host::TccAuthorizationState::Required
+        | crate::single_host::TccAuthorizationState::PendingVerification
+        | crate::single_host::TccAuthorizationState::AuthorizationLost => {
+            if snapshot.probe == "timeout" {
+                crate::macos_privacy::DocumentsPermission::TimedOut
+            } else {
+                crate::macos_privacy::DocumentsPermission::Unavailable
+            }
+        }
+        crate::single_host::TccAuthorizationState::Unknown => {
+            crate::macos_privacy::DocumentsPermission::ProbeFailed(
+                snapshot
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "host_tcc_unknown".to_owned()),
+            )
+        }
+        crate::single_host::TccAuthorizationState::NotApplicable => {
+            crate::macos_privacy::DocumentsPermission::NotApplicable
+        }
     }
 }
 
@@ -669,7 +844,216 @@ pub(crate) fn collect_status() -> Result<PermissionReport, String> {
 
     #[cfg(target_os = "macos")]
     {
-        collect_macos_status(false)
+        let paths = crate::paths::RuntimePaths::discover()?;
+        let runtime_port = read_runtime_port(&paths);
+        let snapshot =
+            crate::tcc_auth::collect_managed_host_tcc_status(&paths.config_dir, runtime_port);
+        Ok(permission_report_from_snapshot(
+            &paths.config_dir,
+            &snapshot,
+        ))
+    }
+}
+
+fn run_grant() -> Result<ExitCode, String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        println!("authorization_state: not_applicable");
+        println!("ready: false");
+        println!("scope: not_applicable");
+        println!("hint: {HINT_NOT_APPLICABLE}");
+        Ok(ExitCode::SUCCESS)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let paths = crate::paths::RuntimePaths::discover()?;
+        let runtime_port = read_runtime_port(&paths);
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "cannot determine user HOME directory".to_owned())?;
+        let bundle_path = crate::tcc_auth::managed_host_bundle_path(&home);
+        crate::tcc_auth::validate_launchservices_bundle_location(&bundle_path, &home)?;
+
+        let current =
+            crate::tcc_auth::collect_managed_host_tcc_status(&paths.config_dir, runtime_port);
+        if current.authorization_state == crate::single_host::TccAuthorizationState::Granted
+            && current.ready
+        {
+            println!("authorization_state: granted");
+            println!("ready: true");
+            println!("scope: {}", current.scope);
+            println!("bundle_path: {}", bundle_path.display());
+            println!(
+                "bundle_id: {}",
+                crate::macos_privacy::STABLE_CODE_IDENTIFIER
+            );
+            return Ok(ExitCode::SUCCESS);
+        }
+
+        let token = std::env::var("HERDR_MCP_TOKEN")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                crate::service_manager::doctor_runtime_token()
+                    .ok()
+                    .flatten()
+            });
+        let _ = crate::tcc_auth::record_pending_verification(&paths.config_dir);
+        if let Some(token) = token.as_deref() {
+            let _ = crate::tcc_auth::request_host_tcc_verify(runtime_port, token, "mark_pending");
+        }
+
+        let target_bin = crate::tcc_auth::active_runtime_binary_path(&paths.config_dir);
+        let identity = if target_bin.is_file() {
+            crate::tcc_auth::inspect_runtime_code_identity(&target_bin)
+        } else {
+            current
+                .code_identity
+                .clone()
+                .unwrap_or_else(crate::tcc_auth::RuntimeCodeIdentity::unverifiable)
+        };
+
+        println!("=== Herdr MCP Full Disk Access Grant ===");
+        println!(
+            "why: Full Disk Access allows the managed herdr-mcp host to read and run commands in macOS protected folders (Documents, Desktop, Downloads)."
+        );
+        println!(
+            "scope_note: Shell commands spawned by an authorized host inherit Full Disk Access beyond cwd; only authorized command callers can invoke exec."
+        );
+        println!("bundle_path: {}", bundle_path.display());
+        println!(
+            "bundle_id: {}",
+            crate::macos_privacy::STABLE_CODE_IDENTIFIER
+        );
+        println!("code_identity: {}", identity.summary());
+        if current.authorization_state
+            == crate::single_host::TccAuthorizationState::AuthorizationLost
+        {
+            println!(
+                "action_required: Previous grant was lost after a foreign-signer build used the same bundle ID. Remove the old Herdr MCP.app entry in Full Disk Access (`-`), then re-add the bundle above (`+`)."
+            );
+        }
+        println!("steps:");
+        println!(
+            "  1. In System Settings -> Privacy & Security -> Full Disk Access, locate or add:"
+        );
+        println!("     {}", bundle_path.display());
+        println!(
+            "  2. Toggle the switch ON for Herdr MCP.app (macOS may prompt to quit & reopen if running)."
+        );
+        println!(
+            "  3. Keep this terminal open while the managed host verifies access; to revoke later, toggle it OFF in Full Disk Access."
+        );
+
+        let dry_run = std::env::var_os("HERDR_MCP_PERMISSIONS_DRY_RUN").is_some();
+        let interactive = std::io::stdin().is_terminal()
+            || std::io::stdout().is_terminal()
+            || std::io::stderr().is_terminal();
+        let ssh_only = std::env::var_os("SSH_CONNECTION").is_some()
+            && std::env::var_os("TERM_PROGRAM").is_none();
+
+        if dry_run {
+            println!("opened: skipped (dry_run)");
+            println!("authorization_state: pending_verification");
+            println!("ready: false");
+            println!("next_step: {}", crate::tcc_auth::TCC_GRANT_NEXT_STEP);
+            return Ok(ExitCode::from(2));
+        }
+
+        if interactive && !ssh_only {
+            match open_full_disk_access_settings() {
+                Ok(()) => println!("opened: Full Disk Access"),
+                Err(error) => {
+                    println!("opened: false");
+                    println!("settings_open_failed: {error}");
+                }
+            }
+        } else {
+            println!(
+                "opened: skipped (non-interactive or SSH session; open Privacy & Security -> Full Disk Access manually)"
+            );
+        }
+
+        let Some(token) = token else {
+            println!("authorization_state: pending_verification");
+            println!("ready: false");
+            println!(
+                "reason: managed host bearer token unavailable; start/install the managed host, then run `herdr-mcp permissions grant`"
+            );
+            return Ok(ExitCode::from(2));
+        };
+
+        if !interactive {
+            match crate::tcc_auth::request_host_tcc_verify(runtime_port, &token, "verify") {
+                Ok(verified)
+                    if verified.authorization_state
+                        == crate::single_host::TccAuthorizationState::Granted
+                        && verified.ready =>
+                {
+                    println!("authorization_state: granted");
+                    println!("ready: true");
+                    println!("probe: {}", verified.probe);
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Ok(unverified) => {
+                    let _ = crate::tcc_auth::request_host_tcc_verify(
+                        runtime_port,
+                        &token,
+                        "mark_pending",
+                    );
+                    let _ = crate::tcc_auth::record_pending_verification(&paths.config_dir);
+                    println!("authorization_state: pending_verification");
+                    println!("ready: false");
+                    println!("probe: {}", unverified.probe);
+                    println!("next_step: {}", crate::tcc_auth::TCC_GRANT_NEXT_STEP);
+                    return Ok(ExitCode::from(2));
+                }
+                Err(error) => {
+                    println!("authorization_state: pending_verification");
+                    println!("ready: false");
+                    println!("reason: {error}");
+                    println!("next_step: {}", crate::tcc_auth::TCC_GRANT_NEXT_STEP);
+                    return Ok(ExitCode::from(2));
+                }
+            }
+        }
+
+        println!("Waiting up to 120s for managed host verification (Ctrl+C to cancel)...");
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            match crate::tcc_auth::request_host_tcc_verify(runtime_port, &token, "verify") {
+                Ok(verified)
+                    if verified.authorization_state
+                        == crate::single_host::TccAuthorizationState::Granted
+                        && verified.ready =>
+                {
+                    println!("authorization_state: granted");
+                    println!("ready: true");
+                    println!("probe: {}", verified.probe);
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    println!("authorization_state: pending_verification");
+                    println!("ready: false");
+                    println!("reason: {error}");
+                    println!("next_step: {}", crate::tcc_auth::TCC_GRANT_NEXT_STEP);
+                    return Ok(ExitCode::from(2));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ =
+                    crate::tcc_auth::request_host_tcc_verify(runtime_port, &token, "mark_pending");
+                let _ = crate::tcc_auth::record_pending_verification(&paths.config_dir);
+                println!("authorization_state: pending_verification");
+                println!("ready: false");
+                println!("reason: timed_out_waiting_for_full_disk_access");
+                println!("next_step: {}", crate::tcc_auth::TCC_GRANT_NEXT_STEP);
+                return Ok(ExitCode::from(2));
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
     }
 }
 
@@ -740,6 +1124,7 @@ pub(crate) fn report_doctor_pass(report: &PermissionReport) -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn print_status(report: &PermissionReport) {
     println!("status: {}", report.state.as_str());
     println!("broker: {}", report.broker_path.display());
@@ -984,40 +1369,53 @@ fn run_verify() -> Result<ExitCode, String> {
     }
 }
 
-/// Structured, stdout-silent counterpart of `run_verify` for `hm permissions verify`.
+#[cfg(target_os = "macos")]
 pub(crate) fn verify_status_for_hm() -> Result<PermissionReport, String> {
-    #[cfg(not(target_os = "macos"))]
+    let paths = crate::paths::RuntimePaths::discover()?;
+    let runtime_port = read_runtime_port(&paths);
+    let token = std::env::var("HERDR_MCP_TOKEN")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            crate::service_manager::doctor_runtime_token()
+                .ok()
+                .flatten()
+        });
+    if let Some(token) = token.as_deref()
+        && let Ok(snapshot) =
+            crate::tcc_auth::request_host_tcc_verify(runtime_port, token, "verify")
     {
-        collect_status()
+        return Ok(permission_report_from_snapshot(
+            &paths.config_dir,
+            &snapshot,
+        ));
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        let config_dir = crate::paths::RuntimePaths::discover()?.config_dir;
-        let report = collect_macos_status(true)?;
-        let ok = report.state == PermissionState::Granted;
-        let auth_state = match report.state {
-            PermissionState::Granted => crate::single_host::TccAuthorizationState::Granted,
-            PermissionState::Denied | PermissionState::NeedsSetup | PermissionState::Timeout => {
-                crate::single_host::TccAuthorizationState::Required
-            }
-            PermissionState::Unknown => crate::single_host::TccAuthorizationState::Unknown,
-            #[cfg(test)]
-            PermissionState::NotApplicable => crate::single_host::TccAuthorizationState::Unknown,
-        };
-        let auth_reason = (!ok).then(|| format!("permissions_verify_{}", report.state.as_str()));
-        if ok {
-            clear_authorization_required(&config_dir)?;
-            tcc_broker::finalize_explicit_reauthorization(&config_dir)?;
+    let config_dir = paths.config_dir;
+    let report = collect_macos_status(true)?;
+    let ok = report.state == PermissionState::Granted;
+    let auth_state = match report.state {
+        PermissionState::Granted => crate::single_host::TccAuthorizationState::Granted,
+        PermissionState::Denied | PermissionState::NeedsSetup | PermissionState::Timeout => {
+            crate::single_host::TccAuthorizationState::Required
         }
-        let _ = crate::tcc_auth::record_verify_outcome(
-            &config_dir,
-            auth_state,
-            report.probe,
-            auth_reason,
-        );
-        Ok(report)
+        PermissionState::Unknown => crate::single_host::TccAuthorizationState::Unknown,
+        #[cfg(test)]
+        PermissionState::NotApplicable => crate::single_host::TccAuthorizationState::NotApplicable,
+    };
+    let auth_reason = (!ok).then(|| format!("permissions_verify_{}", report.state.as_str()));
+    if ok {
+        clear_authorization_required(&config_dir)?;
+        tcc_broker::finalize_explicit_reauthorization(&config_dir)?;
     }
+    let _ =
+        crate::tcc_auth::record_verify_outcome(&config_dir, auth_state, report.probe, auth_reason);
+    Ok(report)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn verify_status_for_hm() -> Result<PermissionReport, String> {
+    collect_status()
 }
 
 /// Install the broker when missing. An existing broker is a long-lived TCC
@@ -1112,7 +1510,7 @@ pub(crate) fn mark_authorization_required(config_dir: &Path) -> Result<(), Strin
 
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(unix), allow(dead_code))]
-fn clear_authorization_required(config_dir: &Path) -> Result<(), String> {
+pub(crate) fn clear_authorization_required(config_dir: &Path) -> Result<(), String> {
     let path = authorization_pending_path(config_dir);
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => Err(format!(
@@ -1425,6 +1823,17 @@ mod tests {
         assert!(!PermissionState::Unknown.doctor_pass());
         assert_eq!(PermissionState::NotApplicable.as_str(), "not_applicable");
         assert!(PermissionState::NotApplicable.doctor_pass());
+    }
+
+    #[test]
+    fn non_macos_hint_is_neutral() {
+        assert_eq!(
+            HINT_NOT_APPLICABLE,
+            "not applicable: this command manages macOS privacy/TCC permissions"
+        );
+        assert!(!HINT_NOT_APPLICABLE.contains("Full Disk Access"));
+        assert!(!HINT_NOT_APPLICABLE.contains("permissions setup"));
+        assert!(!HINT_NOT_APPLICABLE.contains("permissions verify"));
     }
 
     #[test]

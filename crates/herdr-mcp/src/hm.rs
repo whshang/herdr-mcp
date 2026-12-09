@@ -4394,6 +4394,7 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "submit_key_authorization_required"
         | "interrupt_key_authorization_required"
         | "core_protected_root_exec_unsupported"
+        | "protected_root_authorization_required"
         | "macos_tcc_authorization_required"
         | "macos_tcc_access_blocked"
         | "protected_path"
@@ -4585,6 +4586,9 @@ fn default_next_step(code: &str, delivery_state: Option<&str>) -> String {
         }
         "core_protected_root_exec_unsupported" => {
             "Protected (macOS TCC) root execution is refused under herdr-core; run in an unprotected workspace root instead.".to_owned()
+        }
+        "protected_root_authorization_required" => {
+            crate::tcc_auth::TCC_GRANT_NEXT_STEP.to_owned()
         }
         "status_mismatch" => {
             "Check terminal OSC 7501 status via 'hm get <target>' and pass the matching '--if idle|working' condition.".to_owned()

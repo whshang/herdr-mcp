@@ -20,17 +20,34 @@ use crate::single_host::TccAuthorizationState;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Stable error code returned for protected-root filesystem requests when
 /// macOS TCC authorization is not `granted`.
 pub(crate) const TCC_AUTHORIZATION_REQUIRED_CODE: &str = "macos_tcc_authorization_required";
 
+/// Stable error code returned for protected-root execution requests when
+/// macOS TCC authorization is not `granted`.
+pub(crate) const PROTECTED_ROOT_EXEC_AUTH_REQUIRED_CODE: &str =
+    "protected_root_authorization_required";
+
 /// Stable operator guidance sequence for macOS TCC re-authorization.
 pub(crate) const TCC_REAUTH_NEXT_STEP: &str =
     "herdr-mcp permissions setup → click Allow → herdr-mcp permissions verify";
+
+/// Guidance for granting Full Disk Access to the managed host bundle.
+pub(crate) const TCC_GRANT_NEXT_STEP: &str =
+    "Run herdr-mcp permissions grant on the target Mac, then retry.";
+
+/// Guidance when a different certificate with the same bundle ID destroyed the grant.
+pub(crate) const TCC_READD_NEXT_STEP: &str = "Authorization was lost because a different signing certificate used the same bundle ID. Re-add Herdr MCP.app in System Settings -> Privacy & Security -> Full Disk Access, then run `herdr-mcp permissions grant`.";
+
+/// Short TTL for caching a verified host-side FDA probe before re-verifying on protected exec.
+pub(crate) const HOST_TCC_PROBE_TTL_MS: u64 = 5_000;
+
+/// LaunchServices-registered application bundle name for the managed host.
+pub(crate) const MANAGED_HOST_APP_NAME: &str = "Herdr MCP.app";
 
 /// Update pause code recorded when an update pauses before switching due to TCC
 /// re-authorization or an unknown probe.
@@ -141,6 +158,14 @@ pub(crate) enum BoundedProbeOutcome {
     NotApplicable,
 }
 
+fn default_tcc_scope() -> String {
+    if cfg!(target_os = "macos") {
+        "protected_roots".to_owned()
+    } else {
+        "not_applicable".to_owned()
+    }
+}
+
 /// Authoritative snapshot of macOS TCC authorization for the runtime code
 /// identity, shared across `status`, `doctor --json` (`single_host.tcc`),
 /// `/health`, protected-root fs gating, and update pausing.
@@ -150,8 +175,18 @@ pub(crate) struct RuntimeTccAuthSnapshot {
     /// Strictly `authorization_state == Granted`. `Unknown` is NEVER `ready`.
     pub ready: bool,
     pub authorization_required: bool,
+    #[serde(default = "default_tcc_scope")]
+    pub scope: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_boot_id: Option<String>,
     pub code_identity: Option<RuntimeCodeIdentity>,
     pub probe: String,
     pub probed_at_ms: Option<u64>,
@@ -159,6 +194,8 @@ pub(crate) struct RuntimeTccAuthSnapshot {
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
 }
 
 impl RuntimeTccAuthSnapshot {
@@ -168,6 +205,7 @@ impl RuntimeTccAuthSnapshot {
                 "authorization_state": "unknown",
                 "ready": false,
                 "authorization_required": false,
+                "scope": "unknown",
                 "code_identity": Value::Null,
                 "probe": "serialization_failed",
                 "probed_at_ms": Value::Null,
@@ -642,6 +680,122 @@ pub(crate) fn attach_tcc_update_pause_to_status(
     }
 }
 
+/// Canonical LaunchServices-registered application bundle path for the managed host.
+pub(crate) fn managed_host_bundle_path(home: &Path) -> PathBuf {
+    home.join("Applications").join(MANAGED_HOST_APP_NAME)
+}
+
+/// Validate that a managed host `.app` bundle lives in a LaunchServices-registered
+/// Applications directory (never under `/tmp`, `/private/tmp`, `/var/folders`, or `temp_dir`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn validate_launchservices_bundle_location(
+    bundle_path: &Path,
+    home: &Path,
+) -> Result<(), String> {
+    if bundle_path.extension().and_then(|ext| ext.to_str()) != Some("app") {
+        return Err(format!(
+            "managed host bundle must end with .app: {}",
+            bundle_path.display()
+        ));
+    }
+    let temp_dir = std::env::temp_dir();
+    let canonical_temp = std::fs::canonicalize(&temp_dir).ok();
+    for forbidden in [
+        Path::new("/tmp"),
+        Path::new("/private/tmp"),
+        Path::new("/var/folders"),
+        Path::new("/private/var/folders"),
+        temp_dir.as_path(),
+    ] {
+        if bundle_path.starts_with(forbidden) {
+            return Err(format!(
+                "bundle path {} is inside a temporary location not registered by LaunchServices",
+                bundle_path.display()
+            ));
+        }
+    }
+    if let Some(canonical_temp) = canonical_temp.as_deref()
+        && bundle_path.starts_with(canonical_temp)
+    {
+        return Err(format!(
+            "bundle path {} is inside a temporary location not registered by LaunchServices",
+            bundle_path.display()
+        ));
+    }
+    let user_apps = home.join("Applications");
+    let system_apps = Path::new("/Applications");
+    let Some(parent) = bundle_path.parent() else {
+        return Err(format!(
+            "bundle path {} has no parent directory",
+            bundle_path.display()
+        ));
+    };
+    if parent != user_apps && parent != system_apps {
+        return Err(format!(
+            "bundle path {} must live directly under {} or {}",
+            bundle_path.display(),
+            user_apps.display(),
+            system_apps.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `current` represents a different signing certificate under the same
+/// bundle identifier as `previous`, which macOS TCC treats as destroying the
+/// existing grant (requiring explicit removal/re-addition in Full Disk Access).
+pub(crate) fn is_foreign_signer_same_bundle_id(
+    previous: &RuntimeCodeIdentity,
+    current: &RuntimeCodeIdentity,
+) -> bool {
+    compare_identities(previous, current) == IdentityTransition::AuthorizationLost
+        && previous.identifier.is_some()
+        && previous.identifier == current.identifier
+        && !(previous.mode == "adhoc" && current.mode == "adhoc")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_snapshot(
+    is_macos: bool,
+    authorization_state: TccAuthorizationState,
+    target_path: Option<String>,
+    bundle_path: Option<String>,
+    bundle_id: Option<String>,
+    host_pid: Option<u32>,
+    host_boot_id: Option<String>,
+    code_identity: Option<RuntimeCodeIdentity>,
+    probe: String,
+    probed_at_ms: Option<u64>,
+    reason: Option<String>,
+    next_action: Option<String>,
+) -> RuntimeTccAuthSnapshot {
+    let ready = authorization_state == TccAuthorizationState::Granted;
+    let authorization_required = authorization_state.requires_authorization();
+    let scope = if is_macos {
+        "protected_roots".to_owned()
+    } else {
+        "not_applicable".to_owned()
+    };
+    let next_step = next_action.clone();
+    RuntimeTccAuthSnapshot {
+        authorization_state,
+        ready,
+        authorization_required,
+        scope,
+        target_path,
+        bundle_path,
+        bundle_id,
+        host_pid,
+        host_boot_id,
+        code_identity,
+        probe,
+        probed_at_ms,
+        reason,
+        next_action,
+        next_step,
+    }
+}
+
 /// Pure, injectable evaluator for the runtime TCC authorization snapshot.
 ///
 /// Guarantees:
@@ -649,7 +803,8 @@ pub(crate) fn attach_tcc_update_pause_to_status(
 /// - When `marker_required` is `Ok(true)`, returns `Required` without invoking
 ///   `probe_fn`.
 /// - When a persisted record belongs to a *different* code identity
-///   (`AuthorizationLost`), returns `Required` (previous grant is invalidated)
+///   (`AuthorizationLost`), returns `AuthorizationLost` (same bundle ID with
+///   different certificate) or `Required` (previous grant is invalidated)
 ///   without promoting to `Granted`.
 /// - When `allow_live_probe` is `false` (e.g. non-blocking `/health` reads),
 ///   returns the persisted verdict if identity matches, or `Unknown` otherwise.
@@ -668,74 +823,90 @@ where
     F: FnOnce() -> BoundedProbeOutcome,
 {
     let target_display = target_path.map(|p| p.to_string_lossy().into_owned());
+    let bundle_id = is_macos.then(|| crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned());
     if !is_macos {
-        return RuntimeTccAuthSnapshot {
-            authorization_state: TccAuthorizationState::Unknown,
-            ready: false,
-            authorization_required: false,
-            target_path: target_display,
-            code_identity: current_identity,
-            probe: "not_applicable".to_owned(),
-            probed_at_ms: None,
-            reason: Some(format!("tcc_not_applicable_on_{}", std::env::consts::OS)),
-            next_action: None,
-        };
+        return build_snapshot(
+            false,
+            TccAuthorizationState::NotApplicable,
+            target_display,
+            None,
+            None,
+            None,
+            None,
+            current_identity,
+            "not_applicable".to_owned(),
+            None,
+            Some(format!("tcc_not_applicable_on_{}", std::env::consts::OS)),
+            None,
+        );
     }
 
     let Some(identity) = current_identity else {
-        return RuntimeTccAuthSnapshot {
-            authorization_state: TccAuthorizationState::Unknown,
-            ready: false,
-            authorization_required: false,
-            target_path: target_display,
-            code_identity: None,
-            probe: "skipped_binary_missing".to_owned(),
-            probed_at_ms: None,
-            reason: Some("runtime_binary_missing".to_owned()),
-            next_action: Some(TCC_REAUTH_NEXT_STEP.to_owned()),
-        };
+        return build_snapshot(
+            true,
+            TccAuthorizationState::Unknown,
+            target_display,
+            None,
+            bundle_id,
+            None,
+            None,
+            None,
+            "skipped_binary_missing".to_owned(),
+            None,
+            Some("runtime_binary_missing".to_owned()),
+            Some(TCC_REAUTH_NEXT_STEP.to_owned()),
+        );
     };
 
     if is_unverifiable_mode(&identity.mode) {
-        return RuntimeTccAuthSnapshot {
-            authorization_state: TccAuthorizationState::Unknown,
-            ready: false,
-            authorization_required: false,
-            target_path: target_display,
-            code_identity: Some(identity),
-            probe: "skipped_identity_unverifiable".to_owned(),
-            probed_at_ms: Some(now_ms),
-            reason: Some("runtime_code_identity_unverifiable".to_owned()),
-            next_action: Some(TCC_REAUTH_NEXT_STEP.to_owned()),
-        };
+        return build_snapshot(
+            true,
+            TccAuthorizationState::Unknown,
+            target_display,
+            None,
+            bundle_id,
+            None,
+            None,
+            Some(identity),
+            "skipped_identity_unverifiable".to_owned(),
+            Some(now_ms),
+            Some("runtime_code_identity_unverifiable".to_owned()),
+            Some(TCC_REAUTH_NEXT_STEP.to_owned()),
+        );
     }
 
     match marker_required {
         Ok(true) => {
-            return RuntimeTccAuthSnapshot {
-                authorization_state: TccAuthorizationState::Required,
-                ready: false,
-                authorization_required: true,
-                target_path: target_display,
-                code_identity: Some(identity),
-                probe: "skipped_authorization_pending".to_owned(),
-                probed_at_ms: Some(now_ms),
-                reason: Some("authorization_required_marker_present".to_owned()),
-                next_action: Some(TCC_REAUTH_NEXT_STEP.to_owned()),
-            };
+            return build_snapshot(
+                true,
+                TccAuthorizationState::Required,
+                target_display,
+                None,
+                bundle_id,
+                None,
+                None,
+                Some(identity),
+                "skipped_authorization_pending".to_owned(),
+                Some(now_ms),
+                Some("authorization_required_marker_present".to_owned()),
+                Some(TCC_REAUTH_NEXT_STEP.to_owned()),
+            );
         }
         Err(error) => {
-            return RuntimeTccAuthSnapshot {
-                authorization_state: TccAuthorizationState::Unknown,
-                ready: false,
-                authorization_required: false,
-                target_path: target_display,
-                code_identity: Some(identity),
-                probe: "error".to_owned(),
-                probed_at_ms: Some(now_ms),
-                reason: Some(format!("authorization_marker_unreadable: {error}")),
-                next_action: Some(TCC_REAUTH_NEXT_STEP.to_owned()),
-            };
+            return build_snapshot(
+                true,
+                TccAuthorizationState::Unknown,
+                target_display,
+                None,
+                bundle_id,
+                None,
+                None,
+                Some(identity),
+                "error".to_owned(),
+                Some(now_ms),
+                Some(format!("authorization_marker_unreadable: {error}")),
+                Some(TCC_REAUTH_NEXT_STEP.to_owned()),
+            );
         }
         Ok(false) => {}
     }
@@ -743,174 +914,241 @@ where
     let persisted_record = match persisted {
         Ok(record) => record,
         Err(error) => {
-            return RuntimeTccAuthSnapshot {
-                authorization_state: TccAuthorizationState::Unknown,
-                ready: false,
-                authorization_required: false,
-                target_path: target_display,
-                code_identity: Some(identity),
-                probe: "error".to_owned(),
-                probed_at_ms: Some(now_ms),
-                reason: Some(format!("persisted_tcc_auth_unreadable: {error}")),
-                next_action: Some(TCC_REAUTH_NEXT_STEP.to_owned()),
-            };
+            return build_snapshot(
+                true,
+                TccAuthorizationState::Unknown,
+                target_display,
+                None,
+                bundle_id,
+                None,
+                None,
+                Some(identity),
+                "error".to_owned(),
+                Some(now_ms),
+                Some(format!("persisted_tcc_auth_unreadable: {error}")),
+                Some(TCC_REAUTH_NEXT_STEP.to_owned()),
+            );
         }
     };
 
     if let Some(record) = persisted_record.as_ref() {
         match compare_identities(&record.code_identity, &identity) {
             IdentityTransition::AuthorizationLost => {
+                if is_foreign_signer_same_bundle_id(&record.code_identity, &identity) {
+                    return build_snapshot(
+                        true,
+                        TccAuthorizationState::AuthorizationLost,
+                        target_display,
+                        None,
+                        bundle_id,
+                        None,
+                        None,
+                        Some(identity),
+                        "foreign_signer".to_owned(),
+                        Some(record.probed_at_ms),
+                        Some("foreign_signer_destroyed_grant".to_owned()),
+                        Some(TCC_READD_NEXT_STEP.to_owned()),
+                    );
+                }
                 let reason = identity_change_reason(
                     Some(&record.code_identity),
                     &identity,
                     IdentityTransition::AuthorizationLost,
                 );
-                return RuntimeTccAuthSnapshot {
-                    authorization_state: TccAuthorizationState::Required,
-                    ready: false,
-                    authorization_required: true,
-                    target_path: target_display,
-                    code_identity: Some(identity),
-                    probe: "identity_changed".to_owned(),
-                    probed_at_ms: Some(record.probed_at_ms),
-                    reason: Some(reason),
-                    next_action: Some(TCC_REAUTH_NEXT_STEP.to_owned()),
-                };
+                return build_snapshot(
+                    true,
+                    TccAuthorizationState::Required,
+                    target_display,
+                    None,
+                    bundle_id,
+                    None,
+                    None,
+                    Some(identity),
+                    "identity_changed".to_owned(),
+                    Some(record.probed_at_ms),
+                    Some(reason),
+                    Some(TCC_REAUTH_NEXT_STEP.to_owned()),
+                );
             }
             IdentityTransition::Unknown => {
-                return RuntimeTccAuthSnapshot {
-                    authorization_state: TccAuthorizationState::Unknown,
-                    ready: false,
-                    authorization_required: false,
-                    target_path: target_display,
-                    code_identity: Some(identity),
-                    probe: "identity_unverifiable".to_owned(),
-                    probed_at_ms: Some(record.probed_at_ms),
-                    reason: Some("runtime_code_identity_unverifiable".to_owned()),
-                    next_action: Some(TCC_REAUTH_NEXT_STEP.to_owned()),
-                };
+                return build_snapshot(
+                    true,
+                    TccAuthorizationState::Unknown,
+                    target_display,
+                    None,
+                    bundle_id,
+                    None,
+                    None,
+                    Some(identity),
+                    "identity_unverifiable".to_owned(),
+                    Some(record.probed_at_ms),
+                    Some("runtime_code_identity_unverifiable".to_owned()),
+                    Some(TCC_REAUTH_NEXT_STEP.to_owned()),
+                );
             }
             IdentityTransition::Preserved => {
                 if !allow_live_probe {
                     let ready = record.authorization_state == TccAuthorizationState::Granted;
-                    let authorization_required =
-                        record.authorization_state == TccAuthorizationState::Required;
-                    return RuntimeTccAuthSnapshot {
-                        authorization_state: record.authorization_state,
-                        ready,
-                        authorization_required,
-                        target_path: target_display,
-                        code_identity: Some(identity),
-                        probe: record.probe.clone(),
-                        probed_at_ms: Some(record.probed_at_ms),
-                        reason: record.reason.clone(),
-                        next_action: (!ready).then(|| TCC_REAUTH_NEXT_STEP.to_owned()),
+                    let next = if ready {
+                        None
+                    } else if record.authorization_state == TccAuthorizationState::AuthorizationLost
+                    {
+                        Some(TCC_READD_NEXT_STEP.to_owned())
+                    } else {
+                        Some(TCC_REAUTH_NEXT_STEP.to_owned())
                     };
+                    return build_snapshot(
+                        true,
+                        record.authorization_state,
+                        target_display,
+                        None,
+                        bundle_id,
+                        None,
+                        None,
+                        Some(identity),
+                        record.probe.clone(),
+                        Some(record.probed_at_ms),
+                        record.reason.clone(),
+                        next,
+                    );
                 }
                 // Even if live probe is allowed, an explicitly persisted
-                // `Required` verdict stays required until `permissions verify`
-                // passes (no silent re-probing).
-                if record.authorization_state == TccAuthorizationState::Required {
-                    return RuntimeTccAuthSnapshot {
-                        authorization_state: TccAuthorizationState::Required,
-                        ready: false,
-                        authorization_required: true,
-                        target_path: target_display,
-                        code_identity: Some(identity),
-                        probe: record.probe.clone(),
-                        probed_at_ms: Some(record.probed_at_ms),
-                        reason: record
+                // `Required` or `AuthorizationLost` verdict stays non-ready
+                // until explicit verification passes (no silent re-probing).
+                if matches!(
+                    record.authorization_state,
+                    TccAuthorizationState::Required | TccAuthorizationState::AuthorizationLost
+                ) {
+                    let next =
+                        if record.authorization_state == TccAuthorizationState::AuthorizationLost {
+                            TCC_READD_NEXT_STEP.to_owned()
+                        } else {
+                            TCC_REAUTH_NEXT_STEP.to_owned()
+                        };
+                    return build_snapshot(
+                        true,
+                        record.authorization_state,
+                        target_display,
+                        None,
+                        bundle_id,
+                        None,
+                        None,
+                        Some(identity),
+                        record.probe.clone(),
+                        Some(record.probed_at_ms),
+                        record
                             .reason
                             .clone()
                             .or_else(|| Some("tcc_authorization_required".to_owned())),
-                        next_action: Some(TCC_REAUTH_NEXT_STEP.to_owned()),
-                    };
+                        Some(next),
+                    );
                 }
             }
         }
     }
 
     if !allow_live_probe {
-        return RuntimeTccAuthSnapshot {
-            authorization_state: TccAuthorizationState::Unknown,
-            ready: false,
-            authorization_required: false,
-            target_path: target_display,
-            code_identity: Some(identity),
-            probe: "not_probed".to_owned(),
-            probed_at_ms: None,
-            reason: Some("tcc_probe_not_run".to_owned()),
-            next_action: Some(TCC_REAUTH_NEXT_STEP.to_owned()),
-        };
+        return build_snapshot(
+            true,
+            TccAuthorizationState::Unknown,
+            target_display,
+            None,
+            bundle_id,
+            None,
+            None,
+            Some(identity),
+            "not_probed".to_owned(),
+            None,
+            Some("tcc_probe_not_run".to_owned()),
+            Some(TCC_REAUTH_NEXT_STEP.to_owned()),
+        );
     }
 
     match probe_fn() {
-        BoundedProbeOutcome::Granted => RuntimeTccAuthSnapshot {
-            authorization_state: TccAuthorizationState::Granted,
-            ready: true,
-            authorization_required: false,
-            target_path: target_display,
-            code_identity: Some(identity),
-            probe: "ok".to_owned(),
-            probed_at_ms: Some(now_ms),
-            reason: None,
-            next_action: None,
-        },
-        BoundedProbeOutcome::NotPresent => RuntimeTccAuthSnapshot {
-            authorization_state: TccAuthorizationState::Granted,
-            ready: true,
-            authorization_required: false,
-            target_path: target_display,
-            code_identity: Some(identity),
-            probe: "documents_absent".to_owned(),
-            probed_at_ms: Some(now_ms),
-            reason: None,
-            next_action: None,
-        },
-        BoundedProbeOutcome::Denied => RuntimeTccAuthSnapshot {
-            authorization_state: TccAuthorizationState::Required,
-            ready: false,
-            authorization_required: true,
-            target_path: target_display,
-            code_identity: Some(identity),
-            probe: "denied".to_owned(),
-            probed_at_ms: Some(now_ms),
-            reason: Some("tcc_permission_denied".to_owned()),
-            next_action: Some(TCC_REAUTH_NEXT_STEP.to_owned()),
-        },
-        BoundedProbeOutcome::TimedOut => RuntimeTccAuthSnapshot {
-            authorization_state: TccAuthorizationState::Required,
-            ready: false,
-            authorization_required: true,
-            target_path: target_display,
-            code_identity: Some(identity),
-            probe: "timeout".to_owned(),
-            probed_at_ms: Some(now_ms),
-            reason: Some("tcc_probe_timed_out_prompt_pending".to_owned()),
-            next_action: Some(TCC_REAUTH_NEXT_STEP.to_owned()),
-        },
-        BoundedProbeOutcome::Unknown(detail) => RuntimeTccAuthSnapshot {
-            authorization_state: TccAuthorizationState::Unknown,
-            ready: false,
-            authorization_required: false,
-            target_path: target_display,
-            code_identity: Some(identity),
-            probe: "unknown".to_owned(),
-            probed_at_ms: Some(now_ms),
-            reason: Some(detail),
-            next_action: Some(TCC_REAUTH_NEXT_STEP.to_owned()),
-        },
-        BoundedProbeOutcome::NotApplicable => RuntimeTccAuthSnapshot {
-            authorization_state: TccAuthorizationState::Unknown,
-            ready: false,
-            authorization_required: false,
-            target_path: target_display,
-            code_identity: Some(identity),
-            probe: "not_applicable".to_owned(),
-            probed_at_ms: Some(now_ms),
-            reason: Some("tcc_not_applicable".to_owned()),
-            next_action: None,
-        },
+        BoundedProbeOutcome::Granted => build_snapshot(
+            true,
+            TccAuthorizationState::Granted,
+            target_display,
+            None,
+            bundle_id,
+            None,
+            None,
+            Some(identity),
+            "ok".to_owned(),
+            Some(now_ms),
+            None,
+            None,
+        ),
+        BoundedProbeOutcome::NotPresent => build_snapshot(
+            true,
+            TccAuthorizationState::Unknown,
+            target_display,
+            None,
+            bundle_id,
+            None,
+            None,
+            Some(identity),
+            "probe_target_absent".to_owned(),
+            Some(now_ms),
+            Some("tcc_probe_target_absent".to_owned()),
+            Some(TCC_REAUTH_NEXT_STEP.to_owned()),
+        ),
+        BoundedProbeOutcome::Denied => build_snapshot(
+            true,
+            TccAuthorizationState::Required,
+            target_display,
+            None,
+            bundle_id,
+            None,
+            None,
+            Some(identity),
+            "denied".to_owned(),
+            Some(now_ms),
+            Some("tcc_permission_denied".to_owned()),
+            Some(TCC_REAUTH_NEXT_STEP.to_owned()),
+        ),
+        BoundedProbeOutcome::TimedOut => build_snapshot(
+            true,
+            TccAuthorizationState::Required,
+            target_display,
+            None,
+            bundle_id,
+            None,
+            None,
+            Some(identity),
+            "timeout".to_owned(),
+            Some(now_ms),
+            Some("tcc_probe_timed_out_prompt_pending".to_owned()),
+            Some(TCC_REAUTH_NEXT_STEP.to_owned()),
+        ),
+        BoundedProbeOutcome::Unknown(detail) => build_snapshot(
+            true,
+            TccAuthorizationState::Unknown,
+            target_display,
+            None,
+            bundle_id,
+            None,
+            None,
+            Some(identity),
+            "unknown".to_owned(),
+            Some(now_ms),
+            Some(detail),
+            Some(TCC_REAUTH_NEXT_STEP.to_owned()),
+        ),
+        BoundedProbeOutcome::NotApplicable => build_snapshot(
+            false,
+            TccAuthorizationState::NotApplicable,
+            target_display,
+            None,
+            None,
+            None,
+            None,
+            Some(identity),
+            "not_applicable".to_owned(),
+            Some(now_ms),
+            Some("tcc_not_applicable".to_owned()),
+            None,
+        ),
     }
 }
 
@@ -1175,10 +1413,14 @@ pub(crate) fn check_protected_root_fs_request(op: &str, arguments: &Value) -> Op
         if !macos_permissions::is_protected_user_path_lexical_for_home(&target, &home) {
             return None;
         }
-        let config_dir = crate::paths::RuntimePaths::discover()
-            .map(|paths| paths.config_dir)
-            .unwrap_or_else(|_| home.join(".config").join("herdr-mcp"));
-        let auth = collect_runtime_tcc_auth(&config_dir, true);
+        let auth = if let Some(controller) = active_host_tcc() {
+            controller.verify_for_protected_exec()
+        } else {
+            let config_dir = crate::paths::RuntimePaths::discover()
+                .map(|paths| paths.config_dir)
+                .unwrap_or_else(|_| home.join(".config").join("herdr-mcp"));
+            collect_runtime_tcc_auth(&config_dir, true)
+        };
         gate_protected_root_fs_request(true, op, arguments, &home, &auth)
     }
 }
@@ -1227,13 +1469,17 @@ pub(crate) fn evaluate_tcc_update_gate(
         IdentityTransition::Unknown => Some("runtime_code_identity_unverifiable".to_owned()),
         IdentityTransition::Preserved => match current_auth.authorization_state {
             TccAuthorizationState::Granted if current_auth.ready => None,
-            TccAuthorizationState::Required => Some(
+            TccAuthorizationState::Required
+            | TccAuthorizationState::PendingVerification
+            | TccAuthorizationState::AuthorizationLost => Some(
                 current_auth
                     .reason
                     .clone()
                     .unwrap_or_else(|| "tcc_authorization_required".to_owned()),
             ),
-            TccAuthorizationState::Unknown | TccAuthorizationState::Granted => Some(
+            TccAuthorizationState::Unknown
+            | TccAuthorizationState::NotApplicable
+            | TccAuthorizationState::Granted => Some(
                 current_auth
                     .reason
                     .clone()
@@ -1329,17 +1575,34 @@ pub(crate) fn format_status_tcc_line(
     let state_part = match auth.authorization_state {
         TccAuthorizationState::Granted => "granted".to_owned(),
         TccAuthorizationState::Required => format!(
-            "required · {} ({TCC_REAUTH_NEXT_STEP})",
+            "required · {} ({TCC_GRANT_NEXT_STEP})",
             language.text("re-authorization needed", "需要重新授权", "再認証が必要",)
+        ),
+        TccAuthorizationState::PendingVerification => format!(
+            "pending_verification · {} ({TCC_GRANT_NEXT_STEP})",
+            language.text(
+                "waiting for Full Disk Access",
+                "等待完全磁盘访问权限验证",
+                "フルディスクアクセス確認待ち"
+            )
+        ),
+        TccAuthorizationState::AuthorizationLost => format!(
+            "authorization_lost · {} ({TCC_READD_NEXT_STEP})",
+            language.text(
+                "re-add app in Full Disk Access",
+                "请在完全磁盘访问权限中重新添加应用",
+                "フルディスクアクセスで再追加が必要"
+            )
         ),
         TccAuthorizationState::Unknown => format!(
             "unknown (not ready) · {}",
             language.text(
-                "run `herdr-mcp permissions verify`",
-                "请运行 `herdr-mcp permissions verify`",
-                "`herdr-mcp permissions verify` を実行してください",
+                "run `herdr-mcp permissions status`",
+                "请运行 `herdr-mcp permissions status`",
+                "`herdr-mcp permissions status` を実行してください",
             )
         ),
+        TccAuthorizationState::NotApplicable => "not_applicable".to_owned(),
     };
     format!("{state_part} · {identity_part} · broker={broker_summary}")
 }
@@ -1370,6 +1633,967 @@ pub(crate) fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[derive(Debug, Clone)]
+struct HostTccInner {
+    snapshot: RuntimeTccAuthSnapshot,
+    last_probe_ms: Option<u64>,
+    had_granted: bool,
+    pending_grant: bool,
+}
+
+/// Host-owned TCC state machine and bounded FDA probe controller.
+///
+/// Guarantees:
+/// - Host starts with `Unknown` (macOS) or `NotApplicable` (non-macOS), never
+///   pre-populating `ready = true` from a previous PID.
+/// - Same-certificate re-sign across generations preserves readiness iff the
+///   host's own bounded probe still passes.
+/// - Revocation closes protected roots immediately on the next probe.
+/// - A foreign signer using the same bundle ID flips immediately to
+///   `AuthorizationLost` and never stays `ready`.
+pub(crate) struct HostTccController {
+    is_macos: bool,
+    config_dir: PathBuf,
+    target_path: Option<PathBuf>,
+    bundle_path: Option<PathBuf>,
+    bundle_id: String,
+    host_pid: u32,
+    host_boot_id: String,
+    current_identity: Option<RuntimeCodeIdentity>,
+    ttl_ms: u64,
+    probe_fn: Arc<dyn Fn() -> BoundedProbeOutcome + Send + Sync>,
+    now_fn: Arc<dyn Fn() -> u64 + Send + Sync>,
+    probe_lock: Mutex<()>,
+    state: Mutex<HostTccInner>,
+}
+
+impl std::fmt::Debug for HostTccController {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostTccController")
+            .field("is_macos", &self.is_macos)
+            .field("config_dir", &self.config_dir)
+            .field("host_pid", &self.host_pid)
+            .field("host_boot_id", &self.host_boot_id)
+            .field("ttl_ms", &self.ttl_ms)
+            .finish()
+    }
+}
+
+impl HostTccController {
+    pub(crate) fn new_for_host(paths: &crate::paths::RuntimePaths, host_generation: &str) -> Self {
+        let is_macos = cfg!(target_os = "macos");
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let bundle_path = home.as_deref().map(managed_host_bundle_path);
+        let active_bin = active_runtime_binary_path(&paths.config_dir);
+        let target_path = if active_bin.is_file() {
+            Some(active_bin)
+        } else {
+            std::env::current_exe().ok()
+        };
+        let current_identity = target_path.as_deref().map(inspect_runtime_code_identity);
+        let host_pid = std::process::id();
+        let host_boot_id = format!("{host_generation}-pid-{host_pid}-{}", unix_now_ms());
+        let probe_home = home.clone();
+        let probe_fn: Arc<dyn Fn() -> BoundedProbeOutcome + Send + Sync> = Arc::new(move || {
+            #[cfg(target_os = "macos")]
+            {
+                let Some(home) = probe_home.as_deref() else {
+                    return BoundedProbeOutcome::Unknown("home_unavailable".to_owned());
+                };
+                run_host_fda_probe_macos(home)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = &probe_home;
+                BoundedProbeOutcome::NotApplicable
+            }
+        });
+        Self::with_injected(
+            is_macos,
+            paths.config_dir.clone(),
+            target_path,
+            bundle_path,
+            crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned(),
+            host_pid,
+            host_boot_id,
+            current_identity,
+            HOST_TCC_PROBE_TTL_MS,
+            probe_fn,
+            Arc::new(unix_now_ms),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_injected(
+        is_macos: bool,
+        config_dir: PathBuf,
+        target_path: Option<PathBuf>,
+        bundle_path: Option<PathBuf>,
+        bundle_id: String,
+        host_pid: u32,
+        host_boot_id: String,
+        current_identity: Option<RuntimeCodeIdentity>,
+        ttl_ms: u64,
+        probe_fn: Arc<dyn Fn() -> BoundedProbeOutcome + Send + Sync>,
+        now_fn: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Self {
+        let initial_snapshot = if !is_macos {
+            build_snapshot(
+                false,
+                TccAuthorizationState::NotApplicable,
+                target_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                None,
+                None,
+                Some(host_pid),
+                Some(host_boot_id.clone()),
+                current_identity.clone(),
+                "not_applicable".to_owned(),
+                None,
+                Some(format!("tcc_not_applicable_on_{}", std::env::consts::OS)),
+                None,
+            )
+        } else {
+            build_snapshot(
+                true,
+                TccAuthorizationState::Unknown,
+                target_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                bundle_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                Some(bundle_id.clone()),
+                Some(host_pid),
+                Some(host_boot_id.clone()),
+                current_identity.clone(),
+                "host_starting".to_owned(),
+                None,
+                Some("host_tcc_probe_pending".to_owned()),
+                Some(TCC_GRANT_NEXT_STEP.to_owned()),
+            )
+        };
+        Self {
+            is_macos,
+            config_dir,
+            target_path,
+            bundle_path,
+            bundle_id,
+            host_pid,
+            host_boot_id,
+            current_identity,
+            ttl_ms,
+            probe_fn,
+            now_fn,
+            probe_lock: Mutex::new(()),
+            state: Mutex::new(HostTccInner {
+                snapshot: initial_snapshot,
+                last_probe_ms: None,
+                had_granted: false,
+                pending_grant: false,
+            }),
+        }
+    }
+
+    fn make_snapshot(
+        &self,
+        authorization_state: TccAuthorizationState,
+        probe: String,
+        probed_at_ms: Option<u64>,
+        reason: Option<String>,
+        next_step: Option<String>,
+    ) -> RuntimeTccAuthSnapshot {
+        build_snapshot(
+            self.is_macos,
+            authorization_state,
+            self.target_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            self.is_macos
+                .then(|| {
+                    self.bundle_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                })
+                .flatten(),
+            self.is_macos.then(|| self.bundle_id.clone()),
+            Some(self.host_pid),
+            Some(self.host_boot_id.clone()),
+            self.current_identity.clone(),
+            probe,
+            probed_at_ms,
+            reason,
+            next_step,
+        )
+    }
+
+    /// Read-only projection of the host's last verified snapshot (zero syscalls).
+    pub(crate) fn snapshot(&self) -> RuntimeTccAuthSnapshot {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .snapshot
+            .clone()
+    }
+
+    /// Whether the host currently holds a cached, non-expired `Granted` verdict.
+    pub(crate) fn is_ready_cached(&self) -> bool {
+        if !self.is_macos {
+            return false;
+        }
+        let now = (self.now_fn)();
+        let guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        guard.snapshot.authorization_state == TccAuthorizationState::Granted
+            && guard.snapshot.ready
+            && guard
+                .last_probe_ms
+                .is_some_and(|t| now.saturating_sub(t) < self.ttl_ms)
+    }
+
+    /// Mark an interactive `permissions grant` as pending verification.
+    pub(crate) fn mark_pending_verification(&self) -> RuntimeTccAuthSnapshot {
+        if !self.is_macos {
+            return self.snapshot();
+        }
+        let now = (self.now_fn)();
+        let snapshot = self.make_snapshot(
+            TccAuthorizationState::PendingVerification,
+            "pending_verification".to_owned(),
+            Some(now),
+            Some("permissions_grant_pending_verification".to_owned()),
+            Some(TCC_GRANT_NEXT_STEP.to_owned()),
+        );
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            guard.pending_grant = true;
+            guard.last_probe_ms = None;
+            guard.snapshot = snapshot.clone();
+        }
+        self.persist_best_effort(&snapshot, now);
+        snapshot
+    }
+
+    /// Run one bounded, host-owned probe and update the authoritative state.
+    pub(crate) fn verify_now(&self) -> RuntimeTccAuthSnapshot {
+        let _probe_guard = self
+            .probe_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.is_macos {
+            return self.snapshot();
+        }
+        let now = (self.now_fn)();
+        let persisted = read_persisted_runtime_tcc_auth(&self.config_dir)
+            .ok()
+            .flatten();
+
+        let (mut had_granted, mut pending_grant) = {
+            let guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            (guard.had_granted, guard.pending_grant)
+        };
+
+        let mut persisted_lost = false;
+        if let (Some(record), Some(current)) = (persisted.as_ref(), self.current_identity.as_ref())
+        {
+            match compare_identities(&record.code_identity, current) {
+                IdentityTransition::AuthorizationLost => {
+                    if is_foreign_signer_same_bundle_id(&record.code_identity, current) {
+                        let snapshot = self.make_snapshot(
+                            TccAuthorizationState::AuthorizationLost,
+                            "foreign_signer".to_owned(),
+                            Some(now),
+                            Some("foreign_signer_destroyed_grant".to_owned()),
+                            Some(TCC_READD_NEXT_STEP.to_owned()),
+                        );
+                        self.persist_best_effort(&snapshot, now);
+                        let mut guard =
+                            self.state.lock().unwrap_or_else(|error| error.into_inner());
+                        guard.had_granted = false;
+                        guard.pending_grant = false;
+                        guard.last_probe_ms = Some(now);
+                        guard.snapshot = snapshot.clone();
+                        return snapshot;
+                    }
+                    let reason = identity_change_reason(
+                        Some(&record.code_identity),
+                        current,
+                        IdentityTransition::AuthorizationLost,
+                    );
+                    let snapshot = self.make_snapshot(
+                        TccAuthorizationState::Required,
+                        "identity_changed".to_owned(),
+                        Some(now),
+                        Some(reason),
+                        Some(TCC_GRANT_NEXT_STEP.to_owned()),
+                    );
+                    self.persist_best_effort(&snapshot, now);
+                    let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                    guard.had_granted = false;
+                    guard.pending_grant = false;
+                    guard.last_probe_ms = Some(now);
+                    guard.snapshot = snapshot.clone();
+                    return snapshot;
+                }
+                IdentityTransition::Preserved => {
+                    if record.authorization_state == TccAuthorizationState::Granted {
+                        had_granted = true;
+                    } else if record.authorization_state
+                        == TccAuthorizationState::PendingVerification
+                    {
+                        pending_grant = true;
+                    } else if record.authorization_state == TccAuthorizationState::AuthorizationLost
+                    {
+                        persisted_lost = true;
+                    }
+                }
+                IdentityTransition::Unknown => {}
+            }
+        }
+
+        let outcome = (self.probe_fn)();
+        let now = (self.now_fn)();
+        let (snapshot, new_had_granted, new_pending) = match outcome {
+            BoundedProbeOutcome::Granted => {
+                #[cfg(any(target_os = "macos", test))]
+                let _ = macos_permissions::clear_authorization_required(&self.config_dir);
+                (
+                    self.make_snapshot(
+                        TccAuthorizationState::Granted,
+                        "host_verified".to_owned(),
+                        Some(now),
+                        None,
+                        None,
+                    ),
+                    true,
+                    false,
+                )
+            }
+            BoundedProbeOutcome::Denied => {
+                if pending_grant {
+                    (
+                        self.make_snapshot(
+                            TccAuthorizationState::PendingVerification,
+                            "denied".to_owned(),
+                            Some(now),
+                            Some("tcc_permission_denied".to_owned()),
+                            Some(TCC_GRANT_NEXT_STEP.to_owned()),
+                        ),
+                        false,
+                        true,
+                    )
+                } else if persisted_lost {
+                    (
+                        self.make_snapshot(
+                            TccAuthorizationState::AuthorizationLost,
+                            "denied".to_owned(),
+                            Some(now),
+                            Some("foreign_signer_destroyed_grant".to_owned()),
+                            Some(TCC_READD_NEXT_STEP.to_owned()),
+                        ),
+                        false,
+                        false,
+                    )
+                } else {
+                    let reason = if had_granted {
+                        "tcc_permission_revoked"
+                    } else {
+                        "tcc_permission_denied"
+                    };
+                    (
+                        self.make_snapshot(
+                            TccAuthorizationState::Required,
+                            "denied".to_owned(),
+                            Some(now),
+                            Some(reason.to_owned()),
+                            Some(TCC_GRANT_NEXT_STEP.to_owned()),
+                        ),
+                        false,
+                        false,
+                    )
+                }
+            }
+            BoundedProbeOutcome::TimedOut => {
+                let state = if pending_grant {
+                    TccAuthorizationState::PendingVerification
+                } else {
+                    TccAuthorizationState::Required
+                };
+                (
+                    self.make_snapshot(
+                        state,
+                        "timeout".to_owned(),
+                        Some(now),
+                        Some("tcc_probe_timed_out".to_owned()),
+                        Some(TCC_GRANT_NEXT_STEP.to_owned()),
+                    ),
+                    false,
+                    pending_grant,
+                )
+            }
+            BoundedProbeOutcome::NotPresent => {
+                let state = if pending_grant {
+                    TccAuthorizationState::PendingVerification
+                } else {
+                    TccAuthorizationState::Unknown
+                };
+                (
+                    self.make_snapshot(
+                        state,
+                        "probe_target_absent".to_owned(),
+                        Some(now),
+                        Some("tcc_probe_target_absent".to_owned()),
+                        Some(TCC_GRANT_NEXT_STEP.to_owned()),
+                    ),
+                    false,
+                    pending_grant,
+                )
+            }
+            BoundedProbeOutcome::Unknown(detail) => {
+                let state = if pending_grant {
+                    TccAuthorizationState::PendingVerification
+                } else {
+                    TccAuthorizationState::Unknown
+                };
+                (
+                    self.make_snapshot(
+                        state,
+                        "unknown".to_owned(),
+                        Some(now),
+                        Some(detail),
+                        Some(TCC_GRANT_NEXT_STEP.to_owned()),
+                    ),
+                    false,
+                    pending_grant,
+                )
+            }
+            BoundedProbeOutcome::NotApplicable => (
+                self.make_snapshot(
+                    TccAuthorizationState::NotApplicable,
+                    "not_applicable".to_owned(),
+                    Some(now),
+                    Some("tcc_not_applicable".to_owned()),
+                    None,
+                ),
+                false,
+                false,
+            ),
+        };
+
+        self.persist_best_effort(&snapshot, now);
+        let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        guard.had_granted = new_had_granted;
+        guard.pending_grant = new_pending;
+        guard.last_probe_ms = Some(now);
+        guard.snapshot = snapshot.clone();
+        snapshot
+    }
+
+    /// Bounded, short-TTL verification before executing in a protected root.
+    pub(crate) fn verify_for_protected_exec(&self) -> RuntimeTccAuthSnapshot {
+        if !self.is_macos {
+            return self.snapshot();
+        }
+        let now = (self.now_fn)();
+        {
+            let guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if guard.snapshot.authorization_state == TccAuthorizationState::AuthorizationLost {
+                return guard.snapshot.clone();
+            }
+            if guard.snapshot.authorization_state == TccAuthorizationState::Granted
+                && guard.snapshot.ready
+                && guard
+                    .last_probe_ms
+                    .is_some_and(|t| now.saturating_sub(t) < self.ttl_ms)
+            {
+                return guard.snapshot.clone();
+            }
+        }
+        self.verify_now()
+    }
+
+    fn persist_best_effort(&self, snapshot: &RuntimeTccAuthSnapshot, now_ms: u64) {
+        let Some(identity) = self.current_identity.as_ref() else {
+            return;
+        };
+        let record = PersistedRuntimeTccAuth {
+            schema_version: RUNTIME_AUTH_SCHEMA_VERSION,
+            authorization_state: snapshot.authorization_state,
+            code_identity: identity.clone(),
+            probe: snapshot.probe.clone(),
+            probed_at_ms: now_ms,
+            reason: snapshot.reason.clone(),
+        };
+        let _ = persist_runtime_tcc_auth(&self.config_dir, &record);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_host_fda_probe_macos(home: &Path) -> BoundedProbeOutcome {
+    if std::env::var_os("HERDR_MCP_PERMISSIONS_DRY_RUN").is_some() {
+        return BoundedProbeOutcome::Unknown("permissions_dry_run".to_owned());
+    }
+    let home = home.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawn = std::thread::Builder::new()
+        .name("herdr-host-tcc-probe".to_owned())
+        .spawn(move || {
+            let outcome = probe_fda_directories_sync(&home);
+            let _ = tx.send(outcome);
+        });
+    if let Err(error) = spawn {
+        return BoundedProbeOutcome::Unknown(format!("probe_spawn_failed: {error}"));
+    }
+    match rx.recv_timeout(CODESIGN_PROBE_TIMEOUT) {
+        Ok(outcome) => outcome,
+        Err(_) => BoundedProbeOutcome::TimedOut,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_fda_directories_sync(home: &Path) -> BoundedProbeOutcome {
+    const FDA_CANDIDATES: [&str; 4] = [
+        "Library/Mail",
+        "Library/Safari",
+        "Library/Messages",
+        "Library/Calendars",
+    ];
+    let mut saw_not_found = false;
+    for rel in FDA_CANDIDATES {
+        let dir = home.join(rel);
+        match std::fs::read_dir(&dir) {
+            Ok(mut entries) => match entries.next() {
+                Some(Err(error)) if macos_permissions::is_permission_denied_io(&error) => {
+                    return BoundedProbeOutcome::Denied;
+                }
+                _ => return BoundedProbeOutcome::Granted,
+            },
+            Err(error) if macos_permissions::is_permission_denied_io(&error) => {
+                return BoundedProbeOutcome::Denied;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                saw_not_found = true;
+            }
+            Err(error) => {
+                return BoundedProbeOutcome::Unknown(format!("probe_io_error: {error}"));
+            }
+        }
+    }
+    if saw_not_found {
+        BoundedProbeOutcome::NotPresent
+    } else {
+        BoundedProbeOutcome::Unknown("probe_no_candidates".to_owned())
+    }
+}
+
+static ACTIVE_HOST_TCC: RwLock<Option<Arc<HostTccController>>> = RwLock::new(None);
+
+/// RAII guard registering the active process-wide `HostTccController` and
+/// restoring the previous slot on drop.
+pub(crate) struct HostTccActiveGuard {
+    previous: Option<Arc<HostTccController>>,
+}
+
+impl HostTccActiveGuard {
+    pub(crate) fn activate(controller: Arc<HostTccController>) -> Self {
+        let mut guard = ACTIVE_HOST_TCC
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = guard.replace(controller);
+        Self { previous }
+    }
+}
+
+impl Drop for HostTccActiveGuard {
+    fn drop(&mut self) {
+        let mut guard = ACTIVE_HOST_TCC
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        *guard = self.previous.take();
+    }
+}
+
+pub(crate) fn active_host_tcc() -> Option<Arc<HostTccController>> {
+    ACTIVE_HOST_TCC
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+pub(crate) fn is_managed_host_tcc_active() -> bool {
+    active_host_tcc().is_some() || crate::tcc_broker::in_process_readonly_enabled()
+}
+
+pub(crate) fn managed_host_protected_roots_ready_cached() -> bool {
+    active_host_tcc().is_some_and(|controller| controller.is_ready_cached())
+}
+
+/// Build the stable refusal payload for a protected-root execution request
+/// when macOS TCC authorization is not `granted`.
+pub(crate) fn protected_root_exec_authorization_required_payload(
+    operation: &str,
+    workspace: Option<&str>,
+    root: &Path,
+    command: &str,
+    auth: &RuntimeTccAuthSnapshot,
+) -> Value {
+    let next_step = auth
+        .next_step
+        .clone()
+        .or_else(|| auth.next_action.clone())
+        .unwrap_or_else(|| TCC_GRANT_NEXT_STEP.to_owned());
+    let mut payload = json!({
+        "ok": false,
+        "code": PROTECTED_ROOT_EXEC_AUTH_REQUIRED_CODE,
+        "reason": PROTECTED_ROOT_EXEC_AUTH_REQUIRED_CODE,
+        "operation": operation,
+        "command": command,
+        "delivery_state": "not_delivered",
+        "fallback_allowed": false,
+        "retryable": false,
+        "authorization_state": auth.authorization_state,
+        "authorization_required": true,
+        "scope": auth.scope,
+        "code_identity": auth.code_identity,
+        "message": format!(
+            "macOS TCC authorization is {} for protected root execution; no command was started",
+            auth.authorization_state.as_str()
+        ),
+        "next_step": next_step,
+        "next_action": next_step,
+    });
+    if let Some(object) = payload.as_object_mut() {
+        if let Some(workspace) = workspace {
+            object.insert("workspace".to_owned(), json!(workspace));
+            object.insert("project_root".to_owned(), json!(root.to_string_lossy()));
+        } else {
+            object.insert("root".to_owned(), json!(root.to_string_lossy()));
+        }
+        crate::exec_evidence::insert_control_plane_rejection(object);
+    }
+    payload
+}
+
+/// Verify managed-host TCC authorization right before executing in a protected root.
+pub(crate) fn verify_managed_host_protected_root_exec(
+    operation: &str,
+    workspace: Option<&str>,
+    root: &Path,
+    command: &str,
+) -> Result<(), Value> {
+    let auth = match active_host_tcc() {
+        Some(controller) => controller.verify_for_protected_exec(),
+        None => build_snapshot(
+            cfg!(target_os = "macos"),
+            if cfg!(target_os = "macos") {
+                TccAuthorizationState::Unknown
+            } else {
+                TccAuthorizationState::NotApplicable
+            },
+            None,
+            None,
+            cfg!(target_os = "macos")
+                .then(|| crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned()),
+            None,
+            None,
+            None,
+            "host_tcc_uninitialized".to_owned(),
+            None,
+            Some("managed_host_tcc_unavailable".to_owned()),
+            cfg!(target_os = "macos").then(|| TCC_GRANT_NEXT_STEP.to_owned()),
+        ),
+    };
+    if auth.authorization_state == TccAuthorizationState::Granted && auth.ready {
+        Ok(())
+    } else {
+        Err(protected_root_exec_authorization_required_payload(
+            operation, workspace, root, command, &auth,
+        ))
+    }
+}
+
+/// Pre-check requested root fields before topology probing when the managed host
+/// is active and the requested path is lexically protected.
+pub(crate) fn check_protected_root_exec_request_args(
+    operation: &str,
+    root_keys: &[&str],
+    include_workspace: bool,
+    args: &Value,
+) -> Option<Value> {
+    let requested_root = root_keys
+        .iter()
+        .find_map(|key| args.get(*key).and_then(Value::as_str).map(str::trim))
+        .filter(|path| !path.is_empty())?;
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let expanded = expand_leading_tilde(requested_root, &home);
+    #[cfg(any(target_os = "macos", test))]
+    let is_protected = macos_permissions::is_protected_user_path_lexical_for_home(&expanded, &home);
+    #[cfg(not(any(target_os = "macos", test)))]
+    let is_protected = false;
+    if !is_protected {
+        return None;
+    }
+    let command = args
+        .get("command")
+        .and_then(Value::as_str)
+        .or_else(|| args.get("program").and_then(Value::as_str))
+        .unwrap_or_default();
+    let workspace = include_workspace.then(|| {
+        args.get("workspace")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    });
+    verify_managed_host_protected_root_exec(operation, workspace, &expanded, command).err()
+}
+
+/// Pure projection of managed-host TCC status for CLI `permissions status`,
+/// `doctor`, and `status`. Never executes protected I/O or opens System Settings.
+pub(crate) fn project_managed_host_tcc_status(
+    is_macos: bool,
+    bundle_path: Option<&Path>,
+    active_identity: Option<RuntimeCodeIdentity>,
+    host_snapshot: Option<RuntimeTccAuthSnapshot>,
+    persisted: Result<Option<PersistedRuntimeTccAuth>, String>,
+) -> RuntimeTccAuthSnapshot {
+    let bundle_display = bundle_path.map(|p| p.to_string_lossy().into_owned());
+    let bundle_id = is_macos.then(|| crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned());
+    if !is_macos {
+        return build_snapshot(
+            false,
+            TccAuthorizationState::NotApplicable,
+            None,
+            None,
+            None,
+            None,
+            None,
+            active_identity,
+            "not_applicable".to_owned(),
+            None,
+            Some(format!("tcc_not_applicable_on_{}", std::env::consts::OS)),
+            None,
+        );
+    }
+
+    let persisted_record = persisted.ok().flatten();
+    if let Some(mut host) = host_snapshot
+        && host.host_pid.is_some()
+    {
+        if let Some(active) = active_identity.as_ref() {
+            let foreign_from_host = host
+                .code_identity
+                .as_ref()
+                .is_some_and(|h| is_foreign_signer_same_bundle_id(h, active));
+            let foreign_from_persisted = persisted_record
+                .as_ref()
+                .is_some_and(|p| is_foreign_signer_same_bundle_id(&p.code_identity, active))
+                && host.authorization_state != TccAuthorizationState::AuthorizationLost;
+            if foreign_from_host || foreign_from_persisted {
+                return build_snapshot(
+                    true,
+                    TccAuthorizationState::AuthorizationLost,
+                    host.target_path,
+                    host.bundle_path.or(bundle_display),
+                    host.bundle_id.or(bundle_id),
+                    host.host_pid,
+                    host.host_boot_id,
+                    Some(active.clone()),
+                    "foreign_signer".to_owned(),
+                    host.probed_at_ms,
+                    Some("foreign_signer_destroyed_grant".to_owned()),
+                    Some(TCC_READD_NEXT_STEP.to_owned()),
+                );
+            }
+        }
+        if host.bundle_path.is_none() {
+            host.bundle_path = bundle_display;
+        }
+        if host.bundle_id.is_none() {
+            host.bundle_id = bundle_id;
+        }
+        if host.next_step.is_none() && host.next_action.is_some() {
+            host.next_step = host.next_action.clone();
+        }
+        return host;
+    }
+
+    if let Some(record) = persisted_record {
+        if active_identity
+            .as_ref()
+            .is_some_and(|a| is_foreign_signer_same_bundle_id(&record.code_identity, a))
+            || record.authorization_state == TccAuthorizationState::AuthorizationLost
+        {
+            return build_snapshot(
+                true,
+                TccAuthorizationState::AuthorizationLost,
+                None,
+                bundle_display,
+                bundle_id,
+                None,
+                None,
+                active_identity.or(Some(record.code_identity)),
+                "foreign_signer".to_owned(),
+                Some(record.probed_at_ms),
+                Some("foreign_signer_destroyed_grant".to_owned()),
+                Some(TCC_READD_NEXT_STEP.to_owned()),
+            );
+        }
+        if record.authorization_state == TccAuthorizationState::PendingVerification {
+            return build_snapshot(
+                true,
+                TccAuthorizationState::PendingVerification,
+                None,
+                bundle_display,
+                bundle_id,
+                None,
+                None,
+                active_identity.or(Some(record.code_identity)),
+                record.probe,
+                Some(record.probed_at_ms),
+                record.reason,
+                Some(TCC_GRANT_NEXT_STEP.to_owned()),
+            );
+        }
+    }
+
+    build_snapshot(
+        true,
+        TccAuthorizationState::Unknown,
+        None,
+        bundle_display,
+        bundle_id,
+        None,
+        None,
+        active_identity,
+        "host_unreachable".to_owned(),
+        None,
+        Some("managed_host_unreachable".to_owned()),
+        Some(
+            "Start the managed herdr-mcp host, then run `herdr-mcp permissions status`.".to_owned(),
+        ),
+    )
+}
+
+/// Collect read-only TCC status from the running managed host `/health`.
+/// Never launches an app, opens Settings, or probes protected directories.
+pub(crate) fn collect_managed_host_tcc_status(
+    config_dir: &Path,
+    runtime_port: u16,
+) -> RuntimeTccAuthSnapshot {
+    if !cfg!(target_os = "macos") {
+        return project_managed_host_tcc_status(false, None, None, None, Ok(None));
+    }
+    if let Some(controller) = active_host_tcc() {
+        return controller.snapshot();
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let bundle_path = home.as_deref().map(managed_host_bundle_path);
+    let runtime_bin = active_runtime_binary_path(config_dir);
+    let active_identity = runtime_bin
+        .is_file()
+        .then(|| inspect_runtime_code_identity(&runtime_bin));
+    let host_snapshot = fetch_host_health_tcc_snapshot(runtime_port);
+    let persisted = read_persisted_runtime_tcc_auth(config_dir);
+    project_managed_host_tcc_status(
+        true,
+        bundle_path.as_deref(),
+        active_identity,
+        host_snapshot,
+        persisted,
+    )
+}
+
+fn fetch_host_health_tcc_snapshot(runtime_port: u16) -> Option<RuntimeTccAuthSnapshot> {
+    if runtime_port == 0 {
+        return None;
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_millis(750))
+        .connect_timeout(std::time::Duration::from_millis(500))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .ok()?;
+    let url = format!("http://127.0.0.1:{runtime_port}/health");
+    let response = client.get(url).send().ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let payload: Value = response.json().ok()?;
+    let tcc_val = payload.get("tcc_authorization")?.clone();
+    serde_json::from_value::<RuntimeTccAuthSnapshot>(tcc_val).ok()
+}
+
+/// Ask the running managed host to mark `pending_verification` or run a bounded
+/// host-side verification probe via `POST /internal/tcc/verify`.
+#[cfg(target_os = "macos")]
+pub(crate) fn request_host_tcc_verify(
+    runtime_port: u16,
+    bearer_token: &str,
+    action: &str,
+) -> Result<RuntimeTccAuthSnapshot, String> {
+    if runtime_port == 0 {
+        return Err("managed host port is not configured".to_owned());
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(4))
+        .connect_timeout(std::time::Duration::from_secs(1))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|error| format!("cannot build local host HTTP client: {error}"))?;
+    let url = format!("http://127.0.0.1:{runtime_port}/internal/tcc/verify");
+    let response = client
+        .post(url)
+        .header("Host", format!("127.0.0.1:{runtime_port}"))
+        .bearer_auth(bearer_token)
+        .json(&json!({ "action": action }))
+        .send()
+        .map_err(|error| format!("managed host verification request failed: {error}"))?;
+    let status = response.status();
+    let payload: Value = response
+        .json()
+        .map_err(|error| format!("invalid managed host verification response: {error}"))?;
+    if !status.is_success() {
+        let message = payload
+            .get("message")
+            .or_else(|| payload.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("managed host rejected tcc verification");
+        return Err(format!("{message} (HTTP {status})"));
+    }
+    serde_json::from_value::<RuntimeTccAuthSnapshot>(payload)
+        .map_err(|error| format!("invalid host TCC snapshot: {error}"))
+}
+
+/// Persist `pending_verification` locally for the active runtime binary (or
+/// placeholder local identity when no installed generation binary exists yet).
+#[cfg(target_os = "macos")]
+pub(crate) fn record_pending_verification(config_dir: &Path) -> Result<(), String> {
+    let target = active_runtime_binary_path(config_dir);
+    let identity = if target.is_file() {
+        inspect_runtime_code_identity(&target)
+    } else if let Ok(Some(prev)) = read_persisted_runtime_tcc_auth(config_dir) {
+        prev.code_identity
+    } else {
+        RuntimeCodeIdentity {
+            mode: "unverifiable".to_owned(),
+            identifier: Some(crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned()),
+            team: None,
+            cdhash: None,
+            designated_requirement: None,
+        }
+    };
+    let record = PersistedRuntimeTccAuth {
+        schema_version: RUNTIME_AUTH_SCHEMA_VERSION,
+        authorization_state: TccAuthorizationState::PendingVerification,
+        code_identity: identity,
+        probe: "pending_verification".to_owned(),
+        probed_at_ms: unix_now_ms(),
+        reason: Some("permissions_grant_pending_verification".to_owned()),
+    };
+    persist_runtime_tcc_auth(config_dir, &record)
 }
 
 #[cfg(test)]
@@ -1732,7 +2956,9 @@ mod tests {
         assert!(status_line.contains("team=TEAM123456"));
         assert!(!status_line.starts_with("OK"));
 
-        // `doctor --json` single_host section keeps tcc unknown and subsystem not ready.
+        // `doctor --json` single_host section keeps tcc not ready and subsystem not ready.
+        // The classifier is platform-gated: macOS reports `unknown` here, while a
+        // non-macOS host has no TCC at all and reports `not_applicable`.
         let probes = SingleHostLiveProbes {
             runtime_tcc_auth: Some(&auth_unknown),
             ..SingleHostLiveProbes::default()
@@ -1746,7 +2972,11 @@ mod tests {
         );
         assert_eq!(
             single_host.tcc.authorization_state,
-            TccAuthorizationState::Unknown
+            if cfg!(target_os = "macos") {
+                TccAuthorizationState::Unknown
+            } else {
+                TccAuthorizationState::NotApplicable
+            }
         );
         assert!(!single_host.tcc.ready);
         assert_eq!(
@@ -1826,6 +3056,585 @@ mod tests {
                     && r.identity_transition == IdentityTransition::Unknown
                     && r.reason == "runtime_code_identity_unverifiable"
         ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn fake_local_self_signed_identity(leaf_sha1: &str, cdhash: &str) -> RuntimeCodeIdentity {
+        RuntimeCodeIdentity {
+            mode: "local-self-signed".to_owned(),
+            identifier: Some(crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned()),
+            team: None,
+            cdhash: Some(cdhash.to_owned()),
+            designated_requirement: Some(format!(
+                "identifier \"{}\" and certificate leaf = H\"{leaf_sha1}\"",
+                crate::macos_privacy::STABLE_CODE_IDENTIFIER
+            )),
+        }
+    }
+
+    struct EnvVarRestore {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarRestore {
+        fn set(key: &'static str, value: &std::ffi::OsStr) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarRestore {
+        fn drop(&mut self) {
+            unsafe {
+                match self.previous.take() {
+                    Some(val) => std::env::set_var(self.key, val),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    /// Main path (injected host probe + fake clock, zero real TCC changes):
+    /// 1. LaunchServices bundle validation rejects `/tmp` and accepts `~/Applications/Herdr MCP.app`.
+    /// 2. Host starts unauthorized -> `/health`, `single_host`, and status project `ready=false`,
+    ///    `scope="protected_roots"`. The platform classifier decides the state: macOS
+    ///    `required` with `next_step`; non-macOS `not_applicable` with no next step. On macOS,
+    ///    protected-root exec refuses with `protected_root_authorization_required` and
+    ///    `delivery_state=not_delivered` with zero sessions.
+    /// 3. `mark_pending_verification` keeps `pending_verification` (`ready=false`) while denied.
+    /// 4. Injected probe grants -> `verify_now()` becomes `granted` (`ready=true`); same-certificate
+    ///    re-sign across generations (new cdhash, same DR) keeps `granted` when probe still passes.
+    /// 5. Authorized protected-root `herdr_exec` (with duplicate-key replay) and `herdr_exec_start`
+    ///    (`read` + `kill`) succeed; non-protected root succeeds; out-of-root and symlink escape still refuse;
+    ///    TTL caches within window and re-probes once fake clock passes TTL.
+    #[test]
+    fn user_protected_root_exec_and_status_lifecycle_with_managed_host() {
+        #[cfg(target_os = "macos")]
+        use crate::exec_sessions::ExecRegistry;
+        #[cfg(target_os = "macos")]
+        use crate::projects::{ProjectInfo, ProjectTopology};
+        #[cfg(target_os = "macos")]
+        use crate::state_store::StateStore;
+        #[cfg(target_os = "macos")]
+        use std::collections::{BTreeMap, HashMap};
+        use std::sync::{Arc, Mutex};
+
+        let _env_guard = crate::test_env::lock();
+        let root = unique_temp_dir("herdr-tcc2-main");
+        let home = root.join("home");
+        let config_dir = home.join(".config/herdr-mcp");
+        let protected_repo = home.join("Documents/demo-repo");
+        let ordinary_repo = home.join("work/ordinary-repo");
+        let outside_dir = root.join("outside");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&protected_repo).unwrap();
+        fs::create_dir_all(&ordinary_repo).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        let _home_guard = EnvVarRestore::set("HOME", home.as_os_str());
+
+        // 1. LaunchServices bundle validation rejects /tmp and accepts ~/Applications/Herdr MCP.app.
+        let synthetic_home = Path::new("/Users/example-tcc2");
+        let bad_tmp_bundle = PathBuf::from("/tmp/Herdr MCP.app");
+        assert!(validate_launchservices_bundle_location(&bad_tmp_bundle, synthetic_home).is_err());
+        let good_bundle = managed_host_bundle_path(synthetic_home);
+        assert!(validate_launchservices_bundle_location(&good_bundle, synthetic_home).is_ok());
+
+        let cert_a = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let id_gen_a =
+            fake_local_self_signed_identity(cert_a, "1111111111111111111111111111111111111111");
+        let id_gen_b =
+            fake_local_self_signed_identity(cert_a, "2222222222222222222222222222222222222222");
+
+        let probe_outcome = Arc::new(Mutex::new(BoundedProbeOutcome::Denied));
+        let probe_calls = Arc::new(AtomicU64::new(0));
+        let now_ms = Arc::new(AtomicU64::new(1_700_000_000_000));
+
+        let controller_a = Arc::new(HostTccController::with_injected(
+            true,
+            config_dir.clone(),
+            Some(active_runtime_binary_path(&config_dir)),
+            Some(good_bundle.clone()),
+            crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned(),
+            9001,
+            "genA-pid-9001".to_owned(),
+            Some(id_gen_a.clone()),
+            HOST_TCC_PROBE_TTL_MS,
+            {
+                let probe_outcome = probe_outcome.clone();
+                let probe_calls = probe_calls.clone();
+                Arc::new(move || {
+                    probe_calls.fetch_add(1, Ordering::Relaxed);
+                    probe_outcome.lock().unwrap().clone()
+                })
+            },
+            {
+                let now_ms = now_ms.clone();
+                Arc::new(move || now_ms.load(Ordering::Relaxed))
+            },
+        ));
+        let mut active_guard = HostTccActiveGuard::activate(controller_a.clone());
+
+        // 2. Unauthorized initial probe -> Denied => Required, ready=false.
+        let initial = controller_a.verify_now();
+        assert_eq!(initial.authorization_state, TccAuthorizationState::Required);
+        assert!(!initial.ready);
+        assert_eq!(initial.scope, "protected_roots");
+        assert!(initial.next_step.is_some());
+
+        let projected = project_managed_host_tcc_status(
+            true,
+            Some(&good_bundle),
+            Some(id_gen_a.clone()),
+            Some(initial.clone()),
+            read_persisted_runtime_tcc_auth(&config_dir),
+        );
+        assert!(!projected.ready);
+        assert_eq!(projected.host_pid, Some(9001));
+
+        let probes = SingleHostLiveProbes {
+            runtime_tcc_auth: Some(&initial),
+            ..SingleHostLiveProbes::default()
+        };
+        let inv = collect_inventory_in(
+            &home,
+            &config_dir,
+            &InstanceId::default_instance(),
+            None,
+            &probes,
+        );
+        assert!(!inv.tcc.ready);
+        assert_eq!(inv.tcc.scope.as_deref(), Some("protected_roots"));
+        // The injected probe carries macOS semantics (hence `scope`), but the
+        // inventory classifier is platform-gated: macOS stays `required` with a
+        // next step, while a non-macOS host reports `not_applicable` and no step.
+        assert_eq!(
+            inv.tcc.authorization_state,
+            if cfg!(target_os = "macos") {
+                TccAuthorizationState::Required
+            } else {
+                TccAuthorizationState::NotApplicable
+            }
+        );
+        assert_eq!(inv.tcc.next_step.is_some(), cfg!(target_os = "macos"));
+        // Non-macOS has no TCC gate at all: protected paths are not refused by TCC
+        // (containment stays with the managed-roots checks).
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            gate_protected_root_fs_request(
+                false,
+                "fs_patch",
+                &json!({ "root": protected_repo.to_string_lossy() }),
+                &home,
+                &initial,
+            )
+            .is_none()
+        );
+
+        #[cfg(target_os = "macos")]
+        let mut projects = BTreeMap::new();
+        #[cfg(target_os = "macos")]
+        for dir in [&protected_repo, &ordinary_repo] {
+            projects.insert(
+                dir.clone(),
+                ProjectInfo {
+                    root: dir.clone(),
+                    vcs: None,
+                    managed: false,
+                    dirty: false,
+                    changed_files: 0,
+                    git_status_observed: false,
+                    git_status_source: None,
+                    pane_ids: Vec::new(),
+                    cwds: vec![dir.clone()],
+                },
+            );
+        }
+        #[cfg(target_os = "macos")]
+        let topology = ProjectTopology {
+            projects,
+            pane_to_workspace: HashMap::new(),
+        };
+        #[cfg(target_os = "macos")]
+        let registry = ExecRegistry::new(root.join("exec")).unwrap();
+        #[cfg(target_os = "macos")]
+        let store = Arc::new(Mutex::new(
+            StateStore::open_in_dir(&root, "state-tcc2-main").unwrap(),
+        ));
+
+        #[cfg(target_os = "macos")]
+        {
+            let denied_exec = crate::utility_exec::run_durable_for_none(
+                &topology,
+                &registry,
+                &store,
+                &json!({
+                    "project_root": protected_repo.to_string_lossy(),
+                    "command": "pwd",
+                    "intent": "idempotent_write",
+                    "idempotency_key": "tcc2-unauth-1",
+                }),
+            );
+            assert_eq!(denied_exec["ok"], false);
+            assert_eq!(denied_exec["code"], PROTECTED_ROOT_EXEC_AUTH_REQUIRED_CODE);
+            assert_eq!(denied_exec["delivery_state"], "not_delivered");
+
+            let denied_start = crate::exec_tools::start_none(
+                &topology,
+                &registry,
+                &json!({
+                    "root": protected_repo.to_string_lossy(),
+                    "command": "sleep 5",
+                }),
+            );
+            assert_eq!(denied_start["ok"], false);
+            assert_eq!(denied_start["code"], PROTECTED_ROOT_EXEC_AUTH_REQUIRED_CODE);
+            assert_eq!(denied_start["delivery_state"], "not_delivered");
+            assert_eq!(
+                registry.health_diagnostics()["count"],
+                json!(0),
+                "unauthorized protected-root exec must not spawn any session"
+            );
+            assert_eq!(
+                registry.health_diagnostics()["running"],
+                json!(0),
+                "unauthorized protected-root exec must not have any running session"
+            );
+        }
+
+        // 3. `mark_pending_verification` stays pending_verification while denied.
+        let pending = controller_a.mark_pending_verification();
+        assert_eq!(
+            pending.authorization_state,
+            TccAuthorizationState::PendingVerification
+        );
+        assert!(!pending.ready);
+        let still_pending = controller_a.verify_now();
+        assert_eq!(
+            still_pending.authorization_state,
+            TccAuthorizationState::PendingVerification
+        );
+        assert!(!still_pending.ready);
+
+        // 4. Probe becomes Granted -> ready=true; same-cert re-sign gen B preserves Granted.
+        *probe_outcome.lock().unwrap() = BoundedProbeOutcome::Granted;
+        now_ms.fetch_add(100, Ordering::Relaxed);
+        let granted_a = controller_a.verify_now();
+        assert_eq!(
+            granted_a.authorization_state,
+            TccAuthorizationState::Granted
+        );
+        assert!(granted_a.ready);
+        assert_eq!(granted_a.next_step, None);
+
+        // Simulate host restart on generation B signed with the SAME certificate (different cdhash).
+        drop(active_guard);
+        let controller_b = Arc::new(HostTccController::with_injected(
+            true,
+            config_dir.clone(),
+            Some(active_runtime_binary_path(&config_dir)),
+            Some(good_bundle.clone()),
+            crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned(),
+            9002,
+            "genB-pid-9002".to_owned(),
+            Some(id_gen_b.clone()),
+            HOST_TCC_PROBE_TTL_MS,
+            {
+                let probe_outcome = probe_outcome.clone();
+                let probe_calls = probe_calls.clone();
+                Arc::new(move || {
+                    probe_calls.fetch_add(1, Ordering::Relaxed);
+                    probe_outcome.lock().unwrap().clone()
+                })
+            },
+            {
+                let now_ms = now_ms.clone();
+                Arc::new(move || now_ms.load(Ordering::Relaxed))
+            },
+        ));
+        active_guard = HostTccActiveGuard::activate(controller_b.clone());
+        let granted_b = controller_b.verify_now();
+        assert_eq!(
+            granted_b.authorization_state,
+            TccAuthorizationState::Granted
+        );
+        assert!(granted_b.ready);
+
+        // TTL caching check: calling verify_for_protected_exec within TTL reuses cached probe.
+        let calls_before = probe_calls.load(Ordering::Relaxed);
+        now_ms.fetch_add(1_000, Ordering::Relaxed);
+        assert!(controller_b.verify_for_protected_exec().ready);
+        assert_eq!(probe_calls.load(Ordering::Relaxed), calls_before);
+
+        // Advance past TTL -> re-probes once.
+        now_ms.fetch_add(HOST_TCC_PROBE_TTL_MS + 10, Ordering::Relaxed);
+        assert!(controller_b.verify_for_protected_exec().ready);
+        assert_eq!(probe_calls.load(Ordering::Relaxed), calls_before + 1);
+
+        // 5. Authorized protected-root exec + start/read/kill + replay + ordinary + out-of-root/symlink.
+        #[cfg(target_os = "macos")]
+        {
+            let exec_res = crate::utility_exec::run_durable_for_none(
+                &topology,
+                &registry,
+                &store,
+                &json!({
+                    "project_root": protected_repo.to_string_lossy(),
+                    "command": "printf 'tcc2-ok\\n'",
+                    "intent": "idempotent_write",
+                    "idempotency_key": "tcc2-exec-key-1",
+                }),
+            );
+            assert_eq!(
+                exec_res["ok"], true,
+                "authorized protected exec failed: {exec_res}"
+            );
+            assert!(
+                exec_res["output"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("tcc2-ok")
+            );
+            assert_eq!(exec_res["exit_code"], 0);
+
+            // Duplicate idempotency key replays without re-running.
+            let replay_res = crate::utility_exec::run_durable_for_none(
+                &topology,
+                &registry,
+                &store,
+                &json!({
+                    "project_root": protected_repo.to_string_lossy(),
+                    "command": "printf 'tcc2-ok\\n'",
+                    "intent": "idempotent_write",
+                    "idempotency_key": "tcc2-exec-key-1",
+                }),
+            );
+            assert_eq!(replay_res["idempotent_replay"], true);
+
+            // Non-protected root keeps working.
+            let ordinary_res = crate::utility_exec::run_durable_for_none(
+                &topology,
+                &registry,
+                &store,
+                &json!({
+                    "project_root": ordinary_repo.to_string_lossy(),
+                    "command": "printf 'ordinary-ok\\n'",
+                }),
+            );
+            assert_eq!(ordinary_res["ok"], true);
+
+            // Out-of-root and symlink escape keep refusing with their existing codes.
+            let outside_res = crate::utility_exec::run_durable_for_none(
+                &topology,
+                &registry,
+                &store,
+                &json!({
+                    "project_root": outside_dir.to_string_lossy(),
+                    "command": "pwd",
+                }),
+            );
+            assert_eq!(outside_res["ok"], false);
+            assert_eq!(outside_res["reason"], "outside_managed_roots");
+
+            let symlink_escape = protected_repo.join("escape-link");
+            std::os::unix::fs::symlink(&outside_dir, &symlink_escape).unwrap();
+            let escape_start = crate::exec_tools::start_none(
+                &topology,
+                &registry,
+                &json!({
+                    "root": symlink_escape.to_string_lossy(),
+                    "command": "pwd",
+                }),
+            );
+            assert_eq!(escape_start["ok"], false);
+            assert_ne!(escape_start["code"], PROTECTED_ROOT_EXEC_AUTH_REQUIRED_CODE);
+
+            // Long-lived session start -> read -> kill in protected root.
+            let started = crate::exec_tools::start_none(
+                &topology,
+                &registry,
+                &json!({
+                    "root": protected_repo.to_string_lossy(),
+                    "command": "printf 'stream-byte\\n'; sleep 10",
+                }),
+            );
+            assert_eq!(started["ok"], true, "protected start failed: {started}");
+            let session_id = started["session_id"].as_str().unwrap().to_owned();
+            let mut saw_output = false;
+            for _ in 0..40 {
+                let read = crate::exec_tools::read(
+                    &registry,
+                    &json!({ "session_id": session_id, "cursor": 0 }),
+                );
+                if read["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("stream-byte")
+                {
+                    saw_output = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert!(
+                saw_output,
+                "expected real output bytes from protected start"
+            );
+            let killed = crate::exec_tools::kill(&registry, &json!({ "session_id": session_id }));
+            assert_eq!(killed["ok"], true);
+        }
+
+        drop(active_guard);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Failure paths (injected probe + fake clock, zero real TCC):
+    /// 1. Foreign signer with the same bundle ID destroys the existing grant ->
+    ///    status immediately flips to `authorization_lost` with re-add guidance,
+    ///    and protected-root exec refuses with zero sessions.
+    /// 2. Revocation -> once TTL expires and probe returns Denied, host closes
+    ///    protected roots immediately (`ready=false`, `protected_root_authorization_required`).
+    /// 3. Host unreachable -> read-only status projection NEVER keeps showing `ready=true`
+    ///    even when a stale persisted record was `granted`.
+    #[test]
+    fn user_loses_protected_root_access_on_foreign_signer_or_revocation() {
+        let _env_guard = crate::test_env::lock();
+        let root = unique_temp_dir("herdr-tcc2-fail");
+        let home = root.join("home");
+        let config_dir = home.join(".config/herdr-mcp");
+        let protected_repo = home.join("Documents/demo-repo");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&protected_repo).unwrap();
+        let _home_guard = EnvVarRestore::set("HOME", home.as_os_str());
+
+        let cert_a = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let cert_b = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let id_a =
+            fake_local_self_signed_identity(cert_a, "1111111111111111111111111111111111111111");
+        let id_b =
+            fake_local_self_signed_identity(cert_b, "3333333333333333333333333333333333333333");
+        let good_bundle = managed_host_bundle_path(&home);
+
+        // Persist a prior Granted receipt under certificate A.
+        persist_runtime_tcc_auth(
+            &config_dir,
+            &PersistedRuntimeTccAuth {
+                schema_version: RUNTIME_AUTH_SCHEMA_VERSION,
+                authorization_state: TccAuthorizationState::Granted,
+                code_identity: id_a.clone(),
+                probe: "host_verified".to_owned(),
+                probed_at_ms: 1_700_000_000_000,
+                reason: None,
+            },
+        )
+        .unwrap();
+
+        // 1. Host unreachable NEVER reports ready=true from stale persisted Granted.
+        let unreachable_status = project_managed_host_tcc_status(
+            true,
+            Some(&good_bundle),
+            Some(id_a),
+            None,
+            read_persisted_runtime_tcc_auth(&config_dir),
+        );
+        assert_eq!(
+            unreachable_status.authorization_state,
+            TccAuthorizationState::Unknown
+        );
+        assert!(!unreachable_status.ready);
+        assert_eq!(unreachable_status.probe, "host_unreachable");
+
+        // 2. Foreign signer (cert B, same bundle ID) destroys the grant immediately.
+        let now_ms = Arc::new(AtomicU64::new(1_700_000_010_000));
+        let probe_outcome = Arc::new(Mutex::new(BoundedProbeOutcome::Granted));
+        let foreign_host = Arc::new(HostTccController::with_injected(
+            true,
+            config_dir.clone(),
+            Some(active_runtime_binary_path(&config_dir)),
+            Some(good_bundle.clone()),
+            crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned(),
+            9101,
+            "foreign-pid-9101".to_owned(),
+            Some(id_b),
+            HOST_TCC_PROBE_TTL_MS,
+            {
+                let probe_outcome = probe_outcome.clone();
+                Arc::new(move || probe_outcome.lock().unwrap().clone())
+            },
+            {
+                let now_ms = now_ms.clone();
+                Arc::new(move || now_ms.load(Ordering::Relaxed))
+            },
+        ));
+        let foreign_snap = foreign_host.verify_now();
+        assert_eq!(
+            foreign_snap.authorization_state,
+            TccAuthorizationState::AuthorizationLost
+        );
+        assert!(!foreign_snap.ready);
+        assert!(foreign_snap.authorization_required);
+        assert!(
+            foreign_snap
+                .next_step
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Re-add")
+        );
+
+        let _foreign_guard = HostTccActiveGuard::activate(foreign_host);
+        let err = verify_managed_host_protected_root_exec(
+            "herdr_exec",
+            Some("w1"),
+            &protected_repo,
+            "pwd",
+        )
+        .expect_err("foreign signer must refuse protected-root exec");
+        assert_eq!(err["code"], PROTECTED_ROOT_EXEC_AUTH_REQUIRED_CODE);
+        assert_eq!(err["authorization_state"], "authorization_lost");
+        assert_eq!(err["delivery_state"], "not_delivered");
+        drop(_foreign_guard);
+
+        // 3. Immediate revocation: fresh host starts Granted, then probe flips to Denied after TTL.
+        let _ = fs::remove_file(runtime_auth_path(&config_dir));
+        let revocable_host = Arc::new(HostTccController::with_injected(
+            true,
+            config_dir,
+            None,
+            Some(good_bundle),
+            crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned(),
+            9102,
+            "revoke-pid-9102".to_owned(),
+            None,
+            HOST_TCC_PROBE_TTL_MS,
+            {
+                let probe_outcome = probe_outcome.clone();
+                Arc::new(move || probe_outcome.lock().unwrap().clone())
+            },
+            {
+                let now_ms = now_ms.clone();
+                Arc::new(move || now_ms.load(Ordering::Relaxed))
+            },
+        ));
+        assert!(revocable_host.verify_now().ready);
+
+        *probe_outcome.lock().unwrap() = BoundedProbeOutcome::Denied;
+        now_ms.fetch_add(HOST_TCC_PROBE_TTL_MS + 50, Ordering::Relaxed);
+
+        let _revoke_guard = HostTccActiveGuard::activate(revocable_host.clone());
+        let revoked_err = verify_managed_host_protected_root_exec(
+            "herdr_exec_start",
+            None,
+            &protected_repo,
+            "ls",
+        )
+        .expect_err("revoked TCC must immediately close protected roots");
+        assert_eq!(revoked_err["code"], PROTECTED_ROOT_EXEC_AUTH_REQUIRED_CODE);
+        assert_eq!(revoked_err["delivery_state"], "not_delivered");
+        assert!(!revocable_host.snapshot().ready);
 
         let _ = fs::remove_dir_all(&root);
     }
