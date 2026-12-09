@@ -3090,6 +3090,8 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    include!("app_tx_writer_fence_tests.rs");
+
     static NEXT_TX_TEST: AtomicU64 = AtomicU64::new(0);
 
     fn isolated_root(tag: &str) -> PathBuf {
@@ -3152,6 +3154,7 @@ mod tests {
 
     struct FakeAppTransactionOps {
         state: Mutex<FakeState>,
+        fence_probe: Mutex<Option<FenceProbe>>,
         cleanup_sync_fault: Mutex<Option<(AppTransactionKind, AppTransactionState, PathBuf)>>,
         preflight_probe: Mutex<Option<(&'static str, rusqlite::Connection)>>,
     }
@@ -3180,6 +3183,7 @@ mod tests {
             Self {
                 cleanup_sync_fault: Mutex::new(None),
                 preflight_probe: Mutex::new(None),
+                fence_probe: Mutex::new(None),
                 state: Mutex::new(FakeState {
                     expected_identity: identity.clone(),
                     signer_identity: identity,
@@ -3260,6 +3264,9 @@ mod tests {
             label: &str,
             expected_pid: Option<u64>,
         ) -> Result<(), String> {
+            if let Some(p) = self.fence_probe.lock().unwrap().as_mut() {
+                p.reach("owner", expected_pid, false);
+            }
             let mut guard = self.state.lock().unwrap();
             guard.stop_calls.push((label.to_owned(), expected_pid));
             if expected_pid.is_some() && guard.pid != expected_pid {
@@ -3351,6 +3358,11 @@ mod tests {
             sync_dir(parent)
         }
         fn checkpoint(&self, point: AppTxFailurePoint) -> Result<(), String> {
+            if point == AppTxFailurePoint::RenameOldToBackup
+                && let Some(p) = self.fence_probe.lock().unwrap().as_mut()
+            {
+                p.reach("external", None, self.state.lock().unwrap().pid.is_none());
+            }
             if self.state.lock().unwrap().fail_at == Some(point) {
                 return Err(format!("injected failure at {point:?}"));
             }
