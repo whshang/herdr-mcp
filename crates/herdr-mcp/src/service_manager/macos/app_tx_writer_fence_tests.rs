@@ -239,3 +239,152 @@ fn writer_fence_red_old_owner_final_ack_survives_rollback() {
 fn writer_fence_red_independent_writer_ack_cannot_be_lost_in_cutover() {
     exercise_two_process_ledger_rollback("external");
 }
+
+// Executable acceptance specification only. There is NO fake maintenance-proof
+// issuer: the production implementation does not supply one at this commit.
+#[derive(PartialEq, Eq)]
+struct GuardSurface {
+    pid: Option<u64>,
+    stops: usize,
+    boots: usize,
+    generation: Option<PathBuf>,
+    bundle: String,
+    plist: String,
+    marker: String,
+    db_inode: u64,
+    ledger: std::collections::BTreeMap<String, Option<Vec<u8>>>,
+    transactions: std::collections::BTreeMap<PathBuf, Vec<u8>>,
+}
+
+fn guard_surface(p: &ServicePaths, ops: &FakeAppTransactionOps) -> GuardSurface {
+    use std::os::unix::fs::MetadataExt;
+    let s = ops.state.lock().unwrap();
+    let tx = app_transactions_dir(p);
+    GuardSurface {
+        pid: s.pid,
+        stops: s.stop_calls.len(),
+        boots: s.bootstrap_calls.len(),
+        generation: current_target(p).unwrap(),
+        bundle: bundle_manifest_sha256(&p.stable_app_bundle).unwrap(),
+        plist: sha256_bytes(&fs::read(&p.plist).unwrap()),
+        marker: sha256_bytes(&fs::read(app_layout_marker_path(p)).unwrap()),
+        db_inode: fs::metadata(p.config_dir.join("state.db")).unwrap().ino(),
+        ledger: snapshot_ledger_bytes(&p.config_dir),
+        transactions: if tx.is_dir() {
+            snapshot_dir_bytes(&tx)
+        } else {
+            Default::default()
+        },
+    }
+}
+
+fn require_undisturbed(before: &GuardSurface, after: &GuardSurface, status: &str, admitted: bool) {
+    let host_ok = before.pid.is_some()
+        && before.pid == after.pid
+        && before.stops == after.stops
+        && before.boots == after.boots;
+    let disk_ok = before.generation == after.generation
+        && before.bundle == after.bundle
+        && before.plist == after.plist
+        && before.marker == after.marker;
+    let ledger_ok = before.db_inode == after.db_inode && before.ledger == after.ledger;
+    let journal_ok = before.transactions == after.transactions;
+    eprintln!(
+        "MAINT_CONTRACT status={status} expected_disposition={admitted} same_host_no_stop={host_ok} unchanged_layout={disk_ok} identical_ledger={ledger_ok} unchanged_journal={journal_ok}"
+    );
+    assert!(
+        admitted && host_ok && disk_ok && ledger_ok && journal_ok,
+        "maintenance was not refused/deferred before touching the protected surface: {status}"
+    );
+}
+
+fn rejected_without_maintenance<T>(r: &Result<T, String>) -> bool {
+    r.as_ref()
+        .err()
+        .is_some_and(|s| s.contains("offline_maintenance_required"))
+}
+
+#[test]
+fn maintenance_contract_update_without_proof_must_leave_healthy_owner_and_disk_intact() {
+    let e = setup_active_app_env("guard-update");
+    let before = guard_surface(&e.paths, &e.ops);
+    let r = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops);
+    let status = r.as_ref().err().map(String::as_str).unwrap_or("accepted");
+    require_undisturbed(
+        &before,
+        &guard_surface(&e.paths, &e.ops),
+        status,
+        rejected_without_maintenance(&r),
+    );
+}
+
+#[test]
+fn maintenance_contract_rollback_without_proof_must_leave_healthy_owner_and_disk_intact() {
+    let s = seed_crashed_update("guard-rollback", AppBundleRenameStage::Committed, true);
+    let p = &s.env.paths;
+    // Seed a *previously* completed update transaction without asking the gate
+    // under test to grant any exception. No production admission hook is altered.
+    let mut j = read_active_app_transaction(p).unwrap().unwrap();
+    assert!(j.cutover_committed);
+    j.state = AppTransactionState::Committed;
+    write_app_transaction_journal(p, &j).unwrap();
+    reap_terminal_artifacts(p, &j, &s.fresh_ops).unwrap();
+    let before = guard_surface(p, &s.fresh_ops);
+    let r = rollback_app_bundle(p, &s.env.lease, &s.fresh_ops);
+    let status = r.as_ref().err().map(String::as_str).unwrap_or("accepted");
+    require_undisturbed(
+        &before,
+        &guard_surface(p, &s.fresh_ops),
+        status,
+        rejected_without_maintenance(&r),
+    );
+}
+
+#[test]
+fn maintenance_contract_pending_journal_service_mutation_must_not_rewind_online() {
+    let s = seed_crashed_update(
+        "guard-pending-mutation",
+        AppBundleRenameStage::OldHostStopped,
+        false,
+    );
+    let p = &s.env.paths;
+    let before = guard_surface(p, &s.fresh_ops);
+    let r = recover_unfinished_app_transaction_if_needed(p, &s.env.lease, &s.fresh_ops);
+    let status = r
+        .as_ref()
+        .err()
+        .map(String::as_str)
+        .unwrap_or("attempted online recovery");
+    require_undisturbed(
+        &before,
+        &guard_surface(p, &s.fresh_ops),
+        status,
+        rejected_without_maintenance(&r),
+    );
+}
+
+#[test]
+fn maintenance_contract_pending_journal_same_owner_start_must_not_restore_over_healthy_service() {
+    let s = seed_crashed_update(
+        "guard-pending-start",
+        AppBundleRenameStage::OldHostStopped,
+        false,
+    );
+    let p = &s.env.paths;
+    drop(s.env.lease);
+    let before = guard_surface(p, &s.fresh_ops);
+    let r = recover_app_transaction_on_host_start_in(
+        p,
+        &s.fresh_ops,
+        before.pid.unwrap(),
+        Some(&s.env.gen_a),
+    );
+    let status = r.as_ref().err().map(String::as_str).unwrap_or("proceed");
+    // Same, verified generation may continue *without* modifying the journal/DB.
+    require_undisturbed(
+        &before,
+        &guard_surface(p, &s.fresh_ops),
+        status,
+        matches!(r, Ok(HostStartRecoveryAction::Proceed)) || rejected_without_maintenance(&r),
+    );
+}
