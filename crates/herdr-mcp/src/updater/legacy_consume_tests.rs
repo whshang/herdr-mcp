@@ -2363,6 +2363,43 @@ pub(super) mod joined {
 
     const BRIDGE_CRASH_HELPER: &str =
         "updater::legacy_consume_tests::joined::legacy_worker_production_bridge_crash_child";
+    const UPDATE_STATUS_STDOUT_MARKER: &str = "__HERDR_UPDATE_STATUS_STDOUT_BEGIN__";
+
+    fn wait_child_with_output(
+        child: &mut Child,
+        timeout: std::time::Duration,
+        label: &str,
+    ) -> (std::process::ExitStatus, String, String) {
+        let mut child_stdout = child.stdout.take().unwrap();
+        let mut child_stderr = child.stderr.take().unwrap();
+        let stdout_reader = std::thread::spawn(move || {
+            let mut buf = String::new();
+            child_stdout.read_to_string(&mut buf).unwrap();
+            buf
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buf = String::new();
+            child_stderr.read_to_string(&mut buf).unwrap();
+            buf
+        });
+        let deadline = std::time::Instant::now() + timeout;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                panic!("timed out waiting for {label}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let stdout = stdout_reader.join().unwrap();
+        let stderr = stderr_reader.join().unwrap();
+        (status, stdout, stderr)
+    }
 
     #[test]
     #[ignore = "isolated production bridge crash child spawned with real Child handle"]
@@ -2375,6 +2412,10 @@ pub(super) mod joined {
         let owner_pid: libc::pid_t = lines.next().unwrap().parse().unwrap();
         let cas_origin = lines.next().unwrap().to_owned();
         let crash_mode = lines.next().unwrap();
+        let trace_path = lines
+            .next()
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from);
 
         if crash_mode == "run_public_worker" {
             match crate::run_public_argv(
@@ -2384,6 +2425,24 @@ pub(super) mod joined {
                 Ok(code) => std::process::exit(if code == ExitCode::from(75) { 75 } else { 0 }),
                 Err(error) => {
                     let _ = writeln!(std::io::stderr(), "{error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        if crash_mode == "run_update_status" {
+            let _ = std::io::stdout().flush();
+            println!("{UPDATE_STATUS_STDOUT_MARKER}");
+            let _ = std::io::stdout().flush();
+            match crate::run_public_argv(["update", "status"].map(str::to_owned), |_| Ok(())) {
+                Ok(code) => {
+                    let _ = std::io::stdout().flush();
+                    let _ = std::io::stderr().flush();
+                    std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 });
+                }
+                Err(error) => {
+                    let _ = writeln!(std::io::stderr(), "{error}");
+                    let _ = std::io::stderr().flush();
                     std::process::exit(1);
                 }
             }
@@ -2426,6 +2485,7 @@ pub(super) mod joined {
             "run_to_completion" => None,
             other => panic!("unknown bridge crash mode: {other}"),
         };
+        let step_trace = Arc::new(Mutex::new(Vec::new()));
         let result = legacy_worker::with_declared_bridge_context(
             legacy_worker::DeclaredBridgeTestContext {
                 target_manifest: verified,
@@ -2436,7 +2496,7 @@ pub(super) mod joined {
                 release_material: Some(material),
                 cas_client_override: Some(cas_client),
                 crash_point,
-                step_trace: Arc::new(Mutex::new(Vec::new())),
+                step_trace: Arc::clone(&step_trace),
                 after_no_journal_hook: None,
                 sync_events: None,
             },
@@ -2450,6 +2510,12 @@ pub(super) mod joined {
         if crash_mode == "run_to_completion" {
             let code = result.unwrap();
             assert_eq!(code, ExitCode::from(75));
+            if let Some(path) = trace_path {
+                let entries = step_trace.lock().unwrap().clone();
+                fs::write(path, serde_json::to_vec(&entries).unwrap()).unwrap();
+            }
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
             std::process::exit(75);
         }
         if crash_mode == "after_journal_before_choose" {
@@ -2508,6 +2574,91 @@ pub(super) mod joined {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    fn spawn_and_wait_bridge_child_with_output(
+        rig: &ProductionBridgeRig,
+        owner_pid: libc::pid_t,
+        cas_origin: &str,
+        crash_mode: &str,
+        trace_path: Option<&Path>,
+    ) -> (u32, std::process::ExitStatus, String, String) {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--ignored",
+                BRIDGE_CRASH_HELPER,
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            write!(
+                stdin,
+                "{}\n{}\n{}\n{}\n{}\n",
+                rig.config.display(),
+                rig.job_id,
+                owner_pid,
+                cas_origin,
+                crash_mode
+            )
+            .unwrap();
+            if let Some(path) = trace_path {
+                writeln!(stdin, "{}", path.display()).unwrap();
+            }
+        }
+        let (status, stdout, stderr) = wait_child_with_output(
+            &mut child,
+            std::time::Duration::from_secs(15),
+            &format!("bridge child {child_pid} ({crash_mode})"),
+        );
+        (child_pid, status, stdout, stderr)
+    }
+
+    fn spawn_and_wait_update_status_json() -> Value {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--ignored",
+                BRIDGE_CRASH_HELPER,
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            write!(stdin, "-\n-\n0\n-\nrun_update_status\n").unwrap();
+        }
+        let (status, stdout, stderr) = wait_child_with_output(
+            &mut child,
+            std::time::Duration::from_secs(15),
+            &format!("update status child {child_pid}"),
+        );
+        assert!(
+            status.success(),
+            "update status child exited with {status:?}, stdout={stdout:?}, stderr={stderr:?}"
+        );
+        assert!(
+            stderr.is_empty(),
+            "unexpected stderr from update status child: {stderr:?}"
+        );
+        let (_, body) = stdout
+            .split_once(&format!("{UPDATE_STATUS_STDOUT_MARKER}\n"))
+            .unwrap_or_else(|| panic!("missing update status marker in child stdout: {stdout:?}"));
+        serde_json::from_str(body).unwrap_or_else(|err| {
+            panic!("failed to parse update status child stdout {body:?}: {err}")
+        })
     }
 
     fn spawn_and_wait_public_worker_for_job(
@@ -2753,7 +2904,7 @@ pub(super) mod joined {
                     allow_named_instance: false,
                     worker_vnode_from_staged: true,
                     release_material: Some(material),
-                    cas_client_override: Some(cas_client.clone()),
+                    cas_client_override: Some(cas_client),
                     crash_point: None,
                     step_trace: Arc::clone(&trace),
                     after_no_journal_hook: None,
@@ -2783,48 +2934,38 @@ pub(super) mod joined {
             assert!(ledger_snapshot(&rig.config) == before_ledger);
         }
 
-        // Reset Edge state and run the full production success path.
+        // Reset Edge state and run the full production success path in a child process
+        // so leak assertions inspect the worker's complete real stdout/stderr from start to exit.
         {
             let mut guard = state.lock().unwrap();
             guard.records.clear();
             guard.consume_calls = 0;
             guard.complete_calls = 0;
         }
-        let (verified, material) = rig.build_release_material(None);
-        let trace = Arc::new(Mutex::new(Vec::new()));
-        let (result, stdout) = crate::updater::capture_json_output_for_test(|| {
-            legacy_worker::with_declared_bridge_context(
-                legacy_worker::DeclaredBridgeTestContext {
-                    target_manifest: verified,
-                    owner_pid: Some(owner_pid),
-                    owner_pid_under_lease: None,
-                    allow_named_instance: false,
-                    worker_vnode_from_staged: true,
-                    release_material: Some(material),
-                    cas_client_override: Some(cas_client),
-                    crash_point: None,
-                    step_trace: Arc::clone(&trace),
-                    after_no_journal_hook: None,
-                    sync_events: None,
-                },
-                || {
-                    crate::run_public_argv(
-                        ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
-                        |_| Ok(()),
-                    )
-                },
-            )
-        });
-        assert_eq!(result.unwrap(), ExitCode::from(75));
+        let trace_path = rig.root.join("bridge-step-trace.json");
+        let (worker_pid, status, stdout, stderr) = spawn_and_wait_bridge_child_with_output(
+            &rig,
+            owner_pid,
+            &origin,
+            "run_to_completion",
+            Some(&trace_path),
+        );
+        assert_eq!(
+            status.code(),
+            Some(75),
+            "unexpected bridge worker exit status: {status:?}, stdout={stdout:?}, stderr={stderr:?}"
+        );
         let parsed = parse_bridge_json(&stdout);
         assert_eq!(parsed["job"], rig.job_id);
         assert_eq!(parsed["state"], "program_chosen_pending_new_owner");
         assert_eq!(parsed["business_admitted"], false);
         assert_eq!(parsed["edge_cas_completion"], "confirmed");
         assert!(!stdout.contains("sec_edge_test_credential"));
+        assert!(!stderr.contains("sec_edge_test_credential"));
 
+        let trace: Vec<String> = serde_json::from_slice(&fs::read(&trace_path).unwrap()).unwrap();
         assert_eq!(
-            *trace.lock().unwrap(),
+            trace,
             vec![
                 "local_observe",
                 "dual_qualify",
@@ -2885,7 +3026,7 @@ pub(super) mod joined {
             .unwrap()
             .unwrap();
         assert_eq!(claimed.state, "program_chosen_pending_new_owner");
-        assert_eq!(claimed.worker_pid, Some(std::process::id()));
+        assert_eq!(claimed.worker_pid, Some(worker_pid));
         assert!(
             claimed
                 .detail
@@ -4541,13 +4682,7 @@ pub(super) mod joined {
                     .unwrap();
             };
 
-        let read_update_status_json = || -> Value {
-            let (res, stdout) = crate::updater::capture_json_output_for_test(|| {
-                crate::run_public_argv(["update", "status"].map(str::to_owned), |_| Ok(()))
-            });
-            assert_eq!(res.unwrap(), ExitCode::SUCCESS);
-            serde_json::from_str(&stdout).unwrap()
-        };
+        let read_update_status_json = spawn_and_wait_update_status_json;
 
         // Subcase 1c-i: Pre-switch `Claiming` (`exit_after_claim`, exit 76). Stock v1.4.1 overwrites
         // J1 to `failed`, deletes J1 staging, and queues J2. Invoking the real J2 worker must
@@ -5232,13 +5367,7 @@ pub(super) mod joined {
     fn legacy_worker_chosen_confirmed_reconciles_job_row_on_reentry_and_surfaces_write_errors() {
         let _guard = crate::test_env::lock();
 
-        let read_update_status_json = || -> Value {
-            let (res, stdout) = crate::updater::capture_json_output_for_test(|| {
-                crate::run_public_argv(["update", "status"].map(str::to_owned), |_| Ok(()))
-            });
-            assert_eq!(res.unwrap(), ExitCode::SUCCESS);
-            serde_json::from_str(&stdout).unwrap()
-        };
+        let read_update_status_json = spawn_and_wait_update_status_json;
 
         // 1. Crash between persisting Chosen(edge_complete_confirmed=true) and reconciling the
         // job row -> direct same-job re-entry reconciles the row under lease without a second
