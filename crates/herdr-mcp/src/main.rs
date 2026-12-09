@@ -415,8 +415,15 @@ fn run() -> Result<ExitCode, String> {
             #[cfg(target_os = "windows")]
             windows_service_manager::prepare_candidate_environment(port)?;
             let selection = runtime_adapter::resolve_process_backend_selection();
-            candidate_startup(
+            candidate_startup_with_precheck(
                 selection,
+                || {
+                    #[cfg(target_os = "macos")]
+                    service_manager::precheck_app_journal_before_host_reap(
+                        &paths::RuntimePaths::discover()?.config_dir,
+                    )?;
+                    Ok(())
+                },
                 || {
                     eprintln!("{}", child_process::reap_confirmed_orphans_on_boot());
                 },
@@ -541,6 +548,15 @@ fn candidate_startup<T>(
     reap: impl FnOnce(),
     serve: impl FnOnce(runtime_adapter::RuntimeBackendSelection) -> Result<T, String>,
 ) -> Result<T, String> {
+    candidate_startup_with_precheck(selection, || Ok(()), reap, serve)
+}
+
+fn candidate_startup_with_precheck<T>(
+    selection: Result<runtime_adapter::RuntimeBackendSelection, String>,
+    precheck: impl FnOnce() -> Result<(), String>,
+    reap: impl FnOnce(),
+    serve: impl FnOnce(runtime_adapter::RuntimeBackendSelection) -> Result<T, String>,
+) -> Result<T, String> {
     let selection = selection?;
     if selection.backend == runtime_adapter::RuntimeBackend::HerdrCore {
         #[cfg(not(unix))]
@@ -558,6 +574,9 @@ fn candidate_startup<T>(
             );
         }
     }
+    // A known incomplete macOS transaction must not trigger startup cleanup.
+    // The journal is checked again at the actual recovery/mutation boundary.
+    precheck()?;
     reap();
     serve(selection)
 }

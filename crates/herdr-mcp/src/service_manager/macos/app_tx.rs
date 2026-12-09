@@ -621,6 +621,43 @@ fn an_existing_mutator_holds_lock(config: &Path) -> bool {
     rc != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
 }
 
+fn check_precommit_host_disposition(
+    journal: &AppTransactionJournal,
+    config: &Path,
+) -> Result<(), String> {
+    if !an_existing_mutator_holds_lock(config) {
+        return Err(orphan_blocked(journal));
+    }
+    // A busy lease is not a maintenance proof. This is only the existing live
+    // boot disposition, never permission for a detached replay.
+    if (journal.state == AppTransactionState::InProgress
+        && journal.app_bundle.rename_stage == AppBundleRenameStage::Bootstrapped)
+        || journal.state == AppTransactionState::RollingBack
+    {
+        return Ok(());
+    }
+    Err(format_recovery_blocked_error(
+        "transaction_in_progress",
+        Some(&journal.transaction_id),
+        Some(journal.app_bundle.rename_stage),
+        "another service mutation holds the lease",
+        "wait for the active service mutation; do not replay the journal",
+    ))
+}
+
+pub(crate) fn precheck_app_journal_before_host_reap(config: &Path) -> Result<(), String> {
+    let tx_dir = config.join("runtime").join(APP_TRANSACTIONS_DIR);
+    let j = read_active_app_transaction_in(&tx_dir).map_err(|e| {
+        format_recovery_blocked_error("journal_corrupt", None, None, &e, RECOVERY_FAILED_NEXT_STEP)
+    })?;
+    if let Some(j) = j
+        && uncommitted_replay(&j)
+    {
+        check_precommit_host_disposition(&j, config)?;
+    }
+    Ok(())
+}
+
 pub(in crate::service_manager) fn precheck_orphan_before_lease(
     config: &Path,
 ) -> Result<(), String> {
@@ -2157,25 +2194,8 @@ pub(super) fn recover_app_transaction_on_host_start_in(
     }
 
     if uncommitted_replay(&journal) {
-        if !an_existing_mutator_holds_lock(&paths.config_dir) {
-            return Err(orphan_blocked(&journal));
-        }
-        // A busy lock does NOT authorize a restore, even if its holder is the
-        // old coordinator. Retain the pre-existing boot disposition only; this
-        // branch writes no journal, cleans nothing, and takes no service action.
-        if (journal.state == AppTransactionState::InProgress
-            && journal.app_bundle.rename_stage == AppBundleRenameStage::Bootstrapped)
-            || journal.state == AppTransactionState::RollingBack
-        {
-            return Ok(HostStartRecoveryAction::Proceed);
-        }
-        return Err(format_recovery_blocked_error(
-            "transaction_in_progress",
-            Some(&journal.transaction_id),
-            Some(journal.app_bundle.rename_stage),
-            "another service mutation holds the lease",
-            "wait for the active service mutation; do not replay the journal",
-        ));
+        check_precommit_host_disposition(&journal, &paths.config_dir)?;
+        return Ok(HostStartRecoveryAction::Proceed);
     }
     // Only forward completion can reach an owning lease from here.
     let lease = match ServiceMutationLease::acquire(&paths.config_dir) {

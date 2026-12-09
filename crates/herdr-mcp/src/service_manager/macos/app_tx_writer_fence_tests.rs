@@ -590,3 +590,41 @@ fn quarantine_terminal_proof_owned_rollback_pointer_failure_and_terminal_gc_are_
     assert_eq!(n, e.ops.state.lock().unwrap().bootstrap_calls.len());
     assert!(ledger == snapshot_ledger_bytes(&e.paths.config_dir));
 }
+
+#[test]
+fn cli_quarantine_precheck_does_not_reap_or_serve_a_known_orphan() {
+    let s = seed_crashed_update("q-cli-spy", AppBundleRenameStage::OldHostStopped, false);
+    let p = &s.env.paths;
+    drop(s.env.lease);
+    let before = guard_surface(p, &s.fresh_ops);
+    let reaped = std::cell::Cell::new(false);
+    let served = std::cell::Cell::new(false);
+    let r = crate::candidate_startup_with_precheck(
+        Ok(crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        }),
+        || precheck_app_journal_before_host_reap(&p.config_dir),
+        || reaped.set(true),
+        |_| {
+            served.set(true);
+            Ok(())
+        },
+    );
+    eprintln!(
+        "HOST_OUTER_SPY refused={} reap={} serve={}",
+        rejected_without_maintenance(&r),
+        reaped.get(),
+        served.get()
+    );
+    assert!(rejected_without_maintenance(&r));
+    assert!(!reaped.get());
+    assert!(!served.get());
+    require_undisturbed(
+        &before,
+        &guard_surface(p, &s.fresh_ops),
+        "outer guard",
+        true,
+    );
+}
