@@ -437,6 +437,32 @@ test("user manifest build rejects unqualified or tampered legacy qualification a
     // 8. A float literal for the i64 state_schema must be refused (Rust refuses `16.0`).
     await writeFile(armQualPath, JSON.stringify(validPayload).replace('"state_schema":16', '"state_schema":16.0'));
     await assert.rejects(buildRustReleaseManifest(options), /legacy qualification state_schema must be a JSON integer/);
+
+    // 9. A duplicated top-level member must be refused before the fold. A boolean `profile` in
+    // front of the valid one is folded away by JSON.parse (last wins), but Rust rejects duplicate
+    // fields and refuses the wrong first type; the digest still covers the raw bytes.
+    const duplicatedProfile = `{"profile": false, ${JSON.stringify(validPayload).slice(1)}`;
+    assert.deepEqual(JSON.parse(duplicatedProfile), validPayload, "JSON.parse folds the duplicate away");
+    await writeFile(armQualPath, duplicatedProfile);
+    await assert.rejects(buildRustReleaseManifest(options), /invalid legacy qualification JSON .*duplicate object key "profile"/);
+
+    // 10. A duplicated member nested anywhere in the document must also be refused.
+    const duplicatedNested = `{"profile": {"inner": 1, "inner": 2}, ${JSON.stringify(validPayload).slice(1)}`;
+    await writeFile(armQualPath, duplicatedNested);
+    await assert.rejects(buildRustReleaseManifest(options), /invalid legacy qualification JSON .*duplicate object key "inner"/);
+
+    // 11. An escaped spelling of a second key is the same member for Rust, so it must be refused.
+    const escapedDuplicate = `{"\\u0070rofile": false, ${JSON.stringify(validPayload).slice(1)}`;
+    assert.deepEqual(JSON.parse(escapedDuplicate), validPayload, "JSON.parse decodes the escaped key");
+    await writeFile(armQualPath, escapedDuplicate);
+    await assert.rejects(buildRustReleaseManifest(options), /invalid legacy qualification JSON .*duplicate object key "profile"/);
+
+    // 12. A duplicated member whose both values are already correct still folds into a fully valid
+    // document for JSON.parse. Rust refuses it as `duplicate field`, so the generator must too.
+    const duplicatedSameValue = `{"data": ${JSON.stringify(validPayload.data)}, ${JSON.stringify(validPayload).slice(1)}`;
+    assert.deepEqual(JSON.parse(duplicatedSameValue), validPayload, "JSON.parse folds the duplicate away");
+    await writeFile(armQualPath, duplicatedSameValue);
+    await assert.rejects(buildRustReleaseManifest(options), /invalid legacy qualification JSON .*duplicate object key "data"/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

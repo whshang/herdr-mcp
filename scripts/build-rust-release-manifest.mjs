@@ -83,6 +83,122 @@ function hasExactJsonType(value, expected) {
   return typeof value === expected;
 }
 
+// `JSON.parse` folds a duplicated member into its last value, so a reviver or `Object.keys` can no
+// longer see the first occurrence. Rust `serde` refuses the whole document instead (`duplicate
+// field`), and the release digest covers the raw bytes. The generator therefore walks the raw text
+// itself and refuses any duplicated member at any object level before the document is folded.
+const STRICT_JSON_MAX_DEPTH = 64;
+const JSON_WHITESPACE = new Set(["\u0009", "\u000a", "\u000d", "\u0020"]);
+
+function rejectDuplicateJsonMembers(text) {
+  const source = String(text);
+  let index = 0;
+  const fail = (message, at = index) => {
+    throw new Error(`${message} at offset ${at}`);
+  };
+  const skipWhitespace = () => {
+    while (index < source.length && JSON_WHITESPACE.has(source[index])) index += 1;
+  };
+  // Returns the decoded member name exactly as `serde`/`JSON.parse` would see it, so an escaped
+  // spelling such as "\u0070rofile" is recognised as the same key as "profile".
+  const readString = () => {
+    const start = index;
+    index += 1;
+    while (index < source.length) {
+      const character = source[index];
+      if (character === "\\") {
+        index += 2;
+        continue;
+      }
+      if (character === '"') {
+        index += 1;
+        try {
+          return JSON.parse(source.slice(start, index));
+        } catch (error) {
+          fail(error.message, start);
+        }
+      }
+      if (character.charCodeAt(0) < 0x20) fail("unescaped control character in string");
+      index += 1;
+    }
+    return fail("unterminated string", start);
+  };
+  const readScalar = () => {
+    const match = source.slice(index).match(/^(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/);
+    if (!match) fail(`unexpected character ${JSON.stringify(source[index] ?? "<end of input>")}`);
+    index += match[0].length;
+  };
+  const parseValue = (depth) => {
+    if (depth > STRICT_JSON_MAX_DEPTH) fail(`nesting deeper than ${STRICT_JSON_MAX_DEPTH} levels`);
+    skipWhitespace();
+    const character = source[index];
+    if (character === "{") return parseObject(depth);
+    if (character === "[") return parseArray(depth);
+    if (character === '"') {
+      readString();
+      return undefined;
+    }
+    readScalar();
+    return undefined;
+  };
+  const parseArray = (depth) => {
+    index += 1;
+    skipWhitespace();
+    if (source[index] === "]") {
+      index += 1;
+      return undefined;
+    }
+    for (;;) {
+      parseValue(depth + 1);
+      skipWhitespace();
+      if (source[index] === ",") {
+        index += 1;
+        continue;
+      }
+      if (source[index] === "]") {
+        index += 1;
+        return undefined;
+      }
+      return fail("expected ',' or ']'");
+    }
+  };
+  const parseObject = (depth) => {
+    index += 1;
+    const members = new Set();
+    skipWhitespace();
+    if (source[index] === "}") {
+      index += 1;
+      return undefined;
+    }
+    for (;;) {
+      skipWhitespace();
+      const keyOffset = index;
+      if (source[index] !== '"') fail("expected a quoted object key");
+      const key = readString();
+      if (members.has(key)) fail(`duplicate object key ${JSON.stringify(key)}`, keyOffset);
+      members.add(key);
+      skipWhitespace();
+      if (source[index] !== ":") fail("expected ':' after object key");
+      index += 1;
+      parseValue(depth + 1);
+      skipWhitespace();
+      if (source[index] === ",") {
+        index += 1;
+        continue;
+      }
+      if (source[index] === "}") {
+        index += 1;
+        return undefined;
+      }
+      return fail("expected ',' or '}'");
+    }
+  };
+  parseValue(0);
+  skipWhitespace();
+  if (index !== source.length) fail("unexpected trailing content");
+  return undefined;
+}
+
 export function releaseAssetName(version, target) {
   if (!RUST_RELEASE_TARGETS.includes(target)) throw new Error(`unsupported Rust release target: ${target}`);
   const suffix = target.includes("windows") ? ".exe" : "";
@@ -233,9 +349,11 @@ export async function buildRustReleaseManifest({
     const qualBytes = await readFile(qualPath);
     const qualSha256 = createHash("sha256").update(qualBytes).digest("hex");
     let parsed;
+    const qualText = qualBytes.toString("utf8");
     const rawNumberSources = new Map();
     try {
-      parsed = JSON.parse(qualBytes.toString("utf8"), (key, value, context) => {
+      rejectDuplicateJsonMembers(qualText);
+      parsed = JSON.parse(qualText, (key, value, context) => {
         if (typeof value === "number" && typeof context?.source === "string") {
           rawNumberSources.set(key, context.source);
         }
