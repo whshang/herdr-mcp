@@ -22,7 +22,10 @@ use crate::{
     platform_observe_macos::{self, ObserveError, ProcessObservation},
     release_trust::{self, ReleaseIdentity},
     service_manager::{self, ServiceLayout, ServiceMutationLease},
-    updater_store::{FileObjectIdentity, UpdateJobRecord, UpdateJobSnapshot, UpdateStore},
+    updater_store::{
+        BRIDGE_CLAIM_DETAIL_PREFIX, FileObjectIdentity, UpdateJobRecord, UpdateJobSnapshot,
+        UpdateStore,
+    },
 };
 use plist::Value as PlistValue;
 use reqwest::blocking::Client;
@@ -48,7 +51,7 @@ const BRIDGE_FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const BRIDGE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(3);
 const LAUNCHCTL_MAX_BYTES: usize = 64 * 1024;
-const BRIDGE_CLAIM_DETAIL_PREFIX: &str = "legacy_bridge_claimed:";
+const STOCK_DEAD_WORKER_RECOVERY_DETAIL: &str = "previous update worker is no longer running";
 
 #[cfg(test)]
 pub(super) trait ProofSource {
@@ -227,6 +230,10 @@ pub(super) fn evaluate_pre_mutation(
 
 pub(super) fn has_bridge_journal_or_corrupt(paths: &RuntimePaths) -> bool {
     !matches!(read_existing_bridge_journal(&paths.config_dir), Ok(None))
+}
+
+pub(super) fn read_bridge_journal_job_id(paths: &RuntimePaths) -> Result<Option<String>, String> {
+    Ok(read_existing_bridge_journal(&paths.config_dir)?.map(|journal| journal.job_id))
 }
 
 pub(super) fn handoff_existing_bridge_journal(
@@ -858,8 +865,9 @@ fn continue_bridge_from_journal(
     let job = &preflight_snapshot.job;
     let target_platform =
         super::current_target().map_err(|_| "legacy_bridge_refused:incompatible".to_owned())?;
+    let preflight_stock_overwritten = is_stock_v141_dead_worker_overwrite(job, &journal, paths);
     if job.job_id != journal.job_id
-        || job.state != "queued"
+        || (job.state != "queued" && !preflight_stock_overwritten)
         || job.version != "1.5.0"
         || job.target != target_platform
         || job.sha256 != journal.target_sha256
@@ -877,7 +885,7 @@ fn continue_bridge_from_journal(
         .map_err(|error| format!("legacy_bridge_refused:updates_disabled:{error}"))?;
     ensure_no_conflicting_app_tx(&paths.config_dir)?;
 
-    let _preflight_claim_state = classify_resume_claim_state(job, &journal)?;
+    let _preflight_claim_state = classify_resume_claim_state(paths, job, &journal)?;
 
     record_step("local_observe");
     let pinned = pin_local_split_state_for_resume(paths, job, &journal)?;
@@ -952,12 +960,19 @@ fn continue_bridge_from_journal(
     let under_lease_snapshot = UpdateStore::read_existing_job_snapshot(paths, &job.job_id)
         .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?
         .ok_or_else(|| "legacy_bridge_refused:claimed_job_missing".to_owned())?;
+    let under_lease_stock_overwritten =
+        is_stock_v141_dead_worker_overwrite(&under_lease_snapshot.job, &journal, paths);
     if under_lease_snapshot.store_identity != preflight_snapshot.store_identity
-        || !immutable_job_fields_match(job, &under_lease_snapshot.job)
+        || !resume_job_matches_under_lease(
+            job,
+            &under_lease_snapshot.job,
+            under_lease_stock_overwritten,
+        )
     {
         return Err("legacy_bridge_refused:job_changed_under_lock".to_owned());
     }
-    let resume_claim_state = classify_resume_claim_state(&under_lease_snapshot.job, &journal)?;
+    let resume_claim_state =
+        classify_resume_claim_state(paths, &under_lease_snapshot.job, &journal)?;
 
     let under_lease_pinned =
         pin_local_split_state_for_resume(paths, &under_lease_snapshot.job, &journal)?;
@@ -1114,7 +1129,34 @@ enum ResumeClaimState {
     Uncommitted { expected_dead_db_pid: Option<u32> },
 }
 
+fn current_points_to_target(paths: &RuntimePaths, journal: &BridgeProgramTxJournal) -> bool {
+    let current_link = paths.config_dir.join("runtime/current");
+    let Ok(meta) = fs::symlink_metadata(&current_link) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(link_target) = fs::read_link(&current_link) else {
+        return false;
+    };
+    link_target == PathBuf::from("generations").join(&journal.target_generation)
+}
+
+fn is_stock_v141_dead_worker_overwrite(
+    job: &UpdateJobRecord,
+    journal: &BridgeProgramTxJournal,
+    paths: &RuntimePaths,
+) -> bool {
+    journal.phase == BridgeTxPhase::Claimed
+        && current_points_to_target(paths, journal)
+        && job.state == "failed"
+        && job.detail.as_deref() == Some(STOCK_DEAD_WORKER_RECOVERY_DETAIL)
+        && job.worker_pid == Some(journal.claimed_worker_pid)
+}
+
 fn classify_resume_claim_state(
+    paths: &RuntimePaths,
     job: &UpdateJobRecord,
     journal: &BridgeProgramTxJournal,
 ) -> Result<ResumeClaimState, String> {
@@ -1130,9 +1172,11 @@ fn classify_resume_claim_state(
             Err("legacy_bridge_refused:uncertain_commit:program_already_chosen".to_owned())
         }
         BridgeTxPhase::Claimed => {
-            if detail_str != Some(expected_marker.as_str())
-                || job.worker_pid != Some(journal.claimed_worker_pid)
-            {
+            let valid_claim = (job.state == "queued"
+                && detail_str == Some(expected_marker.as_str())
+                && job.worker_pid == Some(journal.claimed_worker_pid))
+                || is_stock_v141_dead_worker_overwrite(job, journal, paths);
+            if !valid_claim {
                 return Err("legacy_bridge_refused:conflicting_journal".to_owned());
             }
             if journal.claimed_worker_pid != self_pid {
@@ -1256,6 +1300,33 @@ fn immutable_job_fields_match(a: &UpdateJobRecord, b: &UpdateJobRecord) -> bool 
         && b.state == "queued"
         && a.detail == b.detail
         && a.created_at == b.created_at
+}
+
+fn resume_job_matches_under_lease(
+    preflight: &UpdateJobRecord,
+    under_lease: &UpdateJobRecord,
+    allow_stock_failed: bool,
+) -> bool {
+    let base_match = preflight.job_id == under_lease.job_id
+        && preflight.version == under_lease.version
+        && preflight.target == under_lease.target
+        && preflight.asset_name == under_lease.asset_name
+        && preflight.sha256 == under_lease.sha256
+        && preflight.binary_path == under_lease.binary_path
+        && preflight.state_schema_source == under_lease.state_schema_source
+        && preflight.state_schema_target == under_lease.state_schema_target
+        && preflight.created_at == under_lease.created_at;
+    if !base_match {
+        return false;
+    }
+    if under_lease.state == "queued" {
+        preflight.state == "queued" && preflight.detail == under_lease.detail
+    } else if allow_stock_failed && under_lease.state == "failed" {
+        (preflight.state == "failed" && preflight.detail == under_lease.detail)
+            || (preflight.state == "queued" && preflight.worker_pid == under_lease.worker_pid)
+    } else {
+        false
+    }
 }
 
 fn ensure_real_dir(path: &Path) -> Result<(), String> {
@@ -1601,8 +1672,6 @@ fn pin_local_split_state_for_resume(
         generations_dir.as_path(),
         source_gen_dir.as_path(),
         update_dir.as_path(),
-        jobs_dir.as_path(),
-        job_dir.as_path(),
         tx_dir.as_path(),
     ] {
         ensure_real_dir(dir).map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
@@ -1678,8 +1747,6 @@ fn pin_local_split_state_for_resume(
         .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
     ensure_real_regular_file(&installed_path)
         .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
-    ensure_real_regular_file(&expected_staged_path)
-        .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
 
     let config_file = OpenOptions::new()
         .read(true)
@@ -1696,11 +1763,6 @@ fn pin_local_split_state_for_resume(
         .custom_flags(libc::O_NOFOLLOW)
         .open(&installed_path)
         .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
-    let staged_file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&expected_staged_path)
-        .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
 
     let install_identity = file_object_identity(&config_file)?;
     let store_identity = file_object_identity(&business_store_file)?;
@@ -1714,22 +1776,49 @@ fn pin_local_split_state_for_resume(
 
     verify_open_file_sha256(&installed_file, &journal.source_sha256)
         .map_err(|_| "legacy_bridge_refused:image_changed".to_owned())?;
-    verify_open_file_sha256(&staged_file, &journal.target_sha256)
-        .map_err(|_| "legacy_bridge_refused:image_changed".to_owned())?;
-    if current_is_target {
+
+    let target_file = if current_is_target {
         let target_bin = generations_dir
             .join(&journal.target_generation)
             .join("herdr-mcp");
         ensure_real_regular_file(&target_bin)
             .map_err(|_| "legacy_bridge_refused:image_changed".to_owned())?;
-        let target_file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&target_bin)
             .map_err(|_| "legacy_bridge_refused:image_changed".to_owned())?;
-        verify_open_file_sha256(&target_file, &journal.target_sha256)
+        verify_open_file_sha256(&file, &journal.target_sha256)
             .map_err(|_| "legacy_bridge_refused:image_changed".to_owned())?;
-    }
+        Some(file)
+    } else {
+        None
+    };
+
+    let staged_file = match fs::symlink_metadata(&expected_staged_path) {
+        Ok(_) => {
+            for dir in [jobs_dir.as_path(), job_dir.as_path()] {
+                ensure_real_dir(dir)
+                    .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
+            }
+            ensure_real_regular_file(&expected_staged_path)
+                .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&expected_staged_path)
+                .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
+            verify_open_file_sha256(&file, &journal.target_sha256)
+                .map_err(|_| "legacy_bridge_refused:image_changed".to_owned())?;
+            file
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Stock v1.4.1 `recover_or_reject_active_update` can clean `update/jobs/<job_id>`
+            // after `runtime/current` has already switched to the verified target generation.
+            target_file.ok_or_else(|| "legacy_bridge_refused:local_identity".to_owned())?
+        }
+        Err(_) => return Err("legacy_bridge_refused:local_identity".to_owned()),
+    };
 
     Ok(PinnedLocalSplitState {
         instance_key: paths.instance.name().unwrap_or("default").to_owned(),

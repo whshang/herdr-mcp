@@ -1520,8 +1520,15 @@ fn apply_inner(
                 migration.to,
             ));
         }
-        let store = UpdateStore::open(&paths)?;
-        recover_or_reject_active_update(&store, &paths)?;
+        let mut store = UpdateStore::open(&paths)?;
+        #[cfg(target_os = "macos")]
+        if let ActiveUpdateRecovery::BridgeHandled(code) =
+            recover_or_reject_active_update(&mut store, &paths)?
+        {
+            return Ok(code);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = recover_or_reject_active_update(&mut store, &paths)?;
         progress.phase("Preparing a rollback-safe update job...");
         let (job_id, binary_path) = stage_release(&paths, &plan, &mut progress)?;
         progress.phase("Download verified. Probing candidate runtime identity...");
@@ -1536,7 +1543,7 @@ fn apply_inner(
         #[cfg(not(target_os = "macos"))]
         let host_update = false;
         if host_update && expected_source_schema != expected_schema {
-            cleanup_staging(&binary_path);
+            cleanup_staging(&paths, &binary_path, &job_id);
             return Err(
                 "single-host updates cannot combine activation with a state-schema migration"
                     .into(),
@@ -1545,7 +1552,7 @@ fn apply_inner(
         if let Err(error) =
             probe_candidate_binary(&binary_path, &plan.version, &plan.contract, expected_schema)
         {
-            cleanup_staging(&binary_path);
+            cleanup_staging(&paths, &binary_path, &job_id);
             return Err(error);
         }
         // P1-3: Before switching an installed macOS generation, verify whether
@@ -1597,7 +1604,7 @@ fn apply_inner(
                 crate::tcc_auth::TccUpdateGateDecision::Pause(record) => {
                     let record = *record;
                     let _ = crate::tcc_auth::persist_tcc_update_pause(&paths.config_dir, &record);
-                    cleanup_staging(&binary_path);
+                    cleanup_staging(&paths, &binary_path, &job_id);
                     eprintln!(
                         "[herdr-mcp update] Paused before switching to {}: macOS TCC re-authorization is required ({}).",
                         record.target_version, record.reason
@@ -1660,7 +1667,7 @@ fn apply_inner(
             updated_at: now,
         };
         if let Err(error) = store.create_update_job(&job) {
-            cleanup_staging(&binary_path);
+            cleanup_staging(&paths, &binary_path, &job_id);
             return Err(error);
         }
 
@@ -1676,7 +1683,7 @@ fn apply_inner(
                             None,
                             now_ms_i64(),
                         );
-                        cleanup_staging(&binary_path);
+                        cleanup_staging(&paths, &binary_path, &job_id);
                         return Err(error);
                     }
                 }
@@ -1696,7 +1703,7 @@ fn apply_inner(
                         now_ms_i64(),
                     )
                     .is_ok();
-                cleanup_staging(&binary_path);
+                cleanup_staging(&paths, &binary_path, &job_id);
                 let cleanup = migration_record.as_ref().map(|record| {
                     restart_source_service_for_migration_record(&paths, record).and_then(|()| {
                         if failed_persisted {
@@ -3510,9 +3517,9 @@ fn fail_worker_before_activation(
     binary: &Path,
     detail: &str,
     error: String,
-    #[cfg(target_os = "macos")] lease: Option<crate::service_manager::ServiceMutationLease>,
+    #[cfg(target_os = "macos")] lease: crate::service_manager::ServiceMutationLease,
 ) -> Result<ExitCode, String> {
-    cleanup_staging(binary);
+    cleanup_staging(paths, binary, &job.job_id);
     // Drop the worker's mutation lease before spawning `service start`/`stop`/
     // `install` recovery children so they do not self-contend on the
     // non-blocking service mutation flock.
@@ -3545,15 +3552,58 @@ fn fail_worker_before_activation(
     Err(returned_error)
 }
 
+#[cfg(target_os = "macos")]
+type WorkerTimeoutArgs = (
+    Duration,
+    std::sync::Arc<dyn WorkerTimeoutSignal>,
+    Box<dyn FnOnce(i32) + Send>,
+);
+
 #[cfg(all(test, target_os = "macos"))]
 thread_local! {
     // Test probe is stop-only. It cannot change the production route or run an alternate.
     static STOP_AT_WORKER_INSTALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BEFORE_UNLEASED_FAIL_WRITE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static WORKER_TIMEOUT_TEST_OVERRIDE: std::cell::RefCell<Option<WorkerTimeoutArgs>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn stop_before_worker_install_for_test() {
     STOP_AT_WORKER_INSTALL.with(|slot| slot.set(true));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn set_before_unleased_fail_write_hook_for_test(hook: impl FnOnce() + 'static) {
+    BEFORE_UNLEASED_FAIL_WRITE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn clear_before_unleased_fail_write_hook_for_test() {
+    BEFORE_UNLEASED_FAIL_WRITE_HOOK.with(|slot| {
+        slot.borrow_mut().take();
+    });
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn set_worker_timeout_override_for_test(
+    timeout: Duration,
+    signal: std::sync::Arc<dyn WorkerTimeoutSignal>,
+    on_exit: impl FnOnce(i32) + Send + 'static,
+) {
+    WORKER_TIMEOUT_TEST_OVERRIDE.with(|slot| {
+        *slot.borrow_mut() = Some((timeout, signal, Box::new(on_exit)));
+    });
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn clear_worker_timeout_override_for_test() {
+    WORKER_TIMEOUT_TEST_OVERRIDE.with(|slot| {
+        slot.borrow_mut().take();
+    });
 }
 
 fn worker(job_id: &str) -> Result<ExitCode, String> {
@@ -3622,11 +3672,52 @@ pub(crate) fn worker_before_mutation(
 
         #[cfg(target_os = "macos")]
         let (store, job, binary, _hard_timeout, host_update, install) = {
+            let (timeout_duration, timeout_signal, timeout_exit): WorkerTimeoutArgs = {
+                #[cfg(test)]
+                {
+                    WORKER_TIMEOUT_TEST_OVERRIDE
+                        .with(|slot| slot.borrow_mut().take())
+                        .unwrap_or_else(|| {
+                            (
+                                WORKER_HARD_TIMEOUT,
+                                std::sync::Arc::new(SystemWorkerTimeoutSignal::new()),
+                                Box::new(|code| std::process::exit(code)),
+                            )
+                        })
+                }
+                #[cfg(not(test))]
+                {
+                    (
+                        WORKER_HARD_TIMEOUT,
+                        std::sync::Arc::new(SystemWorkerTimeoutSignal::new()),
+                        Box::new(|code| std::process::exit(code)),
+                    )
+                }
+            };
+            let hard_timeout = WorkerHardTimeoutGuard::start_with_ownership(
+                paths.clone(),
+                job_id.to_owned(),
+                PathBuf::from(&preflight_snapshot.job.binary_path),
+                WorkerTimeoutOwnership::UnleasedPreflight {
+                    expected: Box::new(preflight_snapshot.job.clone()),
+                    self_pid: std::process::id(),
+                },
+                timeout_duration,
+                timeout_signal,
+                timeout_exit,
+            );
             let lease =
                 match crate::service_manager::ServiceMutationLease::acquire(&paths.config_dir) {
                     Ok(lease) => lease,
                     Err(error) => {
+                        #[cfg(test)]
+                        if let Some(hook) =
+                            BEFORE_UNLEASED_FAIL_WRITE_HOOK.with(|slot| slot.borrow_mut().take())
+                        {
+                            hook();
+                        }
                         if legacy_worker::has_bridge_journal_or_corrupt(&paths) {
+                            drop(hard_timeout);
                             let fresh_snapshot =
                                 UpdateStore::read_existing_job_snapshot(&paths, job_id)?;
                             return legacy_worker::handoff_existing_bridge_journal(
@@ -3637,38 +3728,58 @@ pub(crate) fn worker_before_mutation(
                         }
                         let fresh_snapshot =
                             UpdateStore::read_existing_job_snapshot(&paths, job_id)?;
-                        if fresh_snapshot.as_ref().is_some_and(|snapshot| {
+                        if legacy_worker::is_bridge_claim_detail(
+                            preflight_snapshot.job.detail.as_deref(),
+                        ) || fresh_snapshot.as_ref().is_some_and(|snapshot| {
                             legacy_worker::is_bridge_claim_detail(snapshot.job.detail.as_deref())
                         }) {
                             return Err("legacy_bridge_refused:conflicting_journal".to_owned());
                         }
-                        let store = UpdateStore::open(&paths)?;
-                        let job = store
-                            .update_job(job_id)?
-                            .ok_or_else(|| "update job not found".to_owned())?;
-                        if job.state != "queued" {
-                            return Err(format!(
-                                "update job {job_id} is {}, expected queued",
-                                job.state
-                            ));
+                        if preflight_snapshot
+                            .job
+                            .worker_pid
+                            .is_some_and(|pid| pid != std::process::id())
+                        {
+                            return Err(error);
                         }
-                        if legacy_worker::is_bridge_claim_detail(job.detail.as_deref()) {
-                            return Err("legacy_bridge_refused:conflicting_journal".to_owned());
-                        }
-                        let binary = PathBuf::from(&job.binary_path);
-                        return fail_worker_before_activation(
-                            &paths,
-                            &store,
-                            &job,
-                            &binary,
+                        // Without ServiceMutationLease, never delete staging and never
+                        // overwrite a job another worker may have claimed or transitioned.
+                        let mut store = UpdateStore::open(&paths)?;
+                        let marked = store.fail_queued_job_if_unchanged(
+                            &preflight_snapshot.job,
+                            std::process::id(),
                             "service mutation lock unavailable before activation",
-                            error,
-                            None,
-                        );
+                            now_ms_i64(),
+                            || Ok(!legacy_worker::has_bridge_journal_or_corrupt(&paths)),
+                        )?;
+                        drop(store);
+                        if !marked {
+                            if legacy_worker::has_bridge_journal_or_corrupt(&paths) {
+                                drop(hard_timeout);
+                                let after_snapshot =
+                                    UpdateStore::read_existing_job_snapshot(&paths, job_id)?;
+                                return legacy_worker::handoff_existing_bridge_journal(
+                                    &paths,
+                                    job_id,
+                                    after_snapshot.as_ref(),
+                                );
+                            }
+                            let after_snapshot =
+                                UpdateStore::read_existing_job_snapshot(&paths, job_id)?;
+                            if after_snapshot.as_ref().is_some_and(|snapshot| {
+                                legacy_worker::is_bridge_claim_detail(
+                                    snapshot.job.detail.as_deref(),
+                                )
+                            }) {
+                                return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+                            }
+                        }
+                        return Err(error);
                     }
                 };
             if legacy_worker::has_bridge_journal_or_corrupt(&paths) {
                 drop(lease);
+                drop(hard_timeout);
                 let fresh_snapshot = UpdateStore::read_existing_job_snapshot(&paths, job_id)?;
                 return legacy_worker::handoff_existing_bridge_journal(
                     &paths,
@@ -3697,27 +3808,58 @@ pub(crate) fn worker_before_mutation(
 
             let binary = PathBuf::from(&under_lease_ro.job.binary_path);
             if !binary_is_confined(&paths, &binary, job_id) {
-                let store = UpdateStore::open(&paths)?;
-                store.update_update_job(
-                    job_id,
-                    "failed",
-                    Some("staged binary escaped update job directory"),
-                    None,
+                let mut store = UpdateStore::open(&paths)?;
+                let _ = store.fail_queued_job_if_unchanged(
+                    &under_lease_ro.job,
+                    std::process::id(),
+                    "staged binary escaped update job directory",
                     now_ms_i64(),
+                    || Ok(!legacy_worker::has_bridge_journal_or_corrupt(&paths)),
                 )?;
                 return Err("staged update binary is outside its job directory".to_owned());
             }
-            verify_staged_file(&binary, &under_lease_ro.job.sha256)?;
+            let mut store = UpdateStore::open(&paths)?;
+            let Some(claimed_ordinary) = store.claim_ordinary_queued_job_pid(
+                &under_lease_ro.job,
+                std::process::id(),
+                now_ms_i64(),
+                || Ok(!legacy_worker::has_bridge_journal_or_corrupt(&paths)),
+            )?
+            else {
+                drop(store);
+                drop(lease);
+                drop(hard_timeout);
+                if legacy_worker::has_bridge_journal_or_corrupt(&paths) {
+                    let fresh_snapshot = UpdateStore::read_existing_job_snapshot(&paths, job_id)?;
+                    return legacy_worker::handoff_existing_bridge_journal(
+                        &paths,
+                        job_id,
+                        fresh_snapshot.as_ref(),
+                    );
+                }
+                let fresh_snapshot = UpdateStore::read_existing_job_snapshot(&paths, job_id)?;
+                if fresh_snapshot.as_ref().is_some_and(|snapshot| {
+                    legacy_worker::is_bridge_claim_detail(snapshot.job.detail.as_deref())
+                }) {
+                    return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+                }
+                return Err("update job changed concurrently before worker claim".to_owned());
+            };
+            drop(store);
+            hard_timeout.mark_owned_active(std::process::id(), binary.clone());
+
+            verify_staged_file(&binary, &claimed_ordinary.sha256)?;
             probe_candidate_binary(
                 &binary,
-                &Version::parse(&under_lease_ro.job.version)
+                &Version::parse(&claimed_ordinary.version)
                     .map_err(|_| "durable update job contains an invalid version".to_owned())?,
                 &crate::contract::identity()?,
-                under_lease_ro.job.state_schema_target,
+                claimed_ordinary.state_schema_target,
             )?;
 
             if legacy_worker::has_bridge_journal_or_corrupt(&paths) {
                 drop(lease);
+                drop(hard_timeout);
                 let fresh_snapshot = UpdateStore::read_existing_job_snapshot(&paths, job_id)?;
                 return legacy_worker::handoff_existing_bridge_journal(
                     &paths,
@@ -3738,6 +3880,9 @@ pub(crate) fn worker_before_mutation(
             if legacy_worker::is_bridge_claim_detail(job.detail.as_deref()) {
                 return Err("legacy_bridge_refused:conflicting_journal".to_owned());
             }
+            if job.worker_pid != Some(std::process::id()) {
+                return Err("update job ownership changed before activation".to_owned());
+            }
             if job.state_schema_source != job.state_schema_target {
                 return Err(cross_schema_offline_maintenance_error(
                     job.state_schema_source,
@@ -3752,7 +3897,7 @@ pub(crate) fn worker_before_mutation(
                     &binary,
                     &error,
                     error.clone(),
-                    Some(lease),
+                    lease,
                 );
             }
             if let Err(error) = crate::update_scheduler::ensure_updates_allowed() {
@@ -3763,7 +3908,7 @@ pub(crate) fn worker_before_mutation(
                     &binary,
                     "service uninstall fence blocked update activation",
                     error,
-                    Some(lease),
+                    lease,
                 );
             }
             let route = worker_install_route(&paths, declaration_verified_absent);
@@ -3776,7 +3921,7 @@ pub(crate) fn worker_before_mutation(
                     &binary,
                     &code,
                     code.clone(),
-                    Some(lease),
+                    lease,
                 );
             }
             let host_update = matches!(route, WorkerInstallRoute::SingleHost);
@@ -3784,15 +3929,6 @@ pub(crate) fn worker_before_mutation(
             if STOP_AT_WORKER_INSTALL.with(|slot| slot.replace(false)) {
                 return Err(format!("stopped before selected worker install: {route:?}"));
             }
-            let _ = store.set_update_worker_pid(job_id, std::process::id(), now_ms_i64());
-            let hard_timeout = WorkerHardTimeoutGuard::start(
-                paths.clone(),
-                job_id.to_owned(),
-                binary.clone(),
-                WORKER_HARD_TIMEOUT,
-                std::sync::Arc::new(SystemWorkerTimeoutSignal::new()),
-                |code| std::process::exit(code),
-            );
             store.update_update_job(
                 job_id,
                 "installing",
@@ -3881,7 +4017,7 @@ pub(crate) fn worker_before_mutation(
             (store, job, binary, hard_timeout, host_update, install)
         };
         if host_update && install == Ok(ExitCode::from(2)) {
-            cleanup_staging(&binary);
+            cleanup_staging(&paths, &binary, job_id);
             return Ok(ExitCode::from(2));
         }
         let succeeded = matches!(install, Ok(code) if code == ExitCode::SUCCESS);
@@ -3949,7 +4085,7 @@ pub(crate) fn worker_before_mutation(
             };
             store.finish_install(job_id, &detail, now_ms_i64())?;
             crate::local_agent_skill::sync_after_install_best_effort();
-            cleanup_staging(&binary);
+            cleanup_staging(&paths, &binary, job_id);
             Ok(ExitCode::SUCCESS)
         } else {
             let detail = match &install {
@@ -3964,7 +4100,7 @@ pub(crate) fn worker_before_mutation(
                     "service install failed; service manager rollback policy applied".to_owned()
                 }
             };
-            cleanup_staging(&binary);
+            cleanup_staging(&paths, &binary, job_id);
             let migration_recovery =
                 recover_failed_state_schema_migration_before_terminal(&paths, &job, None);
             match migration_recovery {
@@ -4075,22 +4211,72 @@ fn worker_timeout_reason(timeout: Duration) -> String {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn has_bridge_journal_or_corrupt_for_platform(paths: &RuntimePaths) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        legacy_worker::has_bridge_journal_or_corrupt(paths)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = paths;
+        false
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone)]
+enum WorkerTimeoutOwnership {
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    UnleasedPreflight {
+        expected: Box<UpdateJobRecord>,
+        self_pid: u32,
+    },
+    OwnedActive {
+        self_pid: u32,
+    },
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn handle_worker_hard_timeout(
     paths: &RuntimePaths,
     job_id: &str,
-    binary: &Path,
+    ownership: &std::sync::Mutex<(WorkerTimeoutOwnership, PathBuf)>,
     timeout: Duration,
     now_ms: i64,
 ) {
     let reason = worker_timeout_reason(timeout);
     eprintln!("[herdr-mcp update] {reason}; releasing update lease and exiting");
-    if let Ok(store) = UpdateStore::open(paths) {
-        let transitioned = store
-            .fail_active_update_job(job_id, &reason, now_ms)
-            .unwrap_or(false);
-        drop(store);
-        if transitioned && binary_is_confined(paths, binary, job_id) {
-            cleanup_staging(binary);
+    let (mode, binary) = {
+        let guard = ownership
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        (guard.0.clone(), guard.1.clone())
+    };
+    if has_bridge_journal_or_corrupt_for_platform(paths) {
+        return;
+    }
+    if let Ok(mut store) = UpdateStore::open(paths) {
+        match mode {
+            WorkerTimeoutOwnership::UnleasedPreflight { expected, self_pid } => {
+                let _ = store.fail_queued_job_if_unchanged(
+                    &expected,
+                    self_pid,
+                    &reason,
+                    now_ms,
+                    || Ok(!has_bridge_journal_or_corrupt_for_platform(paths)),
+                );
+            }
+            WorkerTimeoutOwnership::OwnedActive { self_pid } => {
+                let transitioned = store
+                    .fail_owned_active_update_job(job_id, self_pid, &reason, now_ms, || {
+                        Ok(!has_bridge_journal_or_corrupt_for_platform(paths))
+                    })
+                    .unwrap_or(false);
+                drop(store);
+                if transitioned {
+                    cleanup_staging(paths, &binary, job_id);
+                }
+            }
         }
     }
 }
@@ -4098,11 +4284,13 @@ fn handle_worker_hard_timeout(
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 struct WorkerHardTimeoutGuard {
     signal: std::sync::Arc<dyn WorkerTimeoutSignal>,
+    ownership: std::sync::Arc<std::sync::Mutex<(WorkerTimeoutOwnership, PathBuf)>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl WorkerHardTimeoutGuard {
+    #[cfg_attr(not(any(not(target_os = "macos"), test)), allow(dead_code))]
     fn start<F>(
         paths: RuntimePaths,
         job_id: String,
@@ -4114,6 +4302,34 @@ impl WorkerHardTimeoutGuard {
     where
         F: FnOnce(i32) + Send + 'static,
     {
+        Self::start_with_ownership(
+            paths,
+            job_id,
+            binary,
+            WorkerTimeoutOwnership::OwnedActive {
+                self_pid: std::process::id(),
+            },
+            timeout,
+            signal,
+            on_timeout_exit,
+        )
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn start_with_ownership<F>(
+        paths: RuntimePaths,
+        job_id: String,
+        binary: PathBuf,
+        initial_ownership: WorkerTimeoutOwnership,
+        timeout: Duration,
+        signal: std::sync::Arc<dyn WorkerTimeoutSignal>,
+        on_timeout_exit: F,
+    ) -> Self
+    where
+        F: FnOnce(i32) + Send + 'static,
+    {
+        let ownership = std::sync::Arc::new(std::sync::Mutex::new((initial_ownership, binary)));
+        let thread_ownership = std::sync::Arc::clone(&ownership);
         let thread_signal = std::sync::Arc::clone(&signal);
         let handle = std::thread::Builder::new()
             .name("update-worker-watchdog".to_owned())
@@ -4122,7 +4338,7 @@ impl WorkerHardTimeoutGuard {
                     handle_worker_hard_timeout(
                         &paths,
                         &job_id,
-                        &binary,
+                        &thread_ownership,
                         timeout,
                         thread_signal.now_ms(),
                     );
@@ -4130,7 +4346,20 @@ impl WorkerHardTimeoutGuard {
                 }
             })
             .ok();
-        Self { signal, handle }
+        Self {
+            signal,
+            ownership,
+            handle,
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn mark_owned_active(&self, self_pid: u32, binary: PathBuf) {
+        let mut guard = self
+            .ownership
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *guard = (WorkerTimeoutOwnership::OwnedActive { self_pid }, binary);
     }
 }
 
@@ -4145,13 +4374,36 @@ impl Drop for WorkerHardTimeoutGuard {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn recover_or_reject_active_update(
-    store: &UpdateStore,
+#[derive(Debug, PartialEq)]
+pub(crate) enum ActiveUpdateRecovery {
+    Ready,
+    #[cfg(target_os = "macos")]
+    BridgeHandled(ExitCode),
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn recover_or_reject_active_update(
+    store: &mut UpdateStore,
     paths: &RuntimePaths,
-) -> Result<(), String> {
+) -> Result<ActiveUpdateRecovery, String> {
+    #[cfg(target_os = "macos")]
+    if let Some(journal_job_id) = legacy_worker::read_bridge_journal_job_id(paths)? {
+        let snapshot = UpdateStore::read_existing_job_snapshot(paths, &journal_job_id)?;
+        return legacy_worker::handoff_existing_bridge_journal(
+            paths,
+            &journal_job_id,
+            snapshot.as_ref(),
+        )
+        .map(ActiveUpdateRecovery::BridgeHandled);
+    }
+
     let Some(active) = store.active_update_job()? else {
-        return Ok(());
+        return Ok(ActiveUpdateRecovery::Ready);
     };
+    #[cfg(target_os = "macos")]
+    if legacy_worker::is_bridge_claim_detail(active.detail.as_deref()) {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
     let now = now_ms_i64();
     if update_job_is_live(active.worker_pid, active.updated_at, now) {
         return Err(format!(
@@ -4159,18 +4411,28 @@ fn recover_or_reject_active_update(
             active.job_id, active.state
         ));
     }
-    store.update_update_job(
-        &active.job_id,
-        "failed",
-        Some("previous update worker is no longer running"),
-        None,
+    let transitioned = store.fail_stale_non_bridge_active_job(
+        &active,
+        "previous update worker is no longer running",
         now,
+        || Ok(!has_bridge_journal_or_corrupt_for_platform(paths)),
     )?;
-    let binary = PathBuf::from(&active.binary_path);
-    if binary_is_confined(paths, &binary, &active.job_id) {
-        cleanup_staging(&binary);
+    if !transitioned {
+        #[cfg(target_os = "macos")]
+        if let Some(journal_job_id) = legacy_worker::read_bridge_journal_job_id(paths)? {
+            let snapshot = UpdateStore::read_existing_job_snapshot(paths, &journal_job_id)?;
+            return legacy_worker::handoff_existing_bridge_journal(
+                paths,
+                &journal_job_id,
+                snapshot.as_ref(),
+            )
+            .map(ActiveUpdateRecovery::BridgeHandled);
+        }
+        return Err("update job changed concurrently during active update recovery".to_owned());
     }
-    Ok(())
+    let binary = PathBuf::from(&active.binary_path);
+    cleanup_staging(paths, &binary, &active.job_id);
+    Ok(ActiveUpdateRecovery::Ready)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -5005,9 +5267,14 @@ fn valid_job_id(value: &str) -> bool {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn binary_is_confined(paths: &RuntimePaths, binary: &Path, job_id: &str) -> bool {
-    binary
-        .parent()
-        .is_some_and(|parent| parent == paths.config_dir.join("update").join("jobs").join(job_id))
+    valid_job_id(job_id)
+        && matches!(
+            binary.components().next_back(),
+            Some(std::path::Component::Normal(_))
+        )
+        && binary.parent().is_some_and(|parent| {
+            parent == paths.config_dir.join("update").join("jobs").join(job_id)
+        })
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -5027,7 +5294,10 @@ fn ensure_real_dir(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn cleanup_staging(binary: &Path) {
+fn cleanup_staging(paths: &RuntimePaths, binary: &Path, job_id: &str) {
+    if !binary_is_confined(paths, binary, job_id) {
+        return;
+    }
     let parent = binary.parent().map(Path::to_path_buf);
     let _ = fs::remove_file(binary);
     if let Some(parent) = parent {
@@ -6639,7 +6909,7 @@ mod tests {
         fs::create_dir_all(root.join("update/jobs/upd-live-12345678")).unwrap();
         let live_binary = root.join("update/jobs/upd-live-12345678/herdr-mcp-candidate");
         fs::write(&live_binary, b"live").unwrap();
-        let store = UpdateStore::open(&paths).unwrap();
+        let mut store = UpdateStore::open(&paths).unwrap();
         store
             .create_update_job(&UpdateJobRecord {
                 job_id: "upd-live-12345678".to_owned(),
@@ -6657,7 +6927,7 @@ mod tests {
                 updated_at: now_ms_i64(),
             })
             .unwrap();
-        assert!(recover_or_reject_active_update(&store, &paths).is_err());
+        assert!(recover_or_reject_active_update(&mut store, &paths).is_err());
         assert!(live_binary.exists());
 
         store
@@ -6689,7 +6959,7 @@ mod tests {
                 updated_at: 1,
             })
             .unwrap();
-        recover_or_reject_active_update(&store, &paths).unwrap();
+        recover_or_reject_active_update(&mut store, &paths).unwrap();
         assert!(!stale_binary.exists());
         assert_eq!(
             store
@@ -6711,13 +6981,13 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    struct VirtualWorkerTimeoutSignal {
+    pub(super) struct VirtualWorkerTimeoutSignal {
         state: (std::sync::Mutex<VirtualClockState>, std::sync::Condvar),
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     impl VirtualWorkerTimeoutSignal {
-        fn new(start_ms: i64) -> Self {
+        pub(super) fn new(start_ms: i64) -> Self {
             Self {
                 state: (
                     std::sync::Mutex::new(VirtualClockState {
@@ -6731,7 +7001,7 @@ mod tests {
             }
         }
 
-        fn wait_until_armed(&self) {
+        pub(super) fn wait_until_armed(&self) {
             let (lock, cvar) = &self.state;
             let mut state = lock.lock().unwrap();
             while !state.armed {
@@ -6739,7 +7009,7 @@ mod tests {
             }
         }
 
-        fn advance(&self, delta: Duration) {
+        pub(super) fn advance(&self, delta: Duration) {
             let (lock, cvar) = &self.state;
             let mut state = lock.lock().unwrap();
             state.now_ms = state.now_ms.saturating_add(delta.as_millis() as i64);
@@ -6798,7 +7068,7 @@ mod tests {
         fs::write(&binary, b"staged-binary").unwrap();
 
         let start_ms = 1_760_000_000_000i64;
-        let store = UpdateStore::open(&paths).unwrap();
+        let mut store = UpdateStore::open(&paths).unwrap();
         store
             .create_update_job(&UpdateJobRecord {
                 job_id: job_id.to_owned(),
@@ -6835,7 +7105,7 @@ mod tests {
         clock.advance(WORKER_HARD_TIMEOUT - Duration::from_secs(1));
         assert!(exit_rx.try_recv().is_err());
         assert!(
-            recover_or_reject_active_update(&store, &paths)
+            recover_or_reject_active_update(&mut store, &paths)
                 .unwrap_err()
                 .contains("update already in progress")
         );
@@ -6860,7 +7130,7 @@ mod tests {
         assert!(!binary.exists(), "confined staging must be cleaned up");
 
         // Lease is cleanly released and consistent with D1's recover_or_reject_active_update.
-        recover_or_reject_active_update(&store, &paths).unwrap();
+        recover_or_reject_active_update(&mut store, &paths).unwrap();
         store
             .create_update_job(&UpdateJobRecord {
                 job_id: "upd-next-12345678".to_owned(),
@@ -7878,7 +8148,7 @@ mod tests {
             Some(false)
         );
         spawned.cleanup_after_exit();
-        cleanup_staging(&candidate);
+        cleanup_staging(&paths, &candidate, job_id);
         assert!(
             !job_dir.exists(),
             "cleanup_staging must remove job_dir and gui-worker.plist"
@@ -7952,7 +8222,7 @@ mod tests {
             error.contains(crate::service_lifecycle::GUI_DOMAIN_INACTIVE_CODE),
             "unexpected error: {error}"
         );
-        cleanup_staging(&candidate);
+        cleanup_staging(&paths, &candidate, job_id);
         assert!(
             !job_dir.exists(),
             "staging must be cleaned up on fail-closed exit"
@@ -8115,7 +8385,7 @@ mod tests {
             &staged_bin,
             "recheck refused",
             "recheck refused".to_owned(),
-            Some(lease),
+            lease,
         )
         .unwrap_err();
         assert_eq!(err, "recheck refused");
@@ -8197,7 +8467,7 @@ mod tests {
             &staged_bin,
             "recheck refused",
             "recheck refused".to_owned(),
-            Some(lease),
+            lease,
         )
         .unwrap_err();
         assert!(err.contains("recheck refused"), "{err}");
@@ -8378,7 +8648,7 @@ mod tests {
             &staged_bin,
             "refused",
             "refused".to_owned(),
-            Some(lease),
+            lease,
         )
         .unwrap_err();
         assert!(err.contains("injected terminal write failure"), "{err}");
@@ -8519,6 +8789,304 @@ mod tests {
                 None => env::remove_var("HERDR_MCP_INSTANCE"),
             }
         }
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cleanup_staging_and_lease_failure_never_delete_unconfined_binary_path() {
+        let _guard = crate::test_env::lock();
+        let root = env::temp_dir().canonicalize().unwrap().join(format!(
+            "herdr-unconfined-cleanup-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let previous_home = env::var_os("HOME");
+        let previous_config = env::var_os("HERDR_MCP_CONFIG_DIR");
+        let previous_exec = env::var_os("HERDR_MCP_EXEC_ID");
+        let previous_instance = env::var_os("HERDR_MCP_INSTANCE");
+        let home = root.join("home");
+        let config_dir = root.join("config");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        unsafe {
+            env::set_var("HOME", &home);
+            env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
+            env::remove_var("HERDR_MCP_EXEC_ID");
+            env::remove_var("HERDR_MCP_INSTANCE");
+        }
+
+        let paths = test_runtime_paths(&config_dir);
+        let outside_dir = config_dir.join("outside");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_victim = outside_dir.join("victim");
+        fs::write(&outside_victim, b"must-not-delete").unwrap();
+
+        let job_id = "upd-unconfined-1234";
+        // Direct cleanup_staging call on unconfined path must be a no-op.
+        cleanup_staging(&paths, &outside_victim, job_id);
+        assert!(
+            outside_victim.is_file(),
+            "cleanup_staging must refuse unconfined binary_path"
+        );
+
+        let store = UpdateStore::open(&paths).unwrap();
+        store
+            .create_update_job(&UpdateJobRecord {
+                job_id: job_id.to_owned(),
+                version: "1.5.0".to_owned(),
+                target: current_target().unwrap().to_owned(),
+                asset_name: "candidate".to_owned(),
+                sha256: "a".repeat(64),
+                binary_path: outside_victim.to_string_lossy().into_owned(),
+                state_schema_source: SCHEMA_VERSION,
+                state_schema_target: SCHEMA_VERSION,
+                state: "queued".to_owned(),
+                detail: Some("verified candidate staged".to_owned()),
+                worker_pid: None,
+                created_at: now_ms_i64(),
+                updated_at: now_ms_i64(),
+            })
+            .unwrap();
+        drop(store);
+
+        let _held =
+            crate::service_manager::ServiceMutationLease::acquire(&paths.config_dir).unwrap();
+        let err = worker_before_mutation(job_id, |_| Ok(())).unwrap_err();
+        assert!(
+            err.contains("another service mutation is in progress"),
+            "{err}"
+        );
+        assert!(
+            outside_victim.is_file(),
+            "lease-failure path must never delete an unconfined binary_path"
+        );
+
+        unsafe {
+            match previous_home {
+                Some(value) => env::set_var("HOME", value),
+                None => env::remove_var("HOME"),
+            }
+            match previous_config {
+                Some(value) => env::set_var("HERDR_MCP_CONFIG_DIR", value),
+                None => env::remove_var("HERDR_MCP_CONFIG_DIR"),
+            }
+            match previous_exec {
+                Some(value) => env::set_var("HERDR_MCP_EXEC_ID", value),
+                None => env::remove_var("HERDR_MCP_EXEC_ID"),
+            }
+            match previous_instance {
+                Some(value) => env::set_var("HERDR_MCP_INSTANCE", value),
+                None => env::remove_var("HERDR_MCP_INSTANCE"),
+            }
+        }
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn worker_hard_timeout_unleased_preflight_never_cleans_staging_and_skips_changed_or_bridge_jobs()
+     {
+        let root = env::temp_dir().canonicalize().unwrap().join(format!(
+            "herdr-worker-timeout-cond-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let paths = test_runtime_paths(&root);
+        let start_ms = 1_760_000_000_000i64;
+        let self_pid = std::process::id();
+
+        // Case A: UnleasedPreflight when DB row is unchanged -> fails job, NEVER deletes staging.
+        {
+            let job_id = "upd-timeout-unleased-ok";
+            let job_dir = root.join("update/jobs").join(job_id);
+            fs::create_dir_all(&job_dir).unwrap();
+            let binary = job_dir.join("herdr-mcp-candidate");
+            fs::write(&binary, b"staged-binary").unwrap();
+            let store = UpdateStore::open(&paths).unwrap();
+            let expected = UpdateJobRecord {
+                job_id: job_id.to_owned(),
+                version: "1.5.0".to_owned(),
+                target: current_target().unwrap().to_owned(),
+                asset_name: "candidate".to_owned(),
+                sha256: "a".repeat(64),
+                binary_path: binary.to_string_lossy().into_owned(),
+                state_schema_source: SCHEMA_VERSION,
+                state_schema_target: SCHEMA_VERSION,
+                state: "queued".to_owned(),
+                detail: Some("verified candidate staged".to_owned()),
+                worker_pid: None,
+                created_at: start_ms,
+                updated_at: start_ms,
+            };
+            store.create_update_job(&expected).unwrap();
+            drop(store);
+
+            let clock = std::sync::Arc::new(VirtualWorkerTimeoutSignal::new(start_ms));
+            let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+            let guard = WorkerHardTimeoutGuard::start_with_ownership(
+                paths.clone(),
+                job_id.to_owned(),
+                binary.clone(),
+                WorkerTimeoutOwnership::UnleasedPreflight {
+                    expected: Box::new(expected),
+                    self_pid,
+                },
+                WORKER_HARD_TIMEOUT,
+                clock.clone(),
+                move |code| {
+                    let _ = exit_tx.send(code);
+                },
+            );
+            clock.wait_until_armed();
+            clock.advance(WORKER_HARD_TIMEOUT);
+            assert_eq!(
+                exit_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                WORKER_HARD_TIMEOUT_EXIT_CODE
+            );
+            drop(guard);
+
+            let store = UpdateStore::open(&paths).unwrap();
+            let row = store.update_job(job_id).unwrap().unwrap();
+            assert_eq!(row.state, "failed");
+            assert!(
+                row.detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("update_worker_timeout"))
+            );
+            assert!(binary.is_file(), "unleased timeout must not delete staging");
+            store
+                .update_update_job(job_id, "failed", Some("done"), None, start_ms + 400_000)
+                .unwrap();
+        }
+
+        // Case B: UnleasedPreflight when another worker updated the row -> row & staging untouched.
+        {
+            let job_id = "upd-timeout-unleased-changed";
+            let job_dir = root.join("update/jobs").join(job_id);
+            fs::create_dir_all(&job_dir).unwrap();
+            let binary = job_dir.join("herdr-mcp-candidate");
+            fs::write(&binary, b"staged-binary").unwrap();
+            let store = UpdateStore::open(&paths).unwrap();
+            let expected = UpdateJobRecord {
+                job_id: job_id.to_owned(),
+                version: "1.5.0".to_owned(),
+                target: current_target().unwrap().to_owned(),
+                asset_name: "candidate".to_owned(),
+                sha256: "a".repeat(64),
+                binary_path: binary.to_string_lossy().into_owned(),
+                state_schema_source: SCHEMA_VERSION,
+                state_schema_target: SCHEMA_VERSION,
+                state: "queued".to_owned(),
+                detail: Some("verified candidate staged".to_owned()),
+                worker_pid: None,
+                created_at: start_ms,
+                updated_at: start_ms,
+            };
+            store.create_update_job(&expected).unwrap();
+            let other_pid = self_pid.saturating_add(777);
+            store
+                .set_update_worker_pid(job_id, other_pid, start_ms + 10)
+                .unwrap();
+            drop(store);
+
+            let clock = std::sync::Arc::new(VirtualWorkerTimeoutSignal::new(start_ms));
+            let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+            let guard = WorkerHardTimeoutGuard::start_with_ownership(
+                paths.clone(),
+                job_id.to_owned(),
+                binary.clone(),
+                WorkerTimeoutOwnership::UnleasedPreflight {
+                    expected: Box::new(expected),
+                    self_pid,
+                },
+                WORKER_HARD_TIMEOUT,
+                clock.clone(),
+                move |code| {
+                    let _ = exit_tx.send(code);
+                },
+            );
+            clock.wait_until_armed();
+            clock.advance(WORKER_HARD_TIMEOUT);
+            assert_eq!(
+                exit_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                WORKER_HARD_TIMEOUT_EXIT_CODE
+            );
+            drop(guard);
+
+            let store = UpdateStore::open(&paths).unwrap();
+            let row = store.update_job(job_id).unwrap().unwrap();
+            assert_eq!(row.state, "queued");
+            assert_eq!(row.worker_pid, Some(other_pid));
+            assert!(binary.is_file());
+            store
+                .update_update_job(job_id, "failed", Some("done"), None, start_ms + 400_000)
+                .unwrap();
+        }
+
+        // Case C: OwnedActive when row has bridge claim marker or bridge journal -> untouched.
+        {
+            let job_id = "upd-timeout-bridge-claimed";
+            let job_dir = root.join("update/jobs").join(job_id);
+            fs::create_dir_all(&job_dir).unwrap();
+            let binary = job_dir.join("herdr-mcp-candidate");
+            fs::write(&binary, b"staged-binary").unwrap();
+            let store = UpdateStore::open(&paths).unwrap();
+            let job = UpdateJobRecord {
+                job_id: job_id.to_owned(),
+                version: "1.5.0".to_owned(),
+                target: current_target().unwrap().to_owned(),
+                asset_name: "candidate".to_owned(),
+                sha256: "a".repeat(64),
+                binary_path: binary.to_string_lossy().into_owned(),
+                state_schema_source: SCHEMA_VERSION,
+                state_schema_target: SCHEMA_VERSION,
+                state: "queued".to_owned(),
+                detail: Some(format!(
+                    "{}epoch=1:serial=1:pair={}",
+                    crate::updater_store::BRIDGE_CLAIM_DETAIL_PREFIX,
+                    "c".repeat(64)
+                )),
+                worker_pid: Some(self_pid),
+                created_at: start_ms,
+                updated_at: start_ms,
+            };
+            store.create_update_job(&job).unwrap();
+            drop(store);
+
+            let clock = std::sync::Arc::new(VirtualWorkerTimeoutSignal::new(start_ms));
+            let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+            let guard = WorkerHardTimeoutGuard::start(
+                paths.clone(),
+                job_id.to_owned(),
+                binary.clone(),
+                WORKER_HARD_TIMEOUT,
+                clock.clone(),
+                move |code| {
+                    let _ = exit_tx.send(code);
+                },
+            );
+            clock.wait_until_armed();
+            clock.advance(WORKER_HARD_TIMEOUT);
+            assert_eq!(
+                exit_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                WORKER_HARD_TIMEOUT_EXIT_CODE
+            );
+            drop(guard);
+
+            let store = UpdateStore::open(&paths).unwrap();
+            let row = store.update_job(job_id).unwrap().unwrap();
+            assert_eq!(row.state, "queued");
+            assert!(
+                row.detail.as_deref().is_some_and(
+                    |d| d.starts_with(crate::updater_store::BRIDGE_CLAIM_DETAIL_PREFIX)
+                )
+            );
+            assert!(binary.is_file());
+        }
+
         fs::remove_dir_all(root).ok();
     }
 }

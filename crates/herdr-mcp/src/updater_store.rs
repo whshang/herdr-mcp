@@ -13,6 +13,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 const UPDATE_STORE_SCHEMA_VERSION: i64 = 3;
 const META_SCHEMA_VERSION: &str = "schema_version";
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) const BRIDGE_CLAIM_DETAIL_PREFIX: &str = "legacy_bridge_claimed:";
 
 const UPDATE_STORE_MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS update_jobs (
@@ -238,23 +240,250 @@ impl UpdateStore {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", test))]
-    #[cfg_attr(not(unix), allow(dead_code))]
-    pub fn fail_active_update_job(
-        &self,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn fail_owned_active_update_job(
+        &mut self,
         job_id: &str,
+        self_pid: u32,
         detail: &str,
         now_ms: i64,
+        before_write: impl FnOnce() -> Result<bool, String>,
     ) -> Result<bool, String> {
-        let changed = self
+        if self_pid == 0 {
+            return Ok(false);
+        }
+        let tx = self
             .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot start owned active job fail transaction: {error}"))?;
+        if !before_write()? {
+            return Ok(false);
+        }
+        let changed = tx
             .execute(
                 "UPDATE update_jobs
                  SET state = 'failed', detail = ?2, updated_at = ?3
-                 WHERE job_id = ?1 AND state IN ('queued', 'installing')",
-                params![job_id, bounded_detail(Some(detail)), now_ms],
+                 WHERE job_id = ?1
+                   AND state IN ('queued', 'installing')
+                   AND worker_pid = ?4
+                   AND (detail IS NULL OR substr(detail, 1, length(?5)) != ?5)",
+                params![
+                    job_id,
+                    bounded_detail(Some(detail)),
+                    now_ms,
+                    i64::from(self_pid),
+                    BRIDGE_CLAIM_DETAIL_PREFIX,
+                ],
             )
-            .map_err(|error| format!("cannot fail active update job: {error}"))?;
+            .map_err(|error| format!("cannot fail owned active update job: {error}"))?;
+        tx.commit()
+            .map_err(|error| format!("cannot commit owned active job failure: {error}"))?;
+        Ok(changed == 1)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn fail_queued_job_if_unchanged(
+        &mut self,
+        expected: &UpdateJobRecord,
+        self_pid: u32,
+        detail: &str,
+        now_ms: i64,
+        before_write: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        if self_pid == 0
+            || expected.state != "queued"
+            || expected.worker_pid.is_some_and(|pid| pid != self_pid)
+            || expected
+                .detail
+                .as_deref()
+                .is_some_and(|value| value.starts_with(BRIDGE_CLAIM_DETAIL_PREFIX))
+        {
+            return Ok(false);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| {
+                format!("cannot start conditional queued job fail transaction: {error}")
+            })?;
+        if !before_write()? {
+            return Ok(false);
+        }
+        let changed = tx
+            .execute(
+                "UPDATE update_jobs
+                 SET state = 'failed', detail = ?2, updated_at = ?3
+                 WHERE job_id = ?1
+                   AND state = 'queued'
+                   AND version = ?4
+                   AND target = ?5
+                   AND asset_name = ?6
+                   AND sha256 = ?7
+                   AND binary_path = ?8
+                   AND created_at = ?9
+                   AND updated_at = ?10
+                   AND detail IS ?11
+                   AND (detail IS NULL OR substr(detail, 1, length(?12)) != ?12)
+                   AND worker_pid IS ?13
+                   AND (worker_pid IS NULL OR worker_pid = ?14)",
+                params![
+                    expected.job_id,
+                    bounded_detail(Some(detail)),
+                    now_ms,
+                    expected.version,
+                    expected.target,
+                    expected.asset_name,
+                    expected.sha256,
+                    expected.binary_path,
+                    expected.created_at,
+                    expected.updated_at,
+                    expected.detail,
+                    BRIDGE_CLAIM_DETAIL_PREFIX,
+                    expected.worker_pid.map(i64::from),
+                    i64::from(self_pid),
+                ],
+            )
+            .map_err(|error| format!("cannot conditionally fail queued update job: {error}"))?;
+        tx.commit()
+            .map_err(|error| format!("cannot commit conditional queued job failure: {error}"))?;
+        Ok(changed == 1)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn claim_ordinary_queued_job_pid(
+        &mut self,
+        expected: &UpdateJobRecord,
+        worker_pid: u32,
+        now_ms: i64,
+        before_write: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<Option<UpdateJobRecord>, String> {
+        if worker_pid == 0
+            || expected.state != "queued"
+            || expected.worker_pid.is_some_and(|pid| pid != worker_pid)
+            || expected
+                .detail
+                .as_deref()
+                .is_some_and(|value| value.starts_with(BRIDGE_CLAIM_DETAIL_PREFIX))
+        {
+            return Ok(None);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot start ordinary worker claim transaction: {error}"))?;
+        if !before_write()? {
+            return Ok(None);
+        }
+        let next_updated_at = now_ms.max(expected.updated_at.saturating_add(1));
+        let changed = tx
+            .execute(
+                "UPDATE update_jobs
+                 SET worker_pid = ?2, updated_at = ?3
+                 WHERE job_id = ?1
+                   AND state = 'queued'
+                   AND version = ?4
+                   AND target = ?5
+                   AND asset_name = ?6
+                   AND sha256 = ?7
+                   AND binary_path = ?8
+                   AND created_at = ?9
+                   AND updated_at = ?10
+                   AND detail IS ?11
+                   AND (detail IS NULL OR substr(detail, 1, length(?12)) != ?12)
+                   AND worker_pid IS ?13
+                   AND (worker_pid IS NULL OR worker_pid = ?2)",
+                params![
+                    expected.job_id,
+                    i64::from(worker_pid),
+                    next_updated_at,
+                    expected.version,
+                    expected.target,
+                    expected.asset_name,
+                    expected.sha256,
+                    expected.binary_path,
+                    expected.created_at,
+                    expected.updated_at,
+                    expected.detail,
+                    BRIDGE_CLAIM_DETAIL_PREFIX,
+                    expected.worker_pid.map(i64::from),
+                ],
+            )
+            .map_err(|error| format!("cannot conditionally claim ordinary update job: {error}"))?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        let claimed = tx
+            .query_row(
+                &Self::job_query_on(&tx, "WHERE job_id = ?1")?,
+                [expected.job_id.as_str()],
+                decode_update_job,
+            )
+            .map_err(|error| format!("cannot re-read claimed ordinary update job: {error}"))?;
+        tx.commit()
+            .map_err(|error| format!("cannot commit ordinary worker claim: {error}"))?;
+        Ok(Some(claimed))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn fail_stale_non_bridge_active_job(
+        &mut self,
+        expected: &UpdateJobRecord,
+        detail: &str,
+        now_ms: i64,
+        before_write: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        if (expected.state != "queued" && expected.state != "installing")
+            || expected
+                .detail
+                .as_deref()
+                .is_some_and(|value| value.starts_with(BRIDGE_CLAIM_DETAIL_PREFIX))
+        {
+            return Ok(false);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot start stale active job fail transaction: {error}"))?;
+        if !before_write()? {
+            return Ok(false);
+        }
+        let changed = tx
+            .execute(
+                "UPDATE update_jobs
+                 SET state = 'failed', detail = ?2, updated_at = ?3
+                 WHERE job_id = ?1
+                   AND state = ?4
+                   AND version = ?5
+                   AND target = ?6
+                   AND asset_name = ?7
+                   AND sha256 = ?8
+                   AND binary_path = ?9
+                   AND created_at = ?10
+                   AND updated_at = ?11
+                   AND detail IS ?12
+                   AND (detail IS NULL OR substr(detail, 1, length(?13)) != ?13)
+                   AND worker_pid IS ?14",
+                params![
+                    expected.job_id,
+                    bounded_detail(Some(detail)),
+                    now_ms,
+                    expected.state,
+                    expected.version,
+                    expected.target,
+                    expected.asset_name,
+                    expected.sha256,
+                    expected.binary_path,
+                    expected.created_at,
+                    expected.updated_at,
+                    expected.detail,
+                    BRIDGE_CLAIM_DETAIL_PREFIX,
+                    expected.worker_pid.map(i64::from),
+                ],
+            )
+            .map_err(|error| format!("cannot fail stale non-bridge active job: {error}"))?;
+        tx.commit().map_err(|error| {
+            format!("cannot commit stale non-bridge active job failure: {error}")
+        })?;
         Ok(changed == 1)
     }
 
