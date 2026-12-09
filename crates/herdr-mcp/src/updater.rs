@@ -124,6 +124,31 @@ struct MajorUpgradeRecord {
     state_backup: String,
     state_backup_sha256: String,
     created_at_ms: i64,
+    #[serde(default)]
+    writer_fence_proven: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct ContinuousStateWriteFence {
+    state_path: PathBuf,
+    backup_sha256: String,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl ContinuousStateWriteFence {
+    #[cfg(test)]
+    fn new_for_test(state_path: &Path, backup_sha256: &str) -> Self {
+        let canonical = fs::canonicalize(state_path).unwrap_or_else(|_| state_path.to_path_buf());
+        Self {
+            state_path: canonical,
+            backup_sha256: backup_sha256.to_owned(),
+        }
+    }
+
+    fn matches(&self, record: &MajorUpgradeRecord, state_path: &Path) -> bool {
+        let canonical = fs::canonicalize(state_path).unwrap_or_else(|_| state_path.to_path_buf());
+        self.state_path == canonical && self.backup_sha256 == record.state_backup_sha256
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2255,6 +2280,15 @@ fn recover_failed_state_schema_migration(
     paths: &RuntimePaths,
     job: &UpdateJobRecord,
 ) -> Result<(), String> {
+    recover_failed_state_schema_migration_with_fence(paths, job, None)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn recover_failed_state_schema_migration_with_fence(
+    paths: &RuntimePaths,
+    job: &UpdateJobRecord,
+    fence: Option<&ContinuousStateWriteFence>,
+) -> Result<(), String> {
     // A schema migration is represented by a distinct source/target pair in
     // the durable job. Ordinary jobs must never consume an unrelated major
     // rollback record left by an earlier update.
@@ -2276,10 +2310,10 @@ fn recover_failed_state_schema_migration(
         discard_state_schema_migration_record(paths, &record)
     } else {
         // A failed install may have migrated the live database before the
-        // service manager rolled the binary back. Restore the backup first;
-        // recover_major_upgrade starts the source binary only after this
-        // restore succeeds.
-        recover_major_upgrade(paths, &record)
+        // service manager rolled the binary back. Byte-level restore is only
+        // permitted when a continuous writer fence is held from snapshot
+        // through restore completion.
+        recover_major_upgrade_with_fence(paths, &record, fence)
     }
 }
 
@@ -2405,6 +2439,7 @@ fn snapshot_schema_upgrade_record(
         state_backup: backup.to_string_lossy().into_owned(),
         state_backup_sha256,
         created_at_ms: now_ms_i64(),
+        writer_fence_proven: false,
     };
     if let Err(error) = write_major_upgrade_record(paths, &record) {
         let _ = fs::remove_file(&source_binary);
@@ -2728,7 +2763,16 @@ fn verify_major_upgrade_service_stopped(paths: &RuntimePaths) -> Result<(), Stri
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn restore_state_backup(record: &MajorUpgradeRecord, state_path: &Path) -> Result<(), String> {
+fn restore_state_backup(
+    record: &MajorUpgradeRecord,
+    state_path: &Path,
+    fence: &ContinuousStateWriteFence,
+) -> Result<(), String> {
+    if !record.writer_fence_proven || !fence.matches(record, state_path) {
+        return Err(
+            "refusing byte-level state.db restore without continuous writer-fence proof".to_owned(),
+        );
+    }
     verify_file_sha256(
         Path::new(&record.state_backup),
         &record.state_backup_sha256,
@@ -2747,11 +2791,11 @@ fn restore_state_backup(record: &MajorUpgradeRecord, state_path: &Path) -> Resul
     )?;
     fs::rename(&temp, state_path)
         .map_err(|error| format!("cannot restore pre-upgrade state database: {error}"))?;
-    for suffix in ["-wal", "-shm"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let mut sidecar = state_path.as_os_str().to_os_string();
         sidecar.push(suffix);
         let sidecar = PathBuf::from(sidecar);
-        if sidecar.exists() {
+        if fs::symlink_metadata(&sidecar).is_ok() {
             fs::remove_file(&sidecar).map_err(|error| {
                 format!(
                     "cannot remove restored SQLite sidecar {}: {error}",
@@ -2759,6 +2803,11 @@ fn restore_state_backup(record: &MajorUpgradeRecord, state_path: &Path) -> Resul
                 )
             })?;
         }
+    }
+    if let Some(parent) = state_path.parent() {
+        fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| format!("cannot sync restored state directory: {error}"))?;
     }
     let schema = read_raw_state_schema(state_path)?
         .ok_or_else(|| "restored state database has no schema version".to_owned())?;
@@ -2813,6 +2862,15 @@ fn validate_restored_source_install_after_error(
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn recover_major_upgrade(paths: &RuntimePaths, record: &MajorUpgradeRecord) -> Result<(), String> {
+    recover_major_upgrade_with_fence(paths, record, None)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn recover_major_upgrade_with_fence(
+    paths: &RuntimePaths,
+    record: &MajorUpgradeRecord,
+    fence: Option<&ContinuousStateWriteFence>,
+) -> Result<(), String> {
     validate_major_upgrade_record(paths, record)?;
     verify_file_sha256(
         Path::new(&record.source_binary),
@@ -2825,7 +2883,28 @@ fn recover_major_upgrade(paths: &RuntimePaths, record: &MajorUpgradeRecord) -> R
     run_service_command(&stop_binary, paths, &["service", "stop"])
         .map_err(|error| format!("cannot stop service before major state restore: {error}"))?;
     let state_path = paths.config_dir.join("state.db");
-    restore_state_backup(record, &state_path)?;
+    let live_schema = read_raw_state_schema(&state_path)?;
+    match fence {
+        Some(fence) if record.writer_fence_proven && fence.matches(record, &state_path) => {
+            restore_state_backup(record, &state_path, fence)?;
+        }
+        Some(_) => {
+            return Err(
+                "refusing byte-level state.db restore without continuous writer-fence proof"
+                    .to_owned(),
+            );
+        }
+        None if live_schema == Some(record.source_state_schema) => {
+            // No continuous writer fence was held across snapshot/restore:
+            // restore program and config only and never overwrite state.db.
+        }
+        None => {
+            return Err(format!(
+                "refusing byte-level state.db restore without continuous writer-fence proof (live schema {live_schema:?}, backup schema {}); business database and rollback material were left intact",
+                record.source_state_schema
+            ));
+        }
+    }
     // The source installer below renders LaunchAgents/units from the legacy
     // config, so it should see the pre-upgrade file. A restore failure must not
     // prevent the source Runtime/schema from being put back, but it also must
@@ -3332,15 +3411,30 @@ fn fail_worker_before_activation(
     binary: &Path,
     detail: &str,
     error: String,
+    #[cfg(target_os = "macos")] lease: Option<crate::service_manager::ServiceMutationLease>,
 ) -> Result<ExitCode, String> {
-    store.update_update_job(&job.job_id, "failed", Some(detail), None, now_ms_i64())?;
     cleanup_staging(binary);
-    match recover_failed_state_schema_migration(paths, job) {
-        Ok(()) => Err(error),
-        Err(recovery_error) => Err(format!(
-            "{error}; state-schema migration cleanup failed: {recovery_error}"
-        )),
-    }
+    // Drop the worker's mutation lease before spawning `service start`/`stop`/
+    // `install` recovery children so they do not self-contend on the
+    // non-blocking service mutation flock.
+    #[cfg(target_os = "macos")]
+    drop(lease);
+    let migration_recovery = recover_failed_state_schema_migration(paths, job);
+    let (final_detail, returned_error) = match migration_recovery {
+        Ok(()) => (detail.to_owned(), error),
+        Err(recovery_error) => (
+            format!("{detail}; state-schema migration cleanup failed: {recovery_error}"),
+            format!("{error}; state-schema migration cleanup failed: {recovery_error}"),
+        ),
+    };
+    store.update_update_job(
+        &job.job_id,
+        "failed",
+        Some(&final_detail),
+        None,
+        now_ms_i64(),
+    )?;
+    Err(returned_error)
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -3452,6 +3546,8 @@ pub(crate) fn worker_before_mutation(
                 &binary,
                 "service uninstall fence blocked update activation",
                 error,
+                #[cfg(target_os = "macos")]
+                None,
             );
         }
 
@@ -3468,6 +3564,7 @@ pub(crate) fn worker_before_mutation(
                             &binary,
                             "service mutation lock unavailable before activation",
                             error,
+                            None,
                         );
                     }
                 };
@@ -3479,6 +3576,7 @@ pub(crate) fn worker_before_mutation(
                     &binary,
                     &error,
                     error.clone(),
+                    Some(lease),
                 );
             }
             let route = worker_install_route(&paths, declaration_verified_absent);
@@ -3491,6 +3589,7 @@ pub(crate) fn worker_before_mutation(
                     &binary,
                     &code,
                     code.clone(),
+                    Some(lease),
                 );
             }
             let host_update = matches!(route, WorkerInstallRoute::SingleHost);
@@ -3600,19 +3699,35 @@ pub(crate) fn worker_before_mutation(
                     "service install failed; service manager rollback policy applied".to_owned()
                 }
             };
-            store.update_update_job(job_id, "failed", Some(&detail), None, now_ms_i64())?;
             cleanup_staging(&binary);
             let migration_recovery = recover_failed_state_schema_migration(&paths, &job);
             match migration_recovery {
-                Ok(()) => install,
-                Err(recovery_error) => Err(match install {
-                    Ok(code) => format!(
-                        "service install returned {code:?}; state-schema migration recovery failed: {recovery_error}"
-                    ),
-                    Err(error) => {
-                        format!("{error}; state-schema migration recovery failed: {recovery_error}")
-                    }
-                }),
+                Ok(()) => {
+                    store.update_update_job(job_id, "failed", Some(&detail), None, now_ms_i64())?;
+                    install
+                }
+                Err(recovery_error) => {
+                    let final_detail = format!(
+                        "{detail}; state-schema migration recovery failed: {recovery_error}"
+                    );
+                    store.update_update_job(
+                        job_id,
+                        "failed",
+                        Some(&final_detail),
+                        None,
+                        now_ms_i64(),
+                    )?;
+                    Err(match install {
+                        Ok(code) => format!(
+                            "service install returned {code:?}; state-schema migration recovery failed: {recovery_error}"
+                        ),
+                        Err(error) => {
+                            format!(
+                                "{error}; state-schema migration recovery failed: {recovery_error}"
+                            )
+                        }
+                    })
+                }
             }
         }
     }
@@ -5056,10 +5171,12 @@ mod tests {
             source_binary: "/unused/source".to_owned(),
             source_binary_sha256: "0".repeat(64),
             state_backup: backup.to_string_lossy().into_owned(),
-            state_backup_sha256: backup_sha256,
+            state_backup_sha256: backup_sha256.clone(),
             created_at_ms: now_ms_i64(),
+            writer_fence_proven: true,
         };
-        restore_state_backup(&record, &state).unwrap();
+        let fence = ContinuousStateWriteFence::new_for_test(&state, &backup_sha256);
+        restore_state_backup(&record, &state, &fence).unwrap();
         assert_eq!(
             read_raw_state_schema(&state).unwrap(),
             Some(MAJOR_SOURCE_SCHEMA)
@@ -5194,6 +5311,7 @@ mod tests {
             state_backup: backup.to_string_lossy().into_owned(),
             state_backup_sha256: sha256_file(&backup, MAJOR_BACKUP_MAX_BYTES).unwrap(),
             created_at_ms: now_ms_i64(),
+            writer_fence_proven: false,
         };
         write_major_upgrade_record(&paths, &record).unwrap();
 
@@ -5252,10 +5370,12 @@ mod tests {
             state_backup: backup.to_string_lossy().into_owned(),
             state_backup_sha256: sha256_file(&backup, MAJOR_BACKUP_MAX_BYTES).unwrap(),
             created_at_ms: now_ms_i64(),
+            writer_fence_proven: true,
         };
         write_major_upgrade_record(&paths, &record).unwrap();
 
-        recover_major_upgrade(&paths, &record).unwrap();
+        let fence = ContinuousStateWriteFence::new_for_test(&state, &record.state_backup_sha256);
+        recover_major_upgrade_with_fence(&paths, &record, Some(&fence)).unwrap();
 
         assert_eq!(read_raw_state_schema(&state).unwrap(), Some(15));
         assert_eq!(
@@ -5309,6 +5429,7 @@ mod tests {
             state_backup: backup.to_string_lossy().into_owned(),
             state_backup_sha256: sha256_file(&backup, MAJOR_BACKUP_MAX_BYTES).unwrap(),
             created_at_ms: now_ms_i64(),
+            writer_fence_proven: true,
         };
         write_major_upgrade_record(&paths, &record).unwrap();
 
@@ -5327,7 +5448,8 @@ mod tests {
             created_at: now_ms_i64(),
             updated_at: now_ms_i64(),
         };
-        recover_failed_state_schema_migration(&paths, &job).unwrap();
+        let fence = ContinuousStateWriteFence::new_for_test(&state, &record.state_backup_sha256);
+        recover_failed_state_schema_migration_with_fence(&paths, &job, Some(&fence)).unwrap();
 
         assert_eq!(read_raw_state_schema(&state).unwrap(), Some(15));
         assert_eq!(
@@ -5367,6 +5489,7 @@ mod tests {
             state_backup: backup.to_string_lossy().into_owned(),
             state_backup_sha256: sha256_file(&backup, MAJOR_BACKUP_MAX_BYTES).unwrap(),
             created_at_ms: now_ms_i64(),
+            writer_fence_proven: false,
         };
         write_major_upgrade_record(&paths, &record).unwrap();
 
@@ -5405,6 +5528,7 @@ mod tests {
             state_backup: backup.to_string_lossy().into_owned(),
             state_backup_sha256: sha256_file(&backup, MAJOR_BACKUP_MAX_BYTES).unwrap(),
             created_at_ms: now_ms_i64(),
+            writer_fence_proven: false,
         };
         write_major_upgrade_record(&paths, &record).unwrap();
 
@@ -5445,6 +5569,7 @@ mod tests {
             .into_owned(),
             state_backup_sha256: "0".repeat(64),
             created_at_ms: now_ms_i64(),
+            writer_fence_proven: false,
         };
         validate_major_upgrade_record(&paths, &valid(15, 16)).unwrap();
         assert!(validate_major_upgrade_record(&paths, &valid(14, 16)).is_err());
@@ -5484,9 +5609,11 @@ mod tests {
             state_backup: backup.to_string_lossy().into_owned(),
             state_backup_sha256: sha256_file(&backup, MAJOR_BACKUP_MAX_BYTES).unwrap(),
             created_at_ms: now_ms_i64(),
+            writer_fence_proven: true,
         };
 
-        let error = recover_major_upgrade(&paths, &record).unwrap_err();
+        let fence = ContinuousStateWriteFence::new_for_test(&state, &record.state_backup_sha256);
+        let error = recover_major_upgrade_with_fence(&paths, &record, Some(&fence)).unwrap_err();
         assert!(error.contains("cannot stop service before major state restore"));
         assert_eq!(read_raw_state_schema(&state).unwrap(), Some(SCHEMA_VERSION));
         let conn = Connection::open(&state).unwrap();
@@ -5533,10 +5660,12 @@ mod tests {
             state_backup: backup.to_string_lossy().into_owned(),
             state_backup_sha256: sha256_file(&backup, MAJOR_BACKUP_MAX_BYTES).unwrap(),
             created_at_ms: now_ms_i64(),
+            writer_fence_proven: true,
         };
         write_major_upgrade_record(&paths, &record).unwrap();
 
-        recover_major_upgrade(&paths, &record).unwrap();
+        let fence = ContinuousStateWriteFence::new_for_test(&state, &record.state_backup_sha256);
+        recover_major_upgrade_with_fence(&paths, &record, Some(&fence)).unwrap();
         assert_eq!(
             sha256_file(&active, BINARY_MAX_BYTES).unwrap(),
             record.source_binary_sha256
@@ -5593,10 +5722,12 @@ mod tests {
             state_backup: backup.to_string_lossy().into_owned(),
             state_backup_sha256: sha256_file(&backup, MAJOR_BACKUP_MAX_BYTES).unwrap(),
             created_at_ms: now_ms_i64(),
+            writer_fence_proven: true,
         };
         write_major_upgrade_record(&paths, &record).unwrap();
 
-        let error = recover_major_upgrade(&paths, &record).unwrap_err();
+        let fence = ContinuousStateWriteFence::new_for_test(&state, &record.state_backup_sha256);
+        let error = recover_major_upgrade_with_fence(&paths, &record, Some(&fence)).unwrap_err();
         assert!(error.contains("without restoring the recorded source runtime"));
         assert!(dir.exists(), "failed recovery must keep rollback material");
         assert_ne!(
@@ -5641,10 +5772,12 @@ mod tests {
             state_backup: backup.to_string_lossy().into_owned(),
             state_backup_sha256: sha256_file(&backup, MAJOR_BACKUP_MAX_BYTES).unwrap(),
             created_at_ms: now_ms_i64(),
+            writer_fence_proven: true,
         };
         write_major_upgrade_record(&paths, &record).unwrap();
 
-        let error = recover_major_upgrade(&paths, &record).unwrap_err();
+        let fence = ContinuousStateWriteFence::new_for_test(&state, &record.state_backup_sha256);
+        let error = recover_major_upgrade_with_fence(&paths, &record, Some(&fence)).unwrap_err();
         assert!(error.contains("outside the recoverable production-Link reconciliation class"));
         assert!(
             dir.exists(),
@@ -5753,21 +5886,57 @@ mod tests {
                 state_backup: backup.to_string_lossy().into_owned(),
                 state_backup_sha256: sha256_file(&backup, MAJOR_BACKUP_MAX_BYTES).unwrap(),
                 created_at_ms: now_ms_i64(),
+                writer_fence_proven: false,
             };
             write_major_upgrade_record(&paths, &record).unwrap();
 
-            assert_eq!(major_rollback().unwrap(), ExitCode::SUCCESS);
-            assert_eq!(
-                read_raw_state_schema(&state).unwrap(),
-                Some(MAJOR_SOURCE_SCHEMA)
-            );
-            let conn = Connection::open(&state).unwrap();
-            let value: String = conn
-                .query_row("SELECT value FROM sentinel", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(value, "before-major-upgrade");
-            drop(conn);
-            assert!(!dir.exists());
+            if live_schema == MAJOR_SOURCE_SCHEMA {
+                // Without continuous writer-fence proof, source-schema rollback
+                // restores program/config only and leaves business DB bytes intact.
+                assert_eq!(major_rollback().unwrap(), ExitCode::SUCCESS);
+                assert_eq!(
+                    read_raw_state_schema(&state).unwrap(),
+                    Some(MAJOR_SOURCE_SCHEMA)
+                );
+                let conn = Connection::open(&state).unwrap();
+                let value: String = conn
+                    .query_row("SELECT value FROM sentinel", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(value, "half-recovered");
+                drop(conn);
+                assert!(!dir.exists());
+            } else {
+                // Without a writer fence, a migrated DB must never be overwritten.
+                let err = major_rollback().unwrap_err();
+                assert!(
+                    err.contains("without continuous writer-fence proof"),
+                    "{err}"
+                );
+                assert_eq!(read_raw_state_schema(&state).unwrap(), Some(live_schema));
+                assert!(dir.exists());
+
+                // With an explicit continuous writer fence, byte-level restore succeeds.
+                let mut fenced_record = record;
+                fenced_record.writer_fence_proven = true;
+                fs::remove_file(major_upgrade_record_path(&paths)).unwrap();
+                write_major_upgrade_record(&paths, &fenced_record).unwrap();
+                let fence = ContinuousStateWriteFence::new_for_test(
+                    &state,
+                    &fenced_record.state_backup_sha256,
+                );
+                recover_major_upgrade_with_fence(&paths, &fenced_record, Some(&fence)).unwrap();
+                assert_eq!(
+                    read_raw_state_schema(&state).unwrap(),
+                    Some(MAJOR_SOURCE_SCHEMA)
+                );
+                let conn = Connection::open(&state).unwrap();
+                let value: String = conn
+                    .query_row("SELECT value FROM sentinel", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(value, "before-major-upgrade");
+                drop(conn);
+                assert!(!dir.exists());
+            }
             fs::remove_file(&state).unwrap();
         }
 
@@ -7515,5 +7684,257 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn install_failure_after_migration_without_fence_refuses_db_overwrite_and_keeps_material() {
+        let root = env::temp_dir().join(format!(
+            "herdr-state-migration-unfenced-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let paths = test_runtime_paths(&root);
+        let active = root.join("runtime/current/herdr-mcp");
+        write_test_executable(&active, "#!/bin/sh\nexit 0\n");
+        let dir = major_upgrade_dir(&paths);
+        fs::create_dir_all(&dir).unwrap();
+        let source_binary = major_upgrade_source_binary_path(&paths);
+        write_test_executable(&source_binary, "#!/bin/sh\nexit 0\n");
+        let state = root.join("state.db");
+        write_test_state(&state, SCHEMA_VERSION, "after-migration");
+        let backup = schema_upgrade_backup_path(&paths, 15, 16);
+        write_test_state(&backup, 15, "before-migration");
+        let record = MajorUpgradeRecord {
+            record_version: MAJOR_UPGRADE_RECORD_VERSION,
+            job_id: Some("upd-migrating-unfenced".to_owned()),
+            source_state_schema: 15,
+            target_state_schema: 16,
+            source_binary: source_binary.to_string_lossy().into_owned(),
+            source_binary_sha256: sha256_file(&source_binary, BINARY_MAX_BYTES).unwrap(),
+            state_backup: backup.to_string_lossy().into_owned(),
+            state_backup_sha256: sha256_file(&backup, MAJOR_BACKUP_MAX_BYTES).unwrap(),
+            created_at_ms: now_ms_i64(),
+            writer_fence_proven: false,
+        };
+        write_major_upgrade_record(&paths, &record).unwrap();
+
+        let job = UpdateJobRecord {
+            job_id: "upd-migrating-unfenced".to_owned(),
+            version: "9.9.9".to_owned(),
+            target: current_target().unwrap().to_owned(),
+            asset_name: "candidate".to_owned(),
+            sha256: "a".repeat(64),
+            binary_path: "/tmp/candidate".to_owned(),
+            state_schema_source: 15,
+            state_schema_target: 16,
+            state: "installing".to_owned(),
+            detail: None,
+            worker_pid: None,
+            created_at: now_ms_i64(),
+            updated_at: now_ms_i64(),
+        };
+        let err = recover_failed_state_schema_migration(&paths, &job).unwrap_err();
+        assert!(
+            err.contains("without continuous writer-fence proof"),
+            "{err}"
+        );
+        assert_eq!(read_raw_state_schema(&state).unwrap(), Some(SCHEMA_VERSION));
+        let conn = Connection::open(&state).unwrap();
+        let value: String = conn
+            .query_row("SELECT value FROM sentinel", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, "after-migration");
+        drop(conn);
+        assert!(major_upgrade_record_path(&paths).is_file());
+        assert!(backup.is_file());
+        assert!(source_binary.is_file());
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn refuse_after_lock_drops_lease_before_migration_recovery_and_writes_failed_last() {
+        let root = env::temp_dir().join(format!(
+            "herdr-refuse-after-lock-ok-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let paths = test_runtime_paths(&root);
+        let dir = major_upgrade_dir(&paths);
+        fs::create_dir_all(&dir).unwrap();
+        let source_binary = major_upgrade_source_binary_path(&paths);
+        let source_script = concat!(
+            "#!/bin/sh\nset -e\n",
+            "if [ \"$1 $2\" = \"service start\" ]; then\n",
+            "/usr/bin/python3 - <<'PY'\n",
+            "import fcntl, os, sqlite3\n",
+            "root = os.environ['HERDR_MCP_CONFIG_DIR']\n",
+            "fd = os.open(os.path.join(root, 'service-mutation.lock'), os.O_RDWR)\n",
+            "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n",
+            "open(os.path.join(root, 'flock_acquired'), 'w').write('ok')\n",
+            "os.close(fd)\n",
+            "conn = sqlite3.connect(os.path.join(root, 'update', 'state.db'))\n",
+            "state = conn.execute(\"SELECT state FROM update_jobs WHERE job_id='upd-lock-order-ok'\").fetchone()[0]\n",
+            "open(os.path.join(root, 'observed_job_state'), 'w').write(state)\n",
+            "PY\n",
+            "fi\nexit 0\n",
+        );
+        write_test_executable(&source_binary, source_script);
+        let state = root.join("state.db");
+        write_test_state(&state, 15, "before-migration");
+        let backup = schema_upgrade_backup_path(&paths, 15, 16);
+        write_test_state(&backup, 15, "before-migration");
+        let record = MajorUpgradeRecord {
+            record_version: MAJOR_UPGRADE_RECORD_VERSION,
+            job_id: Some("upd-lock-order-ok".to_owned()),
+            source_state_schema: 15,
+            target_state_schema: 16,
+            source_binary: source_binary.to_string_lossy().into_owned(),
+            source_binary_sha256: sha256_file(&source_binary, BINARY_MAX_BYTES).unwrap(),
+            state_backup: backup.to_string_lossy().into_owned(),
+            state_backup_sha256: sha256_file(&backup, MAJOR_BACKUP_MAX_BYTES).unwrap(),
+            created_at_ms: now_ms_i64(),
+            writer_fence_proven: false,
+        };
+        write_major_upgrade_record(&paths, &record).unwrap();
+
+        let job_dir = root.join("update/jobs/upd-lock-order-ok");
+        fs::create_dir_all(&job_dir).unwrap();
+        let staged_bin = job_dir.join("herdr-mcp");
+        fs::write(&staged_bin, b"staged").unwrap();
+        let store = UpdateStore::open(&paths).unwrap();
+        let job = UpdateJobRecord {
+            job_id: "upd-lock-order-ok".to_owned(),
+            version: "9.9.9".to_owned(),
+            target: current_target().unwrap().to_owned(),
+            asset_name: "candidate".to_owned(),
+            sha256: "a".repeat(64),
+            binary_path: staged_bin.to_string_lossy().into_owned(),
+            state_schema_source: 15,
+            state_schema_target: 16,
+            state: "installing".to_owned(),
+            detail: Some("candidate verified".to_owned()),
+            worker_pid: Some(std::process::id()),
+            created_at: now_ms_i64(),
+            updated_at: now_ms_i64(),
+        };
+        store.create_update_job(&job).unwrap();
+
+        let lease =
+            crate::service_manager::ServiceMutationLease::acquire(&paths.config_dir).unwrap();
+        let err = fail_worker_before_activation(
+            &paths,
+            &store,
+            &job,
+            &staged_bin,
+            "recheck refused",
+            "recheck refused".to_owned(),
+            Some(lease),
+        )
+        .unwrap_err();
+        assert_eq!(err, "recheck refused");
+        assert!(root.join("flock_acquired").is_file());
+        assert_eq!(
+            fs::read_to_string(root.join("observed_job_state")).unwrap(),
+            "installing"
+        );
+        assert!(!dir.exists());
+        let final_job = store.update_job("upd-lock-order-ok").unwrap().unwrap();
+        assert_eq!(final_job.state, "failed");
+        assert_eq!(final_job.detail.as_deref(), Some("recheck refused"));
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn refuse_after_lock_surfaces_migration_recovery_error_and_keeps_material() {
+        let root = env::temp_dir().join(format!(
+            "herdr-refuse-after-lock-err-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let paths = test_runtime_paths(&root);
+        let dir = major_upgrade_dir(&paths);
+        fs::create_dir_all(&dir).unwrap();
+        let source_binary = major_upgrade_source_binary_path(&paths);
+        write_test_executable(
+            &source_binary,
+            "#!/bin/sh\nif [ \"$1 $2\" = \"service start\" ]; then echo start-failed >&2; exit 23; fi\nexit 0\n",
+        );
+        let state = root.join("state.db");
+        write_test_state(&state, 15, "before-migration");
+        let backup = schema_upgrade_backup_path(&paths, 15, 16);
+        write_test_state(&backup, 15, "before-migration");
+        let record = MajorUpgradeRecord {
+            record_version: MAJOR_UPGRADE_RECORD_VERSION,
+            job_id: Some("upd-lock-order-err".to_owned()),
+            source_state_schema: 15,
+            target_state_schema: 16,
+            source_binary: source_binary.to_string_lossy().into_owned(),
+            source_binary_sha256: sha256_file(&source_binary, BINARY_MAX_BYTES).unwrap(),
+            state_backup: backup.to_string_lossy().into_owned(),
+            state_backup_sha256: sha256_file(&backup, MAJOR_BACKUP_MAX_BYTES).unwrap(),
+            created_at_ms: now_ms_i64(),
+            writer_fence_proven: false,
+        };
+        write_major_upgrade_record(&paths, &record).unwrap();
+
+        let job_dir = root.join("update/jobs/upd-lock-order-err");
+        fs::create_dir_all(&job_dir).unwrap();
+        let staged_bin = job_dir.join("herdr-mcp");
+        fs::write(&staged_bin, b"staged").unwrap();
+        let store = UpdateStore::open(&paths).unwrap();
+        let job = UpdateJobRecord {
+            job_id: "upd-lock-order-err".to_owned(),
+            version: "9.9.9".to_owned(),
+            target: current_target().unwrap().to_owned(),
+            asset_name: "candidate".to_owned(),
+            sha256: "a".repeat(64),
+            binary_path: staged_bin.to_string_lossy().into_owned(),
+            state_schema_source: 15,
+            state_schema_target: 16,
+            state: "installing".to_owned(),
+            detail: Some("candidate verified".to_owned()),
+            worker_pid: Some(std::process::id()),
+            created_at: now_ms_i64(),
+            updated_at: now_ms_i64(),
+        };
+        store.create_update_job(&job).unwrap();
+
+        let lease =
+            crate::service_manager::ServiceMutationLease::acquire(&paths.config_dir).unwrap();
+        let err = fail_worker_before_activation(
+            &paths,
+            &store,
+            &job,
+            &staged_bin,
+            "recheck refused",
+            "recheck refused".to_owned(),
+            Some(lease),
+        )
+        .unwrap_err();
+        assert!(err.contains("recheck refused"), "{err}");
+        assert!(
+            err.contains("state-schema migration cleanup failed"),
+            "{err}"
+        );
+        let final_job = store.update_job("upd-lock-order-err").unwrap().unwrap();
+        assert_eq!(final_job.state, "failed");
+        assert!(
+            final_job
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("state-schema migration cleanup failed")),
+            "{:?}",
+            final_job.detail
+        );
+        assert!(major_upgrade_record_path(&paths).is_file());
+        assert!(backup.is_file());
+        assert!(source_binary.is_file());
+        fs::remove_dir_all(root).ok();
     }
 }

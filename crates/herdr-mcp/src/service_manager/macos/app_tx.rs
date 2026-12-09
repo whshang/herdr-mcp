@@ -104,6 +104,8 @@ pub(super) struct AppTransactionRecoveryContext {
     pub rollback_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_backup_file: Option<String>,
+    #[serde(default)]
+    pub ledger_restore_proven: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +159,8 @@ struct ActiveAppTransactionPointer {
 pub(super) enum AppTxFailurePoint {
     Staging,
     Sign,
+    InitialJournal,
+    InitialBeforePointer,
     RenameOldToBackup,
     RenameNewToStable,
     Plist,
@@ -539,6 +543,13 @@ fn read_active_app_transaction(
     read_active_app_transaction_in(&app_transactions_dir(paths))
 }
 
+fn is_consistent_terminal(j: &AppTransactionJournal) -> bool {
+    matches!(
+        (j.state, j.cutover_committed),
+        (AppTransactionState::Committed, true) | (AppTransactionState::RolledBack, false)
+    )
+}
+
 fn read_active_app_transaction_in(tx_dir: &Path) -> Result<Option<AppTransactionJournal>, String> {
     match fs::symlink_metadata(tx_dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -553,34 +564,125 @@ fn read_active_app_transaction_in(tx_dir: &Path) -> Result<Option<AppTransaction
         }
         Ok(_) => {}
     }
-    let Some(ptr_bytes) =
+    let pointed = if let Some(ptr_bytes) =
         read_optional_bounded(&tx_dir.join(ACTIVE_APP_TX_FILE), MAX_APP_JSON_BYTES)?
-    else {
-        return Ok(None);
-    };
-    let ptr: ActiveAppTransactionPointer = serde_json::from_slice(&ptr_bytes)
-        .map_err(|error| format!("invalid app transaction pointer: {error}"))?;
-    if ptr.schema_version != APP_METADATA_SCHEMA_VERSION
-        || !valid_app_tx_id(&ptr.transaction_id)
-        || ptr.journal_file != app_tx_journal_filename(&ptr.transaction_id)
     {
-        return Err("app transaction active pointer failed schema or filename check".to_owned());
-    }
-    let journal_bytes = read_optional_bounded(&tx_dir.join(&ptr.journal_file), MAX_APP_JSON_BYTES)?
-        .ok_or_else(|| {
+        let ptr: ActiveAppTransactionPointer = serde_json::from_slice(&ptr_bytes)
+            .map_err(|error| format!("invalid app transaction pointer: {error}"))?;
+        if ptr.schema_version != APP_METADATA_SCHEMA_VERSION
+            || !valid_app_tx_id(&ptr.transaction_id)
+            || ptr.journal_file != app_tx_journal_filename(&ptr.transaction_id)
+        {
+            return Err(
+                "app transaction active pointer failed schema or filename check".to_owned(),
+            );
+        }
+        let journal_bytes =
+            read_optional_bounded(&tx_dir.join(&ptr.journal_file), MAX_APP_JSON_BYTES)?
+                .ok_or_else(|| {
+                    format!(
+                        "referenced app transaction journal {} is missing",
+                        ptr.transaction_id
+                    )
+                })?;
+        let journal: AppTransactionJournal = serde_json::from_slice(&journal_bytes)
+            .map_err(|error| format!("invalid app transaction journal: {error}"))?;
+        if journal.schema_version != APP_METADATA_SCHEMA_VERSION
+            || journal.transaction_id != ptr.transaction_id
+        {
+            return Err("app transaction journal id or schema mismatch".to_owned());
+        }
+        Some((ptr.journal_file, journal))
+    } else {
+        None
+    };
+
+    let mut entries = fs::read_dir(tx_dir)
+        .map_err(|error| {
             format!(
-                "referenced app transaction journal {} is missing",
-                ptr.transaction_id
+                "cannot read app transactions directory {}: {error}",
+                tx_dir.display()
+            )
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| {
+            format!(
+                "cannot list app transactions directory {}: {error}",
+                tx_dir.display()
             )
         })?;
-    let journal: AppTransactionJournal = serde_json::from_slice(&journal_bytes)
-        .map_err(|error| format!("invalid app transaction journal: {error}"))?;
-    if journal.schema_version != APP_METADATA_SCHEMA_VERSION
-        || journal.transaction_id != ptr.transaction_id
-    {
-        return Err("app transaction journal id or schema mismatch".to_owned());
+    entries.sort_by_key(|entry| entry.file_name());
+
+    let mut unpointed_non_terminal = Vec::new();
+    for entry in entries {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name == ACTIVE_APP_TX_FILE
+            || name.starts_with('.')
+            || name.ends_with(".snapshot")
+            || pointed.as_ref().is_some_and(|(pf, _)| pf == name)
+        {
+            continue;
+        }
+        let Some(tx_id) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if !tx_id.starts_with("aptx-") {
+            continue;
+        }
+        if !valid_app_tx_id(tx_id) {
+            return Err(format!("invalid app transaction journal filename: {name}"));
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|error| {
+            format!(
+                "cannot inspect app transaction journal {}: {error}",
+                path.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "app transaction journal {} must be a regular non-symlink file",
+                path.display()
+            ));
+        }
+        let bytes = read_optional_bounded(&path, MAX_APP_JSON_BYTES)?.ok_or_else(|| {
+            format!(
+                "app transaction journal {} disappeared during read",
+                path.display()
+            )
+        })?;
+        let journal: AppTransactionJournal = serde_json::from_slice(&bytes).map_err(|error| {
+            format!(
+                "invalid app transaction journal {}: {error}",
+                path.display()
+            )
+        })?;
+        if journal.schema_version != APP_METADATA_SCHEMA_VERSION || journal.transaction_id != tx_id
+        {
+            return Err(format!(
+                "app transaction journal {} id or schema mismatch",
+                path.display()
+            ));
+        }
+        if !is_consistent_terminal(&journal) {
+            unpointed_non_terminal.push(journal);
+        }
     }
-    Ok(Some(journal))
+
+    if unpointed_non_terminal.is_empty() {
+        return Ok(pointed.map(|(_, journal)| journal));
+    }
+    if unpointed_non_terminal.len() > 1
+        || pointed
+            .as_ref()
+            .is_some_and(|(_, journal)| !is_consistent_terminal(journal))
+    {
+        return Err("multiple non-terminal app transaction journals exist on disk".to_owned());
+    }
+    Ok(unpointed_non_terminal.into_iter().next())
 }
 
 fn uncommitted_replay(j: &AppTransactionJournal) -> bool {
@@ -630,13 +732,22 @@ fn check_precommit_host_disposition(
     if !an_existing_mutator_holds_lock(config) {
         return Err(orphan_blocked(journal));
     }
-    // A busy lease is not a maintenance proof. This is only the existing live
-    // boot disposition, never permission for a detached replay.
-    if (journal.state == AppTransactionState::InProgress
-        && journal.app_bundle.rename_stage == AppBundleRenameStage::Bootstrapped)
-        || journal.state == AppTransactionState::RollingBack
-    {
+    // A busy lease is not a maintenance proof. Only the restored old host
+    // starting under `RollingBack` may proceed here; a `Bootstrapped` candidate
+    // business host must not start while an uncommitted transaction holds the lock.
+    if journal.state == AppTransactionState::RollingBack {
         return Ok(());
+    }
+    if journal.state == AppTransactionState::InProgress
+        && journal.app_bundle.rename_stage == AppBundleRenameStage::Bootstrapped
+    {
+        return Err(format_recovery_blocked_error(
+            "precommit_candidate_not_admitted",
+            Some(&journal.transaction_id),
+            Some(journal.app_bundle.rename_stage),
+            "bootstrapped business host cannot start while an uncommitted app transaction holds the lock",
+            "wait for durable cutover commit before admitting business host startup",
+        ));
     }
     Err(format_recovery_blocked_error(
         "transaction_in_progress",
@@ -716,6 +827,17 @@ fn write_app_transaction_journal_with_pointer_boundary(
         .map_err(|error| format!("cannot encode active app transaction pointer: {error}"))?;
     ptr_bytes.push(b'\n');
     atomic_write_fsynced(&tx_dir.join(ACTIVE_APP_TX_FILE), &ptr_bytes, 0o600)
+}
+
+fn persist_initial_journal(
+    paths: &ServicePaths,
+    journal: &AppTransactionJournal,
+    ops: &dyn AppTransactionOps,
+) -> Result<(), String> {
+    ops.checkpoint(AppTxFailurePoint::InitialJournal)?;
+    write_app_transaction_journal_with_pointer_boundary(paths, journal, || {
+        ops.checkpoint(AppTxFailurePoint::InitialBeforePointer)
+    })
 }
 
 fn persist_terminal_journal(
@@ -821,7 +943,34 @@ fn reap_terminal_artifacts(
         .map_err(&pending)
 }
 
-type StateLedgerSnapshot = Vec<(String, Option<Vec<u8>>)>;
+type StateLedgerEntry = (String, Option<Vec<u8>>);
+type StateLedgerSnapshot = Vec<StateLedgerEntry>;
+
+/// Witness proving all business writers on `state.db` were continuously stopped
+/// and fenced from snapshot capture through byte-level restore completion.
+///
+/// No production constructor exists on macOS yet because no cross-process
+/// all-writer SQLite exclusion boundary is established.
+pub(super) struct ContinuousLedgerFence {
+    transaction_id: String,
+    config_dir: PathBuf,
+}
+
+impl ContinuousLedgerFence {
+    #[cfg(test)]
+    pub(super) fn new_for_test(transaction_id: &str, config_dir: &Path) -> Self {
+        let canonical = fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+        Self {
+            transaction_id: transaction_id.to_owned(),
+            config_dir: canonical,
+        }
+    }
+
+    fn matches(&self, transaction_id: &str, config_dir: &Path) -> bool {
+        let canonical = fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+        self.transaction_id == transaction_id && self.config_dir == canonical
+    }
+}
 
 fn sha256_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -829,6 +978,7 @@ fn sha256_bytes(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+#[cfg(test)]
 fn capture_state_ledger_in_memory(config_dir: &Path) -> Result<StateLedgerSnapshot, String> {
     let mut captured = Vec::with_capacity(STATE_LEDGER_FILES.len());
     for name in STATE_LEDGER_FILES {
@@ -912,13 +1062,17 @@ fn persist_tx_snapshot(
     previous_current_target: &Path,
     previous_was_loaded: bool,
     new_was_loaded: bool,
-    ledger_snapshot: &[(String, Option<Vec<u8>>)],
+    ledger_snapshot: Option<&[StateLedgerEntry]>,
+    ledger_restore_proven: bool,
     new_executable_sha256: &str,
     rollback_id: Option<&str>,
     server_backup_file: Option<&str>,
 ) -> Result<AppTransactionRecoveryContext, String> {
     if !valid_app_tx_id(tx_id) {
         return Err(format!("invalid app transaction id {tx_id}"));
+    }
+    if ledger_restore_proven && ledger_snapshot.is_none() {
+        return Err("cannot mark ledger restore proven without a captured snapshot".to_owned());
     }
     ensure_secure_dir(&paths.config_dir)?;
     ensure_secure_dir(&paths.runtime_root)?;
@@ -933,10 +1087,8 @@ fn persist_tx_snapshot(
             snapshot_dir.display()
         ));
     }
-    let ledger_dir = snapshot_dir.join("ledger");
     let build_res = (|| -> Result<AppTransactionRecoveryContext, String> {
         ensure_secure_dir(&snapshot_dir)?;
-        ensure_secure_dir(&ledger_dir)?;
 
         atomic_write_fsynced(&snapshot_dir.join("plist.bak"), old_plist_bytes, 0o600)?;
         atomic_write_fsynced(&snapshot_dir.join("new-plist.bak"), new_plist_bytes, 0o600)?;
@@ -948,28 +1100,33 @@ fn persist_tx_snapshot(
             None => None,
         };
 
-        let mut ledger_files = Vec::with_capacity(ledger_snapshot.len());
-        for (file_name, bytes) in ledger_snapshot {
-            validate_single_component_name(file_name, "ledger snapshot file")?;
-            let meta = match bytes {
-                Some(data) => {
-                    atomic_write_fsynced(&ledger_dir.join(file_name), data, 0o600)?;
-                    LedgerFileSnapshotMeta {
-                        file_name: file_name.clone(),
-                        present: true,
-                        sha256: Some(sha256_bytes(data)),
+        let mut ledger_files = Vec::new();
+        if let Some(ledger_snapshot) = ledger_snapshot {
+            let ledger_dir = snapshot_dir.join("ledger");
+            ensure_secure_dir(&ledger_dir)?;
+            ledger_files.reserve(ledger_snapshot.len());
+            for (file_name, bytes) in ledger_snapshot {
+                validate_single_component_name(file_name, "ledger snapshot file")?;
+                let meta = match bytes {
+                    Some(data) => {
+                        atomic_write_fsynced(&ledger_dir.join(file_name), data, 0o600)?;
+                        LedgerFileSnapshotMeta {
+                            file_name: file_name.clone(),
+                            present: true,
+                            sha256: Some(sha256_bytes(data)),
+                        }
                     }
-                }
-                None => LedgerFileSnapshotMeta {
-                    file_name: file_name.clone(),
-                    present: false,
-                    sha256: None,
-                },
-            };
-            ledger_files.push(meta);
+                    None => LedgerFileSnapshotMeta {
+                        file_name: file_name.clone(),
+                        present: false,
+                        sha256: None,
+                    },
+                };
+                ledger_files.push(meta);
+            }
+            sync_dir(&ledger_dir)?;
         }
 
-        sync_dir(&ledger_dir)?;
         sync_dir(&snapshot_dir)?;
         sync_dir(&tx_dir)?;
 
@@ -985,6 +1142,7 @@ fn persist_tx_snapshot(
             new_executable_sha256: new_executable_sha256.to_owned(),
             rollback_id: rollback_id.map(str::to_owned),
             server_backup_file: server_backup_file.map(str::to_owned),
+            ledger_restore_proven,
         })
     })();
     if build_res.is_err() {
@@ -1080,16 +1238,6 @@ fn restore_state_ledger_from_snapshot(
     Ok(())
 }
 
-fn cleanup_tx_snapshot_dir(paths: &ServicePaths, tx_id: &str, dir_name: &str) {
-    if valid_app_tx_id(tx_id) && dir_name == tx_snapshot_dir_name(tx_id) {
-        let snapshot_dir = app_transactions_dir(paths).join(dir_name);
-        if fs::symlink_metadata(&snapshot_dir).is_ok() {
-            let _ = fs::remove_dir_all(&snapshot_dir);
-            let _ = sync_dir(&app_transactions_dir(paths));
-        }
-    }
-}
-
 pub(super) fn has_active_app_transaction_file(config_dir: &Path) -> bool {
     let tx_dir = config_dir.join("runtime").join(APP_TRANSACTIONS_DIR);
     match fs::symlink_metadata(&tx_dir) {
@@ -1097,10 +1245,21 @@ pub(super) fn has_active_app_transaction_file(config_dir: &Path) -> bool {
         Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {}
         _ => return true,
     }
-    !matches!(
+    if !matches!(
         fs::symlink_metadata(tx_dir.join(ACTIVE_APP_TX_FILE)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    )
+    ) {
+        return true;
+    }
+    match fs::read_dir(&tx_dir) {
+        Ok(entries) => entries.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("aptx-") && name.ends_with(".json"))
+        }),
+        Err(_) => true,
+    }
 }
 
 fn format_recovery_blocked_error(
@@ -1512,6 +1671,8 @@ struct PreparedAppUpdate {
     rollback_id: String,
     tx_id: String,
     recovery: AppTransactionRecoveryContext,
+    server_backup: String,
+    prepared_at: i64,
 }
 
 fn verify_stable_app_absence_or_reject(path: &Path) -> Result<(), String> {
@@ -1735,6 +1896,7 @@ fn recover_pre_commit_from_journal(
     ops: &dyn AppTransactionOps,
     reason: &str,
     self_host_running_old: bool,
+    ledger_fence: Option<&ContinuousLedgerFence>,
 ) -> Result<AppTxRecoveryOutcome, String> {
     if journal.cutover_committed
         || journal.app_bundle.rename_stage == AppBundleRenameStage::Committed
@@ -1746,7 +1908,15 @@ fn recover_pre_commit_from_journal(
     journal.updated_at_ms = now_ms_u64();
     journal.detail = Some(format!("pre-commit recovery started: {reason}"));
     journal.next_step = None;
-    let _ = write_app_transaction_journal(paths, journal);
+    if let Err(write_error) = write_app_transaction_journal(paths, journal) {
+        return Err(format_recovery_blocked_error(
+            "recovery_failed",
+            Some(&journal.transaction_id),
+            Some(journal.app_bundle.rename_stage),
+            &format!("{reason}; cannot persist RollingBack journal: {write_error}"),
+            RECOVERY_FAILED_NEXT_STEP,
+        ));
+    }
 
     let recovery_result = (|| -> Result<Option<String>, String> {
         ensure_applications_dir(paths)?;
@@ -1801,8 +1971,26 @@ fn recover_pre_commit_from_journal(
             );
         }
 
-        // Pre-validate all ledger snapshot files before modifying live disk state.
-        let _ = validate_ledger_snapshot_metas(&snapshot_dir, &recovery.ledger_files)?;
+        // Byte-level restore of state.db (+ sidecars) is permitted ONLY when the
+        // snapshot was captured under a proven continuous writer fence that is
+        // still held through restore completion. Otherwise restore program and
+        // config only and never overwrite or delete the business database.
+        let should_restore_ledger = match ledger_fence {
+            Some(fence) => {
+                if !recovery.ledger_restore_proven
+                    || !fence.matches(&journal.transaction_id, &paths.config_dir)
+                    || recovery.ledger_files.is_empty()
+                {
+                    return Err(
+                        "continuous writer fence does not match transaction or snapshot was not taken under fence"
+                            .to_owned(),
+                    );
+                }
+                let _ = validate_ledger_snapshot_metas(&snapshot_dir, &recovery.ledger_files)?;
+                true
+            }
+            None => false,
+        };
 
         if !self_host_running_old {
             match ops.label_loaded_state(&paths.service_label) {
@@ -1843,7 +2031,9 @@ fn recover_pre_commit_from_journal(
         atomic_write_fsynced(&paths.plist, &old_plist_bytes, 0o600)?;
         restore_current(paths, Some(&previous_current))?;
         restore_app_layout_marker_bytes(paths, old_marker_bytes.as_deref())?;
-        restore_state_ledger_from_snapshot(paths, &snapshot_dir, &recovery.ledger_files)?;
+        if should_restore_ledger {
+            restore_state_ledger_from_snapshot(paths, &snapshot_dir, &recovery.ledger_files)?;
+        }
 
         if recovery.previous_was_loaded && !self_host_running_old {
             ops.bootstrap(&paths.plist, &paths.service_label)?;
@@ -1879,12 +2069,17 @@ fn recover_pre_commit_from_journal(
             journal.detail = Some(format!(
                 "pre-commit recovery failed after ({reason}): {recovery_error}"
             ));
-            let _ = write_app_transaction_journal(paths, journal);
+            let persist_note = match write_app_transaction_journal(paths, journal) {
+                Ok(()) => String::new(),
+                Err(write_err) => {
+                    format!("; failed to persist RecoveryFailed journal: {write_err}")
+                }
+            };
             Err(format_recovery_blocked_error(
                 "recovery_failed",
                 Some(&journal.transaction_id),
                 Some(journal.app_bundle.rename_stage),
-                &format!("{reason}; recovery failed: {recovery_error}"),
+                &format!("{reason}; recovery failed: {recovery_error}{persist_note}"),
                 RECOVERY_FAILED_NEXT_STEP,
             ))
         }
@@ -2067,12 +2262,17 @@ fn recover_post_commit_forward(
             journal.next_step = Some(RECOVERY_FAILED_NEXT_STEP.to_owned());
             journal.updated_at_ms = now_ms_u64();
             journal.detail = Some(format!("post-commit forward recovery failed: {error}"));
-            let _ = write_app_transaction_journal(paths, journal);
+            let persist_note = match write_app_transaction_journal(paths, journal) {
+                Ok(()) => String::new(),
+                Err(write_err) => {
+                    format!("; failed to persist RecoveryFailed journal: {write_err}")
+                }
+            };
             Err(format_recovery_blocked_error(
                 "recovery_failed",
                 Some(&journal.transaction_id),
                 Some(journal.app_bundle.rename_stage),
-                &error,
+                &format!("{error}{persist_note}"),
                 RECOVERY_FAILED_NEXT_STEP,
             ))
         }
@@ -2254,16 +2454,6 @@ pub(super) fn commit_staged_app_bundle_update(
         return Err(error);
     }
 
-    // Preserve pre-open sidecar presence for a later transaction rollback.
-    // Preflight refusals and an unchanged generation never restore this capture.
-    let ledger_snapshot = match capture_state_ledger_in_memory(&paths.config_dir) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            staged.cleanup();
-            return Err(error);
-        }
-    };
-
     let preflight = (|| -> Result<UpdatePreflightState, String> {
         let existing_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?
             .ok_or_else(|| "single-host service plist is missing".to_owned())?;
@@ -2352,6 +2542,16 @@ pub(super) fn commit_staged_app_bundle_update(
         }));
     }
 
+    let backup_bundle_path = sibling_backup_path(paths, &staged.tx_id);
+    if fs::symlink_metadata(&backup_bundle_path).is_ok() {
+        staged.cleanup();
+        return Err(format!(
+            "sibling backup bundle path already exists: {}",
+            backup_bundle_path.display()
+        ));
+    }
+
+    let mut evidence_persisted = false;
     let prep = (|| -> Result<PreparedAppUpdate, String> {
         let re_verified = ops.verify_bundle(
             &staged.staging_bundle_path,
@@ -2369,11 +2569,6 @@ pub(super) fn commit_staged_app_bundle_update(
         )?;
         let now = now_ms_i64();
         let new_plist = build_updated_app_plist(paths, &existing, &staged.generation_id)?;
-        let server_backup = backup_bytes(paths, "rust-server", &existing_bytes)?;
-        let server_backup_file = Path::new(&server_backup)
-            .file_name()
-            .and_then(|value| value.to_str())
-            .map(str::to_owned);
         let rollback_id = format!(
             "rb-{}-rust-{}",
             now,
@@ -2381,6 +2576,12 @@ pub(super) fn commit_staged_app_bundle_update(
         );
         let prev_marker_bytes =
             read_optional_bounded(&app_layout_marker_path(paths), MAX_APP_JSON_BYTES)?;
+        evidence_persisted = true;
+        let server_backup = backup_bytes(paths, "rust-server", &existing_bytes)?;
+        let server_backup_file = Path::new(&server_backup)
+            .file_name()
+            .and_then(|value| value.to_str())
+            .map(str::to_owned);
         let recovery = persist_tx_snapshot(
             paths,
             &staged.tx_id,
@@ -2390,43 +2591,12 @@ pub(super) fn commit_staged_app_bundle_update(
             &previous_current,
             true,
             true,
-            &ledger_snapshot,
+            None,
+            false,
             &re_verified.executable_sha256,
             Some(&rollback_id),
             server_backup_file.as_deref(),
         )?;
-
-        let store_res = (|| -> Result<(), String> {
-            let store = StateStore::open_in_dir(&paths.config_dir, "state")?;
-            let archived_exec = paths.generation_app_executable(&staged.generation_id);
-            store.stage_runtime_generation(
-                &staged.generation_id,
-                &archived_exec.to_string_lossy(),
-                &re_verified.manifest_sha256,
-                "host-app-update",
-                now,
-            )?;
-            store.prepare_service_rollback(&ServiceRollbackRecord {
-                rollback_id: rollback_id.clone(),
-                source_kind: "rust".to_owned(),
-                activated_generation_id: staged.generation_id.clone(),
-                server_plist_backup: Some(server_backup),
-                watchdog_plist_backup: None,
-                previous_current_target: Some(previous_current.to_string_lossy().into_owned()),
-                server_was_loaded: true,
-                watchdog_was_loaded: false,
-                created_at: now,
-                state: "prepared".to_owned(),
-            })
-        })();
-        if let Err(error) = store_res {
-            let _ = restore_state_ledger_in_memory(&paths.config_dir, &ledger_snapshot);
-            if let Some(backup_name) = server_backup_file.as_deref() {
-                let _ = remove_regular_file(&paths.backups_dir.join(backup_name));
-            }
-            cleanup_tx_snapshot_dir(paths, &staged.tx_id, &recovery.snapshot_dir);
-            return Err(error);
-        }
 
         Ok(PreparedAppUpdate {
             verified: re_verified,
@@ -2434,6 +2604,8 @@ pub(super) fn commit_staged_app_bundle_update(
             rollback_id,
             tx_id: staged.tx_id.clone(),
             recovery,
+            server_backup,
+            prepared_at: now,
         })
     })();
 
@@ -2443,27 +2615,17 @@ pub(super) fn commit_staged_app_bundle_update(
         rollback_id,
         tx_id,
         recovery,
+        server_backup,
+        prepared_at,
     } = match prep {
         Ok(ok) => ok,
         Err(error) => {
-            staged.cleanup();
+            if !evidence_persisted {
+                staged.cleanup();
+            }
             return Err(error);
         }
     };
-
-    let backup_bundle_path = sibling_backup_path(paths, &tx_id);
-    if fs::symlink_metadata(&backup_bundle_path).is_ok() {
-        let _ = restore_state_ledger_in_memory(&paths.config_dir, &ledger_snapshot);
-        if let Some(backup_name) = recovery.server_backup_file.as_deref() {
-            let _ = remove_regular_file(&paths.backups_dir.join(backup_name));
-        }
-        cleanup_tx_snapshot_dir(paths, &tx_id, &recovery.snapshot_dir);
-        staged.cleanup();
-        return Err(format!(
-            "sibling backup bundle path already exists: {}",
-            backup_bundle_path.display()
-        ));
-    }
 
     let created_ms = now_ms_u64();
     let from_layout = existing
@@ -2501,14 +2663,10 @@ pub(super) fn commit_staged_app_bundle_update(
         detail: Some("staged sibling bundle verified; beginning host cutover".to_owned()),
         next_step: None,
     };
-    if let Err(error) = write_app_transaction_journal(paths, &journal) {
-        let _ = restore_state_ledger_in_memory(&paths.config_dir, &ledger_snapshot);
-        if let Some(backup_name) = recovery.server_backup_file.as_deref() {
-            let _ = remove_regular_file(&paths.backups_dir.join(backup_name));
-        }
-        cleanup_tx_snapshot_dir(paths, &tx_id, &recovery.snapshot_dir);
-        staged.cleanup();
-        return Err(error);
+    if let Err(error) = persist_initial_journal(paths, &journal, ops) {
+        return Err(format!(
+            "cannot persist initial app transaction journal {tx_id} (recovery evidence preserved): {error}"
+        ));
     }
 
     let previous_source_commit = fetch_health_payload(paths.port).and_then(|health| {
@@ -2609,6 +2767,7 @@ pub(super) fn commit_staged_app_bundle_update(
         ops.checkpoint(AppTxFailurePoint::Commit)?;
         {
             let mut store = StateStore::open_in_dir(&paths.config_dir, "state")?;
+            let archived_exec = paths.generation_app_executable(&staged.generation_id);
             let transition = GenerationTransitionRecord {
                 timestamp_ms: now_ms_i64(),
                 previous_generation: Some(previous_generation.clone()),
@@ -2617,9 +2776,24 @@ pub(super) fn commit_staged_app_bundle_update(
                 new_source_commit: new_source_commit.clone(),
                 trigger: crate::qualification::generation_trigger("service_install"),
             };
-            store.activate_runtime_generation_with_transition(
+            let rollback_record = ServiceRollbackRecord {
+                rollback_id: rollback_id.clone(),
+                source_kind: "rust".to_owned(),
+                activated_generation_id: staged.generation_id.clone(),
+                server_plist_backup: Some(server_backup),
+                watchdog_plist_backup: None,
+                previous_current_target: Some(previous_current.to_string_lossy().into_owned()),
+                server_was_loaded: true,
+                watchdog_was_loaded: false,
+                created_at: prepared_at,
+                state: "prepared".to_owned(),
+            };
+            store.commit_app_bundle_generation(
                 &staged.generation_id,
-                Some(&rollback_id),
+                &archived_exec.to_string_lossy(),
+                &verified.manifest_sha256,
+                "host-app-update",
+                &rollback_record,
                 transition.timestamp_ms,
                 &transition,
             )?;
@@ -2638,7 +2812,7 @@ pub(super) fn commit_staged_app_bundle_update(
     let new_pid = match activation {
         Ok(pid) => pid,
         Err(error) => {
-            recover_pre_commit_from_journal(paths, &mut journal, ops, &error, false)?;
+            recover_pre_commit_from_journal(paths, &mut journal, ops, &error, false, None)?;
             return Err(format!(
                 "Herdr MCP.app activation failed and previous generation was restored: {error}"
             ));
@@ -2724,7 +2898,6 @@ pub(super) fn rollback_app_bundle(
         )?;
     }
 
-    let ledger_snapshot = capture_state_ledger_in_memory(&paths.config_dir)?;
     let rollback_setup = (|| -> Result<_, String> {
         let current_source_commit = running_source_commit(paths.port);
         let current_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?
@@ -2866,7 +3039,8 @@ pub(super) fn rollback_app_bundle(
             &current_target_val,
             current_was_loaded,
             rollback.server_was_loaded,
-            &ledger_snapshot,
+            None,
+            false,
             &verified_archive.executable_sha256,
             Some(&rollback.rollback_id),
             None,
@@ -2875,19 +3049,6 @@ pub(super) fn rollback_app_bundle(
             Err(error) => {
                 let _ = fs::remove_dir_all(&staging_bundle_path);
                 return Err(error);
-            }
-        };
-
-        let claimed_rollback = {
-            let mut store = StateStore::open_in_dir(&paths.config_dir, "state")?;
-            store.claim_service_rollback(&rollback.rollback_id)
-        };
-        let rollback = match claimed_rollback {
-            Ok(claimed) => claimed,
-            Err(error) => {
-                let _ = fs::remove_dir_all(&staging_bundle_path);
-                cleanup_tx_snapshot_dir(paths, &tx_id, &recovery.snapshot_dir);
-                return Err(format!("service rollback could not be claimed: {error}"));
             }
         };
 
@@ -2964,11 +3125,10 @@ pub(super) fn rollback_app_bundle(
         detail: Some("verified archived bundle staged for rollback".to_owned()),
         next_step: None,
     };
-    if let Err(error) = write_app_transaction_journal(paths, &journal) {
-        let _ = restore_state_ledger_in_memory(&paths.config_dir, &ledger_snapshot);
-        let _ = fs::remove_dir_all(&staging_bundle_path);
-        cleanup_tx_snapshot_dir(paths, &tx_id, &recovery.snapshot_dir);
-        return Err(error);
+    if let Err(error) = persist_initial_journal(paths, &journal, ops) {
+        return Err(format!(
+            "cannot persist initial app transaction journal {tx_id} (recovery evidence preserved): {error}"
+        ));
     }
 
     let apply = (|| -> Result<Option<u64>, String> {
@@ -3045,12 +3205,6 @@ pub(super) fn rollback_app_bundle(
         ops.checkpoint(AppTxFailurePoint::Commit)?;
         {
             let mut store = StateStore::open_in_dir(&paths.config_dir, "state")?;
-            store.complete_service_rollback(
-                &rollback.rollback_id,
-                &rollback.activated_generation_id,
-                Some(&previous_generation_id),
-                now_ms_i64(),
-            )?;
             let transition = GenerationTransitionRecord {
                 timestamp_ms: now_ms_i64(),
                 previous_generation: Some(current_generation.clone()),
@@ -3059,7 +3213,13 @@ pub(super) fn rollback_app_bundle(
                 new_source_commit: running_source_commit(paths.port),
                 trigger: transition_trigger,
             };
-            store.record_generation_transition(&transition)?;
+            store.commit_ready_service_rollback(
+                &rollback.rollback_id,
+                &rollback.activated_generation_id,
+                Some(&previous_generation_id),
+                transition.timestamp_ms,
+                &transition,
+            )?;
         }
         journal.app_bundle.new_owner_pid = new_pid;
         journal.app_bundle.rename_stage = AppBundleRenameStage::Committed;
@@ -3075,7 +3235,7 @@ pub(super) fn rollback_app_bundle(
     let new_pid = match apply {
         Ok(pid) => pid,
         Err(error) => {
-            recover_pre_commit_from_journal(paths, &mut journal, ops, &error, false)?;
+            recover_pre_commit_from_journal(paths, &mut journal, ops, &error, false, None)?;
             return Err(format!(
                 "app bundle rollback failed and current generation was restored: {error}"
             ));
@@ -3719,7 +3879,8 @@ mod tests {
             &previous_current,
             true,
             true,
-            &ledger_snapshot,
+            Some(&ledger_snapshot),
+            false,
             &staged.verified.executable_sha256,
             Some(&rollback_id),
             Some(&server_backup_file),
@@ -5147,5 +5308,179 @@ mod tests {
         );
         drop(reader);
         assert_eq!(fs::read(&db).unwrap(), before);
+    }
+
+    #[test]
+    fn fenced_precommit_recovery_restores_ledger_snapshot_and_mismatched_fence_fails_closed() {
+        // Main path: proven snapshot + matching ContinuousLedgerFence restores state.db* bytes.
+        {
+            let seed = seed_crashed_update(
+                "fenced-restore-ok",
+                AppBundleRenameStage::OldHostStopped,
+                true,
+            );
+            let mut journal = read_active_app_transaction(&seed.env.paths)
+                .unwrap()
+                .unwrap();
+            journal.recovery.as_mut().unwrap().ledger_restore_proven = true;
+            write_app_transaction_journal(&seed.env.paths, &journal).unwrap();
+
+            let db = StateStore::open_in_dir(&seed.env.paths.config_dir, "state").unwrap();
+            db.record_service_event("fenced_test", "ok", None, now_ms_i64(), Some("mutated"))
+                .unwrap();
+            drop(db);
+            assert_ne!(
+                snapshot_ledger_bytes(&seed.env.paths.config_dir),
+                seed.ledger_a_bytes
+            );
+
+            let fence =
+                ContinuousLedgerFence::new_for_test(&seed.tx_id, &seed.env.paths.config_dir);
+            let outcome = recover_pre_commit_from_journal(
+                &seed.env.paths,
+                &mut journal,
+                &seed.fresh_ops,
+                "fenced test failure",
+                false,
+                Some(&fence),
+            )
+            .unwrap();
+            assert_eq!(
+                outcome,
+                AppTxRecoveryOutcome::RestoredOld {
+                    transaction_id: seed.tx_id.clone(),
+                    restored_generation: Some(seed.env.gen_a.clone()),
+                }
+            );
+            assert_eq!(
+                snapshot_ledger_bytes(&seed.env.paths.config_dir),
+                seed.ledger_a_bytes
+            );
+        }
+
+        // Failure path: missing ledger_restore_proven or mismatched fence fails closed
+        // and leaves state.db and snapshot intact.
+        {
+            let seed = seed_crashed_update(
+                "fenced-restore-mismatch",
+                AppBundleRenameStage::OldHostStopped,
+                true,
+            );
+            let mut journal = read_active_app_transaction(&seed.env.paths)
+                .unwrap()
+                .unwrap();
+            let before = snapshot_ledger_bytes(&seed.env.paths.config_dir);
+            let wrong_fence = ContinuousLedgerFence::new_for_test(
+                "aptx-wrong-tx-000",
+                &seed.env.paths.config_dir,
+            );
+            let err = recover_pre_commit_from_journal(
+                &seed.env.paths,
+                &mut journal,
+                &seed.fresh_ops,
+                "fenced test mismatch",
+                false,
+                Some(&wrong_fence),
+            )
+            .unwrap_err();
+            assert!(err.contains("status=recovery_failed"), "{err}");
+            assert!(err.contains("continuous writer fence"), "{err}");
+            assert_eq!(snapshot_ledger_bytes(&seed.env.paths.config_dir), before);
+            assert!(
+                app_transactions_dir(&seed.env.paths)
+                    .join(tx_snapshot_dir_name(&seed.tx_id))
+                    .is_dir()
+            );
+        }
+    }
+
+    #[test]
+    fn initial_journal_write_failure_preserves_evidence_and_leaves_db_untouched() {
+        // Update path: failure at InitialJournal preserves snapshot, plist backup, and staging bundle.
+        {
+            let e = setup_active_app_env("initial-journal-update");
+            let ledger_before = snapshot_ledger_bytes(&e.paths.config_dir);
+            e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::InitialJournal);
+            let err =
+                run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
+            assert!(err.contains("InitialJournal"), "{err}");
+            assert_eq!(snapshot_ledger_bytes(&e.paths.config_dir), ledger_before);
+            let tx_dir = app_transactions_dir(&e.paths);
+            assert!(
+                fs::read_dir(&tx_dir)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .any(|entry| entry.file_name().to_string_lossy().ends_with(".snapshot")),
+                "snapshot directory must be preserved when InitialJournal fails"
+            );
+            assert!(
+                fs::read_dir(&e.paths.backups_dir)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .any(|entry| entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".rust-server.")),
+                "plist backup must be preserved when InitialJournal fails"
+            );
+            assert!(
+                !sibling_temp_entries(&e.paths.applications_dir).is_empty(),
+                "staging bundle must be preserved when InitialJournal fails"
+            );
+        }
+
+        // Rollback path: failure at InitialJournal preserves snapshot and staging bundle.
+        {
+            let e = setup_active_app_env("initial-journal-rollback");
+            run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap();
+            let ledger_before = snapshot_ledger_bytes(&e.paths.config_dir);
+            e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::InitialJournal);
+            let err = rollback_app_bundle(&e.paths, &e.lease, &e.ops).unwrap_err();
+            assert!(err.contains("InitialJournal"), "{err}");
+            assert_eq!(snapshot_ledger_bytes(&e.paths.config_dir), ledger_before);
+            assert!(
+                !sibling_temp_entries(&e.paths.applications_dir).is_empty(),
+                "rollback staging bundle must be preserved when InitialJournal fails"
+            );
+        }
+    }
+
+    #[test]
+    fn initial_journal_before_pointer_preserves_evidence_and_surfaces_unpointed_journal() {
+        let e = setup_active_app_env("initial-before-pointer");
+        let ledger_before = snapshot_ledger_bytes(&e.paths.config_dir);
+        e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::InitialBeforePointer);
+        let err = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
+        assert!(err.contains("InitialBeforePointer"), "{err}");
+        assert_eq!(snapshot_ledger_bytes(&e.paths.config_dir), ledger_before);
+
+        let tx_dir = app_transactions_dir(&e.paths);
+        assert!(!tx_dir.join(ACTIVE_APP_TX_FILE).exists());
+        assert!(has_active_app_transaction_file(&e.paths.config_dir));
+        let unpointed = read_active_app_transaction(&e.paths)
+            .unwrap()
+            .expect("unpointed InProgress journal must be discovered");
+        assert_eq!(unpointed.state, AppTransactionState::InProgress);
+        assert!(!unpointed.cutover_committed);
+        assert!(
+            tx_dir
+                .join(tx_snapshot_dir_name(&unpointed.transaction_id))
+                .is_dir()
+        );
+        assert!(!sibling_temp_entries(&e.paths.applications_dir).is_empty());
+
+        e.ops.state.lock().unwrap().fail_at = None;
+        let rec_err =
+            recover_unfinished_app_transaction_if_needed(&e.paths, &e.lease, &e.ops).unwrap_err();
+        assert!(
+            rec_err.contains("offline_maintenance_required"),
+            "{rec_err}"
+        );
+        assert!(rec_err.contains(&unpointed.transaction_id), "{rec_err}");
+        assert!(
+            tx_dir
+                .join(tx_snapshot_dir_name(&unpointed.transaction_id))
+                .is_dir()
+        );
     }
 }

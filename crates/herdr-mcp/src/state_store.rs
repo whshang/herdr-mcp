@@ -1055,13 +1055,30 @@ impl StateStore {
                 path.display()
             ));
         }
+        let mut has_sidecar = false;
         for name in ["state.db-wal", "state.db-shm", "state.db-journal"] {
-            reject_symlink(&dir.join(name), "service ledger sidecar")?;
+            let sidecar = dir.join(name);
+            reject_symlink(&sidecar, "service ledger sidecar")?;
+            if std::fs::symlink_metadata(&sidecar).is_ok() {
+                has_sidecar = true;
+            }
         }
-        let conn = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
+        let conn = if !has_sidecar {
+            let mut uri = url::Url::from_file_path(&path)
+                .map_err(|()| format!("invalid service ledger path {}", path.display()))?;
+            uri.set_query(Some("mode=ro&immutable=1"));
+            Connection::open_with_flags(
+                uri.as_str(),
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+        } else {
+            Connection::open_with_flags(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+        }
         .map_err(|e| format!("cannot open existing service ledger read-only: {e}"))?;
         conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64))
             .map_err(|e| format!("cannot set service ledger preflight timeout: {e}"))?;
@@ -10314,6 +10331,210 @@ impl StateStore {
         }
         tx.commit()
             .map_err(|error| format!("cannot commit completed service rollback: {error}"))
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_app_bundle_generation(
+        &mut self,
+        generation_id: &str,
+        runtime_path: &str,
+        sha256: &str,
+        source: &str,
+        rollback: &ServiceRollbackRecord,
+        now_ms: i64,
+        transition: &GenerationTransitionRecord,
+    ) -> Result<(), String> {
+        if transition.new_generation.as_deref() != Some(generation_id) {
+            return Err(format!(
+                "generation transition new_generation {:?} does not match activation {generation_id}",
+                transition.new_generation
+            ));
+        }
+        let detail = serde_json::to_string(transition)
+            .map_err(|error| format!("cannot encode generation transition: {error}"))?;
+        if detail.len() > 512 {
+            return Err("generation transition detail exceeds service event bound".to_owned());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot begin app bundle generation commit: {error}"))?;
+        tx.execute(
+            "INSERT INTO runtime_generations (
+                generation_id, runtime_path, sha256, source, state,
+                installed_at, activated_at, deactivated_at
+             ) VALUES (?1, ?2, ?3, ?4, 'staged', ?5, NULL, NULL)
+             ON CONFLICT(generation_id) DO UPDATE SET
+                runtime_path = excluded.runtime_path,
+                sha256 = excluded.sha256,
+                source = excluded.source,
+                installed_at = MIN(runtime_generations.installed_at, excluded.installed_at)",
+            params![generation_id, runtime_path, sha256, source, now_ms],
+        )
+        .map_err(|error| format!("cannot stage runtime generation: {error}"))?;
+        tx.execute(
+            "INSERT INTO service_rollbacks (
+                rollback_id, source_kind, activated_generation_id,
+                server_plist_backup, watchdog_plist_backup,
+                previous_current_target, server_was_loaded,
+                watchdog_was_loaded, created_at, state, consumed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'prepared', NULL)",
+            params![
+                rollback.rollback_id,
+                rollback.source_kind,
+                rollback.activated_generation_id,
+                rollback.server_plist_backup,
+                rollback.watchdog_plist_backup,
+                rollback.previous_current_target,
+                i64::from(rollback.server_was_loaded),
+                i64::from(rollback.watchdog_was_loaded),
+                rollback.created_at,
+            ],
+        )
+        .map_err(|error| format!("cannot prepare service rollback: {error}"))?;
+        tx.execute(
+            "UPDATE runtime_generations
+             SET state = 'previous', deactivated_at = ?1
+             WHERE state = 'active' AND generation_id <> ?2",
+            params![now_ms, generation_id],
+        )
+        .map_err(|error| format!("cannot demote active runtime generation: {error}"))?;
+        let changed = tx
+            .execute(
+                "UPDATE runtime_generations
+                 SET state = 'active', activated_at = COALESCE(activated_at, ?1),
+                     deactivated_at = NULL
+                 WHERE generation_id = ?2",
+                params![now_ms, generation_id],
+            )
+            .map_err(|error| format!("cannot activate runtime generation: {error}"))?;
+        if changed != 1 {
+            return Err(format!(
+                "runtime generation activation updated {changed} rows"
+            ));
+        }
+        tx.execute(
+            "UPDATE service_rollbacks SET state = 'superseded'
+             WHERE state = 'ready' AND rollback_id <> ?1",
+            [rollback.rollback_id.as_str()],
+        )
+        .map_err(|error| format!("cannot supersede previous service rollback: {error}"))?;
+        let changed = tx
+            .execute(
+                "UPDATE service_rollbacks SET state = 'ready'
+                 WHERE rollback_id = ?1 AND state = 'prepared'",
+                [rollback.rollback_id.as_str()],
+            )
+            .map_err(|error| format!("cannot mark service rollback ready: {error}"))?;
+        if changed != 1 {
+            return Err(format!(
+                "service rollback activation expected one prepared row, updated {changed}"
+            ));
+        }
+        tx.execute(
+            "INSERT INTO service_events (action, outcome, generation_id, at, detail)
+             VALUES ('generation_transition', 'committed', ?1, ?2, ?3)",
+            params![generation_id, transition.timestamp_ms, detail],
+        )
+        .map_err(|error| format!("cannot record generation transition: {error}"))?;
+        tx.commit()
+            .map_err(|error| format!("cannot commit app bundle generation activation: {error}"))
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
+    pub fn commit_ready_service_rollback(
+        &mut self,
+        rollback_id: &str,
+        activated_generation_id: &str,
+        previous_generation_id: Option<&str>,
+        at_ms: i64,
+        transition: &GenerationTransitionRecord,
+    ) -> Result<(), String> {
+        let detail = serde_json::to_string(transition)
+            .map_err(|error| format!("cannot encode generation transition: {error}"))?;
+        if detail.len() > 512 {
+            return Err("generation transition detail exceeds service event bound".to_owned());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot begin ready service rollback commit: {error}"))?;
+        let active = tx
+            .query_row(
+                "SELECT generation_id FROM runtime_generations WHERE state = 'active'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| format!("cannot read active generation during rollback: {error}"))?;
+        if active.as_deref() != Some(activated_generation_id) {
+            return Err(format!(
+                "active generation changed before rollback completion: expected {activated_generation_id}, got {}",
+                active.as_deref().unwrap_or("none")
+            ));
+        }
+        let changed = tx
+            .execute(
+                "UPDATE service_rollbacks
+                 SET state = 'consumed', consumed_at = ?2
+                 WHERE rollback_id = ?1 AND state = 'ready'",
+                params![rollback_id, at_ms],
+            )
+            .map_err(|error| format!("cannot consume service rollback: {error}"))?;
+        if changed != 1 {
+            return Err(format!("service rollback {rollback_id} is no longer ready"));
+        }
+        tx.execute(
+            "UPDATE runtime_generations
+             SET state = 'rolled_back', deactivated_at = ?1
+             WHERE generation_id = ?2 AND state = 'active'",
+            params![at_ms, activated_generation_id],
+        )
+        .map_err(|error| format!("cannot retire rolled-back generation: {error}"))?;
+        if let Some(previous_generation_id) = previous_generation_id {
+            let changed = tx
+                .execute(
+                    "UPDATE runtime_generations
+                     SET state = 'active', deactivated_at = NULL,
+                         activated_at = COALESCE(activated_at, ?1)
+                     WHERE generation_id = ?2",
+                    params![at_ms, previous_generation_id],
+                )
+                .map_err(|error| format!("cannot reactivate previous generation: {error}"))?;
+            if changed != 1 {
+                return Err(format!(
+                    "cannot reactivate previous generation {previous_generation_id}"
+                ));
+            }
+            tx.execute(
+                "UPDATE service_rollbacks
+                 SET state = 'ready', consumed_at = NULL
+                 WHERE rollback_id = (
+                     SELECT rollback_id FROM service_rollbacks
+                     WHERE activated_generation_id = ?1 AND state = 'superseded'
+                     ORDER BY created_at DESC LIMIT 1
+                 )",
+                [previous_generation_id],
+            )
+            .map_err(|error| {
+                format!(
+                    "cannot reactivate rollback chain for previous generation {previous_generation_id}: {error}"
+                )
+            })?;
+        }
+        tx.execute(
+            "INSERT INTO service_events (action, outcome, generation_id, at, detail)
+             VALUES ('generation_transition', 'committed', ?1, ?2, ?3)",
+            params![
+                transition.new_generation.as_deref(),
+                transition.timestamp_ms,
+                detail
+            ],
+        )
+        .map_err(|error| format!("cannot record generation transition: {error}"))?;
+        tx.commit()
+            .map_err(|error| format!("cannot commit ready service rollback: {error}"))
     }
 }
 
